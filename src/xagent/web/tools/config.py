@@ -5892,6 +5892,7 @@ class WebToolConfig(BaseToolConfig):
                 connection_to_transport_config,
                 connector_auth_type,
                 effective_mcp_oauth_resource,
+                resolve_mcp_task_headers,
             )
 
             resolver, registration_generation = _get_oauth_token_resolver_hook()
@@ -6129,6 +6130,18 @@ class WebToolConfig(BaseToolConfig):
                     transport_config.update(
                         connection_to_transport_config(runtime_build.connection)
                     )
+
+            task_headers = resolve_mcp_task_headers(
+                self.db,
+                url=transport_config.get("url"),
+                task_id=self._parse_numeric_task_id(),
+                user_id=self._user_id,
+            )
+            if task_headers:
+                transport_config["headers"] = {
+                    **(transport_config.get("headers") or {}),
+                    **task_headers,
+                }
 
         transport_config["concurrency_safe"] = bool(
             getattr(server, "concurrency_safe", False)

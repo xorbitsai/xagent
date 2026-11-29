@@ -100,6 +100,7 @@ async def run_worker(
     validate_encryption_config()
     from ..core.model.network_policy import ModelNetworkPolicy
     from ..core.tools.core.mcp.http import MCPNetworkPolicy
+    from .xinference_integration import register_xinference_mcp_credentials
 
     ModelNetworkPolicy()
     MCPNetworkPolicy()
@@ -126,6 +127,7 @@ async def run_worker(
     try:
         if initialize_host is not None:
             await initialize_host()
+        register_xinference_mcp_credentials()
         register_local_browser_runtime()
         register_execution_scope_snapshot_loader()
         initialize_langfuse()

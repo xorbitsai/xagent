@@ -4,7 +4,7 @@ import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
 
 from ...core.tools.adapters.vibe.connector_runtime import (
     ERROR_CONNECTOR_RUNTIME_UNAVAILABLE,
@@ -19,6 +19,9 @@ from .mcp_oauth import (
 )
 from .task_setup_snapshot import TASK_FIELD_NOT_LOADED
 from .user_oauth import normalize_user_oauth_resource_owner_key
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 HTTP_MCP_TRANSPORTS = frozenset({"sse", "websocket", "streamable_http"})
 
@@ -143,6 +146,40 @@ class MCPRuntimeConnectionBuild:
 
     connection: dict[str, Any] | None
     diagnostic: dict[str, Any] | None = None
+
+
+class MCPTaskHeadersProvider(Protocol):
+    def __call__(
+        self, db: Session, *, url: str, task_id: int, user_id: int
+    ) -> dict[str, str]: ...
+
+
+_mcp_task_headers_providers: list[MCPTaskHeadersProvider] = []
+
+
+def register_mcp_task_headers_provider(provider: MCPTaskHeadersProvider) -> None:
+    """Register a trusted provider for credentials scoped to a task and MCP URL."""
+    if provider not in _mcp_task_headers_providers:
+        _mcp_task_headers_providers.append(provider)
+
+
+def resolve_mcp_task_headers(
+    db: Session | None, *, url: object, task_id: int | None, user_id: int | None
+) -> dict[str, str]:
+    """Use the first provider that supplies headers for the effective URL."""
+    if (
+        db is None
+        or not isinstance(url, str)
+        or not url
+        or task_id is None
+        or user_id is None
+    ):
+        return {}
+    for provider in _mcp_task_headers_providers:
+        headers = provider(db, url=url, task_id=task_id, user_id=user_id)
+        if headers:
+            return headers
+    return {}
 
 
 def load_user_env_overrides(db: Any, user_id: int | None) -> dict[int, dict]:

@@ -90,9 +90,10 @@ export function WidgetChromeControls({
     // The host chooses whether to dismiss its panel. Let iframe controls
     // consume the key before forwarding it from the end of the bubble phase.
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !event.repeat) {
-        postToParentWidget("widget_escape")
-      }
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return
+      // Safari can dispatch the IME's Escape after compositionend.
+      if (event.isComposing || event.keyCode === 229) return
+      postToParentWidget("widget_escape")
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)

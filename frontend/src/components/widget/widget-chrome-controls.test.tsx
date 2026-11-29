@@ -500,6 +500,22 @@ describe("WidgetChromeControls", () => {
     )
   })
 
+  it("keeps an IME Escape after compositionend inside the Widget", () => {
+    render(<>
+      <WidgetChromeControls />
+      <textarea aria-label="Composer" />
+    </>)
+    const composer = screen.getByRole("textbox", { name: "Composer" })
+    const message = { xagent: true, v: 1, type: "widget_escape" }
+
+    fireEvent.compositionEnd(composer)
+    fireEvent.keyDown(composer, { key: "Escape", isComposing: false, keyCode: 229 })
+    expect(postMessageSpy).not.toHaveBeenCalledWith(message, "*")
+
+    fireEvent.keyDown(composer, { key: "Escape", isComposing: false, keyCode: 27 })
+    expect(postMessageSpy).toHaveBeenCalledWith(message, "*")
+  })
+
   it("closes the menu when the iframe window loses focus", () => {
     // e.g. the host page's own FAB, entirely outside this document, hiding
     // the panel -- neither the pointerdown nor the Escape listener fires.

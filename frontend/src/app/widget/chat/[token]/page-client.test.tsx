@@ -81,11 +81,15 @@ describe("WidgetChatPage", () => {
     })
   })
 
-  it("reads an embed ticket from the URL fragment and removes it from the address", () => {
+  it("preserves the fragment ticket after Strict Mode replays URL cleanup", () => {
     navigation.params = { token: "42" }
     window.history.replaceState(null, "", "/widget/chat/42#embed_ticket=private-ticket")
 
-    render(<WidgetChatPage />)
+    render(
+      <React.StrictMode>
+        <WidgetChatPage />
+      </React.StrictMode>,
+    )
 
     expect(pages.publicProps?.embedTicket).toBe("private-ticket")
     expect(window.location.hash).toBe("")

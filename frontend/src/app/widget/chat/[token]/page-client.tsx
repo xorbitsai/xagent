@@ -11,7 +11,8 @@ function LegacyWidgetChat({ routeToken }: { routeToken: string }) {
 
   useEffect(() => {
     const ticket = new URLSearchParams(window.location.hash.slice(1)).get("embed_ticket")
-    setFragmentTicket(ticket)
+    // Strict Mode can replay this effect after the fragment has been cleared.
+    setFragmentTicket((current) => ticket ?? current ?? null)
     if (ticket) {
       window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search)
     }

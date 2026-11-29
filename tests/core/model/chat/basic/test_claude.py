@@ -64,6 +64,41 @@ class TestClaudeLLM:
         assert kwargs["thinking"] == {"type": "adaptive"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("model_name", "expected"),
+        [
+            ("claude-sonnet-5-5", {"type": "between_tools"}),
+            ("claude-opus-5-5", None),
+            ("claude-sonnet-4-5", {"type": "disabled"}),
+        ],
+    )
+    async def test_disabled_thinking_and_sampling_kwargs_per_model(
+        self, mocker, model_name, expected, stream
+    ):
+        llm = ClaudeLLM(model_name=model_name, api_key="test-key")
+        client = mocker.AsyncMock()
+        # Only the request matters here, so stop right after it is built
+        client.messages.create.side_effect = ValueError("stop")
+        llm._client = client
+        messages = [{"role": "user", "content": "hi"}]
+        options = {"thinking": {"type": "disabled"}, "top_p": 0.5, "top_k": 5}
+
+        if stream:
+            # stream_chat reports the failure as an error chunk
+            async for _ in llm.stream_chat(messages, **options):
+                pass
+        else:
+            with pytest.raises(RuntimeError):
+                await llm.chat(messages, **options)
+
+        kwargs = client.messages.create.call_args.kwargs
+        assert kwargs.get("thinking") == expected
+        keeps_sampling = model_name == "claude-sonnet-4-5"
+        assert ("top_p" in kwargs) is keeps_sampling
+        assert ("top_k" in kwargs) is keeps_sampling
+
+    @pytest.mark.asyncio
     async def test_auto_only_model_normalizes_required_tool_choice(self, mocker):
         llm = ClaudeLLM(model_name="claude-opus-5-5-20261001", api_key="test-key")
         client = mocker.AsyncMock()

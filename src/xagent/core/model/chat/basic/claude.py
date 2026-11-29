@@ -229,6 +229,11 @@ def _fix_claude_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 
 
+def _supports_between_tools_thinking(model_name: str) -> bool:
+    """Whether the model takes thinking "between_tools" (Sonnet 5.5 only)."""
+    return "claude-sonnet-5-5" in model_name.lower()
+
+
 class ClaudeLLM(BaseLLM):
     """
     Anthropic Claude LLM client using the official Anthropic SDK.
@@ -600,7 +605,9 @@ class ClaudeLLM(BaseLLM):
             # Set temperature. Claude 5.x models reject non-default sampling
             # parameters with a 400, so omit it for them.
             if is_auto_only_claude_model(self._model_name):
-                pass
+                # They may also arrive through **kwargs
+                completion_params.pop("top_p", None)
+                completion_params.pop("top_k", None)
             elif temperature is not None:
                 completion_params["temperature"] = temperature
             elif self.default_temperature is not None:
@@ -665,7 +672,12 @@ class ClaudeLLM(BaseLLM):
                             "budget_tokens": thinking.get("budget_tokens", 10240),
                         }
                 elif thinking.get("type") == "disabled":
-                    completion_params["thinking"] = {"type": "disabled"}
+                    if not is_auto_only_claude_model(self._model_name):
+                        completion_params["thinking"] = {"type": "disabled"}
+                    elif _supports_between_tools_thinking(self._model_name):
+                        # Documented replacement for "disabled" on this model
+                        completion_params["thinking"] = {"type": "between_tools"}
+                    # Other models cannot turn thinking off: omit the parameter
 
             # Handle output_config for structured outputs
             # In newer anthropic versions (>= 0.84.0), output_config is a direct parameter
@@ -880,7 +892,9 @@ class ClaudeLLM(BaseLLM):
             # Set temperature. Claude 5.x models reject non-default sampling
             # parameters with a 400, so omit it for them.
             if is_auto_only_claude_model(self._model_name):
-                pass
+                # They may also arrive through **kwargs
+                completion_params.pop("top_p", None)
+                completion_params.pop("top_k", None)
             elif temperature is not None:
                 completion_params["temperature"] = temperature
             elif self.default_temperature is not None:
@@ -939,7 +953,12 @@ class ClaudeLLM(BaseLLM):
                             "budget_tokens": thinking.get("budget_tokens", 10240),
                         }
                 elif thinking.get("type") == "disabled":
-                    completion_params["thinking"] = {"type": "disabled"}
+                    if not is_auto_only_claude_model(self._model_name):
+                        completion_params["thinking"] = {"type": "disabled"}
+                    elif _supports_between_tools_thinking(self._model_name):
+                        # Documented replacement for "disabled" on this model
+                        completion_params["thinking"] = {"type": "between_tools"}
+                    # Other models cannot turn thinking off: omit the parameter
 
             # Handle output_config for structured outputs
             # In newer anthropic versions (>= 0.84.0), output_config is a direct parameter

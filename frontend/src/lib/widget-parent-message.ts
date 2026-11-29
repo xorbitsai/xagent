@@ -12,6 +12,7 @@
 // and reports the size again after every widget_expand/widget_collapse.
 export type WidgetParentMessageType =
   | "widget_close"
+  | "widget_escape"
   | "widget_chrome_ready"
   | "widget_chrome_not_ready"
   | "widget_expand"

@@ -73,6 +73,7 @@ from .public_chat_access import (
     public_websocket_header_token,
     upload_public_chat_files,
     widget_entity_key,
+    widget_requires_signed_visitor,
 )
 from .websocket_auth import send_websocket_authentication_infrastructure_failure
 
@@ -80,6 +81,8 @@ widget_router = APIRouter(prefix="/api/widget", tags=["widget"])
 
 EMBED_TICKET_TYPE = "widget_embed_ticket"
 EMBED_TICKET_TTL_SECONDS = 60
+TICKET_GUEST_PREFIX = "widget-session:"
+
 
 # Actionable errors for the removed legacy (agent_id / bare-header) auth paths,
 # so operators who miss the migration note can diagnose quickly.
@@ -145,6 +148,7 @@ class ResolvedWidgetOwner:
     widget_key: str
     agent: Agent | None = None
     workforce: Workforce | None = None
+    ticket_guest_id: str | None = None
 
 
 def _get_live_widget_agent(db: Session, agent_id: int) -> Agent:
@@ -301,6 +305,8 @@ async def issue_widget_embed_ticket(
         assert owner.agent is not None
         policy_owner_type = EMBED_TICKET_OWNER_AGENT
         policy_owner_id = int(owner.agent.id)
+        if widget_requires_signed_visitor(policy_owner_id):
+            raise HTTPException(403, "Open this widget from its embedding application")
     require_domain_allowed(
         origin_domain,
         owner.allowed_domains,
@@ -398,17 +404,61 @@ def _owner_from_embed_ticket(db: Session, embed_ticket: str) -> ResolvedWidgetOw
         raise HTTPException(status_code=403, detail="Invalid or expired embed ticket")
     agent = _get_live_widget_agent(db, ticket_agent_id)
     allowed_domains = agent.allowed_domains
-    # Re-check so tickets die immediately if the allowlist shrinks.
-    require_domain_allowed(
-        origin_domain,
-        allowed_domains,
-        owner_type=EMBED_TICKET_OWNER_AGENT,
-        owner_id=ticket_agent_id,
+    ticket_guest_id = claims.get("guest_id")
+    if ticket_guest_id is not None and (
+        not isinstance(ticket_guest_id, str)
+        or not ticket_guest_id.startswith(TICKET_GUEST_PREFIX)
+        or len(ticket_guest_id) > 256
+        or not widget_requires_signed_visitor(ticket_agent_id)
+    ):
+        raise HTTPException(403, "Invalid or expired embed ticket")
+    # Re-check so tickets die immediately if a configured allowlist shrinks.
+    _require_agent_embed_origin(
+        agent, origin_domain, assigned_guest=ticket_guest_id is not None
     )
     return ResolvedWidgetOwner(
         allowed_domains=allowed_domains,
         widget_key=str(agent.widget_key or ""),
         agent=agent,
+        ticket_guest_id=ticket_guest_id,
+    )
+
+
+def _require_agent_embed_origin(
+    agent: Agent, origin: str, *, assigned_guest: bool
+) -> None:
+    # An authenticated embedding service can issue visitor-bound tickets for a
+    # private widget with the default empty public embedding allowlist.
+    if assigned_guest and agent.allowed_domains == []:
+        return
+    require_domain_allowed(
+        origin,
+        agent.allowed_domains,
+        owner_type=EMBED_TICKET_OWNER_AGENT,
+        owner_id=int(agent.id),
+    )
+
+
+def issue_widget_ticket_for_guest(
+    db: Session, *, agent_id: int, guest_id: str, origin: str
+) -> str:
+    """Mint a visitor-bound ticket for an Agent Widget using signed identities."""
+    if not guest_id.startswith(TICKET_GUEST_PREFIX) or len(guest_id) > 256:
+        raise ValueError("Expected a server-assigned widget guest ID")
+    if not widget_requires_signed_visitor(agent_id):
+        raise HTTPException(403, "Widget does not accept signed visitor identities")
+    agent = _get_live_widget_agent(db, agent_id)
+    origin_domain = origin_to_domain(origin)
+    _require_agent_embed_origin(agent, origin_domain, assigned_guest=True)
+    return create_access_token(
+        {
+            "type": EMBED_TICKET_TYPE,
+            "owner_type": EMBED_TICKET_OWNER_AGENT,
+            "agent_id": agent_id,
+            "embed_origin": origin_domain,
+            "guest_id": guest_id,
+        },
+        expires_delta=timedelta(seconds=EMBED_TICKET_TTL_SECONDS),
     )
 
 
@@ -513,6 +563,13 @@ async def authenticate_widget(
     ):
         raise HTTPException(status_code=429, detail="Too many requests")
     owner = _resolve_widget_auth_owner(db, request)
+    if (
+        owner.agent is not None
+        and owner.ticket_guest_id is None
+        and widget_requires_signed_visitor(int(owner.agent.id))
+    ):
+        raise HTTPException(403, "Open this widget from its embedding application")
+    guest_id = owner.ticket_guest_id or request.guest_id
 
     if owner.workforce is not None:
         workforce = owner.workforce
@@ -524,7 +581,7 @@ async def authenticate_widget(
                 "sub": user.username,
                 "user_id": user.id,
                 "channel_id": None,
-                "guest_id": request.guest_id,
+                "guest_id": guest_id,
                 "auth_mode": "widget",
                 "widget_workforce_id": int(workforce.id),
                 # Carry the key so rotate/disable invalidates live guest tokens
@@ -552,19 +609,20 @@ async def authenticate_widget(
             status_code=401, detail="Widget owner not found or invalid agent_id"
         )
 
-    access_token = create_public_chat_access_token(
-        {
-            "sub": user.username,
-            "user_id": user.id,
-            "channel_id": None,
-            "guest_id": request.guest_id,
-            "auth_mode": "widget",
-            "widget_agent_id": int(agent.id),
-            # Carried so per-request revalidation can reject the token once the
-            # owner rotates the key (see ensure_widget_agent_available).
-            "widget_key": agent.widget_key,
-        }
-    )
+    claims = {
+        "sub": user.username,
+        "user_id": user.id,
+        "channel_id": None,
+        "guest_id": guest_id,
+        "auth_mode": "widget",
+        "widget_agent_id": int(agent.id),
+        # Carried so per-request revalidation can reject the token once the
+        # owner rotates the key (see ensure_widget_agent_available).
+        "widget_key": agent.widget_key,
+    }
+    if owner.ticket_guest_id is not None:
+        claims["widget_signed_visitor"] = True
+    access_token = create_public_chat_access_token(claims)
 
     response = WidgetAuthResponse(
         access_token=access_token,

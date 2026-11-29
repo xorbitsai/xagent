@@ -35,6 +35,7 @@ import WidgetChatPage from "./page-client"
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, "", "/")
   navigation.params = { token: "session" }
   navigation.searchParamsGet.mockReset()
   navigation.useSearchParams.mockReset()
@@ -78,5 +79,19 @@ describe("WidgetChatPage", () => {
       embedTicket: "embed-ticket",
       widgetKey: "widget-key",
     })
+  })
+
+  it("preserves the fragment ticket after Strict Mode replays URL cleanup", () => {
+    navigation.params = { token: "42" }
+    window.history.replaceState(null, "", "/widget/chat/42#embed_ticket=private-ticket")
+
+    render(
+      <React.StrictMode>
+        <WidgetChatPage />
+      </React.StrictMode>,
+    )
+
+    expect(pages.publicProps?.embedTicket).toBe("private-ticket")
+    expect(window.location.hash).toBe("")
   })
 })

@@ -321,6 +321,7 @@ def test_the_reserved_key_set_has_exactly_the_audited_members() -> None:
             "widget_agent_id",
             "widget_workforce_id",
             "widget_client_ip",
+            "widget_signed_visitor",
             "share_agent_id",
             "share_workforce_id",
             "share_token",

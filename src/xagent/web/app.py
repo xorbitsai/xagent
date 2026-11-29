@@ -165,6 +165,7 @@ from .services.writer_workers import (
     run_tracked_to_completion,
 )
 from .startup_admission import run_host_startup_admissions
+from .xinference_integration import router as xinference_integration_router
 
 # Configure logging when running under gunicorn/uwsgi (no __main__.py)
 setup_logging()  # Uses XAGENT_LOG_LEVEL env var or defaults to INFO
@@ -2122,6 +2123,7 @@ app.include_router(triggers_router)
 app.include_router(workforces_router)
 app.include_router(channel_router, prefix="/api/channels", tags=["Channels"])
 app.include_router(widget_router)
+app.include_router(xinference_integration_router)
 app.include_router(share_router)
 app.include_router(shopify_webhooks_router)
 # Public SDK surface, mounted under /v1. Auth via xag_* API key,

@@ -6130,6 +6130,20 @@ class WebToolConfig(BaseToolConfig):
                         connection_to_transport_config(runtime_build.connection)
                     )
 
+        # Use the persisted widget identity only for the operator's MCP URL.
+        from ..xinference_integration import XinferenceWidget
+
+        xinference = XinferenceWidget.configured()
+        if xinference is not None and transport_config.get("url") == xinference.mcp_url:
+            delegation = xinference.task_headers(
+                self.db, self._parse_numeric_task_id(), self._user_id
+            )
+            if delegation:
+                transport_config["headers"] = {
+                    **(transport_config.get("headers") or {}),
+                    **delegation,
+                }
+
         transport_config["concurrency_safe"] = bool(
             getattr(server, "concurrency_safe", False)
         )

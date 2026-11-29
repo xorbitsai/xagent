@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import (
     APIRouter,
@@ -80,6 +80,18 @@ widget_router = APIRouter(prefix="/api/widget", tags=["widget"])
 
 EMBED_TICKET_TYPE = "widget_embed_ticket"
 EMBED_TICKET_TTL_SECONDS = 60
+TICKET_GUEST_PREFIX = "widget-session:"
+_ticket_requirements: list[Callable[[int], bool]] = []
+
+
+def register_widget_ticket_requirement(requirement: Callable[[int], bool]) -> None:
+    """Allow an embedding service to require a signed visitor identity for an agent."""
+    _ticket_requirements.append(requirement)
+
+
+def _requires_assigned_guest(agent_id: int) -> bool:
+    return any(requirement(agent_id) for requirement in _ticket_requirements)
+
 
 # Actionable errors for the removed legacy (agent_id / bare-header) auth paths,
 # so operators who miss the migration note can diagnose quickly.
@@ -145,6 +157,7 @@ class ResolvedWidgetOwner:
     widget_key: str
     agent: Agent | None = None
     workforce: Workforce | None = None
+    ticket_guest_id: str | None = None
 
 
 def _get_live_widget_agent(db: Session, agent_id: int) -> Agent:
@@ -301,6 +314,8 @@ async def issue_widget_embed_ticket(
         assert owner.agent is not None
         policy_owner_type = EMBED_TICKET_OWNER_AGENT
         policy_owner_id = int(owner.agent.id)
+        if _requires_assigned_guest(policy_owner_id):
+            raise HTTPException(403, "Open this widget from its embedding application")
     require_domain_allowed(
         origin_domain,
         owner.allowed_domains,
@@ -398,17 +413,58 @@ def _owner_from_embed_ticket(db: Session, embed_ticket: str) -> ResolvedWidgetOw
         raise HTTPException(status_code=403, detail="Invalid or expired embed ticket")
     agent = _get_live_widget_agent(db, ticket_agent_id)
     allowed_domains = agent.allowed_domains
-    # Re-check so tickets die immediately if the allowlist shrinks.
-    require_domain_allowed(
-        origin_domain,
-        allowed_domains,
-        owner_type=EMBED_TICKET_OWNER_AGENT,
-        owner_id=ticket_agent_id,
+    ticket_guest_id = claims.get("guest_id")
+    if ticket_guest_id is not None and (
+        not isinstance(ticket_guest_id, str)
+        or not ticket_guest_id.startswith(TICKET_GUEST_PREFIX)
+        or len(ticket_guest_id) > 256
+    ):
+        raise HTTPException(403, "Invalid or expired embed ticket")
+    # Re-check so tickets die immediately if a configured allowlist shrinks.
+    _require_agent_embed_origin(
+        agent, origin_domain, assigned_guest=ticket_guest_id is not None
     )
     return ResolvedWidgetOwner(
         allowed_domains=allowed_domains,
         widget_key=str(agent.widget_key or ""),
         agent=agent,
+        ticket_guest_id=ticket_guest_id,
+    )
+
+
+def _require_agent_embed_origin(
+    agent: Agent, origin: str, *, assigned_guest: bool
+) -> None:
+    # An authenticated embedding service can issue visitor-bound tickets for a
+    # private widget with the default empty public embedding allowlist.
+    if assigned_guest and agent.allowed_domains == []:
+        return
+    require_domain_allowed(
+        origin,
+        agent.allowed_domains,
+        owner_type=EMBED_TICKET_OWNER_AGENT,
+        owner_id=int(agent.id),
+    )
+
+
+def issue_widget_ticket_for_guest(
+    db: Session, *, agent_id: int, guest_id: str, origin: str
+) -> str:
+    """Mint a normal embed ticket after the caller has authenticated the visitor."""
+    if not guest_id.startswith(TICKET_GUEST_PREFIX) or len(guest_id) > 256:
+        raise ValueError("Expected a server-assigned widget guest ID")
+    agent = _get_live_widget_agent(db, agent_id)
+    origin_domain = origin_to_domain(origin)
+    _require_agent_embed_origin(agent, origin_domain, assigned_guest=True)
+    return create_access_token(
+        {
+            "type": EMBED_TICKET_TYPE,
+            "owner_type": EMBED_TICKET_OWNER_AGENT,
+            "agent_id": agent_id,
+            "embed_origin": origin_domain,
+            "guest_id": guest_id,
+        },
+        expires_delta=timedelta(seconds=EMBED_TICKET_TTL_SECONDS),
     )
 
 
@@ -512,7 +568,16 @@ async def authenticate_widget(
         remote_ip_from_request(http_request),
     ):
         raise HTTPException(status_code=429, detail="Too many requests")
+    if request.guest_id.startswith(TICKET_GUEST_PREFIX):
+        raise HTTPException(403, "Invalid widget guest identity")
     owner = _resolve_widget_auth_owner(db, request)
+    if (
+        owner.agent is not None
+        and owner.ticket_guest_id is None
+        and _requires_assigned_guest(int(owner.agent.id))
+    ):
+        raise HTTPException(403, "Open this widget from its embedding application")
+    guest_id = owner.ticket_guest_id or request.guest_id
 
     if owner.workforce is not None:
         workforce = owner.workforce
@@ -524,7 +589,7 @@ async def authenticate_widget(
                 "sub": user.username,
                 "user_id": user.id,
                 "channel_id": None,
-                "guest_id": request.guest_id,
+                "guest_id": guest_id,
                 "auth_mode": "widget",
                 "widget_workforce_id": int(workforce.id),
                 # Carry the key so rotate/disable invalidates live guest tokens
@@ -557,7 +622,7 @@ async def authenticate_widget(
             "sub": user.username,
             "user_id": user.id,
             "channel_id": None,
-            "guest_id": request.guest_id,
+            "guest_id": guest_id,
             "auth_mode": "widget",
             "widget_agent_id": int(agent.id),
             # Carried so per-request revalidation can reject the token once the

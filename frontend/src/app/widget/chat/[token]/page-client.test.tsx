@@ -35,6 +35,7 @@ import WidgetChatPage from "./page-client"
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, "", "/")
   navigation.params = { token: "session" }
   navigation.searchParamsGet.mockReset()
   navigation.useSearchParams.mockReset()
@@ -78,5 +79,15 @@ describe("WidgetChatPage", () => {
       embedTicket: "embed-ticket",
       widgetKey: "widget-key",
     })
+  })
+
+  it("reads an embed ticket from the URL fragment and removes it from the address", () => {
+    navigation.params = { token: "42" }
+    window.history.replaceState(null, "", "/widget/chat/42#embed_ticket=private-ticket")
+
+    render(<WidgetChatPage />)
+
+    expect(pages.publicProps?.embedTicket).toBe("private-ticket")
+    expect(window.location.hash).toBe("")
   })
 })

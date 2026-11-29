@@ -4,12 +4,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, Response
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 from starlette.requests import Request
 
 from xagent.web import jwt_codec
 from xagent.web.api import widget as widget_api
 from xagent.web.api.widget import WidgetAuthRequest, authenticate_widget
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
+from xagent.web.models.agent import Agent
+from xagent.web.models.database import Base
+from xagent.web.models.mcp import MCPServer, UserMCPServer
+from xagent.web.models.task import Task
+from xagent.web.models.user import User
+from xagent.web.tools.config import WebToolConfig
 from xagent.web.xinference_integration import (
     TicketRequest,
     XinferenceWidget,
@@ -65,6 +73,72 @@ def test_connector_delegation_comes_from_the_persisted_widget_task():
         "widget_signed_visitor": True,
     }
     assert widget.task_headers(db, 42, 10) == {}
+
+
+@pytest.mark.asyncio
+async def test_mcp_config_delegates_only_the_signed_widget_task(monkeypatch, tmp_path):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        user = User(username="owner", password_hash="unused")
+        db.add(user)
+        db.flush()
+        agent = Agent(user_id=user.id, name="Xinference Assistant")
+        db.add(agent)
+        db.flush()
+        settings = XinferenceWidget(agent.id, _URL, _SECRET)
+        monkeypatch.setattr(XinferenceWidget, "configured", lambda: settings)
+        assistant_mcp = MCPServer(
+            name="Xinference",
+            url=_URL,
+            transport="streamable_http",
+            managed="external",
+        )
+        other_mcp = MCPServer(
+            name="Other",
+            url=f"{_URL}/other",
+            transport="streamable_http",
+            managed="external",
+        )
+        db.add_all([assistant_mcp, other_mcp])
+        db.flush()
+        db.add_all(
+            UserMCPServer(user_id=user.id, mcpserver_id=server.id, is_owner=True)
+            for server in (assistant_mcp, other_mcp)
+        )
+        task = Task(
+            user_id=user.id,
+            agent_id=agent.id,
+            source="widget",
+            title="Assistant conversation",
+            agent_config={
+                "widget_agent_id": agent.id,
+                "widget_signed_visitor": True,
+                "guest_id": _SESSION,
+            },
+        )
+        db.add(task)
+        db.commit()
+        config = WebToolConfig(
+            db=db,
+            request=None,
+            user_id=user.id,
+            task_id=f"web_task_{task.id}",
+            workspace_base_dir=str(tmp_path),
+        )
+        assistant = await config.load_mcp_server_config(assistant_mcp.id)
+        assert assistant is not None
+        assert assistant["config"]["headers"]["x-xinference-session"] == _SESSION
+        assert len(assistant["config"]["headers"]["x-xinference-connector"]) == 64
+        other = await config.load_mcp_server_config(other_mcp.id)
+        assert other is not None
+        assert not other["config"].get("headers")
+
+        task.source = "internal"
+        db.commit()
+        ordinary = await config.load_mcp_server_config(assistant_mcp.id)
+        assert ordinary is not None
+        assert not ordinary["config"].get("headers")
 
 
 @pytest.mark.asyncio

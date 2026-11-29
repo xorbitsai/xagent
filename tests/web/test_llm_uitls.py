@@ -1,6 +1,11 @@
+import json
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
+from google import genai
+from google.genai import types as genai_types
+from openai import AsyncOpenAI
 from sqlalchemy.orm import Session
 
 from xagent.core.model import ChatModelConfig
@@ -740,40 +745,127 @@ class TestCreateLLMFromEnv:
 
 
 class TestCreateLLMFromEnvDefaults:
-    @pytest.mark.parametrize(
-        ("key_env", "llm_cls", "retired"),
-        [
-            ("OPENAI_API_KEY", "OpenAILLM", "gpt-4"),
-            ("GEMINI_API_KEY", "GeminiLLM", "gemini-2.0"),
-        ],
-    )
-    def test_default_model_is_not_retired(
-        self, monkeypatch, key_env, llm_cls, retired
-    ):
+    """Requests built by the real SDKs for the default models (no network)."""
+
+    TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look something up",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+    def _llm_from_env(self, monkeypatch, key_env):
         for name in (
             "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_MODEL_NAME",
             "ZHIPU_API_KEY",
             "DEEPSEEK_API_KEY",
             "GEMINI_API_KEY",
+            "GEMINI_BASE_URL",
+            "GEMINI_MODEL_NAME",
             "GOOGLE_API_KEY",
             "ANTHROPIC_API_KEY",
             "CLAUDE_API_KEY",
-            "OPENAI_MODEL_NAME",
-            "GEMINI_MODEL_NAME",
         ):
             monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv(key_env, "sk-real-looking-key-123456")
-        captured = {}
-
-        def fake_llm(**kwargs):
-            captured.update(kwargs)
-            return Mock()
-
-        monkeypatch.setattr(f"xagent.web.services.llm_utils.{llm_cls}", fake_llm)
         monkeypatch.setattr(
             "xagent.web.services.llm_utils.attach_chat_retry_wrapper", lambda x: x
         )
+        return create_llm_from_env()
 
-        assert create_llm_from_env() is not None
-        assert captured["model_name"] != retired
-        assert not captured["model_name"].startswith(retired + "-")
+    @pytest.mark.asyncio
+    async def test_openai_default_request(self, monkeypatch):
+        llm = self._llm_from_env(monkeypatch, "OPENAI_API_KEY")
+        requests = []
+
+        def handler(request):
+            requests.append((request.url.path, json.loads(request.content)))
+            if len(requests) == 1:
+                # Simulated rejection of ``max_tokens`` by a reasoning model.
+                error = {
+                    "message": "Unsupported parameter: 'max_tokens'. "
+                    "Use 'max_completion_tokens' instead.",
+                    "type": "invalid_request_error",
+                    "param": "max_tokens",
+                    "code": "unsupported_parameter",
+                }
+                return httpx.Response(400, json={"error": error})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "x",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "gpt-5.6-terra",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"},
+                        }
+                    ],
+                },
+            )
+
+        llm._client = AsyncOpenAI(
+            api_key="test",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        await llm.chat(
+            [{"role": "user", "content": "hi"}], max_tokens=64, tools=self.TOOLS
+        )
+
+        (path, first), (_, retry) = requests
+        assert path == "/v1/chat/completions"
+        assert first["model"] == retry["model"] == "gpt-5.6-terra"
+        assert first["max_tokens"] == 64
+        assert retry["max_completion_tokens"] == 64
+        assert "max_tokens" not in retry
+        assert retry["tools"] == self.TOOLS
+        assert "temperature" not in retry
+
+    @pytest.mark.asyncio
+    async def test_gemini_default_request(self, monkeypatch):
+        llm = self._llm_from_env(monkeypatch, "GEMINI_API_KEY")
+        requests = []
+
+        def handler(request):
+            requests.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": "ok"}]},
+                            "finishReason": "STOP",
+                        }
+                    ]
+                },
+            )
+
+        llm._client = genai.Client(
+            api_key="test",
+            http_options=genai_types.HttpOptions(
+                httpx_async_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                )
+            ),
+        )
+        await llm.chat(
+            [{"role": "user", "content": "hi"}], max_tokens=64, tools=self.TOOLS
+        )
+
+        ((path, body),) = requests
+        assert path.endswith("/models/gemini-3.8-flash:generateContent")
+        assert body["generationConfig"] == {"maxOutputTokens": 64}
+        declarations = body["tools"][0]["functionDeclarations"]
+        assert [d["name"] for d in declarations] == ["lookup"]

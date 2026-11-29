@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from sqlalchemy import text
 
-from xagent.web import worker
+from xagent.web import worker, xinference_integration
 from xagent.web.models.database import Base, get_engine, init_db
 
 
@@ -78,6 +78,11 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
         worker,
         "admit_memory_storage_at_startup",
         lambda: order.append("memory_admission"),
+    )
+    monkeypatch.setattr(
+        xinference_integration,
+        "register_xinference_mcp_credentials",
+        lambda: order.append("mcp_credentials"),
     )
 
     from xagent.web.services import chrome_mcp_runtime
@@ -152,8 +157,7 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
     else:
         await worker.run_worker(initialize_host=initialize_host, stop=stop)
         assert (
-            order.index("host_hooks")
-            < order.index("bridge")
+            order.index("bridge")
             < order.index("accept")
             < order.index("dispatch")
             < order.index("supervise")
@@ -173,6 +177,11 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
         # only admission; without it the worker serves no persistent memory,
         # because acquisition never admits lazily.
         assert order.index("memory_admission") < order.index("accept")
+    assert (
+        order.index("host_hooks")
+        < order.index("mcp_credentials")
+        < order.index("bridge")
+    )
     assert (
         order.index("stop_claims")
         < order.index("coordinator_drain")

@@ -17,11 +17,13 @@ from xagent.web.models.database import Base
 from xagent.web.models.mcp import MCPServer, UserMCPServer
 from xagent.web.models.task import Task
 from xagent.web.models.user import User
+from xagent.web.services import mcp_runtime
 from xagent.web.tools.config import WebToolConfig
 from xagent.web.xinference_integration import (
     TicketRequest,
     XinferenceWidget,
     exchange_widget_ticket,
+    register_xinference_mcp_credentials,
 )
 
 _SESSION = "widget-session:" + "a" * 43
@@ -77,6 +79,7 @@ def test_connector_delegation_comes_from_the_persisted_widget_task():
 
 @pytest.mark.asyncio
 async def test_mcp_config_delegates_only_the_signed_widget_task(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_runtime, "_mcp_task_headers_providers", [])
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
@@ -126,6 +129,11 @@ async def test_mcp_config_delegates_only_the_signed_widget_task(monkeypatch, tmp
             task_id=f"web_task_{task.id}",
             workspace_base_dir=str(tmp_path),
         )
+        unregistered = await config.load_mcp_server_config(assistant_mcp.id)
+        assert unregistered is not None
+        assert not unregistered["config"].get("headers")
+
+        register_xinference_mcp_credentials()
         assistant = await config.load_mcp_server_config(assistant_mcp.id)
         assert assistant is not None
         assert assistant["config"]["headers"]["x-xinference-session"] == _SESSION

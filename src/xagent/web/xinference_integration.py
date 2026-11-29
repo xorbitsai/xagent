@@ -20,6 +20,7 @@ from .api.widget import (
 )
 from .models.database import get_db
 from .models.task import Task
+from .services.mcp_runtime import register_mcp_task_headers_provider
 
 XINFERENCE_WIDGET_AGENT_ID = "XAGENT_XINFERENCE_WIDGET_AGENT_ID"
 XINFERENCE_WIDGET_BINDING_FILE = "XAGENT_XINFERENCE_WIDGET_BINDING_FILE"
@@ -95,11 +96,7 @@ class XinferenceWidget:
             return None
         return subject, origin
 
-    def task_headers(
-        self, db: Session | None, task_id: int | None, user_id: int | None
-    ) -> dict[str, str]:
-        if db is None or task_id is None or user_id is None:
-            return {}
+    def task_headers(self, db: Session, task_id: int, user_id: int) -> dict[str, str]:
         config = (
             db.query(Task.agent_config)
             .filter(
@@ -135,6 +132,19 @@ def _requires_ticket(agent_id: int) -> bool:
 
 
 register_widget_ticket_requirement(_requires_ticket)
+
+
+def _resolve_mcp_task_headers(
+    db: Session, *, url: str, task_id: int, user_id: int
+) -> dict[str, str]:
+    integration = XinferenceWidget.configured()
+    if integration is None or url != integration.mcp_url:
+        return {}
+    return integration.task_headers(db, task_id, user_id)
+
+
+def register_xinference_mcp_credentials() -> None:
+    register_mcp_task_headers_provider(_resolve_mcp_task_headers)
 
 
 class TicketRequest(BaseModel):

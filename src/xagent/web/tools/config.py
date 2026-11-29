@@ -5892,6 +5892,7 @@ class WebToolConfig(BaseToolConfig):
                 connection_to_transport_config,
                 connector_auth_type,
                 effective_mcp_oauth_resource,
+                resolve_mcp_task_headers,
             )
 
             resolver, registration_generation = _get_oauth_token_resolver_hook()
@@ -6130,18 +6131,16 @@ class WebToolConfig(BaseToolConfig):
                         connection_to_transport_config(runtime_build.connection)
                     )
 
-        # Use the persisted widget identity only for the operator's MCP URL.
-        from ..xinference_integration import XinferenceWidget
-
-        xinference = XinferenceWidget.configured()
-        if xinference is not None and transport_config.get("url") == xinference.mcp_url:
-            delegation = xinference.task_headers(
-                self.db, self._parse_numeric_task_id(), self._user_id
+            task_headers = resolve_mcp_task_headers(
+                self.db,
+                url=transport_config.get("url"),
+                task_id=self._parse_numeric_task_id(),
+                user_id=self._user_id,
             )
-            if delegation:
+            if task_headers:
                 transport_config["headers"] = {
                     **(transport_config.get("headers") or {}),
-                    **delegation,
+                    **task_headers,
                 }
 
         transport_config["concurrency_safe"] = bool(

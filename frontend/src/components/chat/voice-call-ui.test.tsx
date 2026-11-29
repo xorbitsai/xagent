@@ -20,7 +20,8 @@ describe("voice call bar", () => {
   it("ends the call on Escape pressed in the composer, as the dialog it replaced did", () => {
     const active = call()
     render(<form><VoiceCallBar call={active} /></form>)
-    fireEvent.keyDown(screen.getByRole("button", { name: "voiceConversation.mute" }), { key: "Escape" })
+    const unhandled = fireEvent.keyDown(screen.getByRole("button", { name: "voiceConversation.mute" }), { key: "Escape" })
+    expect(unhandled).toBe(false)
     expect(active.end).toHaveBeenCalledOnce()
     fireEvent.keyDown(screen.getByRole("group", { name: "voiceConversation.title" }), { key: "Enter" })
     expect(active.end).toHaveBeenCalledOnce()

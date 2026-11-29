@@ -467,15 +467,37 @@ describe("WidgetChromeControls", () => {
     })
   })
 
-  it("closes the menu on Escape", () => {
+  it("consumes Escape while the menu is open and forwards a later Escape to the host", () => {
     render(<WidgetChromeControls newConversation={{ label: "Start over", onClick: onNewConversation }} />)
 
-    fireEvent.click(screen.getByRole("button", { name: "widgetChat.moreOptions" }))
+    const menuTrigger = screen.getByRole("button", { name: "widgetChat.moreOptions" })
+    fireEvent.click(menuTrigger)
     expect(screen.getByRole("menu")).toBeInTheDocument()
 
-    fireEvent.keyDown(document, { key: "Escape" })
+    const message = { xagent: true, v: 1, type: "widget_escape" }
+    fireEvent.keyDown(menuTrigger, { key: "Escape" })
 
     expect(screen.queryByRole("menu")).toBeNull()
+    expect(postMessageSpy).not.toHaveBeenCalledWith(message, "*")
+    fireEvent.keyDown(menuTrigger, { key: "Escape", repeat: true })
+    expect(postMessageSpy).not.toHaveBeenCalledWith(message, "*")
+    fireEvent.keyDown(menuTrigger, { key: "Escape" })
+    expect(postMessageSpy).toHaveBeenCalledWith(message, "*")
+  })
+
+  it("keeps Escape inside a control that consumes it or an active IME composition", () => {
+    render(<>
+      <WidgetChromeControls />
+      <button onKeyDown={(event) => event.preventDefault()}>Local control</button>
+    </>)
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "Local control" }), { key: "Escape" })
+    fireEvent.keyDown(document.body, { key: "Escape", isComposing: true })
+
+    expect(postMessageSpy).not.toHaveBeenCalledWith(
+      { xagent: true, v: 1, type: "widget_escape" },
+      "*",
+    )
   })
 
   it("closes the menu when the iframe window loses focus", () => {

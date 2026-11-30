@@ -43,7 +43,6 @@ _PINNED_LEGACY = frozenset(
         "granola",
         "instagram",
         "linkedin",
-        "magento",
         "meta-ads",
         "myob",
         "posthog",

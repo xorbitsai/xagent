@@ -69,6 +69,22 @@ function mount(attributes: Record<string, string>): Instance | null {
   }
 }
 
+// The iframe is only loaded by an open, and jsdom gives a navigated iframe a
+// new window, so the spy is moved onto the loaded one once its src is set.
+async function loaded(instance: Instance) {
+  await vi.waitFor(() => expect(instance.iframe.getAttribute("src")).toBeTruthy())
+  instance.post.mockRestore()
+  instance.post = vi.spyOn(instance.iframe.contentWindow!, "postMessage")
+}
+
+// Opens the panel so the iframe loads (an iframe can only talk to the parent
+// after that), then closes it again unless asked to leave it open.
+async function openAndLoad(instance: Instance, keepOpen = false) {
+  instance.fab.click()
+  await loaded(instance)
+  if (!keepOpen) instance.fab.click()
+}
+
 function mountGuest(key = "widget-secret", extra: Record<string, string> = {}): Instance {
   const instance = mount({ "data-widget-key": key, ...extra })
   if (!instance) throw new Error("guest widget did not mount")
@@ -84,6 +100,9 @@ function fromIframe(
     source?: Window | null
   } = {},
 ) {
+  if (["ready", "reconnect_request", "session_connection_open", "initial_message_request", "open_message_request"].includes(type) && !instance.iframe.getAttribute("src")) {
+    throw new Error(`iframe sent ${type} before it was loaded`)
+  }
   window.dispatchEvent(new MessageEvent("message", {
     data: { xagent: true, v: 1, type, ...extra },
     origin,
@@ -129,9 +148,11 @@ describe("XagentWidget.open", () => {
     localStorage.clear()
     localStorage.setItem("xagent_guest_id", "guest-fixed")
     fetchMock.mockReset()
-    // Neither the guest ticket nor the Session exchange settles: open() never
-    // depends on the iframe having loaded.
-    fetchMock.mockReturnValue(new Promise(() => {}))
+    // The guest ticket settles; the Session exchange never does: open() never
+    // depends on the session being established.
+    fetchMock.mockImplementation((url: string) => String(url).includes("embed-ticket")
+      ? Promise.resolve(new Response(JSON.stringify({ ticket: "t", agent_id: 1 }), { status: 200 }))
+      : new Promise(() => {}))
     vi.stubGlobal("fetch", fetchMock)
     warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     vi.spyOn(console, "error").mockImplementation(() => {})
@@ -184,8 +205,9 @@ describe("XagentWidget.open", () => {
       expect(document.querySelector(".xagent-widget-panel.open")).toBeNull()
     })
 
-    it("a Session grant reused while its first instance is still live", () => {
+    it("a Session grant reused while its first instance is still live", async () => {
       const first = mount({ "data-encrypted-context": GRANT })!
+      await openAndLoad(first, true)
       fromIframe(first, "open_message_request")
 
       expect(mount({ "data-encrypted-context": GRANT })).toBeNull()
@@ -234,8 +256,9 @@ describe("XagentWidget.open", () => {
         sent: null,
         warnings: [[unknownOptionsWarning("mesage")]], // codespell:ignore mesage
       },
-    ])("$name", ({ args, sent, warnings }) => {
+    ])("$name", async ({ args, sent, warnings }) => {
       const instance = mountGuest()
+      await openAndLoad(instance)
       fromIframe(instance, "open_message_request")
 
       const result = open(...args)
@@ -257,8 +280,9 @@ describe("XagentWidget.open", () => {
         options: new Proxy({}, { ownKeys() { throw new Error("keys") } }),
         error: "keys",
       },
-    ])("passes $name through before opening anything", ({ options, error }) => {
+    ])("passes $name through before opening anything", async ({ options, error }) => {
       const instance = mountGuest()
+      await openAndLoad(instance)
       fromIframe(instance, "open_message_request")
 
       expect(() => open(options)).toThrow(error)
@@ -291,19 +315,19 @@ describe("XagentWidget.open", () => {
   describe("open(message) voids data-initial-message", () => {
     const initialDeliveries = (instance: Instance) => deliveriesOfType(instance, "initial_message")
 
-    it("before the panel was ever opened", () => {
+    it("when that call is what first opens the panel", async () => {
       const instance = mountGuest("widget-secret", { "data-initial-message": "hello" })
-      fromIframe(instance, "initial_message_request")
 
       open({ message: "hi" })
+      await loaded(instance)
       fromIframe(instance, "initial_message_request")
 
       expect(initialDeliveries(instance)).toEqual([])
     })
 
-    it("after it was delivered but before its ack", () => {
+    it("after it was delivered but before its ack", async () => {
       const instance = mountGuest("widget-secret", { "data-initial-message": "hello" })
-      instance.fab.click()
+      await openAndLoad(instance, true)
       fromIframe(instance, "initial_message_request")
       expect(initialDeliveries(instance)).toHaveLength(1)
 
@@ -313,10 +337,11 @@ describe("XagentWidget.open", () => {
       expect(initialDeliveries(instance)).toHaveLength(1)
     })
 
-    it("but open() without a message leaves it in place", () => {
+    it("but open() without a message leaves it in place", async () => {
       const instance = mountGuest("widget-secret", { "data-initial-message": "hello" })
 
       open()
+      await loaded(instance)
       fromIframe(instance, "initial_message_request")
 
       expect(initialDeliveries(instance)).toEqual([
@@ -325,12 +350,13 @@ describe("XagentWidget.open", () => {
     })
   })
 
-  it("keeps one pending open message until its own id is acknowledged", () => {
+  it("keeps one pending open message until its own id is acknowledged", async () => {
     const instance = mountGuest()
 
     open({ message: "A" })
     open({ message: "B" })
     expect(openDeliveries(instance)).toEqual([])
+    await loaded(instance)
 
     fromIframe(instance, "open_message_request")
     expect(openDeliveries(instance)).toEqual([delivery("2", "B")])
@@ -344,8 +370,9 @@ describe("XagentWidget.open", () => {
     expect(openDeliveries(instance)).toEqual([delivery("2", "B"), delivery("2", "B")])
   })
 
-  it("delivers at once after a request and again to a reloaded iframe", () => {
+  it("delivers at once after a request and again to a reloaded iframe", async () => {
     const instance = mountGuest()
+    await openAndLoad(instance)
     fromIframe(instance, "open_message_request")
 
     open({ message: "A" })
@@ -369,6 +396,8 @@ describe("XagentWidget.open", () => {
     it("and falls back as instances are torn down", async () => {
       const older = mountGuest("key-one")
       const newer = mountGuest("key-two")
+      await openAndLoad(older)
+      await openAndLoad(newer)
       fromIframe(older, "open_message_request")
       fromIframe(newer, "open_message_request")
 
@@ -389,9 +418,11 @@ describe("XagentWidget.open", () => {
       expect(warn.mock.calls).toEqual([[W_NO_INSTANCE]])
     })
 
-    it("as soon as the newer panel leaves the page", () => {
+    it("as soon as the newer panel leaves the page", async () => {
       const older = mountGuest("key-one")
       const newer = mountGuest("key-two")
+      await openAndLoad(older)
+      await openAndLoad(newer)
       fromIframe(older, "open_message_request")
       fromIframe(newer, "open_message_request")
 
@@ -405,6 +436,7 @@ describe("XagentWidget.open", () => {
 
     it("and treats a target list the host page overwrote as empty", async () => {
       const instance = mountGuest()
+      await openAndLoad(instance)
       fromIframe(instance, "open_message_request")
       ;(window as unknown as Record<string, unknown>).__xagentWidgetOpenTargets = "overwritten"
 
@@ -418,6 +450,7 @@ describe("XagentWidget.open", () => {
 
     it("and an instance's own entry stays inert once torn down", async () => {
       const instance = mountGuest()
+      await openAndLoad(instance)
       fromIframe(instance, "open_message_request")
       const entry = openTargets()[openTargets().length - 1]
 
@@ -433,8 +466,9 @@ describe("XagentWidget.open", () => {
   it.each([
     { name: "another origin", origin: "https://evil.example", fromWindow: false },
     { name: "another window", origin: HOST, fromWindow: true },
-  ])("ignores acknowledgements from $name", ({ origin, fromWindow }) => {
+  ])("ignores acknowledgements from $name", async ({ origin, fromWindow }) => {
     const instance = mountGuest()
+    await openAndLoad(instance)
     fromIframe(instance, "open_message_request")
     open({ message: "A" })
 
@@ -555,8 +589,9 @@ describe("XagentWidget.open", () => {
       { name: "null", value: null },
       { name: "an object", value: {} },
       { name: "an array", value: [] },
-    ])("ignores $name with one fixed warning, still opening and sending the message", ({ value }) => {
+    ])("ignores $name with one fixed warning, still opening and sending the message", async ({ value }) => {
       const instance = mountGuest()
+      await openAndLoad(instance)
       fromIframe(instance, "open_message_request")
 
       open({ message: "hi", expanded: value })
@@ -654,16 +689,18 @@ describe("XagentWidget.open", () => {
       { name: "open()", args: [], message: null, warnings: [] },
       { name: "open({ message })", args: [{ message: "hi" }], message: "hi", warnings: [] },
       { name: "open({ expanded: \"true\" })", args: [{ expanded: "true" }], message: null, warnings: [[W_BAD_EXPANDED]] },
-    ])("applies data-expanded to a first open through $name", ({ args, message, warnings }) => {
+    ])("applies data-expanded to a first open through $name", async ({ args, message, warnings }) => {
       const instance = mountGuest("widget-secret", { "data-expanded": "true" })
-      fromIframe(instance, "open_message_request")
 
       if (args === null) instance.fab.click()
       else open(...args)
 
       expect(instance.panel).toHaveClass("open")
       expect(instance.panel).toHaveClass("expanded")
+      // Reported at the open itself, before the iframe exists to ask.
       expect(expandStates(instance)).toEqual([expandState(true)])
+      await loaded(instance)
+      fromIframe(instance, "open_message_request")
       expect(openDeliveries(instance)).toEqual(message === null ? [] : [delivery("1", message)])
       expect(warn.mock.calls).toEqual(warnings)
     })
@@ -694,8 +731,9 @@ describe("XagentWidget.open", () => {
       { mode: "guest", attributes: { "data-widget-key": "widget-secret" }, requestedBefore: true },
       { mode: "Session", attributes: { "data-encrypted-context": GRANT }, requestedBefore: false },
       { mode: "Session", attributes: { "data-encrypted-context": GRANT }, requestedBefore: true },
-    ])("$mode mode, iframe asked before the freeze: $requestedBefore", ({ attributes, requestedBefore }) => {
+    ])("$mode mode, iframe asked before the freeze: $requestedBefore", async ({ attributes, requestedBefore }) => {
       const instance = mount(attributes)!
+      await openAndLoad(instance, true)
       if (requestedBefore) fromIframe(instance, "open_message_request")
       open({ message: "A" })
       expect(openDeliveries(instance)).toEqual(requestedBefore ? [delivery("1", "A")] : [])

@@ -27,3 +27,11 @@ const script = inject("widgetCoverageEnabled") ? createInstrumenter({
 export function evaluateWidgetScript() {
   window.eval(`${script}\n//# sourceURL=${scriptUrl}`)
 }
+
+// The chat iframe is only loaded by the first open, so tests that expect it
+// to navigate must open the panel first.
+export function openWidget(root: ParentNode = document) {
+  const fab = root.querySelector<HTMLElement>(".xagent-widget-fab")
+  if (!fab) throw new Error("widget button not mounted")
+  fab.click()
+}

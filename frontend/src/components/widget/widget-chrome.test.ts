@@ -29,6 +29,9 @@ function iframeEl() {
 }
 
 function fromIframe(type: string) {
+  if (["ready", "reconnect_request", "session_connection_open"].includes(type) && !iframeEl()?.getAttribute("src")) {
+    throw new Error(`iframe sent ${type} before it was loaded`)
+  }
   window.dispatchEvent(new MessageEvent("message", {
     data: { xagent: true, v: 1, type },
     origin: HOST,
@@ -273,13 +276,28 @@ describe("widget chrome", () => {
       return vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
     }
 
-    it("holds the message until the panel is first opened", () => {
-      const postToIframe = runWithInitialMessage()
+    // Opens the panel and waits for the iframe to load; an iframe can only
+    // send requests after that. jsdom gives a navigated iframe a new window,
+    // so the returned spy is on the loaded one.
+    async function openAndLoad() {
+      fabEl()?.click()
+      await vi.waitFor(() => expect(iframeEl()?.getAttribute("src")).toBeTruthy())
+      return vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+    }
 
-      fromIframe("initial_message_request")
-      expect(postToIframe).not.toHaveBeenCalled()
+    it("delivers the message once the panel is opened and the iframe asks for it", async () => {
+      runWithInitialMessage()
+
+      // Nothing is requested from the iframe before the first open.
+      expect(iframeEl()?.getAttribute("src")).toBeNull()
+      expect(fetchMock).not.toHaveBeenCalled()
 
       fabEl()?.click()
+      await vi.waitFor(() => expect(iframeEl()?.getAttribute("src")).toContain("embed_ticket="))
+      // jsdom gives a navigated iframe a new window, so spy on the loaded one.
+      const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+      expect(postToIframe).not.toHaveBeenCalled()
+      fromIframe("initial_message_request")
       expect(postToIframe).toHaveBeenCalledTimes(1)
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("hello agent"), HOST)
     })
@@ -293,11 +311,10 @@ describe("widget chrome", () => {
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("hello agent"), HOST)
     })
 
-    it("answers a repeated request until the iframe acknowledges, then never again", () => {
-      const postToIframe = runWithInitialMessage()
+    it("answers a repeated request until the iframe acknowledges, then never again", async () => {
+      runWithInitialMessage()
+      const postToIframe = await openAndLoad()
       fromIframe("initial_message_request")
-      // The iframe's listener went away (not ready) before the first open.
-      fabEl()?.click()
       expect(postToIframe).toHaveBeenCalledTimes(1)
 
       // Closing and reopening does not repost without a new request.
@@ -329,12 +346,12 @@ describe("widget chrome", () => {
       expect(widgetScript).toContain(`var MAX_INITIAL_MESSAGE_LENGTH = ${MAX_INITIAL_MESSAGE_LENGTH};`)
     })
 
-    it("reads the attribute at delivery, not at load", () => {
-      const postToIframe = runWithInitialMessage("early")
-      fromIframe("initial_message_request")
+    it("reads the attribute at delivery, not at load", async () => {
+      runWithInitialMessage("early")
 
       document.currentScript!.setAttribute("data-initial-message", "late")
-      fabEl()?.click()
+      const postToIframe = await openAndLoad()
+      fromIframe("initial_message_request")
 
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("late"), HOST)
     })
@@ -478,6 +495,7 @@ describe("widget chrome", () => {
       "data-widget-key": "widget-secret",
       "data-prompt-context": '{"product.sku":"SKU-IN-URL-SENTINEL"}',
     })
+    fabEl()?.click()
 
     await vi.waitFor(() => {
       expect(iframeEl()!.src).toContain("embed_ticket=t")

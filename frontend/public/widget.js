@@ -1093,6 +1093,18 @@
     }
   }
 
+  // The chat iframe is created lazily: nothing is loaded until the panel is
+  // first opened, so visitors who never open the chat hold no connection.
+  // Anything that must work while the panel has never been opened (an unread
+  // badge, a greeting bubble, a server push) has to live in this parent
+  // script; loading the iframe earlier is a design change, not a call site.
+  var frameLoadRequested = false;
+  function ensureFrameLoaded() {
+    if (torndown || frameLoadRequested) return;
+    frameLoadRequested = true;
+    mode.load(function () { frameLoadRequested = false; });
+  }
+
   // Every open goes through here (the FAB and XagentWidget.open() alike). The
   // first open on this page view applies data-expanded here, unless an
   // explicit XagentWidget.open({ expanded }) already spent it, and reports the
@@ -1114,6 +1126,7 @@
     fab.innerHTML = minimizeIcon;
     fab.setAttribute('aria-label', 'Minimize chat');
     applyScrollLock();
+    ensureFrameLoaded();
     deliverInitialMessage();
     if (expandedOnFirstOpen) postExpandState();
   }
@@ -1242,9 +1255,9 @@
     return raw;
   }
 
-  // The iframe loads with the page while the panel is still hidden, so the
-  // message waits for the first open: sending on load would start an agent
-  // run for every page view, including visitors who never open the chat.
+  // The iframe loads only on the first open, and the message is delivered once
+  // it asks for it: sending on load would start an agent run for every page
+  // view, including visitors who never open the chat.
   // The value is host-authored: never fill it from URL parameters or other
   // visitor-controlled input, since in Session mode it runs as a signed turn.
   function deliverInitialMessage() {
@@ -1432,15 +1445,29 @@
       return null;
     }
 
+    var attachedIframe = null;
+    var guestId = null;
     return {
       guest: true,
       attach: function (iframe) {
-        // Generate guest_id if not exists
-        var guestId = localStorage.getItem('xagent_guest_id');
-        if (!guestId) {
-          guestId = 'guest_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
-          localStorage.setItem('xagent_guest_id', guestId);
+        // Read at script execution, not on first open: an embedding app may
+        // bind this id to its signed-in person right before loading the script.
+        var stored = localStorage.getItem('xagent_guest_id');
+        if (!stored) {
+          stored = 'guest_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+          localStorage.setItem('xagent_guest_id', stored);
         }
+        guestId = stored;
+        attachedIframe = iframe;
+      },
+      load: function (onFailed) {
+        // Fail closed: without a guest id read at startup there is no
+        // per-visitor identity to load the chat with.
+        if (!attachedIframe || !guestId) {
+          onFailed();
+          return;
+        }
+        var iframe = attachedIframe;
 
         function loadIframe(ticket, agentId) {
           // The widget key is deliberately NOT placed in the iframe URL: the ticket
@@ -1462,11 +1489,19 @@
         // Fetches inside the iframe carry the iframe's own origin instead, so the
         // ticket is how the validated embedding origin reaches the auth call.
         if (widgetKey) {
-          fetch(host + '/api/widget/embed-ticket', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ widget_key: widgetKey })
-          })
+          var request;
+          try {
+            request = fetch(host + '/api/widget/embed-ticket', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ widget_key: widgetKey })
+            });
+          } catch (err) {
+            console.error('Xagent Widget: embed authorization request failed (' + err + ').');
+            onFailed();
+            return;
+          }
+          request
             .then(function (res) {
               if (!res.ok) {
                 // Fail closed: no ticket means auth would fail, and loading the
@@ -1475,7 +1510,7 @@
                 // rate limiting (transient, high traffic), distinct from the
                 // domain-allowlist / stale-snippet causes behind a 403.
                 if (res.status === 429) {
-                  console.error('Xagent Widget: embed authorization rate-limited (HTTP 429), usually transient under high traffic. Reload the page to try again.');
+                  console.error('Xagent Widget: embed authorization rate-limited (HTTP 429), usually transient under high traffic. Close and reopen the chat to try again.');
                 } else {
                   console.error('Xagent Widget: embed authorization failed (HTTP ' + res.status + '). Check that this page is in the agent\'s allowed domains and that the embed snippet is current.');
                 }
@@ -1485,12 +1520,14 @@
             })
             .then(function (data) {
               if (!data || !data.ticket) {
+                onFailed();
                 return;
               }
               loadIframe(data.ticket, data.agent_id);
             })
             .catch(function (err) {
               console.error('Xagent Widget: embed authorization request failed (' + err + ').');
+              onFailed();
             });
         } else {
           // Deprecated data-token channel (dead server-side); loaded without a ticket.
@@ -1568,6 +1605,7 @@
       exchangeRetry: createRetryLineage(),
       reconnectRetry: null,
       detached: false,
+      frameLoadStarted: false,
       observer: null,
       inflight: { exchange: null, reconnect: null },
       recoveryFlight: null,
@@ -1585,7 +1623,6 @@
 
     function attach(iframe) {
       state.iframe = iframe;
-      iframe.src = withTimezone(withVoice(host + '/widget/chat/session'));
       window.addEventListener('message', onMessage);
       window.addEventListener('pageshow', onPageShow);
       window.addEventListener('pagehide', onPageHide);
@@ -1664,6 +1701,20 @@
       if (document.visibilityState === 'visible') state.wake.fire();
     }
 
+    // Called on the first open. The exchange already ran at load (the grant
+    // expires within minutes), so this only navigates the iframe and wakes an
+    // exchange that is waiting out a transport back-off. A recovery counted
+    // before the first open (a bfcache restore re-running the exchange) never
+    // had a connection that could prove stability, so it must not use up the
+    // rapid-recovery budget of the first connection.
+    function load() {
+      if (state.detached || !state.iframe) return;
+      state.frameLoadStarted = true;
+      state.rapidRecoveries = 0;
+      state.iframe.src = withTimezone(withVoice(host + '/widget/chat/session'));
+      state.wake.fire();
+    }
+
     // Capture exactly which operations the browser freezes. A later pageshow
     // may cancel those operations, but must not cancel recovery started by an
     // earlier pageshow for the same navigation.
@@ -1678,8 +1729,9 @@
 
     // Scripts do not re-run on a bfcache restore. Consume each persisted
     // pagehide once, retire only work frozen by that transition, and keep a
-    // still-fresh confirmed session instead of speculatively replaying its
-    // rotate-on-use reconnect credential.
+    // confirmed session instead of speculatively replaying its rotate-on-use
+    // reconnect credential while it is still fresh, or while no iframe has
+    // been loaded yet to use it (the first ready refreshes it then).
     function onPageShow(event) {
       if (!event.persisted) return;
       if (state.detached) return;
@@ -1696,7 +1748,8 @@
       cancelInflightIfCurrent('reconnect', frozenReconnect);
       if (state.recoveryFlight === frozenRecoveryFlight) state.recoveryFlight = null;
       state.recoverableCode = null;
-      if (state.session && !isStale(state.session.session_token_expires_at)) {
+      if (state.session &&
+          (!state.frameLoadStarted || !isStale(state.session.session_token_expires_at))) {
         // A persisted restore reuses the token lineage but starts a new
         // parent/iframe delivery epoch; the pagehide-invalidated ID cannot
         // establish post-restore stability.
@@ -2061,6 +2114,6 @@
       });
     }
 
-    return { attach: attach };
+    return { attach: attach, load: load };
   }
 })();

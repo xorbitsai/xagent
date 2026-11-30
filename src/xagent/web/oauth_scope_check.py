@@ -24,10 +24,15 @@ from typing import Any
 # requested scope (so `repo` + `repo:status` comes back as `repo`)
 # (https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps).
 # The page states only `user` -> `user:email`/`user:follow` outright; the other
-# edges follow the page's scope descriptions (`repo` covers commit and
-# deployment statuses and invitations, `admin:`/`write:`/`read:` families, `user`
-# is read/write on the profile). The map is deliberately wide: a missing edge
-# would reject a full grant, an extra one only skips a rejection.
+# edges follow the page's scope descriptions: `repo` covers commit and
+# deployment statuses and invitations; "The `repo` and `public_repo` scopes
+# grant full access to repositories, including repository hooks"; `repo` "also
+# grants access to manage organization-owned resources including projects,
+# invitations, team memberships and webhooks" and user-owned projects. `repo`
+# does not cover `write:org`/`read:org` (organization membership). The
+# `admin:`/`write:`/`read:` families follow their descriptions. The map is
+# deliberately wide: a missing edge would reject a full grant, an extra one only
+# skips a rejection.
 _GITHUB_CHILD_SCOPES: dict[str, frozenset[str]] = {
     "repo": frozenset(
         {
@@ -36,8 +41,12 @@ _GITHUB_CHILD_SCOPES: dict[str, frozenset[str]] = {
             "public_repo",
             "repo:invite",
             "security_events",
+            "admin:repo_hook",
+            "admin:org_hook",
+            "project",
         }
     ),
+    "public_repo": frozenset({"admin:repo_hook"}),
     "admin:org": frozenset({"write:org"}),
     "write:org": frozenset({"read:org"}),
     "admin:repo_hook": frozenset({"write:repo_hook"}),

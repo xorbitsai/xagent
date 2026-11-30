@@ -52,6 +52,12 @@ def test_github_missing_required_scopes(token_scope, missing):
         ("repo", "public_repo"),
         ("repo", "repo:invite"),
         ("repo", "security_events"),
+        ("repo", "admin:repo_hook"),
+        ("repo", "read:repo_hook"),  # transitive
+        ("repo", "admin:org_hook"),
+        ("repo", "project"),
+        ("repo", "read:project"),  # transitive
+        ("public_repo", "admin:repo_hook"),
         ("admin:org", "write:org"),
         ("admin:org", "read:org"),  # transitive
         ("write:org", "read:org"),
@@ -74,6 +80,9 @@ def test_github_child_scope_does_not_cover_parent():
     assert missing_required_scopes("github", ["repo"], "repo:status,public_repo") == [
         "repo"
     ]
+    assert missing_required_scopes("github", ["repo"], "read:user") == ["repo"]
+    # `repo` does not cover organization membership.
+    assert missing_required_scopes("github", ["read:org"], "repo") == ["read:org"]
 
 
 def test_providers_without_a_verified_scope_format_are_not_checked():
@@ -97,7 +106,7 @@ def db_session(tmp_path):
             name="GitHub",
             transport="oauth",
             provider_name="github",
-            oauth_scopes=["repo", "repo:status", "user:email"],
+            oauth_scopes=["repo", "repo:status", "admin:repo_hook", "user:email"],
         )
     )
     db.commit()

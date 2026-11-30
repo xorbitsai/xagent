@@ -30,9 +30,9 @@ from ..github_provisioning import (
     GithubProvisioningError,
     async_provisioning_lock,
     create_hook,
+    delete_hooks_for_callback,
     lock_trigger_row,
     release_non_row_locked_transaction,
-    delete_hook,
     ensure_fresh_token,
     join_binding,
     resolve_github_account,
@@ -393,13 +393,26 @@ class GithubProvider:
                         secret=secret,
                         events=events,
                     )
+                # The row may have changed during the HTTP call (SQLite has no
+                # row lock). Persist the binding only if it still targets this
+                # repository; otherwise a concurrent update/delete owns the
+                # row, and its teardown removes this hook by callback URL.
+                latest = lock_trigger_row(db, trigger_id)
+                if latest is None or (
+                    str(self.validate_config(_stored_config(latest)).repository).lower()
+                    != repository.lower()
+                ):
+                    db.rollback()
+                    return RegistrationResult(status=TriggerProvisioningStatus.PENDING)
                 binding = join_binding(repository.lower(), hook.hook_id)
-                setattr(fresh, "resource_id", binding)
+                setattr(latest, "resource_id", binding)
                 setattr(
-                    fresh, "provisioning_status", TriggerProvisioningStatus.ACTIVE.value
+                    latest,
+                    "provisioning_status",
+                    TriggerProvisioningStatus.ACTIVE.value,
                 )
-                setattr(fresh, "provisioning_error", None)
-                db.add(fresh)
+                setattr(latest, "provisioning_error", None)
+                db.add(latest)
                 db.commit()
                 return RegistrationResult(
                     status=TriggerProvisioningStatus.ACTIVE, resource_id=binding
@@ -427,22 +440,24 @@ class GithubProvider:
         *,
         resource_id: str | None = None,
     ) -> None:
-        repository, hook_id = split_binding(resource_id)
-        if repository is None or hook_id is None:
-            return  # never provisioned; nothing exists on GitHub
+        repository, _ = split_binding(resource_id)
+        if repository is None:
+            return
         # Read before any commit: the trigger row may already be deleted.
         user_id = int(trigger.user_id)
         trigger_id = int(trigger.id)
-        raw_account_id = (
-            config.get("oauth_account_id") if isinstance(config, dict) else None
-        )
+        callback_id = str(trigger.callback_id or "")
+        if not callback_id:
+            return  # never had a callback URL, so no hook can point at it
+        try:
+            account_id = self.validate_config(
+                config if isinstance(config, dict) else {}
+            ).oauth_account_id
+        except TriggerConfigError:
+            account_id = None
         try:
             account = resolve_github_account(
-                db,
-                user_id=user_id,
-                oauth_account_id=raw_account_id
-                if isinstance(raw_account_id, int)
-                else None,
+                db, user_id=user_id, oauth_account_id=account_id
             )
             # Refresh commits, so it runs before the row lock is taken.
             token = await ensure_fresh_token(db, account)
@@ -452,21 +467,26 @@ class GithubProvider:
                     if (
                         current is not None
                         and bool(current.enabled)
-                        and str(current.resource_id or "").lower()
-                        == str(resource_id).lower()
+                        and split_binding(
+                            str(current.resource_id) if current.resource_id else None
+                        )[0]
+                        == repository
                     ):
-                        # A concurrent re-enable already re-asserted this very
-                        # hook; deleting it now would silence a live trigger.
+                        # An enabled trigger still owns this repository's hook
+                        # (a concurrent re-enable or an unchanged binding);
+                        # registration keeps it in sync, so do not delete it.
                         return
                     release_non_row_locked_transaction(db)
-                    await asyncio.to_thread(delete_hook, token, repository, hook_id)
+                    await asyncio.to_thread(
+                        delete_hooks_for_callback, token, repository, callback_id
+                    )
                 finally:
                     db.rollback()  # end the transaction holding the row lock
         except GithubProvisioningError as exc:
             # Raised so trigger CRUD logs the leak; the row is already gone or
             # re-bound, so there is nothing to roll back here.
             raise RuntimeError(
-                f"Could not delete GitHub webhook {hook_id} on {repository}: {exc}"
+                f"Could not delete the GitHub webhook on {repository}: {exc}"
             ) from exc
 
     async def parse_events(

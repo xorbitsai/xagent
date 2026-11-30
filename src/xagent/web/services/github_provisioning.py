@@ -13,7 +13,7 @@ import contextlib
 import logging
 import threading
 import weakref
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -232,6 +232,58 @@ def update_hook(
     return GithubHook(hook_id=hook_id)
 
 
+def callback_path(callback_id: str) -> str:
+    """URL path GitHub delivers a trigger's events to (immutable per trigger)."""
+    return f"/api/triggers/callback/github/{callback_id}"
+
+
+def _hook_urls_callback(hook: Any, callback_id: str) -> bool:
+    config = hook.get("config") if isinstance(hook, dict) else None
+    url = config.get("url") if isinstance(config, dict) else None
+    return isinstance(url, str) and url.split("?", 1)[0].rstrip("/").endswith(
+        callback_path(callback_id)
+    )
+
+
+_HOOK_PAGE_SIZE = 100
+_HOOK_MAX_PAGES = 10
+
+
+def delete_hooks_for_callback(token: str, repository: str, callback_id: str) -> int:
+    """Delete every hook of ``repository`` that delivers to this trigger.
+
+    Teardown is keyed on the trigger's immutable ``callback_id`` instead of a
+    recorded hook id, so a stale or hook-less binding snapshot (a concurrent
+    first registration, a repository move) can never leave an orphan hook.
+    Returns the number of hooks deleted (blocking HTTP).
+    """
+    deleted = 0
+    for page in range(1, _HOOK_MAX_PAGES + 1):
+        try:
+            response = requests.get(
+                f"{GITHUB_API_ROOT}/repos/{repository}/hooks",
+                headers=_headers(token),
+                params={"per_page": _HOOK_PAGE_SIZE, "page": page},
+                timeout=GITHUB_REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            raise GithubProvisioningError(
+                f"GitHub is unreachable ({type(exc).__name__})"
+            ) from exc
+        if int(response.status_code) != 200:
+            _raise_for(response, repository, "list the webhooks")
+        hooks = response.json()
+        if not isinstance(hooks, list):
+            break
+        for hook in hooks:
+            if _hook_urls_callback(hook, callback_id):
+                delete_hook(token, repository, int(hook["id"]))
+                deleted += 1
+        if len(hooks) < _HOOK_PAGE_SIZE:
+            break
+    return deleted
+
+
 def delete_hook(token: str, repository: str, hook_id: int) -> None:
     """Delete the hook; an already-missing hook is success."""
     try:
@@ -271,17 +323,6 @@ def _lock_for(trigger_id: int) -> threading.Lock:
             lock = threading.Lock()
             _locks[trigger_id] = lock
         return lock
-
-
-@contextlib.contextmanager
-def provisioning_lock(trigger_id: int) -> Iterator[None]:
-    lock = _lock_for(trigger_id)
-    if not lock.acquire(True, _LOCK_TIMEOUT_SECONDS):
-        raise GithubProvisioningError(BUSY_ERROR)
-    try:
-        yield
-    finally:
-        lock.release()
 
 
 @contextlib.asynccontextmanager

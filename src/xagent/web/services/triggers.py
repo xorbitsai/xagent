@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-import contextlib
 import hashlib
 import json
 import logging
@@ -11,7 +10,7 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
-from typing import Any, ContextManager
+from typing import Any
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -816,6 +815,32 @@ def _unregister_trigger_binding(
     )
 
 
+def collect_github_trigger_teardowns_for_agent(
+    db: Session, agent_id: int
+) -> list[tuple[AgentTrigger, str, dict[str, Any], str | None]]:
+    """Snapshot an agent's GitHub triggers before the agent's cascade delete.
+
+    GitHub teardown is keyed on each trigger's immutable callback id and its
+    repository, so the snapshot cannot go stale under a concurrent first
+    registration. Triggers are expunged so the tuples stay readable from the
+    worker threads of :func:`unregister_deleted_trigger_bindings`.
+    """
+    teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]] = []
+    for trigger in (
+        db.query(AgentTrigger)
+        .filter(
+            AgentTrigger.agent_id == agent_id,
+            AgentTrigger.type == TriggerType.GITHUB.value,
+        )
+        .all()
+    ):
+        config = dict(trigger.config or {})
+        resource_id = str(trigger.resource_id) if trigger.resource_id else None
+        db.expunge(trigger)
+        teardowns.append((trigger, str(trigger.type), config, resource_id))
+    return teardowns
+
+
 def unregister_deleted_trigger_bindings(
     teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]],
 ) -> None:
@@ -1352,30 +1377,13 @@ def delete_workforce_trigger(
     _delete_trigger(db, trigger)
 
 
-def _lifecycle_guard(trigger: AgentTrigger) -> ContextManager[None]:
-    """Serialize deletion with the provider's per-trigger provisioning."""
-    if str(trigger.type) == TriggerType.GITHUB.value:
-        from .github_provisioning import provisioning_lock
-
-        return provisioning_lock(int(trigger.id))
-    return contextlib.nullcontext()
-
-
 def _delete_trigger(db: Session, trigger: AgentTrigger) -> None:
     trigger_type = str(trigger.type)
     trigger_id = trigger.id
-    with _lifecycle_guard(trigger):
-        # Under the guard a concurrent first registration has finished, so the
-        # binding snapshot below includes any hook it created.
-        if trigger_type == TriggerType.GITHUB.value:
-            from .github_provisioning import lock_trigger_row
-
-            if lock_trigger_row(db, int(trigger_id)) is None:
-                return  # already deleted by a concurrent request
-        binding_config = dict(trigger.config or {})
-        binding_resource_id = str(trigger.resource_id) if trigger.resource_id else None
-        db.delete(trigger)
-        db.commit()
+    binding_config = dict(trigger.config or {})
+    binding_resource_id = str(trigger.resource_id) if trigger.resource_id else None
+    db.delete(trigger)
+    db.commit()
     try:
         _unregister_trigger_binding(
             db,

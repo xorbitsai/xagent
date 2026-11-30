@@ -51,6 +51,8 @@ class FakeGithub:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.fail_status: int | None = None
         self.delete_status = 204
+        self.tokens: list[str] = []
+        self.hook_repos: dict[int, str] = {}
         self.patch_gate: Any = None  # called with the body before PATCH applies
         self.post_gate: Any = None  # called before a hook is created
         self.delete_gate: Any = None  # called before a DELETE applies
@@ -62,15 +64,31 @@ class FakeGithub:
     def _response(self, status: int, body: dict[str, Any] | None = None):
         return SimpleNamespace(status_code=status, json=lambda: body or {})
 
+    def get(self, url, headers=None, params=None, timeout=None):
+        self.calls.append(("GET", url, dict(params or {})))
+        self.tokens.append(headers["Authorization"])
+        repo = url.split("/repos/", 1)[1].split("/hooks")[0].lower()
+        listed = [
+            {"id": hook_id, "config": {"url": body["config"]["url"]}}
+            for hook_id, body in sorted(self.hooks.items())
+            if self.hook_repos.get(hook_id, repo) == repo
+        ]
+        per_page = int(params["per_page"])
+        start = (int(params["page"]) - 1) * per_page
+        return self._response(200, listed[start : start + per_page])
+
     def post(self, url, headers=None, json=None, timeout=None):
         self.calls.append(("POST", url, json or {}))
-        assert headers["Authorization"] == "Bearer gho_test"
+        self.tokens.append(headers["Authorization"])
         if self.fail_status:
             return self._response(self.fail_status, {"message": "nope"})
         if self.post_gate is not None:
             self.post_gate()
         self._next_id += 1
         self.hooks[self._next_id] = json
+        self.hook_repos[self._next_id] = (
+            url.split("/repos/", 1)[1].split("/hooks")[0].lower()
+        )
         return self._response(201, {"id": self._next_id})
 
     def patch(self, url, headers=None, json=None, timeout=None):
@@ -86,6 +104,7 @@ class FakeGithub:
 
     def delete(self, url, headers=None, timeout=None):
         self.calls.append(("DELETE", url, {}))
+        self.tokens.append(headers["Authorization"])
         if self.delete_gate is not None:
             self.delete_gate()
         if self.delete_status >= 400:
@@ -157,12 +176,19 @@ def owner(db_session):
     return user, agent
 
 
-def _connect_github(db, user, *, token_type: str | None = None):
+def _connect_github(
+    db,
+    user,
+    *,
+    token_type: str | None = None,
+    token: str = "gho_test",
+    provider_user_id: str = "42",
+):
     account = UserOAuth(
         user_id=user.id,
         provider="github",
-        access_token="gho_test",
-        provider_user_id="42",
+        access_token=token,
+        provider_user_id=provider_user_id,
         token_type=token_type,
     )
     db.add(account)
@@ -453,8 +479,10 @@ def test_changing_repository_moves_the_hook(db_session, owner, github):
         updates={"config": {"repository": "Acme/Gadgets"}},
     )
 
-    assert github.methods() == ["POST", "DELETE", "POST"]
-    assert github.calls[1][1].endswith("/repos/acme/widgets/hooks/1001")
+    assert github.methods() == ["POST", "GET", "DELETE", "POST"]
+    assert github.calls[2][1].endswith("/repos/Acme/Widgets/hooks/1001") or (
+        github.calls[2][1].endswith("/repos/acme/widgets/hooks/1001")
+    )
     assert trigger.resource_id == "acme/gadgets#1002"
 
 
@@ -838,3 +866,128 @@ def test_register_skips_remote_write_for_a_trigger_disabled_meanwhile(
 
     assert result.status == TriggerProvisioningStatus.PENDING
     assert len(github.calls) == calls_before
+
+
+def test_teardown_lists_every_page_and_matches_only_this_trigger(
+    db_session, owner, github
+):
+    user, agent = owner
+    _connect_github(db_session, user)
+    mine = _create(db_session, user, agent)
+    other = _create(db_session, user, agent)
+    assert len(github.hooks) == 2
+
+    with patch("xagent.web.services.github_provisioning._HOOK_PAGE_SIZE", 1):
+        delete_agent_trigger(
+            db_session, user_id=user.id, agent_id=agent.id, trigger_id=mine.id
+        )
+
+    pages = [c[2]["page"] for c in github.calls if c[0] == "GET"]
+    assert pages == [1, 2]
+    assert len(github.hooks) == 1
+    remaining = next(iter(github.hooks.values()))["config"]["url"]
+    assert remaining.endswith(str(other.callback_id))
+
+
+def test_teardown_with_a_hookless_snapshot_still_removes_the_hook(
+    db_session, owner, github
+):
+    """The workforce hard-delete shape: a snapshot taken before registration."""
+    from xagent.web.services.triggers import unregister_deleted_trigger_bindings
+
+    user, agent = owner
+    _connect_github(db_session, user)
+    trigger = _create(db_session, user, agent)
+    stale = (trigger, "github", dict(trigger.config), "acme/widgets")  # no hook id
+    db_session.expunge(trigger)
+    row = db_session.get(AgentTrigger, trigger.id)
+    db_session.delete(row)
+    db_session.commit()
+
+    unregister_deleted_trigger_bindings([stale])
+
+    assert github.hooks == {}
+
+
+def test_repository_move_racing_first_registration_removes_the_old_hook(
+    db_session, owner, github
+):
+    user, agent = owner
+    _connect_github(db_session, user)
+    disabled = create_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_type="github",
+        enabled=False,
+        config={"repository": "Acme/Widgets"},
+    )[0]
+    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gate():
+        entered.set()
+        assert release.wait(20)
+
+    github.post_gate = _gate
+    enable = _in_thread(
+        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
+    )
+    assert entered.wait(20)
+    github.post_gate = None
+    move = _in_thread(
+        lambda: _update_in_new_session(
+            user_id,
+            agent_id,
+            trigger_id,
+            {"config": {"repository": "Acme/Gadgets"}},
+        )
+    )
+    time.sleep(1)
+    release.set()
+    enable()
+    move()
+
+    assert sorted(github.hook_repos[h] for h in github.hooks) == ["acme/gadgets"]
+
+
+def test_deleting_an_agent_removes_its_github_hooks(db_session, owner, github):
+    from xagent.web.services.agent_management import AgentManagementService
+
+    user, agent = owner
+    _connect_github(db_session, user)
+    _create(db_session, user, agent)
+    assert len(github.hooks) == 1
+
+    result = AgentManagementService(db_session).delete_agent(
+        actor=user, agent_id=agent.id
+    )
+
+    assert result is not None
+    assert github.hooks == {}
+
+
+def test_string_account_id_selects_that_account_for_teardown(db_session, owner, github):
+    user, agent = owner
+    selected = _connect_github(
+        db_session, user, token="gho_selected", provider_user_id="1"
+    )
+    _connect_github(db_session, user, token="gho_latest", provider_user_id="2")
+    trigger = create_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_type="github",
+        config={"repository": "Acme/Widgets", "oauth_account_id": str(selected.id)},
+    )[0]
+    assert set(github.tokens) == {"Bearer gho_selected"}
+    github.tokens.clear()
+
+    delete_agent_trigger(
+        db_session, user_id=user.id, agent_id=agent.id, trigger_id=trigger.id
+    )
+
+    assert github.hooks == {}
+    assert set(github.tokens) == {"Bearer gho_selected"}

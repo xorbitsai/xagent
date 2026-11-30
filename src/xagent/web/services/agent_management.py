@@ -48,6 +48,10 @@ from ..services.agent_store import (
     invalidate_agent_cache,
 )
 from .agent_team_scope import get_agent_team_scope
+from .triggers import (
+    collect_github_trigger_teardowns_for_agent,
+    unregister_deleted_trigger_bindings,
+)
 from .api_keys import (
     AgentApiKeyService,
     AgentKeyMetadata,
@@ -733,6 +737,11 @@ class AgentManagementService:
         logo_url = cast("str | None", agent.logo_url)
         agent_owner_user_id = int(agent.user_id)
         agent_team_id = cast("int | None", agent.team_id)
+        # The agent's triggers cascade away with it; snapshot the ones that own
+        # external resources first so their teardown can run after the commit.
+        trigger_teardowns = collect_github_trigger_teardowns_for_agent(
+            self.db, agent_id
+        )
         try:
             self.store.stage_delete_agent(agent)
             self.db.commit()
@@ -745,6 +754,16 @@ class AgentManagementService:
         except Exception:
             self.db.rollback()
             raise
+
+        if trigger_teardowns:
+            try:
+                unregister_deleted_trigger_bindings(trigger_teardowns)
+            except Exception:
+                # The delete is committed; teardown failures must not fail it.
+                logger.exception(
+                    "Failed to tear down trigger bindings of deleted agent %s",
+                    agent_id,
+                )
 
         try:
             invalidate_agent_cache(

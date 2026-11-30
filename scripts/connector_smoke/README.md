@@ -39,12 +39,25 @@ its visible catalog apps (a registry app when there is one):
 
 1. `POST /api/auth/{provider}/login` starts the launch. Its
    `provider_callback_origin` (or `callback_origin` on an older deployment)
-   must equal the environment's provider-facing origin. An unset
-   `<PROVIDER>_REDIRECT_URI` falls back to `http://localhost:8000`, so it fails
-   here.
+   must be the expected provider-facing origin (`--callback-origin`, else the
+   base URL's), or an alias that `--callback-origin-map` maps back to it. An
+   alias passes only when the start's `callback_origin`, the completion
+   origin, is the expected origin. An unset `<PROVIDER>_REDIRECT_URI` falls
+   back to `http://localhost:8000`, so it fails here.
 2. `GET` on the returned launch path redeems it, without following the
    redirect. The provider `Location` must carry a non-empty `client_id` and a
-   `redirect_uri` of `<origin>/api/auth/{provider}/callback`.
+   `redirect_uri` of `<origin>/api/auth/{provider}/callback`. That origin is
+   the one its own start reported when it is accepted, otherwise the expected
+   origin: the start and the redeem must agree, and both must be accepted.
+
+`--callback-origin-map`/`XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN_MAP` takes the
+deployment's own `XAGENT_OAUTH_CALLBACK_ORIGIN_MAP`, an object of callback
+alias origin to the origin it completes on. Only entries whose completion
+origin equals the expected origin add an accepted alias; entries pointing
+elsewhere are ignored. Unset or empty accepts only the expected origin. A
+region that turns on the alias entry (`XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`)
+starts the authorization on the alias and completes on the alias itself,
+which L1 does not model yet; it needs a separate adaptation.
 
 With `--completion-origin`, each launch additionally gets an
 `oauth:<provider>:completion` check (and `oauth:<provider>:composio:completion`
@@ -62,9 +75,10 @@ check: its launch redeem must redirect to the shared Composio callback path
 with a `state`, on the provider-facing callback origin its own launch start
 reports, which may be another host than the deployment's. When
 `--callback-origin`/`XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN` is explicit, the
-redeem and begin must use that origin instead, so two stale self-reports cannot
-both pass. A Composio-only provider (every app's web connect on Composio, with
-the Composio settings present) gets only that check.
+redeem and begin must use that origin instead, or the alias its start reports
+when the map accepts it, so two stale self-reports cannot both pass. A
+Composio-only provider (every app's web connect on Composio, with the
+Composio settings present) gets only that check.
 Every start is redeemed before the next one, so a launch ticket never expires
 mid-run.
 
@@ -156,6 +170,7 @@ PYTHONPATH=src:scripts python -m connector_smoke l1 \
 | `--base-url` | `XAGENT_CONNECTOR_SMOKE_BASE_URL` | Deployment base URL. Required. |
 | (none) | `XAGENT_CONNECTOR_SMOKE_LOGIN`, `XAGENT_CONNECTOR_SMOKE_PASSWORD` | Monitor account. Accepted only from the environment. |
 | `--callback-origin` | `XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN` | Origin every provider-facing OAuth callback must use. Defaults to the base URL's origin. |
+| `--callback-origin-map` | `XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN_MAP` | JSON object of callback alias origin to the origin it completes on, the deployment's `XAGENT_OAUTH_CALLBACK_ORIGIN_MAP`. Aliases that map back to the expected origin are accepted; others are ignored. Unset means none. |
 | `--completion-origin` | `XAGENT_CONNECTOR_SMOKE_COMPLETION_ORIGIN` | Optional origin the OAuth popup must finish on, for checking the frontend completion message. Unset skips the completion check. |
 | `--exclude` | `XAGENT_CONNECTOR_SMOKE_EXCLUDE` | Registry apps this deployment hides. Each one must be shown by the registry by default. |
 | `--include` | `XAGENT_CONNECTOR_SMOKE_INCLUDE` | Apps this deployment shows beyond the registry default. |

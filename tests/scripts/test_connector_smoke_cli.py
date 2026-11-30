@@ -23,6 +23,7 @@ if _SCRIPTS_DIR not in sys.path:
 cli = importlib.import_module("connector_smoke.cli")
 
 BASE = "https://cloud.example.com"
+CALLBACK_ALIAS = "https://cloud.tobybot.ai"
 ACCESS_TOKEN = "access-token-SECRET"
 STATE = "state-jwt-SECRET"
 
@@ -66,6 +67,11 @@ class FakeDeployment:
         self.callback_origin = BASE
         self.shared_callback_origin = "https://global.example.net"
         self.provider_callback_origin: str | None = None
+        # Per-provider overrides, so one run can mix base and alias providers.
+        self.provider_callback_origins: dict[str, str] = {}
+        self.completion_origins: dict[str, str] = {}
+        self.redeem_origins: dict[str, str] = {}
+        self.composio_begin_origin: str | None = None
         self.composio_apps: set[str] = set()
         self.requests: list[httpx.Request] = []
         self.launch_bodies: dict[str, dict[str, Any]] = {}
@@ -103,18 +109,23 @@ class FakeDeployment:
         body = json.loads(request.content)
         self.launch_bodies[provider] = body
         ticket = f"ticket-{provider}-SECRET"
-        origin = (
-            self.shared_callback_origin
-            if body.get("app_id") in self.composio_apps
-            else self.callback_origin
-        )
+        if body.get("app_id") in self.composio_apps:
+            callback_origin = self.shared_callback_origin
+            provider_origin = self.provider_callback_origin
+        else:
+            callback_origin = self.completion_origins.get(
+                provider, self.callback_origin
+            )
+            provider_origin = self.provider_callback_origins.get(
+                provider, self.provider_callback_origin
+            )
         payload = {
             "authorization_url": f"/api/auth/{provider}/login?"
             + urlencode({"ticket": ticket}),
-            "callback_origin": origin,
+            "callback_origin": callback_origin,
         }
-        if self.provider_callback_origin is not None:
-            payload["provider_callback_origin"] = self.provider_callback_origin
+        if provider_origin is not None:
+            payload["provider_callback_origin"] = provider_origin
         return httpx.Response(200, json=payload)
 
     def _redeem(self, provider: str, request: httpx.Request) -> httpx.Response:
@@ -124,12 +135,10 @@ class FakeDeployment:
         app_id = self.launch_bodies.get(provider, {}).get("app_id")
         if app_id in self.composio_apps:
             query = urlencode({"state": STATE})
+            begin_origin = self.composio_begin_origin or self.shared_callback_origin
             return httpx.Response(
                 307,
-                headers={
-                    "location": f"{self.shared_callback_origin}"
-                    f"/api/auth/meta/callback?{query}"
-                },
+                headers={"location": f"{begin_origin}/api/auth/meta/callback?{query}"},
             )
         client_id = self.client_ids.get(provider, "")
         if not client_id:
@@ -139,14 +148,17 @@ class FakeDeployment:
                 html="<h1>Error: OAuth provider not configured</h1>"
                 f"<p>Missing {env_name} for provider {provider}.</p>",
             )
+        redirect_origin = (
+            self.redeem_origins.get(provider)
+            or self.provider_callback_origins.get(provider)
+            or self.provider_callback_origin
+            or self.callback_origin
+        )
         query = urlencode(
             {
                 "response_type": "code",
                 "client_id": client_id,
-                "redirect_uri": (
-                    f"{self.provider_callback_origin or self.callback_origin}"
-                    f"/api/auth/{provider}/callback"
-                ),
+                "redirect_uri": (f"{redirect_origin}/api/auth/{provider}/callback"),
                 "state": STATE,
             }
         )
@@ -243,6 +255,166 @@ def test_a_completion_origin_mismatch_fails_that_check() -> None:
         "oauth:slack:completion",
         "oauth:google:completion",
     }
+
+
+# --- callback origin aliases (from the deployment's callback map) --------------
+
+
+def test_a_callback_alias_mapped_to_the_expected_origin_passes() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+    )
+
+    assert code == 0, lines
+    assert _failures(lines) == []
+    assert "PASS oauth:google:callback" in lines
+    assert "PASS oauth:google:authorize" in lines
+
+
+def test_the_callback_origin_map_environment_variable_is_read() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        env={
+            "XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN_MAP": json.dumps(
+                {CALLBACK_ALIAS: BASE}
+            )
+        },
+    )
+
+    assert code == 0, lines
+    assert _failures(lines) == []
+    assert lines[-1] == "7 checks, 0 failed"
+
+
+def test_an_alias_whose_completion_origin_stays_on_the_alias_fails() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+    fake.completion_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+    )
+
+    assert code == 1
+    assert _failures(lines) == [
+        "FAIL oauth:google:callback: callback origin https://cloud.tobybot.ai "
+        "is an alias of https://cloud.example.com, but the completion origin "
+        "is https://cloud.tobybot.ai"
+    ]
+
+
+def test_without_a_map_an_alias_is_still_rejected_word_for_word() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(fake)
+
+    assert code == 1
+    assert (
+        "FAIL oauth:google:callback: callback origin is https://cloud.tobybot.ai, "
+        "expected https://cloud.example.com"
+    ) in lines
+
+
+def test_a_map_value_pointing_elsewhere_does_not_accept_the_alias() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+    fake.completion_origins["google"] = "https://other.example.net"
+    mapping = {CALLBACK_ALIAS: "https://other.example.net"}
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps(mapping),
+    )
+
+    assert code == 1
+    assert _failed_checks(lines) == {
+        "oauth:google:callback",
+        "oauth:google:authorize",
+    }
+    assert (
+        "FAIL oauth:google:callback: callback origin is https://cloud.tobybot.ai, "
+        "expected https://cloud.example.com"
+    ) in lines
+    assert not [line for line in lines if "or its alias" in line]
+
+
+def test_a_base_start_with_an_alias_redeem_fails_authorize() -> None:
+    fake = FakeDeployment()
+    fake.redeem_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+    )
+
+    assert code == 1
+    assert _failures(lines) == [
+        "FAIL oauth:google:authorize: redirect_uri is on "
+        "https://cloud.tobybot.ai, expected https://cloud.example.com"
+    ]
+
+
+def test_an_alias_start_with_a_base_redeem_fails_authorize() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+    fake.redeem_origins["google"] = BASE
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+    )
+
+    assert code == 1
+    assert _failures(lines) == [
+        "FAIL oauth:google:authorize: redirect_uri is on "
+        "https://cloud.example.com, expected https://cloud.tobybot.ai"
+    ]
+
+
+def test_providers_on_the_base_and_on_an_alias_pass_in_one_run() -> None:
+    # The live stage SG/AU shape: only some providers moved to the alias.
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+    )
+
+    assert code == 0, lines
+    assert _failures(lines) == []
+    assert "PASS oauth:slack:callback" in lines
+    assert "PASS oauth:google:callback" in lines
+    assert "PASS oauth:slack:authorize" in lines
+    assert "PASS oauth:google:authorize" in lines
+
+
+def test_an_empty_callback_origin_map_is_the_same_as_none() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(fake, "--callback-origin-map", "")
+
+    assert code == 1
+    assert (
+        "FAIL oauth:google:callback: callback origin is https://cloud.tobybot.ai, "
+        "expected https://cloud.example.com"
+    ) in lines
 
 
 def test_unset_client_id_fails_only_that_provider() -> None:
@@ -401,6 +573,66 @@ def test_a_composio_redeem_on_another_origin_than_its_start_fails() -> None:
         "FAIL oauth:salesforce:composio: callback origin is "
         "https://elsewhere.example.net, expected https://global.example.net"
     ]
+
+
+def test_an_explicit_origin_accepts_a_composio_alias_mapped_back() -> None:
+    fake = _composio_deployment()
+    fake.shared_callback_origin = BASE
+    fake.provider_callback_origin = CALLBACK_ALIAS
+    fake.composio_begin_origin = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin",
+        BASE,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+        registry_rows=COMPOSIO_REGISTRY_ROWS,
+    )
+
+    assert code == 0, lines
+    assert "PASS oauth:salesforce:callback" in lines
+    assert "PASS oauth:salesforce:composio" in lines
+
+
+def test_an_explicit_origin_composio_alias_must_match_its_redeem() -> None:
+    fake = _composio_deployment()
+    fake.shared_callback_origin = BASE
+    fake.provider_callback_origin = CALLBACK_ALIAS
+    fake.composio_begin_origin = "https://elsewhere.example.net"
+
+    code, lines = _run(
+        fake,
+        "--callback-origin",
+        BASE,
+        "--callback-origin-map",
+        json.dumps({CALLBACK_ALIAS: BASE}),
+        registry_rows=COMPOSIO_REGISTRY_ROWS,
+    )
+
+    assert code == 1
+    assert _failures(lines) == [
+        "FAIL oauth:salesforce:composio: callback origin is "
+        "https://elsewhere.example.net, expected https://cloud.tobybot.ai"
+    ]
+
+
+def test_a_callback_map_alone_leaves_composio_reporting_for_itself() -> None:
+    fake = _composio_deployment()
+
+    code, lines = _run(
+        fake,
+        env={
+            "XAGENT_CONNECTOR_SMOKE_CALLBACK_ORIGIN_MAP": json.dumps(
+                {CALLBACK_ALIAS: BASE}
+            )
+        },
+        registry_rows=COMPOSIO_REGISTRY_ROWS,
+    )
+
+    assert code == 0, lines
+    assert "PASS oauth:salesforce:composio" in lines
+    assert not [line for line in lines if "oauth:salesforce:callback" in line]
 
 
 def test_an_explicit_new_origin_rejects_stale_composio_report_and_begin() -> None:
@@ -677,5 +909,23 @@ def test_bad_configuration_is_a_usage_error(
 ) -> None:
     with pytest.raises(SystemExit) as exc:
         _run(FakeDeployment(), *args, env=env)
+
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not json",
+        "[]",
+        json.dumps("https://cloud.tobybot.ai"),
+        json.dumps({"not-an-origin": BASE}),
+        json.dumps({CALLBACK_ALIAS: "/relative"}),
+        json.dumps({CALLBACK_ALIAS: None}),
+    ],
+)
+def test_an_unusable_callback_origin_map_is_a_usage_error(value: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run(FakeDeployment(), "--callback-origin-map", value)
 
     assert exc.value.code == 2

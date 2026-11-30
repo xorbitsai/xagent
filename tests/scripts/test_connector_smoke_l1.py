@@ -385,6 +385,114 @@ def test_callback_check_fails_when_the_launch_start_is_refused() -> None:
     assert "Unsupported provider" in result.reason
 
 
+# --- callback origin aliases (from the deployment's callback map) --------------
+
+ALIAS = "https://cloud.tobybot.ai"
+
+
+def test_callback_origin_on_an_accepted_alias_completing_on_the_expected_origin() -> (
+    None
+):
+    result = l1.check_callback_origin(
+        "google",
+        status_code=200,
+        payload={
+            "callback_origin": "https://cloud.example.com",
+            "provider_callback_origin": ALIAS,
+        },
+        expected_origin="https://cloud.example.com",
+        accepted_origins={ALIAS},
+    )
+
+    assert result.ok, result.reason
+
+
+def test_callback_origin_on_an_accepted_alias_completing_elsewhere_fails() -> None:
+    result = l1.check_callback_origin(
+        "google",
+        status_code=200,
+        payload={
+            "callback_origin": ALIAS,
+            "provider_callback_origin": ALIAS,
+        },
+        expected_origin="https://cloud.example.com",
+        accepted_origins={ALIAS},
+    )
+
+    assert not result.ok
+    assert result.reason == (
+        "callback origin https://cloud.tobybot.ai is an alias of "
+        "https://cloud.example.com, but the completion origin is "
+        "https://cloud.tobybot.ai"
+    )
+
+
+def test_callback_origin_outside_the_accepted_set_names_the_alias() -> None:
+    result = l1.check_callback_origin(
+        "google",
+        status_code=200,
+        payload={"callback_origin": "https://elsewhere.example.net"},
+        expected_origin="https://cloud.example.com",
+        accepted_origins={ALIAS},
+    )
+
+    assert not result.ok
+    assert result.reason == (
+        "callback origin is https://elsewhere.example.net, expected "
+        "https://cloud.example.com or its alias https://cloud.tobybot.ai"
+    )
+
+
+def test_callback_origin_without_an_alias_keeps_the_old_message() -> None:
+    result = l1.check_callback_origin(
+        "google",
+        status_code=200,
+        payload={"callback_origin": "https://elsewhere.example.net"},
+        expected_origin="https://cloud.example.com",
+    )
+
+    assert not result.ok
+    assert result.reason == (
+        "callback origin is https://elsewhere.example.net, expected "
+        "https://cloud.example.com"
+    )
+
+
+def test_launch_provider_origin_prefers_an_accepted_start_report() -> None:
+    payload = {
+        "callback_origin": "https://cloud.example.com",
+        "provider_callback_origin": ALIAS,
+    }
+
+    assert (
+        l1.launch_provider_origin(
+            payload,
+            expected_origin="https://cloud.example.com",
+            accepted_origins={ALIAS},
+        )
+        == ALIAS
+    )
+
+
+def test_launch_provider_origin_falls_back_to_the_expected_origin() -> None:
+    payload = {"provider_callback_origin": "https://elsewhere.example.net"}
+
+    assert (
+        l1.launch_provider_origin(
+            payload,
+            expected_origin="https://cloud.example.com",
+            accepted_origins={ALIAS},
+        )
+        == "https://cloud.example.com"
+    )
+    assert (
+        l1.launch_provider_origin(
+            {}, expected_origin="https://cloud.example.com", accepted_origins={ALIAS}
+        )
+        == "https://cloud.example.com"
+    )
+
+
 # --- Composio begin (from the launch redeem) -----------------------------------
 
 SHARED_COMPOSIO_ORIGIN = "https://global.example.net"

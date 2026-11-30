@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 import pytest
 
+from xagent.config import TOOL_MAX_OUTPUT_LENGTH
 from xagent.web.connector_checks.engine import run_checks
 from xagent.web.connector_checks.registry import (
     CONNECTOR_CHECKS,
@@ -251,6 +252,9 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Store:
     monkeypatch.setenv("MAGENTO_BASE_URL", BASE_URL)
     monkeypatch.setenv("MAGENTO_ACCESS_TOKEN", "test-token")
     monkeypatch.setenv("MAGENTO_STORE_CODE", "default")
+    # The list tools cap their output; an ambient low budget (512 is a
+    # supported value) would truncate the seeded lists, so pin the default.
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_LENGTH, str(50 * 1024))
     monkeypatch.setattr(magento.socket, "getaddrinfo", _getaddrinfo)
     monkeypatch.setattr(magento, "_make_request", store.request)
     return store

@@ -33,6 +33,7 @@ class Adapter:
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("XAGENT_APP_BASE_URL", OLD)
     monkeypatch.setenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", "true")
+    monkeypatch.delenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", raising=False)
     monkeypatch.setenv(
         "XAGENT_PUBLIC_ENTRIES_JSON",
         json.dumps(

@@ -140,7 +140,7 @@ def test_github_callback_requests_json_and_sends_secret_in_body(
             {
                 "access_token": "github-token",
                 "token_type": "bearer",
-                "scope": "repo,user:email",
+                "scope": "read:user,repo,user:email",
             }
         )
     )
@@ -273,7 +273,7 @@ def test_bare_github_login_does_not_disturb_an_existing_scoped_connection(
                 {
                     "access_token": "scoped-github-token",
                     "token_type": "bearer",
-                    "scope": "repo,user:email",
+                    "scope": "read:user,repo,user:email",
                 }
             )
         ),
@@ -359,7 +359,7 @@ def test_bare_github_callback_does_not_disturb_an_existing_scoped_connection(
                 {
                     "access_token": "scoped-github-token",
                     "token_type": "bearer",
-                    "scope": "repo,user:email",
+                    "scope": "read:user,repo,user:email",
                 }
             )
         ),

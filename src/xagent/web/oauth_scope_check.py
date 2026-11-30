@@ -19,13 +19,36 @@ from collections.abc import Iterable
 from typing import Any
 
 # GitHub OAuth Apps: the token response ``scope`` is a comma-separated list of
-# "scopes attached to the token that were granted by the user"
+# "scopes attached to the token that were granted by the user", and the token
+# stores a normalized list that drops scopes implicitly included by another
+# requested scope (so `repo` + `repo:status` comes back as `repo`)
 # (https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps).
-# Scopes are hierarchical there: ``user`` includes ``user:email`` and
-# ``user:follow``; it is also read/write access to profile info, so it covers
-# ``read:user``. ``repo`` is only required as itself.
-_GITHUB_IMPLIED_SCOPES: dict[str, frozenset[str]] = {
+# The page states only `user` -> `user:email`/`user:follow` outright; the other
+# edges follow the page's scope descriptions (`repo` covers commit and
+# deployment statuses and invitations, `admin:`/`write:`/`read:` families, `user`
+# is read/write on the profile). The map is deliberately wide: a missing edge
+# would reject a full grant, an extra one only skips a rejection.
+_GITHUB_CHILD_SCOPES: dict[str, frozenset[str]] = {
+    "repo": frozenset(
+        {
+            "repo:status",
+            "repo_deployment",
+            "public_repo",
+            "repo:invite",
+            "security_events",
+        }
+    ),
+    "admin:org": frozenset({"write:org"}),
+    "write:org": frozenset({"read:org"}),
+    "admin:repo_hook": frozenset({"write:repo_hook"}),
+    "write:repo_hook": frozenset({"read:repo_hook"}),
+    "admin:public_key": frozenset({"write:public_key"}),
+    "write:public_key": frozenset({"read:public_key"}),
+    "admin:gpg_key": frozenset({"write:gpg_key"}),
+    "write:gpg_key": frozenset({"read:gpg_key"}),
     "user": frozenset({"read:user", "user:email", "user:follow"}),
+    "write:packages": frozenset({"read:packages"}),
+    "project": frozenset({"read:project"}),
 }
 
 
@@ -43,8 +66,12 @@ def _parse_scopes(raw: Any, separators: str) -> set[str]:
 
 def _github_granted(raw: Any) -> set[str]:
     granted = _parse_scopes(raw, ",")
-    for scope in list(granted):
-        granted |= _GITHUB_IMPLIED_SCOPES.get(scope, frozenset())
+    pending = list(granted)
+    while pending:
+        for child in _GITHUB_CHILD_SCOPES.get(pending.pop(), frozenset()):
+            if child not in granted:
+                granted.add(child)
+                pending.append(child)
     return granted
 
 

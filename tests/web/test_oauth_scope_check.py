@@ -44,6 +44,38 @@ def test_github_missing_required_scopes(token_scope, missing):
     assert missing_required_scopes("github", GITHUB_REQUIRED, token_scope) == missing
 
 
+@pytest.mark.parametrize(
+    ("parent", "child"),
+    [
+        ("repo", "repo:status"),
+        ("repo", "repo_deployment"),
+        ("repo", "public_repo"),
+        ("repo", "repo:invite"),
+        ("repo", "security_events"),
+        ("admin:org", "write:org"),
+        ("admin:org", "read:org"),  # transitive
+        ("write:org", "read:org"),
+        ("admin:repo_hook", "read:repo_hook"),
+        ("admin:public_key", "read:public_key"),
+        ("admin:gpg_key", "read:gpg_key"),
+        ("user", "read:user"),
+        ("user", "user:email"),
+        ("user", "user:follow"),
+        ("write:packages", "read:packages"),
+        ("project", "read:project"),
+    ],
+)
+def test_github_parent_scope_covers_child(parent, child):
+    assert missing_required_scopes("github", [child], parent) == []
+
+
+def test_github_child_scope_does_not_cover_parent():
+    assert missing_required_scopes("github", ["admin:org"], "read:org") == ["admin:org"]
+    assert missing_required_scopes("github", ["repo"], "repo:status,public_repo") == [
+        "repo"
+    ]
+
+
 def test_providers_without_a_verified_scope_format_are_not_checked():
     assert missing_required_scopes("slack", ["chat:write"], "channels:read") == []
     assert missing_required_scopes("microsoft", ["Mail.Read"], "User.Read") == []
@@ -65,7 +97,7 @@ def db_session(tmp_path):
             name="GitHub",
             transport="oauth",
             provider_name="github",
-            oauth_scopes=["repo", "user:email"],
+            oauth_scopes=["repo", "repo:status", "user:email"],
         )
     )
     db.commit()
@@ -139,7 +171,9 @@ def test_callback_with_a_reduced_grant_is_rejected_and_stores_nothing(
     )
 
 
-@pytest.mark.parametrize("token_scope", ["read:user,repo,user:email", None])
+@pytest.mark.parametrize(
+    "token_scope", ["read:user,repo,user:email", "repo,user", None]
+)
 def test_callback_with_a_full_or_unreadable_grant_connects(
     db_session, monkeypatch, token_scope
 ):

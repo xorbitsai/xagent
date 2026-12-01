@@ -319,7 +319,8 @@ async def update_agent(
         get_user_from_personal_key
     ),
 ) -> V1AgentDetail:
-    """Change the name, description, instructions or model slots of an agent.
+    """Change the name, description, instructions, execution mode or model
+    slots of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
     The response is the configuration after the change, read again once it is

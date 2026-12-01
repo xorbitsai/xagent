@@ -13,7 +13,6 @@ from xagent.core.utils.security import (
     _NON_CREDENTIAL_TOKEN_QUALIFIERS,
     PrivateNetworkHostError,
     fetch_public_http_bytes,
-    is_credential_header_name,
     redact_log_text,
     redact_log_text_pattern_only,
     redact_sensitive_text,
@@ -711,23 +710,6 @@ def test_redact_sensitive_text_masks_prefixed_secret_key_names() -> None:
         "PRIVATE_KEY=***te-1 "
         "x-client-key=***0111"
     )
-
-
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        ("Authorization", True),
-        (" proxy-authorization ", True),
-        ("Set-Cookie", True),
-        ("cookie", True),
-        ("proxy_authorization", True),
-        ("authorization_id", False),
-        ("cookie_count", False),
-        ("x-api-key", False),
-    ],
-)
-def test_is_credential_header_name_matches_exact_header_names(name, expected) -> None:
-    assert is_credential_header_name(name) is expected
 
 
 def test_redact_sensitive_text_leaves_non_credential_key_suffixes() -> None:

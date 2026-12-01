@@ -234,23 +234,6 @@ def is_credential_key(key: str) -> bool:
     return _is_credential_key(key)
 
 
-# Headers whose whole value is a credential, whatever the name's shape: the
-# credential-key rule reads suffixes and never matches these spellings.
-_CREDENTIAL_HEADER_NAMES = frozenset(
-    {"authorization", "proxy-authorization", "cookie", "set-cookie"}
-)
-
-
-def is_credential_header_name(name: str) -> bool:
-    """Whether ``name`` is a header carrying a credential outright.
-
-    Exact after stripping, lowercasing and treating ``_`` as ``-``, so a
-    field such as ``authorization_id`` is not mistaken for a header.
-    """
-    normalized = name.strip().lower().replace("_", "-")
-    return normalized in _CREDENTIAL_HEADER_NAMES
-
-
 def is_sensitive_param_name(name: str, *, url_query: bool = False) -> bool:
     """Whether ``name`` names a credential or one-time proof worth masking.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -10,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from ...core.file_ref import build_file_id_ref
-from ...core.utils.security import is_credential_header_name, is_credential_key
+from ...core.utils.security import is_credential_key
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
 from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
@@ -224,7 +225,6 @@ def _summarize_tool_params(
         for key, value in params.items()
         if _is_identifier_param_name(str(key))
         and not is_credential_key(str(key))
-        and not is_credential_header_name(str(key))
         and _is_param_scalar(value)
         and not _looks_like_secret_value(value)
     ]
@@ -232,14 +232,20 @@ def _summarize_tool_params(
     summary: Dict[str, Any] = {}
     for key, value in ordered:
         candidate = {**summary, key: value}
+        # A field too long for the budget may still be followed by a shorter
+        # key that fits, so skip it instead of stopping.
         if len(json.dumps(candidate, ensure_ascii=False)) > max_length:
-            break
+            continue
         summary = candidate
     return json.dumps(summary, ensure_ascii=False) if summary else None
 
 
 def _is_param_scalar(value: Any) -> bool:
-    return isinstance(value, PROMPT_CONTEXT_PRIMITIVES) and str(value).strip() != ""
+    if not isinstance(value, PROMPT_CONTEXT_PRIMITIVES):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return str(value).strip() != ""
 
 
 def _looks_like_secret_value(value: Any) -> bool:

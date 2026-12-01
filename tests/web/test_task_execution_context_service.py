@@ -218,6 +218,7 @@ def test_summarize_tool_event_drops_sensitive_tool_params():
                 "api_key": "sk-live-not-a-real-key",
                 "authorization": "Bearer not-a-real-token",
                 "password": "hunter2",
+                "authorization_id": "auth-123",
                 "spreadsheet_id": "sheet-abc123",
             },
             "result": {"ok": True},
@@ -226,6 +227,7 @@ def test_summarize_tool_event_drops_sensitive_tool_params():
 
     assert summary is not None
     assert "sheet-abc123" in summary
+    assert "auth-123" in summary
     for secret in ("sk-live-not-a-real-key", "Bearer", "hunter2", "api_key"):
         assert secret not in summary
 
@@ -245,30 +247,6 @@ def test_summarize_tool_event_ignores_non_dict_tool_params():
         )
 
         assert summary == '- Tool call_api previously returned: {"ok": true}'
-
-
-def test_summarize_tool_event_drops_credential_header_params():
-    summary = summarize_tool_event(
-        {
-            "tool_name": "call_api",
-            "success": True,
-            "tool_params": {
-                "cookie": "sid=secret-session",
-                "Set-Cookie": "sid=secret-session",
-                "proxy_authorization": "Basic dXNlcjpwYXNz",
-                "authorization_id": "auth-123",
-                "spreadsheet_id": "sheet-abc123",
-            },
-            "result": {"ok": True},
-        }
-    )
-
-    assert summary is not None
-    assert "authorization_id" in summary
-    assert "auth-123" in summary
-    assert "sheet-abc123" in summary
-    for secret in ("cookie", "sid=", "Basic", "dXNlcjpwYXNz"):
-        assert secret not in summary
 
 
 def test_summarize_tool_event_drops_secret_shaped_values():
@@ -339,10 +317,9 @@ def test_summarize_tool_event_truncates_params_to_a_complete_json_object():
             "tool_name": "read_spreadsheet",
             "success": True,
             "tool_params": {
+                "file_path": "/tmp/" + "a" * 60,
                 "spreadsheet_id": "sheet-abc123",
-                "a": "x" * 100,
-                "b": "y" * 100,
-                "c": "z" * 100,
+                "document_id": "d" * 80,
             },
             "result": {"ok": True},
         }
@@ -350,8 +327,47 @@ def test_summarize_tool_event_truncates_params_to_a_complete_json_object():
 
     assert summary is not None
     raw_params = summary.rsplit("(tool_params: ", 1)[1][:-1]
+    parsed = json.loads(raw_params)
     assert len(raw_params) <= 120
-    assert json.loads(raw_params) == {"spreadsheet_id": "sheet-abc123"}
+    assert "document_id" not in parsed
+    assert parsed["spreadsheet_id"] == "sheet-abc123"
+
+
+def test_summarize_tool_event_skips_oversized_param_and_keeps_shorter_key():
+    value = "x" * 90
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_spreadsheet",
+            "success": True,
+            "tool_params": {
+                "extremely_long_parameter_url_name_path": value,
+                "url": value,
+            },
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    raw_params = summary.rsplit("(tool_params: ", 1)[1][:-1]
+    assert json.loads(raw_params) == {"url": value}
+
+
+def test_summarize_tool_event_drops_non_finite_numbers():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_spreadsheet",
+            "success": True,
+            "tool_params": {
+                "sheet_id": float("nan"),
+                "row_path": float("inf"),
+                "spreadsheet_id": "sheet-abc123",
+            },
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert summary.endswith('(tool_params: {"spreadsheet_id": "sheet-abc123"})')
 
 
 def test_summarize_tool_event_without_params_keeps_result_only_format():

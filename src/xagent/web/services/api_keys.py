@@ -246,6 +246,46 @@ class AgentApiKeyService:
         )
         return new_row, full_key
 
+    def stage_added_key(
+        self,
+        agent_id: int,
+        *,
+        label: str | None,
+        candidate: ApiKeyCandidate | None = None,
+    ) -> tuple[AgentApiKey, str]:
+        """Stage one more key for ``agent_id`` without touching its other
+        keys, then flush.
+
+        Performs no authorization, takes no lock and does NOT commit: the
+        caller must hold the agent's runtime-key transition fence, have
+        established under it that the requester may manage ``agent_id``, and
+        own the transaction boundary. ``runtime_key_receipt`` is replaced with
+        the staged key and no replaced keys, so compensating an undelivered
+        key revokes only that key.
+
+        Returns the staged ORM row and the one-shot plaintext key. The row's
+        ``created_at`` is only populated after the caller commits and
+        refreshes.
+        """
+        self.runtime_key_receipt = None
+        full_key, key_prefix, key_hash = candidate or generate_api_key(
+            self.db, kind=ApiKeyKind.AGENT
+        )
+        row = AgentApiKey(
+            agent_id=agent_id,
+            label=label,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+        )
+        self.db.add(row)
+        self.db.flush()
+        self.runtime_key_receipt = RuntimeKeyReceipt(
+            key_id=int(row.id),
+            agent_id=int(agent_id),
+            key_prefix=str(row.key_prefix),
+        )
+        return row, full_key
+
     def complete_runtime_key_delivery(
         self,
         *,

@@ -549,6 +549,43 @@ class V1AgentUpdateRequest(BaseModel):
     )
 
 
+class AgentRuntimeKeyCreateRequest(BaseModel):
+    """Body for ``POST /v1/agents/{agent_id}/api-keys``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: Optional[
+        Annotated[
+            str,
+            StringConstraints(min_length=1, max_length=100, pattern=r"\S"),
+            StorableText,
+        ]
+    ] = Field(
+        default=None,
+        description=(
+            "A name that helps you tell this key apart, for example "
+            "'prod-2026-12'. Up to 100 characters, with at least one "
+            "non-whitespace character. Labels do not have to be unique. Omit "
+            "it for no label."
+        ),
+    )
+
+
+class AgentRuntimeKeyCreateResponse(BaseModel):
+    """Result of ``POST /v1/agents/{agent_id}/api-keys``.
+
+    ``full_key`` is returned only by this response; store it now. ``id`` is
+    the key's id for ``DELETE /v1/agents/{agent_id}/api-keys/{key_id}``.
+    The agent's other keys are not changed.
+    """
+
+    id: int
+    label: Optional[str] = None
+    key_prefix: str
+    full_key: str
+    created_at: datetime
+
+
 class V1Model(BaseModel):
     """One model the key holder can use. Order is not guaranteed."""
 

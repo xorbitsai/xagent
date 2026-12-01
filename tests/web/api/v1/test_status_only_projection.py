@@ -342,6 +342,7 @@ EXCLUDE = {
     ("GET", "/v1/agents/{agent_id}/assignable-models"),
     ("GET", "/v1/models"),
     ("POST", "/v1/agents/{agent_id}/api-key"),
+    ("POST", "/v1/agents/{agent_id}/api-keys"),
     ("GET", "/v1/agents/{agent_id}/api-keys"),
     ("DELETE", "/v1/agents/{agent_id}/api-keys/{key_id}"),
     ("GET", "/v1/agents/{agent_id}/skills"),

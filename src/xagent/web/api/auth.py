@@ -117,6 +117,7 @@ from ..oauth_provider_quirks import (
     requires_json_accept_header,
     requires_pkce,
 )
+from ..oauth_scope_check import missing_required_scopes
 from ..schemas.voice_preferences import VoiceConversationPreferences
 from ..services import gmail_provisioning
 from ..services.auth_attempts import (
@@ -6085,6 +6086,30 @@ def _generic_oauth_callback(
                 return _oauth_popup_feedback_response(
                     "Cannot connect Shopify", html.escape(exc.message)
                 )
+
+        # The user (or an admin) can grant fewer scopes than the authorize
+        # request asked for. Reject before anything is stored, so the
+        # connector is not shown as connected with tools that would fail.
+        required_scopes, _ = _merged_oauth_scopes(
+            db_provider.default_scopes,
+            target_app_info.get("oauth_scopes")
+            if app_id and isinstance(target_app_info, dict)
+            else None,
+            provider,
+        )
+        missing_scopes = missing_required_scopes(
+            provider, required_scopes, token_data.get("scope")
+        )
+        if missing_scopes:
+            _log_oauth_callback_rejection(
+                provider, "scope_missing", app_id=app_id, actor_flow=is_actor_flow
+            )
+            return _oauth_popup_feedback_response(
+                "Permissions missing",
+                f"{html.escape(provider)} did not grant all required permissions "
+                f"(missing: {html.escape(', '.join(missing_scopes))}).",
+                "Please connect again and approve all requested permissions.",
+            )
 
         salesforce_instance_url = token_data.get("instance_url")
         if _is_salesforce_provider(provider) and (

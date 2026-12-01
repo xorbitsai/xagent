@@ -176,7 +176,9 @@ async def test_store_memory_provenance_survives_lancedb_round_trip(
 
 @pytest.mark.asyncio
 async def test_store_memory_skips_duplicate() -> None:
-    store = RecordingMemoryStore(search_results=[object()])
+    store = RecordingMemoryStore(
+        search_results=[MemoryNote(content="same  insight AGAIN!")]
+    )
     tool = StoreMemoryTool(memory_store=store, task="task")
 
     result = await tool.execute(content="Same insight again.")
@@ -186,6 +188,65 @@ async def test_store_memory_skips_duplicate() -> None:
     assert store.added == []
     assert store.searches[0]["filters"] == {"category": "react_memory"}
     assert tool.stored_count == 0
+
+
+@pytest.mark.asyncio
+async def test_store_memory_stores_similar_but_distinct_fact() -> None:
+    # Regression (stage-sg, 2026-12-01): a different code on the same topic
+    # was skipped as a "very similar" duplicate and silently never stored.
+    existing = MemoryNote(
+        content="the user's test project is 蓝鲸, internal code BW-7319"
+    )
+    store = RecordingMemoryStore(search_results=[existing])
+    tool = StoreMemoryTool(memory_store=store, task="task")
+
+    result = await tool.execute(content="my test code is 蓝鲸-7341")
+
+    assert result == {"success": True, "stored": True, "memory_id": "mem-1"}
+    assert len(store.added) == 1
+
+
+@pytest.mark.asyncio
+async def test_store_memory_lancedb_distinct_fact_stored_duplicate_skipped(
+    tmp_path: Any,
+) -> None:
+    # The constant embedding makes every note distance 0 from every query, the
+    # worst case for a distance-only duplicate check.
+    store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="dedup",
+        embedding_model=_DeterministicEmbedding(),
+    )
+    first = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="The user's test project is 蓝鲸, internal code BW-7319."
+    )
+    distinct = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="My test code is 蓝鲸-7341."
+    )
+    repeat = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="the user's test project is 蓝鲸, internal code BW-7319"
+    )
+
+    assert first["stored"] is True
+    assert distinct["stored"] is True
+    assert repeat["stored"] is False
+    assert len(store.list_all()) == 2
+
+
+@pytest.mark.asyncio
+async def test_store_memory_in_memory_store_substring_is_not_duplicate() -> None:
+    store = InMemoryMemoryStore()
+    tool_a = StoreMemoryTool(memory_store=store, task="t")
+    await tool_a.execute(content="Deploys run on Tuesday afternoon, Singapore time.")
+    result = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="Deploys run on Tuesday"
+    )
+    dup = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="DEPLOYS run on Tuesday afternoon, Singapore time."
+    )
+
+    assert result["stored"] is True
+    assert dup["stored"] is False
 
 
 @pytest.mark.asyncio

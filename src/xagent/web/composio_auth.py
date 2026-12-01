@@ -56,6 +56,16 @@ it activates a new account per sign-in). Another account is added, the first
 one marked default, up to ``MULTI_ACCOUNT_LIMIT``; past it the connect is
 refused. Every other connect replaces the owner's rows for the app.
 
+With ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` on and the shared callback on a
+trusted public entry other than the authorization entry (an alias domain), a
+regional web connect runs on that entry (``alias_entry_origin``): its launch
+hop, the start's proof cookie, the begin trip, the flow cookie, the link's
+``callback_url`` and the completion page all stay on the alias, which must
+also be the project's verification URL. None of the trips checks the host
+they arrive on: every check is the signed state and host-only cookies set on
+that same entry. With the flag off, an alias callback is ignored in favour of
+the Meta callback URL while regional OAuth is on (``registered_callback_url``).
+
 An ordinary (web) connect has no owner key and no actor link. Its start mints
 the same signed state and single-use flow row, but binds the browser with the
 ordinary OAuth proof cookie and its ``browser_nonce_hash`` claim; it is
@@ -131,6 +141,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import event, text
 
 from ..config import COMPOSIO_CALLBACK_URL as COMPOSIO_CALLBACK_URL_ENV
+from ..config import OAUTH_ALIAS_ENTRY_ENABLED as OAUTH_ALIAS_ENTRY_ENABLED_ENV
 from ..config import get_composio_callback_url, get_connector_oauth_callback_uri
 from ..core.utils import public_requests as requests
 from .auth_sessions import lock_current_session_epoch
@@ -446,14 +457,14 @@ def registered_callback_url(db: Session, meta_row: Any = None) -> str:
     """The callback URL every Composio trip returns to.
 
     ``XAGENT_COMPOSIO_CALLBACK_URL`` when set (``_CallbackUrlInvalid`` when
-    invalid);
+    invalid) and usable (see ``_alias_callback_without_flag``);
     otherwise the Meta callback URL, read from ``meta_row`` when the caller
     already holds the Meta provider row and from the database otherwise.
     """
     from .api.auth import _registered_oauth_redirect_uri
 
     configured = _configured_callback_url()
-    if configured is not None:
+    if configured is not None and not _alias_callback_without_flag(configured):
         return configured
     if meta_row is None:
         from .models.oauth_provider import OAuthProvider
@@ -464,6 +475,49 @@ def registered_callback_url(db: Session, meta_row: Any = None) -> str:
             .first()
         )
     return _registered_oauth_redirect_uri(DEFAULT_CALLBACK_PROVIDER, meta_row)
+
+
+def _alias_callback_without_flag(configured: str) -> bool:
+    """Whether ``configured`` sits on an alias entry the flow cannot run on.
+
+    With regional OAuth on, a Composio callback on a trusted entry other than
+    the authorization entry is only usable together with
+    ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED``: without it the flow starts on the
+    authorization entry, the begin trip lands on the alias and the flow cookie
+    no longer reaches the trips that need it. Such a value is ignored, with an
+    error logged, and the Meta callback URL is used instead.
+    """
+    from ..config import get_dual_entry_oauth_enabled, get_oauth_alias_entry_enabled
+    from .oauth_handoff import non_default_entry_origin
+
+    if (
+        not get_dual_entry_oauth_enabled()
+        or get_oauth_alias_entry_enabled()
+        or non_default_entry_origin(configured) is None
+    ):
+        return False
+    logger.error(
+        "%s is on an alias entry while %s is off; using the Meta callback URL",
+        COMPOSIO_CALLBACK_URL_ENV,
+        OAUTH_ALIAS_ENTRY_ENABLED_ENV,
+    )
+    return True
+
+
+def alias_entry_origin(db: Session, meta_row: Any = None) -> str | None:
+    """The alias entry a Composio connect runs on, or ``None`` for the default.
+
+    With ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` on and the shared callback on a
+    trusted entry other than the authorization entry, that entry's origin:
+    the launch hop, begin trip, flow cookie and completion page all belong
+    there. ``meta_row`` is as for ``registered_callback_url``.
+    """
+    from .oauth_handoff import oauth_alias_entry_origin
+
+    try:
+        return oauth_alias_entry_origin(shared_callback_url(db, meta_row))
+    except _CallbackUrlInvalid:
+        return None
 
 
 def advertised_callback_url(registered: str) -> str:

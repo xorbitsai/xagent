@@ -136,8 +136,14 @@ def regional(tmp_path, monkeypatch, app_id):
         engine.dispose()
 
 
-def _request(app: FastAPI, query: dict[str, str], *, cookie: str | None = None):
-    headers = [(b"host", urlsplit(OLD).netloc.encode())]
+def _request(
+    app: FastAPI,
+    query: dict[str, str],
+    *,
+    cookie: str | None = None,
+    origin: str = OLD,
+):
+    headers = [(b"host", urlsplit(origin).netloc.encode())]
     if cookie:
         headers.append((b"cookie", cookie.encode()))
     return Request(
@@ -152,10 +158,8 @@ def _request(app: FastAPI, query: dict[str, str], *, cookie: str | None = None):
     )
 
 
-def _regional_launch(
-    db, user, app, provider, app_id, callback_url: str | None = None
-) -> tuple[str, str, str]:
-    """Start at the public entry, then open the target region's confirmation."""
+def _start_launch(db, user, app, provider, app_id) -> dict[str, str]:
+    """Start a regional launch at the public entry; return its JSON body."""
     request = Request(
         {
             "type": "http",
@@ -177,17 +181,18 @@ def _regional_launch(
         user,
     )
     assert launch.status_code == 200, launch.body
-    body = json.loads(launch.body)
+    return json.loads(launch.body)
+
+
+def _regional_launch(
+    db, user, app, provider, app_id, callback_url: str | None = None
+) -> tuple[str, str, str]:
+    """Start at the public entry, then open the target region's confirmation."""
+    body = _start_launch(db, user, app, provider, app_id)
     if callback_url is not None:
         callback = urlsplit(callback_url)
         assert body["callback_origin"] == f"{callback.scheme}://{callback.netloc}"
-    ticket = parse_qs(urlsplit(body["authorization_url"]).query)["ticket"][0]
-    page = redeem_handoff("au", _request(app, {"ticket": ticket}), db)
-    assert page.status_code == 200, page.body
-    href = html.unescape(re.search(r'href="([^"]+)"', page.body.decode())[1])
-    confirm = parse_qs(urlsplit(href).query)["confirm"][0]
-    cookie = page.headers["set-cookie"].split(";", 1)[0]
-    return ticket, confirm, cookie
+    return _confirm(app, db, body, OLD)
 
 
 def _redeem(db, app, ticket: str, confirm: str, cookie: str):
@@ -379,3 +384,157 @@ def test_a_regional_web_launch_stays_native_with_the_switch_off(regional, app_id
     browser.receive(response)
     assert browser.cookies[cookie_name][1] == "/"
     assert _grants(db) == []
+
+
+# Composio's verification URL on an alias entry (here the public entry, which
+# is not the authorization entry the adapter names).
+ALIAS_CALLBACK_URL = f"{NEW}{CALLBACK_PATH}"
+
+
+def _switch_on(regional, monkeypatch) -> None:
+    _db, _user, _fake, _app, _provider, _row, backend_env, config_env, config_id = (
+        regional
+    )
+    monkeypatch.setenv(backend_env, "composio")
+    monkeypatch.setenv(config_env, config_id)
+
+
+def _confirm(app, db, launch: dict[str, str], origin: str) -> tuple[str, str, str]:
+    ticket = parse_qs(urlsplit(launch["authorization_url"]).query)["ticket"][0]
+    page = redeem_handoff("au", _request(app, {"ticket": ticket}, origin=origin), db)
+    assert page.status_code == 200, page.body
+    href = html.unescape(re.search(r'href="([^"]+)"', page.body.decode())[1])
+    confirm = parse_qs(urlsplit(href).query)["confirm"][0]
+    return ticket, confirm, page.headers["set-cookie"].split(";", 1)[0]
+
+
+@pytest.mark.parametrize("app_id", ["salesforce"])
+@pytest.mark.parametrize("alias_flag", [False, True])
+def test_a_legacy_composio_callback_keeps_the_default_entry(
+    regional, monkeypatch, app_id, alias_flag
+):
+    db, user, _fake, app, provider, *_ = regional
+    _switch_on(regional, monkeypatch)
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", str(alias_flag).lower())
+
+    launch = _start_launch(db, user, app, provider, app_id)
+
+    assert launch["authorization_url"].startswith(f"{OLD}/api/oauth/launch/au?")
+    assert launch["callback_origin"] == OLD
+    assert composio_auth.alias_entry_origin(db) is None
+
+
+@pytest.mark.parametrize("app_id", ["salesforce"])
+def test_an_alias_composio_callback_runs_the_flow_on_the_alias(
+    regional, monkeypatch, app_id
+):
+    db, user, fake, app, provider, *_ = regional
+    _switch_on(regional, monkeypatch)
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    monkeypatch.setenv("XAGENT_COMPOSIO_CALLBACK_URL", ALIAS_CALLBACK_URL)
+    # The historical map would send completion to the default entry; an alias
+    # flow completes on the alias itself.
+    monkeypatch.setenv("XAGENT_OAUTH_CALLBACK_ORIGIN_MAP", json.dumps({NEW: OLD}))
+    assert composio_auth.alias_entry_origin(db) == NEW
+
+    launch = _start_launch(db, user, app, provider, app_id)
+
+    assert launch["authorization_url"].startswith(f"{NEW}/api/oauth/launch/au?")
+    assert launch["callback_origin"] == NEW
+    assert launch["provider_callback_origin"] == NEW
+    ticket = parse_qs(urlsplit(launch["authorization_url"]).query)["ticket"][0]
+    assert auth.verify_token(ticket)["target_origin"] == NEW
+    # The default entry refuses a ticket bound to the alias.
+    with pytest.raises(HTTPException) as refused:
+        redeem_handoff("au", _request(app, {"ticket": ticket}), db)
+    assert refused.value.status_code == 401
+
+    ticket, confirm, cookie = _confirm(app, db, launch, NEW)
+    response = redeem_handoff(
+        "au",
+        _request(
+            app, {"ticket": ticket, "confirm": confirm}, cookie=cookie, origin=NEW
+        ),
+        db,
+    )
+
+    # The begin trip goes back to the alias, with the proof cookie scoped to
+    # its callback path on the alias response.
+    assert response.status_code == 303, response.body
+    location = response.headers["location"]
+    assert location.startswith(f"{ALIAS_CALLBACK_URL}?state=")
+    assert any(
+        cookie.startswith("scoped-builtin=")
+        for cookie in response.headers.getlist("set-cookie")
+    )
+    browser = Browser()
+    browser.receive(response)
+    begin = browser.get(db, location)
+    assert begin.status_code == 302, begin.body
+    (link,) = [
+        body for _, path, body in fake.calls if path == "/connected_accounts/link"
+    ]
+    assert link["callback_url"] == ALIAS_CALLBACK_URL
+    flow_cookies = [
+        name
+        for name, (_, path) in browser.cookies.items()
+        if name.startswith(composio_auth.FLOW_COOKIE_PREFIX)
+    ]
+    assert len(flow_cookies) == 1
+    assert browser.cookies[flow_cookies[0]][1] == CALLBACK_PATH
+    begin_cookie = begin.headers["set-cookie"].lower()
+    assert "domain=" not in begin_cookie and "secure" in begin_cookie
+
+    verify = browser.get(db, _verify_url(fake))
+    assert verify.status_code == 200, verify.body
+    (grant,) = _grants(db)
+    assert (grant.provider, grant.access_token) == (app_id, fake.created[-1])
+
+
+@pytest.mark.parametrize("app_id", ["salesforce"])
+def test_an_alias_composio_ticket_is_refused_once_the_callback_moves_back(
+    regional, monkeypatch, app_id
+):
+    db, user, fake, app, provider, *_ = regional
+    _switch_on(regional, monkeypatch)
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    monkeypatch.setenv("XAGENT_COMPOSIO_CALLBACK_URL", ALIAS_CALLBACK_URL)
+    launch = _start_launch(db, user, app, provider, app_id)
+    monkeypatch.setenv("XAGENT_COMPOSIO_CALLBACK_URL", CALLBACK_URL)
+
+    ticket = parse_qs(urlsplit(launch["authorization_url"]).query)["ticket"][0]
+    with pytest.raises(HTTPException) as refused:
+        redeem_handoff("au", _request(app, {"ticket": ticket}, origin=NEW), db)
+    assert refused.value.status_code == 401
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("app_id", ["salesforce"])
+def test_an_alias_composio_callback_without_the_flag_falls_back_to_meta(
+    regional, monkeypatch, caplog, app_id
+):
+    db, user, _fake, app, provider, *_ = regional
+    _switch_on(regional, monkeypatch)
+    monkeypatch.setenv("XAGENT_COMPOSIO_CALLBACK_URL", ALIAS_CALLBACK_URL)
+    monkeypatch.setenv("META_REDIRECT_URI", CALLBACK_URL)
+
+    assert composio_auth.registered_callback_url(db) == CALLBACK_URL
+    assert composio_auth.alias_entry_origin(db) is None
+    assert "XAGENT_OAUTH_ALIAS_ENTRY_ENABLED is off" in caplog.text
+    launch = _start_launch(db, user, app, provider, app_id)
+    assert launch["authorization_url"].startswith(f"{OLD}/api/oauth/launch/au?")
+    assert launch["callback_origin"] == OLD
+
+    ticket, confirm, cookie = _regional_launch(db, user, app, provider, app_id)
+    response = _redeem(db, app, ticket, confirm, cookie)
+    assert response.status_code == 303, response.body
+    assert response.headers["location"].startswith(f"{CALLBACK_URL}?state=")
+
+
+def test_an_alias_composio_callback_is_kept_without_regional_oauth(monkeypatch):
+    """Without regional OAuth there is no default entry to fall back to."""
+    monkeypatch.delenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", raising=False)
+    monkeypatch.delenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", raising=False)
+    monkeypatch.setenv("XAGENT_COMPOSIO_CALLBACK_URL", ALIAS_CALLBACK_URL)
+
+    assert composio_auth.registered_callback_url(None) == ALIAS_CALLBACK_URL

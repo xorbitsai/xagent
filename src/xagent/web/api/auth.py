@@ -7473,12 +7473,11 @@ def start_oauth_authorization(
 
         validate_builtin_resource(db, provider, payload.app_id)
         payload.redirect = request_public_entry(request).origin
-        # A native callback registered on another trusted entry (an alias
-        # domain) runs the whole flow on that entry, so the page that finishes
-        # it is the callback's own origin rather than a mapped one.
-        alias_origin = (
-            oauth_alias_entry_origin(callback_url) if composio_app is None else None
-        )
+        # A callback (native, or Composio's shared one) registered on another
+        # trusted entry (an alias domain) runs the whole flow on that entry,
+        # so the page that finishes it is the callback's own origin rather
+        # than a mapped one.
+        alias_origin = oauth_alias_entry_origin(callback_url)
         if alias_origin is not None:
             completion_origin = alias_origin
         result = issue_handoff(

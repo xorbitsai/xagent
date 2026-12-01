@@ -1945,10 +1945,10 @@ def _replace_same_account(
     ones whose token was cleared to ask for a reconnect), which a Composio
     connect has always replaced, and the Composio rows of this same account. Refuses a new account once the owner already has the most
     allowed. Returns the account in use before this connect, unless it was
-    one of the rows replaced here.
+    one of the rows replaced here (then this connect takes its place).
     """
     from ..config import get_toby_gmail_max_accounts
-    from .models.user_oauth import UserOAuth
+    from .models.user_oauth import UserOAuth, is_undecryptable_oauth_token
     from .services.user_oauth import (
         delete_scoped_user_oauth_account,
         get_effective_default_user_oauth_account_id,
@@ -1969,25 +1969,24 @@ def _replace_same_account(
         .all()
     )
     # A native row, or one whose token was cleared to ask for a reconnect,
-    # cannot run; a Composio connect replaces it, as it always has.
-    usable = [row for row in rows if row[2] == COMPOSIO_TOKEN_TYPE and row[3]]
+    # cannot run; a Composio connect replaces it, as it always has. A token
+    # the current key cannot read is kept: restoring the key recovers it.
+    usable = [
+        row
+        for row in rows
+        if row[2] == COMPOSIO_TOKEN_TYPE
+        and (row[3] or is_undecryptable_oauth_token(row[3]))
+    ]
     unusable = [int(row[0]) for row in rows if row not in usable]
     same = [int(row[0]) for row in usable if row[1] == provider_user_id]
     if not same and len(usable) >= get_toby_gmail_max_accounts():
         db.rollback()
         raise _Rejected("account_limit_reached", _account_limit_response(), True)
-    for row_id in unusable:
-        delete_scoped_user_oauth_account(
-            db,
-            user_id=flow.user_id,
-            resource_owner_key=owner_key,
-            provider=flow.app_id,
-            account_id=row_id,
-        )
+    # Read before deleting: deleting the default also drops its default row.
     in_use = get_effective_default_user_oauth_account_id(
         db, user_id=flow.user_id, resource_owner_key=owner_key, provider=flow.app_id
     )
-    for row_id in same:
+    for row_id in unusable + same:
         delete_scoped_user_oauth_account(
             db,
             user_id=flow.user_id,
@@ -1995,7 +1994,7 @@ def _replace_same_account(
             provider=flow.app_id,
             account_id=row_id,
         )
-    return None if in_use in same else in_use
+    return None if in_use in unusable + same else in_use
 
 
 def _keep_the_account_in_use(
@@ -2012,14 +2011,26 @@ def _keep_the_account_in_use(
 
     owner_key = flow.owner_key
     assert owner_key is not None
+    target = grant_id if in_use is None else in_use
     recorded = set_default_user_oauth_account(
         db,
         user_id=flow.user_id,
         resource_owner_key=owner_key,
         provider=flow.app_id,
-        account_id=grant_id if in_use is None else in_use,
+        account_id=target,
     )
-    assert recorded, "the account in use is the owner's own Gmail account"
+    if not recorded and target != grant_id:
+        # The account in use was disconnected while this connect ran (a
+        # whole-app disconnect does not take the lock this callback holds);
+        # the new account takes its place.
+        logger.info("Gmail account in use went away during a connect")
+        set_default_user_oauth_account(
+            db,
+            user_id=flow.user_id,
+            resource_owner_key=owner_key,
+            provider=flow.app_id,
+            account_id=grant_id,
+        )
 
 
 def _store_grant(

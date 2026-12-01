@@ -307,10 +307,11 @@ def test_a_connect_replaces_an_account_waiting_for_reconnect(gmail, monkeypatch)
 def test_turning_the_switch_off_goes_back_to_one_account(gmail, monkeypatch):
     from xagent.web.models.user_oauth_default import UserOAuthDefaultAccount
 
-    db, user, _fake = gmail
+    db, user, fake = gmail
     monkeypatch.setenv(MULTI_FLAG, "true")
     _connect_as(gmail, PERSONAL)
     _connect_as(gmail, SUPPORT)
+    earlier = list(fake.created)
     monkeypatch.setenv(MULTI_FLAG, "false")
 
     assert _connect_as(gmail, THIRD).status_code == 200
@@ -318,3 +319,80 @@ def test_turning_the_switch_off_goes_back_to_one_account(gmail, monkeypatch):
     assert _subjects(db) == [THIRD]
     assert db.query(UserOAuthDefaultAccount).count() == 0
     assert _in_use_subject(db, user) == THIRD
+    assert sorted(fake.paths("DELETE")) == sorted(
+        f"/connected_accounts/{account}" for account in earlier
+    )
+
+
+def _clear_token(db, subject: str) -> None:
+    row = next(row for row in _grants(db) if row.provider_user_id == subject)
+    row.access_token = ""
+    db.commit()
+
+
+@pytest.mark.parametrize(
+    ("reconnected", "in_use"),
+    [(PERSONAL, PERSONAL), (THIRD, THIRD)],
+    ids=["reconnect-the-default", "connect-another"],
+)
+def test_a_default_waiting_for_reconnect_hands_over_to_this_connect(
+    gmail, monkeypatch, reconnected, in_use
+):
+    """PERSONAL (the default) needs a reconnect and SUPPORT still works.
+    Connecting must not quietly move the member onto SUPPORT."""
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    _connect_as(gmail, PERSONAL)
+    _connect_as(gmail, SUPPORT)
+    _clear_token(db, PERSONAL)
+
+    assert _connect_as(gmail, reconnected).status_code == 200
+
+    assert _in_use_subject(db, user) == in_use
+
+
+def test_an_account_the_current_key_cannot_read_is_kept(gmail, monkeypatch):
+    """A token encrypted under a rotated key reads as empty but is still
+    there; restoring the key brings the account back, so it is not replaced."""
+    from cryptography.fernet import Fernet
+    from sqlalchemy import text
+
+    db, _user, fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    _connect_as(gmail, PERSONAL)
+    (personal,) = _grants(db)
+    db.execute(
+        text("UPDATE user_oauth SET access_token = :value WHERE id = :id"),
+        {
+            "value": Fernet(Fernet.generate_key()).encrypt(b"ca_x").decode(),
+            "id": int(personal.id),
+        },
+    )
+    db.commit()
+    db.expire_all()
+
+    assert _connect_as(gmail, SUPPORT).status_code == 200
+
+    assert sorted(_subjects(db)) == sorted([PERSONAL, SUPPORT])
+    assert fake.paths("DELETE") == []
+
+
+def test_an_account_in_use_that_vanishes_mid_connect_hands_over(gmail, monkeypatch):
+    """A whole-app disconnect can land between reading the account in use and
+    recording it; the connect then makes its own account the default instead
+    of failing."""
+    from xagent.web.services import user_oauth as service
+
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    _connect_as(gmail, PERSONAL)
+    monkeypatch.setattr(
+        service,
+        "get_effective_default_user_oauth_account_id",
+        lambda *args, **kwargs: 987654,
+    )
+
+    assert _connect_as(gmail, SUPPORT).status_code == 200
+
+    monkeypatch.undo()
+    assert _in_use_subject(db, user) == SUPPORT

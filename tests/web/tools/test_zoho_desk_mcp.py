@@ -374,3 +374,244 @@ def test_run_turns_an_exception_into_a_token_free_error_envelope(
     payload = _payload(zoho_desk._run("zoho_desk_test", _boom))
     assert payload["status"] == "error"
     assert TOKEN not in payload["message"]
+
+
+# ---------------------------------------------------------------------------
+# Read tools
+# ---------------------------------------------------------------------------
+
+
+async def _tool_annotations() -> dict[str, Any]:
+    tools = await zoho_desk.mcp.list_tools()
+    return {tool.name: tool.annotations for tool in tools}
+
+
+READ_TOOLS = {
+    "zoho_desk_list_departments",
+    "zoho_desk_list_tickets",
+    "zoho_desk_search_tickets",
+    "zoho_desk_get_ticket",
+    "zoho_desk_list_ticket_threads",
+    "zoho_desk_get_ticket_thread",
+    "zoho_desk_list_ticket_comments",
+    "zoho_desk_get_contact",
+    "zoho_desk_search_contacts",
+}
+
+
+@pytest.mark.asyncio
+async def test_read_tools_are_declared_read_only():
+    annotations = await _tool_annotations()
+    for name in READ_TOOLS:
+        assert annotations[name] is not None, name
+        assert annotations[name].readOnlyHint is True, name
+
+
+def test_list_tickets_sends_filters_and_pages(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"data": [{"id": "1"}, {"id": "2"}]}))
+    payload = _payload(
+        zoho_desk.zoho_desk_list_tickets(
+            department_id="55",
+            status="Open,On Hold",
+            sort_by="-createdTime",
+            limit=2,
+            from_index=4,
+        )
+    )
+    call = recorder.call
+    assert call["url"].endswith("/api/v1/tickets")
+    assert call["params"] == {
+        "departmentIds": "55",
+        "status": "Open,On Hold",
+        "sortBy": "-createdTime",
+        "include": "contacts,assignee",
+        "from": 4,
+        "limit": 2,
+    }
+    # A list answer has no count, so a full page may have more after it.
+    assert payload["tickets"] == [{"id": "1"}, {"id": "2"}]
+    assert payload["has_more"] is True
+    assert payload["next_from_index"] == 6
+
+
+def test_short_page_is_the_last_one(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    _install(monkeypatch, _ok({"data": [{"id": "1"}]}))
+    payload = _payload(zoho_desk.zoho_desk_list_tickets(limit=10))
+    assert payload["has_more"] is False
+    assert payload["next_from_index"] is None
+
+
+@pytest.mark.parametrize(
+    "empty", [_FakeResponse(status_code=204), _ok({"data": []}), _ok({})]
+)
+def test_empty_list_answers_are_an_empty_page(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, empty: _FakeResponse
+):
+    _install(monkeypatch, empty)
+    payload = _payload(zoho_desk.zoho_desk_list_tickets())
+    assert payload["status"] == "success"
+    assert payload["tickets"] == []
+    assert payload["has_more"] is False
+
+
+def test_limit_and_from_index_are_clamped(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"data": []}))
+    zoho_desk.zoho_desk_list_tickets(limit=500, from_index=-3)
+    assert recorder.call["params"]["limit"] == 100
+    assert recorder.call["params"]["from"] == 0
+
+
+def test_unknown_sort_is_refused_before_any_request(configured_env: None):
+    payload = _payload(zoho_desk.zoho_desk_list_tickets(sort_by="dueDate"))
+    assert payload["status"] == "error"
+    assert "sort_by" in payload["message"]
+
+
+def test_search_tickets_uses_the_count_for_has_more(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(
+        monkeypatch, _ok({"data": [{"id": "1"}, {"id": "2"}], "count": 2})
+    )
+    payload = _payload(
+        zoho_desk.zoho_desk_search_tickets(email="jack*", status="Open", limit=2)
+    )
+    assert recorder.call["url"].endswith("/api/v1/tickets/search")
+    assert recorder.call["params"] == {
+        "email": "jack*",
+        "status": "Open",
+        "from": 0,
+        "limit": 2,
+    }
+    assert payload["count"] == 2
+    assert payload["has_more"] is False
+
+
+def test_search_needs_a_filter(configured_env: None):
+    for raw in (
+        zoho_desk.zoho_desk_search_tickets(),
+        zoho_desk.zoho_desk_search_contacts(text=""),
+    ):
+        payload = _payload(raw)
+        assert payload["status"] == "error"
+        assert "at least one" in payload["message"]
+
+
+def test_get_ticket_includes_its_people_and_department(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "9", "subject": "s"}))
+    payload = _payload(zoho_desk.zoho_desk_get_ticket("9"))
+    assert recorder.call["url"].endswith("/api/v1/tickets/9")
+    assert recorder.call["params"] == {"include": "contacts,assignee,departments"}
+    assert payload["ticket"] == {"id": "9", "subject": "s"}
+
+
+def test_ids_cannot_escape_their_path_segment(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "x"}))
+    zoho_desk.zoho_desk_get_ticket("1/../../contacts?x=1")
+    assert recorder.call["url"].endswith("/tickets/1%2F..%2F..%2Fcontacts%3Fx%3D1")
+    payload = _payload(zoho_desk.zoho_desk_get_ticket(".."))
+    assert payload["status"] == "error"
+
+
+def test_thread_is_read_in_full_with_plain_text(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "t1", "content": "<p>hi</p>"}))
+    payload = _payload(zoho_desk.zoho_desk_get_ticket_thread("9", "t1"))
+    assert recorder.call["url"].endswith("/api/v1/tickets/9/threads/t1")
+    assert recorder.call["params"] == {"include": "plainText"}
+    assert payload["thread"]["content"] == "<p>hi</p>"
+
+
+def test_threads_and_comments_page_under_their_ticket(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"data": []}), _ok({"data": []}))
+    zoho_desk.zoho_desk_list_ticket_threads("9", limit=500)
+    zoho_desk.zoho_desk_list_ticket_comments("9", limit=500)
+    threads, comments = recorder.calls
+    assert threads["url"].endswith("/api/v1/tickets/9/threads")
+    assert threads["params"] == {"from": 0, "limit": 200}
+    assert comments["url"].endswith("/api/v1/tickets/9/comments")
+    assert comments["params"] == {"include": "plainText", "from": 0, "limit": 100}
+
+
+def test_contacts_and_departments(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(
+        monkeypatch,
+        _ok({"id": "c1"}),
+        _ok({"data": [{"id": "c1"}], "count": 1}),
+        _ok({"data": [{"id": "d1"}]}),
+    )
+    zoho_desk.zoho_desk_get_contact("c1")
+    zoho_desk.zoho_desk_search_contacts(email="a@b.c", name="Ann Lee")
+    zoho_desk.zoho_desk_list_departments()
+    contact, search, departments = recorder.calls
+    assert contact["url"].endswith("/api/v1/contacts/c1")
+    assert contact["params"] == {"include": "accounts"}
+    assert search["url"].endswith("/api/v1/contacts/search")
+    assert search["params"] == {
+        "email": "a@b.c",
+        "fullName": "Ann Lee",
+        "from": 0,
+        "limit": 10,
+    }
+    assert departments["url"].endswith("/api/v1/departments")
+    assert departments["params"] == {"isEnabled": "true", "from": 0, "limit": 50}
+
+
+def test_page_that_does_not_fit_is_trimmed_with_the_dropped_ids(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 600)
+    tickets = [{"id": str(n), "description": "x" * 150} for n in range(8)]
+    _install(monkeypatch, _ok({"data": tickets}))
+    payload = _payload(zoho_desk.zoho_desk_list_tickets(limit=8))
+    assert payload["truncated"] is True
+    kept = [ticket["id"] for ticket in payload["tickets"]]
+    assert kept + payload["omitted_ids"] == [str(n) for n in range(8)]
+
+
+def test_malformed_data_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    _install(monkeypatch, _ok({"data": {"id": "1"}}))
+    payload = _payload(zoho_desk.zoho_desk_list_tickets())
+    assert payload["status"] == "error"
+
+
+def test_search_does_not_offer_a_page_past_its_reach(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    items = [{"id": str(n)} for n in range(10)]
+    _install(monkeypatch, _ok({"data": items, "count": 12000}))
+    payload = _payload(
+        zoho_desk.zoho_desk_search_tickets(text="refund", limit=10, from_index=4990)
+    )
+    assert payload["has_more"] is False
+    assert payload["next_from_index"] is None
+    assert "first 5000 matches" in payload["message"]
+
+
+def test_search_offers_the_last_reachable_page(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    items = [{"id": str(n)} for n in range(9)]
+    _install(monkeypatch, _ok({"data": items, "count": 12000}))
+    payload = _payload(
+        zoho_desk.zoho_desk_search_contacts(text="a", limit=9, from_index=4990)
+    )
+    assert payload["has_more"] is True
+    assert payload["next_from_index"] == 4999

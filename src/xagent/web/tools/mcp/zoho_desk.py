@@ -14,11 +14,13 @@ Configuration, all supplied by the OAuth connect flow:
 
 Scope note: written against the published API v1 reference
 (desk.zoho.com/DeskAPIDocument) and covered by mocked tests; it has not been
-exercised against a live organization (xorbitsai/xagent-saas#3706). Two
-details the reference leaves open are handled defensively: whether an empty
-list answers 204 or ``{"data": []}`` (both are read as empty), and which HTTP
+exercised against a live organization (xorbitsai/xagent-saas#3706). Details
+the reference leaves open are handled defensively: whether an empty list
+answers 204 or ``{"data": []}`` (both are read as empty), and which HTTP
 status carries the rate-limit codes (the error code is read on any error
-status).
+status). Paging always sends ``from`` starting at 0, as the search and
+thread endpoints document; that the list endpoints accept 0 too is still to
+be checked against a live organization.
 """
 
 import json
@@ -31,9 +33,11 @@ from typing import Any, Callable
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
+from .utils import clamp_limit, clamp_offset, success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("zoho-desk-mcp")
@@ -308,6 +312,419 @@ def _run(name: str, call: Callable[[], str]) -> str:
         message = _safe_text(exc)
         logger.error("Error in %s: %s", name, message)
         return _error(message)
+
+
+def _ids_of(items: list[Any]) -> list[Any]:
+    return [item.get("id") for item in items if isinstance(item, dict)]
+
+
+def _success_with_capped_list(field: str, payload: dict[str, Any]) -> str:
+    """A success payload, halving ``payload[field]`` until it fits the output
+    limit.
+
+    Halved entries belong to the page already fetched, so they are not on the
+    next page. Their ids are returned, so a caller can still fetch each one
+    with the matching get tool.
+    """
+    max_output_length = get_tool_max_output_length()
+    items = payload[field]
+
+    def _build(kept: list[Any]) -> str:
+        if len(kept) == len(items):
+            return _success(**payload, truncated=False)
+        return _success(
+            **{**payload, field: kept},
+            truncated=True,
+            omitted_ids=_ids_of(items[len(kept) :]),
+            message=(
+                f"Returned {len(kept)} of {len(items)} {field}; the rest did "
+                "not fit the output size limit and are not on the next page. "
+                "Their ids are in omitted_ids: fetch each with the get tool, "
+                "or re-run with a smaller limit."
+            ),
+        )
+
+    kept = items
+    response = _build(kept)
+    while len(response) > max_output_length and kept:
+        kept = kept[: len(kept) // 2]
+        response = _build(kept)
+    if len(response) > max_output_length:
+        # Even the ids do not fit (only under a very small configured limit):
+        # keep the envelope valid JSON and say how many were left out.
+        response = _success(
+            **{**payload, field: []}, truncated=True, omitted_count=len(items)
+        )
+    return response
+
+
+def _page(
+    path: str,
+    field: str,
+    *,
+    limit: int,
+    max_limit: int,
+    from_index: int,
+    params: dict[str, Any],
+    max_from: int | None = None,
+) -> str:
+    """One page of a Desk list or search endpoint.
+
+    Desk pages by a ``from`` index and a ``limit``; entries are under
+    ``data``. Search answers also carry ``count``, the total number of
+    matches; list answers do not, so a full page is read as "there may be
+    more". An empty answer (204 or no ``data``) is an empty page.
+    ``max_from`` is the highest ``from`` the endpoint accepts (search stops
+    at 4999): a next page that would start past it is not offered.
+    """
+    page_size = clamp_limit(limit, max_limit=max_limit)
+    start = clamp_offset(from_index)
+    body = _request("GET", path, {**params, "from": start, "limit": page_size})
+    items = body.get("data", [])
+    if not isinstance(items, list):
+        raise RuntimeError(f"Zoho Desk returned an unexpected response for {path}")
+    count = body.get("count")
+    if isinstance(count, int) and not isinstance(count, bool):
+        has_more = start + len(items) < count
+    else:
+        count = None
+        has_more = len(items) >= page_size
+    payload: dict[str, Any] = {
+        field: items,
+        "from_index": start,
+        "next_from_index": start + len(items) if has_more else None,
+        "has_more": has_more,
+    }
+    if count is not None:
+        payload["count"] = count
+    if has_more and max_from is not None and start + len(items) > max_from:
+        payload["has_more"] = False
+        payload["next_from_index"] = None
+        payload["message"] = (
+            f"Search reaches only the first {max_from + 1} matches; narrow the "
+            "filters to see the rest."
+        )
+    return _success_with_capped_list(field, payload)
+
+
+def _record(path: str, field: str, params: dict[str, Any] | None = None) -> str:
+    body = _request("GET", path, params)
+    if not body:
+        raise RuntimeError(f"Zoho Desk returned no {field} for {path}")
+    return success_with_capped_dict(field, body)
+
+
+def _require_a_filter(filters: dict[str, Any], names: str) -> None:
+    if all(value is None or value == "" for value in filters.values()):
+        raise ValueError(f"Give at least one of: {names}")
+
+
+def _sort(value: str | None, allowed: tuple[str, ...]) -> str | None:
+    if value is None or value == "":
+        return None
+    choices = (*allowed, *(f"-{name}" for name in allowed))
+    if value not in choices:
+        raise ValueError(f"sort_by must be one of: {', '.join(choices)}")
+    return value
+
+
+DEFAULT_LIMIT = 10
+# Search accepts from 0-4999.
+SEARCH_MAX_FROM = 4999
+
+
+# ---------------------------------------------------------------------------
+# Departments
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_list_departments(
+    enabled_only: bool = True, limit: int = 50, from_index: int = 0
+) -> str:
+    """
+    List the Zoho Desk departments. Creating a ticket needs a department id.
+
+    enabled_only: only departments that are enabled (default true).
+    limit: entries per page, 1-200 (default 50).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page.
+    """
+    return _run(
+        "zoho_desk_list_departments",
+        lambda: _page(
+            "/departments",
+            "departments",
+            limit=limit,
+            max_limit=200,
+            from_index=from_index,
+            params={"isEnabled": "true" if enabled_only else None},
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tickets
+# ---------------------------------------------------------------------------
+
+_TICKET_LIST_SORTS = ("createdTime", "customerResponseTime", "responseDueDate")
+_TICKET_SEARCH_SORTS = (
+    "relevance",
+    "createdTime",
+    "modifiedTime",
+    "customerResponseTime",
+)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_list_tickets(
+    department_id: str | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    assignee_id: str | None = None,
+    sort_by: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    from_index: int = 0,
+) -> str:
+    """
+    List Zoho Desk tickets.
+
+    department_id: only this department's tickets (ids from
+        zoho_desk_list_departments).
+    status: one status or several separated by commas, as named in this
+        help desk (for example Open, On Hold, Closed).
+    priority: for example High, Medium or Low.
+    assignee_id: an agent id, or Unassigned.
+    sort_by: createdTime, customerResponseTime or responseDueDate; prefix
+        with - for descending.
+    limit: entries per page, 1-100 (default 10).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page. has_more is false on the last
+        page.
+
+    To find tickets by text, email or ticket number, use
+    zoho_desk_search_tickets. If truncated is true, the page was trimmed to
+    fit the output limit and the dropped entries are NOT on the next page.
+    """
+    return _run(
+        "zoho_desk_list_tickets",
+        lambda: _page(
+            "/tickets",
+            "tickets",
+            limit=limit,
+            max_limit=100,
+            from_index=from_index,
+            params={
+                "departmentIds": department_id,
+                "status": status,
+                "priority": priority,
+                "assignee": assignee_id,
+                "sortBy": _sort(sort_by, _TICKET_LIST_SORTS),
+                "include": "contacts,assignee",
+            },
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_search_tickets(
+    text: str | None = None,
+    subject: str | None = None,
+    email: str | None = None,
+    ticket_number: str | None = None,
+    status: str | None = None,
+    department_id: str | None = None,
+    contact_id: str | None = None,
+    assignee_id: str | None = None,
+    sort_by: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    from_index: int = 0,
+) -> str:
+    """
+    Search Zoho Desk tickets. Give at least one filter; all given filters
+    must match.
+
+    text: matches any ticket field.
+    subject, email: the ticket subject or the requester's email; * is a
+        wildcard (for example jack*).
+    ticket_number: the number shown to customers (not the ticket id).
+    status: one status or several separated by commas.
+    department_id, contact_id, assignee_id: exact ids.
+    sort_by: relevance, createdTime, modifiedTime or customerResponseTime;
+        prefix with - for descending.
+    limit: entries per page, 1-100 (default 10).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page. Search reaches the first 5000
+        matches. count is the total number of matches.
+
+    If truncated is true, the page was trimmed to fit the output limit and
+    the dropped entries are NOT on the next page.
+    """
+
+    def _call() -> str:
+        filters = {
+            "_all": text,
+            "subject": subject,
+            "email": email,
+            "ticketNumber": ticket_number,
+            "status": status,
+            "departmentId": department_id,
+            "contactId": contact_id,
+            "assigneeId": assignee_id,
+        }
+        _require_a_filter(
+            filters,
+            "text, subject, email, ticket_number, status, department_id, "
+            "contact_id, assignee_id",
+        )
+        return _page(
+            "/tickets/search",
+            "tickets",
+            limit=limit,
+            max_limit=100,
+            from_index=from_index,
+            params={**filters, "sortBy": _sort(sort_by, _TICKET_SEARCH_SORTS)},
+            max_from=SEARCH_MAX_FROM,
+        )
+
+    return _run("zoho_desk_search_tickets", _call)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_get_ticket(ticket_id: str) -> str:
+    """Fetch one Zoho Desk ticket by id, with its contact, assignee and
+    department."""
+    return _run(
+        "zoho_desk_get_ticket",
+        lambda: _record(
+            f"/tickets/{url_path_id(ticket_id, 'ticket_id')}",
+            "ticket",
+            {"include": "contacts,assignee,departments"},
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_list_ticket_threads(
+    ticket_id: str, limit: int = 20, from_index: int = 0
+) -> str:
+    """
+    List the messages (threads) on a Zoho Desk ticket: emails, replies and
+    other channel messages, each with a short summary. Read one message in
+    full with zoho_desk_get_ticket_thread. Internal comments are listed by
+    zoho_desk_list_ticket_comments.
+
+    limit: entries per page, 1-200 (default 20).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page.
+    """
+    return _run(
+        "zoho_desk_list_ticket_threads",
+        lambda: _page(
+            f"/tickets/{url_path_id(ticket_id, 'ticket_id')}/threads",
+            "threads",
+            limit=limit,
+            max_limit=200,
+            from_index=from_index,
+            params={},
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_get_ticket_thread(ticket_id: str, thread_id: str) -> str:
+    """Fetch one message (thread) on a Zoho Desk ticket in full, including
+    its body as HTML (content) and as plain text (plainText)."""
+    return _run(
+        "zoho_desk_get_ticket_thread",
+        lambda: _record(
+            f"/tickets/{url_path_id(ticket_id, 'ticket_id')}"
+            f"/threads/{url_path_id(thread_id, 'thread_id')}",
+            "thread",
+            {"include": "plainText"},
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_list_ticket_comments(
+    ticket_id: str, limit: int = 20, from_index: int = 0
+) -> str:
+    """
+    List the comments on a Zoho Desk ticket. Comments are notes added by
+    agents; isPublic says whether the customer can see one.
+
+    limit: entries per page, 1-100 (default 20).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page.
+    """
+    return _run(
+        "zoho_desk_list_ticket_comments",
+        lambda: _page(
+            f"/tickets/{url_path_id(ticket_id, 'ticket_id')}/comments",
+            "comments",
+            limit=limit,
+            max_limit=100,
+            from_index=from_index,
+            params={"include": "plainText"},
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Contacts
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_get_contact(contact_id: str) -> str:
+    """Fetch one Zoho Desk contact (a customer) by id, with their account."""
+    return _run(
+        "zoho_desk_get_contact",
+        lambda: _record(
+            f"/contacts/{url_path_id(contact_id, 'contact_id')}",
+            "contact",
+            {"include": "accounts"},
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_search_contacts(
+    text: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    name: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    from_index: int = 0,
+) -> str:
+    """
+    Search Zoho Desk contacts (customers). Give at least one filter; all
+    given filters must match.
+
+    text: matches any contact field.
+    email, phone, name: the contact's email, phone or full name; * is a
+        wildcard.
+    limit: entries per page, 1-100 (default 10).
+    from_index: where the page starts, 0 for the first page; pass back the
+        next_from_index of the previous page. count is the total number of
+        matches.
+    """
+
+    def _call() -> str:
+        filters = {"_all": text, "email": email, "phone": phone, "fullName": name}
+        _require_a_filter(filters, "text, email, phone, name")
+        return _page(
+            "/contacts/search",
+            "contacts",
+            limit=limit,
+            max_limit=100,
+            from_index=from_index,
+            params=filters,
+            max_from=SEARCH_MAX_FROM,
+        )
+
+    return _run("zoho_desk_search_contacts", _call)
 
 
 if __name__ == "__main__":

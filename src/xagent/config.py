@@ -339,6 +339,8 @@ GOOGLE_RESTRICTED_SCOPES_ENABLED = "XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED"
 GOOGLE_SHARED_OAUTH_GRANTS_ENABLED = "XAGENT_GOOGLE_SHARED_OAUTH_GRANTS_ENABLED"
 ZOOM_MEETING_WRITE_ENABLED = "XAGENT_ZOOM_MEETING_WRITE_ENABLED"
 GMAIL_WATCH_ENABLED = "XAGENT_GMAIL_WATCH_ENABLED"
+TOBY_GMAIL_MULTI_ACCOUNT_ENABLED = "XAGENT_TOBY_GMAIL_MULTI_ACCOUNT_ENABLED"
+TOBY_GMAIL_MAX_ACCOUNTS = "XAGENT_TOBY_GMAIL_MAX_ACCOUNTS"
 GMAIL_WATCH_RENEWAL_INTERVAL_SECONDS = "XAGENT_GMAIL_WATCH_RENEWAL_INTERVAL_SECONDS"
 GMAIL_WATCH_RENEWAL_LEAD_SECONDS = "XAGENT_GMAIL_WATCH_RENEWAL_LEAD_SECONDS"
 PASSWORD_RESET_EXPIRE_MINUTES = "XAGENT_PASSWORD_RESET_EXPIRE_MINUTES"
@@ -3091,6 +3093,21 @@ def get_gmail_watch_enabled() -> bool:
     push endpoints can be migrated ahead of enabling this flag.
     """
     return _get_bool_env(GMAIL_WATCH_ENABLED, False)
+
+
+def get_toby_gmail_multi_account_enabled() -> bool:
+    """Let an actor (a Toby member) keep several Gmail accounts.
+
+    Off: a Gmail connect replaces every Gmail account the actor has. On: it
+    adds the account, and reconnecting the same Google account replaces only
+    that one. Ordinary (non-actor) connects always replace.
+    """
+    return _get_bool_env(TOBY_GMAIL_MULTI_ACCOUNT_ENABLED, False)
+
+
+def get_toby_gmail_max_accounts() -> int:
+    """How many Gmail accounts one actor may keep while multi-account is on."""
+    return _get_positive_int_env(TOBY_GMAIL_MAX_ACCOUNTS, 5)
 
 
 def get_gmail_watch_renewal_interval_seconds() -> int:

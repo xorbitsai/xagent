@@ -642,6 +642,28 @@ def verify_account(
     return payload
 
 
+class ProviderIdentity(NamedTuple):
+    """The account's own id and, when the reply carries a usable one, its email."""
+
+    provider_user_id: str
+    email: str | None
+
+
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_EMAIL_MAX_LENGTH = 320
+
+
+def _identity_email(data: Mapping[str, Any]) -> str | None:
+    email = data.get("email")
+    if (
+        isinstance(email, str)
+        and len(email) <= _EMAIL_MAX_LENGTH
+        and _EMAIL_RE.fullmatch(email)
+    ):
+        return email
+    return None
+
+
 def fetch_provider_user_id(
     config: ComposioConfig,
     *,
@@ -651,6 +673,27 @@ def fetch_provider_user_id(
     account: Mapping[str, Any],
 ) -> str:
     """Read the account's own id once through Composio's proxy.
+
+    ``account`` is the connected account ``verify_account`` returned.
+    """
+    return fetch_provider_identity(
+        config,
+        account_id=account_id,
+        user_id=user_id,
+        app_id=app_id,
+        account=account,
+    ).provider_user_id
+
+
+def fetch_provider_identity(
+    config: ComposioConfig,
+    *,
+    account_id: str,
+    user_id: str,
+    app_id: str,
+    account: Mapping[str, Any],
+) -> ProviderIdentity:
+    """Read the account's own id, and its email if given, through the proxy.
 
     ``account`` is the connected account ``verify_account`` returned.
     """
@@ -699,7 +742,8 @@ def fetch_provider_user_id(
             upstream_status if type(upstream_status) is int else "-",
         )
         raise ComposioError("identity_missing")
-    return provider_user_id
+    assert isinstance(data, dict)
+    return ProviderIdentity(provider_user_id, _identity_email(data))
 
 
 def delete_account(api_key: str, account_id: str) -> bool:
@@ -1798,7 +1842,7 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             user_id=composio_user,
             toolkit_slug=COMPOSIO_APPS[app_id].toolkit_slug,
         )
-        provider_user_id = fetch_provider_user_id(
+        identity = fetch_provider_identity(
             config,
             account_id=account_id,
             user_id=composio_user,
@@ -1810,7 +1854,8 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             flow=match.flow,
             account_id=account_id,
             composio_user=composio_user,
-            provider_user_id=provider_user_id,
+            provider_user_id=identity.provider_user_id,
+            email=identity.email,
         )
     except ComposioError as exc:
         _log_rejection(exc.reason, app_id, actor_flow=actor_flow)
@@ -1879,6 +1924,112 @@ def _ordinary_catalog_app(db: Session, app_id: str) -> dict[str, Any] | None:
     return app_info
 
 
+def _keeps_several_accounts(flow: _Flow) -> bool:
+    """Whether this connect adds an account instead of replacing the app's."""
+    from ..config import get_toby_gmail_multi_account_enabled
+
+    return (
+        flow.actor_flow
+        and flow.app_id == GMAIL_APP_ID
+        and get_toby_gmail_multi_account_enabled()
+    )
+
+
+def _account_limit_response() -> HTMLResponse:
+    return HTMLResponse(
+        content=(
+            "<h1>Cannot Connect</h1><p>You have already connected the maximum "
+            "number of Gmail accounts, so this account was not connected.</p>"
+            "<p>Close this window, disconnect an account you no longer need, "
+            "and select Connect again.</p>"
+        ),
+        status_code=409,
+    )
+
+
+def _replace_same_account(db: Session, *, flow: _Flow, provider_user_id: str) -> bool:
+    """Drop the owner's rows for this same account, keeping its other accounts.
+
+    Refuses a new account once the owner already has the most allowed.
+    Returns whether a dropped row was the app's default.
+    """
+    from ..config import get_toby_gmail_max_accounts
+    from .models.user_oauth import UserOAuth
+    from .services.user_oauth import (
+        delete_scoped_user_oauth_account,
+        get_default_user_oauth_account_id,
+        scoped_user_oauth_query,
+    )
+
+    owner_key = flow.owner_key
+    assert owner_key is not None
+    accounts = (
+        scoped_user_oauth_query(db, user_id=flow.user_id, resource_owner_key=owner_key)
+        .filter(UserOAuth.provider == flow.app_id)
+        .with_entities(UserOAuth.id, UserOAuth.provider_user_id)
+        .all()
+    )
+    same = [int(row[0]) for row in accounts if row[1] == provider_user_id]
+    if not same and len(accounts) >= get_toby_gmail_max_accounts():
+        db.rollback()
+        raise _Rejected("account_limit_reached", _account_limit_response(), True)
+    default_id = get_default_user_oauth_account_id(
+        db, user_id=flow.user_id, resource_owner_key=owner_key, provider=flow.app_id
+    )
+    for row_id in same:
+        delete_scoped_user_oauth_account(
+            db,
+            user_id=flow.user_id,
+            resource_owner_key=owner_key,
+            provider=flow.app_id,
+            account_id=row_id,
+        )
+    return default_id in same
+
+
+def _keep_a_default(db: Session, *, flow: _Flow, grant_id: int, moved: bool) -> None:
+    """Point the default at the new row when it replaced the default; give an
+    owner without a default its earliest account, so the first account
+    connected is the default."""
+    from .models.user_oauth import UserOAuth
+    from .services.user_oauth import (
+        get_default_user_oauth_account_id,
+        scoped_user_oauth_query,
+        set_default_user_oauth_account,
+    )
+
+    owner_key = flow.owner_key
+    assert owner_key is not None
+    if moved:
+        target = grant_id
+    elif (
+        get_default_user_oauth_account_id(
+            db, user_id=flow.user_id, resource_owner_key=owner_key, provider=flow.app_id
+        )
+        is None
+    ):
+        earliest = (
+            scoped_user_oauth_query(
+                db, user_id=flow.user_id, resource_owner_key=owner_key
+            )
+            .filter(UserOAuth.provider == flow.app_id)
+            .with_entities(UserOAuth.id)
+            .order_by(UserOAuth.id)
+            .first()
+        )
+        assert earliest is not None
+        target = int(earliest[0])
+    else:
+        return
+    set_default_user_oauth_account(
+        db,
+        user_id=flow.user_id,
+        resource_owner_key=owner_key,
+        provider=flow.app_id,
+        account_id=target,
+    )
+
+
 def _store_grant(
     db: Session,
     *,
@@ -1886,6 +2037,7 @@ def _store_grant(
     account_id: str,
     composio_user: str,
     provider_user_id: str,
+    email: str | None = None,
 ) -> Response:
     from .api.auth import _lock_actor_link, _oauth_success_response
     from .models.user import User
@@ -1915,33 +2067,42 @@ def _store_grant(
         from .api.auth import _ensure_user_mcp_server
 
         _ensure_user_mcp_server(db, flow.user_id, app_info)
-    # Replaces this flow owner's own row for the app, never another owner's;
-    # a replaced Composio account is deleted once this commits.
-    delete_scoped_user_oauth_accounts(
-        db,
-        user_id=flow.user_id,
-        resource_owner_key=flow.owner_key,
-        providers=[flow.app_id],
-    )
-    db.add(
-        UserOAuth(
-            user_id=flow.user_id,
-            provider=flow.app_id,
-            resource_owner_key=flow.owner_key,
-            provider_user_id=provider_user_id,
-            access_token=account_id,
-            token_type=COMPOSIO_TOKEN_TYPE,
-            # The grant behind a Composio account was issued to Composio's own
-            # OAuth app, never this deployment's client, so there is no
-            # native issuer to record or revoke with.
-            oauth_provider=None,
-            refresh_token=None,
-            expires_at=None,
-            instance_url=composio_user,
-            scope=None,
-            email=None,
+    multi_account = _keeps_several_accounts(flow)
+    replaced_default = False
+    if multi_account:
+        replaced_default = _replace_same_account(
+            db, flow=flow, provider_user_id=provider_user_id
         )
+    else:
+        # Replaces this flow owner's own row for the app, never another
+        # owner's; a replaced Composio account is deleted once this commits.
+        delete_scoped_user_oauth_accounts(
+            db,
+            user_id=flow.user_id,
+            resource_owner_key=flow.owner_key,
+            providers=[flow.app_id],
+        )
+    grant = UserOAuth(
+        user_id=flow.user_id,
+        provider=flow.app_id,
+        resource_owner_key=flow.owner_key,
+        provider_user_id=provider_user_id,
+        access_token=account_id,
+        token_type=COMPOSIO_TOKEN_TYPE,
+        # The grant behind a Composio account was issued to Composio's own
+        # OAuth app, never this deployment's client, so there is no
+        # native issuer to record or revoke with.
+        oauth_provider=None,
+        refresh_token=None,
+        expires_at=None,
+        instance_url=composio_user,
+        scope=None,
+        email=email if multi_account else None,
     )
+    db.add(grant)
+    if multi_account:
+        db.flush()
+        _keep_a_default(db, flow=flow, grant_id=int(grant.id), moved=replaced_default)
     db.commit()
     return _oauth_success_response(
         redirect_url=flow.redirect, email=None, provider_label=flow.app_id

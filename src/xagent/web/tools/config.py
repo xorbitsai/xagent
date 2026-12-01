@@ -5136,7 +5136,22 @@ class WebToolConfig(BaseToolConfig):
         # already has more than one row from before locking existed (or
         # from a provider whose identity backfill can't always derive a
         # non-NULL provider_user_id).
-        return actor_query.order_by(UserOAuth.id.desc()).first()
+        #
+        # An actor holding several credentials for the app (several Gmail
+        # accounts) has one marked as its default; that one comes first.
+        from ...web.services.user_oauth import get_default_user_oauth_account_id
+
+        default_id = get_default_user_oauth_account_id(
+            oauth_db,
+            user_id=user_id,
+            resource_owner_key=resource_owner_key,
+            provider=app_id,
+        )
+        if default_id is None:
+            return actor_query.order_by(UserOAuth.id.desc()).first()
+        return actor_query.order_by(
+            (UserOAuth.id == default_id).desc(), UserOAuth.id.desc()
+        ).first()
 
     async def _resolve_actor_oauth_access_token_in_worker(
         self,

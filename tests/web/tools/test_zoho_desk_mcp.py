@@ -592,6 +592,183 @@ def test_malformed_data_is_an_error(
     assert payload["status"] == "error"
 
 
+# ---------------------------------------------------------------------------
+# Write tools
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_every_tool_is_classified_and_writes_are_declared():
+    annotations = await _tool_annotations()
+    writes = set(annotations) - READ_TOOLS
+    assert writes == {
+        "zoho_desk_create_ticket",
+        "zoho_desk_update_ticket",
+        "zoho_desk_send_reply",
+        "zoho_desk_add_comment",
+    }
+    for name in (
+        "zoho_desk_create_ticket",
+        "zoho_desk_send_reply",
+        "zoho_desk_add_comment",
+    ):
+        # Declared non-idempotent: a repeat would create a second one.
+        assert annotations[name].idempotentHint is False, name
+        assert annotations[name].readOnlyHint is not True, name
+    assert annotations["zoho_desk_update_ticket"].idempotentHint is True
+    assert annotations["zoho_desk_update_ticket"].destructiveHint is True
+
+
+def test_create_ticket_for_an_existing_contact(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "100", "ticketNumber": "101"}))
+    payload = _payload(
+        zoho_desk.zoho_desk_create_ticket(
+            subject="Refund", department_id="55", contact_id="c1", priority="High"
+        )
+    )
+    call = recorder.call
+    assert call["method"] == "POST"
+    assert call["url"].endswith("/api/v1/tickets")
+    assert call["json"] == {
+        "subject": "Refund",
+        "departmentId": "55",
+        "priority": "High",
+        "contactId": "c1",
+    }
+    assert payload["ticket"]["id"] == "100"
+
+
+def test_create_ticket_by_contact_email(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "100"}))
+    zoho_desk.zoho_desk_create_ticket(
+        subject="Refund",
+        department_id="55",
+        contact_email="ann@example.com",
+        contact_last_name="Lee",
+    )
+    assert recorder.call["json"]["contact"] == {
+        "email": "ann@example.com",
+        "lastName": "Lee",
+    }
+    assert "contactId" not in recorder.call["json"]
+
+
+@pytest.mark.parametrize(
+    "contact", [{}, {"contact_id": "c1", "contact_email": "ann@example.com"}]
+)
+def test_create_ticket_needs_exactly_one_contact(
+    configured_env: None, contact: dict[str, str]
+):
+    payload = _payload(
+        zoho_desk.zoho_desk_create_ticket(subject="s", department_id="55", **contact)
+    )
+    assert payload["status"] == "error"
+    assert "exactly one" in payload["message"]
+
+
+def test_create_ticket_that_may_have_landed_says_to_check_first(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    _install(monkeypatch, requests.ConnectionError("reset"))
+    payload = _payload(
+        zoho_desk.zoho_desk_create_ticket(
+            subject="s", department_id="55", contact_id="c1"
+        )
+    )
+    assert payload["status"] == "error"
+    assert "may have been created" in payload["message"]
+    assert "zoho_desk_search_tickets" in payload["message"]
+
+
+def test_update_ticket_patches_only_the_given_fields(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "9", "status": "Closed"}))
+    zoho_desk.zoho_desk_update_ticket("9", status="Closed", assignee_id="a1")
+    assert recorder.call["method"] == "PATCH"
+    assert recorder.call["url"].endswith("/api/v1/tickets/9")
+    assert recorder.call["json"] == {"status": "Closed", "assigneeId": "a1"}
+
+
+def test_update_ticket_needs_a_field(configured_env: None):
+    payload = _payload(zoho_desk.zoho_desk_update_ticket("9"))
+    assert payload["status"] == "error"
+    assert "at least one" in payload["message"]
+
+
+def test_send_reply_emails_from_a_support_address(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "t2", "direction": "out"}))
+    payload = _payload(
+        zoho_desk.zoho_desk_send_reply(
+            "9",
+            content="Thanks, refunded.",
+            to="ann@example.com",
+            from_email_address="support@acme.zohodesk.com",
+        )
+    )
+    call = recorder.call
+    assert call["method"] == "POST"
+    assert call["url"].endswith("/api/v1/tickets/9/sendReply")
+    assert call["json"] == {
+        "channel": "EMAIL",
+        "content": "Thanks, refunded.",
+        "contentType": "plainText",
+        "to": "ann@example.com",
+        "fromEmailAddress": "support@acme.zohodesk.com",
+    }
+    assert payload["thread"]["id"] == "t2"
+
+
+def test_send_reply_that_may_have_gone_out_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(
+        monkeypatch,
+        _FakeResponse(status_code=503, text="", headers={"Retry-After": "1"}),
+    )
+    payload = _payload(
+        zoho_desk.zoho_desk_send_reply(
+            "9", content="x", to="a@b.c", from_email_address="s@b.c"
+        )
+    )
+    assert len(recorder.calls) == 1
+    assert "may have been sent" in payload["message"]
+
+
+def test_add_comment_is_internal_by_default(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "m1"}))
+    zoho_desk.zoho_desk_add_comment("9", content="Called the customer.")
+    assert recorder.call["url"].endswith("/api/v1/tickets/9/comments")
+    assert recorder.call["json"] == {
+        "content": "Called the customer.",
+        "isPublic": False,
+        "contentType": "plainText",
+    }
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: zoho_desk.zoho_desk_add_comment("9", content="x", content_type="md"),
+        lambda: zoho_desk.zoho_desk_add_comment("9", content=" "),
+        lambda: zoho_desk.zoho_desk_send_reply(
+            "9", content="x", to="", from_email_address="s@b.c"
+        ),
+    ],
+)
+def test_bad_write_input_is_refused_before_any_request(configured_env: None, call):
+    payload = _payload(call())
+    assert payload["status"] == "error"
+
+
 def test_search_does_not_offer_a_page_past_its_reach(
     monkeypatch: pytest.MonkeyPatch, configured_env: None
 ):
@@ -615,3 +792,42 @@ def test_search_offers_the_last_reachable_page(
     )
     assert payload["has_more"] is True
     assert payload["next_from_index"] == 4999
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: zoho_desk.zoho_desk_update_ticket("9", status=""),
+        lambda: zoho_desk.zoho_desk_update_ticket("9", assignee_id=" "),
+        lambda: zoho_desk.zoho_desk_create_ticket(
+            subject="s", department_id="55", contact_id="c1", priority=""
+        ),
+        lambda: zoho_desk.zoho_desk_send_reply(
+            "9", content="x", to="a@b.c", from_email_address="s@b.c", cc=""
+        ),
+    ],
+)
+def test_blank_field_is_refused_rather_than_sent(configured_env: None, call):
+    """An empty string could read as "clear this field" (for example
+    unassigning the ticket), so it never reaches Zoho."""
+    payload = _payload(call())
+    assert payload["status"] == "error"
+    assert "cannot be empty" in payload["message"]
+
+
+def test_message_body_keeps_a_trailing_newline(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "m1"}))
+    zoho_desk.zoho_desk_add_comment("9", content="Called the customer.\n")
+    assert recorder.call["json"]["content"] == "Called the customer.\n"
+
+
+def test_update_that_may_have_landed_says_to_check_first(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    _install(monkeypatch, _FakeResponse(status_code=500, text=""))
+    payload = _payload(zoho_desk.zoho_desk_update_ticket("9", status="Closed"))
+    assert payload["status"] == "error"
+    assert "may have been saved" in payload["message"]
+    assert "zoho_desk_get_ticket" in payload["message"]

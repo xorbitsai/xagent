@@ -37,7 +37,14 @@ from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
-from .utils import clamp_limit, clamp_offset, success_with_capped_dict, url_path_id
+from .utils import (
+    clamp_limit,
+    clamp_offset,
+    require_clean_identifier,
+    require_clean_text,
+    success_with_capped_dict,
+    url_path_id,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("zoho-desk-mcp")
@@ -725,6 +732,265 @@ def zoho_desk_search_contacts(
         )
 
     return _run("zoho_desk_search_contacts", _call)
+
+
+# ---------------------------------------------------------------------------
+# Writes
+# ---------------------------------------------------------------------------
+
+# A repeat would create a second ticket, reply or comment.
+WRITE = ToolAnnotations(destructiveHint=False, idempotentHint=False)
+# A repeat sets the same fields to the same values; it overwrites what was
+# there before.
+OVERWRITE = ToolAnnotations(destructiveHint=True, idempotentHint=True)
+
+_CONTENT_TYPES = ("plainText", "html")
+
+
+def _content_type(value: str) -> str:
+    if value not in _CONTENT_TYPES:
+        raise ValueError(f"content_type must be one of: {', '.join(_CONTENT_TYPES)}")
+    return value
+
+
+def _optional(fields: dict[str, str | None]) -> dict[str, str]:
+    """The given fields, each checked to be non-blank: an empty string would
+    otherwise reach Zoho, which may read it as "clear this field"."""
+    return {
+        key: require_clean_text(value, key)
+        for key, value in fields.items()
+        if value is not None
+    }
+
+
+def _message_body(value: str, field_name: str) -> str:
+    """A reply or comment body: any text that is not blank. Leading and
+    trailing whitespace, such as a final newline, is kept as written."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} cannot be empty")
+    return value
+
+
+def _write(
+    method: str, path: str, body: dict[str, Any], *, check_before_retry: str
+) -> dict[str, Any]:
+    try:
+        return _request(method, path, body=body)
+    except _OutcomeUnknownError as exc:
+        raise RuntimeError(f"{exc}. {check_before_retry}") from None
+
+
+@mcp.tool(annotations=WRITE)
+def zoho_desk_create_ticket(
+    subject: str,
+    department_id: str,
+    contact_id: str | None = None,
+    contact_email: str | None = None,
+    contact_last_name: str | None = None,
+    contact_first_name: str | None = None,
+    description: str | None = None,
+    priority: str | None = None,
+    status: str | None = None,
+    assignee_id: str | None = None,
+) -> str:
+    """
+    Create a Zoho Desk ticket. Depending on this help desk's settings, Zoho
+    Desk may email the contact an acknowledgement.
+
+    subject: the ticket subject (up to 255 characters).
+    department_id: the department to file it in (ids from
+        zoho_desk_list_departments).
+    contact_id or contact_email: who the ticket is for; give exactly one.
+        With contact_email, Zoho Desk uses the contact that has this email,
+        or creates one; give contact_last_name (and contact_first_name) for
+        a new contact.
+    description: the ticket body.
+    priority: for example High, Medium or Low.
+    status: a status of this help desk, for example Open.
+    assignee_id: the agent to assign it to.
+    """
+
+    def _call() -> str:
+        require_clean_text(subject, "subject")
+        require_clean_identifier(department_id, "department_id")
+        if (contact_id is None) == (contact_email is None):
+            raise ValueError("Give exactly one of contact_id or contact_email")
+        body: dict[str, Any] = {
+            "subject": subject,
+            "departmentId": department_id,
+            **_optional(
+                {
+                    "priority": priority,
+                    "status": status,
+                    "assigneeId": assignee_id,
+                }
+            ),
+        }
+        if description is not None:
+            body["description"] = _message_body(description, "description")
+        if contact_id is not None:
+            body["contactId"] = require_clean_identifier(contact_id, "contact_id")
+        else:
+            body["contact"] = _optional(
+                {
+                    "email": contact_email,
+                    "lastName": contact_last_name,
+                    "firstName": contact_first_name,
+                }
+            )
+        created = _write(
+            "POST",
+            "/tickets",
+            body,
+            check_before_retry=(
+                "The ticket may have been created: look for it with "
+                "zoho_desk_search_tickets before creating it again"
+            ),
+        )
+        return success_with_capped_dict("ticket", created)
+
+    return _run("zoho_desk_create_ticket", _call)
+
+
+@mcp.tool(annotations=OVERWRITE)
+def zoho_desk_update_ticket(
+    ticket_id: str,
+    status: str | None = None,
+    priority: str | None = None,
+    assignee_id: str | None = None,
+    department_id: str | None = None,
+    subject: str | None = None,
+) -> str:
+    """
+    Change fields of a Zoho Desk ticket. Only the fields given are changed;
+    give at least one. Depending on this help desk's settings, a change such
+    as closing the ticket or reassigning it may notify the customer or the
+    agent.
+
+    status: a status of this help desk, for example Open, On Hold or Closed.
+    priority: for example High, Medium or Low.
+    assignee_id: the agent to assign it to.
+    department_id: move it to this department.
+    subject: the new subject.
+    """
+
+    def _call() -> str:
+        fields = _optional(
+            {
+                "status": status,
+                "priority": priority,
+                "assigneeId": assignee_id,
+                "departmentId": department_id,
+                "subject": subject,
+            }
+        )
+        if not fields:
+            raise ValueError(
+                "Give at least one of: status, priority, assignee_id, "
+                "department_id, subject"
+            )
+        path = f"/tickets/{url_path_id(ticket_id, 'ticket_id')}"
+        updated = _write(
+            "PATCH",
+            path,
+            fields,
+            check_before_retry=(
+                "The change may have been saved: check with zoho_desk_get_ticket"
+            ),
+        )
+        return success_with_capped_dict("ticket", updated)
+
+    return _run("zoho_desk_update_ticket", _call)
+
+
+@mcp.tool(annotations=WRITE)
+def zoho_desk_send_reply(
+    ticket_id: str,
+    content: str,
+    to: str,
+    from_email_address: str,
+    cc: str | None = None,
+    content_type: str = "plainText",
+) -> str:
+    """
+    Email a reply to the customer on a Zoho Desk ticket. The customer
+    receives it.
+
+    content: the reply text.
+    to: the recipient email addresses, separated by commas; usually the
+        ticket's contact email (from zoho_desk_get_ticket).
+    from_email_address: a support address configured in this help desk; the
+        ticket's earlier threads show the one in use.
+    cc: more recipients, separated by commas.
+    content_type: plainText (default) or html.
+
+    To add a note the customer does not see, use zoho_desk_add_comment.
+    """
+
+    def _call() -> str:
+        body: dict[str, Any] = {
+            "channel": "EMAIL",
+            "content": _message_body(content, "content"),
+            "contentType": _content_type(content_type),
+            **_optional(
+                {
+                    "to": to,
+                    "fromEmailAddress": from_email_address,
+                    "cc": cc,
+                }
+            ),
+        }
+        path = f"/tickets/{url_path_id(ticket_id, 'ticket_id')}/sendReply"
+        sent = _write(
+            "POST",
+            path,
+            body,
+            check_before_retry=(
+                "The reply may have been sent: check with "
+                "zoho_desk_list_ticket_threads before replying again"
+            ),
+        )
+        return success_with_capped_dict("thread", sent)
+
+    return _run("zoho_desk_send_reply", _call)
+
+
+@mcp.tool(annotations=WRITE)
+def zoho_desk_add_comment(
+    ticket_id: str,
+    content: str,
+    is_public: bool = False,
+    content_type: str = "plainText",
+) -> str:
+    """
+    Add a comment to a Zoho Desk ticket. A comment is internal unless
+    is_public is true. To email the customer, use zoho_desk_send_reply;
+    depending on this help desk's settings, a public comment may also notify
+    them.
+
+    content: the comment text.
+    is_public: let the customer see it in the help center (default false).
+    content_type: plainText (default) or html.
+    """
+
+    def _call() -> str:
+        path = f"/tickets/{url_path_id(ticket_id, 'ticket_id')}/comments"
+        added = _write(
+            "POST",
+            path,
+            {
+                "content": _message_body(content, "content"),
+                "isPublic": is_public,
+                "contentType": _content_type(content_type),
+            },
+            check_before_retry=(
+                "The comment may have been added: check with "
+                "zoho_desk_list_ticket_comments before adding it again"
+            ),
+        )
+        return success_with_capped_dict("comment", added)
+
+    return _run("zoho_desk_add_comment", _call)
 
 
 if __name__ == "__main__":

@@ -160,7 +160,8 @@ def downgrade() -> None:
             continue
         if dialect == "postgresql":
             _pg(pg_statement)
-        elif dialect == "sqlite":
+        elif dialect == "sqlite" and not context.as_sql:
+            # Batch mode rebuilds the table, which needs a live connection.
             with op.batch_alter_table(TABLE) as batch:
                 batch.drop_column(column)
         else:

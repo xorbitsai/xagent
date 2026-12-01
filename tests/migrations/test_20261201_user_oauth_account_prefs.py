@@ -220,3 +220,15 @@ def test_model_declares_the_migrated_columns_and_index():
         assert str(index.dialect_options[dialect]["where"]) == (
             "resource_owner_key IS NOT NULL AND is_default"
         )
+
+
+@pytest.mark.parametrize("step", ["upgrade", "downgrade"])
+def test_offline_sqlite_sql_needs_no_live_connection(step):
+    migration = importlib.import_module(MIGRATION)
+    buffer = io.StringIO()
+    context = MigrationContext.configure(
+        dialect_name="sqlite", opts={"as_sql": True, "output_buffer": buffer}
+    )
+    with Operations.context(context):
+        getattr(migration, step)()
+    assert ("is_default" in buffer.getvalue()) and ("label" in buffer.getvalue())

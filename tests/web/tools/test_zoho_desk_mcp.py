@@ -831,3 +831,27 @@ def test_update_that_may_have_landed_says_to_check_first(
     assert payload["status"] == "error"
     assert "may have been saved" in payload["message"]
     assert "zoho_desk_get_ticket" in payload["message"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _FakeResponse(status_code=502, text="<html>" + "gateway " * 2000 + "</html>"),
+        requests.ConnectionError("reset " * 2000),
+    ],
+)
+def test_check_before_retry_survives_a_long_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, failure: Any
+):
+    """The bounded error keeps the instruction and trims only the diagnostic,
+    so a later retry is still told to check first."""
+    _install(monkeypatch, failure)
+    payload = _payload(
+        zoho_desk.zoho_desk_create_ticket(
+            subject="s", department_id="55", contact_id="c1"
+        )
+    )
+    assert payload["status"] == "error"
+    assert payload["message"].startswith("The ticket may have been created")
+    assert "zoho_desk_search_tickets before creating it again" in payload["message"]
+    assert len(payload["message"]) < 1100

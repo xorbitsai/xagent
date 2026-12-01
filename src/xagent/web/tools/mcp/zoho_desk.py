@@ -777,7 +777,9 @@ def _write(
     try:
         return _request(method, path, body=body)
     except _OutcomeUnknownError as exc:
-        raise RuntimeError(f"{exc}. {check_before_retry}") from None
+        # The instruction comes first: _run bounds the whole message, and a
+        # long diagnostic must lose its own tail, never this instruction.
+        raise RuntimeError(f"{check_before_retry}. Details: {exc}") from None
 
 
 @mcp.tool(annotations=WRITE)

@@ -14,13 +14,20 @@ from ..auth_dependencies import get_current_user
 from ..models.chat_message import TaskChatMessage
 from ..models.database import get_db
 from ..models.task import Task
-from ..models.trigger import AgentTrigger, TriggerAuditOutcome, TriggerRun
+from ...config import get_trigger_callback_base_url
+from ..models.trigger import (
+    AgentTrigger,
+    TriggerAuditOutcome,
+    TriggerRun,
+    TriggerType,
+)
 from ..models.user import User
 from ..models.workforce import Workforce
 from ..services.assistant_history_safety import client_safe_assistant_history_content
 from ..services.gmail_provisioning import reconcile_gmail_trigger_provisioning
 from ..services.trigger_providers import (
     CallbackRequestContext,
+    maybe_get_trigger_provider,
     process_trigger_callback,
     record_trigger_audit,
     record_trigger_audit_best_effort,
@@ -62,7 +69,7 @@ router = APIRouter(tags=["triggers"])
 
 
 class TriggerCreateRequest(BaseModel):
-    type: Literal["webhook", "scheduled", "gmail"]
+    type: Literal["webhook", "scheduled", "gmail", "github"]
     name: str | None = Field(default=None, max_length=200)
     enabled: bool = True
     config: dict[str, Any] = Field(default_factory=dict)
@@ -97,6 +104,7 @@ class TriggerResponse(BaseModel):
     webhook_token: str | None
     webhook_secret: str | None = None
     callback_id: str | None = None
+    callback_url: str | None = None
     provisioning_status: str | None = None
     provisioning_error: str | None = None
     next_run_at: str | None
@@ -158,6 +166,16 @@ def _dt(value: datetime | None) -> str | None:
     return format_datetime_for_api(value)
 
 
+def _callback_url(trigger: AgentTrigger) -> str | None:
+    """Where an owner-registered provider (GitHub) must deliver its events."""
+    if str(trigger.type) != TriggerType.GITHUB.value or not trigger.callback_id:
+        return None
+    base_url = get_trigger_callback_base_url()
+    if not base_url:
+        return None
+    return f"{base_url.rstrip('/')}/api/triggers/callback/github/{trigger.callback_id}"
+
+
 def _serialize_trigger(
     trigger: AgentTrigger, *, webhook_secret: str | None = None
 ) -> TriggerResponse:
@@ -176,6 +194,7 @@ def _serialize_trigger(
         webhook_token=trigger.webhook_token,
         webhook_secret=webhook_secret,
         callback_id=trigger.callback_id,
+        callback_url=_callback_url(trigger),
         provisioning_status=trigger.provisioning_status,
         provisioning_error=trigger.provisioning_error,
         next_run_at=_dt(cast(datetime | None, trigger.next_run_at)),
@@ -988,6 +1007,25 @@ class TriggerCallbackResponse(BaseModel):
     duplicates: int = 0
 
 
+async def _read_callback_body(request: Request, provider: str) -> bytes:
+    """Read the raw callback body, bounded by the provider's declared cap."""
+    registered = maybe_get_trigger_provider(provider)
+    limit = getattr(registered, "max_body_bytes", None)
+    if not isinstance(limit, int):
+        return await request.body()
+    declared = request.headers.get("content-length", "")
+    if declared.isdecimal() and int(declared) > limit:
+        raise HTTPException(status_code=413, detail="Callback body too large")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail="Callback body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post(
     "/api/triggers/callback/{provider}/{callback_id}",
     response_model=TriggerCallbackResponse,
@@ -1030,7 +1068,7 @@ async def receive_trigger_callback(
                 detail="Callback credentials must be sent via headers",
             )
 
-    raw_body = await request.body()
+    raw_body = await _read_callback_body(request, provider)
     context = CallbackRequestContext(
         provider=provider,
         callback_id=callback_id,

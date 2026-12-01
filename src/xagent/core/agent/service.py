@@ -388,6 +388,11 @@ class AgentService:
         self.allowed_skills = allowed_skills
         if self._execution_adapter is not None:
             self._execution_adapter.config.allowed_skills = allowed_skills
+        # Tools built from tool_config are reused across turns; keep the
+        # allowlist their skill doc tools read in sync.
+        setter = getattr(self.tool_config, "set_allowed_skills", None)
+        if callable(setter):
+            setter(allowed_skills)
 
     def supports_live_control(self) -> bool:
         return True

@@ -3275,6 +3275,10 @@ class WebToolConfig(BaseToolConfig):
         """Get allowed skill names. None means all skills are allowed."""
         return self._allowed_skills
 
+    def set_allowed_skills(self, allowed_skills: Optional[List[str]]) -> None:
+        """Replace the allowlist; skill doc tools read it on every call."""
+        self._allowed_skills = allowed_skills
+
     def get_skill_scope_context(self) -> Any:
         """Build detached runtime identity for read-only skill providers."""
         from ..services.skill_runtime import build_detached_skill_scope

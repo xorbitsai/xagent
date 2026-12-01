@@ -401,16 +401,6 @@ class GithubProvider:
                     user_id=identity.user_id,
                     oauth_account_id=current.oauth_account_id,
                 )
-                if current.oauth_account_id is None:
-                    # Make the account authoritative before the first remote
-                    # write: updates may no longer change it and teardown reads
-                    # it from the config, so both use the account that creates
-                    # the hook.
-                    stored = _stored_config(fresh)
-                    stored["oauth_account_id"] = int(account.id)
-                    setattr(fresh, "config", stored)
-                    db.add(fresh)
-                    db.commit()
                 # Refresh commits, which also ends the row lock: reload after.
                 token = await ensure_fresh_token(db, account)
                 fresh = _reload_verified(db, identity)
@@ -512,7 +502,13 @@ class GithubProvider:
                 config if isinstance(config, dict) else {}
             ).oauth_account_id
         except TriggerConfigError:
-            account_id = None
+            logger.warning(
+                "GitHub trigger %s has no usable account in its config; "
+                "its webhook on %s cannot be removed automatically",
+                trigger_id,
+                repository,
+            )
+            return
         try:
             account = resolve_github_account(
                 db, user_id=user_id, oauth_account_id=account_id

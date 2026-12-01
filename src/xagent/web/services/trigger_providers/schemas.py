@@ -391,10 +391,12 @@ GITHUB_ACTION_EVENTS = frozenset(
 class GithubTriggerConfig(BaseTriggerConfig):
     type: Literal["github"] = "github"
     repository: str
-    """``owner/name`` of the repository whose events fire this trigger."""
-    oauth_account_id: int | None = None
-    """Connected GitHub account used to manage the hook. Defaults to the
-    owner's most recently connected GitHub account."""
+    """``owner/name`` of the repository whose events fire this trigger. Fixed
+    for the trigger's lifetime."""
+    oauth_account_id: int
+    """Connected GitHub account that manages the hook. Required and fixed for
+    the trigger's lifetime: the account that creates the hook is the one that
+    must remove it."""
 
     @field_validator("repository")
     @classmethod
@@ -411,11 +413,9 @@ class GithubTriggerConfig(BaseTriggerConfig):
 
     @field_validator("oauth_account_id", mode="before")
     @classmethod
-    def _account_id(cls, value: Any) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool):
-            raise ValueError("oauth_account_id must be a positive integer")
+    def _account_id(cls, value: Any) -> int:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("github trigger requires oauth_account_id")
         if isinstance(value, int) and value > 0:
             return value
         if isinstance(value, str) and value.isascii() and value.isdecimal():

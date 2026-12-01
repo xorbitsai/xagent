@@ -731,22 +731,37 @@ def _validate_config(
             oauth_account_id=getattr(typed, "oauth_account_id", None),
         )
     if trigger_type == TriggerType.GITHUB.value:
+        _resolve_github_account_id(
+            db, user_id=user_id, oauth_account_id=typed.oauth_account_id
+        )
         if existing_config is not None:
-            _keep_github_binding_identity(config, typed, existing_config)
+            _keep_github_binding_identity(typed, existing_config)
         # The repository binding; the provider appends "#<hook id>" once the
         # hook exists.
         return str(typed.repository).lower()
     return None
 
 
-def _keep_github_binding_identity(
-    config: dict[str, Any], typed: Any, existing_config: dict[str, Any]
+def _resolve_github_account_id(
+    db: Session, *, user_id: int, oauth_account_id: int
 ) -> None:
+    """Require the selected account to be one of the owner's GitHub grants."""
+    account = get_scoped_user_oauth_account(
+        db,
+        user_id=int(user_id),
+        account_id=int(oauth_account_id),
+        resource_owner_key=None,
+    )
+    if account is None or account.provider != "github":
+        raise TriggerServiceError("GitHub account not found")
+
+
+def _keep_github_binding_identity(typed: Any, existing_config: dict[str, Any]) -> None:
     """Pin a GitHub trigger's repository and account for its whole lifetime.
 
     The webhook lives on one repository and was created with one account, and
     every teardown path depends on both staying put; changing either means
-    creating a new trigger. An omitted account keeps the stored one.
+    creating a new trigger.
     """
     try:
         existing = parse_trigger_config(TriggerType.GITHUB.value, existing_config)
@@ -757,11 +772,7 @@ def _keep_github_binding_identity(
             "A GitHub trigger's repository cannot be changed; "
             "create a new trigger for the other repository"
         )
-    if existing.oauth_account_id is None:
-        return
-    if typed.oauth_account_id is None:
-        config["oauth_account_id"] = existing.oauth_account_id
-    elif int(typed.oauth_account_id) != int(existing.oauth_account_id):
+    if int(typed.oauth_account_id) != int(existing.oauth_account_id):
         raise TriggerServiceError(
             "A GitHub trigger's connected account cannot be changed; "
             "create a new trigger to use another account"
@@ -825,7 +836,20 @@ def _register_trigger_with_provider(db: Session, trigger: AgentTrigger) -> None:
     provider = maybe_get_trigger_provider(str(trigger.type))
     if provider is None:
         return
+    trigger_id = int(trigger.id)
+    callback_id = str(trigger.callback_id) if trigger.callback_id else None
     _run_provider_coro(provider.register(db, trigger, trigger.config))
+    if callback_id is not None:
+        # The row may have been deleted during provisioning, and SQLite can
+        # hand its integer id to another trigger. Never refresh or return the
+        # row that now answers to this id.
+        current = (
+            db.query(AgentTrigger.callback_id)
+            .filter(AgentTrigger.id == trigger_id)
+            .scalar()
+        )
+        if current != callback_id:
+            raise TriggerNotFoundError("Trigger not found")
     db.refresh(trigger)
 
 

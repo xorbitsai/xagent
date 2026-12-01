@@ -13,7 +13,6 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy.exc import InvalidRequestError
 
 from xagent.web.api.triggers import _read_callback_body
 from xagent.web.models.agent import Agent, AgentStatus
@@ -35,6 +34,7 @@ from xagent.web.services.trigger_providers import (
 )
 from xagent.web.services.trigger_providers.github import MAX_BODY_BYTES
 from xagent.web.services.triggers import (
+    TriggerNotFoundError,
     TriggerServiceError,
     create_agent_trigger,
     delete_agent_trigger,
@@ -196,13 +196,34 @@ def _connect_github(
     return account
 
 
+def _account_id(db, user) -> int:
+    """The user's most recently connected GitHub account."""
+    account = (
+        db.query(UserOAuth)
+        .filter(UserOAuth.user_id == user.id, UserOAuth.provider == "github")
+        .order_by(UserOAuth.id.desc())
+        .first()
+    )
+    assert account is not None, "connect a GitHub account first"
+    return int(account.id)
+
+
+def _cfg(db, user, **extra):
+    """A valid GitHub trigger config (the account is required)."""
+    return {
+        "repository": "Acme/Widgets",
+        "oauth_account_id": _account_id(db, user),
+        **extra,
+    }
+
+
 def _create(db, user, agent, **config):
     return create_agent_trigger(
         db,
         user_id=user.id,
         agent_id=agent.id,
         trigger_type="github",
-        config={"repository": "Acme/Widgets", **config},
+        config=_cfg(db, user, **config),
     )[0]
 
 
@@ -449,7 +470,7 @@ def test_unchanged_update_reuses_hook_and_rotation_pushes_new_secret(
         user_id=user.id,
         agent_id=agent.id,
         trigger_id=trigger.id,
-        updates={"name": "renamed", "config": {"repository": "Acme/Widgets"}},
+        updates={"name": "renamed", "config": _cfg(db_session, user)},
     )
     assert github.methods() == ["POST", "PATCH"]
     assert trigger.resource_id == "acme/widgets#1001"
@@ -477,7 +498,7 @@ def test_repository_cannot_be_changed_after_creation(db_session, owner, github):
             user_id=user.id,
             agent_id=agent.id,
             trigger_id=trigger.id,
-            updates={"config": {"repository": "Acme/Gadgets"}},
+            updates={"config": _cfg(db_session, user, repository="Acme/Gadgets")},
         )
     # Same repository with different casing is the same repository.
     update_agent_trigger(
@@ -485,14 +506,12 @@ def test_repository_cannot_be_changed_after_creation(db_session, owner, github):
         user_id=user.id,
         agent_id=agent.id,
         trigger_id=trigger.id,
-        updates={"config": {"repository": "acme/widgets"}},
+        updates={"config": _cfg(db_session, user, repository="acme/widgets")},
     )
     assert trigger.resource_id == "acme/widgets#1001"
 
 
-def test_account_is_pinned_at_registration_and_cannot_be_changed(
-    db_session, owner, github
-):
+def test_account_is_fixed_after_creation(db_session, owner, github):
     user, agent = owner
     first = _connect_github(db_session, user, token="gho_test", provider_user_id="1")
     other = _connect_github(db_session, user, token="gho_other", provider_user_id="2")
@@ -503,45 +522,28 @@ def test_account_is_pinned_at_registration_and_cannot_be_changed(
         trigger_type="github",
         config={"repository": "Acme/Widgets", "oauth_account_id": first.id},
     )[0]
-    assert trigger.config["oauth_account_id"] == first.id
+    assert set(github.tokens) == {"Bearer gho_test"}
 
-    # An update that omits the account keeps the pinned one.
-    update_agent_trigger(
+    update_agent_trigger(  # the same account is accepted
         db_session,
         user_id=user.id,
         agent_id=agent.id,
         trigger_id=trigger.id,
-        updates={"config": {"repository": "Acme/Widgets", "event_types": ["push"]}},
+        updates={"config": _cfg(db_session, user, oauth_account_id=first.id)},
     )
+    for config in (
+        _cfg(db_session, user, oauth_account_id=other.id),  # another account
+        {"repository": "Acme/Widgets"},  # no account at all
+    ):
+        with pytest.raises(TriggerServiceError):
+            update_agent_trigger(
+                db_session,
+                user_id=user.id,
+                agent_id=agent.id,
+                trigger_id=trigger.id,
+                updates={"config": config},
+            )
     assert trigger.config["oauth_account_id"] == first.id
-    with pytest.raises(TriggerServiceError, match="account cannot be changed"):
-        update_agent_trigger(
-            db_session,
-            user_id=user.id,
-            agent_id=agent.id,
-            trigger_id=trigger.id,
-            updates={
-                "config": {"repository": "Acme/Widgets", "oauth_account_id": other.id}
-            },
-        )
-
-
-def test_default_account_is_pinned_so_a_newer_connection_cannot_hijack_teardown(
-    db_session, owner, github
-):
-    user, agent = owner
-    _connect_github(db_session, user, token="gho_test", provider_user_id="1")
-    trigger = _create(db_session, user, agent)  # no account id: newest is used
-    assert trigger.config["oauth_account_id"] is not None
-    _connect_github(db_session, user, token="gho_newer", provider_user_id="2")
-    github.tokens.clear()
-
-    delete_agent_trigger(
-        db_session, user_id=user.id, agent_id=agent.id, trigger_id=trigger.id
-    )
-
-    assert github.hooks == {}
-    assert set(github.tokens) == {"Bearer gho_test"}
 
 
 def test_permission_failure_is_a_provisioning_error(db_session, owner, github):
@@ -555,12 +557,26 @@ def test_permission_failure_is_a_provisioning_error(db_session, owner, github):
     assert trigger.resource_id == "acme/widgets"
 
 
-def test_missing_github_connection_is_a_provisioning_error(db_session, owner, github):
+def test_creation_requires_one_of_the_owners_github_accounts(db_session, owner, github):
     user, agent = owner
-    trigger = _create(db_session, user, agent)
-
-    assert trigger.provisioning_status == TriggerProvisioningStatus.FAILED.value
-    assert "connect GitHub" in str(trigger.provisioning_error)
+    foreign = User(username="gh-other", password_hash="hash", is_admin=False)
+    db_session.add(foreign)
+    db_session.commit()
+    foreign_account = _connect_github(db_session, foreign, provider_user_id="9")
+    _connect_github(db_session, user)
+    for config in (
+        {"repository": "Acme/Widgets"},  # missing
+        {"repository": "Acme/Widgets", "oauth_account_id": 99999},  # unknown
+        {"repository": "Acme/Widgets", "oauth_account_id": foreign_account.id},
+    ):
+        with pytest.raises(TriggerServiceError):
+            create_agent_trigger(
+                db_session,
+                user_id=user.id,
+                agent_id=agent.id,
+                trigger_type="github",
+                config=config,
+            )
     assert github.calls == []
 
 
@@ -586,25 +602,27 @@ def test_composio_grants_cannot_manage_hooks(db_session, owner, github):
 )
 def test_invalid_config_is_rejected(db_session, owner, github, config):
     user, agent = owner
+    _connect_github(db_session, user)
     with pytest.raises(TriggerServiceError):
         create_agent_trigger(
             db_session,
             user_id=user.id,
             agent_id=agent.id,
             trigger_type="github",
-            config=config,
+            config={**_cfg(db_session, user), **config},
         )
 
 
 def test_caller_cannot_supply_the_hook_secret(db_session, owner, github):
     user, agent = owner
-    with pytest.raises(TriggerServiceError):
+    _connect_github(db_session, user)
+    with pytest.raises(TriggerServiceError, match="manage their own secret"):
         create_agent_trigger(
             db_session,
             user_id=user.id,
             agent_id=agent.id,
             trigger_type="github",
-            config={"repository": "a/b"},
+            config=_cfg(db_session, user, repository="a/b"),
             secret="mine",
         )
 
@@ -870,7 +888,7 @@ def test_delete_racing_a_first_registration_removes_its_hook(db_session, owner, 
         agent_id=agent.id,
         trigger_type="github",
         enabled=False,
-        config={"repository": "Acme/Widgets"},
+        config=_cfg(db_session, user),
     )[0]
     trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
     assert disabled.resource_id == "acme/widgets"
@@ -903,7 +921,7 @@ def test_delete_racing_a_first_registration_removes_its_hook(db_session, owner, 
     release.set()
     try:
         enable()
-    except InvalidRequestError:
+    except TriggerNotFoundError:
         pass  # the update's final refresh found the row already deleted
     delete()
 
@@ -1015,7 +1033,7 @@ def test_string_account_id_selects_that_account_for_teardown(db_session, owner, 
         user_id=user.id,
         agent_id=agent.id,
         trigger_type="github",
-        config={"repository": "Acme/Widgets", "oauth_account_id": str(selected.id)},
+        config=_cfg(db_session, user, oauth_account_id=str(selected.id)),
     )[0]
     assert set(github.tokens) == {"Bearer gho_selected"}
     github.tokens.clear()
@@ -1035,47 +1053,8 @@ def _create_disabled(db, user, agent, **config):
         agent_id=agent.id,
         trigger_type="github",
         enabled=False,
-        config={"repository": "Acme/Widgets", **config},
+        config=_cfg(db, user, **config),
     )[0]
-
-
-def test_account_is_fixed_before_the_first_remote_write(db_session, owner, github):
-    """An update cannot change the account once registration has chosen it."""
-    user, agent = owner
-    _connect_github(db_session, user, token="gho_test", provider_user_id="1")
-    other = _connect_github(db_session, user, token="gho_other", provider_user_id="2")
-    # Make the older account the default by connecting `other` only afterwards.
-    db_session.delete(other)
-    db_session.commit()
-    disabled = _create_disabled(db_session, user, agent)
-    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
-
-    entered = threading.Event()
-    release = threading.Event()
-
-    def _gate():
-        entered.set()
-        assert release.wait(20)
-
-    github.post_gate = _gate
-    enable = _in_thread(
-        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
-    )
-    assert entered.wait(20)
-    # The hook request is in flight: the account is already pinned.
-    pinned = _committed(trigger_id, lambda r: r.config.get("oauth_account_id"))
-    assert pinned is not None
-    newer = _connect_github(db_session, user, token="gho_newer", provider_user_id="3")
-    with pytest.raises(TriggerServiceError, match="account cannot be changed"):
-        _update_in_new_session(
-            user_id,
-            agent_id,
-            trigger_id,
-            {"config": {"repository": "Acme/Widgets", "oauth_account_id": newer.id}},
-        )
-    release.set()
-    enable()
-    assert set(github.tokens) == {"Bearer gho_test"}
 
 
 def test_delete_during_first_registration_tears_down_with_the_creating_account(
@@ -1115,7 +1094,7 @@ def test_delete_during_first_registration_tears_down_with_the_creating_account(
     release.set()
     try:
         enable()
-    except InvalidRequestError:
+    except TriggerNotFoundError:
         pass  # the update's final refresh found the row already deleted
     delete()
 
@@ -1123,13 +1102,33 @@ def test_delete_during_first_registration_tears_down_with_the_creating_account(
     assert set(github.tokens) == {"Bearer gho_test"}
 
 
-def test_registration_does_not_write_into_a_row_that_reused_the_trigger_id(
+def test_update_never_returns_or_writes_a_row_that_reused_the_trigger_id(
     db_session, owner, github
 ):
     user, agent = owner
     _connect_github(db_session, user)
     disabled = _create_disabled(db_session, user, agent)
     trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
+    # Another owner, who will create the trigger that reuses the id.
+    other = User(username="gh-other", password_hash="hash", is_admin=False)
+    db_session.add(other)
+    db_session.commit()
+    other_agent = Agent(
+        user_id=other.id,
+        name="Other Agent",
+        description="other",
+        instructions="other",
+        execution_mode="balanced",
+        models={"general": "test-model"},
+        knowledge_bases=[],
+        skills=[],
+        tool_categories=[],
+        suggested_prompts=[],
+        status=AgentStatus.PUBLISHED,
+    )
+    db_session.add(other_agent)
+    db_session.commit()
+    _connect_github(db_session, other, token="gho_other", provider_user_id="7")
 
     entered = threading.Event()
     release = threading.Event()
@@ -1156,21 +1155,51 @@ def test_registration_does_not_write_into_a_row_that_reused_the_trigger_id(
     delete = _in_thread(_delete)
     _wait_for(lambda: _committed(trigger_id, lambda r: r.id) is None)
     # SQLite hands the freed highest id to the next insert.
-    replacement = _create_disabled(db_session, user, agent, repository="Acme/Other")
+    replacement = _create_disabled(
+        db_session, other, other_agent, repository="Acme/Other"
+    )
     assert replacement.id == trigger_id
-    replacement_id = replacement.id
     release.set()
-    try:
+    # The original owner's update must report "not found", never the other
+    # owner's trigger, and must not write the old binding into that row.
+    with pytest.raises(TriggerNotFoundError):
         enable()
-    except InvalidRequestError:
-        pass
     delete()
 
     db_session.expire_all()
-    row = db_session.get(AgentTrigger, replacement_id)
-    assert row.resource_id == "acme/other"  # nothing of the old binding
-    assert "oauth_account_id" not in (row.config or {})
+    row = db_session.get(AgentTrigger, trigger_id)
+    assert row.user_id == other.id
+    assert row.resource_id == "acme/other"
     assert row.provisioning_status is None
+    assert github.hooks == {}
+
+
+def test_a_token_inside_the_refresh_window_is_rotated_before_teardown(
+    db_session, owner, github
+):
+    from xagent.web.tools import config as tools_config
+
+    user, agent = owner
+    account = _connect_github(db_session, user)
+    trigger = _create(db_session, user, agent)
+    # Not expired yet, but inside the shared refresh window.
+    account.expires_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+    db_session.commit()
+    refreshed: list[int] = []
+
+    async def _rotate(db, oauth_account, provider, **kwargs):
+        refreshed.append(int(oauth_account.id))
+        oauth_account.access_token = "gho_rotated"
+        oauth_account.expires_at = datetime.now(timezone.utc) + timedelta(hours=8)
+        db.flush()
+        return True
+
+    with patch.object(tools_config, "refresh_oauth_token_if_needed", _rotate):
+        delete_agent_trigger(
+            db_session, user_id=user.id, agent_id=agent.id, trigger_id=trigger.id
+        )
+
+    assert refreshed == [account.id]
     assert github.hooks == {}
 
 

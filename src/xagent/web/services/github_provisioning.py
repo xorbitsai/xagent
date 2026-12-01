@@ -15,7 +15,6 @@ import threading
 import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import text
@@ -29,7 +28,7 @@ from ..models.user_oauth import (
     UserOAuth,
     is_undecryptable_oauth_token,
 )
-from .user_oauth import get_scoped_user_oauth_account, scoped_user_oauth_query
+from .user_oauth import get_scoped_user_oauth_account
 
 logger = logging.getLogger(__name__)
 
@@ -67,27 +66,17 @@ def join_binding(repository: str, hook_id: int) -> str:
 
 
 def resolve_github_account(
-    db: Session, *, user_id: int, oauth_account_id: int | None
+    db: Session, *, user_id: int, oauth_account_id: int
 ) -> UserOAuth:
     """Return the owner's ordinary GitHub grant, or raise with a safe message."""
-    if oauth_account_id is not None:
-        account = get_scoped_user_oauth_account(
-            db,
-            user_id=int(user_id),
-            account_id=int(oauth_account_id),
-            resource_owner_key=None,
-        )
-        if account is None or account.provider != GITHUB_OAUTH_PROVIDER:
-            raise GithubProvisioningError("Selected account is not a GitHub account")
-    else:
-        account = (
-            scoped_user_oauth_query(db, user_id=int(user_id), resource_owner_key=None)
-            .filter(UserOAuth.provider == GITHUB_OAUTH_PROVIDER)
-            .order_by(UserOAuth.id.desc())
-            .first()
-        )
-        if account is None:
-            raise GithubProvisioningError(GITHUB_NO_ACCOUNT_ERROR)
+    account = get_scoped_user_oauth_account(
+        db,
+        user_id=int(user_id),
+        account_id=int(oauth_account_id),
+        resource_owner_key=None,
+    )
+    if account is None or account.provider != GITHUB_OAUTH_PROVIDER:
+        raise GithubProvisioningError(GITHUB_NO_ACCOUNT_ERROR)
     if str(account.token_type or "") == COMPOSIO_TOKEN_TYPE:
         raise GithubProvisioningError(
             "This GitHub connection is managed by Composio and cannot manage "
@@ -100,41 +89,38 @@ def resolve_github_account(
 
 async def ensure_fresh_token(db: Session, account: UserOAuth) -> str:
     """Refresh an expiring grant (GitHub OAuth Apps normally never expire)."""
-    expires_at = account.expires_at
-    if expires_at is not None:
-        aware = (
-            expires_at.replace(tzinfo=timezone.utc)
-            if expires_at.tzinfo is None
-            else expires_at
-        )
-        if aware <= datetime.now(timezone.utc):
-            from ..tools.config import (
-                _OAuthRefreshClientRejected,
-                _OAuthRefreshPermanentlyInvalid,
-                refresh_oauth_token_if_needed,
-            )
+    from ..tools.config import (
+        _OAuthRefreshClientRejected,
+        _OAuthRefreshPermanentlyInvalid,
+        _oauth_token_expiring,
+        refresh_oauth_token_if_needed,
+    )
 
-            try:
-                refreshed = await refresh_oauth_token_if_needed(
-                    db, account, GITHUB_OAUTH_PROVIDER
-                )
-            except _OAuthRefreshPermanentlyInvalid as exc:
-                db.rollback()
-                raise GithubProvisioningError(
-                    "The GitHub authorization was revoked or expired; "
-                    "reconnect the GitHub account"
-                ) from exc
-            except _OAuthRefreshClientRejected as exc:
-                db.rollback()
-                raise GithubProvisioningError(
-                    "GitHub rejected this deployment's OAuth client while "
-                    "refreshing the token; contact the administrator"
-                ) from exc
-            if not refreshed:
-                raise GithubProvisioningError(GITHUB_RECONNECT_REQUIRED_ERROR)
-            # GitHub invalidates the consumed refresh token, so the rotated
-            # pair must be durable before any later step can roll back.
-            db.commit()
+    # Use the shared refresh window, not "already expired": teardown can wait
+    # up to the lock timeout behind a registration, so a token about to expire
+    # must be rotated before that wait, not after it.
+    if _oauth_token_expiring(account):
+        try:
+            refreshed = await refresh_oauth_token_if_needed(
+                db, account, GITHUB_OAUTH_PROVIDER
+            )
+        except _OAuthRefreshPermanentlyInvalid as exc:
+            db.rollback()
+            raise GithubProvisioningError(
+                "The GitHub authorization was revoked or expired; "
+                "reconnect the GitHub account"
+            ) from exc
+        except _OAuthRefreshClientRejected as exc:
+            db.rollback()
+            raise GithubProvisioningError(
+                "GitHub rejected this deployment's OAuth client while "
+                "refreshing the token; contact the administrator"
+            ) from exc
+        if not refreshed:
+            raise GithubProvisioningError(GITHUB_RECONNECT_REQUIRED_ERROR)
+        # GitHub invalidates the consumed refresh token, so the rotated pair
+        # must be durable before any later step can roll back.
+        db.commit()
     token = str(account.access_token or "")
     if not token:
         raise GithubProvisioningError(GITHUB_RECONNECT_REQUIRED_ERROR)

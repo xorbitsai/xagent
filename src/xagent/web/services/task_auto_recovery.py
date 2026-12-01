@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ...config import (
@@ -71,7 +72,16 @@ from .task_auto_recovery_policy import (
     plan_auto_resume,
     scheduled_trigger_superseded,
 )
-from .task_command_transport import AUTO_RESUME_COMMAND_PREFIX
+from .task_command_transport import (
+    AUTO_RESUME_COMMAND_PREFIX,
+    COMMAND_COMPLETED,
+    COMMAND_FAILED,
+    COMMAND_TERMINAL,
+    HANDOVER_COMMAND_PREFIX,
+    PAUSE_NOT_APPLICABLE_ERRORS,
+    TaskCommandKind,
+    command_id_has_prefix,
+)
 from .task_execution_controller import TaskControlState
 from .task_lease_service import (
     TASK_UNKNOWN_TOOL_EFFECT_SETTLEMENT_ERROR,
@@ -141,6 +151,22 @@ def interruption_pause_result() -> dict[str, Any]:
 # ``task_auto_resume.status_only_terminal_view``), so that wait returns.
 _INELIGIBLE_SOURCES = frozenset({"a2a", "external", "widget", "shared_link"})
 
+# ``Task.agent_config`` key a host sets (to ``True``) on a channel task whose
+# reply it can deliver after the run is resumed by the successor.
+HANDOVER_DELIVERY_AGENT_CONFIG_KEY = "release_handover_delivery"
+
+
+def host_marked_channel_reply(task: Task) -> bool:
+    """Whether ``task`` is a channel task whose host promised to deliver its resumed reply."""
+
+    config = task.agent_config
+    return (
+        task.channel_id is not None
+        and isinstance(config, dict)
+        and config.get(HANDOVER_DELIVERY_AGENT_CONFIG_KEY) is True
+    )
+
+
 # Callers that only ever read a task's status. A settlement interruption of
 # one of their runs is paused only while automatic resume is on: pausing is
 # worth it only when something will resume the run, and when automatic resume
@@ -190,7 +216,10 @@ def auto_recovery_eligibility(db: Session, task: Task) -> AutoRecoveryEligibilit
 
     Rules apply in order and the first match wins:
 
-    1. A2A, external, widget and shared-link tasks are ineligible.
+    1. A2A, external, widget and shared-link tasks are ineligible, except an
+       external channel task whose host marked its reply for delivery
+       (:func:`host_marked_channel_reply`): the host owns the reply protocol
+       and keeps its target, so it falls through to the channel rule below.
     2. Workforce tasks are eligible unless their run is a preview (or the
        run row is gone, so it cannot be shown not to be one).
     3. Trigger tasks are eligible.
@@ -202,7 +231,9 @@ def auto_recovery_eligibility(db: Session, task: Task) -> AutoRecoveryEligibilit
     """
 
     source = str(task.source or "internal")
-    if source in _INELIGIBLE_SOURCES:
+    if source in _INELIGIBLE_SOURCES and not (
+        source == "external" and host_marked_channel_reply(task)
+    ):
         return _ineligible(f"source_{source}")
 
     workforce_run_id = extract_workforce_run_id(task)
@@ -249,8 +280,14 @@ def shutdown_handoff_eligible(db: Session, task_id: int) -> bool:
     Tasks of a status-only source (:func:`is_status_only_source`) still fail
     now as well, as their settlement interruptions do: their caller reads
     nothing but the status, and a deploy should not keep it waiting on a
-    lease TTL. Channel tasks are excluded too until their resumed reply is
-    proven, and nothing is handed off while automatic resume is off.
+    lease TTL. Channel tasks are excluded too, unless their host marked the
+    reply for delivery (``Task.agent_config["release_handover_delivery"]``,
+    its promise to hold the reply target and post the resumed run's result),
+    and nothing is handed off while automatic resume is off.
+
+    This is the one place that decides which RUNNING runs a host hands over
+    instead of draining; ``release_handover`` calls it rather than keep its
+    own rules.
     """
 
     if not get_task_auto_resume_enabled():
@@ -258,9 +295,219 @@ def shutdown_handoff_eligible(db: Session, task_id: int) -> bool:
     task = db.get(Task, task_id)
     if task is None or task.status != TaskStatus.RUNNING:
         return False
-    if is_status_only_source(task.source) or task.channel_id is not None:
+    if is_status_only_source(task.source):
+        return False
+    if task.channel_id is not None and not host_marked_channel_reply(task):
         return False
     return auto_recovery_eligibility(db, task).eligible
+
+
+# ``state_version`` steps from the version a hand-over PAUSE was staged at (the
+# command's ``target_state_version``, the run RUNNING). Every control
+# transition bumps it by exactly one: the pause request (``pause_requested``)
+# is one step and the rest at the step boundary (``paused``) the next. A run
+# that settled PAUSED before its pause request was written (the command then
+# completes as applied) is one step. Any continuation of the run (a resume, a
+# message, an input answer, a later pause) moves it past these steps.
+HANDOVER_REQUESTED_STEP = 1
+HANDOVER_PAUSED_STEPS = (1, 2)
+
+
+def person_stop_command_clause(command: Any, run_id: Any) -> Any:
+    """A person's PAUSE or CANCEL aimed at ``run_id``, whatever its state.
+
+    A PAUSE in the reserved ``release-handover:`` namespace is the platform's.
+    A CANCEL with no target counts, as it stops whichever run is current.
+    ``command`` is the ``TaskExecutionCommand`` (or an alias of it) and
+    ``run_id`` a value or a column.
+    """
+
+    return or_(
+        and_(
+            command.kind == TaskCommandKind.PAUSE.value,
+            command.target_run_id == run_id,
+            ~command_id_has_prefix(command.command_id, HANDOVER_COMMAND_PREFIX),
+        ),
+        and_(
+            command.kind == TaskCommandKind.CANCEL.value,
+            or_(command.target_run_id == run_id, command.target_run_id.is_(None)),
+        ),
+    )
+
+
+def person_stop_after_handover_clause(
+    command: Any, handover_command_id: Any, run_id: Any, handover_version: Any
+) -> Any:
+    """A person's stop of ``run_id`` that the hand-over's pause does not own.
+
+    ``handover_version`` is the hand-over PAUSE's ``target_state_version``.
+    A person's PAUSE or CANCEL, in any state but failed (a PAUSE that failed
+    because the run was already paused counts: it was the person's request,
+    rejected only for lack of anything to pause), is the person's stop of
+    this episode when it:
+
+    - was queued after the hand-over PAUSE (a higher command id), or
+    - is not yet settled (queued before it, still waiting), or
+    - is settled, queued before it, but aimed at the same stop: its
+      ``target_state_version`` is not below the hand-over's (or is unknown).
+
+    Command ids only order commands per task; they do not say which stop a
+    command belongs to. On PostgreSQL a person's PAUSE can take a lower id
+    than the hand-over's while the run is still RUNNING and be applied in the
+    same unwind, so a settled one is told apart by the version it targeted:
+    every control transition bumps ``state_version``, so an earlier episode's
+    command targeted a strictly lower version.
+    """
+
+    not_failed = or_(
+        command.status != COMMAND_FAILED,
+        and_(
+            command.kind == TaskCommandKind.PAUSE.value,
+            command.error.in_(PAUSE_NOT_APPLICABLE_ERRORS),
+        ),
+    )
+    return and_(
+        person_stop_command_clause(command, run_id),
+        or_(
+            and_(command.id > handover_command_id, not_failed),
+            and_(
+                command.id < handover_command_id,
+                or_(
+                    command.status.not_in(COMMAND_TERMINAL),
+                    and_(
+                        not_failed,
+                        or_(
+                            command.target_state_version.is_(None),
+                            command.target_state_version >= handover_version,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def handover_version_step_clause(task_version: Any, command: Any) -> Any:
+    """SQL form of :data:`HANDOVER_PAUSED_STEPS` for a PAUSED task."""
+
+    return and_(
+        command.target_state_version.is_not(None),
+        (task_version - command.target_state_version).in_(HANDOVER_PAUSED_STEPS),
+    )
+
+
+@dataclass(frozen=True)
+class HandoverPauseOwner:
+    """The completed hand-over PAUSE that owns a run's current stop."""
+
+    command_db_id: int
+    # When the pause completed (its last update when that was not stamped):
+    # the run stopped no later than this.
+    completed_at: datetime | None
+
+
+def handover_pause_owner(
+    db: Session, task_id: int, run_id: str | None
+) -> HandoverPauseOwner | None:
+    """The hand-over PAUSE that stopped ``run_id`` as it stands now, or ``None``.
+
+    Ownership is tied to the run's state, not to command history: the run has
+    not left the stop the hand-over produced. The latest *completed*
+    hand-over PAUSE for the run (command id in the reserved
+    ``release-handover:`` namespace) recorded the task's ``state_version`` when
+    it was staged, the run RUNNING. The run is the hand-over's while it is
+    still at that stop:
+
+    - PAUSED (control state too) at one or two ``state_version`` steps after
+      it (see :data:`HANDOVER_PAUSED_STEPS`), or
+    - RUNNING with the pause requested, one step after it (the run is about to
+      rest PAUSED, or died first and lease recovery will pause it).
+
+    Any continuation advances ``state_version`` past those, so a run its user
+    resumed, answered or messaged, or that was paused again later, is not the
+    hand-over's, however its commands were ordered. And no person has stopped
+    it: no other PAUSE or CANCEL for the run after the hand-over (in any state
+    but failed, except a PAUSE rejected for finding nothing to pause), nor one
+    queued before it that is not yet settled or that targeted this stop's
+    ``state_version`` or a later one
+    (:func:`person_stop_after_handover_clause`).
+
+    ``SHUTDOWN`` is recorded for such a pause by the release's settle step, by
+    lease recovery and by the auto-resume sweeper alike, so a controller that
+    died or a release that was aborted after the pause applied does not leave
+    a user pause behind.
+    """
+
+    if run_id is None:
+        return None
+
+    from ..models.task_command import TaskExecutionCommand as Command
+
+    task = db.execute(
+        select(Task.run_id, Task.status, Task.control_state, Task.state_version).where(
+            Task.id == task_id
+        )
+    ).first()
+    if task is None or task.run_id != run_id:
+        return None
+    handover = db.execute(
+        select(
+            Command.id,
+            Command.target_state_version,
+            Command.completed_at,
+            Command.updated_at,
+        )
+        .where(
+            Command.task_id == task_id,
+            Command.kind == TaskCommandKind.PAUSE.value,
+            Command.status == COMMAND_COMPLETED,
+            Command.target_run_id == run_id,
+            command_id_has_prefix(Command.command_id, HANDOVER_COMMAND_PREFIX),
+        )
+        .order_by(Command.id.desc())
+        .limit(1)
+    ).first()
+    if handover is None or handover.target_state_version is None:
+        return None
+    step = int(task.state_version or 0) - int(handover.target_state_version)
+    resting = (
+        task.status == TaskStatus.PAUSED
+        and task.control_state == TaskControlState.PAUSED.value
+        and step in HANDOVER_PAUSED_STEPS
+    )
+    requested = (
+        task.status == TaskStatus.RUNNING
+        and task.control_state == TaskControlState.PAUSE_REQUESTED.value
+        and step == HANDOVER_REQUESTED_STEP
+    )
+    if not (resting or requested):
+        return None
+    person = db.execute(
+        select(Command.id)
+        .where(
+            Command.task_id == task_id,
+            person_stop_after_handover_clause(
+                Command, handover.id, run_id, handover.target_state_version
+            ),
+        )
+        .limit(1)
+    ).first()
+    if person is not None:
+        return None
+    completed_at = handover.completed_at or handover.updated_at
+    return HandoverPauseOwner(
+        command_db_id=int(handover.id),
+        completed_at=_as_utc(completed_at) if completed_at is not None else None,
+    )
+
+
+def handover_pause_owns_run(db: Session, task_id: int, run_id: str | None) -> bool:
+    """Whether a release hand-over's pause, and no person's, stopped ``run_id``.
+
+    See :func:`handover_pause_owner` for what that means.
+    """
+
+    return handover_pause_owner(db, task_id, run_id) is not None
 
 
 def record_interruption_no_commit(
@@ -548,7 +795,7 @@ def _user_command_since_dispatch(
 
     if last_command_id is None:
         return False
-    from sqlalchemy import and_, func, select
+    from sqlalchemy import func
 
     from ..models.task_command import TaskExecutionCommand
 
@@ -577,6 +824,13 @@ def _user_command_since_dispatch(
                     len(AUTO_RESUME_COMMAND_PREFIX),
                 )
                 == AUTO_RESUME_COMMAND_PREFIX,
+            ),
+            # A release hand-over's pause is the platform's, not a person's.
+            ~and_(
+                TaskExecutionCommand.kind == "pause",
+                command_id_has_prefix(
+                    TaskExecutionCommand.command_id, HANDOVER_COMMAND_PREFIX
+                ),
             ),
         )
         .limit(1)
@@ -643,19 +897,40 @@ def current_auto_recovery_view(db: Session, task: Task) -> dict[str, Any] | None
 def lease_expiry_interruption_reason(
     candidate: TaskLeaseRecoveryCandidate,
     verdict: CheckpointRecoveryVerdict,
+    *,
+    handover_pause: bool = False,
 ) -> InterruptionReason | None:
     """Why lease recovery stopped ``candidate``'s run, by its verdict.
 
     A recoverable run becomes PAUSED: a user pause when the run died while
-    PAUSE_REQUESTED (the user already decided), else ``lease_expired``. The
-    FAILED verdicts keep their own terminal reasons. ``INDETERMINATE`` writes
-    nothing, so it has no reason.
+    PAUSE_REQUESTED (the user already decided; ``shutdown`` when the pause
+    was a release hand-over's, ``handover_pause``), else ``lease_expired``.
+    The FAILED verdicts keep their own terminal reasons. ``INDETERMINATE``
+    writes nothing, so it has no reason.
     """
 
     return verdict_interruption_reason(
         verdict,
         control_state=candidate.control_state,
         recoverable_reason=InterruptionReason.LEASE_EXPIRED,
+        handover_pause=handover_pause,
+    )
+
+
+def handover_pause_for_verdict(
+    db: Session,
+    verdict: CheckpointRecoveryVerdict,
+    *,
+    control_state: str | None,
+    task_id: int,
+    run_id: str | None,
+) -> bool:
+    """:func:`handover_pause_owns_run`, asked only where its answer is used."""
+
+    return (
+        verdict is CheckpointRecoveryVerdict.RECOVERABLE
+        and control_state == TaskControlState.PAUSE_REQUESTED.value
+        and handover_pause_owns_run(db, task_id, run_id)
     )
 
 
@@ -664,17 +939,24 @@ def verdict_interruption_reason(
     *,
     control_state: str | None,
     recoverable_reason: InterruptionReason,
+    handover_pause: bool = False,
 ) -> InterruptionReason | None:
     """The reason a checkpoint verdict records, shared by every writer.
 
     ``RECOVERABLE`` records ``recoverable_reason``, or a user pause when the
-    run was PAUSE_REQUESTED; the FAILED verdicts record their own terminal
-    reasons; ``INDETERMINATE`` writes nothing, so it has none.
+    run was PAUSE_REQUESTED -- ``shutdown`` instead when that pause was a
+    release hand-over's (``handover_pause``, from
+    :func:`handover_pause_owns_run`); the FAILED verdicts record their own
+    terminal reasons; ``INDETERMINATE`` writes nothing, so it has none.
     """
 
     if verdict is CheckpointRecoveryVerdict.RECOVERABLE:
         if control_state == TaskControlState.PAUSE_REQUESTED.value:
-            return InterruptionReason.USER_PAUSE
+            return (
+                InterruptionReason.SHUTDOWN
+                if handover_pause
+                else InterruptionReason.USER_PAUSE
+            )
         return recoverable_reason
     if verdict is CheckpointRecoveryVerdict.UNKNOWN_TOOL_EFFECT:
         return InterruptionReason.UNKNOWN_TOOL_EFFECT
@@ -790,7 +1072,17 @@ def record_lease_expiry_interruption_no_commit(
       before this call must do the same.
     """
 
-    reason = lease_expiry_interruption_reason(candidate, resolution.verdict)
+    reason = lease_expiry_interruption_reason(
+        candidate,
+        resolution.verdict,
+        handover_pause=handover_pause_for_verdict(
+            db,
+            resolution.verdict,
+            control_state=candidate.control_state,
+            task_id=candidate.task_id,
+            run_id=candidate.run_id,
+        ),
+    )
     if reason is None:
         return None
     savepoint = db.begin_nested()
@@ -1048,6 +1340,13 @@ def decide_interruption(
             return legacy_interruption_decision(reason)
         candidate = _settlement_candidate(task)
         resolution = resolve_checkpoint_recovery_with_data(db, candidate)
+        handover_pause = handover_pause_for_verdict(
+            db,
+            resolution.verdict,
+            control_state=candidate.control_state,
+            task_id=int(task.id),
+            run_id=candidate.run_id,
+        )
     except Exception as exc:
         if not is_database_unavailable(exc):
             logger.exception(
@@ -1066,6 +1365,7 @@ def decide_interruption(
         resolution.verdict,
         control_state=candidate.control_state,
         recoverable_reason=reason,
+        handover_pause=handover_pause,
     )
     if outcome is None or recorded is None:
         raise InterruptionSettlementDeferred(

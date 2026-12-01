@@ -2410,7 +2410,8 @@ def test_get_issue_extra_fields_returns_raw_custom_field_values(monkeypatch):
     assert "extra_field_values" not in result["issue"]
     issue_call = mock_request.call_args_list[1]
     assert issue_call.kwargs["params"]["fields"] == (
-        f"{jira._GET_ISSUE_FIELDS},customfield_10010,customfield_10020"
+        f"{jira._GET_ISSUE_FIELDS},customfield_10010,customfield_10020,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
     )
 
 
@@ -2435,7 +2436,9 @@ def test_get_issue_extra_fields_ignores_a_name_already_in_the_default_set(monkey
     assert result["issue"]["due_date"] == "2026-01-01"
     assert "extra_field_values" not in result
     issue_call = mock_request.call_args_list[1]
-    assert issue_call.kwargs["params"]["fields"] == jira._GET_ISSUE_FIELDS
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
 
 
 def test_get_issue_extra_fields_ignores_a_default_name_regardless_of_case(
@@ -2460,7 +2463,9 @@ def test_get_issue_extra_fields_ignores_a_default_name_regardless_of_case(
 
     assert "extra_field_values" not in result
     issue_call = mock_request.call_args_list[1]
-    assert issue_call.kwargs["params"]["fields"] == jira._GET_ISSUE_FIELDS
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
 
 
 def test_get_issue_extra_fields_ignores_fixversions_default_field(monkeypatch):
@@ -2487,7 +2492,9 @@ def test_get_issue_extra_fields_ignores_fixversions_default_field(monkeypatch):
     assert result["issue"]["fix_versions"] == ["v1.0"]
     assert "extra_field_values" not in result
     issue_call = mock_request.call_args_list[1]
-    assert issue_call.kwargs["params"]["fields"] == jira._GET_ISSUE_FIELDS
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
 
 
 def test_get_issue_extra_fields_deduplicates_repeated_names(monkeypatch):
@@ -2514,7 +2521,8 @@ def test_get_issue_extra_fields_deduplicates_repeated_names(monkeypatch):
     assert result["extra_field_values"] == {"customfield_a": "value-a"}
     issue_call = mock_request.call_args_list[1]
     assert issue_call.kwargs["params"]["fields"] == (
-        f"{jira._GET_ISSUE_FIELDS},customfield_a"
+        f"{jira._GET_ISSUE_FIELDS},customfield_a,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
     )
 
 
@@ -2762,7 +2770,9 @@ def test_get_issue_rejects_jira_field_selector_syntax_in_extra_fields(monkeypatc
     assert result["issue"]["description"] == "the real description"
     assert "extra_field_values" not in result
     issue_call = mock_request.call_args_list[1]
-    assert issue_call.kwargs["params"]["fields"] == jira._GET_ISSUE_FIELDS
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
 
 
 def test_cap_text_field_marks_truncation():
@@ -2971,6 +2981,41 @@ def test_create_issue_sends_expected_fields(monkeypatch):
     }
 
 
+def test_create_issue_sends_labels(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", labels=["MVP", "backend"]
+        )
+    )
+
+    assert result["status"] == "success"
+    assert mock_request.call_args_list[1].kwargs["json"]["fields"]["labels"] == [
+        "MVP",
+        "backend",
+    ]
+
+
+def test_create_issue_rejects_label_with_space(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(project_key="ENG", summary="New bug", labels=["a b"])
+    )
+
+    assert result["status"] == "error"
+    assert "labels" in result["message"]
+    mock_request.assert_not_called()
+
+
 def test_update_issue_requires_at_least_one_field(monkeypatch):
     mock_request = Mock()
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -2993,6 +3038,78 @@ def test_update_issue_unassigns_on_explicit_empty_assignee_id(monkeypatch):
     assert result["status"] == "success"
     update_call = mock_request.call_args_list[1]
     assert update_call.kwargs["json"] == {"fields": {"assignee": None}}
+
+
+def test_update_issue_adds_and_removes_labels_incrementally(monkeypatch):
+    mock_request = Mock(
+        side_effect=[MockResponse(json_data=[_SITE_A]), MockResponse(json_data={})]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_update_issue(
+            "ENG-1", add_labels=["MVP", "backend"], remove_labels=["draft"]
+        )
+    )
+
+    assert result["status"] == "success"
+    update_call = mock_request.call_args_list[1]
+    assert update_call.kwargs["method"] == "PUT"
+    # Labels use Jira's add/remove verbs, never `fields`, so the issue's other
+    # labels are not overwritten; no empty `fields` key is sent either.
+    assert update_call.kwargs["json"] == {
+        "update": {"labels": [{"add": "MVP"}, {"add": "backend"}, {"remove": "draft"}]}
+    }
+
+
+def test_update_issue_combines_labels_with_fields(monkeypatch):
+    mock_request = Mock(
+        side_effect=[MockResponse(json_data=[_SITE_A]), MockResponse(json_data={})]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_update_issue("ENG-1", priority="High", add_labels=["MVP"])
+    )
+
+    assert result["status"] == "success"
+    assert mock_request.call_args_list[1].kwargs["json"] == {
+        "fields": {"priority": {"name": "High"}},
+        "update": {"labels": [{"add": "MVP"}]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field_name"),
+    [
+        ({"add_labels": ["needs review"]}, "add_labels"),
+        ({"remove_labels": ["tab\there"]}, "remove_labels"),
+        ({"add_labels": ["ok", ""]}, "add_labels"),
+    ],
+)
+def test_update_issue_rejects_invalid_labels(monkeypatch, kwargs, field_name):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_update_issue("ENG-1", **kwargs))
+
+    assert result["status"] == "error"
+    assert field_name in result["message"]
+    assert "single words" in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_update_issue_empty_label_lists_count_as_nothing_provided(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_update_issue("ENG-1", add_labels=[], remove_labels=[])
+    )
+
+    assert result["status"] == "error"
+    assert "No fields" in result["message"]
+    mock_request.assert_not_called()
 
 
 def test_create_issue_rejects_empty_summary(monkeypatch):
@@ -3111,6 +3228,165 @@ def test_list_transitions_returns_id_and_name(monkeypatch):
         {"id": "11", "name": "In Progress"},
         {"id": "21", "name": "Done"},
     ]
+
+
+def test_status_history_reads_latest_page_and_pages_backward(monkeypatch):
+    history = [
+        {"created": f"2026-10-{day:02d}T10:00:00.000+0000", "items": items}
+        for day, items in [
+            (1, [{"field": "status", "fromString": "Open", "toString": "In Progress"}]),
+            (2, [{"field": "labels", "fromString": None, "toString": "urgent"}]),
+            (
+                3,
+                [
+                    {
+                        "field": "status",
+                        "fromString": "In Progress",
+                        "toString": "Blocked",
+                    }
+                ],
+            ),
+            (4, [{"field": "summary", "fromString": "old", "toString": "new"}]),
+        ]
+    ]
+
+    def request(method, cloud_id, path, *, params):
+        assert method == "GET"
+        assert path == "/rest/api/2/issue/ENG-1/changelog"
+        offset = params["startAt"]
+        return {
+            "total": len(history),
+            "values": history[offset : offset + params["maxResults"]],
+        }
+
+    monkeypatch.setattr(jira, "_request", request)
+    latest = json.loads(jira.jira_list_status_changes("ENG-1", limit=2))
+    older = json.loads(
+        jira.jira_list_status_changes(
+            "ENG-1", limit=2, start_at=latest["previous_start_at"]
+        )
+    )
+
+    assert latest["status_changes"] == [
+        {"at": "2026-10-03T10:00:00.000+0000", "from": "In Progress", "to": "Blocked"}
+    ]
+    assert latest["previous_start_at"] == 0
+    assert older["status_changes"] == [
+        {"at": "2026-10-01T10:00:00.000+0000", "from": "Open", "to": "In Progress"}
+    ]
+    assert older["previous_start_at"] is None
+
+
+def test_status_history_relocates_after_new_event_arrives(monkeypatch):
+    pages = [
+        {"total": 4, "values": [{}]},
+        {"total": 5, "values": [{"items": []}, {"items": []}]},
+        {
+            "total": 5,
+            "values": [
+                {"items": []},
+                {
+                    "created": "2026-10-21T10:00:00.000+0000",
+                    "items": [
+                        {"field": "status", "fromString": "Open", "toString": "Blocked"}
+                    ],
+                },
+            ],
+        },
+    ]
+    request = Mock(side_effect=pages)
+    monkeypatch.setattr(jira, "_request", request)
+
+    result = json.loads(jira.jira_list_status_changes("ENG-1", limit=2))
+
+    assert [call.kwargs["params"]["startAt"] for call in request.call_args_list] == [
+        0,
+        2,
+        3,
+    ]
+    assert result["status_changes"][0]["to"] == "Blocked"
+    assert result["latest_page_complete"] is True
+    assert result["previous_start_at"] == 1
+
+
+def test_status_history_exposes_forward_cursor_when_tail_keeps_moving(monkeypatch):
+    request = Mock(
+        side_effect=[
+            {"total": 4, "values": [{}]},
+            {"total": 5, "values": [{}, {}]},
+            {"total": 6, "values": [{}, {}]},
+            {"total": 7, "values": [{}, {}]},
+            {"total": 9, "values": [{}, {}]},
+            {
+                "total": 9,
+                "values": [
+                    {
+                        "created": "2026-10-22T10:00:00.000+0000",
+                        "items": [
+                            {
+                                "field": "status",
+                                "fromString": "Open",
+                                "toString": "Blocked",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(jira, "_request", request)
+
+    result = json.loads(jira.jira_list_status_changes("ENG-1", limit=2))
+
+    assert request.call_count == 4
+    assert result["latest_page_complete"] is False
+    assert result["next_start_at"] == 6
+
+    catch_up = json.loads(
+        jira.jira_list_status_changes(
+            "ENG-1", limit=2, start_at=result["next_start_at"]
+        )
+    )
+    assert catch_up["latest_page_complete"] is False
+    assert catch_up["next_start_at"] == 8
+
+    final_page = json.loads(
+        jira.jira_list_status_changes(
+            "ENG-1", limit=2, start_at=catch_up["next_start_at"]
+        )
+    )
+    assert final_page["latest_page_complete"] is True
+    assert final_page["next_start_at"] is None
+    assert final_page["status_changes"][0]["to"] == "Blocked"
+
+
+def test_status_history_returns_bounded_json_when_page_exceeds_output_cap(monkeypatch):
+    history = [
+        {
+            "created": "2026-10-22T10:00:00.000+0000",
+            "items": [
+                {"field": "status", "fromString": "A" * 100, "toString": "B" * 100}
+            ],
+        }
+        for _ in range(50)
+    ]
+
+    def request(method, cloud_id, path, *, params):
+        offset = params["startAt"]
+        return {
+            "total": len(history),
+            "values": history[offset : offset + params["maxResults"]],
+        }
+
+    monkeypatch.setattr(jira, "_request", request)
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 4096)
+
+    response = jira.jira_list_status_changes("ENG-1")
+
+    assert len(response) <= 4096
+    result = json.loads(response)
+    assert result["status"] == "error"
+    assert "smaller limit" in result["message"]
 
 
 def test_transition_issue_matches_name_case_insensitively(monkeypatch):
@@ -3261,6 +3537,7 @@ def test_list_comments_reports_truncated(monkeypatch):
     result = json.loads(jira.jira_list_comments("ENG-1"))
 
     assert result["status"] == "success"
+    assert result["issue_key"] == "ENG-1"
     assert result["truncated"] is True
     assert result["next_start_at"] == 1
 
@@ -3283,6 +3560,7 @@ def test_list_comments_paginates_with_start_at(monkeypatch):
 
     assert result["truncated"] is False
     assert result["next_start_at"] is None
+    assert result["issue_key"] == "ENG-1"
     comment_call = mock_request.call_args_list[1]
     assert comment_call.kwargs["params"]["startAt"] == 1
 
@@ -3302,6 +3580,7 @@ def test_list_comments_tail_discovers_total_then_reads_bounded_tail(monkeypatch)
     )
 
     assert result["total"] == 50
+    assert result["issue_key"] == "ENG-1"
     assert result["returned_count"] == 5
     assert result["truncated"] is False
     assert result["next_start_at"] is None
@@ -3450,6 +3729,7 @@ def test_list_comments_tail_preserves_page_size_adaptation(monkeypatch):
     )
 
     assert result["status"] == "success"
+    assert result["issue_key"] == "ENG-1"
     assert 0 < result["returned_count"] < 20
     assert result["truncated"] is True
     assert result["next_start_at"] == 30 + result["returned_count"]
@@ -3840,7 +4120,7 @@ def test_list_comments_falls_back_to_an_empty_page_when_single_comment_unfittabl
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
-    empty_page_size = len(jira._build_comments_response([], 1, 1))
+    empty_page_size = len(jira._build_comments_response([], 1, 1, "ENG-1"))
     monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: empty_page_size + 5)
 
     result = json.loads(jira.jira_list_comments("ENG-1"))
@@ -4020,7 +4300,9 @@ def test_get_issue_requests_exact_field_list(monkeypatch):
     jira.jira_get_issue("ENG-1")
 
     issue_call = mock_request.call_args_list[1]
-    assert issue_call.kwargs["params"]["fields"] == jira._GET_ISSUE_FIELDS
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
 
 
 def test_get_issue_fields_constant_value():
@@ -4730,3 +5012,1741 @@ def test_delete_issue_site_lookup_failure_gets_no_delete_hint(monkeypatch):
     assert jira_delete.DELETE_MAY_HAVE_COMPLETED not in result["message"]
     assert mock_request.call_count == 1
     assert mock_request.call_args.kwargs["method"] == "GET"
+
+
+# Custom fields: the field table, and extra_fields by name or cf[N]
+
+
+# A Jira field table as /rest/api/2/field answers with it: one system field
+# that is already in jira_get_issue's default projection ("duedate"), and one
+# custom field with the JQL names and schema a real custom field carries.
+_FIELD_TABLE = [
+    {
+        "id": "duedate",
+        "name": "Due date",
+        "custom": False,
+        "searchable": True,
+        "clauseNames": ["duedate", "due", "Due date"],
+        "schema": {"type": "date", "system": "duedate"},
+    },
+    {
+        "id": "customfield_10050",
+        "name": "Freshdesk ticket",
+        "custom": True,
+        "searchable": True,
+        "clauseNames": ["cf[10050]", "Freshdesk ticket"],
+        "schema": {
+            "type": "string",
+            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield",
+        },
+    },
+]
+
+
+def test_list_fields_summarizes_the_field_table(monkeypatch):
+    mock_request = Mock(
+        side_effect=[MockResponse(json_data=[*_FIELD_TABLE, "not-a-dict"])]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_list_fields(cloud_id="site-a"))
+
+    assert result["status"] == "success"
+    assert result["total_count"] == 2
+    assert result["truncated"] is False
+    # clause_names and schema.type are what make the summary usable: the
+    # former is what JQL accepts for the field, the latter tells a caller
+    # whether to filter with ~ or =.
+    assert result["fields"] == [
+        {
+            "id": "duedate",
+            "name": "Due date",
+            "custom": False,
+            "type": "date",
+            "clause_names": ["duedate", "due", "Due date"],
+            "searchable": True,
+        },
+        {
+            "id": "customfield_10050",
+            "name": "Freshdesk ticket",
+            "custom": True,
+            "type": "string",
+            "clause_names": ["cf[10050]", "Freshdesk ticket"],
+            "searchable": True,
+        },
+    ]
+    field_call = mock_request.call_args_list[0]
+    assert field_call.kwargs["method"] == "GET"
+    assert field_call.kwargs["url"] == (
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/field"
+    )
+
+
+def test_list_fields_resolves_the_cloud_id_once(monkeypatch):
+    # An empty cloud_id must cost the same single accessible-resources call
+    # every other tool pays for, not one per request.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_list_fields())
+
+    assert result["status"] == "success"
+    assert mock_request.call_count == 2
+    assert mock_request.call_args_list[1].kwargs["url"] == (
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/field"
+    )
+
+
+def test_list_fields_filters_by_name_or_id_case_insensitively(monkeypatch):
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(return_value=MockResponse(json_data=_FIELD_TABLE)),
+    )
+
+    by_name = json.loads(jira.jira_list_fields(query="freshdesk", cloud_id="site-a"))
+    by_id = json.loads(
+        jira.jira_list_fields(query="CUSTOMFIELD_1005", cloud_id="site-a")
+    )
+
+    for result in (by_name, by_id):
+        assert [field["id"] for field in result["fields"]] == ["customfield_10050"]
+        # Counted after filtering: it is the size of the list this response
+        # is about, not of the whole site.
+        assert result["total_count"] == 1
+        assert result["truncated"] is False
+
+
+def test_list_fields_shrinks_to_fit_the_output_limit(monkeypatch):
+    fields = [
+        {
+            "id": f"customfield_{i}",
+            "name": f"Field {i}",
+            "custom": True,
+            "searchable": True,
+            "clauseNames": [f"cf[{i}]", f"Field {i}"],
+            "schema": {"type": "string"},
+        }
+        for i in range(1000, 1010)
+    ]
+    monkeypatch.setattr(
+        jira.requests, "request", Mock(return_value=MockResponse(json_data=fields))
+    )
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 800)
+
+    raw_response = jira.jira_list_fields(cloud_id="site-a")
+    result = json.loads(raw_response)
+
+    assert len(raw_response) <= 800
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert result["total_count"] == 10
+    assert 0 < len(result["fields"]) < 10
+    assert result["note"] == (
+        f"Only {len(result['fields'])} of 10 fields fit the output limit; "
+        "pass query to narrow the list."
+    )
+    # The counts come before the (variable-length) list, so a response cut
+    # downstream still says how much was dropped.
+    assert list(result)[:4] == ["status", "total_count", "truncated", "note"]
+
+
+def test_list_fields_errors_when_the_response_is_not_a_list(monkeypatch):
+    monkeypatch.setattr(
+        jira.requests, "request", Mock(return_value=MockResponse(json_data={}))
+    )
+
+    result = json.loads(jira.jira_list_fields(cloud_id="site-a"))
+
+    assert result["status"] == "error"
+    assert "Unexpected response format" in result["message"]
+
+
+def test_list_fields_errors_when_the_request_fails(monkeypatch):
+    monkeypatch.setattr(
+        jira.requests, "request", Mock(side_effect=requests.ConnectionError("boom"))
+    )
+
+    result = json.loads(jira.jira_list_fields(cloud_id="site-a"))
+
+    assert result["status"] == "error"
+    assert "boom" in result["message"]
+
+
+def test_get_issue_resolves_a_custom_field_name(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket"))
+
+    assert result["extra_field_values"] == {"Freshdesk ticket": "139325"}
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    assert "unresolved_extra_fields" not in result
+    # The field table is what turns the name into the id Jira's API takes;
+    # the issue request then asks for it alongside the default set.
+    field_call, issue_call = mock_request.call_args_list[1:]
+    assert field_call.kwargs["url"] == (
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/field"
+    )
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},customfield_10050,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_resolves_a_custom_field_name_regardless_of_case(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="freshdesk TICKET"))
+
+    assert result["extra_field_values"] == {"freshdesk TICKET": "139325"}
+    assert result["extra_field_ids"] == {"freshdesk TICKET": "customfield_10050"}
+
+
+def test_get_issue_maps_cf_field_syntax_without_a_field_table_request(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="cf[10050]"))
+
+    assert result["extra_field_values"] == {"cf[10050]": "139325"}
+    assert result["extra_field_ids"] == {"cf[10050]": "customfield_10050"}
+    assert mock_request.call_count == 2
+    issue_call = mock_request.call_args_list[1]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},customfield_10050,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_reports_an_unresolved_field_name(monkeypatch):
+    raw_issue = {"key": "DW-571", "fields": {"summary": "ok"}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Nonexistent"))
+
+    assert result["unresolved_extra_fields"] == [
+        {"field": "Nonexistent", "candidates": []}
+    ]
+    assert "extra_field_values" not in result
+    assert "extra_field_ids" not in result
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_reports_a_field_name_shared_by_two_fields(monkeypatch):
+    # Jira lets two fields carry the same name, and picking one of them for
+    # the caller would silently return the wrong field's value.
+    duplicate = [
+        *_FIELD_TABLE,
+        {
+            "id": "customfield_10060",
+            "name": "Freshdesk ticket",
+            "custom": True,
+            "searchable": True,
+            "clauseNames": ["cf[10060]", "Freshdesk ticket"],
+            "schema": {"type": "string"},
+        },
+    ]
+    raw_issue = {"key": "DW-571", "fields": {"summary": "ok"}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=duplicate),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket"))
+
+    assert result["unresolved_extra_fields"] == [
+        {
+            "field": "Freshdesk ticket",
+            "candidates": ["customfield_10050", "customfield_10060"],
+        }
+    ]
+    assert "extra_field_values" not in result
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_drops_a_name_that_resolves_to_a_default_field(monkeypatch):
+    raw_issue = {"key": "DW-571", "fields": {"summary": "ok", "duedate": "2026-01-01"}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Due date"))
+
+    assert result["issue"]["due_date"] == "2026-01-01"
+    assert "extra_field_values" not in result
+    assert "extra_field_ids" not in result
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_fetches_a_field_named_both_ways_once(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket,customfield_10050")
+    )
+
+    assert result["extra_field_values"] == {
+        "Freshdesk ticket": "139325",
+        "customfield_10050": "139325",
+    }
+    # Only the name needed mapping; the id the caller wrote is not echoed
+    # back as a mapping of itself.
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},customfield_10050,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_raw_fields_carries_the_resolved_id(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {
+            "summary": "ok",
+            "customfield_10050": {"type": "doc", "content": []},
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(
+        jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket", raw_fields=True)
+    )
+
+    # Raw mode fetches the value in the issue's own fields object; the
+    # mapping is what tells a caller which key to read it under.
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    assert result["issue"]["fields"]["customfield_10050"] == {
+        "type": "doc",
+        "content": [],
+    }
+    assert "extra_field_values" not in result
+
+
+def test_get_issue_resolves_the_cloud_id_once_when_naming_a_field(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket")
+
+    # One accessible-resources call, then the field table and the issue --
+    # both under the id it resolved, not a second lookup each.
+    assert [call.kwargs["url"] for call in mock_request.call_args_list] == [
+        jira.ACCESSIBLE_RESOURCES_URL,
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/field",
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/issue/DW-571",
+    ]
+
+
+def test_search_issues_projects_a_custom_field_named_by_name(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {
+            "summary": "Freshdesk import",
+            "customfield_10050": "139325",
+        },
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data={"issues": [raw_issue]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    raw_response = jira.jira_search_issues(
+        '"Freshdesk ticket" ~ "139325"', extra_fields="Freshdesk ticket"
+    )
+    result = json.loads(raw_response)
+
+    assert result["status"] == "success"
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    # Raw mode (the default) leaves the value where Jira put it.
+    assert result["issues"][0]["fields"]["customfield_10050"] == "139325"
+    assert "extra_field_values" not in result["issues"][0]
+    search_call = mock_request.call_args_list[2]
+    assert search_call.kwargs["params"]["jql"] == '"Freshdesk ticket" ~ "139325"'
+    assert search_call.kwargs["params"]["fields"] == (
+        f"{jira._SEARCH_ISSUE_FIELDS},customfield_10050"
+    )
+    # The mapping and any unresolved token are page-level facts, so they sit
+    # with the counts ahead of the (much larger) issues list.
+    assert list(result)[:2] == ["status", "total_count"]
+    assert list(result).index("extra_field_ids") < list(result).index("issues")
+
+
+def test_search_issues_projects_a_custom_field_into_each_summary(monkeypatch):
+    adf_value = {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "139325"}]}
+        ],
+    }
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {
+            "summary": "Freshdesk import",
+            "customfield_10050": adf_value,
+            "customfield_10060": "x" * (jira._SEARCH_EXTRA_FIELD_MAX_CHARS + 500),
+        },
+    }
+    second_issue = {
+        "key": "DW-572",
+        "fields": {
+            "summary": "Freshdesk import, second batch",
+            "customfield_10050": "139326",
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data={"issues": [raw_issue, second_issue]}),
+            ]
+        ),
+    )
+
+    result = json.loads(
+        jira.jira_search_issues(
+            "project = DW",
+            raw_fields=False,
+            extra_fields="Freshdesk ticket,cf[10060]",
+        )
+    )
+
+    values = result["issues"][0]["extra_field_values"]
+    # ADF rich text is flattened the same way jira_get_issue flattens it,
+    # and a value too big for a page-sized cap is cut to a truncated string.
+    assert values["Freshdesk ticket"] == "139325"
+    assert values["cf[10060]"].endswith("[truncated]")
+    assert len(values["cf[10060]"]) <= (
+        jira._SEARCH_EXTRA_FIELD_MAX_CHARS + len("... [truncated]")
+    )
+    # Every issue in the page carries its own values for the fields asked
+    # for, not just the first one.
+    assert [
+        issue["extra_field_values"]["Freshdesk ticket"] for issue in result["issues"]
+    ] == ["139325", "139326"]
+
+
+def test_search_issues_keeps_its_extra_fields_across_page_size_retries(
+    monkeypatch,
+):
+    large_page = {
+        "issues": [_raw_issue_with_summary(f"ENG-{i}", 200) for i in range(20)],
+        "nextPageToken": "orig-next-token",
+    }
+    small_page = {
+        "issues": [_raw_issue_with_summary(f"ENG-{i}", 200) for i in range(3)],
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=large_page),
+            MockResponse(json_data=small_page),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 2000)
+
+    result = json.loads(
+        jira.jira_search_issues("project = ENG", extra_fields="Freshdesk ticket")
+    )
+
+    # The field table is a per-site constant: one lookup serves every
+    # page-size attempt, and each attempt asks for the same fields.
+    urls = [call.kwargs["url"] for call in mock_request.call_args_list]
+    assert urls.count("https://api.atlassian.com/ex/jira/site-a/rest/api/2/field") == 1
+    search_calls = [
+        call
+        for call in mock_request.call_args_list
+        if call.kwargs["url"].endswith("/rest/api/3/search/jql")
+    ]
+    assert len(search_calls) == 2
+    for call in search_calls:
+        assert call.kwargs["params"]["fields"] == (
+            f"{jira._SEARCH_ISSUE_FIELDS},customfield_10050"
+        )
+    # The retried page is a normal success that still reports how the name
+    # token was mapped, not merely one whose request asked for the field.
+    assert result["status"] == "success"
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+
+
+def test_search_issues_reports_an_unresolved_field_name_and_still_searches(
+    monkeypatch,
+):
+    raw_issue = {"key": "DW-571", "fields": {"summary": "Freshdesk import"}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data={"issues": [raw_issue]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_search_issues("project = DW", extra_fields="Nonexistent")
+    )
+
+    # JQL and extra_fields are independent: a token that resolved to no
+    # field must not fail the search, only be reported.
+    assert result["status"] == "success"
+    assert result["unresolved_extra_fields"] == [
+        {"field": "Nonexistent", "candidates": []}
+    ]
+    assert "extra_field_ids" not in result
+    search_call = mock_request.call_args_list[2]
+    assert search_call.kwargs["params"]["fields"] == jira._SEARCH_ISSUE_FIELDS
+
+
+# Review follow-ups: field-table failures, id casing, quoted names, the
+# extra_fields hints in the overflow error, per-issue truncation marks, and
+# the extra-field bookkeeping once a small output budget forces a shrink.
+
+
+def test_get_issue_passes_a_field_name_through_when_the_field_table_fails(
+    monkeypatch, caplog
+):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "Freshdesk ticket": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            requests.ConnectionError("boom"),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    with caplog.at_level(logging.WARNING, logger="jira-mcp"):
+        result = json.loads(
+            jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket")
+        )
+
+    # A field table that can't be fetched must not fail the call: the token
+    # is passed through to the issue request as the id it was written as,
+    # which is exactly what extra_fields did before it accepted names.
+    assert result["status"] == "success"
+    assert "unresolved_extra_fields" not in result
+    assert result["extra_field_values"] == {"Freshdesk ticket": "139325"}
+    assert mock_request.call_count == 3
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},Freshdesk ticket,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+    # One warning, carrying the exception's type but not its message.
+    assert "field table" in caplog.text
+    assert "boom" not in caplog.text
+
+
+def test_get_issue_passes_a_field_name_through_when_the_field_table_is_not_a_list(
+    monkeypatch,
+):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "Freshdesk ticket": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={}),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket"))
+
+    assert result["status"] == "success"
+    assert "unresolved_extra_fields" not in result
+    assert mock_request.call_count == 3
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},Freshdesk ticket,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_search_issues_passes_a_field_name_through_when_the_field_table_fails(
+    monkeypatch,
+):
+    page = {
+        "issues": [
+            {"key": "DW-571", "fields": {"summary": "ok", "Freshdesk ticket": "139325"}}
+        ]
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            requests.ConnectionError("boom"),
+            MockResponse(json_data=page),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_search_issues("project = DW", extra_fields="Freshdesk ticket")
+    )
+
+    assert result["status"] == "success"
+    assert "unresolved_extra_fields" not in result
+    assert "extra_field_ids" not in result
+    search_call = mock_request.call_args_list[2]
+    assert search_call.kwargs["params"]["fields"] == (
+        f"{jira._SEARCH_ISSUE_FIELDS},Freshdesk ticket"
+    )
+
+
+def test_search_issues_passes_a_field_name_through_when_the_field_table_is_not_a_list(
+    monkeypatch,
+):
+    page = {
+        "issues": [
+            {"key": "DW-571", "fields": {"summary": "ok", "Freshdesk ticket": "139325"}}
+        ]
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={}),
+            MockResponse(json_data=page),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_search_issues("project = DW", extra_fields="Freshdesk ticket")
+    )
+
+    assert result["status"] == "success"
+    assert "unresolved_extra_fields" not in result
+    search_call = mock_request.call_args_list[2]
+    assert search_call.kwargs["params"]["fields"] == (
+        f"{jira._SEARCH_ISSUE_FIELDS},Freshdesk ticket"
+    )
+
+
+def test_get_issue_resolves_a_standard_field_id_the_field_table_knows(monkeypatch):
+    # "votes" is not a customfield_* token, so it is looked up -- and the
+    # table answers with itself. It stays the id it was written as (no
+    # extra_field_ids entry for a token that already is its id), and the
+    # value comes back under that token, as it did before names were
+    # accepted.
+    field_table = [
+        *_FIELD_TABLE,
+        {
+            "id": "votes",
+            "name": "Votes",
+            "custom": False,
+            "searchable": True,
+            "clauseNames": ["votes"],
+            "schema": {"type": "vote"},
+        },
+    ]
+    raw_issue = {"key": "DW-571", "fields": {"summary": "ok", "votes": {"votes": 3}}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=field_table),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="votes"))
+
+    assert result["status"] == "success"
+    assert result["extra_field_values"] == {"votes": {"votes": 3}}
+    assert "extra_field_ids" not in result
+    assert "unresolved_extra_fields" not in result
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},votes,{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_search_issues_does_not_fetch_the_field_table_for_ids(monkeypatch):
+    raw_issue = {"key": "DW-571", "fields": {"summary": "ok"}}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": [raw_issue]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_search_issues(
+            "project = DW", extra_fields="customfield_10050,cf[10060]"
+        )
+    )
+
+    # A token that already spells a field id costs no field-table request.
+    assert result["status"] == "success"
+    assert [call.kwargs["url"] for call in mock_request.call_args_list] == [
+        jira.ACCESSIBLE_RESOURCES_URL,
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/3/search/jql",
+    ]
+    assert result["extra_field_ids"] == {"cf[10060]": "customfield_10060"}
+    search_call = mock_request.call_args_list[1]
+    assert search_call.kwargs["params"]["fields"] == (
+        f"{jira._SEARCH_ISSUE_FIELDS},customfield_10050,customfield_10060"
+    )
+
+
+#: A third field next to _FIELD_TABLE's own: a system field whose Jira id
+#: is camelCase, so only a case-insensitive id match can find it.
+_FIX_VERSIONS_FIELD = {
+    "id": "fixVersions",
+    "name": "Fix versions",
+    "custom": False,
+    "searchable": True,
+    "clauseNames": ["fixVersion", "Fix versions"],
+    "schema": {"type": "array", "items": "version"},
+}
+
+
+def test_search_issues_matches_a_field_id_case_insensitively(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "fixVersions": [{"name": "1.0"}]},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=[*_FIELD_TABLE, _FIX_VERSIONS_FIELD]),
+            MockResponse(json_data={"issues": [raw_issue]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_search_issues("project = DW", extra_fields="fixversions")
+    )
+
+    # The search does not project fixVersions by default, so it is fetched
+    # -- under the field table's own spelling, which is what Jira's API
+    # takes -- instead of landing in unresolved_extra_fields.
+    assert result["status"] == "success"
+    assert result["extra_field_ids"] == {"fixversions": "fixVersions"}
+    assert "unresolved_extra_fields" not in result
+    search_call = mock_request.call_args_list[2]
+    assert search_call.kwargs["params"]["fields"] == (
+        f"{jira._SEARCH_ISSUE_FIELDS},fixVersions"
+    )
+
+
+def test_get_issue_drops_a_default_field_id_matched_case_insensitively(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "fixVersions": [{"name": "1.0"}]},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="fixversions"))
+
+    # fixVersions is already in jira_get_issue's default set, so the token
+    # is dropped before any lookup -- no field-table request, no second
+    # request for the field, no extra_field_values duplicate.
+    assert result["issue"]["fix_versions"] == ["1.0"]
+    assert "extra_field_values" not in result
+    assert "extra_field_ids" not in result
+    assert "unresolved_extra_fields" not in result
+    assert [call.kwargs["url"] for call in mock_request.call_args_list] == [
+        jira.ACCESSIBLE_RESOURCES_URL,
+        "https://api.atlassian.com/ex/jira/site-a/rest/api/2/issue/DW-571",
+    ]
+    issue_call = mock_request.call_args_list[1]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def test_get_issue_accepts_a_quoted_field_name(monkeypatch):
+    raw_issue = {
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    # The way JQL spells the name works as an extra_fields token too, and
+    # the quotes are not part of the key it is reported under; an empty
+    # quoted token (one pair of quotes, nothing between) is dropped.
+    result = json.loads(
+        jira.jira_get_issue("DW-571", extra_fields='"Freshdesk ticket",""')
+    )
+
+    assert result["status"] == "success"
+    assert result["extra_field_values"] == {"Freshdesk ticket": "139325"}
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    issue_call = mock_request.call_args_list[2]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},customfield_10050,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+def _oversized_extra_field_page() -> dict:
+    return {
+        "issues": [
+            {
+                "key": "DW-571",
+                "fields": {"summary": "ok", "customfield_10050": "x" * 5_000},
+            }
+        ]
+    }
+
+
+def test_search_issues_error_hints_at_fewer_extra_fields(monkeypatch):
+    page = _oversized_extra_field_page()
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=page),
+            MockResponse(json_data=page),
+            MockResponse(json_data=page),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 800)
+
+    result = json.loads(
+        jira.jira_search_issues("project = DW", extra_fields="Freshdesk ticket")
+    )
+
+    # A raw extra field's value alone can make even a one-issue page too
+    # big, so the error names that too instead of only blaming the JQL.
+    assert result["status"] == "error"
+    assert "fewer extra_fields" in result["message"]
+    assert "raw_fields=False" in result["message"]
+
+
+def test_search_issues_error_omits_the_raw_fields_hint_when_summarizing(monkeypatch):
+    page = _oversized_extra_field_page()
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=_FIELD_TABLE),
+            MockResponse(json_data=page),
+            MockResponse(json_data=page),
+            MockResponse(json_data=page),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 800)
+
+    result = json.loads(
+        jira.jira_search_issues(
+            "project = DW", extra_fields="Freshdesk ticket", raw_fields=False
+        )
+    )
+
+    # The values are already capped in this mode, so suggesting
+    # raw_fields=False would be wrong; asking for fewer fields still helps.
+    assert result["status"] == "error"
+    assert "fewer extra_fields" in result["message"]
+    assert "raw_fields=False" not in result["message"]
+
+
+def test_search_issues_marks_a_summary_whose_extra_field_value_was_cut(monkeypatch):
+    cut_value = "x" * (jira._SEARCH_EXTRA_FIELD_MAX_CHARS + 500)
+    page = {
+        "issues": [
+            {
+                "key": "DW-571",
+                "fields": {"summary": "big", "customfield_10060": cut_value},
+            },
+            {
+                "key": "DW-572",
+                "fields": {"summary": "small", "customfield_10060": "short"},
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data={"issues": page["issues"]}),
+            ]
+        ),
+    )
+
+    result = json.loads(
+        jira.jira_search_issues(
+            "project = DW", extra_fields="cf[10060]", raw_fields=False
+        )
+    )
+
+    # The cut is marked on the issue it happened to, so a value that reads
+    # as a short string is not taken for the field's whole content; the
+    # untruncated issue carries no flag at all.
+    assert result["issues"][0]["extra_field_values"]["cf[10060]"].endswith(
+        "[truncated]"
+    )
+    assert result["issues"][0]["extra_field_values_truncated"] is True
+    assert "extra_field_values_truncated" not in result["issues"][1]
+
+
+def test_get_issue_restores_extra_field_ids_when_it_still_fits(monkeypatch):
+    # Too small for the whole extras block, so success_with_capped_dict's
+    # last resort drops the bookkeeping -- but the mapping alone fits, and
+    # without it a caller cannot tell which field the token named.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 140)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 140)
+    raw_issue = {
+        "id": "1",
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket"))
+
+    assert result["status"] == "success"
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    assert len(json.dumps(result)) <= 140
+
+
+def test_get_issue_drops_extra_field_ids_instead_of_leaving_true(monkeypatch):
+    # Small enough that the last resort degrades the mapping to a bare
+    # `true`; restoring the real dict doesn't fit, so the key must be gone
+    # entirely -- a missing key reads as "not returned", while `true` looks
+    # like a value.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 190)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 190)
+    raw_issue = {
+        "id": "1",
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket"))
+
+    assert result["status"] == "success"
+    assert "extra_field_ids" not in result
+    assert len(json.dumps(result)) <= 190
+
+
+def test_get_issue_raw_fields_keeps_extra_field_ids_when_it_fits(monkeypatch):
+    # A small cap that still leaves room for the bookkeeping: it must come
+    # back as the real mapping, not as a `true` placeholder.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 116)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 116)
+    raw_issue = {
+        "id": "1",
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(
+        jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket", raw_fields=True)
+    )
+
+    assert result["status"] == "success"
+    assert result["extra_field_ids"] == {"Freshdesk ticket": "customfield_10050"}
+    assert len(json.dumps(result)) <= 116
+
+
+def test_get_issue_raw_fields_drops_extra_field_ids_instead_of_leaving_true(
+    monkeypatch,
+):
+    # The raw path goes through the same restore-or-drop: a mapping that
+    # can't be restored to its real value is removed, not left as `true`.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 88)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 88)
+    raw_issue = {
+        "id": "1",
+        "key": "DW-571",
+        "fields": {"summary": "ok", "customfield_10050": "139325"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=_FIELD_TABLE),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(
+        jira.jira_get_issue("DW-571", extra_fields="Freshdesk ticket", raw_fields=True)
+    )
+
+    assert result["status"] == "success"
+    assert "extra_field_ids" not in result
+    assert len(json.dumps(result)) <= 88
+
+
+def test_list_fields_error_does_not_suggest_a_query(monkeypatch):
+    # An empty list's response size is fixed, so a query cannot make it
+    # fit -- the error must not tell the caller to pass one.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 50)
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(return_value=MockResponse(json_data=[*_FIELD_TABLE])),
+    )
+
+    result = json.loads(jira.jira_list_fields(cloud_id="site-a"))
+
+    assert result["status"] == "error"
+    assert "output limit" in result["message"]
+    assert "query" not in result["message"]
+
+
+# Custom fields on jira_get_issue's default (summarized) response.
+
+
+def test_get_issue_lists_the_custom_fields_with_values_by_default(monkeypatch):
+    # The whole point of the feature: asking one question about an issue
+    # must not require the model to guess a custom field's name first.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": {
+            "customfield_10116": "GitHub Issue URL",
+            "customfield_10019": "Story Points",
+        },
+        "fields": {
+            "summary": "ok",
+            "customfield_10116": "https://github.com/example/repo/issues/1",
+            "customfield_10019": 5,
+        },
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    # One request, the default field set plus the custom-fields selector,
+    # asking for `names` in the same response.
+    issue_calls = [
+        call
+        for call in mock_request.call_args_list
+        if call.kwargs["url"].endswith("/rest/api/2/issue/ENG-1")
+    ]
+    assert len(issue_calls) == 1
+    assert issue_calls[0].kwargs["params"] == {
+        "fields": (
+            f"{jira._GET_ISSUE_FIELDS},{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+        ),
+        "expand": "names",
+    }
+    # No separate field-table request.
+    assert not [
+        call
+        for call in mock_request.call_args_list
+        if call.kwargs["url"].endswith("/rest/api/2/field")
+    ]
+    # Sorted by display name: "GitHub Issue URL" before "Story Points",
+    # which is the reverse of sorting by field id.
+    assert result["issue"]["custom_fields"] == [
+        {
+            "id": "customfield_10116",
+            "name": "GitHub Issue URL",
+            "value": "https://github.com/example/repo/issues/1",
+        },
+        {
+            "id": "customfield_10019",
+            "name": "Story Points",
+            "value": 5,
+        },
+    ]
+    assert "custom_fields_truncated" not in result
+
+
+def test_get_issue_omits_custom_fields_that_hold_no_value(monkeypatch):
+    # An empty custom field must not be listed as a row saying nothing:
+    # the list is meant to answer "what is set here", and 0 is a real
+    # value that still has to appear.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {
+            "summary": "ok",
+            "customfield_1": None,
+            "customfield_2": "",
+            "customfield_3": "   ",
+            "customfield_4": [],
+            "customfield_5": {},
+            "customfield_6": [{"value": ""}],
+            "customfield_7": [None],
+            "customfield_8": 0,
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == [
+        {"id": "customfield_8", "name": None, "value": 0}
+    ]
+
+
+def test_get_issue_returns_an_empty_custom_fields_list_when_nothing_is_set(
+    monkeypatch,
+):
+    # Always present, never a missing key: an empty list is the tool
+    # saying "this issue really has no custom field with a value".
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {"summary": "ok", "customfield_1": None, "customfield_2": ""},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == []
+
+
+def test_get_issue_simplifies_custom_field_values(monkeypatch):
+    # Each field type Jira has a well-known shape for is reduced to the
+    # part a reader wants, instead of echoing the whole nested object.
+    rich_text = {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [{"type": "text", "text": "Rich text body"}],
+            }
+        ],
+    }
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {
+            "summary": "ok",
+            "customfield_1": {"self": "https://x/1", "value": "High", "id": "1"},
+            "customfield_2": {"value": "A", "child": {"value": "B"}},
+            "customfield_3": {"accountId": "acc-1", "displayName": "Ann"},
+            "customfield_4": [{"value": "a"}, {"value": "b"}],
+            "customfield_5": [{"id": 1, "name": "Sprint 3", "state": "active"}],
+            "customfield_6": rich_text,
+            "customfield_7": 5,
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+    values = {entry["id"]: entry["value"] for entry in result["issue"]["custom_fields"]}
+
+    assert values == {
+        "customfield_1": "High",
+        "customfield_2": "A / B",
+        "customfield_3": "Ann",
+        "customfield_4": ["a", "b"],
+        "customfield_5": ["Sprint 3"],
+        "customfield_6": "Rich text body",
+        "customfield_7": 5,
+    }
+
+
+def test_get_issue_lists_two_custom_fields_that_share_a_name(monkeypatch):
+    # Jira allows two fields with the same name; both must be listed and
+    # told apart by their id.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": {
+            "customfield_10020": "Story Points",
+            "customfield_10021": "Story Points",
+        },
+        "fields": {
+            "summary": "ok",
+            "customfield_10020": 3,
+            "customfield_10021": 5,
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == [
+        {"id": "customfield_10020", "name": "Story Points", "value": 3},
+        {"id": "customfield_10021", "name": "Story Points", "value": 5},
+    ]
+
+
+def test_get_issue_custom_fields_without_a_name_are_still_listed(monkeypatch):
+    # A response that carried no `names` expansion: the id and value are
+    # still worth returning, so the field is listed with name None.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {"summary": "ok", "customfield_10116": "https://example.invalid/1"},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == [
+        {
+            "id": "customfield_10116",
+            "name": None,
+            "value": "https://example.invalid/1",
+        }
+    ]
+
+
+def test_get_issue_custom_fields_exclude_system_fields(monkeypatch):
+    # `*all` brings every system field back too; those are not custom
+    # fields and must not be listed here.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": {"customfield_10050": "Freshdesk ticket"},
+        "fields": {
+            "summary": "ok",
+            "votes": {"votes": 3, "hasVoted": False},
+            "environment": "Production",
+            "customfield_10050": "139325",
+        },
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == [
+        {"id": "customfield_10050", "name": "Freshdesk ticket", "value": "139325"}
+    ]
+
+
+def test_get_issue_caps_an_oversized_custom_field_value(monkeypatch):
+    oversized = "x" * 5000
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {"summary": "ok", "customfield_1": oversized},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    result = json.loads(jira.jira_get_issue("ENG-1"))
+
+    assert result["issue"]["custom_fields"] == [
+        {
+            "id": "customfield_1",
+            "name": None,
+            "value": jira.truncate_error_text(
+                oversized, jira._CUSTOM_FIELD_VALUE_MAX_CHARS
+            ),
+        }
+    ]
+    assert result["custom_fields_truncated"] is True
+
+
+def test_get_issue_marks_custom_fields_shortened_to_fit_the_output_cap(monkeypatch):
+    # custom_fields lives inside `issue`, so success_with_capped_dict can
+    # halve the list (or drop it entirely) to fit the budget -- long after
+    # the per-value check above already said nothing was cut. Shrinking
+    # the list has to be signalled too.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 2000)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 2000)
+    names = {f"customfield_{i}": f"Field {i:02d}" for i in range(40)}
+    fields = {f"customfield_{i}": f"value-{i:02d}-" + "y" * 40 for i in range(40)}
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": names,
+        "fields": {"summary": "ok", **fields},
+    }
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=[_SITE_A]),
+                MockResponse(json_data=raw_issue),
+            ]
+        ),
+    )
+
+    raw_response = jira.jira_get_issue("ENG-1")
+    result = json.loads(raw_response)
+
+    assert result["status"] == "success"
+    assert len(raw_response) <= 2000
+    assert result["custom_fields_truncated"] is True
+    returned = result["issue"].get("custom_fields", [])
+    assert len(returned) < len(fields)
+
+
+def test_get_issue_does_not_repeat_an_extra_fields_field_in_custom_fields(
+    monkeypatch,
+):
+    # A field named in extra_fields is already reported, raw, under
+    # extra_field_values; listing it again under custom_fields would spend
+    # output budget on the same data twice.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": {
+            "customfield_10116": "GitHub Issue URL",
+            "customfield_10019": "Story Points",
+        },
+        "fields": {
+            "summary": "ok",
+            "customfield_10116": "https://github.com/example/repo/issues/1",
+            "customfield_10019": 5,
+        },
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("ENG-1", extra_fields="customfield_10116"))
+
+    assert result["extra_field_values"] == {
+        "customfield_10116": "https://github.com/example/repo/issues/1"
+    }
+    assert result["issue"]["custom_fields"] == [
+        {
+            "id": "customfield_10019",
+            "name": "Story Points",
+            "value": 5,
+        }
+    ]
+    issue_call = mock_request.call_args_list[1]
+    assert issue_call.kwargs["params"]["fields"] == (
+        f"{jira._GET_ISSUE_FIELDS},customfield_10116,"
+        f"{jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_id", "field_name", "excluded"),
+    [
+        ("comment", "Comment", "-comment"),
+        ("worklog", "Worklog", "-worklog"),
+        ("attachment", "Attachment", "-attachment"),
+    ],
+)
+def test_get_issue_does_not_exclude_a_field_named_in_extra_fields(
+    monkeypatch, field_id, field_name, excluded
+):
+    # The selector excludes comment/worklog/attachment because they are
+    # unbounded; asking for one of them by name must not leave it
+    # excluded, or Jira would drop the very value the caller asked for.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {"summary": "ok", field_id: {field_id: [{"id": "1"}], "total": 1}},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=[{"id": field_id, "name": field_name}]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("ENG-1", extra_fields=field_id))
+
+    assert result["extra_field_values"] == {
+        field_id: {field_id: [{"id": "1"}], "total": 1}
+    }
+    issue_call = mock_request.call_args_list[2]
+    requested_fields = issue_call.kwargs["params"]["fields"].split(",")
+    assert excluded not in requested_fields
+    assert "*all" in requested_fields
+    for other in jira._GET_ISSUE_CUSTOM_FIELDS_SELECTOR.split(","):
+        if other != excluded:
+            assert other in requested_fields
+    assert issue_call.kwargs["params"]["expand"] == "names"
+
+
+def test_get_issue_keeps_the_all_selector_for_a_field_named_all(monkeypatch):
+    # A field literally named "all" is not the `*all` selector. When the
+    # field table can't be consulted the token is passed through as an id,
+    # and matching it against the selector entries by name alone used to
+    # drop `*all` itself -- leaving the summary in the exact state the
+    # feature exists to avoid (no custom fields, no explanation).
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "names": {"customfield_10116": "GitHub Issue URL"},
+        "fields": {
+            "summary": "ok",
+            "customfield_10116": "https://github.com/example/repo/issues/1",
+        },
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            requests.ConnectionError("boom"),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("ENG-1", extra_fields="all"))
+
+    assert result["status"] == "success"
+    assert mock_request.call_count == 3
+    issue_call = mock_request.call_args_list[2]
+    requested_fields = issue_call.kwargs["params"]["fields"].split(",")
+    assert "*all" in requested_fields
+    for excluded in ("-comment", "-worklog", "-attachment"):
+        assert excluded in requested_fields
+    # The custom fields still come back as usual.
+    assert result["issue"]["custom_fields"] == [
+        {
+            "id": "customfield_10116",
+            "name": "GitHub Issue URL",
+            "value": "https://github.com/example/repo/issues/1",
+        }
+    ]
+
+
+def test_get_issue_raw_fields_requests_no_custom_fields_selector(monkeypatch):
+    # raw_fields keeps the request exactly as it was -- no selector, no
+    # names expansion -- and produces no custom_fields list.
+    raw_issue = {
+        "id": "1",
+        "key": "ENG-1",
+        "fields": {"summary": "ok", "customfield_1": "raw value"},
+    }
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data=raw_issue),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_issue("ENG-1", raw_fields=True))
+
+    issue_call = mock_request.call_args_list[1]
+    assert issue_call.kwargs["params"] == {"fields": jira._GET_ISSUE_FIELDS}
+    assert "custom_fields" not in result["issue"]
+    assert "custom_fields_truncated" not in result
+
+
+# The flag that reports a shortened custom_fields list has to fit inside
+# the same budget it reports on: a response sized to the cap must not come
+# back with the list dropped and only the generic truncated flag, which
+# reads as "this issue has no custom field with a value".
+
+
+def _issue_at_the_output_cap(description_length, custom_field_count):
+    names = {}
+    fields = {"summary": "ok", "description": "d" * description_length}
+    for index in range(custom_field_count):
+        field_id = f"customfield_{10000 + index}"
+        names[field_id] = f"Field {index:02d}"
+        fields[field_id] = f"value-{index:02d}"
+    return {"id": "1", "key": "ENG-1", "names": names, "fields": fields}
+
+
+def test_get_issue_reports_one_custom_field_shortened_at_the_output_cap(
+    monkeypatch,
+):
+    # One short custom field and a description that fills the rest of the
+    # 2,000-character budget: by the time the shrink pass has to give up
+    # the list, fewer characters are left than the custom_fields_truncated
+    # key itself takes, so patching the flag in afterwards used to fail
+    # and hand back a bare "custom_fields": [] with no field-specific
+    # marker -- which the tool contract reads as "no such field". The
+    # description length where that happens depends on the other summary
+    # fields, so scan the length across the budget rather than pinning one
+    # value that an unrelated change could move out of the window.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 2000)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 2000)
+
+    shortened = 0
+    for description_length in range(1200, 2001):
+        monkeypatch.setattr(
+            jira.requests,
+            "request",
+            Mock(
+                side_effect=[
+                    MockResponse(json_data=[_SITE_A]),
+                    MockResponse(
+                        json_data=_issue_at_the_output_cap(description_length, 1)
+                    ),
+                ]
+            ),
+        )
+
+        raw_response = jira.jira_get_issue("ENG-1")
+        result = json.loads(raw_response)
+
+        assert len(raw_response) <= 2000
+        returned = (result.get("issue") or {}).get("custom_fields")
+        if not isinstance(returned, list) or len(returned) < 1:
+            assert result.get("custom_fields_truncated") is True
+            shortened += 1
+    assert shortened > 0
+
+
+def test_get_issue_reports_many_custom_fields_shortened_at_the_output_cap(
+    monkeypatch,
+):
+    # Same scan with ten populated fields: the list now shrinks in
+    # halving steps instead of disappearing in one, and every one of those
+    # steps still has to be reported within the same cap.
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 2000)
+    monkeypatch.setattr(jira_mcp_utils, "get_tool_max_output_length", lambda: 2000)
+
+    shortened = 0
+    for description_length in range(1200, 2001):
+        monkeypatch.setattr(
+            jira.requests,
+            "request",
+            Mock(
+                side_effect=[
+                    MockResponse(json_data=[_SITE_A]),
+                    MockResponse(
+                        json_data=_issue_at_the_output_cap(description_length, 10)
+                    ),
+                ]
+            ),
+        )
+
+        raw_response = jira.jira_get_issue("ENG-1")
+        result = json.loads(raw_response)
+
+        assert len(raw_response) <= 2000
+        returned = (result.get("issue") or {}).get("custom_fields")
+        if not isinstance(returned, list) or len(returned) < 10:
+            assert result.get("custom_fields_truncated") is True
+            shortened += 1
+    assert shortened > 0
+
+
+def test_search_sends_current_status_questions_to_get_issue():
+    doc = jira.jira_search_issues.__doc__
+    text = " ".join(doc.split())
+    assert "does not guarantee that this search is read-after-write consistent" in text
+    assert "read it with jira_get_issue instead of quoting a search result" in text

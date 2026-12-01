@@ -4,7 +4,7 @@ import logging
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, List, Literal, Optional, Tuple, Union, cast
 
 from sqlalchemy.orm import Session, joinedload
 
@@ -93,6 +93,9 @@ def _create_llm_instance(db_model: Model) -> BaseLLM:
             base_url=db_model.base_url,
             default_temperature=db_model.temperature,
             context_window=db_model.context_window,
+            openrouter_provider_only=db_model.openrouter_provider_only,
+            openrouter_zdr=bool(db_model.openrouter_zdr),
+            openrouter_data_collection=db_model.openrouter_data_collection,
             abilities=db_model.abilities,
             description=db_model.description,
             bedrock_region=db_model.bedrock_region,
@@ -163,6 +166,9 @@ class CoreStorage:
                 default_temperature=db_model.temperature,
                 default_max_tokens=db_model.max_tokens,
                 context_window=db_model.context_window,
+                openrouter_provider_only=db_model.openrouter_provider_only,
+                openrouter_zdr=bool(db_model.openrouter_zdr),
+                openrouter_data_collection=db_model.openrouter_data_collection,
                 bedrock_region=db_model.bedrock_region,
                 bedrock_auth_mode=_web_bedrock_auth_mode(
                     cast(Optional[str], db_model.bedrock_auth_mode)
@@ -269,6 +275,9 @@ class CoreStorage:
                     "temperature": model.default_temperature,
                     "max_tokens": model.default_max_tokens,
                     "context_window": model.context_window,
+                    "openrouter_provider_only": model.openrouter_provider_only,
+                    "openrouter_zdr": model.openrouter_zdr,
+                    "openrouter_data_collection": model.openrouter_data_collection,
                     "category": "llm",
                 }
             )
@@ -435,6 +444,9 @@ class CoreStorage:
         abilities: Optional[List[str]] = None,
         description: Optional[str] = None,
         category: str = "llm",
+        openrouter_provider_only: Optional[List[str]] = None,
+        openrouter_zdr: bool = False,
+        openrouter_data_collection: Optional[Literal["deny"]] = None,
     ) -> None:
         """Add a new model to storage"""
         # Strip whitespace from string fields
@@ -459,6 +471,9 @@ class CoreStorage:
                 api_key=api_key,
                 base_url=base_url,
                 default_temperature=temperature,
+                openrouter_provider_only=openrouter_provider_only,
+                openrouter_zdr=openrouter_zdr,
+                openrouter_data_collection=openrouter_data_collection,
                 abilities=abilities,
                 description=description,
             )
@@ -702,38 +717,16 @@ class UserAwareModelStorage:
                 logger.info(
                     f"Checking user access: user_id={user_id}, model_id={db_model.id}"
                 )
-                # Step 1: own UserModel (must be owner)
-                user_model = (
-                    self.db.query(UserModel)
-                    .filter(
-                        UserModel.user_id == user_id,
-                        UserModel.model_id == db_model.id,
-                        UserModel.is_owner.is_(True),
-                    )
-                    .first()
-                )
-                # Step 2: shared from visible users
-                if not user_model:
-                    from .model_service import _get_visible_user_ids
+                # Hook, ownership and sharing are decided in one place, the
+                # same check the listing paths use.
+                from .model_service import _is_model_visible_to_user
 
-                    visible_ids = _get_visible_user_ids(self.db, user_id)
-                    user_model = (
-                        self.db.query(UserModel)
-                        .filter(
-                            UserModel.model_id == db_model.id,
-                            UserModel.user_id.in_(visible_ids),
-                            UserModel.is_shared.is_(True),
-                        )
-                        .first()
-                    )
-
-                if not user_model:
+                if not _is_model_visible_to_user(self.db, int(db_model.id), user_id):
                     logger.warning(
                         f"User {user_id} does not have access to model '{model_name}' (db_model.id={db_model.id})"
                     )
                     return None
-                else:
-                    logger.info(f"User {user_id} has access to model '{model_name}'")
+                logger.info(f"User {user_id} has access to model '{model_name}'")
 
             if is_auto_router_model(
                 model_config.model_provider, model_config.model_name
@@ -1112,6 +1105,12 @@ class UserAwareModelStorage:
                 )
 
                 for admin_default in admin_defaults:
+                    from .model_service import _passes_model_visibility_hook
+
+                    if not _passes_model_visibility_hook(
+                        self.db, user_id, admin_default.model
+                    ):
+                        continue
                     if not default_llm and admin_default.config_type == "general":
                         default_llm = self._create_default_model(
                             admin_default.model, user_id

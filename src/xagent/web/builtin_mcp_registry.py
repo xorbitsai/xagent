@@ -327,6 +327,27 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
             "default_scopes": ["read"],
         },
         {
+            "provider_name": "shopify",
+            "name": "Shopify",
+            # Left blank so SHOPIFY_CLIENT_ID/SHOPIFY_CLIENT_SECRET/
+            # SHOPIFY_REDIRECT_URI are read at request time, as for Zendesk.
+            "client_id": "",
+            "client_secret": "",
+            # Every Shopify endpoint lives on the store's own
+            # {store}.myshopify.com host, so the authorize and token URLs come
+            # from the code-owned OAUTH_ACCOUNT_HOSTS entry. Shopify has no
+            # userinfo endpoint: the callback reads the shop's identity
+            # through shopify_oauth.fetch_shopify_shop_identity.
+            "auth_url": "",
+            "token_url": "",
+            "redirect_uri": "",
+            "userinfo_url": "",
+            "user_id_path": "",
+            "email_path": "",
+            # The connector's scopes come from its catalog row.
+            "default_scopes": [],
+        },
+        {
             "provider_name": "salesforce",
             "name": "Salesforce",
             "client_id": os.environ.get("SALESFORCE_CLIENT_ID", ""),
@@ -537,7 +558,7 @@ GOOGLE_DRIVE_COMPOSIO_DESCRIPTION = (
 def _google_app_via_composio(app_id: str) -> bool:
     """Whether this Google app's new connects go through Composio's Google
     app, which holds Google's restricted-scope approval (#3649)."""
-    from .composio_auth import composio_app
+    from .composio_apps import composio_app
 
     return composio_app("google", app_id) is not None
 
@@ -1188,7 +1209,7 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         },
         {
             "app_id": "atlassian",
-            "name": "Atlassian (Confluence, Bitbucket)",
+            "name": "Confluence",
             "description": "Connect to Atlassian to search and work with Confluence pages and Bitbucket repositories through Atlassian's hosted MCP server. For Jira, use the Jira connector.",
             "icon": "https://www.google.com/s2/favicons?domain=atlassian.com&sz=128",
             "transport": "streamable_http",
@@ -1208,9 +1229,12 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             # unsupported after 2026-06-30. This row sits alongside the
             # separate "jira" row (our own local Jira tool launched behind
             # Atlassian 3LO, transport "oauth"). Jira is served by that row,
-            # so this one is named and described as the Confluence +
-            # Bitbucket connector even though the hosted server still exposes
-            # Jira tools (20261105_update_atlassian_name_and_description).
+            # so this one is described as the Confluence + Bitbucket
+            # connector even though the hosted server still exposes Jira
+            # tools (20261105_update_atlassian_name_and_description).
+            # The display name is just "Confluence" (the description still
+            # mentions Bitbucket); app_id stays "atlassian"
+            # (20261110_rename_atlassian_to_confluence).
             # auth.scope overrides the discovered scopes_supported, which is
             # too long to request (see ATLASSIAN_MCP_OAUTH_SCOPES);
             # auth.required_scope is the part of it a grant must include (see
@@ -1415,7 +1439,7 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "mixpanel",
             "name": "Mixpanel",
-            "description": "Connect to Mixpanel with a Service Account to query events, segmentation, retention, funnels, and user profiles, and export raw event data. Supports US, EU, and India data residency.",
+            "description": "Connect to Mixpanel with a Service Account to query events, segmentation, retention, funnels, and user profiles, and export raw event data. User profile queries need the Analyst, Admin, or Owner project role. Supports US, EU, and India data residency.",
             "icon": "https://www.google.com/s2/favicons?domain=mixpanel.com&sz=128",
             "transport": "stdio",
             "provider_name": None,
@@ -1862,6 +1886,78 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             },
         },
         {
+            "app_id": "chargebee",
+            "name": "Chargebee",
+            "description": "Connect a Chargebee site with its site name and an API key to look up customers, subscriptions, invoices and transactions. Read-only.",
+            "icon": "https://www.google.com/s2/favicons?domain=chargebee.com&sz=128",
+            "transport": "stdio",
+            "provider_name": None,
+            "category": "Payments",
+            "oauth_scopes": None,
+            # Hidden until verified against a live Chargebee site -- the tests
+            # stub the HTTP layer -- the rollout freshdesk and jira-ticket
+            # followed. Production rollout and the visibility flip are tracked
+            # in xorbitsai/xagent-saas#2467.
+            "is_visible_in_connector": False,
+            # Key-based (non-oauth), like stripe/freshdesk: the site and API
+            # key are per-user values on the existing encrypted per-user env
+            # path. The site is user-supplied, so the connector accepts only
+            # one label under chargebee.com and resolves it against private
+            # addresses, as the freshdesk row does.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.chargebee"],
+                "required_env": ["CHARGEBEE_SITE", "CHARGEBEE_API_KEY"],
+                # Ownership marker: lets runtime code tell this built-in
+                # server from a custom one that shares its name, and makes the
+                # connect flow refuse such a lookalike instead of attaching a
+                # user's API key to it.
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "chargebee",
+                    "version": 1,
+                },
+            },
+        },
+        {
+            "app_id": "cosmos",
+            "name": "Azure Cosmos DB",
+            "description": "Connect an Azure Cosmos DB (NoSQL API) account with its endpoint and a read-only key to list containers, run read-only SQL queries and read items from one database. Read-only.",
+            "icon": "https://www.google.com/s2/favicons?domain=azure.microsoft.com&sz=128",
+            "transport": "stdio",
+            "provider_name": None,
+            "category": "Operations",
+            "oauth_scopes": None,
+            # Hidden until verified against a live Cosmos DB account -- the
+            # tests mock the SDK, and that a read-only key works for reads is
+            # documented, not yet observed.
+            "is_visible_in_connector": False,
+            # Key-based (non-oauth), like aws: the endpoint, key and database
+            # are per-user values on the encrypted per-user env path. The
+            # endpoint is user-supplied, so the module accepts only
+            # *.documents.azure.{com,us,cn} account hosts and sends through
+            # the public-only session. required_env has no optional slots, so
+            # the database is required; container tools are pinned to it.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.cosmos"],
+                "required_env": ["COSMOS_ENDPOINT", "COSMOS_KEY", "COSMOS_DATABASE"],
+                # The server has no write tool; this allowlist is the second
+                # guard (see mcp_tool_allowlist.py).
+                "read_only_tools": [
+                    "cosmos_list_databases",
+                    "cosmos_list_containers",
+                    "cosmos_query_container",
+                    "cosmos_read_item",
+                ],
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "cosmos",
+                    "version": 1,
+                },
+            },
+        },
+        {
             "app_id": "freshdesk",
             "name": "Freshdesk",
             "description": "Connect your Freshdesk helpdesk (with your tenant subdomain and a per-user API key from Profile settings -> Your API Key) to look up, create and update tickets, read and post conversations, and search contacts and agents.",
@@ -2030,34 +2126,34 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
         {
             "app_id": "shopify",
             "name": "Shopify",
-            "description": "Connect a Shopify custom app with a store label (for example, acme for acme.myshopify.com) and Admin API access token. Grant write_products, write_orders, and read_customers; read_all_orders is optional for orders older than 60 days.",
+            "description": "Connect to Shopify to search and manage products, look up and update orders, and look up customers and collections. Orders older than 60 days need the read_all_orders scope, which is not requested.",
             "icon": "https://www.google.com/s2/favicons?domain=shopify.com&sz=128",
-            "transport": "stdio",
-            "provider_name": None,
+            "transport": "oauth",
+            "provider_name": "shopify",
             "category": "Commerce",
-            "oauth_scopes": None,
-            "is_visible_in_connector": True,
+            # Exactly the scopes the callback requires
+            # (shopify_oauth.SHOPIFY_REQUIRED_SCOPES). read_all_orders also
+            # needs Shopify's approval, so it is not requested.
+            "oauth_scopes": ["write_products", "write_orders", "read_customers"],
+            # Hidden until verified against a development store, as Zendesk
+            # was. Shopify App Store installs must not ask for the store
+            # name, so production shows it only once the Shopify-initiated
+            # install entry exists. Not builtin-protected: an operator shows
+            # it without a redeploy.
+            "is_visible_in_connector": False,
+            # Per-store OAuth (#2810). The store handle the grant was issued
+            # for is stored as instance_url and injected next to the token,
+            # so the connector always calls the store the token belongs to.
             "launch_config": {
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.shopify"],
-                "required_env": [
-                    "SHOPIFY_STORE_DOMAIN",
-                    "SHOPIFY_ACCESS_TOKEN",
-                ],
-                "required_admin_scopes": [
-                    "write_products",
-                    "write_orders",
-                    "read_customers",
-                ],
-                "optional_admin_scopes": ["read_all_orders"],
-                # Compatibility metadata only. Current main ignores this
-                # field; a later actor-scoped stdio runtime can recognize
-                # that credentials are personal without this PR enabling
-                # delegated/Toby access or bypassing current isolation.
-                "credential_scope": "personal",
-                # Stable ownership marker used by the seed migration. It is
-                # intentionally inside launch_config because current main
-                # has no dedicated catalog-provenance column.
+                "env_mapping": {
+                    "SHOPIFY_ACCESS_TOKEN": "access_token",
+                    "SHOPIFY_STORE_DOMAIN": "instance_url",
+                },
+                # Stable ownership marker. It is intentionally inside
+                # launch_config because current main has no dedicated
+                # catalog-provenance column.
                 "builtin_provenance": {
                     "registry": "xagent",
                     "app_id": "shopify",
@@ -2558,7 +2654,8 @@ def seed_builtin_oauth_and_public_mcp_apps(bind: Connection) -> None:
         )
         builtin_app_rows = get_builtin_public_mcp_app_rows()
         protected_server_identities = (
-            ("shopify", "Shopify", "shopify"),
+            # An OAuth catalog connect names the server after the app.
+            ("shopify", "Shopify", "Shopify"),
             ("excel", "Excel", "Excel"),
             ("whatsapp", "WhatsApp Business", "WhatsApp Business"),
             ("planner", "Planner", "Planner"),

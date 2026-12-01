@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 import aiohttp
@@ -8,8 +10,29 @@ from ...model import VideoModelConfig
 from ...model.providers import canonical_provider_name
 from ...retry import create_retry_wrapper
 from .ark import ArkVideoModel
-from .base import BaseVideoModel, BilledVideoTaskError
+from .base import BaseVideoModel, BilledVideoTaskError, VideoGenerationCapabilities
 from .xinference import XinferenceVideoModel
+
+# Provider variant for the xinference-saas prepaid video API (top-level fields,
+# no ``kwargs``). An explicit provider value, not URL sniffing, selects it.
+XINFERENCE_SAAS_PROVIDER = "xinference-saas"
+
+
+async def get_video_generation_capabilities(
+    models: Mapping[str, BaseVideoModel],
+) -> dict[str, VideoGenerationCapabilities]:
+    """Let each provider discover capabilities for its configured models."""
+    by_provider: dict[type[BaseVideoModel], dict[str, BaseVideoModel]] = {}
+    for model_id, model in models.items():
+        inner = getattr(model, "_inner", model)
+        by_provider.setdefault(type(inner), {})[model_id] = inner
+    batches = await asyncio.gather(
+        *(
+            provider.discover_generation_capabilities(group)
+            for provider, group in by_provider.items()
+        )
+    )
+    return {model_id: info for batch in batches for model_id, info in batch.items()}
 
 
 def retry_on(exc: Exception) -> bool:
@@ -83,10 +106,15 @@ def create_video_model(
         raise TypeError(f"Invalid model type: {type(model_config).__name__}")
 
     provider = canonical_provider_name(model_config.model_provider)
-    if provider not in {"volcengine-ark", "byteplus-ark", "xinference"}:
+    if provider not in {
+        "volcengine-ark",
+        "byteplus-ark",
+        "xinference",
+        XINFERENCE_SAAS_PROVIDER,
+    }:
         raise ValueError(f"Unsupported video model provider: {provider}")
 
-    if provider == "xinference":
+    if provider in {"xinference", XINFERENCE_SAAS_PROVIDER}:
         model: BaseVideoModel = XinferenceVideoModel(
             model_name=model_config.model_name,
             api_key=model_config.api_key,
@@ -94,6 +122,7 @@ def create_video_model(
             timeout=model_config.timeout,
             abilities=model_config.abilities,
             model_id=model_id,
+            saas_api=provider == XINFERENCE_SAAS_PROVIDER,
         )
     else:
         model = ArkVideoModel(

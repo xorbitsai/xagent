@@ -34,6 +34,7 @@ from .context.execution import (
 )
 from .context.memory_retrieval import MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY
 from .deferred_tools import DEFAULT_PRELOAD_TOKEN_BUDGET
+from .live_input import LiveInputAdmission, LiveInputOffer
 from .structured_output import StructuredOutputFormat, _attach_structured_output
 from .trace import Tracer
 from .transcript import normalize_transcript_messages
@@ -42,6 +43,10 @@ if TYPE_CHECKING:
     from .runner import UserMessageInjectionOutcome
 
 logger = logging.getLogger(__name__)
+
+# The most builds one call makes (the first and up to two repeats) when the
+# tools are invalidated while they are being built.
+_MAX_TOOL_BUILD_PASSES = 3
 
 _UNSET = object()
 
@@ -93,6 +98,7 @@ class AgentService:
         user_interaction_enabled: bool = True,
         defer_connector_schemas: bool = False,
         deferred_preload_token_budget: int = DEFAULT_PRELOAD_TOKEN_BUDGET,
+        defer_builtin_tool_categories: tuple[str, ...] | list[str] = (),
         execution_metadata: dict[str, Any] | None = None,
         budget_policy_provider: BudgetPolicyProvider | None = None,
         **agent_kwargs: Any,
@@ -130,6 +136,7 @@ class AgentService:
         # Per newly scanned user message, not a session cap; see
         # ``AgentExecutionConfig.deferred_preload_token_budget``.
         self.deferred_preload_token_budget = deferred_preload_token_budget
+        self.defer_builtin_tool_categories = tuple(defer_builtin_tool_categories or ())
         self.execution_metadata = dict(execution_metadata or {})
         self.budget_policy_provider = budget_policy_provider
         if tools is not None and tool_config is not None:
@@ -161,6 +168,9 @@ class AgentService:
         # cheap; the signature naturally invalidates when policy
         # changes later, restoring upstream's rebuild semantics.
         self._tool_policy_signature: Any | None = None
+        # Bumped by ``invalidate_tools`` so a build that was awaiting when the
+        # invalidation arrived does not mark its result as current.
+        self._tool_invalidation_generation = 0
         if self._tools_initialized and self.tool_config:
             try:
                 has_async_policy_refresh = callable(
@@ -267,6 +277,7 @@ class AgentService:
 
         self._tools_initialized = False
         self._tool_policy_signature = None
+        self._tool_invalidation_generation += 1
 
     def _refresh_task_runtime_context(self) -> None:
         """Refresh prompt and model preferences from the current tool contribution."""
@@ -381,6 +392,28 @@ class AgentService:
     def supports_live_control(self) -> bool:
         return True
 
+    def offer_live_user_message(
+        self,
+        execution_id: str,
+        *,
+        execution_message: str,
+        display_message: str,
+        turn_id: str,
+        admission: LiveInputAdmission,
+    ) -> LiveInputOffer:
+        if self._execution_adapter is None:
+            return LiveInputOffer.NO_LIVE_RUN
+        return cast(
+            LiveInputOffer,
+            self._execution_adapter.offer_live_user_message(
+                execution_id,
+                execution_message=execution_message,
+                display_message=display_message,
+                turn_id=turn_id,
+                admission=admission,
+            ),
+        )
+
     async def post_user_message(
         self,
         execution_id: str,
@@ -389,6 +422,7 @@ class AgentService:
         execution_message: str | None = None,
         display_message: str | None = None,
         files: list[dict[str, Any]] | None = None,
+        message_metadata: dict[str, Any] | None = None,
         turn_id: str | None = None,
         request_interrupt: bool = True,
         reason: str | None = None,
@@ -403,6 +437,7 @@ class AgentService:
                 execution_message=execution_message,
                 display_message=display_message,
                 files=files,
+                message_metadata=message_metadata,
                 turn_id=turn_id,
                 request_interrupt=request_interrupt,
                 reason=reason,
@@ -695,6 +730,9 @@ class AgentService:
             self._execution_adapter.config.deferred_preload_token_budget = (
                 self.deferred_preload_token_budget
             )
+            self._execution_adapter.config.defer_builtin_tool_categories = (
+                self.defer_builtin_tool_categories
+            )
             self._execution_adapter.config.skill_scope_context = (
                 self.skill_scope_context
             )
@@ -764,6 +802,7 @@ class AgentService:
                 user_interaction_enabled=self.user_interaction_enabled,
                 defer_connector_schemas=self.defer_connector_schemas,
                 deferred_preload_token_budget=self.deferred_preload_token_budget,
+                defer_builtin_tool_categories=self.defer_builtin_tool_categories,
                 preferred_input_modalities=self.preferred_input_modalities,
                 execution_metadata=dict(self.execution_metadata),
             )
@@ -907,6 +946,30 @@ class AgentService:
             return None
 
     async def _ensure_tools_initialized(self) -> None:
+        """Build the tools unless they are current, from the config as it is now.
+
+        ``invalidate_tools`` can be called while a build is awaiting: a
+        lookup for the same task that changed the tool config (a new connector
+        turn, a changed tool selection). That build read part of the old
+        config, so its result must not be kept as current; the build is
+        repeated. After ``_MAX_TOOL_BUILD_PASSES`` the tools stay marked for a
+        rebuild and the next turn builds them again.
+        """
+        for _ in range(_MAX_TOOL_BUILD_PASSES):
+            generation = self._tool_invalidation_generation
+            await self._initialize_tools_once()
+            if generation == self._tool_invalidation_generation:
+                return
+            self._tools_initialized = False
+            self._tool_policy_signature = None
+        logger.warning(
+            "Tools of %s were invalidated during each of %d builds; this turn runs on "
+            "the last build and the next turn builds again",
+            self.id,
+            _MAX_TOOL_BUILD_PASSES,
+        )
+
+    async def _initialize_tools_once(self) -> None:
         if self.tool_config:
             try:
                 from ..tools.adapters.vibe.factory import ToolFactory

@@ -7,6 +7,7 @@ import { uploadWidgetSessionFile } from "@/lib/widget-session-upload"
 import {
   buildWidgetSessionWebSocketUrl,
   useWidgetSession,
+  WS_CLOSE_RECONNECT_JITTER_MAX_MS,
   type WidgetSession,
 } from "./use-widget-session"
 
@@ -45,6 +46,12 @@ function dispatchFromParent(
   act(() => {
     window.dispatchEvent(new MessageEvent("message", { data, origin, source }))
   })
+}
+
+function terminalReports(postMessage: { mock: { calls: unknown[][] } }) {
+  return postMessage.mock.calls.filter(
+    ([message]) => (message as { type?: string } | null)?.type === "session_terminal_reached",
+  )
 }
 
 beforeEach(() => {
@@ -196,6 +203,15 @@ describe("useWidgetSession", () => {
     expect(result.current.session?.token).toBe("st_session_token")
   })
 
+  it("keeps a rate_limited parent failure nonterminal", () => {
+    const { result } = renderHook(() => useWidgetSession())
+
+    dispatchFromParent({ xagent: true, v: 1, type: "session_degraded", code: "rate_limited" })
+
+    expect(result.current.status).toBe("degraded")
+    expect(result.current.terminalCode).toBeNull()
+  })
+
   it.each([undefined, "future_recovery_code"])(
     "fails closed on an invalid session_degraded code %s",
     (code) => {
@@ -220,6 +236,7 @@ describe("useWidgetSession", () => {
     dispatchFromParent(updateMessage())
 
     act(() => result.current.requestReconnect("ws_closed"))
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
     expect(postMessage.mock.calls.filter((call) => call[0]?.type === "reconnect_request")).toHaveLength(1)
 
     dispatchFromParent({
@@ -242,6 +259,7 @@ describe("useWidgetSession", () => {
   })
 
   it("sends an exact-origin reconnect request once and removes the usable token", () => {
+    vi.useFakeTimers()
     const postMessage = vi.spyOn(window, "postMessage")
     const { result } = renderHook(() => useWidgetSession())
     dispatchFromParent(updateMessage())
@@ -250,6 +268,7 @@ describe("useWidgetSession", () => {
       result.current.requestReconnect("ws_closed")
       result.current.requestReconnect("ws_closed")
     })
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
 
     expect(result.current.status).toBe("refreshing")
     expect(result.current.session).toBeNull()
@@ -261,6 +280,7 @@ describe("useWidgetSession", () => {
   })
 
   it("owns recoverable transport failures with the existing one-shot reconnect latch", () => {
+    vi.useFakeTimers()
     const postMessage = vi.spyOn(window, "postMessage")
     const { result } = renderHook(() => useWidgetSession())
     dispatchFromParent(updateMessage())
@@ -279,6 +299,7 @@ describe("useWidgetSession", () => {
         error: new Error("duplicate physical transport failure"),
       })
     })
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
 
     expect(result.current.status).toBe("refreshing")
     expect(result.current.session).toBeNull()
@@ -312,13 +333,14 @@ describe("useWidgetSession", () => {
       expect(result.current.terminalCode).toBe("unexpected_error")
       expect(result.current.session).toBeNull()
       expect(result.current.agent).toBeNull()
-      expect(postMessage).not.toHaveBeenCalled()
+      expect(postMessage.mock.calls.filter((call) => call[0]?.type === "reconnect_request")).toHaveLength(0)
     },
   )
 
   it.each([4401, 1006, 4500])(
     "owns abnormal WebSocket close %s and requests one parent reconnect",
     (code) => {
+      vi.useFakeTimers()
       const postMessage = vi.spyOn(window, "postMessage")
       const { result } = renderHook(() => useWidgetSession())
       dispatchFromParent(updateMessage())
@@ -329,6 +351,7 @@ describe("useWidgetSession", () => {
           new CloseEvent("close", { code }),
         )
       })
+      act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
 
       expect(disposition).toBe("handled")
       expect(result.current.status).toBe("refreshing")
@@ -338,6 +361,9 @@ describe("useWidgetSession", () => {
         { xagent: true, v: 1, type: "reconnect_request", reason: "ws_closed" },
         PARENT_ORIGIN,
       )
+      expect(postMessage.mock.calls.filter((call) => call[0]?.type === "reconnect_request")).toHaveLength(1)
+      expect(result.current.terminalCode).toBeNull()
+      expect(terminalReports(postMessage)).toEqual([])
     },
   )
 
@@ -364,11 +390,11 @@ describe("useWidgetSession", () => {
       expect(result.current.terminalCode).toBe(terminalCode)
       expect(result.current.session).toBeNull()
       expect(result.current.agent).toBeNull()
-      expect(postMessage).not.toHaveBeenCalled()
+      expect(postMessage.mock.calls.filter((call) => call[0]?.type === "reconnect_request")).toHaveLength(0)
     },
   )
 
-  it.each([1000, 1001])("terminalizes a current-owner standard WebSocket close %s without reconnecting", (code) => {
+  it("terminalizes a current-owner standard WebSocket close 1000 without reconnecting", () => {
     const postMessage = vi.spyOn(window, "postMessage")
     const { result } = renderHook(() => useWidgetSession())
     dispatchFromParent(updateMessage())
@@ -377,7 +403,7 @@ describe("useWidgetSession", () => {
     let disposition: "handled" | "default" | undefined
     act(() => {
       disposition = result.current.handleConnectionClose(
-        new CloseEvent("close", { code }),
+        new CloseEvent("close", { code: 1000 }),
       )
     })
 
@@ -841,6 +867,36 @@ describe("useWidgetSession capabilities", () => {
     expect(result.current.status).toBe("active")
     expect(result.current.session?.capabilities).toBeUndefined()
   })
+
+  const processViewCapabilitiesFor = (capabilities: unknown) => {
+    const { result } = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage({ capabilities }))
+    expect(result.current.status).toBe("active")
+    return result.current.session?.capabilities
+  }
+
+  it.each([
+    ["collapsed", { process_view: "collapsed" }, { processView: "collapsed" }],
+    ["hidden", { process_view: "hidden" }, { processView: "hidden" }],
+    ["hidden next to voice", { process_view: "hidden", voice: true }, { voice: true, processView: "hidden" }],
+    ["an unknown value next to voice", { process_view: "bogus", voice: true }, { voice: true }],
+  ])("parses process_view %s", (_label, capabilities, expected) => {
+    expect(processViewCapabilitiesFor(capabilities)).toStrictEqual(expected)
+  })
+
+  it.each([
+    ["show", { process_view: "show" }],
+    ["upper case", { process_view: "HIDDEN" }],
+    ["an empty string", { process_view: "" }],
+    ["a number", { process_view: 1 }],
+    ["a boolean", { process_view: true }],
+    ["null", { process_view: null }],
+    ["an object", { process_view: {} }],
+    ["an array", { process_view: ["hidden"] }],
+    ["a missing key", {}],
+  ])("reads process_view as %s as no capabilities", (_label, capabilities) => {
+    expect(processViewCapabilitiesFor(capabilities)).toBeUndefined()
+  })
 })
 
 describe("useWidgetSession capability parsing is per capability", () => {
@@ -903,6 +959,40 @@ describe("useWidgetSession capability parsing is per capability", () => {
     ["capabilities that are not an object", "conversation_history"],
     ["capabilities that are an array", [{ conversation_history: {} }]],
     ["capabilities that are null", null],
+  ])("reads %s as no capabilities", (_label, capabilities) => {
+    expect(capabilitiesFor(capabilities)).toBeUndefined()
+  })
+})
+
+describe("useWidgetSession voice capability", () => {
+  const capabilitiesFor = (capabilities: unknown) => {
+    const { result } = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage({ capabilities }))
+    expect(result.current.status).toBe("active")
+    return result.current.session?.capabilities
+  }
+
+  it.each([
+    ["voice true alone", { voice: true }, { voice: true }],
+    ["voice true next to conversation history", { voice: true, conversation_history: {} },
+      { voice: true, conversationHistory: true }],
+    ["voice false next to conversation history", { voice: false, conversation_history: {} },
+      { conversationHistory: true }],
+    ["voice as a string next to conversation history", { voice: "true", conversation_history: {} },
+      { conversationHistory: true }],
+    ["voice as a number next to conversation history", { voice: 1, conversation_history: {} },
+      { conversationHistory: true }],
+    ["voice as an object next to conversation history", { voice: { enabled: true }, conversation_history: {} },
+      { conversationHistory: true }],
+  ])("reads %s", (_label, capabilities, expected) => {
+    expect(capabilitiesFor(capabilities)).toStrictEqual(expected)
+  })
+
+  it.each([
+    ["voice false alone", { voice: false }],
+    ["voice null alone", { voice: null }],
+    ["voice missing", {}],
+    ["capabilities that are not an object", "voice"],
   ])("reads %s as no capabilities", (_label, capabilities) => {
     expect(capabilitiesFor(capabilities)).toBeUndefined()
   })
@@ -1100,6 +1190,20 @@ describe("useWidgetSession upload coordination", () => {
       expect(reconnectRequests(postMessage)).toHaveLength(1)
     })
 
+    it("sends one reconnect_request for two callers rejected with the same token at once", async () => {
+      const postMessage = vi.spyOn(window, "postMessage")
+      const { result } = renderHook(() => useWidgetSession())
+      dispatchFromParent(updateMessage())
+
+      const first = result.current.refreshSession("st_session_token")
+      const second = result.current.refreshSession("st_session_token")
+      dispatchFromParent(updateMessage({ session_delivery_id: "delivery-b", session_token: "st_renewed" }))
+
+      await expect(first).resolves.toMatchObject({ token: "st_renewed" })
+      await expect(second).resolves.toMatchObject({ token: "st_renewed" })
+      expect(reconnectRequests(postMessage)).toHaveLength(1)
+    })
+
     it("a caller that joins a pending refresh is rejected at the refresh's deadline, not a full deadline later", async () => {
       vi.useFakeTimers()
       const { result } = renderHook(() => useWidgetSession())
@@ -1259,5 +1363,259 @@ describe("useWidgetSession upload coordination", () => {
 
       expect((await waiting).error).toMatchObject({ errorCode: "connection_not_ready" })
     })
+  })
+})
+
+describe("useWidgetSession terminal report to the parent", () => {
+  beforeEach(() => cleanup())
+  afterEach(() => cleanup())
+
+  const closeWith = (code: number) => (hook: ReturnType<typeof useWidgetSession>) => {
+    hook.handleConnectionClose(new CloseEvent("close", { code }))
+  }
+  const rows: Array<[string, string, (hook: ReturnType<typeof useWidgetSession>) => void]> = [
+    ["chat socket closed with 1000", "unexpected_error", closeWith(1000)],
+    ["chat socket closed with 4403", "ws_4403", closeWith(4403)],
+    ["chat socket closed with 4408", "ws_4408", closeWith(4408)],
+    ["an unrecoverable connection failure", "unexpected_error", (hook) => {
+      hook.handleConnectionFailure({ recoverable: false, error: new Error("sanitized failure") })
+    }],
+    ["the voice socket's expiry report", "ws_4408", (hook) => hook.handleSessionExpired()],
+  ]
+
+  it.each(rows)(
+    "reports a terminal transition to the parent once, with its code: %s",
+    (_name, terminalCode, trigger) => {
+      const postMessage = vi.spyOn(window, "postMessage")
+      const { result } = renderHook(() => useWidgetSession())
+      dispatchFromParent(updateMessage())
+      postMessage.mockClear()
+
+      act(() => trigger(result.current))
+
+      expect(result.current.status).toBe("terminal")
+      expect(terminalReports(postMessage)).toEqual([[
+        { xagent: true, v: 1, type: "session_terminal_reached", code: terminalCode },
+        PARENT_ORIGIN,
+      ]])
+    },
+  )
+
+  it.each([
+    ["a parent session_terminal", { type: "session_terminal", code: "session_expired" }, "session_expired"],
+    ["an unknown session_degraded code", { type: "session_degraded", code: "future_recovery_code" }, "unexpected_error"],
+    ["a session_update without an agent", updateMessage({ agent: null }), "unexpected_error"],
+    [
+      "a session_update that is already past its absolute expiry",
+      updateMessage({ absolute_expires_at: new Date(Date.now() - 1000).toISOString() }),
+      "session_expired",
+    ],
+  ])(
+    "reports the terminal state a parent message causes, with its code: %s",
+    (_name, message, terminalCode) => {
+      const postMessage = vi.spyOn(window, "postMessage")
+      const { result } = renderHook(() => useWidgetSession())
+      if (message.type === "session_terminal") dispatchFromParent(updateMessage())
+      postMessage.mockClear()
+
+      dispatchFromParent({ xagent: true, v: 1, ...message })
+
+      expect(result.current.status).toBe("terminal")
+      expect(terminalReports(postMessage)).toEqual([[
+        { xagent: true, v: 1, type: "session_terminal_reached", code: terminalCode },
+        PARENT_ORIGIN,
+      ]])
+    },
+  )
+
+  it("reports a terminal state only once", () => {
+    const postMessage = vi.spyOn(window, "postMessage")
+    const { result } = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage())
+    postMessage.mockClear()
+
+    act(() => { result.current.handleConnectionClose(new CloseEvent("close", { code: 4403 })) })
+    act(() => { result.current.handleConnectionClose(new CloseEvent("close", { code: 1000 })) })
+    act(() => result.current.handleSessionExpired())
+
+    expect(terminalReports(postMessage)).toEqual([[
+      { xagent: true, v: 1, type: "session_terminal_reached", code: "ws_4403" },
+      PARENT_ORIGIN,
+    ]])
+  })
+
+  it("does not report a terminal state after unmount", () => {
+    const postMessage = vi.spyOn(window, "postMessage")
+    const { result, unmount } = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage())
+    const expire = result.current.handleSessionExpired
+    unmount()
+    postMessage.mockClear()
+
+    act(() => expire())
+
+    expect(terminalReports(postMessage)).toEqual([])
+  })
+})
+
+describe("useWidgetSession handleSessionExpired", () => {
+  // Hooks rendered by earlier tests stay mounted and would answer the parent
+  // messages dispatched here, so unmount them before and after each test.
+  beforeEach(() => cleanup())
+  afterEach(() => cleanup())
+
+  const ended = (hook: { status: string; terminalCode: string | null; session: unknown; agent: unknown }) => ({
+    status: hook.status, terminalCode: hook.terminalCode, session: hook.session, agent: hook.agent,
+  })
+
+  it("ends the session as a chat socket closed with 4408 does, and stops everything waiting on it", async () => {
+    const postMessage = vi.spyOn(window, "postMessage")
+    const expired = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage())
+    const waiting = expired.result.current.waitForOpenConnection().then(() => null, (error: unknown) => error)
+    postMessage.mockClear()
+
+    act(() => expired.result.current.handleSessionExpired())
+
+    const viaVoice = ended(expired.result.current)
+    expect(viaVoice).toEqual({ status: "terminal", terminalCode: "ws_4408", session: null, agent: null })
+    expect(await waiting).toMatchObject({ errorCode: "connection_not_ready" })
+    dispatchFromParent(updateMessage({ session_delivery_id: "delivery-b", session_token: "st_after" }))
+    expect(ended(expired.result.current)).toEqual(viaVoice)
+    expect(postMessage.mock.calls.filter(([message]) => (message as { type?: string } | null)?.type === "reconnect_request")).toHaveLength(0)
+    expired.unmount()
+
+    const closed = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage())
+    act(() => { closed.result.current.handleConnectionClose(new CloseEvent("close", { code: 4408 })) })
+    expect(ended(closed.result.current)).toEqual(viaVoice)
+  })
+})
+
+describe("useWidgetSession reconnect jitter", () => {
+  const reconnectRequests = (postMessage: { mock: { calls: unknown[][] } }) =>
+    postMessage.mock.calls.filter(
+      ([message]) => (message as { type?: string } | null)?.type === "reconnect_request",
+    )
+
+  function mountActive() {
+    vi.useFakeTimers()
+    const postMessage = vi.spyOn(EMBEDDED_PARENT, "postMessage").mockImplementation(() => undefined)
+    const hook = renderHook(() => useWidgetSession())
+    dispatchFromParent(updateMessage())
+    postMessage.mockClear()
+    return { ...hook, postMessage }
+  }
+
+  it.each([
+    ["the low", 0, 0],
+    ["the middle", 0.5, WS_CLOSE_RECONNECT_JITTER_MAX_MS / 2],
+    ["the high", 0.999_999, WS_CLOSE_RECONNECT_JITTER_MAX_MS - 1],
+  ])("waits %s end of the jitter range before the first reconnect after a drop", (_end, random, delay) => {
+    vi.spyOn(Math, "random").mockReturnValue(random)
+    const { result, postMessage } = mountActive()
+
+    act(() => {
+      result.current.handleConnectionClose(new CloseEvent("close", { code: 1001 }))
+    })
+
+    // The reconnecting state shows at once; the request does not go out yet.
+    expect(result.current.status).toBe("refreshing")
+    if (delay > 0) {
+      act(() => vi.advanceTimersByTime(delay - 1))
+      expect(reconnectRequests(postMessage)).toHaveLength(0)
+    }
+    act(() => vi.advanceTimersByTime(1))
+    expect(reconnectRequests(postMessage)).toEqual([[
+      { xagent: true, v: 1, type: "reconnect_request", reason: "ws_closed" },
+      PARENT_ORIGIN,
+    ]])
+    expect(delay).toBeLessThan(WS_CLOSE_RECONNECT_JITTER_MAX_MS)
+  })
+
+  it("keeps the jitter bound under the thresholds that lose a session", () => {
+    expect(WS_CLOSE_RECONNECT_JITTER_MAX_MS).toBeLessThanOrEqual(30_000)
+  })
+
+  it.each([1001, 1006])("reports a correlated %i close before delaying reconnect", (code) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+
+    act(() => result.current.handleConnectionClose(new CloseEvent("close", { code })))
+
+    expect(postMessage).toHaveBeenCalledWith({
+      xagent: true,
+      v: 1,
+      type: "session_connection_closed",
+      session_delivery_id: "delivery-a",
+    }, PARENT_ORIGIN)
+    expect(reconnectRequests(postMessage)).toHaveLength(0)
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS / 2))
+    expect(reconnectRequests(postMessage)).toHaveLength(1)
+  })
+
+  it("sends the delayed request at once when a caller needs a session", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+    act(() => {
+      result.current.handleConnectionClose(new CloseEvent("close", { code: 1006 }))
+    })
+    expect(reconnectRequests(postMessage)).toHaveLength(0)
+
+    let pending: Promise<unknown> | undefined
+    act(() => {
+      pending = result.current.ensureFreshSession()
+    })
+    expect(reconnectRequests(postMessage)).toHaveLength(1)
+
+    // The timer is gone: no second request when the delay would have ended.
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
+    expect(reconnectRequests(postMessage)).toHaveLength(1)
+
+    dispatchFromParent(updateMessage({ session_token: "st_next" }))
+    return expect(pending).resolves.toMatchObject({ token: "st_next" })
+  })
+
+  it("sends the delayed request at once when a caller waits for the connection", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+    act(() => {
+      result.current.handleConnectionClose(new CloseEvent("close", { code: 1006 }))
+    })
+    expect(reconnectRequests(postMessage)).toHaveLength(0)
+
+    act(() => {
+      void result.current.waitForOpenConnection().catch(() => undefined)
+    })
+    expect(reconnectRequests(postMessage)).toHaveLength(1)
+  })
+
+  it("does not delay a reconnect for an expiring token", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+    act(() => result.current.requestReconnect("token_expired"))
+    expect(reconnectRequests(postMessage)).toHaveLength(1)
+  })
+
+  it("drops the delayed request when the parent delivers a session first", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+    act(() => {
+      result.current.handleConnectionClose(new CloseEvent("close", { code: 1006 }))
+    })
+    dispatchFromParent(updateMessage({ session_token: "st_pushed" }))
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
+    expect(reconnectRequests(postMessage)).toHaveLength(0)
+  })
+
+  it("drops the delayed request when the session ends meanwhile", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { result, postMessage } = mountActive()
+    act(() => {
+      result.current.handleConnectionClose(new CloseEvent("close", { code: 1006 }))
+    })
+    dispatchFromParent({ xagent: true, v: 1, type: "session_terminal", code: "session_expired" })
+    act(() => vi.advanceTimersByTime(WS_CLOSE_RECONNECT_JITTER_MAX_MS))
+    expect(reconnectRequests(postMessage)).toHaveLength(0)
   })
 })

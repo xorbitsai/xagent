@@ -23,6 +23,7 @@ from .builtin_mcp_registry import (
     _persisted_builtin_provenance_matches,
     get_builtin_execution_fields_and_optional_scopes,
 )
+from .composio_apps import normalize_oauth_grant_key
 from .models.public_mcp import PublicMCPApp
 from .oauth_account_hosts import get_oauth_account_host
 
@@ -195,20 +196,14 @@ def get_catalog_mcp_oauth_credentials(
 _APPS_REQUIRING_PROVENANCE_FOR_OAUTH_POLICY = frozenset({"word"})
 
 
-def _normalize_oauth_grant_key(value: object) -> str | None:
-    """Case/whitespace-insensitive key, matching ``normalize_catalog_key``.
-
-    Duplicated rather than imported: mcp.py imports this module, so importing
-    back would cycle. An admin-created PublicMCPApp.app_id is free-form (see
-    POST /admin/mcp/apps), so every APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT
-    membership test must normalize the same way the connector-display layer
-    does, or a differently-cased app_id (e.g. "Facebook") silently bypasses
-    the policy at whichever call site compares raw strings instead.
-    """
-    if value is None:
-        return None
-    normalized = "-".join(str(value).strip().lower().split())
-    return normalized or None
+# An admin-created PublicMCPApp.app_id is free-form (see POST /admin/mcp/apps),
+# so every APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT membership test must normalize
+# the same way the connector-display layer does (``normalize_catalog_key``), or
+# a differently-cased app_id (e.g. "Facebook") silently bypasses the policy at
+# whichever call site compares raw strings instead. The implementation lives in
+# the dependency-free composio_apps module, which this module and composio_auth
+# can both import without a cycle.
+_normalize_oauth_grant_key = normalize_oauth_grant_key
 
 
 def _oauth_policy_app_id(app_or_id: object) -> object:
@@ -342,7 +337,7 @@ def classify_app_auth(transport: Any, launch_config: Any) -> str:
     return "unconnectable"
 
 
-def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
+def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
     # One registry scan (not two - see the helper's own docstring) since
     # this runs per app on the connector-listing path.
     execution_fields, optional_oauth_scopes = (
@@ -395,15 +390,17 @@ def _app_to_dict(app: PublicMCPApp) -> Dict[str, Any]:
     account_host = get_oauth_account_host(execution_fields["provider_name"])
     if account_host is not None and app_dict["auth_type"] == "builtin_oauth":
         app_dict["oauth_account_input"] = account_host.input_metadata()
-    # Only while the app's actor connect goes through Composio (Salesforce:
-    # an org admin must install Composio's app first), so every other entry,
-    # and Salesforce's while native, is unchanged.
+    # The switch alone does not set ``auth_backend``: only a web connect that
+    # also goes through Composio does.
     if app_dict["auth_type"] == "builtin_oauth":
-        from .composio_auth import connect_guidance
+        from .composio_auth import AUTH_BACKEND, composio_app
 
-        guidance = connect_guidance(execution_fields["provider_name"] or "", app.app_id)
-        if guidance is not None:
-            app_dict["connect_guidance"] = guidance
+        composio = composio_app(execution_fields["provider_name"] or "", app.app_id)
+        if composio is not None:
+            if composio.connect_guidance is not None:
+                app_dict["connect_guidance"] = dict(composio.connect_guidance)
+            if composio.web_start:
+                app_dict["auth_backend"] = AUTH_BACKEND
     return app_dict
 
 
@@ -442,6 +439,83 @@ def get_all_mcp_apps(
         snapshot.catalog_apps if snapshot is not None else db.query(PublicMCPApp).all()
     )
     return [_app_to_dict(app) for app in apps]
+
+
+@dataclass(frozen=True)
+class CatalogRow:
+    """Plain copy of the ``PublicMCPApp`` columns ``_app_to_dict`` reads.
+
+    Deliberately not a ``PublicMCPApp``: the model is only constructed where a
+    row is created (see ``test_production_association_creation_paths_share_the_
+    model_default``), and a copy that is never attached to a session stays valid
+    after the session that loaded it is closed.
+    """
+
+    app_id: str
+    name: str
+    description: str | None
+    icon: str | None
+    transport: str
+    provider_name: str | None
+    category: str | None
+    oauth_scopes: Any
+    launch_config: Any
+    is_visible_in_connector: bool
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    """One copied catalog row. The canonical ``_app_to_dict`` view is computed
+    only for the entries a lookup matches (it is the costly part)."""
+
+    app_id: str
+    row_name: str
+    row: CatalogRow
+
+    def app(self) -> Dict[str, Any]:
+        return _app_to_dict(self.row)
+
+
+def load_catalog_entries(db: Session) -> tuple[CatalogEntry, ...]:
+    """Copy the whole catalog once (one query)."""
+    return tuple(
+        CatalogEntry(
+            str(app.app_id),
+            str(app.name),
+            CatalogRow(
+                app_id=str(app.app_id),
+                name=str(app.name),
+                description=app.description,
+                icon=app.icon,
+                transport=app.transport,
+                provider_name=app.provider_name,
+                category=app.category,
+                oauth_scopes=deepcopy(app.oauth_scopes),
+                launch_config=deepcopy(app.launch_config),
+                is_visible_in_connector=bool(app.is_visible_in_connector),
+            ),
+        )
+        for app in db.query(PublicMCPApp).all()
+    )
+
+
+def match_catalog_entries(
+    entries: Iterable[CatalogEntry], *, app_id: str | None = None, name: str = ""
+) -> list[CatalogEntry]:
+    """Entries owning ``app_id``, or (without one) the name, one per ``app_id``.
+
+    The name rule is that of ``_get_app_for_server_name``: a row matches when
+    the name equals its ``app_id`` or its stored name.
+    """
+    matches: dict[str, CatalogEntry] = {}
+    for entry in entries:
+        if (
+            entry.app_id == app_id
+            if app_id is not None
+            else name in (entry.app_id, entry.row_name)
+        ):
+            matches.setdefault(entry.app_id, entry)
+    return list(matches.values())
 
 
 def get_app_by_id(db: Session, app_id: str) -> Dict[str, Any] | None:

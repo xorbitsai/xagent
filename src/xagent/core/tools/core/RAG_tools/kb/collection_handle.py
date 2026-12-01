@@ -9,7 +9,6 @@ vector index store.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import importlib
 import inspect
@@ -31,6 +30,8 @@ from datetime import timezone
 from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional, TypeVar, cast
+
+from xagent.core.utils.blocking import run_blocking
 
 from ..storage.file_reference import guard_document_restore
 
@@ -2619,15 +2620,22 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         for (stale_parse, config_hash), ids in self.stale_chunks(
             doc_id, parse_hash, user_id=user_id
         ).items():
-            for start in range(0, len(ids), size):
-                self.delete_embedding_records(
-                    doc_id, chunk_ids=ids[start : start + size], is_admin=True
-                )
+            # Vectors first: a failure here leaves the chunk rows a retry reads.
+            self._delete_stale_vectors(doc_id, ids, size)
             self.delete_chunk_records(
                 doc_id, parse_hash=stale_parse, config_hash=config_hash, is_admin=True
             )
+            # Again after the chunk rows: a vector committed after the first
+            # delete would otherwise outlive its chunk.
+            self._delete_stale_vectors(doc_id, ids, size)
             deleted += ids
         return deleted
+
+    def _delete_stale_vectors(self, doc_id: str, ids: list[str], size: int) -> None:
+        for start in range(0, len(ids), size):
+            self.delete_embedding_records(
+                doc_id, chunk_ids=ids[start : start + size], is_admin=True
+            )
 
     def discard_uncommitted_embeddings(
         self, doc_id: str, *, user_id: int | None = None
@@ -6639,10 +6647,10 @@ class MilvusCollectionHandle(KBCollectionHandle):
         deleted = await self.ledger.delete_collection_config(tenant_only=tenant_only)
         scope = self.context.user_scope
         if tenant_only:
-            if await asyncio.to_thread(self._documents_of, scope.user_id):
+            if await run_blocking(self._documents_of, scope.user_id):
                 return deleted
         user_id, is_admin = (scope.user_id, False) if tenant_only else (None, True)
-        await asyncio.to_thread(
+        await run_blocking(
             delete_kb_ids,
             self.context.vector_index_store.get_raw_connection(),
             self.context.collection,

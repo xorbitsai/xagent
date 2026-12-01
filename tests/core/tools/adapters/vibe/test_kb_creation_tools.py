@@ -31,6 +31,7 @@ from xagent.core.tools.core.RAG_tools.kb.operation_compatibility import (
     RollbackStatus,
     SideEffectPlane,
 )
+from xagent.core.tools.core.RAG_tools.management import write_leases as leases
 from xagent.core.tools.core.RAG_tools.pipelines.web_ingestion import (
     _blocked_crawl_explanation,
 )
@@ -42,6 +43,11 @@ class _FakeMetadataStore:
         self.saved_configs: list[dict[str, object]] = []
         self.saved_collections: list[CollectionInfo] = []
         self.deleted_collections: list[str] = []
+
+    def get_raw_connection(self) -> object:
+        from xagent.providers.vector_store.lancedb import get_connection_from_env
+
+        return get_connection_from_env()
 
     async def save_collection_config(
         self,
@@ -76,6 +82,25 @@ class _FakeMetadataStore:
     async def save_collection(self, collection: CollectionInfo) -> None:
         self.saved_collections.append(collection)
         self.collection = collection
+
+    async def save_collection_if_absent(self, collection: CollectionInfo) -> bool:
+        if self.collection is not None and self.collection.name == collection.name:
+            return False
+        self.collection = collection
+        return True
+
+    async def update_collection_fields(
+        self, collection: CollectionInfo, field_names: object, **_: object
+    ) -> bool:
+        if self.collection is None or self.collection.name != collection.name:
+            raise ValueError(f"Collection '{collection.name}' not found")
+        update = {
+            name: getattr(collection, name)
+            for name in field_names
+            if hasattr(self.collection, name)
+        }
+        self.collection = self.collection.model_copy(update=update)
+        return True
 
     async def delete_collection_metadata(
         self,
@@ -149,6 +174,19 @@ def _successful_ingestion_result(doc_id: str = "doc-ok") -> IngestionResult:
     )
 
 
+@pytest.fixture(autouse=True)
+def _collections_not_frozen(monkeypatch):
+    from xagent.core.tools.core.RAG_tools.management import (
+        migration_state as state_module,
+    )
+
+    monkeypatch.setattr(
+        state_module,
+        "read_migration_state",
+        lambda _name, _store=None: state_module.CollectionMigrationState(),
+    )
+
+
 def _fake_db_generator(db):
     try:
         yield db
@@ -165,6 +203,8 @@ async def test_agent_kb_service_prepare_collection_sanitizes_without_writing():
         side_effect=ValueError("Collection 'agent url kb' not found")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
 
     with patch(
@@ -188,6 +228,8 @@ async def test_agent_kb_service_publish_collection_preserves_existing_backend_bi
     metadata_store.save_collection_config = AsyncMock()
     metadata_store.get_collection = AsyncMock(return_value=existing)
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
     ingest_config = IngestionConfig(embedding_model_id=DEFAULT_EMBEDDING_MODEL_ID)
 
@@ -211,6 +253,8 @@ async def test_agent_kb_service_publish_collection_persists_config():
         side_effect=ValueError("Collection 'agent url kb' not found")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
     ingest_config = IngestionConfig(embedding_model_id=DEFAULT_EMBEDDING_MODEL_ID)
 
@@ -221,7 +265,8 @@ async def test_agent_kb_service_publish_collection_persists_config():
         await service.publish_collection("agent url kb", ingest_config)
 
     metadata_store.save_collection_config.assert_awaited_once()
-    metadata_store.save_collection.assert_awaited_once()
+    metadata_store.save_collection_if_absent.assert_awaited_once()
+    metadata_store.save_collection.assert_not_awaited()
     _, save_kwargs = metadata_store.save_collection_config.await_args
     assert save_kwargs["collection"] == "agent url kb"
     assert save_kwargs["user_id"] == 71
@@ -240,6 +285,8 @@ async def test_agent_kb_service_publish_collection_raises_on_config_save_failure
         side_effect=ValueError("Collection 'agent kb' not found")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
     ingest_config = IngestionConfig(embedding_model_id=DEFAULT_EMBEDDING_MODEL_ID)
 
@@ -291,7 +338,9 @@ async def test_create_kb_from_url_empty_crawl_publishes_nothing(monkeypatch):
             new=AsyncMock(return_value=ingest_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "https://example.com", "collection_name": "agent_url_kb"}
         )
@@ -351,7 +400,9 @@ async def test_create_kb_from_url_blocked_crawl_is_not_reported_as_success(monke
             new=AsyncMock(return_value=ingest_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "https://example.com", "collection_name": "agent_url_kb"}
         )
@@ -402,7 +453,9 @@ async def test_create_kb_from_url_uses_shared_service(monkeypatch):
             new=run_web_ingestion_mock,
         ),
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "https://example.com", "collection_name": "agent_url_kb"}
         )
@@ -434,7 +487,9 @@ async def test_create_kb_from_url_returns_error_when_shared_service_fails():
         "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
         return_value=service,
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "https://example.com", "collection_name": "agent_url_kb"}
         )
@@ -455,7 +510,9 @@ async def test_create_kb_from_url_rejects_invalid_start_url():
         "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
         return_value=service,
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "www.example.com", "collection_name": "agent_url_kb"}
         )
@@ -519,7 +576,9 @@ async def test_create_kb_from_file_uses_shared_service(tmp_path):
             new=Mock(return_value=ingest_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -599,7 +658,9 @@ async def test_create_kb_from_file_continues_after_unexpected_ingest_error(tmp_p
             new=run_ingestion,
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-bad", "file-good"], "collection_name": "agent_file_kb"}
         )
@@ -693,7 +754,9 @@ async def test_create_kb_from_file_failed_ingest_records_operation_outcome(
             new=AsyncMock(return_value=source_file),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -709,8 +772,9 @@ async def test_create_kb_from_file_failed_ingest_records_operation_outcome(
     # leave it alone; the cleanup of a collection the import created is covered
     # by test_cleanup_failed_agent_collection_* below.
     assert metadata_store.deleted_collections == []
-    assert metadata_store.saved_collections[-1].owners == []
-    assert metadata_store.saved_collections[-1].extra_metadata["kb_storage"] == {
+    assert metadata_store.collection is not None
+    assert metadata_store.collection.owners == []
+    assert metadata_store.collection.extra_metadata["kb_storage"] == {
         "backend": "lancedb"
     }
 
@@ -784,7 +848,9 @@ async def test_create_kb_from_file_preserves_storage_context_in_executor(
             new=AsyncMock(return_value=source_file),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -861,7 +927,9 @@ async def test_create_kb_from_file_restores_durable_only_upload_before_ingestion
             new=run_ingestion,
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -948,7 +1016,9 @@ async def test_create_kb_from_url_partial_failure_preserves_pipeline_policy(
         fake_run_web_ingestion_impl,
     )
 
-    tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+    tool = CreateKnowledgeBaseFromUrlTool(
+        user_id=71, is_admin=False, embedding_model_id=None
+    )
     result = await tool.run_json_async(
         {"url": "https://example.com", "collection_name": "agent_url_kb"}
     )
@@ -961,9 +1031,9 @@ async def test_create_kb_from_url_partial_failure_preserves_pipeline_policy(
     }
     assert metadata_store.saved_configs[-1]["collection"] == "agent_url_kb"
     assert metadata_store.saved_configs[-1]["user_id"] == 71
-    assert metadata_store.saved_collections
-    assert metadata_store.saved_collections[-1].owners == []
-    assert metadata_store.saved_collections[-1].extra_metadata["kb_storage"] == {
+    assert metadata_store.collection is not None
+    assert metadata_store.collection.owners == []
+    assert metadata_store.collection.extra_metadata["kb_storage"] == {
         "backend": "lancedb"
     }
 
@@ -992,6 +1062,8 @@ async def test_agent_publish_keeps_settings_changed_during_the_crawl():
         side_effect=ValueError("Collection 'agent url kb' not found")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
 
     with patch(
@@ -1046,7 +1118,9 @@ async def test_create_kb_from_url_publish_failure_keeps_the_collection_name():
             new=AsyncMock(return_value=ingest_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromUrlTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromUrlTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"url": "https://example.com", "collection_name": "agent_url_kb"}
         )
@@ -1112,7 +1186,9 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
             new=Mock(return_value=partial_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_partial_kb"}
         )
@@ -1175,7 +1251,9 @@ async def test_create_kb_from_file_publish_failure_keeps_the_collection_name(tmp
             new=Mock(return_value=ingest_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -1237,7 +1315,9 @@ async def test_create_kb_from_file_failed_ingest_cleans_up_a_new_collection(tmp_
             new=Mock(return_value=failed_result),
         ),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=71, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -1259,6 +1339,8 @@ async def test_agent_publish_keeps_settings_when_the_config_read_fails():
         return_value=CollectionInfo(name="agent url kb")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
 
     with patch(
@@ -1286,6 +1368,8 @@ async def test_agent_publish_of_a_new_collection_survives_a_config_read_failure(
         side_effect=ValueError("Collection 'agent url kb' not found")
     )
     metadata_store.save_collection = AsyncMock()
+    metadata_store.save_collection_if_absent = AsyncMock(return_value=True)
+    metadata_store.update_collection_fields = AsyncMock(return_value=True)
     service = AgentKnowledgeBaseService(user_id=71)
 
     with patch(
@@ -1380,7 +1464,9 @@ async def test_create_kb_from_file_durable_fault_logs_cause_and_hides_storage_ke
         ),
         caplog.at_level(logging.WARNING, logger=logger_name),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=7, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=7, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -1470,7 +1556,9 @@ async def test_create_kb_from_file_integrity_failure_is_not_an_outage_warning(
         ),
         caplog.at_level(logging.WARNING, logger=logger_name),
     ):
-        tool = CreateKnowledgeBaseFromFileTool(user_id=7, is_admin=False)
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=7, is_admin=False, embedding_model_id=None
+        )
         result = await tool.run_json_async(
             {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
         )
@@ -1484,3 +1572,392 @@ async def test_create_kb_from_file_integrity_failure_is_not_an_outage_warning(
         if entry.name == logger_name and DURABLE_FAULT_LOG_PREFIX in entry.getMessage()
     ]
     assert outage_lines == [], "permanent corruption must not read as an outage"
+
+
+@pytest.mark.parametrize("frozen_at_start", [True, False])
+@pytest.mark.asyncio
+async def test_create_kb_from_file_admits_once_for_all_files(
+    tmp_path, monkeypatch, frozen_at_start
+):
+    from xagent.core.tools.core.RAG_tools.management import (
+        migration_state as state_module,
+    )
+
+    state = {"value": state_module.FROZEN if frozen_at_start else state_module.IDLE}
+    monkeypatch.setattr(
+        state_module,
+        "read_migration_state",
+        lambda _name, _store=None: state_module.CollectionMigrationState(
+            state=state["value"]
+        ),
+    )
+    records = []
+    for name in ("a.txt", "b.txt"):
+        path = tmp_path / name
+        path.write_text(name, encoding="utf-8")
+        records.append(
+            SimpleNamespace(
+                user_id=7, filename=name, storage_path=str(path), file_id=f"f-{name}"
+            )
+        )
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = records
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    def fake_run_ingestion(*, collection: str, file_id: str, **_: object):
+        # Stands in for the pipeline's own guard; the freeze lands after the first file.
+        state_module.ensure_collection_writable(collection)
+        state["value"] = state_module.FROZEN
+        return _successful_ingestion_result(doc_id=f"doc-{file_id}")
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_file_kb")
+    service.publish_collection = AsyncMock()
+    service.collection_exists = AsyncMock(return_value=True)
+    service.cleanup_failed_collection = AsyncMock()
+    run_ingestion = Mock(side_effect=fake_run_ingestion)
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=run_ingestion,
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["f-a.txt", "f-b.txt"], "collection_name": "agent_file_kb"}
+        )
+
+    if frozen_at_start:
+        assert result["success"] is False
+        assert "being upgraded" in result["message"]
+        assert run_ingestion.call_count == 0
+        service.publish_collection.assert_not_awaited()
+    else:
+        assert result["success"] is True
+        assert result["files_ingested"] == 2
+        service.publish_collection.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_leases_the_collection_while_it_ingests(
+    tmp_path,
+):
+    source_file = tmp_path / "notes.txt"
+    source_file.write_text("hello", encoding="utf-8")
+    record = SimpleNamespace(
+        user_id=7,
+        filename="notes.txt",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    leases_seen = []
+
+    def _ingest(*args, **kwargs):
+        leases_seen.append(leases.live_leases("agent_file_kb"))
+        kwargs["commit_gate"]()
+        return IngestionResult(
+            status="success",
+            doc_id="doc-1",
+            parse_hash="parse-1",
+            chunk_count=1,
+            embedding_count=1,
+            vector_count=1,
+            completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+            failed_step=None,
+            message="ok",
+            warnings=[],
+            file_id="file-1",
+        )
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_file_kb")
+    service.publish_collection = AsyncMock()
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(side_effect=_ingest),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
+        )
+
+    assert result["success"] is True
+    assert len(leases_seen) == 1
+    assert [lease.operation for lease in leases_seen[0]] == ["agent-file-ingestion"]
+    assert leases.live_leases("agent_file_kb") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_on", [1, 2])
+async def test_create_kb_from_file_stops_the_run_when_its_lease_is_lost(
+    tmp_path, lose_on
+):
+    from xagent.core.tools.core.RAG_tools.management import migration_state
+
+    records = []
+    for index in range(2):
+        path = tmp_path / f"notes{index}.txt"
+        path.write_text("hello", encoding="utf-8")
+        records.append(
+            SimpleNamespace(
+                user_id=7,
+                filename=path.name,
+                storage_path=str(path),
+                file_id=f"file-{index}",
+            )
+        )
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = records
+    db = MagicMock()
+    db.query.return_value = query
+
+    def _ingest(*args, **kwargs):
+        if lose_on == ingest.call_count:
+            # The pipeline wraps a failed commit gate as an ordinary failed file.
+            migration_state._LEASE_SETS.get()[-1]._lost.append("gone")
+            raise RuntimeError("commit gate refused")
+        return IngestionResult(
+            status="success",
+            doc_id="doc-1",
+            parse_hash="parse-1",
+            chunk_count=1,
+            embedding_count=1,
+            vector_count=1,
+            completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+            failed_step=None,
+            message="ok",
+            warnings=[],
+            file_id="file-0",
+        )
+
+    ingest = Mock(side_effect=_ingest)
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_file_kb")
+    service.publish_collection = AsyncMock()
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=ingest,
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-0", "file-1"], "collection_name": "agent_file_kb"}
+        )
+
+    assert result["success"] is False
+    assert "upgraded" in result["message"]
+    assert ingest.call_count == lose_on
+    service.publish_collection.assert_not_awaited()
+    service.cleanup_failed_collection.assert_not_awaited()
+    assert leases.live_leases("agent_file_kb") == []
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_releases_its_lease_when_ingestion_fails(
+    tmp_path,
+):
+    source_file = tmp_path / "notes.txt"
+    source_file.write_text("hello", encoding="utf-8")
+    record = SimpleNamespace(
+        user_id=7,
+        filename="notes.txt",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def _ingest(*args, **kwargs):
+        raise RuntimeError("ingest exploded")
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_file_kb")
+    service.publish_collection = AsyncMock()
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(side_effect=_ingest),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_file_kb"}
+        )
+
+    assert result["success"] is False
+    assert leases.live_leases("agent_file_kb") == []
+
+
+async def _run_kb_tool_capturing_config(
+    kind, tmp_path, *, embedding_model_id, collection_existed_before
+):
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_kb")
+    service.publish_collection = AsyncMock()
+    service.collection_exists = AsyncMock(return_value=collection_existed_before)
+    service.cleanup_failed_collection = AsyncMock()
+    service_patch = patch(
+        "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+        return_value=service,
+    )
+
+    if kind == "url":
+        run_web = AsyncMock(
+            return_value=WebIngestionResult(
+                status="success",
+                collection="agent_kb",
+                total_urls_found=1,
+                pages_crawled=1,
+                pages_failed=0,
+                documents_created=1,
+                chunks_created=1,
+                embeddings_created=1,
+                crawled_urls=["https://example.com"],
+                failed_urls={},
+                message="ok",
+                warnings=[],
+                elapsed_time_ms=1,
+            )
+        )
+        with (
+            service_patch,
+            patch(
+                "xagent.core.tools.core.RAG_tools.pipelines.web_ingestion.run_web_ingestion",
+                new=run_web,
+            ),
+        ):
+            tool = CreateKnowledgeBaseFromUrlTool(
+                user_id=71, embedding_model_id=embedding_model_id
+            )
+            result = await tool.run_json_async(
+                {"url": "https://example.com", "collection_name": "agent_kb"}
+            )
+        pipeline_config = run_web.await_args.kwargs["ingestion_config"]
+    else:
+        source_file = tmp_path / "notes.txt"
+        source_file.write_text("hello", encoding="utf-8")
+        query = MagicMock()
+        query.filter.return_value = query
+        query.all.return_value = [
+            SimpleNamespace(
+                user_id=71,
+                filename="notes.txt",
+                storage_path=str(source_file),
+                file_id="file-1",
+            )
+        ]
+        db = MagicMock()
+        db.query.return_value = query
+        run_doc = Mock(return_value=_successful_ingestion_result())
+        with (
+            patch(
+                "xagent.web.models.database.get_db",
+                side_effect=lambda: _fake_db_generator(db),
+            ),
+            service_patch,
+            patch(
+                "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+                new=run_doc,
+            ),
+        ):
+            tool = CreateKnowledgeBaseFromFileTool(
+                user_id=71, embedding_model_id=embedding_model_id
+            )
+            result = await tool.run_json_async(
+                {"file_ids": ["file-1"], "collection_name": "agent_kb"}
+            )
+        pipeline_config = run_doc.call_args.kwargs["ingestion_config"]
+
+    assert result["success"] is True
+    published_config = service.publish_collection.await_args.args[1]
+    assert published_config is pipeline_config
+    return pipeline_config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "url"])
+@pytest.mark.parametrize(
+    ("embedding_model_id", "collection_existed_before", "expected"),
+    [
+        ("user-default-embedding", False, "user-default-embedding"),
+        (None, False, DEFAULT_EMBEDDING_MODEL_ID),
+        ("user-default-embedding", True, DEFAULT_EMBEDDING_MODEL_ID),
+    ],
+    ids=["new-uses-user-default", "no-default-falls-back", "existing-unchanged"],
+)
+async def test_agent_kb_tools_request_the_users_default_embedding_for_new_collections(
+    kind, tmp_path, embedding_model_id, collection_existed_before, expected
+):
+    config = await _run_kb_tool_capturing_config(
+        kind,
+        tmp_path,
+        embedding_model_id=embedding_model_id,
+        collection_existed_before=collection_existed_before,
+    )
+
+    assert config.embedding_model_id == expected

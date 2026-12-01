@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from sqlalchemy import event, update
+from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 
 from tests.web.services.test_task_execution_event_writer import (
@@ -33,6 +33,7 @@ from xagent.core.agent import (
     PatternResult,
 )
 from xagent.core.agent.interruption import InterruptionReason
+from xagent.web.models.chat_message import TaskChatMessage
 from xagent.web.models.task import Task, TaskStatus
 from xagent.web.services import (
     agent_service_manager,
@@ -61,6 +62,7 @@ from xagent.web.services.turn_settlement import (
     TurnModelUsage,
     TurnSettlement,
     TurnUsage,
+    bind_settlement_turn,
     build_error_code,
     build_turn_settlement,
     drain_turn_settlement_hooks,
@@ -68,6 +70,8 @@ from xagent.web.services.turn_settlement import (
     report_turn_settled,
     set_turn_settled_hook,
     settled_outcome,
+    settlement_turn_for_run,
+    turn_usage_payload,
 )
 
 HOOK_METRIC = "xagent.turn_settlement.hook"
@@ -1167,8 +1171,13 @@ async def _drive_resume(
     extra_patches: tuple[Any, ...] = (),
     preacquired_prior_status: TaskStatus | None = None,
     finalize_side_effect: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    during_resume: Callable[[], None] | None = None,
+    lease: TaskLease | None = None,
+    task_owner_user_id: int = 1,
 ) -> type[BaseException] | None:
     from xagent.web.services.task_execution import execute_resume_background
+
+    resume_lease = lease if lease is not None else _resume_lease()
 
     heartbeat_stop = asyncio.Event()
 
@@ -1182,6 +1191,14 @@ async def _drive_resume(
         side_effect=outcome if isinstance(outcome, BaseException) else None,
         return_value=outcome if isinstance(outcome, dict) else None,
     )
+    if during_resume is not None:
+        resume_outcome = service.resume_execution_by_id
+
+        async def resume_then_observe(*args: Any, **kwargs: Any) -> Any:
+            during_resume()
+            return await resume_outcome(*args, **kwargs)
+
+        service.resume_execution_by_id = resume_then_observe
     monkeypatch.setattr(agent_service_manager, "get_agent_manager", lambda: Mock())
     finalized = {
         "task_title": "t",
@@ -1247,14 +1264,14 @@ async def _drive_resume(
             stack.enter_context(active)
         try:
             await execute_resume_background(
-                task_id=42,
+                task_id=resume_lease.task_id,
                 agent_service=service,
-                task_owner_user_id=1,
+                task_owner_user_id=task_owner_user_id,
                 delivery_turn_id=delivery_turn_id,
                 delivery_already_dispatched=True,
-                expected_run_id="run-a",
+                expected_run_id=resume_lease.run_id,
                 resolved_execution_scope=None,
-                preacquired_lease=_resume_lease(),
+                preacquired_lease=resume_lease,
                 preacquired_heartbeat_stop=heartbeat_stop,
                 preacquired_heartbeat_task=heartbeat_task,
                 trusted_task_source=trusted_task_source,
@@ -2164,3 +2181,331 @@ async def test_committed_run_whose_settlement_is_deferred_is_reported(
         assert db.get(Task, tid).status == TaskStatus.COMPLETED
     settle.assert_not_called()
     assert [(s.status, s.turn_id) for s in received] == [("completed", payload.turn_id)]
+
+
+# ---------------------------------------------------------------------------
+# The turn id a run's settlement will report, recorded while the run executes.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("delivery_turn_id", "expected"), [("A", "A"), (None, None)], ids=["answer", "none"]
+)
+async def test_resume_binds_its_settlement_turn_while_it_runs(
+    monkeypatch, delivery_turn_id, expected
+) -> None:
+    seen: list[str | None] = []
+
+    await _drive_resume(
+        monkeypatch,
+        RESUME_OK,
+        delivery_turn_id=delivery_turn_id,
+        during_resume=lambda: seen.append(settlement_turn_for_run(42, "run-a")),
+    )
+
+    assert seen == [expected]
+    assert settlement_turn_for_run(42, "run-a") is None
+
+
+def test_bind_settlement_turn_cleans_only_its_own_entry() -> None:
+    with bind_settlement_turn(42, "run-a", "O"):
+        assert settlement_turn_for_run(42, "run-a") == "O"
+        assert settlement_turn_for_run(42, "run-b") is None
+        assert settlement_turn_for_run(43, "run-a") is None
+    assert settlement_turn_for_run(42, "run-a") is None
+
+    # Two blocks of the same run that overlap, leaving in either order.
+    first = bind_settlement_turn(42, "run-a", "O")
+    second = bind_settlement_turn(42, "run-a", "A")
+    first.__enter__()
+    second.__enter__()
+    assert settlement_turn_for_run(42, "run-a") == "A"
+    first.__exit__(None, None, None)
+    assert settlement_turn_for_run(42, "run-a") == "A"
+    second.__exit__(None, None, None)
+    assert settlement_turn_for_run(42, "run-a") is None
+
+    # Without a run id nothing is recorded.
+    before = dict(turn_settlement._settlement_turns)
+    with bind_settlement_turn(42, None, "O"):
+        assert settlement_turn_for_run(42, None) is None
+        assert turn_settlement._settlement_turns == before
+    assert turn_settlement._settlement_turns == before
+
+    # Leaving the block through an exception also removes the entry.
+    with pytest.raises(RuntimeError):
+        with bind_settlement_turn(42, "run-a", "O"):
+            raise RuntimeError("run failed")
+    assert settlement_turn_for_run(42, "run-a") is None
+
+
+@pytest.mark.usefixtures("_clear_bg_manager")
+async def test_scheduled_run_binds_its_payload_turn(canonical) -> None:
+    factory, tid = canonical
+    seen: list[str | None] = []
+    manager = _result_manager({"success": True, "output": "4"})
+
+    async def execute_task(**_kwargs: Any) -> dict[str, Any]:
+        with factory() as db:
+            run_id = db.get(Task, tid).run_id
+        seen.append(settlement_turn_for_run(tid, run_id))
+        return {"success": True, "output": "4"}
+
+    manager.execute_task = execute_task
+
+    lease, payload, raised = await _schedule_turn(canonical, manager)
+
+    assert raised is None
+    assert seen == [payload.turn_id]
+    assert settlement_turn_for_run(tid, lease.run_id) is None
+
+
+def test_settlement_turn_is_bound_where_runs_execute() -> None:
+    import ast
+    from pathlib import Path
+
+    services = Path(turn_settlement.__file__).parent
+    found: set[tuple[str, str]] = set()
+
+    def visit(node: ast.AST, functions: list[str], path: Path) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, [*functions, child.name], path)
+                continue
+            if isinstance(child, ast.Call):
+                callee = child.func
+                name = (
+                    callee.id
+                    if isinstance(callee, ast.Name)
+                    else callee.attr
+                    if isinstance(callee, ast.Attribute)
+                    else None
+                )
+                if name == "bind_settlement_turn":
+                    # Only the innermost function that holds the call counts.
+                    found.add((path.relative_to(services).as_posix(), functions[-1]))
+            visit(child, functions, path)
+
+    for path in services.rglob("*.py"):
+        visit(ast.parse(path.read_text()), ["<module>"], path)
+
+    assert found == {
+        ("task_orchestrator.py", "execute_owned_run"),
+        ("task_execution.py", "execute_resume_background"),
+    }
+
+
+def test_turn_usage_payload_mirrors_turn_usage_field_for_field() -> None:
+    usage = TurnUsage(
+        input_tokens=3900,
+        output_tokens=380,
+        llm_calls=3,
+        tool_calls=2,
+        tool_errors=1,
+        by_model=(
+            TurnModelUsage("7", "model-a", 3000, 300),
+            TurnModelUsage("9", "model-b", 900, 80),
+        ),
+    )
+
+    assert turn_usage_payload(usage) == {
+        "input_tokens": 3900,
+        "output_tokens": 380,
+        "llm_calls": 3,
+        "tool_calls": 2,
+        "tool_errors": 1,
+        "by_model": [
+            {
+                "model_id": "7",
+                "model_name": "model-a",
+                "input_tokens": 3000,
+                "output_tokens": 300,
+            },
+            {
+                "model_id": "9",
+                "model_name": "model-b",
+                "input_tokens": 900,
+                "output_tokens": 80,
+            },
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# The usage a run reports is also stored on the answer row it wrote.
+# ---------------------------------------------------------------------------
+
+
+def _metered_manager(outcome: dict[str, Any] | BaseException) -> Any:
+    """The real manager over an agent that spends tokens on two models."""
+    from xagent.core.model.chat.token_context import add_token_usage
+    from xagent.web.services.agent_service_manager import AgentServiceManager
+
+    service = MagicMock()
+    service.workspace = None
+
+    async def execute(**_kwargs: Any) -> dict[str, Any]:
+        add_token_usage(
+            input_tokens=12,
+            output_tokens=4,
+            model="model-a",
+            model_id="7",
+            call_type="chat",
+        )
+        add_token_usage(
+            input_tokens=5,
+            output_tokens=2,
+            model="model-b",
+            model_id="9",
+            call_type="chat",
+        )
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return dict(outcome)
+
+    service.execute_task = execute
+    manager = AgentServiceManager()
+    manager.get_agent_for_task = AsyncMock(return_value=service)  # type: ignore[method-assign]
+    return manager
+
+
+def _answer_rows(canonical: Any) -> list[TaskChatMessage]:
+    factory, tid = canonical
+    with factory() as db:
+        rows = list(
+            db.scalars(
+                select(TaskChatMessage)
+                .where(
+                    TaskChatMessage.task_id == tid,
+                    TaskChatMessage.role == "assistant",
+                )
+                .order_by(TaskChatMessage.id)
+            )
+        )
+        db.expunge_all()
+    return rows
+
+
+async def _drive_resume_on_db(
+    monkeypatch: pytest.MonkeyPatch,
+    canonical: Any,
+    outcome: dict[str, Any] | BaseException,
+    *,
+    final_status: TaskStatus = TaskStatus.COMPLETED,
+    trusted_task_source: str | None = "sdk",
+) -> None:
+    """A resumed run whose finalizer and cleanup settlement are the real ones."""
+    from xagent.web.services import task_execution
+
+    factory, tid = canonical
+    with factory() as db:
+        task = db.get(Task, tid)
+        task.source = trusted_task_source
+        owner = task.user_id
+        db.commit()
+        lease = acquire_task_lease(db, tid, new_run=True)
+    await _drive_resume(
+        monkeypatch,
+        outcome,
+        final_status=final_status,
+        trusted_task_source=trusted_task_source,
+        lease=lease,
+        task_owner_user_id=owner,
+        extra_patches=(
+            patch("xagent.web.tracking.task_tracker.TaskTracker", new=_SinkTracker),
+            patch(
+                "xagent.web.services.task_execution._finalize_resumed_task",
+                wraps=task_execution._finalize_resumed_task,
+            ),
+            patch(
+                "xagent.web.services.task_execution._settle_resumed_task_lease",
+                wraps=task_execution._settle_resumed_task_lease,
+            ),
+        ),
+    )
+
+
+RUN_USAGE_PATHS = {
+    "new_run": ("schedule", {"success": True, "output": "4"}, "sdk"),
+    "new_run_v1": ("schedule", {"success": True, "output": "4"}, "sdk"),
+    "new_run_failure": (
+        "schedule",
+        {"success": False, "output": "", "error": "model refused"},
+        "sdk",
+    ),
+    "orchestrator_failure": ("schedule", RuntimeError("agent failed"), "sdk"),
+    "resumed_run": ("resume", RESUME_OK, "sdk"),
+    "resumed_failure": (
+        "resume",
+        {"success": False, "output": "", "status": "failed", "error": "refused"},
+        "sdk",
+    ),
+    "resumed_cleanup_failure": ("resume", RuntimeError("agent failed"), "sdk"),
+    "resumed_interrupted_external": (
+        "resume",
+        asyncio.CancelledError(),
+        "external",
+    ),
+}
+
+
+@pytest.mark.usefixtures("_clear_bg_manager")
+@pytest.mark.parametrize("path", list(RUN_USAGE_PATHS))
+async def test_finalize_records_run_usage_on_answer(
+    canonical, monkeypatch, path
+) -> None:
+    kind, outcome, source = RUN_USAGE_PATHS[path]
+    received = _capture()
+
+    if path == "new_run_v1":
+        # Tasks created where the storage rollout is off keep the legacy
+        # version 1 conversation store.
+        factory, tid = canonical
+        with factory() as db:
+            db.get(Task, tid).conversation_storage_version = 1
+            db.commit()
+
+    if kind == "schedule":
+        await _schedule_turn(canonical, _metered_manager(outcome), task_source=source)
+    else:
+        await _drive_resume_on_db(
+            monkeypatch,
+            canonical,
+            outcome,
+            final_status=(
+                TaskStatus.FAILED if path == "resumed_failure" else TaskStatus.COMPLETED
+            ),
+            trusted_task_source=source,
+        )
+
+    assert len(received) == 1
+    settlement = received[0]
+    assert settlement.usage is not None
+    rows = _answer_rows(canonical)
+    assert len(rows) == 1
+    assert rows[0].message_metadata == {
+        "run_usage": turn_usage_payload(settlement.usage)
+    }
+    if path == "resumed_interrupted_external":
+        # The branch of the resume cleanup written for the external visitor.
+        from xagent.web.services.assistant_history_safety import (
+            CLIENT_SAFE_FAILURE_MESSAGE_TYPE,
+        )
+        from xagent.web.services.external_task_cancel import (
+            EXTERNAL_TURN_INTERRUPTED_MESSAGE,
+        )
+
+        assert rows[0].message_type == CLIENT_SAFE_FAILURE_MESSAGE_TYPE
+        assert rows[0].content == EXTERNAL_TURN_INTERRUPTED_MESSAGE
+
+
+@pytest.mark.usefixtures("_clear_bg_manager")
+async def test_finalize_without_usage_keeps_metadata_null(canonical) -> None:
+    received = _capture()
+
+    await _schedule_turn(canonical, _result_manager({"success": True, "output": "4"}))
+
+    assert [s.usage for s in received] == [None]
+    rows = _answer_rows(canonical)
+    assert len(rows) == 1
+    assert rows[0].message_metadata is None

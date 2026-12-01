@@ -13,6 +13,7 @@ import os
 import shutil
 import uuid
 from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any, Dict, Optional, TypeAlias
 from urllib import parse
@@ -22,6 +23,7 @@ from pydantic import Field
 
 from ....config import get_max_upload_size_bytes, get_media_download_max_bytes
 from ...file_ref import build_workspace_file_ref, guess_mime_type, parse_file_id_ref
+from ...model.video.adapter import get_video_generation_capabilities
 from ...model.video.ark import ArkVideoModel, seedance_duration_limits
 from ...model.video.base import BaseVideoModel
 from ...model.video.xinference import XinferenceVideoModel
@@ -31,7 +33,14 @@ from ...utils.media_download import (
     resolve_workspace_media_path,
 )
 from ...workspace import TaskWorkspace
-from .media_errors import INVALID_REQUEST, media_error_fields, media_failure_fields
+from .media_errors import (
+    INVALID_REQUEST,
+    PROVIDER_UNAVAILABLE,
+    MediaParameterError,
+    media_error_fields,
+    media_failure_fields,
+    redact_provider_detail,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +62,7 @@ _VIDEO_TOOL_ARG_KEYS = {
     "duration",
     "resolution",
     "generate_audio",
+    "use_lightning",
     "watermark",
     "return_last_frame",
     "first_frame_image_url",
@@ -175,7 +185,7 @@ When given a user request, rewrite and enrich the prompt into a concise professi
 - Describe the subject, action, camera motion, lighting, visual style, environment, and mood.
 - Use concrete temporal language for motion and scene progression.
 - Preserve user-specified text only when the user explicitly asks for visible text.
-- Prefer the default model marked with ⭐[DEFAULT]. Only specify model_id if the user explicitly requests a different model.
+- Prefer the default model marked with ⭐[DEFAULT]. Specify model_id when the user requests a different model or the default lacks the requested Lightning capability.
 
 Available models (⭐[DEFAULT] marks the configured default model):
 {}
@@ -191,6 +201,7 @@ Parameters:
 - duration (optional): legacy alias for seconds.
 - resolution (optional): provider alias such as "480p", "720p", or "1080p"; converted with ratio when size is omitted.
 - generate_audio (optional): whether to generate synchronized audio. Defaults to true when supported.
+- use_lightning (optional): omit for ordinary requests. Xinference uses a loaded Lightning adapter by default. Call list_video_models first for an explicit Lightning choice or when the user clearly prioritizes fidelity over speed. If supports_lightning=true, set false for the fidelity-over-speed preference or to disable Lightning. Set true for an explicit Lightning request, matching the requested step count if given.
 - watermark (optional): whether to include provider watermark. Defaults to true when supported.
 - return_last_frame (optional): ask the provider to return the last frame URL when supported.
 - first_frame_image_url / last_frame_image_url (optional): Seedance-style first/last-frame control.
@@ -205,6 +216,7 @@ Provider notes:
 - Ark resolutions include "480p", "720p", "1080p", and "4k" depending on the model. Seedance 2.0 Fast and Mini do not support 1080p, and 4k is only for Seedance 2.0.
 - Ark image references may be http(s) URLs, data URLs, asset:// IDs, or workspace file references such as file:file_id. Workspace image references are converted to base64 data URLs automatically.
 - Xinference/OpenAI-compatible video models can use size and seconds directly when those parameters are supported by the model.
+- The Xinference SaaS model (MiniMax-H3) takes text plus a first frame (image_url or input_reference) and an optional last_frame_image_url. It refuses reference_image_urls / reference_video_urls / reference_audio_urls; for reference lists pass an explicit model_id of a model that supports them (for example Seedance). A frame's aspect ratio must match the video size; omit size to let the first frame pick it.
 
 The generated video URL is temporary on the provider side, so completed videos are automatically downloaded and saved to the workspace.
     """.strip()
@@ -548,7 +560,7 @@ The generated video URL is temporary on the provider side, so completed videos a
         return f"data:{mime_type};base64,{encoded}"
 
     async def _prepare_ark_image_references(
-        self, generate_params: dict[str, Any]
+        self, generate_params: dict[str, Any], *, convert_reference_list: bool = True
     ) -> None:
         converted_refs: dict[str, str] = {}
 
@@ -563,7 +575,7 @@ The generated video URL is temporary on the provider side, so completed videos a
                 generate_params[key] = await convert_ref(generate_params[key])
 
         reference_image_urls = generate_params.get("reference_image_urls")
-        if reference_image_urls:
+        if reference_image_urls and convert_reference_list:
             generate_params["reference_image_urls"] = [
                 await convert_ref(url) for url in reference_image_urls
             ]
@@ -669,6 +681,7 @@ The generated video URL is temporary on the provider side, so completed videos a
         poll_interval: float = 30.0,
         timeout: Optional[float] = None,
         model_id: Optional[str] = None,
+        use_lightning: Optional[bool] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         actual_model_id = model_id or "default"
@@ -676,6 +689,7 @@ The generated video URL is temporary on the provider side, so completed videos a
         try:
             kwargs = self._normalize_extra_kwargs(kwargs)
             kwargs.pop("allowed_local_media_roots", None)
+            use_lightning = kwargs.pop("use_lightning", use_lightning)
             if not _has_value(ratio):
                 ratio = None
             explicit_ratio = ratio is not None
@@ -731,6 +745,27 @@ The generated video URL is temporary on the provider side, so completed videos a
                 "return_last_frame": return_last_frame,
                 "poll_interval": poll_interval,
             }
+            if use_lightning is not None:
+                capabilities = await get_video_generation_capabilities(
+                    {actual_model_id: video_model}
+                )
+                supported = capabilities[actual_model_id].supports_lightning
+                if supported is None:
+                    return {
+                        "success": False,
+                        "error_category": PROVIDER_UNAVAILABLE,
+                        "error": "Could not verify whether the selected model supports Lightning.",
+                        "video_path": None,
+                    }
+                if not supported:
+                    return {
+                        "success": False,
+                        "error_category": INVALID_REQUEST,
+                        "error": "The selected model does not advertise a Lightning switch.",
+                        "video_path": None,
+                    }
+                generate_params["use_lightning"] = use_lightning
+
             effective_seconds = self._normalize_seconds(
                 seconds if seconds is not None else duration
             )
@@ -806,6 +841,27 @@ The generated video URL is temporary on the provider side, so completed videos a
             effective_size = size or self._size_from_resolution_ratio(
                 resolution, effective_ratio
             )
+            # The SaaS model sizes an image-to-video clip from the image, so a
+            # size derived from the default ratio and a resolution alias would
+            # only force a landscape canvas on a portrait picture. Only an
+            # explicit size or ratio is the caller's choice.
+            if (
+                not size
+                and not explicit_ratio
+                and isinstance(inner_video_model, XinferenceVideoModel)
+                and inner_video_model.saas_api
+                and any(
+                    _has_value(value)
+                    for value in (
+                        input_reference,
+                        image_url,
+                        image,
+                        first_frame_image_url,
+                        last_frame_image_url,
+                    )
+                )
+            ):
+                effective_size = None
             if effective_size:
                 generate_params["size"] = effective_size
                 derived_ratio = self._ratio_from_size(effective_size)
@@ -861,6 +917,38 @@ The generated video URL is temporary on the provider side, so completed videos a
             generate_params.update(kwargs)
             if isinstance(inner_video_model, ArkVideoModel):
                 await self._prepare_ark_image_references(generate_params)
+            elif isinstance(inner_video_model, XinferenceVideoModel) and (
+                inner_video_model.saas_api
+            ):
+                # Workspace file references become data URLs through the same
+                # staging as Ark; the reference list is left for the model to
+                # refuse, since it only takes keyframes.
+                try:
+                    await self._prepare_ark_image_references(
+                        generate_params, convert_reference_list=False
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Could not load the image reference: %s",
+                        redact_provider_detail(e),
+                    )
+                    return {
+                        "success": False,
+                        **media_failure_fields(
+                            MediaParameterError(
+                                "The image reference could not be loaded; use an "
+                                "http(s) image URL, a data URL or an image file "
+                                "in the workspace",
+                                field="input_reference",
+                            ),
+                            logger=logger,
+                            action=(
+                                f"Video generation failed (model={actual_model_id})"
+                            ),
+                            model=video_model,
+                        ),
+                        "video_path": None,
+                    }
             if self._workspace and isinstance(inner_video_model, XinferenceVideoModel):
                 generate_params["allowed_local_media_roots"] = [
                     self._workspace.workspace_dir
@@ -974,8 +1062,9 @@ The generated video URL is temporary on the provider side, so completed videos a
                 "video_path": None,
             }
 
-    def list_available_models(self) -> Dict[str, Any]:
+    async def list_available_models(self) -> Dict[str, Any]:
         try:
+            capabilities = await get_video_generation_capabilities(self._video_models)
             models_info = []
             for model_id, model in self._video_models.items():
                 models_info.append(
@@ -984,6 +1073,7 @@ The generated video URL is temporary on the provider side, so completed videos a
                         "available": True,
                         "abilities": getattr(model, "abilities", []),
                         "description": self._model_descriptions.get(model_id, ""),
+                        **asdict(capabilities[model_id]),
                     }
                 )
 

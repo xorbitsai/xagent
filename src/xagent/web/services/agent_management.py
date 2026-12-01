@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, Callable, Generic, Literal, TypeVar, cast
@@ -14,12 +14,16 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
+from ...core.tools.adapters.vibe.agent_model_resolution import AGENT_MODEL_KEYS
+from ...core.tools.adapters.vibe.selection_spec import normalize_mcp_server_name
 from ...core.tools.core.document_search import find_missing_knowledge_bases
 from ...core.utils.api_key import (
     PREFIX_COLLISION_RETRIES,
     ApiKeyKind,
     generate_api_key,
 )
+from ...core.utils.type_check import ensure_list
+from ...db.sqlite import begin_sqlite_write_transaction
 from ...templates.manager import TemplateManager
 from ..models.agent import (
     AGENT_NAME_UNIQUE_INDEX,
@@ -33,10 +37,26 @@ from ..models.model import Model as DBModel
 from ..models.user import User
 from ..models.workforce import Workforce, WorkforceAgent, WorkforceRun
 from ..schemas.agent_api_key import APIKeyGenerateResponse
-from ..services.agent_store import AgentStore, invalidate_agent_cache
+from ..schemas.v1 import (
+    V1_AGENT_DESCRIPTION_MAX_CHARS,
+    V1_AGENT_INSTRUCTIONS_MAX_CHARS,
+)
+from ..services.agent_store import (
+    AgentStore,
+    UnsharedConnectorsError,
+    invalidate_agent_cache,
+)
 from .agent_team_scope import get_agent_team_scope
+from .agent_versions import (
+    VERSIONED_FIELDS,
+    ConfigActor,
+    model_slot_is_unset,
+    same_value,
+)
 from .api_keys import (
     AgentApiKeyService,
+    AgentKeyMetadata,
+    AgentKeyRevocation,
     ApiKeyCandidate,
     KeyRotationConflict,
     RuntimeKeyDeliveryError,
@@ -49,6 +69,7 @@ from .db_runtime import (
     propagate_deferred_cancellation,
     run_db_io_cancellation_safe,
 )
+from .mcp_server_management import HolderConnectorNames, holder_connector_names
 from .skill_management import SkillManagementRuntime, is_valid_personal_skill_name
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
@@ -69,6 +90,32 @@ TEMPLATE_RESOLVE_RACE_RETRIES = 3
 
 class DuplicateAgentNameError(ValueError):
     """Raised when a user already owns an agent with the requested name."""
+
+
+class AgentTextTooLongError(ValueError):
+    """Raised when a text field would grow past its limit.
+
+    A value no longer than the stored one is never refused for its length, so
+    ``field`` here is one that grows and exceeds ``limit``.
+    """
+
+    def __init__(self, field: str, limit: int) -> None:
+        super().__init__(field)
+        self.field = field
+        self.limit = limit
+
+
+class ModelSlotsUnusableError(ValueError):
+    """Raised when a slot would be set to a model it cannot take.
+
+    ``rejections`` has one entry per refused slot, in slot order: ``slot``,
+    ``id`` (the model's primary key), ``reason`` and, for
+    ``owner_cannot_use`` only, ``owner_user_id``.
+    """
+
+    def __init__(self, rejections: list[dict[str, Any]]) -> None:
+        super().__init__(", ".join(str(r["slot"]) for r in rejections))
+        self.rejections = rejections
 
 
 class TemplateQuickAccessRaceError(ValueError):
@@ -114,6 +161,33 @@ class InvalidAgentSkillNamesError(ValueError):
             "These names are neither valid personal skill names nor the names "
             "of skills this key can see: "
             + ", ".join(repr(name)[:100] for name in names[:5])
+        )
+
+
+class InvalidAgentConnectorsError(ValueError):
+    """Raised when a connector list replacement cannot be accepted as given."""
+
+
+class AgentToolsUnconfiguredError(Exception):
+    """Raised when the agent has no tool selection to read connectors from."""
+
+
+class AgentConnectorsNotSharedError(Exception):
+    """Raised when a team agent would select connectors its team cannot use.
+
+    ``connectors`` holds one ``{"name", "reason"}`` entry per connector, with
+    ``reason`` one of ``not_shared``, ``disabled`` or ``unresolved``. The
+    message lists at most five names, each cut to 100 characters of its
+    ``repr``: the names are caller input.
+    """
+
+    def __init__(self, connectors: list[dict[str, str]]) -> None:
+        self.connectors = connectors
+        super().__init__(
+            "The agent's team cannot use these connectors: "
+            + ", ".join(repr(c["name"])[:100] for c in connectors[:5])
+            + ". Share them with the team in the web app; a connector you "
+            "disabled must be enabled first."
         )
 
 
@@ -276,6 +350,50 @@ class AgentResponseSnapshot:
 
 
 @dataclass(frozen=True)
+class AgentDetailSnapshot:
+    """Detached full configuration of one agent plus the holder's model check."""
+
+    agent: AgentResponseSnapshot
+    unresolved_models: tuple[str, ...]
+
+
+def _ability_names(stored: Any) -> tuple[str, ...]:
+    """The ability names in a stored ``models.abilities`` value.
+
+    A list or tuple gives each element as ``str(element)``; for a list or a
+    tuple this is the same reading as ``_model_has_ability`` in
+    ``web/api/model.py``. A stored string is one ability. Any other value
+    (null, a number, an object) gives no abilities.
+    """
+    if isinstance(stored, str):
+        return (stored,)
+    if isinstance(stored, (list, tuple)):
+        return tuple(str(item) for item in stored)
+    return ()
+
+
+@dataclass(frozen=True)
+class UsableModelSnapshot:
+    """Detached public fields of one model the key holder can use."""
+
+    id: int
+    model_id: str
+    model_name: str
+    model_provider: str
+    category: str
+    abilities: tuple[str, ...]
+    is_platform: bool
+    owned_by_you: bool
+
+
+@dataclass(frozen=True)
+class UsableModelForAgentSnapshot(UsableModelSnapshot):
+    """A usable model plus whether one agent's owner can use it too."""
+
+    owner_can_use: bool
+
+
+@dataclass(frozen=True)
 class RuntimeKeySnapshot:
     """One-shot runtime key returned after its write transaction commits."""
 
@@ -298,6 +416,70 @@ class AgentSkillsUpdateSnapshot:
 
     skills: tuple[str, ...]
     unresolved_for_caller: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AgentConnectorsSnapshot:
+    """Detached connector selection of one agent."""
+
+    connectors: tuple[str, ...]
+    all_connectors: bool
+    unresolved: tuple[str, ...]
+
+
+_MCP_ENTRY_PREFIX = "mcp:"
+_ALL_MCP_CATEGORY = "mcp"
+
+
+def _selected_connector_names(tool_categories: list[Any]) -> list[str]:
+    """The ``<name>`` of every ``mcp:<name>`` entry, in stored order."""
+    return [
+        entry.split(":", 1)[1]
+        for entry in tool_categories
+        if isinstance(entry, str) and entry.startswith(_MCP_ENTRY_PREFIX)
+    ]
+
+
+def _connector_selection(
+    tool_categories: list[Any] | None, visible: frozenset[str]
+) -> AgentConnectorsSnapshot:
+    """What an agent's tool list selects, as the key holder sees it."""
+    if tool_categories is None:
+        return AgentConnectorsSnapshot((), True, ())
+    names = _selected_connector_names(tool_categories)
+    return AgentConnectorsSnapshot(
+        connectors=tuple(names),
+        all_connectors=_ALL_MCP_CATEGORY in tool_categories,
+        unresolved=tuple(
+            name for name in names if normalize_mcp_server_name(name) not in visible
+        ),
+    )
+
+
+def _relabel_unshared(
+    unshared: list[Any], names: HolderConnectorNames
+) -> list[dict[str, str]]:
+    """Give each refused connector the reason shown to the caller.
+
+    An entry carrying ``reason == "unresolved"`` is ``disabled`` when the name
+    is one of the holder's own disabled connectors and nothing else with that
+    name could be loaded for them.
+    """
+    labelled: list[dict[str, str]] = []
+    for entry in unshared:
+        name = str(entry.get("name", ""))
+        reason = "not_shared"
+        if entry.get("reason") == "unresolved":
+            key = normalize_mcp_server_name(name)
+            reason = (
+                "disabled"
+                if key in names.own_inactive
+                and key not in names.own_active
+                and key not in names.team_keys
+                else "unresolved"
+            )
+        labelled.append({"name": name, "reason": reason})
+    return labelled
 
 
 @dataclass(frozen=True)
@@ -921,6 +1103,56 @@ class AgentManagementService:
         return normalized
 
 
+# The text fields an update may change that are length limited, with their
+# limits, in the order they are checked.
+_UPDATE_TEXT_LIMITS = (
+    ("description", V1_AGENT_DESCRIPTION_MAX_CHARS),
+    ("instructions", V1_AGENT_INSTRUCTIONS_MAX_CHARS),
+)
+
+_MAX_MODEL_PK = 2**31 - 1
+
+
+def unresolved_models(db: Session, agent: Agent, user_id: int) -> tuple[str, ...]:
+    """Slots of *agent* whose model *user_id* cannot be confirmed to resolve.
+
+    A slot holding null, ``""``, integer 0 or ``false`` is unset
+    (:func:`model_slot_is_unset`): slot resolution returns nothing for it
+    without a query, so it is not listed.
+    A slot holding a canonical integer id (an ``int``, not a ``bool``, from 1
+    to 2**31 - 1) is listed unless the id is one of the models *user_id* can
+    put in a slot. Any other stored value is listed: how slot resolution
+    treats it depends on the database dialect and driver, so it is always
+    reported as needing a rewrite with an integer id. Keys other than the four
+    slots are ignored, and a stored value that is not a dict lists nothing.
+    """
+    from .model_service import slot_assignable_models
+
+    stored = agent.models
+    if not isinstance(stored, dict):
+        return ()
+
+    def is_canonical(value: Any) -> bool:
+        return type(value) is int and 1 <= value <= _MAX_MODEL_PK
+
+    set_slots = {
+        slot: stored[slot]
+        for slot in AGENT_MODEL_KEYS
+        if slot in stored and not model_slot_is_unset(stored[slot])
+    }
+    ids = sorted({value for value in set_slots.values() if is_canonical(value)})
+    assignable = (
+        {model.id for model in slot_assignable_models(db, user_id, among_ids=ids)}
+        if ids
+        else set()
+    )
+    return tuple(
+        slot
+        for slot, value in set_slots.items()
+        if not is_canonical(value) or value not in assignable
+    )
+
+
 def _agent_summary_snapshot(payload: dict[str, Any]) -> AgentSummarySnapshot:
     return AgentSummarySnapshot(
         id=int(payload["id"]),
@@ -1087,6 +1319,126 @@ async def _validate_agent_knowledge_bases(
         )
 
 
+def _model_snapshots(
+    db: Session, user_id: int, models: list[DBModel]
+) -> tuple[UsableModelSnapshot, ...]:
+    """Public fields of *models*, with whether *user_id* owns each."""
+    from ..models.user import UserModel
+    from .llm_utils import PLATFORM_MODEL_MANAGER
+
+    owned: set[int] = set()
+    if models:
+        owned = {
+            int(pk)
+            for (pk,) in db.query(UserModel.model_id).filter(
+                UserModel.user_id == user_id,
+                UserModel.is_owner.is_(True),
+                UserModel.model_id.in_([model.id for model in models]),
+            )
+        }
+    return tuple(
+        UsableModelSnapshot(
+            id=int(model.id),
+            model_id=str(model.model_id),
+            model_name=str(model.model_name),
+            model_provider=str(model.model_provider),
+            category=str(model.category),
+            abilities=_ability_names(model.abilities),
+            is_platform=bool(model.managed_by == PLATFORM_MODEL_MANAGER),
+            owned_by_you=int(model.id) in owned,
+        )
+        for model in models
+    )
+
+
+def _same_stored(field: str, agent: Agent, value: Any) -> bool:
+    """Whether ``update_agent_fields`` would leave ``field`` as stored, for
+    the fields this endpoint accepts.
+
+    Versioned fields are compared with :func:`same_value` (canonical form, as
+    JSON), so for example ``instructions`` that differ only in leading or
+    trailing whitespace count as the stored value; other fields as they are.
+    """
+    stored = getattr(agent, field)
+    if field in VERSIONED_FIELDS:
+        return same_value(field, value, stored)
+    return bool(stored == value)
+
+
+def _changed_slots(
+    base: dict[str, Any], requested: dict[str, int | None]
+) -> dict[str, int | None]:
+    """The requested slots whose stored value differs, in slot order.
+
+    A requested id equals the stored value only when the stored value is an
+    ``int`` itself: ``bool`` is a subclass of ``int``, and a stored ``True``,
+    ``1.0`` or ``"1"`` must be rewritten with the integer. Clearing a slot is a
+    no-op when it is absent or null.
+    """
+    changed: dict[str, int | None] = {}
+    for slot in AGENT_MODEL_KEYS:
+        if slot not in requested:
+            continue
+        new, old = requested[slot], base.get(slot)
+        same = old is None if new is None else (type(old) is int and old == new)
+        if not same:
+            changed[slot] = new
+    return changed
+
+
+def _owner_assignable_ids(
+    db: Session, holder_id: int, owner_id: int, holder_ok: set[int]
+) -> set[int]:
+    """The ids in *holder_ok*, the holder's slot models, the owner can use too."""
+    from .model_service import slot_assignable_models
+
+    if owner_id == holder_id:
+        return holder_ok
+    return {
+        int(m.id)
+        for m in slot_assignable_models(db, owner_id, among_ids=sorted(holder_ok))
+    }
+
+
+def _check_slot_models(
+    db: Session, holder_id: int, owner_id: int, changed: dict[str, int | None]
+) -> None:
+    """Refuse the change unless every new model can be put in its slot.
+
+    A model must be usable by the holder, then be of a kind slots accept, then
+    be usable by the agent's owner. The holder is checked first so that a model
+    the holder cannot see never reveals its category. Raises
+    :class:`ModelSlotsUnusableError` naming every refused slot.
+    """
+    from .model_service import slot_assignable_models, usable_models
+
+    ids = sorted({pk for pk in changed.values() if pk is not None})
+    if not ids:
+        return
+    usable = {m.id for m in usable_models(db, holder_id, among_ids=ids)}
+    holder_ok = {
+        int(m.id) for m in slot_assignable_models(db, holder_id, among_ids=ids)
+    }
+    owner_ok = _owner_assignable_ids(db, holder_id, owner_id, holder_ok)
+    rejections: list[dict[str, Any]] = []
+    for slot, pk in changed.items():
+        if pk is None:
+            continue
+        rejection: dict[str, Any] = {"slot": slot, "id": pk}
+        if pk not in usable:
+            rejection["reason"] = "unavailable"
+        elif pk not in holder_ok:
+            rejection["reason"] = "not_llm"
+        elif pk not in owner_ok:
+            rejection["reason"] = "owner_cannot_use"
+            rejection["owner_user_id"] = owner_id
+        else:
+            continue
+        rejections.append(rejection)
+    if rejections:
+        raise ModelSlotsUnusableError(rejections)
+
+
 class AgentManagementRuntime:
     """Async owner for V1 agent management.
 
@@ -1113,6 +1465,281 @@ class AgentManagementRuntime:
         with SessionLocal() as db:
             payloads = AgentManagementService(db).list_agents_for_user(user_id)
             return tuple(_agent_summary_snapshot(payload) for payload in payloads)
+
+    async def get_agent_detail(
+        self,
+        *,
+        user_id: int,
+        agent_id: int,
+    ) -> AgentDetailSnapshot | None:
+        """The full configuration of an agent the user can see, else ``None``.
+
+        Always read from the database, never from the agent cache, so a write
+        is visible to the next read. ``unresolved_models`` is computed for
+        ``user_id``. A database failure propagates; it is never reported as
+        an empty or fully resolved configuration.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._get_agent_detail_sync(user_id=user_id, agent_id=agent_id)
+        )
+
+    @staticmethod
+    def _get_agent_detail_sync(
+        *, user_id: int, agent_id: int
+    ) -> AgentDetailSnapshot | None:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            store = AgentStore(db)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            return AgentDetailSnapshot(
+                agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
+                unresolved_models=unresolved_models(db, agent, user_id),
+            )
+
+    async def update_agent(
+        self,
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        changes: dict[str, Any],
+    ) -> AgentDetailSnapshot | None:
+        """Change the name, description, instructions or model slots of an agent.
+
+        Raises :class:`AgentTextTooLongError`, :class:`DuplicateAgentNameError`
+        or :class:`ModelSlotsUnusableError` when a change is refused;
+        :meth:`_update_agent_sync` has the contract.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._update_agent_sync(
+                user_id=user_id,
+                key_prefix=key_prefix,
+                agent_id=agent_id,
+                changes=changes,
+            )
+        )
+
+    @staticmethod
+    def _update_agent_sync(
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        changes: dict[str, Any],
+    ) -> AgentDetailSnapshot | None:
+        """Decide and write in one locked transaction, log, then read again.
+
+        ``changes`` maps each field the request sent to its new value. An
+        empty ``changes`` has nothing to decide: it takes no lock and returns
+        what :meth:`_get_agent_detail_sync` returns, as ``GET`` does.
+
+        Otherwise the decisions are made under a lock held until the
+        transaction ends: the row lock on the agent, and on SQLite, which
+        ignores that lock, the database's write lock, taken before the first
+        read. When another writer holds the SQLite write lock past the busy
+        timeout, this fails before reading anything and nothing is written.
+        ``None`` is returned when the user cannot see the agent under the
+        lock. Only a field whose value differs from the stored one is written,
+        compared as ``update_agent_fields`` compares it (:func:`_same_stored`),
+        and nothing is written, cleared from the cache or logged when none
+        does.
+
+        ``changes["models"]`` maps only the slots the request named to a model
+        id or ``None``. Those that differ from the stored slots
+        (:func:`_changed_slots`) are merged into a new dict. Each slot changed
+        to a model id is checked under the lock, after the length and name
+        checks (:func:`_check_slot_models`); a refused slot raises
+        :class:`ModelSlotsUnusableError` and nothing is written. If every such
+        slot is unset both as stored and as requested
+        (:func:`model_slot_is_unset`), nothing is merged.
+
+        The commit releases the lock, so after a write the agent is read again
+        with the visibility rule and team scope of the first read, and the
+        response, ``unresolved_models`` included, comes from that read alone.
+        ``None`` is returned when that read finds nothing, although the change
+        is stored.
+
+        A cancelled request does not stop this worker, so both log lines are
+        written here, not after the awaiting caller resumes. The lines carry
+        field names only, never a value.
+
+        An exception from the write may have come before or after the commit,
+        which cannot be told apart here, so it is logged as an unknown outcome
+        and re-raised. An exception from the read after the write comes after
+        the change was stored and logged at INFO, and is re-raised without a
+        line of its own. Retrying the same request is safe: a change that was
+        stored shows no difference and writes nothing.
+        """
+        if not changes:
+            return AgentManagementRuntime._get_agent_detail_sync(
+                user_id=user_id, agent_id=agent_id
+            )
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            # First, before any read: SQLite ignores the row lock below.
+            begin_sqlite_write_transaction(db)
+            team_scope = get_agent_team_scope(db, user_id)
+            store = AgentStore(db)
+            agent = store.get_owned_agent(
+                user_id, agent_id, team_scope, for_update=True
+            )
+            if agent is None:
+                return None
+            # Decided as ``update_agent_fields`` decides it, so a value is
+            # logged as changed only when it is written.
+            updates: dict[str, Any] = {
+                field: value
+                for field, value in changes.items()
+                if field != "models" and not _same_stored(field, agent, value)
+            }
+            # A new dict; a stored value that is not a dict counts as empty.
+            base: dict[str, Any] = (
+                dict(agent.models) if isinstance(agent.models, dict) else {}
+            )
+            changed_slots = _changed_slots(base, changes.get("models") or {})
+            if changed_slots and _same_stored(
+                "models", agent, {**base, **changed_slots}
+            ):
+                # Only slots that are unset either way (model_slot_is_unset),
+                # e.g. a stored ``0`` cleared to ``None``. A stored ``0.0``,
+                # ``[]`` or ``{}`` is not unset, so clearing it is written.
+                changed_slots = {}
+            if changed_slots:
+                updates["models"] = {**base, **changed_slots}
+            if updates:
+                for field, limit in _UPDATE_TEXT_LIMITS:
+                    if field not in updates:
+                        continue
+                    stored_length = len(getattr(agent, field) or "")
+                    if len(updates[field]) > max(limit, stored_length):
+                        raise AgentTextTooLongError(field, limit)
+                if "name" in updates and store.agent_name_exists(
+                    user_id,
+                    updates["name"],
+                    exclude_agent_id=agent_id,
+                    team_scope=team_scope,
+                ):
+                    raise DuplicateAgentNameError()
+                if changed_slots:
+                    _check_slot_models(db, user_id, int(agent.user_id), changed_slots)
+                fields = ",".join(
+                    f"models[{','.join(changed_slots)}]" if name == "models" else name
+                    for name in sorted(updates)
+                )
+                try:
+                    # update_agent_fields compares versioned values as JSON,
+                    # so replacing a stored {"general": true} with
+                    # {"general": 1} is written.
+                    store.update_agent_fields(
+                        user_id,
+                        agent_id,
+                        updates,
+                        team_scope=team_scope,
+                        agent=agent,
+                        actor=ConfigActor.api_key(user_id, key_prefix),
+                    )
+                except BaseException as exc:
+                    if isinstance(exc, IntegrityError) and (
+                        is_agent_name_unique_violation(exc)
+                    ):
+                        db.rollback()
+                        raise DuplicateAgentNameError() from exc
+                    logger.error(
+                        "personal key agent update outcome unknown: "
+                        "key_prefix=%s user_id=%d agent_id=%d fields=%s",
+                        key_prefix,
+                        user_id,
+                        agent_id,
+                        fields,
+                    )
+                    raise
+                logger.info(
+                    "personal key agent update: key_prefix=%s user_id=%d "
+                    "agent_id=%d fields=%s",
+                    key_prefix,
+                    user_id,
+                    agent_id,
+                    fields,
+                )
+                # The commit released the lock, so another writer may have
+                # changed the row since, its visibility included. A query does
+                # not overwrite the attributes of an object the session holds,
+                # so the session's copy is expired before the agent is read
+                # again.
+                db.expire(agent)
+                agent = store.get_owned_agent(user_id, agent_id, team_scope)
+                if agent is None:
+                    return None
+            return AgentDetailSnapshot(
+                agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
+                unresolved_models=unresolved_models(db, agent, user_id),
+            )
+
+    async def list_usable_models(
+        self, *, user_id: int
+    ) -> tuple[UsableModelSnapshot, ...]:
+        """Every model ``user_id`` may use, of any category.
+
+        This is ``usable_models`` for the user, in its order, read from the
+        database and never from the model cache. Only the public fields are
+        carried. A database failure propagates; it is never reported as an
+        empty list.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._list_usable_models_sync(user_id=user_id)
+        )
+
+    @staticmethod
+    def _list_usable_models_sync(*, user_id: int) -> tuple[UsableModelSnapshot, ...]:
+        from .model_service import usable_models
+
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            return _model_snapshots(db, user_id, usable_models(db, user_id))
+
+    async def list_models_for_agent(
+        self, *, user_id: int, agent_id: int
+    ) -> tuple[UsableModelForAgentSnapshot, ...] | None:
+        """The slot models ``user_id`` can use, marked for one agent's owner.
+
+        Returns ``None`` when the user cannot manage the agent. Otherwise
+        every model the user can put in a slot is listed, each with whether
+        the agent's owner can use it too; a model the owner cannot use is
+        marked, not left out, so an empty list always means the user has no
+        slot model. Both sides come from ``slot_assignable_models``, the
+        definition the update check uses. Read from the database; a database
+        failure propagates.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._list_models_for_agent_sync(user_id=user_id, agent_id=agent_id)
+        )
+
+    @staticmethod
+    def _list_models_for_agent_sync(
+        *, user_id: int, agent_id: int
+    ) -> tuple[UsableModelForAgentSnapshot, ...] | None:
+        from .model_service import slot_assignable_models
+
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            agent = AgentStore(db).get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            holder = slot_assignable_models(db, user_id)
+            owner_ok = _owner_assignable_ids(
+                db, user_id, int(agent.user_id), {int(m.id) for m in holder}
+            )
+            return tuple(
+                UsableModelForAgentSnapshot(
+                    **asdict(snapshot),
+                    owner_can_use=snapshot.id in owner_ok,
+                )
+                for snapshot in _model_snapshots(db, user_id, holder)
+            )
 
     async def get_agent_skills(
         self,
@@ -1206,13 +1833,20 @@ class AgentManagementRuntime:
             ]
             if invalid:
                 raise InvalidAgentSkillNamesError(invalid)
-            store.update_agent_fields(
+            updated = store.update_agent_fields(
                 user_id,
                 agent_id,
                 {"skills": requested},
                 team_scope=team_scope,
                 agent=agent,
+                actor=ConfigActor.api_key(user_id, key_prefix),
             )
+            if updated is None:
+                # The write's locked ownership check decides.
+                return None
+            # A reordered list is not a change and is not written; answer
+            # with what is stored.
+            stored = list(updated.skills or [])
         logger.info(
             "personal key agent skills write: key_prefix=%s user_id=%d "
             "agent_id=%d added=%d",
@@ -1221,7 +1855,281 @@ class AgentManagementRuntime:
             agent_id,
             len(added),
         )
-        return tuple(requested), tuple(added)
+        return tuple(stored), tuple(added)
+
+    async def get_agent_connectors(
+        self,
+        *,
+        user_id: int,
+        agent_id: int,
+    ) -> AgentConnectorsSnapshot | None:
+        """The connectors an agent the user can see selects, else ``None``.
+
+        An agent on the default tool set selects every connector. Access is
+        decided before any connector is read. A failure to read the visible
+        connectors propagates.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._get_agent_connectors_sync(user_id=user_id, agent_id=agent_id)
+        )
+
+    @staticmethod
+    def _get_agent_connectors_sync(
+        *, user_id: int, agent_id: int
+    ) -> AgentConnectorsSnapshot | None:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            agent = AgentStore(db).get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            tool_categories = cast(
+                "list[Any] | None", ensure_list(agent.tool_categories)
+            )
+            if tool_categories is None:
+                return _connector_selection(None, frozenset())
+            visible = holder_connector_names(db, user_id).visible
+            return _connector_selection(tool_categories, visible)
+
+    async def set_agent_connectors(
+        self,
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        connectors: list[str],
+        all_connectors: bool,
+    ) -> AgentConnectorsSnapshot | None:
+        """Replace the connectors an agent the user can see selects.
+
+        Returns ``None`` when the user cannot see the agent. That is checked
+        first, then the visible connector names are read, and then the write
+        takes the agent row lock and decides on the agent as it is under that
+        lock. Each of the three steps uses its own Session, and the team list
+        hook is called once, in the second, while no row lock is held. Only a
+        name the request adds has to be visible to the user. A failure to read
+        the visible names propagates and nothing is written.
+        """
+        if not await run_db_io_cancellation_safe(
+            lambda: self._agent_is_visible_sync(user_id=user_id, agent_id=agent_id)
+        ):
+            return None
+        names = await run_db_io_cancellation_safe(
+            lambda: self._read_holder_connector_names_sync(user_id=user_id)
+        )
+        return await run_db_io_cancellation_safe(
+            lambda: self._set_agent_connectors_sync(
+                user_id=user_id,
+                key_prefix=key_prefix,
+                agent_id=agent_id,
+                connectors=connectors,
+                all_connectors=all_connectors,
+                names=names,
+            )
+        )
+
+    @staticmethod
+    def _agent_is_visible_sync(*, user_id: int, agent_id: int) -> bool:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            agent = AgentStore(db).get_owned_agent(user_id, agent_id, team_scope)
+            return agent is not None
+
+    @staticmethod
+    def _read_holder_connector_names_sync(*, user_id: int) -> HolderConnectorNames:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            return holder_connector_names(db, user_id)
+
+    @staticmethod
+    def _set_agent_connectors_sync(
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        connectors: list[str],
+        all_connectors: bool,
+        names: HolderConnectorNames,
+    ) -> AgentConnectorsSnapshot | None:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            store = AgentStore(db)
+            agent = store.get_owned_agent(
+                user_id, agent_id, team_scope, for_update=True
+            )
+            if agent is None:
+                return None
+            current: list[Any] | None = cast(
+                "list[Any] | None", ensure_list(agent.tool_categories)
+            )
+            if current is None:
+                raise AgentToolsUnconfiguredError()
+            requested = list(dict.fromkeys(connectors))
+            selected = list(dict.fromkeys(_selected_connector_names(current)))
+            if requested == selected and all_connectors == (
+                _ALL_MCP_CATEGORY in current
+            ):
+                return _connector_selection(current, names.visible)
+            added = [name for name in requested if name not in selected]
+            invisible = [
+                name
+                for name in added
+                if normalize_mcp_server_name(name) not in names.visible
+            ]
+            if invisible:
+                raise InvalidAgentConnectorsError(
+                    "These connectors are not visible to the key holder: "
+                    + ", ".join(repr(name)[:100] for name in invisible[:5])
+                )
+            kept = [
+                entry
+                for entry in current
+                if not (isinstance(entry, str) and entry.startswith(_MCP_ENTRY_PREFIX))
+            ]
+            if not all_connectors:
+                kept = [entry for entry in kept if entry != _ALL_MCP_CATEGORY]
+            elif _ALL_MCP_CATEGORY not in kept:
+                kept.append(_ALL_MCP_CATEGORY)
+            replacement = kept + [f"{_MCP_ENTRY_PREFIX}{name}" for name in requested]
+            try:
+                updated = store.update_agent_fields(
+                    user_id,
+                    agent_id,
+                    {"tool_categories": replacement},
+                    team_scope=team_scope,
+                    agent=agent,
+                    actor=ConfigActor.api_key(user_id, key_prefix),
+                )
+            except UnsharedConnectorsError as exc:
+                raise AgentConnectorsNotSharedError(
+                    _relabel_unshared(exc.connectors, names)
+                ) from exc
+            if updated is None:
+                # The write's locked ownership check decides.
+                return None
+            stored = list(updated.tool_categories or [])
+            removed = [name for name in selected if name not in requested]
+            logger.info(
+                "personal key agent connectors write: key_prefix=%s user_id=%d "
+                "agent_id=%d added=%d removed=%d all_connectors=%s",
+                key_prefix,
+                user_id,
+                agent_id,
+                len(added),
+                len(removed),
+                all_connectors,
+            )
+            return _connector_selection(stored, names.visible)
+
+    async def list_agent_runtime_keys(
+        self,
+        *,
+        user_id: int,
+        agent_id: int,
+        include_revoked: bool = False,
+    ) -> tuple[AgentKeyMetadata, ...] | None:
+        """The runtime keys of an agent the user can manage, newest first.
+
+        Returns ``None`` when the user cannot manage the agent; that is
+        decided before any key is read. An agent without matching keys is an
+        empty tuple. Revoked keys are left out unless ``include_revoked``.
+        A failed read propagates.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._list_agent_runtime_keys_sync(
+                user_id=user_id,
+                agent_id=agent_id,
+                include_revoked=include_revoked,
+            )
+        )
+
+    @staticmethod
+    def _list_agent_runtime_keys_sync(
+        *, user_id: int, agent_id: int, include_revoked: bool
+    ) -> tuple[AgentKeyMetadata, ...] | None:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            if AgentStore(db).get_owned_agent(user_id, agent_id, team_scope) is None:
+                return None
+            return tuple(
+                AgentApiKeyService(db).list_keys_for_agent(
+                    agent_id, include_revoked=include_revoked
+                )
+            )
+
+    async def revoke_agent_runtime_key(
+        self,
+        *,
+        user_id: int,
+        credential_ref: str,
+        agent_id: int,
+        key_id: int,
+    ) -> AgentKeyRevocation | None:
+        """Revoke one runtime key of an agent the user can manage.
+
+        Returns ``None`` when the user cannot manage the agent. That is
+        checked before the agent row is locked and before any key is read,
+        and again under the agent's runtime-key transition fence with a
+        freshly resolved team scope, which is the check that decides. Raises
+        :class:`~.api_keys.AgentRuntimeKeyNotFoundError` when the agent has no key with
+        this id. Revoking an already revoked key changes nothing and reports
+        ``revoked=False`` with the original time. A failed commit propagates
+        and leaves the key as it was.
+
+        ``credential_ref`` names the credential the request was made with and
+        is only written to the log line of an effective revocation.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._revoke_agent_runtime_key_sync(
+                user_id=user_id,
+                credential_ref=credential_ref,
+                agent_id=agent_id,
+                key_id=key_id,
+            )
+        )
+
+    @staticmethod
+    def _revoke_agent_runtime_key_sync(
+        *, user_id: int, credential_ref: str, agent_id: int, key_id: int
+    ) -> AgentKeyRevocation | None:
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            store = AgentStore(db)
+            if (
+                store.get_owned_agent(
+                    user_id, agent_id, get_agent_team_scope(db, user_id)
+                )
+                is None
+            ):
+                return None
+            if not acquire_runtime_key_transition_fence(db, agent_id):
+                return None
+            # The fence serializes changes to the agent row. Resolve the team
+            # scope again so a membership change committed since the first
+            # check is honored as well.
+            if (
+                store.get_owned_agent(
+                    user_id, agent_id, get_agent_team_scope(db, user_id)
+                )
+                is None
+            ):
+                return None
+            revocation = AgentApiKeyService(db).revoke_key_for_agent(agent_id, key_id)
+            db.commit()
+        if revocation.revoked:
+            logger.info(
+                "runtime key revoked: credential=%s user_id=%d agent_id=%d "
+                "key_id=%d key_prefix=%s",
+                credential_ref,
+                user_id,
+                agent_id,
+                revocation.key_id,
+                revocation.key_prefix,
+            )
+        return revocation
 
     @staticmethod
     def _run_runtime_key_session_operation(

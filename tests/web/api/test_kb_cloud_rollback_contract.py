@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -535,3 +536,217 @@ def test_staged_job_routes_through_the_patched_wrapper(
         err = _run_staged_job(test_env, tmp_path)
 
     assert str(err) == "x"
+
+
+def test_staged_job_rollback_runs_inside_admission_after_mid_job_freeze(
+    test_env, tmp_path, monkeypatch
+) -> None:
+    from xagent.core.tools.core.RAG_tools.management import (
+        migration_state as state_module,
+    )
+    from xagent.core.tools.core.RAG_tools.management.migration_state import (
+        FROZEN,
+        CollectionMigrationState,
+        clear_migration_state,
+        write_migration_state,
+    )
+
+    rollback_calls: list[str] = []
+
+    def _ingested(**_kw: Any) -> IngestionResult:
+        # The pipeline's entry guard admits before the freeze lands.
+        state_module.ensure_collection_writable("existing-kb")
+        write_migration_state("existing-kb", CollectionMigrationState(state=FROZEN))
+        return _result(message="ingestion failed")
+
+    async def _rollback(**kwargs: Any) -> None:
+        # Stands in for a guarded write inside the rollback.
+        state_module.ensure_collection_writable(str(kwargs["collection_name"]))
+        rollback_calls.append(str(kwargs["collection_name"]))
+
+    monkeypatch.setattr("xagent.web.jobs.kb_tasks.run_document_ingestion", _ingested)
+    try:
+        with patch(
+            "xagent.web.api.kb._rollback_failed_cloud_ingestion",
+            side_effect=_rollback,
+        ):
+            err = _run_staged_job(test_env, tmp_path)
+    finally:
+        clear_migration_state("existing-kb")
+
+    assert rollback_calls == ["existing-kb"]
+    assert str(err) == "ingestion failed"
+
+
+@pytest.mark.parametrize(
+    ("job_type", "give_up"),
+    [("document", False), ("document", True), ("web", False), ("web", True)],
+)
+def test_frozen_job_refuses_before_model_resolution(
+    test_env, tmp_path, monkeypatch, job_type, give_up
+) -> None:
+    from xagent.core.tools.core.RAG_tools.management.migration_state import (
+        FROZEN,
+        CollectionMigrationState,
+        clear_migration_state,
+        write_migration_state,
+    )
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import (
+        _MIGRATION_DEFERRED_AT_KEY,
+        handle_kb_ingest_web,
+    )
+
+    resolved: list[str] = []
+    monkeypatch.setattr(
+        "xagent.web.jobs.kb_tasks._resolve_job_ingestion_models",
+        lambda *a, **k: resolved.append("called"),
+    )
+    _, _, user, session_local = test_env
+    staged = tmp_path / "stage" / "doc.txt"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("staged", encoding="utf-8")
+    payload: dict[str, Any] = {
+        "collection": "existing-kb",
+        "user_id": int(user.id),
+        "is_admin": False,
+        "ingestion_config": IngestionConfig().model_dump(mode="json"),
+        "collection_existed_before": True,
+    }
+    if give_up:
+        payload[_MIGRATION_DEFERRED_AT_KEY] = (
+            datetime.now(timezone.utc) - timedelta(minutes=11)
+        ).isoformat()
+    if job_type == "document":
+        handler, kind = handle_kb_ingest_document, BackgroundJobType.KB_INGEST_DOCUMENT
+        payload["source_path"] = str(staged)
+        payload["target_path"] = str(tmp_path / "doc.txt")
+    else:
+        handler, kind = handle_kb_ingest_web, BackgroundJobType.KB_INGEST_WEB
+        payload["crawl_config"] = {"start_url": "https://example.com"}
+    db = session_local()
+    write_migration_state("existing-kb", CollectionMigrationState(state=FROZEN))
+    try:
+        job = create_background_job(
+            db, user_id=int(user.id), job_type=kind, payload=payload
+        )
+        expected_error = BackgroundJobHandlerError if give_up else BackgroundJobDeferred
+        with pytest.raises(expected_error) as raised:
+            handler(db, job)
+    finally:
+        clear_migration_state("existing-kb")
+        db.close()
+
+    assert resolved == []
+    if give_up:
+        assert raised.value.retryable is False
+    if job_type == "document":
+        # Deferred keeps the staged copy; only giving up removes it.
+        assert staged.exists() is not give_up
+
+
+@pytest.mark.parametrize(
+    ("frozen", "give_up"), [(True, False), (True, True), (False, False)]
+)
+def test_final_attempt_refusal_does_not_compensate_an_existing_document(
+    test_env, tmp_path, monkeypatch, frozen, give_up
+) -> None:
+    from xagent.core.tools.core.RAG_tools.management.migration_state import (
+        FROZEN,
+        CollectionMigrationState,
+        clear_migration_state,
+        write_migration_state,
+    )
+    from xagent.core.tools.core.RAG_tools.management.status import (
+        load_ingestion_status,
+        write_ingestion_status,
+    )
+    from xagent.core.tools.core.RAG_tools.utils.string_utils import (
+        generate_deterministic_doc_id,
+    )
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import (
+        _MIGRATION_DEFERRED_AT_KEY,
+        _MIGRATION_GIVE_UP_MESSAGE,
+    )
+
+    _, _, user, session_local = test_env
+    file_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    doc_id = generate_deterministic_doc_id("existing-kb", file_id)
+    write_ingestion_status("existing-kb", doc_id, status="success", user_id=user.id)
+    staged = tmp_path / "stage" / "doc.txt"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("replacement", encoding="utf-8")
+    compensated: list[str] = []
+
+    async def _rollback(**kwargs: Any) -> None:
+        compensated.append(str(kwargs["collection_name"]))
+
+    def _ingest(**_kw: Any) -> IngestionResult:
+        raise RuntimeError("ingest blew up")
+
+    monkeypatch.setattr("xagent.web.jobs.kb_tasks.run_document_ingestion", _ingest)
+    db = session_local()
+    if frozen:
+        write_migration_state("existing-kb", CollectionMigrationState(state=FROZEN))
+    payload: dict[str, Any] = {
+        "collection": "existing-kb",
+        "source_path": str(staged),
+        "target_path": str(tmp_path / "canonical" / "doc.txt"),
+        "file_id": file_id,
+        "filename": "doc.txt",
+        "user_id": int(user.id),
+        "is_admin": False,
+        "ingestion_config": IngestionConfig().model_dump(mode="json"),
+        "collection_existed_before": True,
+        "document_existed_before": True,
+    }
+    if give_up:
+        payload[_MIGRATION_DEFERRED_AT_KEY] = (
+            datetime.now(timezone.utc) - timedelta(minutes=11)
+        ).isoformat()
+    try:
+        job = create_background_job(
+            db,
+            user_id=int(user.id),
+            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
+            payload=payload,
+            max_attempts=2,
+        )
+        # Even the last allowed attempt is deferred while the budget holds: a
+        # freeze is not a failed attempt.
+        job.attempts = 2
+        if frozen and not give_up:
+            expected_error: type[Exception] = BackgroundJobDeferred
+        elif frozen:
+            expected_error = BackgroundJobHandlerError
+        else:
+            expected_error = RuntimeError
+        with (
+            patch(
+                "xagent.web.api.kb._rollback_failed_cloud_ingestion",
+                side_effect=_rollback,
+            ),
+            pytest.raises(expected_error) as raised,
+        ):
+            handle_kb_ingest_document(db, job)
+    finally:
+        clear_migration_state("existing-kb")
+        db.close()
+
+    if frozen and give_up:
+        assert raised.value.retryable is False
+        assert str(raised.value) == _MIGRATION_GIVE_UP_MESSAGE
+    # The unfrozen run is the positive control: this payload does reach compensation.
+    assert compensated == ([] if frozen else ["existing-kb"])
+    # A deferred job still needs the staged copy; giving up or failing does not.
+    assert staged.exists() is (frozen and not give_up)
+    if frozen:
+        rows = load_ingestion_status("existing-kb", doc_id, user_id=user.id)
+        assert [r["status"] for r in rows] == ["success"]

@@ -183,12 +183,14 @@ class ToolRegistry:
                 browser_tools,
                 current_time_tool,
                 custom_api_factory,
+                find_app_connection_tool,
                 image_tool,
                 knowledge_tools,
                 mcp_tools,
                 music_tool,
                 pptx_render_tool,
                 pptx_tool,
+                result_card_tool,
                 skill_tools,
                 sound_effect_tool,
                 sql_tool,
@@ -1415,6 +1417,9 @@ class ToolFactory:
                             ),
                             sandbox=sandbox,
                             workspace=workspace,
+                            # An agent build: reuse a recent stdio listing
+                            # instead of spawning the server again (#3926).
+                            discovery_cache=True,
                         )
                         normal_tools.extend(load_result.tools)
                         unavailable_tools.extend(

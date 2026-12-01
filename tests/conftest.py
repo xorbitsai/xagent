@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 import os
 
 # Fix pathlib.Path compatibility issue for pytest
@@ -82,6 +83,22 @@ def local_execution_unless_selected(monkeypatch):
     monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("XAGENT_TASK_EXECUTION_ROLE", "combined")
     monkeypatch.delenv("XAGENT_CHANNEL_INGRESS_ENABLED", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def isolate_log_record_factory():
+    """Every test starts and ends with logging's stock ``LogRecord`` factory.
+
+    Importing ``xagent.web.app`` calls ``setup_logging()``, which installs a
+    process-wide redacting record factory. Left installed, that factory masks a
+    value at every record regardless of whether the production call site did,
+    so an existing ``secret not in caplog.text`` assertion can no longer catch
+    a call-site regression. Tests that exercise the factory install it
+    explicitly with ``setup_logging(force=True)``.
+    """
+    logging.setLogRecordFactory(logging.LogRecord)
+    yield
+    logging.setLogRecordFactory(logging.LogRecord)
 
 
 _DATABASE_MODULE = "xagent.web.models.database"
@@ -458,6 +475,25 @@ def isolate_task_keyed_process_state() -> Iterator[None]:
     _reset_task_keyed_process_state()
     yield
     _reset_task_keyed_process_state()
+
+
+def _clear_mcp_discovery_cache() -> None:
+    # Only a test that imported the loader can have filled it.
+    cache = sys.modules.get("xagent.core.tools.adapters.vibe.mcp_discovery_cache")
+    if cache is not None:
+        cache.clear_discovery_cache()
+
+
+@pytest.fixture(autouse=True, scope="function")
+def isolate_mcp_discovery_cache() -> Iterator[None]:
+    """Forget stdio MCP listings remembered across agent builds around every test.
+
+    The cache is process-wide, so a listing one test's fake server returned
+    would otherwise answer a later test that launches a server the same way.
+    """
+    _clear_mcp_discovery_cache()
+    yield
+    _clear_mcp_discovery_cache()
 
 
 @pytest.fixture(autouse=True, scope="function")
@@ -993,3 +1029,39 @@ def clear_langfuse_traces(request):
 #     set_yaml_migration_manager(manager)
 #
 #     yield manager
+
+
+@pytest.fixture(autouse=True)
+def _isolate_retire_writers_state():
+    """A direct ``shutdown_event()`` call retires the writers for good.
+
+    Without a startup in between, the next test's retire would return early and
+    skip the stop calls it asserts, so every test starts and ends with the
+    process-local retirement state cleared.
+    """
+    import sys
+
+    def reset() -> int:
+        """Clear the retirement state; return the tracked workers left over."""
+        app_module = sys.modules.get("xagent.web.app")
+        if app_module is not None:
+            app_module._writers_retired = False
+            app_module._retire_writers_lock = None
+            app_module._uploaded_file_reconcile_task = None
+            app_module.release_hold.reset_writers_retired()
+        writers = sys.modules.get("xagent.web.services.writer_workers")
+        if writers is None:
+            return 0
+        leaked = writers._active
+        # A test that leaked a tracked worker must not skew the next one.
+        writers._active = 0
+        writers.install_blocking_tracker()
+        return int(leaked)
+
+    reset()
+    yield
+    leaked = reset()
+    assert leaked == 0, (
+        f"{leaked} tracked writer worker(s) were still counted when the test "
+        "ended: a run_tracked/run_blocking thread was never released"
+    )

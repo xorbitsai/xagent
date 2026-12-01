@@ -15,6 +15,7 @@ from ..models.chat_message import TaskChatMessage
 from ..models.task import Task, TaskStatus, task_status_predicate
 from .chat_history_service import DELIVERY_DISPATCHED, DELIVERY_PENDING
 from .db_runtime import is_database_pool_timeout, run_db_io_cancellation_safe
+from .generation import tick_allowed, wait_tick
 from .ops_signals import (
     CHECKPOINT_LEGACY_POINTER_AMBIGUOUS,
     CHECKPOINT_RECOVERY_UNAVAILABLE,
@@ -380,7 +381,10 @@ def stage_task_lease_recovery_no_commit(
     from .chat_history_service import persist_assistant_message_no_commit
     from .client_error_messages import CLIENT_SAFE_TASK_FAILURE
     from .routine_history_provenance import routine_history_turn_id
-    from .task_auto_recovery import lease_expiry_interruption_reason
+    from .task_auto_recovery import (
+        handover_pause_for_verdict,
+        lease_expiry_interruption_reason,
+    )
     from .task_auto_resume import trigger_error_for_recorded
     from .task_execution_controller import task_control_snapshot
     from .task_execution_event_writer import stage_result_fact_no_commit
@@ -433,7 +437,17 @@ def stage_task_lease_recovery_no_commit(
             task_id=candidate.task_id,
             report=SettlementReport(
                 control_state=task_control_snapshot(task).as_dict(),
-                paused_for=lease_expiry_interruption_reason(candidate, verdict),
+                paused_for=lease_expiry_interruption_reason(
+                    candidate,
+                    verdict,
+                    handover_pause=handover_pause_for_verdict(
+                        db,
+                        verdict,
+                        control_state=candidate.control_state,
+                        task_id=candidate.task_id,
+                        run_id=candidate.run_id,
+                    ),
+                ),
                 recovery=recorded,
             ),
         ),
@@ -734,6 +748,12 @@ async def run_task_lease_recovery_loop(
 
     secret_cursor: int | None = None
     while True:
+        # Recovery takes over other processes' tasks; only the serving
+        # generation may. The delivery reconciliation below is skipped too:
+        # the serving generation does it.
+        if not await tick_allowed("task-lease-recovery"):
+            await wait_tick("task-lease-recovery", poll_interval_seconds)
+            continue
         try:
             recovered = await recover_expired_task_leases_until_cutoff(
                 cutoff=datetime.now(timezone.utc),

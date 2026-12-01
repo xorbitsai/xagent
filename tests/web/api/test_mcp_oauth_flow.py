@@ -14,9 +14,9 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Query, sessionmaker
 from starlette.requests import Request
 
 from tests.shared.async_waits import DB_PROGRESS_TIMEOUT
@@ -60,7 +60,18 @@ from xagent.web.services.mcp_oauth import (
     MCP_OAUTH_SCOPE_MAX_LENGTH,
     MCP_OAUTH_TOKEN_ENDPOINT_AUTH_METHOD_MAX_LENGTH,
     MCP_OAUTH_TOKEN_TYPE_MAX_LENGTH,
+    resolve_mcp_oauth_runtime_auth,
 )
+
+
+@pytest.fixture(autouse=True)
+def default_mcp_oauth_client_name(monkeypatch):
+    """Register under the default client name unless a test sets another one.
+
+    The name may come from ``.env`` or the inherited environment, and several
+    tests here expect the default registration body and lookup hash.
+    """
+    monkeypatch.delenv("XAGENT_MCP_OAUTH_CLIENT_NAME", raising=False)
 
 
 @pytest.fixture()
@@ -193,6 +204,8 @@ def _add_oauth_client(
     client_secret: str | None = None,
     token_endpoint_auth_method: str = "none",
     metadata_json: dict | None = None,
+    registration_lookup_hash: str | None = None,
+    registration_client_name: str | None = None,
 ) -> MCPOAuthClient:
     client = MCPOAuthClient(
         mcp_server_id=server.id,
@@ -204,6 +217,8 @@ def _add_oauth_client(
         token_endpoint_auth_method=token_endpoint_auth_method,
         redirect_uri="https://xagent.example.com/api/mcp/oauth/callback",
         metadata_json=metadata_json,
+        registration_lookup_hash=registration_lookup_hash,
+        registration_client_name=registration_client_name,
     )
     db.add(client)
     db.flush()
@@ -843,6 +858,7 @@ def test_connect_producer_first_blocks_disconnect_until_flow_commit(
         token_endpoint_auth_method="none",
         redirect_uri="https://xagent.example.com/api/mcp/oauth/callback",
         registration_lookup_hash=None,
+        registration_client_name=None,
         resource_owner_key=f"xagent:user:{user.id}",
         selected_issuer="https://auth.example.com",
         selected_resource="https://mcp.example.com/mcp",
@@ -1627,6 +1643,272 @@ async def test_connect_dynamically_registers_public_client_when_client_id_is_emp
     assert db.query(MCPOAuthClient).count() == 1
 
 
+def _add_legacy_registered_client(
+    db, server: MCPServer, *, client_id: str = "legacy-client"
+) -> tuple[MCPOAuthClient, str]:
+    """A row registered before the client name was stored: NULL name."""
+    redirect_uri = "https://xagent.example.com/api/mcp/oauth/callback"
+    legacy_hash = mcp_oauth_client_registration_lookup_hash(
+        server.id,
+        "https://auth.example.com",
+        redirect_uri,
+        client_name=None,
+    )
+    client = _add_oauth_client(
+        db,
+        server,
+        client_id=client_id,
+        registration_lookup_hash=legacy_hash,
+        registration_client_name=None,
+    )
+    db.commit()
+    return client, legacy_hash
+
+
+@pytest.mark.asyncio
+async def test_connect_reuses_a_registration_made_under_the_default_name(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        token_endpoint_auth_method="none",
+    )
+    legacy_client, _ = _add_legacy_registered_client(db, server)
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fail_dcr(*args, **kwargs):
+        raise AssertionError("a registered client must be reused, not re-registered")
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fail_dcr)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["client_id"] == ["legacy-client"]
+    assert db.query(MCPOAuthClient).count() == 1
+    flow = db.query(MCPOAuthFlowState).one()
+    assert flow.mcp_oauth_client_id == legacy_client.id
+    assert legacy_client.registration_client_name is None
+
+
+@pytest.mark.asyncio
+async def test_connect_registers_again_when_the_client_name_changed(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CLIENT_NAME", "Tobybot")
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        token_endpoint_auth_method="none",
+    )
+    legacy_client, legacy_hash = _add_legacy_registered_client(db, server)
+    registration_calls: list[tuple[str, str]] = []
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fake_register(_server, *, redirect_uri, client_name):
+        registration_calls.append((redirect_uri, client_name))
+        return SimpleNamespace(
+            client_id="tobybot-client", token_endpoint_auth_method="none"
+        )
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fake_register)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    assert registration_calls == [
+        ("https://xagent.example.com/api/mcp/oauth/callback", "Tobybot")
+    ]
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["client_id"] == ["tobybot-client"]
+    old_client, new_client = db.query(MCPOAuthClient).order_by(MCPOAuthClient.id).all()
+    assert old_client.id == legacy_client.id
+    assert old_client.client_id == "legacy-client"
+    assert old_client.registration_lookup_hash == legacy_hash
+    assert old_client.registration_client_name is None
+    assert new_client.client_id == "tobybot-client"
+    assert new_client.registration_client_name == "Tobybot"
+    assert new_client.registration_lookup_hash == (
+        mcp_oauth_client_registration_lookup_hash(
+            server.id,
+            "https://auth.example.com",
+            "https://xagent.example.com/api/mcp/oauth/callback",
+            client_name="Tobybot",
+        )
+    )
+    flow = db.query(MCPOAuthFlowState).one()
+    assert flow.mcp_oauth_client_id == new_client.id
+
+
+@pytest.mark.asyncio
+async def test_connect_reuses_a_registration_made_under_the_configured_name(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CLIENT_NAME", "Tobybot")
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        token_endpoint_auth_method="none",
+    )
+    tobybot_hash = mcp_oauth_client_registration_lookup_hash(
+        server.id,
+        "https://auth.example.com",
+        "https://xagent.example.com/api/mcp/oauth/callback",
+        client_name="Tobybot",
+    )
+    tobybot_client = _add_oauth_client(
+        db,
+        server,
+        client_id="tobybot-client",
+        registration_lookup_hash=tobybot_hash,
+        registration_client_name="Tobybot",
+    )
+    db.commit()
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fail_dcr(*args, **kwargs):
+        raise AssertionError("a registered client must be reused, not re-registered")
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fail_dcr)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["client_id"] == ["tobybot-client"]
+    assert db.query(MCPOAuthClient).count() == 1
+    flow = db.query(MCPOAuthFlowState).one()
+    assert flow.mcp_oauth_client_id == tobybot_client.id
+
+
+@pytest.mark.asyncio
+async def test_existing_grant_refreshes_with_the_client_that_issued_it(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CLIENT_NAME", "Tobybot")
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        token_endpoint_auth_method="none",
+    )
+    legacy_client, _ = _add_legacy_registered_client(db, server)
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fake_register(_server, *, redirect_uri, client_name):
+        return SimpleNamespace(
+            client_id="tobybot-client", token_endpoint_auth_method="none"
+        )
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fake_register)
+
+    await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+    assert db.query(MCPOAuthClient).count() == 2
+
+    grant = MCPOAuthGrant(
+        mcp_server_id=server.id,
+        user_id=user.id,
+        mcp_oauth_client_id=legacy_client.id,
+        resource_owner_key=mcp_api._default_resource_owner_key(user.id),
+        issuer="https://auth.example.com",
+        resource="https://mcp.example.com/mcp",
+        scope="records.read",
+        access_token=mcp_api.encrypt_value("old-access-token"),
+        refresh_token=mcp_api.encrypt_value("old-refresh-token"),
+        token_type="Bearer",
+        status="active",
+        expires_at=mcp_api._utc_now() - timedelta(minutes=1),
+    )
+    db.add(grant)
+    db.commit()
+
+    token_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "refreshed-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            },
+        )
+
+    refresh_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        mcp_oauth_service,
+        "create_mcp_oauth_http_client",
+        lambda **kwargs: refresh_client,
+    )
+
+    runtime_auth = await resolve_mcp_oauth_runtime_auth(
+        db,
+        server_id=server.id,
+        user_id=user.id,
+        auth_config=mcp_api._get_mcp_oauth_config(server),
+        resource_owner_key=mcp_api._default_resource_owner_key(user.id),
+    )
+
+    assert runtime_auth.refreshed is True
+    assert runtime_auth.access_token == "refreshed-access-token"
+    assert runtime_auth.grant_id == grant.id
+    assert len(token_requests) == 1
+    assert str(token_requests[0].url) == "https://auth.example.com/token"
+    form = parse_qs(token_requests[0].content.decode())
+    assert form["client_id"] == ["legacy-client"]
+    assert form["refresh_token"] == ["old-refresh-token"]
+    assert (
+        db.query(MCPOAuthClient)
+        .filter(MCPOAuthClient.client_id == "tobybot-client")
+        .one()
+        .registration_client_name
+        == "Tobybot"
+    )
+
+
 def test_default_mcp_oauth_redirect_uri_prefers_public_api_base(monkeypatch):
     monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test/base/")
     monkeypatch.setenv("XAGENT_APP_BASE_URL", "https://frontend.xagent.test/")
@@ -1634,6 +1916,190 @@ def test_default_mcp_oauth_redirect_uri_prefers_public_api_base(monkeypatch):
     assert mcp_api._default_mcp_oauth_redirect_uri() == (
         "https://api.xagent.test/base/api/mcp/oauth/callback"
     )
+
+
+def test_mcp_oauth_callback_base_url_moves_only_the_advertised_callback(
+    monkeypatch,
+):
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test/")
+    site_callback = "https://api.xagent.test/api/mcp/oauth/callback"
+    # Compose passes an unset variable through as an empty string.
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "")
+    assert mcp_api._default_mcp_oauth_redirect_uri() == site_callback
+
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", " https://brand.test/ ")
+
+    assert mcp_api._default_mcp_oauth_redirect_uri() == (
+        "https://brand.test/api/mcp/oauth/callback"
+    )
+    assert mcp_api._mcp_oauth_callback_site_redirect_uri() == site_callback
+
+
+@pytest.mark.asyncio
+async def test_dynamic_registration_advertises_the_configured_callback_base(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test")
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.test")
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        redirect_uri=None,
+        token_endpoint_auth_method="none",
+    )
+    registration_calls: list[str] = []
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fake_register(_server, *, redirect_uri, client_name):
+        registration_calls.append(redirect_uri)
+        return SimpleNamespace(
+            client_id="brand-client", token_endpoint_auth_method="none"
+        )
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fake_register)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    advertised = "https://brand.test/api/mcp/oauth/callback"
+    assert registration_calls == [advertised]
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["redirect_uri"] == [advertised]
+    client = db.query(MCPOAuthClient).one()
+    assert client.redirect_uri == advertised
+    assert client.registration_lookup_hash == mcp_oauth_client_registration_lookup_hash(
+        server.id,
+        "https://auth.example.com",
+        advertised,
+        client_name=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preregistered_client_keeps_the_deployment_callback(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test")
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.test")
+    server = _add_mcp_oauth_server(db, user, redirect_uri=None)
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fail_dcr(*args, **kwargs):
+        raise AssertionError("a pre-registered client must not register")
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fail_dcr)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    site_callback = "https://api.xagent.test/api/mcp/oauth/callback"
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["client_id"] == ["client-123"]
+    assert query["redirect_uri"] == [site_callback]
+    assert db.query(MCPOAuthClient).one().redirect_uri == site_callback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connector_base",
+    ["https://cloud.tobybot.ai", "http://[::1]:8765", "http://[::1]:80"],
+)
+async def test_connector_callback_base_moves_a_preregistered_client(
+    db_session, monkeypatch, connector_base
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test")
+    monkeypatch.setenv("XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL", connector_base)
+    server = _add_mcp_oauth_server(db, user, redirect_uri=None)
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fail_dcr(*args, **kwargs):
+        raise AssertionError("a pre-registered client must not register")
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fail_dcr)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    advertised = f"{connector_base}/api/mcp/oauth/callback"
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["client_id"] == ["client-123"]
+    assert query["redirect_uri"] == [advertised]
+    assert db.query(MCPOAuthClient).one().redirect_uri == advertised
+    flow_state = db.query(MCPOAuthFlowState).one()
+    assert flow_state.redirect_uri == advertised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connector_base",
+    ["https://cloud.tobybot.ai", "http://[::1]:8765", "http://[::1]:80"],
+)
+async def test_connector_callback_base_wins_for_dynamic_registration(
+    db_session, monkeypatch, connector_base
+):
+    db, user, _ = db_session
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://api.xagent.test")
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://legacy-mcp.test")
+    monkeypatch.setenv("XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL", connector_base)
+    server = _add_mcp_oauth_server(
+        db,
+        user,
+        client_id="",
+        client_secret=None,
+        redirect_uri=None,
+        token_endpoint_auth_method="none",
+    )
+    registration_calls: list[str] = []
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fake_register(_server, *, redirect_uri, client_name):
+        registration_calls.append(redirect_uri)
+        return SimpleNamespace(
+            client_id="new-client", token_endpoint_auth_method="none"
+        )
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fake_register)
+
+    response = await connect_mcp_oauth(
+        server.id,
+        MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+        user,
+        db,
+    )
+
+    advertised = f"{connector_base}/api/mcp/oauth/callback"
+    assert registration_calls == [advertised]
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["redirect_uri"] == [advertised]
 
 
 @pytest.mark.asyncio
@@ -1757,6 +2223,7 @@ def test_dynamic_client_conflict_adopts_registered_winner(db_session, monkeypatc
         server.id,
         "https://auth.example.com",
         "https://xagent.example.com/api/mcp/oauth/callback",
+        client_name=None,
     )
     flush_calls = 0
 
@@ -3187,6 +3654,9 @@ async def test_callback_exchanges_code_and_stores_encrypted_grant(
     db_session, monkeypatch
 ):
     monkeypatch.setenv("XAGENT_APP_BASE_URL", "https://app.example.com/")
+    # The token request must repeat the flow's own snapshot, not the shared
+    # client row or whatever this deployment would advertise now.
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.test")
     db, user, _ = db_session
     server = _add_mcp_oauth_server(db, user)
     client = _add_oauth_client(
@@ -3213,6 +3683,7 @@ async def test_callback_exchanges_code_and_stores_encrypted_grant(
         issuer="https://auth.example.com",
         resource="https://mcp.example.com/mcp",
         scope="records.read",
+        redirect_uri="https://pinned.example/api/mcp/oauth/callback",
         code_verifier=mcp_api.encrypt_value("verifier-123"),
         redirect_after="/mcp",
         expires_at=mcp_api._utc_now() + timedelta(minutes=10),
@@ -3229,6 +3700,9 @@ async def test_callback_exchanges_code_and_stores_encrypted_grant(
         assert form["code_verifier"] == "verifier-123"
         assert form["resource"] == "https%3A%2F%2Fmcp.example.com%2Fmcp"
         assert form["client_secret"] == "client-secret"
+        assert form["redirect_uri"] == (
+            "https%3A%2F%2Fpinned.example%2Fapi%2Fmcp%2Foauth%2Fcallback"
+        )
         return httpx.Response(
             200,
             json={
@@ -3264,6 +3738,146 @@ async def test_callback_exchanges_code_and_stores_encrypted_grant(
     assert decrypt_value(grant.access_token) == "plain-access-token"
     assert decrypt_value(grant.refresh_token) == "plain-refresh-token"
     assert db.query(MCPOAuthFlowState).one().consumed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_callback_reads_backfilled_redirect_for_a_stale_legacy_flow(
+    db_session, monkeypatch
+):
+    """A legacy flow's original callback survives a concurrent connect.
+
+    The callback session loads the NULL snapshot before the connect
+    transaction backfills it and updates the shared static client. The later
+    client read sees the new URI at READ COMMITTED, while the identity-mapped
+    flow still reads NULL. The callback must exchange with the backfilled
+    original URI, and the connect's own flow must keep the new one.
+    """
+    old = "https://xagent.example.com/api/mcp/oauth/callback"
+    new = "https://cloud.tobybot.ai/api/mcp/oauth/callback"
+    for name in (
+        "XAGENT_PUBLIC_ENTRIES_JSON",
+        "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XAGENT_PUBLIC_API_BASE_URL", "https://xagent.example.com")
+    monkeypatch.setenv(
+        "XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL", "https://cloud.tobybot.ai"
+    )
+    db, user, _ = db_session
+    server, client, _ = _add_callback_client_and_state(db, user, state="legacy-state")
+    client_id = int(client.id)
+
+    async def fake_discover(*args, **kwargs):
+        return _discovery()
+
+    async def fail_dcr(*args, **kwargs):
+        raise AssertionError("a pre-registered client must not register")
+
+    monkeypatch.setattr(mcp_api, "discover_mcp_oauth_metadata", fake_discover)
+    monkeypatch.setattr(mcp_api, "register_mcp_oauth_public_client", fail_dcr)
+
+    exchange_redirect_uris: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        form = parse_qs(request.content.decode())
+        exchange_redirect_uris.append(form["redirect_uri"][0])
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "plain-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "records.read",
+            },
+        )
+
+    monkeypatch.setattr(
+        mcp_api,
+        "create_mcp_oauth_http_client",
+        lambda *args, **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    )
+
+    SessionLocal = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    with SessionLocal() as callback_db:
+        stale_flow = (
+            callback_db.query(MCPOAuthFlowState)
+            .filter(MCPOAuthFlowState.state == "legacy-state")
+            .one()
+        )
+        assert stale_flow.redirect_uri is None
+
+        await connect_mcp_oauth(
+            server.id,
+            MCPOAuthConnectRequest(redirect_after="/settings/mcp"),
+            user,
+            db,
+        )
+        db.expire_all()
+        assert (
+            db.query(MCPOAuthFlowState)
+            .filter(MCPOAuthFlowState.state == "legacy-state")
+            .one()
+            .redirect_uri
+            == old
+        )
+        new_flow = (
+            db.query(MCPOAuthFlowState)
+            .filter(MCPOAuthFlowState.state != "legacy-state")
+            .one()
+        )
+        assert new_flow.redirect_uri == new
+        # The callback's later client read sees the new URI even though the
+        # identity-mapped flow snapshot is still NULL.
+        assert (
+            callback_db.query(MCPOAuthClient)
+            .filter(MCPOAuthClient.id == client_id)
+            .one()
+            .redirect_uri
+            == new
+        )
+        assert stale_flow.redirect_uri is None
+
+        response = await mcp_oauth_callback(
+            _request("/api/mcp/oauth/callback?code=auth-code&state=legacy-state"),
+            callback_db,
+        )
+
+    assert exchange_redirect_uris == [old]
+    assert response.status_code == 307
+    assert db.query(MCPOAuthGrant).one().mcp_oauth_client_id == client_id
+    assert new_flow.consumed_at is None
+
+
+@pytest.mark.asyncio
+async def test_callback_tolerates_flow_deleted_before_the_snapshot_reread(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    _add_callback_client_and_state(db, user, state="deleted-before-reread")
+    SessionLocal = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+
+    def delete_flow_then_validate(*args, **kwargs):
+        with SessionLocal() as delete_db:
+            delete_db.query(MCPOAuthFlowState).filter(
+                MCPOAuthFlowState.state == "deleted-before-reread"
+            ).delete(synchronize_session=False)
+            delete_db.commit()
+
+    # Runs after the flow and client are loaded, exactly where the NULL
+    # snapshot is re-read. A missing row must read as NULL, not raise.
+    monkeypatch.setattr(
+        mcp_api, "_validate_mcp_oauth_callback_issuer", delete_flow_then_validate
+    )
+
+    response = await mcp_oauth_callback(
+        _request("/api/mcp/oauth/callback?code=auth-code&state=deleted-before-reread"),
+        db,
+    )
+
+    assert response.status_code == 307
+    assert _redirect_query(response)["mcp_oauth_error"] == ["state_already_consumed"]
 
 
 @pytest.mark.asyncio
@@ -4855,6 +5469,123 @@ async def test_delete_grant_revokes_external_tokens_when_endpoint_is_advertised(
 
 
 @pytest.mark.asyncio
+async def test_delete_grant_treats_a_runtime_delete_during_revoke_as_done(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    server = _add_mcp_oauth_server(db, user)
+    client = _add_oauth_client(
+        db,
+        server,
+        client_secret=encrypt_value("client-secret"),
+        token_endpoint_auth_method="client_secret_post",
+        metadata_json={"revocation_endpoint": "https://auth.example.com/revoke"},
+    )
+    grant = MCPOAuthGrant(
+        mcp_server_id=server.id,
+        user_id=user.id,
+        mcp_oauth_client_id=client.id,
+        resource_owner_key=f"xagent:user:{user.id}",
+        issuer="https://auth.example.com",
+        resource="https://mcp.example.com/mcp",
+        scope="records.read",
+        access_token=encrypt_value("access-token"),
+        refresh_token=encrypt_value("refresh-token"),
+    )
+    db.add(grant)
+    db.commit()
+    db.refresh(grant)
+    grant_id = grant.id
+    SessionLocal = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+
+    async def revoke_and_delete(*args, **kwargs):
+        with SessionLocal() as other_db:
+            other_db.delete(other_db.get(MCPOAuthGrant, grant_id))
+            other_db.commit()
+
+    monkeypatch.setattr(
+        mcp_api, "_revoke_mcp_oauth_grant_externally", revoke_and_delete
+    )
+
+    await delete_mcp_oauth_grant(server.id, grant_id, user, db)
+
+    db.expire_all()
+    assert db.get(MCPOAuthGrant, grant_id) is None
+
+
+def test_upsert_mcp_oauth_grant_locks_and_reinserts_a_deleted_row(
+    db_session, monkeypatch
+):
+    db, user, _ = db_session
+    _server, _client, flow_state = _add_callback_client_and_state(
+        db, user, state="state-upsert-lock"
+    )
+    token_data = {
+        "access_token": "first-access",
+        "refresh_token": "first-refresh",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "records.read",
+    }
+    grant = mcp_api._upsert_mcp_oauth_grant(
+        db, flow_state=flow_state, token_data=token_data
+    )
+    db.commit()
+    grant_id = grant.id
+    lookup_hash = grant.lookup_hash
+    SessionLocal = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    with SessionLocal() as other_db:
+        other_db.delete(other_db.get(MCPOAuthGrant, grant_id))
+        other_db.commit()
+    db.expire_all()
+    assert db.get(MCPOAuthGrant, grant_id) is None
+
+    lock_queries: list[bool] = []
+    original_with_for_update = Query.with_for_update
+
+    def record_with_for_update(self, *args, **kwargs):
+        lock_queries.append(True)
+        return original_with_for_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "with_for_update", record_with_for_update)
+
+    mcp_api._upsert_mcp_oauth_grant(db, flow_state=flow_state, token_data=token_data)
+    db.commit()
+
+    assert lock_queries
+    db.expire_all()
+    assert db.get(MCPOAuthGrant, grant_id) is not None
+    assert (
+        db.query(MCPOAuthGrant).filter(MCPOAuthGrant.lookup_hash == lookup_hash).count()
+        == 1
+    )
+
+
+def test_upsert_mcp_oauth_grant_drops_marker_keys_from_a_token_payload(db_session):
+    db, user, _ = db_session
+    _server, _client, flow_state = _add_callback_client_and_state(
+        db, user, state="state-upsert-marker"
+    )
+
+    grant = mcp_api._upsert_mcp_oauth_grant(
+        db,
+        flow_state=flow_state,
+        token_data={
+            "access_token": "access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": "records.read",
+            "invalid_grant_at": "2020-01-01T00:00:00+00:00",
+            "invalid_grant_token_sha256": "deadbeef",
+        },
+    )
+    db.commit()
+
+    assert "invalid_grant_at" not in grant.metadata_json
+    assert "invalid_grant_token_sha256" not in grant.metadata_json
+
+
+@pytest.mark.asyncio
 async def test_delete_mcp_server_revokes_external_tokens_when_endpoint_is_advertised(
     db_session, monkeypatch
 ):
@@ -5608,3 +6339,154 @@ async def test_regional_bootstrap_moves_proof_without_changing_flow_client(
     with pytest.raises(HTTPException) as exc:
         redeem_handoff("au", bootstrap, db)
     assert exc.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_regional_handoff_uses_one_coherent_snapshot_across_client_cutover(
+    db_session, monkeypatch
+):
+    """A legacy flow's original callback survives a concurrent connect cutover.
+
+    The handoff session consumes the ticket and revalidates the flow, which
+    reloads its NULL redirect snapshot. A concurrent connect then commits one
+    transaction that backfills that flow's original callback and moves the
+    shared client to the new one. The authorization request must still carry
+    the original callback from one persisted row pair, never the reloaded NULL
+    paired with the client's new URI. This is the URI the callback later
+    exchanges with.
+    """
+    from fastapi import FastAPI
+
+    from xagent.web.oauth_handoff import (
+        OAuthHandoffContext,
+        issue_handoff,
+        redeem_handoff,
+    )
+
+    old = "https://xagent.example.com"
+    new = "https://new.example.com"
+    original_callback = old + "/api/mcp/oauth/callback"
+    new_callback = new + "/api/mcp/oauth/callback"
+    monkeypatch.setenv("XAGENT_APP_BASE_URL", old)
+    monkeypatch.setenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", "true")
+    monkeypatch.setenv(
+        "XAGENT_PUBLIC_ENTRIES_JSON",
+        json.dumps(
+            [
+                {
+                    "origin": origin,
+                    "region_cookie_domain": None,
+                    "google_oidc_redirect_uri": origin
+                    + "/api/auth/oidc/google/callback",
+                }
+                for origin in [old, new]
+            ]
+        ),
+    )
+    db, user, _ = db_session
+    server, client, flow = _add_callback_client_and_state(
+        db, user, state="handoff-cutover", redirect_after="/auth/mcp-complete"
+    )
+    # A flow created before the redirect snapshot existed; the shared client
+    # still carries the callback that flow's authorization must use.
+    assert flow.redirect_uri is None
+    assert client.redirect_uri == original_callback
+    flow_id, client_id = int(flow.id), int(client.id)
+    state_value, public_client_id = flow.state, client.client_id
+
+    class Adapter:
+        def context(self, request):
+            return OAuthHandoffContext("xagent", "prod", "au", old)
+
+        def set_route_cookie(self, response, *, state, kind, provider):
+            assert kind == "mcp" and provider is None
+            response.set_cookie("scoped-mcp", "au")
+
+    app = FastAPI()
+    app.state.oauth_handoff_adapter = Adapter()
+    launch_request = _request("/", headers=[(b"host", b"new.example.com")])
+    launch_request.scope["app"] = app
+    launch = issue_handoff(
+        launch_request,
+        user,
+        kind="mcp",
+        resource={
+            "state": state_value,
+            "client_id": client_id,
+            "server_id": int(server.id),
+        },
+    )
+    step_one = _request(
+        launch["authorization_url"], headers=[(b"host", b"xagent.example.com")]
+    )
+    step_one.scope["app"] = app
+    page = redeem_handoff("au", step_one, db)
+    assert page.status_code == 200
+    href = html.unescape(re.search(r'href="([^"]+)"', page.body.decode())[1])
+    confirm_cookie = page.headers["set-cookie"].split(";", 1)[0]
+
+    SessionLocal = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    real_flow_state_error = mcp_api._mcp_oauth_flow_state_error
+    cutovers: list[bool] = []
+
+    def commit_cutover_after_post_consume_revalidation(db_, flow_):
+        # The ticket consume committed and expired this session's rows, so the
+        # reloaded flow still reads NULL here. A concurrent connect commits its
+        # cutover right after that read, pinning the flow's original callback
+        # and moving the shared client in one transaction.
+        expired = inspect(flow_).expired
+        error = real_flow_state_error(db_, flow_)
+        if expired:
+            with SessionLocal() as concurrent_db:
+                pinned = (
+                    concurrent_db.query(MCPOAuthFlowState)
+                    .filter(
+                        MCPOAuthFlowState.id == flow_id,
+                        MCPOAuthFlowState.redirect_uri.is_(None),
+                    )
+                    .update(
+                        {MCPOAuthFlowState.redirect_uri: original_callback},
+                        synchronize_session=False,
+                    )
+                )
+                moved = (
+                    concurrent_db.query(MCPOAuthClient)
+                    .filter(MCPOAuthClient.id == client_id)
+                    .update(
+                        {MCPOAuthClient.redirect_uri: new_callback},
+                        synchronize_session=False,
+                    )
+                )
+                assert (pinned, moved) == (1, 1)
+                concurrent_db.commit()
+            cutovers.append(True)
+        return error
+
+    monkeypatch.setattr(
+        mcp_api,
+        "_mcp_oauth_flow_state_error",
+        commit_cutover_after_post_consume_revalidation,
+    )
+
+    step_two = _request(
+        launch["authorization_url"].split("?", 1)[0] + href,
+        headers=[
+            (b"host", b"xagent.example.com"),
+            (b"cookie", confirm_cookie.encode()),
+        ],
+    )
+    step_two.scope["app"] = app
+    released = redeem_handoff("au", step_two, db)
+
+    assert cutovers == [True]
+    assert released.status_code == 303
+    query = _redirect_query(released)
+    assert query["redirect_uri"] == [original_callback]
+    assert query["client_id"] == [public_client_id]
+    # The authorization used the same persisted snapshot the callback will
+    # exchange with, even though the shared client already moved on.
+    with SessionLocal() as fresh_db:
+        assert (
+            fresh_db.get(MCPOAuthFlowState, flow_id).redirect_uri == original_callback
+        )
+        assert fresh_db.get(MCPOAuthClient, client_id).redirect_uri == new_callback

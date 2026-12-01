@@ -27,7 +27,10 @@ from xagent.core.agent import (
 )
 from xagent.core.agent.checkpoint import CheckpointPersistenceError
 from xagent.core.agent.context import execution as execution_module
-from xagent.core.agent.context.execution import CLOCK_TIMEZONE_METADATA_KEY
+from xagent.core.agent.context.execution import (
+    CLOCK_TIMEZONE_METADATA_KEY,
+    TURN_CONTEXT_HEADER,
+)
 from xagent.core.agent.pattern.final_answer_stream import ReActFinalAnswerStreamer
 from xagent.core.agent.pattern.react.react import (
     _INTERACTION_TRIM_CHARS,
@@ -39,6 +42,7 @@ from xagent.core.agent.pattern.react.react import (
 from xagent.core.agent.result import tool_result_succeeded
 from xagent.core.agent.runtime import NO_DELIVERABLE_FINAL_ANSWER_REASON
 from xagent.core.file_ref import WORKSPACE_OUTPUT_FILES_TOOL_NAME
+from xagent.core.model.chat.basic.base import ChatRequestIdentity
 from xagent.core.model.chat.basic.router import RouterLLM
 from xagent.core.model.chat.exceptions import LLMToolProtocolError
 from xagent.core.model.chat.tool_protocol import (
@@ -57,6 +61,15 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
 )
 from xagent.core.tools.tool_result_spill import SPILL_READ_TOOL_NAME
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
 
 
 class CalculatorArgs(BaseModel):
@@ -1294,6 +1307,9 @@ class MemoryNote:
 
 
 class FakeMemoryStore:
+    def can_delete_current_scope(self) -> bool:
+        return False
+
     def __init__(self) -> None:
         self.searches: list[dict[str, Any]] = []
 
@@ -1375,8 +1391,11 @@ async def test_react_pattern_runs_tool_call_then_final_answer() -> None:
     assert llm.calls[0]["tools"][0]["function"]["name"] == "calculator"
     system_prompt = llm.calls[0]["messages"][0]["content"]
     assert "latest user message" in system_prompt
-    assert re.search(r"Turn-start date \(UTC\): \d{4}-\d{2}-\d{2}", system_prompt)
-    assert "use this date when forming search queries" in system_prompt
+    # The date is a per-turn fact, so it is in the turn context, not the system.
+    turn_prompt = llm.calls[0]["messages"][-1]["content"]
+    assert re.search(r"Turn-start date \(UTC\): \d{4}-\d{2}-\d{2}", turn_prompt)
+    assert "Turn-start date (" not in system_prompt
+    assert "use the turn-start date in the turn context" in system_prompt
     assert "not supported by the conversation" in system_prompt
     assert "available context is insufficient" in system_prompt
     assert "quantitative data" in system_prompt
@@ -1816,7 +1835,7 @@ def test_react_defaults_presentation_without_guessing_required_information(
     messages = pattern._messages_for_llm(context, has_tools=True, tool_names=tool_names)
     prompt = messages[0]["content"]
 
-    assert messages[-1]["content"] == user_request
+    assert _without_turn_context(messages[-1]["content"]) == user_request
     assert "including an unspecified output format" in prompt
     assert (
         "deliver the supported work without pausing unless "
@@ -4418,7 +4437,9 @@ async def test_react_pattern_injects_memory_context_and_skill_index() -> None:
         "Do the thing",
     ]
     first_system_prompt = llm.calls[0]["messages"][0]["content"]
-    assert "Use the stored project preference." in first_system_prompt
+    # Recalled memory varies by turn, so it travels in the turn context.
+    assert "Use the stored project preference." not in first_system_prompt
+    assert "Use the stored project preference." in _all_text(llm.calls[0]["messages"])
     assert "Available skills:" in first_system_prompt
     assert "- test-skill: A test skill" in first_system_prompt
     tool_names = [
@@ -7874,7 +7895,8 @@ async def test_react_pattern_resume_waiting_after_user_response_continues() -> N
     resumed_messages = resumed_llm.calls[0]["messages"]
     assert resumed_messages[-1]["role"] == "user"
     assert "answer to a pending agent question" in resumed_messages[-1]["content"]
-    assert resumed_messages[-1]["content"].endswith("B")
+    # The turn context follows the answer it carries the pending evidence for.
+    assert _without_turn_context(resumed_messages[-1]["content"]).endswith("B")
 
 
 @pytest.mark.asyncio
@@ -9145,6 +9167,9 @@ async def test_react_pattern_runtime_injected_from_runner_style_traces_events() 
 
 class MemoryToolStore:
     """Fake memory store with both search (retrieval/dedup) and add (store)."""
+
+    def can_delete_current_scope(self) -> bool:
+        return False
 
     def __init__(self) -> None:
         self.searches: list[dict[str, Any]] = []
@@ -11565,6 +11590,14 @@ async def test_concurrent_tool_interactions_pause_in_one_deterministic_message()
         for request in pattern.waiting_for_user_request["requests"]
     ] == ["decision", "decision_2"]
     assert len(runtime.outbound_messages) == 1
+    # The waiting message records every open interaction id for a host settle.
+    open_ids = [
+        request["interaction_id"]
+        for request in pattern.waiting_for_user_request["requests"]
+    ]
+    assert open_ids and runtime.outbound_messages[0]["metadata"]["interaction_ids"] == (
+        open_ids
+    )
     assert pattern._record_for_tool_call_id("first-call").status == "waiting_for_user"
     assert pattern._record_for_tool_call_id("second-call").status == "waiting_for_user"
     assert pattern._record_for_tool_call_id("stale-mutation").status == "cancelled"
@@ -12570,52 +12603,113 @@ async def test_blank_streaming_arguments_flow_from_adapter_into_react(mocker) ->
     assert tool.calls == [{}]
 
 
-def _react_clock_prompt(timezone_name: str | None) -> str:
-    context = ExecutionContext(
-        created_at=datetime(2026, 8, 24, 22, 3, 37, tzinfo=timezone.utc)
-    )
+def _react_clock_messages(
+    timezone_name: str | None, created_at: datetime = _FROZEN_TURN_START
+) -> tuple[str, str]:
+    context = ExecutionContext(created_at=created_at)
     if timezone_name is not None:
         context.metadata[CLOCK_TIMEZONE_METADATA_KEY] = timezone_name
     context.add_user_message("how many shifts do we have on tomorrow?")
 
     messages = ReActPattern()._messages_for_llm(context, has_tools=True)
-    return messages[0]["content"]
+    return messages[0]["content"], messages[-1]["content"]
 
 
-# Covers the whole fallback instruction through the get_current_time pointer, so
-# reverting any part of it fails rather than only a change to the prefix.
-UTC_DATE_INSTRUCTION = (
-    "Turn-start date (UTC): 2026-08-24. "
-    "For recent, latest, current, or time-sensitive requests, use this "
-    "date when forming search queries and judging source relevance. If the "
+# The date is a per-turn fact in the turn context; the rule that tells the
+# model what to do with it is static and stays in the system message.
+DATE_RULE = (
+    "For recent, latest, current, or time-sensitive requests, use the "
+    "turn-start date in the turn context when forming search queries "
+    "and judging source relevance. If the "
     "exact current time matters or the turn may have crossed midnight, call "
     "the get_current_time tool if it is available."
 )
 
 
-def _date_instruction(prompt: str) -> str:
-    start = prompt.index("Turn-start date (")
-    end = prompt.index("if it is available.", start) + len("if it is available.")
-    return prompt[start:end]
-
-
 def test_tool_call_date_line_keeps_utc_wording_without_a_timezone() -> None:
-    assert _date_instruction(_react_clock_prompt(None)) == UTC_DATE_INSTRUCTION
+    system, turn = _react_clock_messages(None)
+
+    assert DATE_RULE in system
+    assert (
+        "Turn-start date (UTC): 2026-08-24 (Monday). Next 7 days: "
+        "Tue 2026-08-25, Wed 2026-08-26, Thu 2026-08-27, Fri 2026-08-28, "
+        "Sat 2026-08-29, Sun 2026-08-30, Mon 2026-08-31."
+    ) in turn.splitlines()
+    assert "Turn-start date (" not in system
 
 
 def test_tool_call_date_line_uses_the_caller_timezone() -> None:
-    prompt = _react_clock_prompt("Australia/Melbourne")
+    system, turn = _react_clock_messages("Australia/Melbourne")
 
-    assert _date_instruction(prompt) == UTC_DATE_INSTRUCTION.replace(
-        "Turn-start date (UTC): 2026-08-24. ",
-        "Turn-start date (Australia/Melbourne): 2026-08-25. ",
-    )
+    assert "Turn-start date (Australia/Melbourne): 2026-08-25 (Tuesday)." in turn
     # The UTC date is what produced the wrong "tomorrow" in production.
-    assert "Turn-start date (UTC)" not in prompt
+    assert "Turn-start date (UTC)" not in turn
+    assert "Turn-start date (" not in system
 
 
 def test_tool_call_date_line_degrades_to_utc_for_an_unusable_timezone() -> None:
-    assert _date_instruction(_react_clock_prompt("Not/AZone")) == UTC_DATE_INSTRUCTION
+    _system, turn = _react_clock_messages("Not/AZone")
+
+    assert "Turn-start date (UTC): 2026-08-24 (Monday)." in turn
+
+
+def test_tool_call_date_line_starts_the_week_from_the_local_date() -> None:
+    _, turn = _react_clock_messages(
+        "Australia/Sydney", datetime(2026, 3, 3, 13, 30, tzinfo=timezone.utc)
+    )
+
+    assert (
+        "Turn-start date (Australia/Sydney): 2026-03-04 (Wednesday). Next 7 days: "
+        "Thu 2026-03-05, Fri 2026-03-06, Sat 2026-03-07, Sun 2026-03-08, "
+        "Mon 2026-03-09, Tue 2026-03-10, Wed 2026-03-11."
+    ) in turn.splitlines()
+    assert "2026-03-03 (" not in turn
+
+
+@pytest.mark.parametrize(
+    ("created_at", "expected"),
+    [
+        (
+            datetime(2026, 4, 28, tzinfo=timezone.utc),
+            "Turn-start date (UTC): 2026-04-28 (Tuesday). Next 7 days: "
+            "Wed 2026-04-29, Thu 2026-04-30, Fri 2026-05-01, Sat 2026-05-02, "
+            "Sun 2026-05-03, Mon 2026-05-04, Tue 2026-05-05.",
+        ),
+        (
+            datetime(2026, 12, 28, tzinfo=timezone.utc),
+            "Turn-start date (UTC): 2026-12-28 (Monday). Next 7 days: "
+            "Tue 2026-12-29, Wed 2026-12-30, Thu 2026-12-31, Fri 2027-01-01, "
+            "Sat 2027-01-02, Sun 2027-01-03, Mon 2027-01-04.",
+        ),
+    ],
+)
+def test_tool_call_date_line_crosses_calendar_boundaries(
+    created_at: datetime, expected: str
+) -> None:
+    _, turn = _react_clock_messages(None, created_at)
+
+    assert expected in turn.splitlines()
+
+
+def test_weekday_deadline_and_count_rules_stay_in_the_system_message() -> None:
+    system, utc_turn = _react_clock_messages(None)
+    local_system, local_turn = _react_clock_messages("Australia/Sydney")
+    deadline_rule = (
+        "For a weekday or a relative deadline ('by Friday', 'next Monday', "
+        "'this week'), take its date from the turn-start date and the Next 7 "
+        "days list in the turn context and state that date in your answer; "
+        "a 'by' or 'until' deadline includes items due on that date."
+    )
+    count_rule = (
+        "When you say how many items you are listing, that number must equal "
+        "the items listed."
+    )
+
+    assert system == local_system
+    assert f"{DATE_RULE} {deadline_rule} {count_rule}" in system
+    for turn in (utc_turn, local_turn):
+        assert deadline_rule not in turn
+        assert count_rule not in turn
 
 
 # ---------------------------------------------------------------------------
@@ -14765,3 +14859,77 @@ def test_react_repeated_guard_leaves_unpaged_runs_unmarked() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_retry", [False, True])
+async def test_tool_call_observation_keeps_the_existing_execution_path(
+    protocol_retry: bool,
+) -> None:
+    class PermissiveCalculator(FakeTool):
+        async def run_json_async(self, args: dict[str, Any]) -> Any:
+            self.calls.append(args)
+            return {"result": 4}
+
+    class ObservedLLM(FakeLLM):
+        request_identity = ChatRequestIdentity(
+            "zhipu", "glm-5", "saved-config", "zhipu"
+        )
+
+    work_batch = {
+        "tool_calls": [
+            {
+                "id": "call-work",
+                "function": {"name": "calculator", "arguments": '{"expression":4}'},
+            }
+        ]
+    }
+    final_batch = {
+        "tool_calls": [
+            {
+                "id": "call-final",
+                "function": {
+                    "name": "final_answer",
+                    "arguments": '{"answer":"Four.","response_language":"English","outcome":"completed"}',
+                },
+            }
+        ]
+    }
+    responses = [work_batch, final_batch]
+    if protocol_retry:
+        responses.insert(
+            0,
+            tool_protocol_error_response(
+                ToolProtocolViolation(
+                    provider="zhipu",
+                    code="malformed_tool_arguments",
+                    message="Invalid provider tool protocol.",
+                )
+            ),
+        )
+    llm = ObservedLLM(responses)
+    tool = PermissiveCalculator()
+    context = ExecutionContext()
+    context.add_user_message("Calculate 2+2.")
+    tracer = TraceEventRecorder()
+    result = await ReActPattern(max_iterations=2).run(
+        context=context, tools=[tool], llm=llm, runtime=PatternRuntime(tracer=tracer)
+    )
+
+    assert result["success"] is True
+    assert tool.calls == [{"expression": 4}]
+    observations = [
+        event["data"]["tool_call_observation"]
+        for event in tracer.events
+        if "tool_call_observation" in event["data"]
+    ]
+    assert len(observations) == 2
+    work_observation = observations[0]
+    assert work_observation["finding_count"] == 1
+    assert work_observation["findings"] == [
+        {"call_index": 0, "reason": "schema_mismatch"}
+    ]
+    assert work_observation["offered_tool_count"] == len(
+        llm.calls[int(protocol_retry)]["tools"]
+    )
+    assert observations[1]["finding_count"] == 0

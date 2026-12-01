@@ -17,15 +17,27 @@ from xagent.core.agent import (
     PatternRuntime,
     ReActPattern,
 )
+from xagent.core.agent import execution_adapter as execution_adapter_module
+from xagent.core.agent.context.execution import TURN_CONTEXT_HEADER
 from xagent.core.agent.context.memory_retrieval import (
     MEMORY_RETRIEVAL_SCOPE_FINGERPRINT_METADATA_KEY,
 )
 from xagent.core.agent.execution_adapter import INTERRUPTED_USER_MESSAGE
-from xagent.core.agent.result import NO_OUTPUT_PLACEHOLDER
+from xagent.core.agent.result import COMPLETION_OUTCOMES, NO_OUTPUT_PLACEHOLDER
 from xagent.core.agent.runner import UserMessageInjectionOutcome
 from xagent.core.agent.service import AgentService
 from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.task_runtime import PREFERRED_INPUT_MODALITIES_METADATA_KEY
+from xagent.core.utils.timezones import weekday_name
+
+
+def _without_turn_context(content: object) -> str:
+    """The message text without the per-turn context appended to the request."""
+    return str(content).split(f"\n\n{TURN_CONTEXT_HEADER}", 1)[0]
+
+
+def _all_text(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(str(message.get("content") or "") for message in messages)
 
 
 class FakeLLM:
@@ -631,11 +643,8 @@ async def test_request_context_timezone_reaches_both_prompt_clocks() -> None:
     )
 
     assert result["success"] is True
-    system_prompt = next(
-        message["content"]
-        for message in llm.calls[0]["messages"]
-        if message["role"] == "system"
-    )
+    # Both the turn clock and the turn-start date use the request timezone.
+    system_prompt = _all_text(llm.calls[0]["messages"])
 
     # created_at is a dataclass default_factory, so it cannot be monkeypatched
     # from here. Reading the UTC stamp back out of the prompt pins the pair
@@ -649,15 +658,13 @@ async def test_request_context_timezone_reaches_both_prompt_clocks() -> None:
         .replace(tzinfo=timezone.utc)
         .astimezone(ZoneInfo("Australia/Melbourne"))
     )
+    local_date = f"{expected_local.date()} ({weekday_name(expected_local)})"
 
     assert (
-        f"Turn started at: {expected_local.strftime('%Y-%m-%d %H:%M:%S')} "
+        f"Turn started at: {local_date} {expected_local:%H:%M:%S} "
         f"(Australia/Melbourne, UTC+" in system_prompt
     )
-    assert (
-        f"Turn-start date (Australia/Melbourne): {expected_local.date().isoformat()}. "
-        in system_prompt
-    )
+    assert f"Turn-start date (Australia/Melbourne): {local_date}." in system_prompt
 
 
 @pytest.mark.asyncio
@@ -677,11 +684,7 @@ async def test_request_context_without_timezone_keeps_utc_clocks() -> None:
     result = await adapter.execute(task="Say done", task_id="utc-exec", context={})
 
     assert result["success"] is True
-    system_prompt = next(
-        message["content"]
-        for message in llm.calls[0]["messages"]
-        if message["role"] == "system"
-    )
+    system_prompt = _all_text(llm.calls[0]["messages"])
     assert "Turn-start date (UTC): " in system_prompt
     assert " UTC. Real time keeps advancing" in system_prompt
     assert "which is" not in system_prompt
@@ -980,7 +983,9 @@ async def test_execution_adapter_includes_persisted_conversation_history() -> No
     assert result["success"] is True
     messages = llm.calls[0]["messages"]
     assert [
-        message["content"] for message in messages if message["role"] == "user"
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
     ] == [
         "用 Python 生成随机整数",
         "生成一个返回给我",
@@ -1031,9 +1036,11 @@ async def test_execution_adapter_includes_persisted_execution_context_before_his
         and "Previous tool result: output/index_en.html exists." in message["content"]
         for message in messages
     )
-    assert [message["content"] for message in messages if message["role"] == "user"][
-        -2:
-    ] == ["写到文件", "继续修改文件"]
+    assert [
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
+    ][-2:] == ["写到文件", "继续修改文件"]
 
 
 @pytest.mark.asyncio
@@ -1062,7 +1069,9 @@ async def test_agent_service_passes_conversation_history_to_execution_adapter() 
     assert result["success"] is True
     messages = llm.calls[0]["messages"]
     assert [
-        message["content"] for message in messages if message["role"] == "user"
+        _without_turn_context(message["content"])
+        for message in messages
+        if message["role"] == "user"
     ] == [
         "用 Python 生成随机整数",
         "生成一个返回给我",
@@ -2002,6 +2011,33 @@ def test_execution_adapter_preserves_completion_outcome(reason: str) -> None:
     assert result["metadata"]["completion_outcome"] == "partial"
     assert result["termination_reason"] == reason
     assert result["metadata"]["termination_reason"] == reason
+
+
+def _normalized_outcome(rating: Any) -> Any:
+    adapter = AgentExecutionAdapter(
+        AgentExecutionConfig(name="test", pattern="react", llm=FakeLLM([]))
+    )
+    result = adapter._normalize_result(
+        result={"success": True, "output": "An answer.", "completion_outcome": rating},
+        execution_type="agent_react",
+        execution_id="rating-exec",
+    )
+    return result.get("completion_outcome")
+
+
+def test_completion_outcomes_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    samples = [*sorted(COMPLETION_OUTCOMES), "other", None]
+    passed = {rating for rating in samples if _normalized_outcome(rating) is not None}
+
+    assert passed == COMPLETION_OUTCOMES
+
+    # The gate reads the shared constant: a rating added to it is let through.
+    monkeypatch.setattr(
+        execution_adapter_module,
+        "COMPLETION_OUTCOMES",
+        COMPLETION_OUTCOMES | {"extra"},
+    )
+    assert _normalized_outcome("extra") == "extra"
 
 
 @pytest.mark.parametrize("reason", [None, "provider token=secret", [], {}])

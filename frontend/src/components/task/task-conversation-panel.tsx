@@ -1,9 +1,11 @@
 "use client"
 
+import type { ResultCardData } from "@/components/chat/connector/types"
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CheckCircle2, AlertCircle, FolderOpen, Loader2 } from "lucide-react"
 import dagre from "dagre"
 import { ChatInput, type ComposerAttachmentStatus } from "@/components/chat/ChatInput"
+import { QueuedMessageList } from "@/components/chat/queued-message-list"
 import { ChatMessage } from "@/components/chat/ChatMessage"
 import { VoiceConversation } from "@/components/chat/voice-conversation"
 import type { AgentExecutionSummary } from "@/components/chat/TraceEventRenderer"
@@ -32,11 +34,19 @@ import {
 import { getProcessGroupIndex, getUserTimelineAnchors } from "@/lib/task-timeline"
 import { resolveTraceProcessStatus } from "@/lib/trace-process-status"
 import { cn } from "@/lib/utils"
+import { useAgentAccentAttributes } from "@/lib/agent-accent"
+import type { AvatarPersona } from "@/lib/page-extension-contracts"
+import { useVoiceCallView } from "@/contexts/voice-call-store"
+import { VoiceOrb } from "@/components/chat/voice-call-ui"
 
 export type TaskConversationPanelMode = "page" | "embedded-preview"
 
 interface TaskConversationPanelProps {
   voiceConversationEnabled?: boolean
+  // Opens a voice call that runs outside this panel (the composer then works
+  // in its "provided" voice mode). It does not mount the signed-in call that
+  // `voiceConversationEnabled` controls.
+  onProvidedVoiceConversation?: () => void
   mode: TaskConversationPanelMode
   className?: string
   showTaskActions?: boolean
@@ -47,6 +57,10 @@ interface TaskConversationPanelProps {
   // each answer. Off for the embedded widget, where a visitor should see the
   // answer and a status line, not the run; share links keep it on.
   showProcessView?: boolean
+  // Starts the execution trace's steps folded, so the visitor opens one only on
+  // request. Only the initial state of a step changes; with `showProcessView`
+  // off there is no trace to fold.
+  collapseProcessSteps?: boolean
   hideFileUpload?: boolean
   hideConfig?: boolean
   compactInput?: boolean
@@ -73,6 +87,10 @@ interface TaskConversationPanelProps {
   // adds or removes one, and once a send has completed.
   onAttachmentFilesChange?: (files: File[]) => void
   onAgentExecutionClick?: (execution: AgentExecutionSummary) => void
+  // The agent this conversation is with, for a caller that presents it as a
+  // chat with that agent: its avatar stands beside the status line while it
+  // works, and its color (when its avatar has one) tints the conversation.
+  agent?: AvatarPersona
 }
 
 type CombinedItem = {
@@ -86,6 +104,7 @@ type CombinedItem = {
   traceEvents?: any[]
   interactions?: any[]
   interactionRequestId?: string
+  resultCard?: ResultCardData
   showEmptyStatus?: boolean
   processStatus?: string
   showInterruptedStatus?: boolean
@@ -285,6 +304,7 @@ export function TaskConversationPanel({
   showDagPreview = mode === "page",
   showTaskFiles = mode === "page",
   showProcessView = true,
+  collapseProcessSteps = false,
   hideFileUpload = false,
   hideConfig = mode === "embedded-preview",
   compactInput = false,
@@ -300,6 +320,8 @@ export function TaskConversationPanel({
   onAttachmentFilesChange,
   onAgentExecutionClick,
   voiceConversationEnabled = false,
+  onProvidedVoiceConversation,
+  agent,
 }: TaskConversationPanelProps) {
   const {
     state,
@@ -322,7 +344,13 @@ export function TaskConversationPanel({
     isSessionInteractionLocked,
     connectionNotice,
     isConnected,
+    messageQueue,
+    newTurnDelivery,
+    sendNowDelivery,
+    sessionConversationState,
+    sessionConversationAttachment,
   } = useApp()
+  const accentAttributes = useAgentAccentAttributes(agent)
   const fileAccess = useFileAccess()
   const { t, locale } = useI18n()
   const [files, setFiles] = useState<File[]>([])
@@ -333,6 +361,10 @@ export function TaskConversationPanel({
   const [isDragging, setIsDragging] = useState(false)
   const [isCancellingAutoResume, setIsCancellingAutoResume] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  // The orb belongs to this composer only when it can run a call itself.
+  const voiceCall = useVoiceCallView()
+  const voiceOrbCall = voiceCall && voiceConversationEnabled && taskControlsEnabled && !compactInput ? voiceCall : null
+  const voiceOrbShown = voiceOrbCall !== null
   const containerRef = useRef<HTMLDivElement>(null)
   const userMessageContextBadges = useMemo(() => {
     const hasBoundLocalBrowser = (
@@ -401,7 +433,18 @@ export function TaskConversationPanel({
 
   const handleSend = async (message: string, config?: any, filesToSend?: File[]) => {
     const outboundFiles = filesBlocked ? [] : (filesToSend || selectedFiles)
-    await (onSend ?? sendMessage)(message, config, outboundFiles)
+    if (messageQueue) {
+      // A message held for the turn in progress carries no files and leaves
+      // the selection alone.
+      const outcome = await messageQueue.submit(
+        message,
+        { hasFiles: outboundFiles.length > 0, clientMessageId: config?.clientMessageId },
+        () => (onSend ?? sendMessage)(message, config, outboundFiles),
+      )
+      if (outcome === "queued") return
+    } else {
+      await (onSend ?? sendMessage)(message, config, outboundFiles)
+    }
     // Only the files this send carried leave the selection: files added while
     // it was in flight, and in session mode files kept hidden while uploads
     // are not offered, stay.
@@ -430,6 +473,7 @@ export function TaskConversationPanel({
           ),
           interactions: message.interactions,
           interactionRequestId: message.interactionRequestId,
+          resultCard: message.resultCard,
           isSystemNotice: message.isSystemNotice,
         }
       })
@@ -688,7 +732,7 @@ export function TaskConversationPanel({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView?.({ behavior: "smooth" })
-  }, [state.messages, state.steps])
+  }, [state.messages, state.steps, voiceOrbShown])
 
   useEffect(() => {
     if (isFilePreviewOpen) {
@@ -977,6 +1021,7 @@ export function TaskConversationPanel({
   return (
     <div
       ref={containerRef}
+      {...accentAttributes}
       className={cn(
         "h-full bg-background relative transition-all flex overflow-hidden",
         anyPreviewOpen ? "flex-row items-stretch" : "flex-col",
@@ -1067,6 +1112,7 @@ export function TaskConversationPanel({
                         rawContent={item.rawContent}
                         traceEvents={item.traceEvents as any || []}
                         showProcessView={showProcessView}
+                        collapseProcessSteps={collapseProcessSteps}
                         showInterruptedStatus={item.showInterruptedStatus}
                         processStatus={item.status === "interrupted" ? "interrupted" : item.processStatus}
                         taskStatus={
@@ -1079,6 +1125,7 @@ export function TaskConversationPanel({
                         timestamp={item.timestamp}
                         interactions={item.interactions}
                         interactionRequestId={item.interactionRequestId}
+                        resultCard={item.resultCard}
                         interactionsActive={item.id === activeWaitingMessageId}
                         showEmptyStatus={item.showEmptyStatus}
                         contextBadges={item.role === "user" ? userMessageContextBadges : undefined}
@@ -1095,6 +1142,7 @@ export function TaskConversationPanel({
                           failureReferenceItemIds.has(item.id) ? state.taskId : undefined
                         }
                         connectionNotice={connectionNotice}
+                        agent={agent}
                       />
                     )
                   })}
@@ -1105,6 +1153,7 @@ export function TaskConversationPanel({
                       content={state.currentTask?.status === "waiting_for_user" ? waitingPrompt : null}
                       traceEvents={currentTurnTraceEvents as any || []}
                       showProcessView={showProcessView}
+                      collapseProcessSteps={collapseProcessSteps}
                       isVirtual
                       processStatus={isLatestTurnVisitorStopped ? "interrupted" : state.currentTask?.status}
                       taskStatus={state.currentTask?.status}
@@ -1122,6 +1171,7 @@ export function TaskConversationPanel({
                           : undefined
                       }
                       connectionNotice={connectionNotice}
+                      agent={agent}
                     />
                   )}
                 </>
@@ -1135,12 +1185,14 @@ export function TaskConversationPanel({
                   {t(`taskCompletion.${state.currentTask.completionOutcome}`)}
                 </div>
               )}
+              {/* Room for the floating orb so the last message stays readable. */}
+              {voiceOrbShown && <div className="h-28" aria-hidden="true" />}
               <div ref={messagesEndRef} />
             </div>
           </main>
         </div>
 
-        <div className={cn("flex-shrink-0 z-10 glass", mode === "page" ? "pb-2 sm:pb-6" : "border-t bg-card/30 p-4")}>
+        <div className={cn("relative flex-shrink-0 z-10 glass", mode === "page" ? "pb-2 sm:pb-6" : "border-t bg-card/30 p-4")}>
           <div className={cn("mx-auto px-4", mode === "page" ? "container max-w-4xl" : "max-w-3xl px-0")}>
             {showTaskActions && (
               <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2 sm:mb-4 sm:gap-3">
@@ -1193,6 +1245,25 @@ export function TaskConversationPanel({
                 }}
               />
             )}
+            {/* Floats over the message area above the actions row, so it takes
+                no space and pushes nothing up. */}
+            {voiceOrbCall && (
+              <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2">
+                <VoiceOrb call={voiceOrbCall} className="h-[88px] w-[88px]" />
+              </div>
+            )}
+            {messageQueue && (
+              <QueuedMessageList
+                queue={messageQueue}
+                canContinue={newTurnDelivery === "supported" && sessionConversationState === "bound"}
+                canSendNow={
+                  newTurnDelivery === "supported"
+                  && sendNowDelivery === "supported"
+                  && sessionConversationState === "bound"
+                  && sessionConversationAttachment !== "pending"
+                }
+              />
+            )}
             <ChatInput
               onSend={handleSend}
               currentInteractionRequestId={
@@ -1231,7 +1302,9 @@ export function TaskConversationPanel({
               onRetryAttachment={onRetryAttachment}
               attachmentsBusy={attachmentsBusy}
               voiceInputEnabled={voiceInputEnabled}
-              onVoiceConversation={voiceConversationEnabled && taskControlsEnabled ? () => setVoiceOpen(true) : undefined}
+              onVoiceConversation={onProvidedVoiceConversation
+                ?? (voiceConversationEnabled && taskControlsEnabled ? () => setVoiceOpen(true) : undefined)}
+              voiceConversationSource={onProvidedVoiceConversation ? "provided" : "account"}
               voiceConversationDisabled={!isConnected || isConversationResetPending || isSessionInteractionLocked}
               hideFileUpload={hideFileUpload || filesBlocked}
               compact={compactInput}

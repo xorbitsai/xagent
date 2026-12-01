@@ -33,6 +33,7 @@ class Adapter:
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("XAGENT_APP_BASE_URL", OLD)
     monkeypatch.setenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", "true")
+    monkeypatch.delenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", raising=False)
     monkeypatch.setenv(
         "XAGENT_PUBLIC_ENTRIES_JSON",
         json.dumps(
@@ -260,3 +261,182 @@ def test_old_frontend_keeps_legacy_response(setup, monkeypatch, enabled, version
     data = json.loads(response.body)
     assert "launch_mode" not in data
     assert data["authorization_url"].startswith("/api/auth/sample/login?ticket=")
+
+
+def test_handoff_ticket_follows_the_browser_idle_policy(setup, monkeypatch):
+    """A ticket is bound to its browser login and dies with it (#3771)."""
+    from datetime import datetime, timedelta, timezone
+
+    from xagent.web import browser_idle
+    from xagent.web.models.browser_session import BrowserSession
+
+    client, db, _, app = setup
+    user = db.query(User).one()
+    sid = browser_idle.new_browser_session_id()
+    browser_idle.add_browser_session(db, int(user.id), sid)
+    db.commit()
+    browser_idle.remember_request_session(user, sid)
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"host", b"tobybot.ai")],
+            "app": app,
+        }
+    )
+    launch = issue_handoff(
+        req,
+        user,
+        kind="builtin",
+        resource={"provider": "sample", "options": {"redirect": NEW}},
+    )
+    monkeypatch.setenv("XAGENT_BROWSER_IDLE_TIMEOUT_ENABLED", "true")
+    assert client.get(launch["authorization_url"]).status_code == 200
+
+    db.get(BrowserSession, sid).last_activity_at = datetime.now(
+        timezone.utc
+    ) - timedelta(minutes=31)
+    db.commit()
+    assert client.get(launch["authorization_url"]).status_code == 401
+
+
+def _regional_start(app, db, host: str):
+    user = db.query(User).filter_by(username="handoff").one()
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [
+                (b"host", host.encode()),
+                (b"x-xagent-oauth-launch-version", b"2"),
+            ],
+            "app": app,
+        }
+    )
+    response = auth.start_oauth_authorization(
+        "sample", req, auth.OAuthLaunchRequest(), db, user
+    )
+    return json.loads(response.body)
+
+
+def _register_callback(db, origin: str) -> None:
+    db.query(OAuthProvider).filter_by(provider_name="sample").one().redirect_uri = (
+        origin + "/api/auth/sample/callback"
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize("alias_flag", [False, True])
+def test_legacy_callback_keeps_the_default_entry(setup, monkeypatch, alias_flag):
+    _, db, _, app = setup
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", str(alias_flag).lower())
+    data = _regional_start(app, db, "tobybot.ai")
+    assert data["authorization_url"].startswith(OLD + "/api/oauth/launch/au?ticket=")
+    assert data["callback_origin"] == OLD
+
+
+def test_alias_callback_without_flag_is_unchanged(setup, monkeypatch):
+    _, db, _, app = setup
+    _register_callback(db, NEW)
+    monkeypatch.setenv("XAGENT_OAUTH_CALLBACK_ORIGIN_MAP", json.dumps({NEW: OLD}))
+    data = _regional_start(app, db, "tobybot.ai")
+    assert data["authorization_url"].startswith(OLD + "/api/oauth/launch/au?ticket=")
+    assert data["callback_origin"] == OLD
+    assert data["provider_callback_origin"] == NEW
+
+
+def test_alias_callback_runs_the_flow_on_the_alias_entry(setup, monkeypatch):
+    _, db, _, app = setup
+    _register_callback(db, NEW)
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    # The historical map would send completion to the legacy entry; an alias
+    # flow completes on the alias itself.
+    monkeypatch.setenv("XAGENT_OAUTH_CALLBACK_ORIGIN_MAP", json.dumps({NEW: OLD}))
+    data = _regional_start(app, db, "cloud.xagent.co")
+    assert data["authorization_url"].startswith(NEW + "/api/oauth/launch/au?ticket=")
+    assert data["callback_origin"] == NEW
+    assert data["provider_callback_origin"] == NEW
+    claims = auth.verify_token(
+        parse_qs(urlsplit(data["authorization_url"]).query)["ticket"][0]
+    )
+    assert claims["target_origin"] == NEW
+    assert claims["return_origin"] == OLD
+
+    # The ticket is bound to the alias entry: the legacy entry refuses it.
+    legacy = TestClient(app, base_url=OLD)
+    url = data["authorization_url"].replace(NEW, OLD)
+    assert legacy.get(url, follow_redirects=False).status_code == 401
+
+    alias = TestClient(app, base_url=NEW)
+    page = alias.get(data["authorization_url"], follow_redirects=False)
+    assert page.status_code == 200
+    response = alias.get(_confirmed_url(data, page), follow_redirects=False)
+    assert response.status_code == 303
+    assert "scoped-builtin" in response.headers["set-cookie"]
+
+
+def test_alias_ticket_refused_once_callback_moves_back(setup, monkeypatch):
+    _, db, _, app = setup
+    _register_callback(db, NEW)
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    data = _regional_start(app, db, "tobybot.ai")
+    _register_callback(db, OLD)
+    alias = TestClient(app, base_url=NEW)
+    assert (
+        alias.get(data["authorization_url"], follow_redirects=False).status_code == 401
+    )
+
+
+def test_default_ticket_still_redeems_with_alias_flag(setup, monkeypatch):
+    client, _, launch, app = setup
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    alias = TestClient(app, base_url=NEW)
+    url = launch["authorization_url"].replace(OLD, NEW)
+    assert alias.get(url, follow_redirects=False).status_code == 401
+    page = client.get(launch["authorization_url"], follow_redirects=False)
+    response = client.get(_confirmed_url(launch, page), follow_redirects=False)
+    assert response.status_code == 303
+
+
+@pytest.mark.parametrize("alias_flag,kind", [(False, "builtin"), (True, "mcp")])
+def test_issue_refuses_an_alias_entry_it_cannot_serve(
+    setup, monkeypatch, alias_flag, kind
+):
+    from fastapi import HTTPException
+
+    _, db, _, app = setup
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", str(alias_flag).lower())
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"host", b"tobybot.ai")],
+            "app": app,
+        }
+    )
+    with pytest.raises(HTTPException) as refused:
+        issue_handoff(
+            req,
+            db.query(User).one(),
+            kind=kind,
+            resource={},
+            authorization_entry_origin=NEW,
+        )
+    assert refused.value.status_code == 503
+
+
+def test_alias_entry_origin_helper(setup, monkeypatch):
+    from xagent.web.oauth_handoff import oauth_alias_entry_origin
+
+    callback = NEW + "/api/auth/linkedin/callback"
+    assert oauth_alias_entry_origin(callback) is None
+    monkeypatch.setenv("XAGENT_OAUTH_ALIAS_ENTRY_ENABLED", "true")
+    assert oauth_alias_entry_origin(callback) == NEW
+    assert oauth_alias_entry_origin("https://TOBYBOT.ai:443/x") == NEW
+    assert oauth_alias_entry_origin(OLD + "/api/auth/zoom/callback") is None
+    assert oauth_alias_entry_origin("https://evil.test/api/auth/x/callback") is None
+    assert oauth_alias_entry_origin("not a url") is None

@@ -18,8 +18,11 @@ its own adapter):
   - response shapes / error envelopes
     (``{"detail": ...}`` for ``/api/*`` vs ``{"error": {"code", "message"}}``
     for ``/v1/*``)
-  - live broadcast events (WS sends ``task_started`` / ``task_completed``;
-    SDK doesn't)
+
+Live broadcast events go through ``task_events.publish_task_event`` to
+whatever sink the host registered. This module publishes some of them
+itself, among them ``task_started`` from ``_schedule_bg`` when the caller
+passes both the lease and the claimed state version.
 
 Background context — why we replaced the older ``task_execution.py``
 helper with this orchestrator:
@@ -63,6 +66,7 @@ from ...config import (
 from ...core.agent.context.execution import CLOCK_TIMEZONE_METADATA_KEY
 from ...core.agent.interruption import InterruptionReason
 from ...core.execution_scope import resolve_execution_scope
+from ...core.runtime_performance import increment_counter
 from ...core.tools.adapters.vibe.config import RequiredMCPUnavailableError
 from ...core.tools.adapters.vibe.connector_runtime import ConnectorRuntimeError
 from ..models.task import Task, TaskStatus
@@ -109,7 +113,9 @@ from .mcp_runtime import (
     MCPBuiltinOAuthActorPolicy,
     MCPBuiltinOAuthActorPolicyRequiredError,
 )
+from .message_metadata import is_display_none_metadata
 from .release_hold import release_hold
+from .sdk_task_cancel import sdk_cancel_result_fact, sdk_cancel_settlement_text
 from .task_auto_recovery import (
     InterruptionDecision,
     InterruptionOutcome,
@@ -158,7 +164,13 @@ from .task_runtime import (
 )
 from .task_settlement_report import RecordedInterruption, SettlementReport
 from .task_setup_snapshot import load_task_setup_snapshot_sync
-from .turn_settlement import TurnFacts, report_turn_settled, settled_outcome
+from .turn_settlement import (
+    TurnFacts,
+    TurnUsage,
+    bind_settlement_turn,
+    report_turn_settled,
+    settled_outcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +236,11 @@ class TaskTurnPayload:
     # event for this user turn. Historical replay uses it to merge persisted
     # transcript rows with trace rows without collapsing repeated text.
     turn_id: str = field(default_factory=lambda: str(uuid4()))
+    # Server-set metadata for the user message (``display``, ``kind``,
+    # ``interaction_id``): persisted with the transcript row and echoed on the
+    # user-message event. ``display: "none"`` is a display flag; the model still sees
+    # the message.
+    message_metadata: Optional[Dict[str, Any]] = None
 
     @property
     def for_agent(self) -> str:
@@ -788,6 +805,7 @@ async def _schedule_committed_turn(
             context=context,
             before_message_id=claimed.before_message_id,
             mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
+            claimed_state_version=claimed.state_version,
         )
     except BaseException as schedule_error:
         # Schedule failed after the claim committed -> force FAILED so the row
@@ -910,7 +928,7 @@ def _reconcile_finalized_turn_delivery(
     settlement_error: str | None,
     execution_started: bool,
 ) -> None:
-    """Close a terminally settled turn's delivery row (xorbitsai/xagent-saas#332).
+    """Close a terminally settled turn's delivery row.
 
     A user-message delivery row is written ``pending`` with the turn claim and
     projected to ``dispatched`` right after scheduling. That projection is
@@ -945,9 +963,10 @@ def _reconcile_finalized_turn_delivery(
     - ``settlement_error is None`` → ``completed``: the run returned without
       raising. Note this does not certify success — ``execute_task_background``
       may set ``task.status = FAILED`` internally and return normally, leaving
-      ``settlement_error`` unset — but both ``completed`` and ``dispatched``
-      read identically downstream ("delivered, do not retry"), so the
-      distinction has no client-visible effect.
+      ``settlement_error`` unset. Downstream, both ``completed`` and
+      ``dispatched`` mean "delivered, do not retry". Here ``completed`` means
+      only that the run returned without raising; the live input admission
+      marks its row ``completed`` once the injection was applied.
     - error and ``execution_started`` → ``dispatched``: the run may have
       consumed the message (and produced side effects) before failing, so the
       one certain fact is "no longer in flight". A retry invitation here would
@@ -960,11 +979,13 @@ def _reconcile_finalized_turn_delivery(
       ``execute_task_background`` was never invoked (setup failed, or the run
       was cancelled first), so the message was provably never consumed and a
       fresh-id retry is safe. The accepted cost is that the ``failed`` row
-      remains visible in the transcript (no history-loading path filters on
-      ``delivery_status``), so a fresh-id resend can show the user's message
-      twice — a pre-existing property of every ``failed`` writer, tracked in
-      xorbitsai/xagent-saas#417, and strictly better than wedging the client
-      on a ``pending`` row forever.
+      stays in the chat history the user sees: no history replay path filters
+      on ``delivery_status``, so after a fresh-id resend the user sees the
+      message twice, as with every other ``failed`` writer. The model sees it
+      once: the storage-version-1 transcript loader skips ``failed`` user rows,
+      and the event-backed context only includes inputs that a run applied.
+      That is strictly better than wedging the client on a ``pending`` row
+      forever.
 
     The transition is monotonic — it never regresses — but only ``completed``
     and ``failed`` are terminal: ``dispatched`` still has an outgoing edge to
@@ -1067,6 +1088,7 @@ def _persist_accepted_turn_no_commit(
         attachments=payload.attachments,
         turn_id=payload.turn_id,
         delivery_status=DELIVERY_PENDING,
+        message_metadata=payload.message_metadata,
     )
     if persisted_message is not None:
         db.flush()
@@ -1177,6 +1199,11 @@ def _accept_existing_event_input_sync(
                 "attachments": None,
                 "interactions": None,
                 "turn_id": payload.turn_id,
+                **(
+                    {"message_metadata": payload.message_metadata}
+                    if payload.message_metadata
+                    else {}
+                ),
             },
         )
         db.commit()
@@ -1338,7 +1365,6 @@ def _accept_turn_no_commit(
     else:
         values = {
             Task.status: TaskStatus.RUNNING,
-            Task.input: payload.transcript_message,
             Task.output: None,
             Task.completion_outcome: None,
             Task.error_message: None,
@@ -1348,6 +1374,9 @@ def _accept_turn_no_commit(
             Task.state_version: func.coalesce(Task.state_version, 0) + 1,
             Task.control_state: TaskControlState.RUNNING.value,
         }
+        if not is_display_none_metadata(payload.message_metadata):
+            # A not-displayed message must not replace the task's last visible input.
+            values[Task.input] = payload.transcript_message
         coordinator = current_task_coordinator(task_id)
         predicates = []
         if coordinator is not None:
@@ -1546,6 +1575,7 @@ def _claim_turn_no_commit(
             kind=kind.value,
             message=payload.transcript_message,
             execution_message=payload.execution_message,
+            message_metadata=payload.message_metadata,
             file_ids=list(payload.file_ids),
             before_message_id=accepted.before_message_id,
             timezone=clock_timezone,
@@ -2042,6 +2072,7 @@ def settle_task_lease_isolated(
     classify_unknown_tool_effect: bool = False,
     interruption: InterruptionReason | None = None,
     report: SettlementReport | None = None,
+    run_usage: TurnUsage | None = None,
 ) -> bool:
     """Settle exactly one run/runner lease in one worker-owned Session.
 
@@ -2083,6 +2114,10 @@ def settle_task_lease_isolated(
     is recorded in ``task_auto_recovery``. ``report``, when supplied,
     also receives the recorded reason of a committed pause.
 
+    ``run_usage`` is the usage of the run being settled; when given, the
+    failure row written for it stores that usage in its ``message_metadata``.
+    Callers settling a run they do not hold the usage of leave it ``None``.
+
     ``turn_id`` is the accepted current turn whose client-safe failure
     projection is written. It is never inferred from the task's original
     configuration because a later turn may own this settlement.
@@ -2106,6 +2141,7 @@ def settle_task_lease_isolated(
             classify_unknown_tool_effect=classify_unknown_tool_effect,
             interruption=interruption,
             report=report,
+            run_usage=run_usage,
             attempt=attempt,
         ),
         site="settlement",
@@ -2124,6 +2160,7 @@ def _settle_task_lease_attempt(
     classify_unknown_tool_effect: bool,
     interruption: InterruptionReason | None,
     report: SettlementReport | None,
+    run_usage: TurnUsage | None = None,
     attempt: CommitAttempt | None = None,
 ) -> bool:
     """One transaction of ``settle_task_lease_isolated``.
@@ -2133,7 +2170,10 @@ def _settle_task_lease_attempt(
     for the retry driver.
     """
     from ..models.database import get_session_local
-    from .chat_history_service import persist_assistant_message_no_commit
+    from .chat_history_service import (
+        persist_assistant_message_no_commit,
+        run_usage_message_metadata,
+    )
     from .task_execution_controller import task_control_snapshot
     from .workforce_runtime import sync_workforce_run_status
 
@@ -2243,13 +2283,14 @@ def _settle_task_lease_attempt(
                             content=client_error_message,
                             message_type=client_message_type,
                             turn_id=history_turn_id,
+                            message_metadata=run_usage_message_metadata(run_usage),
                         )
                     from .task_execution_event_writer import stage_result_fact_no_commit
 
                     witness = stage_result_fact_no_commit(
                         settle_db,
                         task,
-                        {"error": error_message},
+                        sdk_cancel_result_fact(error_message),
                         turn_id=history_turn_id,
                     )
                     if attempt is not None:
@@ -2591,6 +2632,7 @@ def _schedule_bg(
     before_message_id: Optional[int] = None,
     mcp_runtime_authorization_policy: MCPBuiltinOAuthActorPolicy | None = None,
     channel_command: ClaimedTaskCommand | None = None,
+    claimed_state_version: int | None = None,
 ) -> "asyncio.Task[None]":
     """Lease-aware bg scheduler.
 
@@ -2619,6 +2661,12 @@ def _schedule_bg(
         lease lifecycle. A SQLAlchemy pool checkout timeout is the deliberate
         exception: heartbeat stops, the exact lease remains intact, and TTL
         recovery reconciles it without an immediate second checkout.
+
+    When the caller supplies both ``task_lease`` and ``claimed_state_version``
+    (the state version committed with the claim), the run announces itself with
+    a ``task_started`` frame before its first trace event, so clients learn the
+    new run id before any of its events arrive. Callers that omit either one
+    publish nothing.
 
     Takes primitives only (``task_id`` / ``task_owner_user_id`` /
     ``task_source``); the
@@ -2733,6 +2781,33 @@ def _schedule_bg(
                             user_id=task_owner_user_id,
                             turn_id=payload.turn_id,
                         )
+                    if task_lease is not None and claimed_state_version is not None:
+                        # Announce the run before any of its trace events so
+                        # clients that filter by run id learn the new id first.
+                        # The frame carries its own state tuple; a failed
+                        # publish must not fail the run.
+                        try:
+                            from .task_events import publish_task_event
+
+                            await publish_task_event(
+                                {
+                                    "type": "task_started",
+                                    "task_id": task_id,
+                                    "run_id": lease.run_id,
+                                    "state_version": claimed_state_version,
+                                    "control_state": "running",
+                                    "status": "running",
+                                    "timestamp": datetime.now(timezone.utc).timestamp(),
+                                },
+                                task_id,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "task_started publish failed for task %s",
+                                task_id,
+                                exc_info=True,
+                            )
+                            increment_counter("xagent.task.started_publish.failed")
                     # Snapshot and scope resolution each own a short Session in a
                     # worker. Drain either worker if cancellation arrives so final
                     # settlement never races an abandoned pool checkout.
@@ -2764,7 +2839,9 @@ def _schedule_bg(
                         lambda: resolve_execution_scope(task_id)
                     )
                     execution_context = _execution_context_with_turn_id(
-                        context, payload.turn_id, files=payload.attachments
+                        context,
+                        payload.turn_id,
+                        files=payload.attachments,
                     )
                     # The agent's uploaded-file registration and the
                     # user_message trace read only ``file_info``. A shared
@@ -2809,35 +2886,40 @@ def _schedule_bg(
                     # binds fails the turn before the run is invoked.
                     nonlocal execution_started
                     execution_started = True
-                    if channel_command is not None:
-                        from .shared_channel_execution import execute_channel_background
+                    # While this run executes, live input is told the turn
+                    # this run's settlement reports.
+                    with bind_settlement_turn(task_id, lease.run_id, payload.turn_id):
+                        if channel_command is not None:
+                            from .shared_channel_execution import (
+                                execute_channel_background,
+                            )
 
-                        await execute_channel_background(
-                            command=channel_command,
-                            lease=lease,
-                            heartbeat_task=hb_task,
-                            snapshot=snapshot,
-                            payload=payload,
-                            turn_facts=facts,
-                        )
-                    else:
-                        await execute_task_background(
-                            task_id=task_id,
-                            user_message=payload.transcript_message,
-                            context=execution_context,
-                            agent_manager=_get_agent_manager(),
-                            task_owner_user_id=task_owner_user_id,
-                            before_message_id=before_message_id,
-                            llm_user_message=payload.execution_message,
-                            task_setup_snapshot=snapshot,
-                            expected_run_id=lease.run_id,
-                            task_lease=lease,
-                            resolved_execution_scope=scope,
-                            mcp_runtime_authorization_policy=(
-                                mcp_runtime_authorization_policy
-                            ),
-                            turn_facts=facts,
-                        )
+                            await execute_channel_background(
+                                command=channel_command,
+                                lease=lease,
+                                heartbeat_task=hb_task,
+                                snapshot=snapshot,
+                                payload=payload,
+                                turn_facts=facts,
+                            )
+                        else:
+                            await execute_task_background(
+                                task_id=task_id,
+                                user_message=payload.transcript_message,
+                                context=execution_context,
+                                agent_manager=_get_agent_manager(),
+                                task_owner_user_id=task_owner_user_id,
+                                before_message_id=before_message_id,
+                                llm_user_message=payload.execution_message,
+                                task_setup_snapshot=snapshot,
+                                expected_run_id=lease.run_id,
+                                task_lease=lease,
+                                resolved_execution_scope=scope,
+                                mcp_runtime_authorization_policy=(
+                                    mcp_runtime_authorization_policy
+                                ),
+                                turn_facts=facts,
+                            )
 
                 await run_while_task_lease_owned(
                     execute_owned_run(),
@@ -2861,7 +2943,19 @@ def _schedule_bg(
                     client_history_error_message = settlement_error
                     client_history_message_type = CLIENT_SAFE_FAILURE_MESSAGE_TYPE
                 else:
-                    settlement_error = "task execution cancelled"
+                    # An SDK run stopped by an explicit cancel settles with
+                    # the text its cancel command recognizes as its outcome.
+                    settlement_error = (
+                        sdk_cancel_settlement_text(
+                            task_source,
+                            explicit_cancel=(
+                                background_task_manager.cancel_was_requested(
+                                    asyncio.current_task()
+                                )
+                            ),
+                        )
+                        or "task execution cancelled"
+                    )
                 shutdown_handoff_candidate = (
                     get_shutdown_handoff_enabled()
                     and not background_task_manager.cancel_was_requested(
@@ -3089,6 +3183,7 @@ def _schedule_bg(
                                 ),
                                 interruption=settlement_interruption,
                                 report=report,
+                                run_usage=facts.usage,
                             )
                         )
                     )

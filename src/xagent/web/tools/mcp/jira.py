@@ -3,7 +3,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable, NamedTuple
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
@@ -101,6 +101,25 @@ def _clean_text_error(value: str, field_name: str, *, hint: str = "") -> str | N
         require_clean_text(value, field_name)
     except ValueError as exc:
         return _error(f"{exc}{hint}")
+    return None
+
+
+def _labels_error(labels: list[str], field_name: str) -> str | None:
+    """Return an _error(...) payload if any label is empty or contains
+    whitespace, else None -- callers do `if (err := _labels_error(...)):
+    return err`, like _clean_text_error.
+
+    Jira labels are single words: the API rejects a label with a space
+    (HTTP 400), so it is refused locally with a message that tells the
+    agent how to fix the value rather than surfacing Jira's opaque one.
+    """
+    for label in labels:
+        if not label or any(ch.isspace() for ch in label):
+            return _error(
+                f"{field_name} entries cannot be empty or contain whitespace "
+                f"(Jira labels are single words -- use '-' or '_' instead of "
+                f"spaces), got {label!r}"
+            )
     return None
 
 
@@ -490,6 +509,106 @@ def jira_list_projects(
         return _error(safe_message)
 
 
+def _summarize_field(field: dict[str, Any]) -> dict[str, Any]:
+    """Slim one entry of Jira's field table down to what a caller needs to
+    name the field: its id, its human name, whether it is a custom field,
+    its schema type, the names JQL can use for it, and whether it is
+    searchable at all.
+
+    clause_names matters as much as id: JQL does not accept
+    "customfield_10050" as a field name, only the cf[10050] form or the
+    quoted display name, both of which Jira lists in clauseNames -- so a
+    field summary without it would tell a caller what to store values in
+    but not how to query by them.
+    """
+    schema = _as_dict(field.get("schema"))
+    clause_names = field.get("clauseNames")
+    searchable = field.get("searchable")
+    return {
+        "id": field.get("id"),
+        "name": field.get("name"),
+        "custom": bool(field.get("custom")),
+        "type": schema.get("type"),
+        "clause_names": clause_names if isinstance(clause_names, list) else [],
+        "searchable": searchable if isinstance(searchable, bool) else None,
+    }
+
+
+@mcp.tool()
+def jira_list_fields(query: str = "", cloud_id: str = "") -> str:
+    """
+    List the fields this connection can see on a Jira site -- its system
+    fields and its custom fields (customfield_*), each with an id, a name,
+    whether it is custom, its schema type, the names JQL can use for it
+    (clause_names) and whether it is searchable. Use a field's id (e.g.
+    "customfield_10050") or its name as jira_get_issue's /
+    jira_search_issues' extra_fields to get that field's value back; use
+    clause_names to filter by a custom field in JQL, e.g.
+    'cf[10050] = 139325' or '"Freshdesk ticket" ~ "139325"' (use ~ for text
+    fields, and = or a comparison operator for number, option and date
+    fields). clause_names gives each name as Jira spells it, so a name
+    with spaces or special characters has to be written in double quotes
+    to use it in JQL, e.g. '"Freshdesk ticket" ~ "139325"'. A field whose
+    searchable is false cannot be used to filter in JQL. Reading one
+    issue's custom fields does not require this tool first:
+    jira_get_issue already lists the custom fields that issue has values
+    for, with their names. Call this to find a field's id and the JQL
+    spelling (clause_names) to filter by.
+    query: optional substring, matched case-insensitively against a
+    field's name and id, to narrow a long list.
+    cloud_id: optional site id from jira_list_accessible_sites; omit when
+    the account has only one accessible site.
+    """
+    try:
+        max_output_length = get_tool_max_output_length()
+        result = _request("GET", cloud_id, "/rest/api/2/field")
+        if not isinstance(result, list):
+            return _error("Unexpected response format from Jira fields API")
+        fields = [
+            _summarize_field(field) for field in result if isinstance(field, dict)
+        ]
+        needle = query.strip().casefold()
+        if needle:
+            fields = [
+                field
+                for field in fields
+                if needle in str(field.get("name") or "").casefold()
+                or needle in str(field.get("id") or "").casefold()
+            ]
+
+        def response_for(count: int) -> str:
+            payload: dict[str, Any] = {
+                "total_count": len(fields),
+                "truncated": count < len(fields),
+            }
+            if count < len(fields):
+                payload["note"] = (
+                    f"Only {count} of {len(fields)} fields fit the output "
+                    "limit; pass query to narrow the list."
+                )
+            payload["fields"] = fields[:count]
+            return _success(**payload)
+
+        # A site can have hundreds of fields (every installed app adds
+        # more), so like jira_list_projects' raw page this halves the list
+        # until it fits rather than returning a response the output filter
+        # would cut mid-JSON.
+        count = len(fields)
+        response = response_for(count)
+        while len(response) > max_output_length and count > 0:
+            count //= 2
+            response = response_for(count)
+        if len(response) > max_output_length:
+            return _error(
+                "The Jira field list exceeds the tool output limit even when empty"
+            )
+        return response
+    except Exception as e:
+        safe_message = _safe_text(e)
+        logger.error(f"Error listing Jira fields: {safe_message}")
+        return _error(safe_message)
+
+
 def _as_dict(value: Any) -> dict[str, Any]:
     """Return value if it's a dict, else {}.
 
@@ -602,6 +721,197 @@ _SEARCH_ISSUE_FIELDS = (
     "updated,created,resolution,labels,parent"
 )
 
+#: The same default projection as a set of field ids, for
+#: jira_search_issues' extra_fields dedup -- a caller naming one of these
+#: must not fetch or project it a second time, for the same reasons
+#: _GET_ISSUE_FIELD_NAMES exists below for jira_get_issue.
+_SEARCH_ISSUE_FIELD_NAMES = frozenset(_SEARCH_ISSUE_FIELDS.split(","))
+
+#: Per-field cap on a search page's extra_field_values. A page can hold
+#: MAX_LIMIT (100) issues, so the cap jira_get_issue applies to its single
+#: issue (_ISSUE_DESCRIPTION_MAX_CHARS) would let one requested field's
+#: values alone run to megabytes across a page. A value still too large
+#: for this is bounded further by the page-size fallback in
+#: jira_search_issues.
+_SEARCH_EXTRA_FIELD_MAX_CHARS = 1_000
+
+
+def _cf_field_id(token: str) -> str | None:
+    """The field id a token already spells, or None when it can only be a
+    field name that the site's field table has to map.
+
+    Two spellings name a field id directly: "customfield_10050" itself,
+    and JQL's "cf[10050]" form for the same field.
+    """
+    if token.lower().startswith("customfield_"):
+        return token
+    if token[:3].lower() == "cf[" and token.endswith("]"):
+        number = token[3:-1]
+        if number.isascii() and number.isdigit():
+            return f"customfield_{number}"
+    return None
+
+
+def _field_table_matches(
+    table: list[dict[str, Any]], token: str
+) -> list[dict[str, Any]]:
+    """The field-table entries a token names: an id match first, then a
+    name match.
+
+    Both are case-insensitive -- a caller writing "fixversions" names
+    Jira's "fixVersions" id the same way "Summary" names "summary" -- and
+    the matched entry itself is returned, so the id a caller ends up
+    requesting is always the field table's own spelling.
+    """
+    folded = token.casefold()
+    by_id = [
+        field
+        for field in table
+        if isinstance(field.get("id"), str) and field["id"].casefold() == folded
+    ]
+    if by_id:
+        return by_id
+    return [
+        field
+        for field in table
+        if isinstance(field.get("name"), str) and field["name"].casefold() == folded
+    ]
+
+
+def _unquote_field_token(token: str) -> str:
+    """The text a token names once one pair of surrounding double quotes is
+    taken off, so a token can also be written the way JQL spells a field
+    name ('"Freshdesk ticket"') and name the field between the quotes.
+
+    Only one pair, and only double quotes: JQL quotes a field name with
+    double quotes, and a name that itself contains a quote character keeps
+    its inner ones.
+    """
+    if len(token) > 1 and token.startswith('"') and token.endswith('"'):
+        return token[1:-1]
+    return token
+
+
+class _ResolvedExtraFields(NamedTuple):
+    """What one call's extra_fields resolved to, in the shape both tools
+    need: the token -> id map to fetch and report values for, the tokens
+    that named no single field, the suffix (",id1,id2", or "" when nothing
+    resolved) that appends the requested ids to the tool's own default
+    projection, and the token -> id entries worth reporting back.
+    """
+
+    ids_by_token: dict[str, str]
+    unresolved: list[dict[str, Any]]
+    fields_suffix: str
+    id_map: dict[str, str]
+
+
+def _resolve_extra_fields(
+    cloud_id: str, extra_fields: str, default_names: frozenset[str]
+) -> _ResolvedExtraFields:
+    """Map each extra_fields token to the Jira field id it names.
+
+    A token is a field id when it already looks like one (see
+    _cf_field_id); every other token is a field's name, which Jira's API
+    does not accept as a field id, so it is looked up in the site's field
+    table -- fetched at most once per call, and only when such a token
+    actually needs it. A token may also be written the way JQL spells a
+    name, in double quotes (e.g. '"Freshdesk ticket"'), and names the text
+    between them. A name that matches exactly one field takes that field's
+    id; one that matches none, or several (Jira allows two fields to share
+    a name), is left unfetched and reported back with the ids it did match
+    so the caller can pick by id.
+
+    Tokens are dropped the same way for both tools: empty entries, repeats
+    (order-preserving, so "a,a,b" fetches "a" once), anything whose field
+    is already in the caller tool's own default projection (`default_names`,
+    lowercased ids), and Jira's `fields` selector syntax -- a leading "-"
+    means "exclude this field" and "*" is a wildcard (e.g. "*all"), either
+    of which could override the tool's guaranteed default field set rather
+    than name a field of its own. The default-set filter is applied twice
+    on purpose: once to the token as written (the common case, which then
+    costs no field-table request at all) and once to the id a name resolved
+    to, so naming a default field by its human name ("Due date" ->
+    "duedate") is dropped too.
+
+    If the field table request fails (an exception, or a body that isn't a
+    list), the lookup is skipped rather than failing the whole tool call:
+    every token that needed it is passed through as the field id it was
+    written as, which is what this parameter did before it accepted names.
+
+    Two tokens naming the same field share one id, so the tool requests
+    that field only once and reports each token's value.
+    """
+    tokens = list(
+        dict.fromkeys(
+            unquoted
+            for name in extra_fields.split(",")
+            if (unquoted := _unquote_field_token(name.strip()))
+            and unquoted.lower() not in default_names
+            and not unquoted.startswith(("-", "*"))
+        )
+    )
+    ids_by_token: dict[str, str] = {}
+    unresolved: list[dict[str, Any]] = []
+    field_table: list[dict[str, Any]] | None = None
+    if any(_cf_field_id(token) is None for token in tokens):
+        try:
+            result = _request("GET", cloud_id, "/rest/api/2/field")
+            if not isinstance(result, list):
+                raise ValueError("Unexpected response format from Jira fields API")
+            field_table = [field for field in result if isinstance(field, dict)]
+        except Exception as e:
+            _log_metadata_only(
+                logger.warning,
+                "Could not fetch the Jira field table; treating extra_fields "
+                "tokens as field ids",
+                e,
+            )
+    for token in tokens:
+        field_id = _cf_field_id(token)
+        candidates: list[str] = []
+        if field_id is None:
+            if field_table is None:
+                # The field table could not be fetched: pass the token
+                # through as the id it was written as instead of failing
+                # the whole call over what may well be a valid field id.
+                field_id = token
+            else:
+                matches = _field_table_matches(field_table, token)
+                candidates = [
+                    str(field["id"])
+                    for field in matches
+                    if isinstance(field.get("id"), str)
+                ]
+                if len(matches) == 1 and candidates:
+                    field_id = candidates[0]
+        if field_id is None:
+            unresolved.append({"field": token, "candidates": candidates})
+            continue
+        if field_id.lower() in default_names:
+            continue
+        ids_by_token[token] = field_id
+    return _ResolvedExtraFields(
+        ids_by_token=ids_by_token,
+        unresolved=unresolved,
+        fields_suffix=(
+            f",{','.join(dict.fromkeys(ids_by_token.values()))}" if ids_by_token else ""
+        ),
+        id_map=_extra_field_id_map(ids_by_token),
+    )
+
+
+def _extra_field_id_map(ids_by_token: dict[str, str]) -> dict[str, str]:
+    """The token -> id entries worth reporting back to the caller: a token
+    that already spelled its field's id needs no mapping (its own key in
+    extra_field_values is that id), while a name or cf[N] token only ever
+    shows up under the name the caller wrote, so the id it resolved to is
+    reported alongside.
+    """
+    return {
+        token: field_id for token, field_id in ids_by_token.items() if field_id != token
+    }
+
 
 def _page_size_candidates(max_results: int) -> tuple[int, ...]:
     """Descending, deduplicated page sizes to try in jira_search_issues:
@@ -692,18 +1002,65 @@ def _approximate_count(cloud_id: str, jql: str) -> int | None:
     return None
 
 
+def _summarize_search_hit(
+    issue: dict[str, Any], extra_field_ids: dict[str, str]
+) -> dict[str, Any]:
+    """_summarize_issue plus, when the caller named extra_fields, the values
+    it asked for under this issue's own extra_field_values.
+
+    A search page is a list of issues, so a value is keyed under each
+    issue rather than in one top-level dict keyed by field id (which is
+    jira_get_issue's shape, where there is only ever one issue to key it
+    for) -- the top-level extra_field_values would otherwise have to nest
+    a second level keyed by issue key, which callers would have to join
+    back to `issues` themselves.
+
+    An issue with at least one value that _cap_extra_field_value had to cut
+    also gets extra_field_values_truncated: true, so a value that reads as
+    a short string is not mistaken for the field's whole content. An issue
+    with nothing truncated does not carry the key at all -- a page can hold
+    a hundred issues, and a per-issue flag that is almost always false would
+    cost more than it says.
+    """
+    summary = _summarize_issue(issue)
+    if not extra_field_ids:
+        return summary
+    fields = _as_dict(issue.get("fields"))
+    extra_field_values: dict[str, Any] = {}
+    truncated = False
+    for token, field_id in extra_field_ids.items():
+        value, was_truncated = _cap_extra_field_value(
+            fields.get(field_id), _SEARCH_EXTRA_FIELD_MAX_CHARS
+        )
+        extra_field_values[token] = value
+        truncated = truncated or was_truncated
+    summary["extra_field_values"] = extra_field_values
+    if truncated:
+        summary["extra_field_values_truncated"] = True
+    return summary
+
+
 def _fetch_and_summarize_page(
     cloud_id: str,
     jql: str,
     max_results: int,
     next_page_token: str,
     *,
+    fields_param: str = _SEARCH_ISSUE_FIELDS,
+    extra_field_ids: dict[str, str] | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     allow_retry: bool = True,
     raw_fields: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """One search/jql call, projected through _summarize_issue unless
     raw_fields is set (see jira_search_issues' raw_fields param).
+
+    fields_param and extra_field_ids carry the caller's extra_fields,
+    already resolved to field ids: the ids are appended to the same fixed
+    projection on every call (so every page-size attempt requests the
+    same fields), and in the summarized mode each issue's requested values
+    are added to its projection. A raw issue already has them in its own
+    "fields" object.
 
     Raises on any request/shape failure; callers run this inside their
     own try/except (jira_search_issues' outer one already does).
@@ -714,7 +1071,7 @@ def _fetch_and_summarize_page(
     params: dict[str, Any] = {
         "jql": jql,
         "maxResults": max_results,
-        "fields": _SEARCH_ISSUE_FIELDS,
+        "fields": fields_param,
     }
     if next_page_token:
         params["nextPageToken"] = next_page_token
@@ -742,7 +1099,9 @@ def _fetch_and_summarize_page(
         [issue for issue in raw_issues if isinstance(issue, dict)]
         if raw_fields
         else [
-            _summarize_issue(issue) for issue in raw_issues if isinstance(issue, dict)
+            _summarize_search_hit(issue, extra_field_ids or {})
+            for issue in raw_issues
+            if isinstance(issue, dict)
         ]
     )
     # The enhanced-search endpoint signals "more pages" by including
@@ -831,6 +1190,8 @@ def _build_search_response(
     next_token: str | None,
     limit: int,
     page_size: int,
+    extra_field_ids: dict[str, str] | None = None,
+    unresolved_extra_fields: list[dict[str, Any]] | None = None,
 ) -> str:
     # `limit` is the caller's page size after clamping (max_results) and
     # `page_size` the one this page was actually fetched at; they only feed
@@ -876,6 +1237,16 @@ def _build_search_response(
             page_size=page_size,
             approximate_total_count=approximate_total_count,
         )
+    # extra_fields bookkeeping (a name token's resolved id, a token that
+    # named no single field) is small and pages-independent, and it is
+    # about the whole page rather than any one issue -- so it sits here
+    # with the counts, ahead of `issues`, for the same
+    # downstream-truncation reason. Both are omitted rather than sent as
+    # null/{} when the caller named no extra fields.
+    if extra_field_ids:
+        payload["extra_field_ids"] = extra_field_ids
+    if unresolved_extra_fields:
+        payload["unresolved_extra_fields"] = unresolved_extra_fields
     payload["issues"] = issues
     return _success(**payload)
 
@@ -957,6 +1328,7 @@ def jira_search_issues(
     limit: int = 50,
     next_page_token: str = "",
     raw_fields: bool = True,
+    extra_fields: str = "",
 ) -> str:
     """
     Search issues with JQL (Jira Query Language) -- the recommended way to
@@ -965,14 +1337,29 @@ def jira_search_issues(
     issue["fields"]["status"]["id"]), restricted to a fixed field subset
     (summary, status, assignee, priority, issuetype, project, updated,
     created, resolution, labels, parent) -- not the full issue. Use
-    jira_get_issue for a description, dependencies (issue_links/subtasks),
-    or any other field not in that list.
+    jira_get_issue for a description or dependencies
+    (issue_links/subtasks); pass extra_fields for any other field not in
+    that list.
+
+    Atlassian does not guarantee that this search is read-after-write
+    consistent: a change made seconds or minutes ago may not show yet, and a
+    result you already have only gets older. To report one issue's current
+    status, read it with jira_get_issue instead of quoting a search result.
+
     jql: a JQL query, e.g. 'project = ENG AND status = "In Progress"
-    ORDER BY updated DESC' or 'text ~ "login bug"'.
+    ORDER BY updated DESC' or 'text ~ "login bug"'. To search by a custom
+    field, write it the way jira_list_fields' clause_names spells it --
+    cf[10050] or the field's name in double quotes, e.g.
+    'cf[10050] = 139325' or '"Freshdesk ticket" ~ "139325"' (use ~ for text
+    fields, and = or a comparison operator for number, option and date
+    fields); jira_list_fields also gives the id or the name to pass as
+    extra_fields below.
     limit: max issues to return per page (default 50, capped at 100).
     next_page_token: pass the previous response's next_page_token to fetch
     the next page -- always check `truncated` and re-call with it instead
-    of assuming one page is everything.
+    of assuming one page is everything. Like limit and raw_fields,
+    extra_fields belongs to the call, not to the cursor: re-pass the same
+    value on every page, or the later pages won't carry those fields.
     raw_fields: defaults to True (Jira's own nested shape, matching what
     this tool has always returned -- callers that don't pass this
     parameter keep getting the same field layout they always have,
@@ -982,9 +1369,29 @@ def jira_search_issues(
     parent_key, resolution, created, updated) recommended for new
     integrations -- roughly 10x smaller per issue, so a page is far less
     likely to need a fallback retry at a smaller size to fit the output
-    budget. Either way, only the same fixed field subset above is
-    fetched; this changes how those fields are shaped, not which ones --
-    use jira_get_issue for a field not in that list either way.
+    budget. Either way, only the same fixed field subset above (plus any
+    extra_fields) is fetched; this changes how those fields are shaped,
+    not which ones.
+    extra_fields: optional comma-separated fields to fetch on top of the
+    fixed subset above, named either by field id (e.g. "customfield_10050")
+    or by name (case-insensitive, e.g. "Freshdesk ticket"; JQL's
+    "cf[10050]" form is accepted too, and so is a name written in double
+    quotes exactly as JQL spells it) -- see jira_list_fields for the ids
+    and names a site has. A name that contains a comma cannot be passed as
+    a name; give its id or cf[N] form instead. A field already in the
+    fixed subset is ignored, since it is already returned. With raw_fields
+    each issue's value is in its own fields["<field id>"]; with
+    raw_fields=False each issue carries an extra_field_values {name you
+    wrote: value} entry instead (ADF rich text flattened to plain text,
+    and a long value cut to a truncated string), and an issue with any
+    such value cut also carries extra_field_values_truncated: true (absent
+    otherwise). A name or cf[N] token is also reported in a top-level
+    extra_field_ids {token: field id} (a name is resolved through the
+    site's field table; cf[N] needs no lookup, and if the field table
+    can't be fetched the name is passed through as an id instead), so you
+    can read the raw value by id; a name that matches no single field is
+    not fetched and is listed in a top-level unresolved_extra_fields
+    [{field, candidates}] instead -- the search itself still runs.
     A search error (invalid JQL, a page too big even at minimal size, a
     stuck pagination cursor) always has a "message" key describing it,
     except under an extremely small configured output cap where even
@@ -1024,6 +1431,15 @@ def jira_search_issues(
         resolved_cloud_id = _resolve_cloud_id(cloud_id)
         max_results = clamp_limit(limit, max_limit=MAX_LIMIT)
         max_output_length = get_tool_max_output_length()
+        # Resolved once, outside the page-size retry loop below: the site's
+        # field table is a per-site constant, and every attempt has to
+        # request the same extra fields anyway. A token naming no single
+        # field is not an error here -- JQL is independent of it, so the
+        # search runs and reports the token back instead.
+        resolved_fields = _resolve_extra_fields(
+            resolved_cloud_id, extra_fields, _SEARCH_ISSUE_FIELD_NAMES
+        )
+        fields_param = f"{_SEARCH_ISSUE_FIELDS}{resolved_fields.fields_suffix}"
     except Exception as e:
         # None of this setup touches jql, so the full exception detail
         # is safe to log here -- unlike the try block below, which does
@@ -1057,6 +1473,8 @@ def jira_search_issues(
                 jql,
                 size,
                 next_page_token,
+                fields_param=fields_param,
+                extra_field_ids=resolved_fields.ids_by_token,
                 timeout=(
                     DEFAULT_TIMEOUT_SECONDS
                     if is_first_attempt
@@ -1069,7 +1487,12 @@ def jira_search_issues(
             # measured here too (without the count, which is only fetched
             # after a page has fit).
             response = _build_search_response(
-                issues, next_token=next_token, limit=max_results, page_size=size
+                issues,
+                next_token=next_token,
+                limit=max_results,
+                page_size=size,
+                extra_field_ids=resolved_fields.id_map,
+                unresolved_extra_fields=resolved_fields.unresolved,
             )
             if len(response) <= max_output_length:
                 fit = True
@@ -1077,15 +1500,25 @@ def jira_search_issues(
 
         if not fit:
             # Even a minimal page doesn't fit -- a single issue's summary
-            # and/or labels alone exceed the budget. Fail safely rather
-            # than return invalid (cut-mid-JSON) output or a token that
-            # would skip rows.
+            # and/or labels alone exceed the budget, or (in raw mode) a
+            # requested extra field's value is too large to cut. Fail safely
+            # rather than return invalid (cut-mid-JSON) output or a token
+            # that would skip rows. The extra_fields hints are only added
+            # when this call actually resolved some: with none, the message
+            # is the same one it has always been.
             logger.warning(
                 "jira_search_issues: minimal page still exceeds the output limit"
             )
+            hints = ""
+            if resolved_fields.ids_by_token:
+                hints = ", or ask for fewer extra_fields"
+                if raw_fields:
+                    hints += (
+                        ", or pass raw_fields=False (it caps each extra field's value)"
+                    )
             return _bounded_search_error(
                 "A Jira search result page exceeds the tool output limit "
-                "even at a minimal page size; narrow the JQL query",
+                f"even at a minimal page size; narrow the JQL query{hints}",
                 max_output_length,
             )
 
@@ -1140,6 +1573,8 @@ def jira_search_issues(
                 next_token=next_token,
                 limit=max_results,
                 page_size=size,
+                extra_field_ids=resolved_fields.id_map,
+                unresolved_extra_fields=resolved_fields.unresolved,
             )
             if len(with_count) <= max_output_length:
                 response = with_count
@@ -1446,14 +1881,18 @@ def _summarize_full_issue(issue: dict[str, Any]) -> dict[str, Any]:
 
 
 #: Fields requested for jira_get_issue. Keep this in lockstep with every
-#: `fields.get(...)` call inside _summarize_full_issue below: Jira's API
-#: returns ONLY this subset once any `fields` param is passed, so a key
-#: _summarize_full_issue reads but this list omits will silently and
-#: permanently come back as None. test_get_issue_requests_exact_field_list
-#: in test_jira_mcp.py pins this constant's value so a change here shows
-#: up in review, but it does not by itself verify the two stay matched --
-#: check _summarize_full_issue's fields.get(...) calls by hand when
-#: editing either.
+#: `fields.get(...)` call inside _summarize_full_issue below: raw_fields
+#: requests this list and nothing else, and Jira's API then returns ONLY
+#: this subset, so a key _summarize_full_issue reads but this list omits
+#: comes back as None there. The summarized request appends
+#: _GET_ISSUE_CUSTOM_FIELDS_SELECTOR on top (it fetches every field
+#: again), which is why the customfield_* keys issue.custom_fields reads
+#: are not named here -- but every key the summary reads has to be listed
+#: all the same, so both modes can read it.
+#: test_get_issue_requests_exact_field_list in test_jira_mcp.py pins this
+#: constant's value so a change here shows up in review, but it does not
+#: by itself verify the two stay matched -- check _summarize_full_issue's
+#: fields.get(...) calls by hand when editing either.
 _GET_ISSUE_FIELDS = (
     "summary,description,status,assignee,reporter,creator,"
     "priority,issuetype,project,parent,resolution,labels,"
@@ -1472,6 +1911,40 @@ _GET_ISSUE_FIELDS = (
 _GET_ISSUE_FIELD_NAMES = frozenset(
     name.lower() for name in _GET_ISSUE_FIELDS.split(",")
 )
+
+#: Appended to _GET_ISSUE_FIELDS on jira_get_issue's summarized request so
+#: an issue's custom fields come back without the caller having to name
+#: each one first: `*all` asks Jira for every field the issue carries
+#: (customfield_* included), and the three exclusions are the unbounded
+#: collections that would otherwise dwarf everything the summary lists.
+_GET_ISSUE_CUSTOM_FIELDS_SELECTOR = "*all,-comment,-worklog,-attachment"
+
+#: Per-value cap for issue.custom_fields: every custom field with a value
+#: is listed on every summarized call now, so one rich-text field has to
+#: be bounded before it can crowd the rest of the summary (and the other
+#: fields) out of the output budget. 1,000 is the bound
+#: truncate_error_text already defaults to.
+_CUSTOM_FIELD_VALUE_MAX_CHARS = 1_000
+
+
+def _custom_fields_selector(requested_ids: Iterable[str]) -> str:
+    """The custom-fields selector to append to this call's `fields` param.
+
+    Normally _GET_ISSUE_CUSTOM_FIELDS_SELECTOR itself. A field the caller
+    named in extra_fields must not stay excluded, though: Jira's `-field`
+    would drop it from the response, leaving the very value the caller
+    asked for missing, so its exclusion is removed (matched case-
+    insensitively, the same way the default-set dedup matches ids). Only
+    the `-field` entries are compared: a token that happens to be the
+    field name "all" is not `*all`'s exclusion, and reading it as one
+    would drop the whole selector.
+    """
+    named = {field_id.casefold() for field_id in requested_ids}
+    return ",".join(
+        entry
+        for entry in _GET_ISSUE_CUSTOM_FIELDS_SELECTOR.split(",")
+        if not (entry.startswith("-") and entry[1:].casefold() in named)
+    )
 
 
 def _cap_extra_field_value(value: Any, max_chars: int) -> tuple[Any, bool]:
@@ -1501,6 +1974,138 @@ def _cap_extra_field_value(value: Any, max_chars: int) -> tuple[Any, bool]:
     return value, False
 
 
+def _is_empty_custom_field_value(value: Any) -> bool:
+    """Whether a summarized custom-field value carries nothing worth
+    listing: None, a blank string, an empty list/dict. 0 and False are
+    real values, not absences, and are deliberately not empty here.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, dict)):
+        return not value
+    return False
+
+
+def _summarize_custom_field_value(value: Any) -> Any:
+    """Reduce one raw custom-field value to what a reader needs.
+
+    Jira shapes custom fields by type, so the handful of shapes that
+    cover almost every field are unwrapped here -- rich text
+    (description-like ADF) to plain text, a select/cascade option object
+    to its option value(s), a user to their display name, and a version/
+    component/sprint/team object to its name -- while a shape this
+    function doesn't recognize is passed through untouched rather than
+    guessed at.
+    """
+    if isinstance(value, dict):
+        if value.get("type") == "doc":
+            return _flatten_adf(value)
+        option = value.get("value")
+        if isinstance(option, str):
+            # A cascading select spells its two levels as
+            # {"value": child-level-parent, "child": {"value": ...}}.
+            child = _as_dict(value.get("child")).get("value")
+            if isinstance(child, str):
+                return f"{option} / {child}"
+            return option
+        for key in ("displayName", "name"):
+            label = value.get(key)
+            if isinstance(label, str):
+                return label
+        return value
+    if isinstance(value, list):
+        summarized = [_summarize_custom_field_value(item) for item in value]
+        return [item for item in summarized if not _is_empty_custom_field_value(item)]
+    return value
+
+
+def _summarize_custom_fields(
+    fields: dict[str, Any], names: Any, skip_ids: set[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """List the custom fields of one issue that actually hold a value.
+
+    Only customfield_* keys are considered -- the request now fetches
+    every field the issue has, so system fields (votes, environment,
+    ...) come back too and are already covered by the summary's own keys.
+    A field the caller named in extra_fields is skipped (`skip_ids`)
+    because its raw value is reported under extra_field_values instead,
+    and an empty value is dropped rather than listed as a row saying
+    nothing. Returns (entries, whether any value was capped); each entry
+    is {id, name, value}, name being None when the response carried no
+    `names` entry for that id, sorted by name then id so two fields
+    sharing a display name still appear as two distinct rows.
+    """
+    display_names = _as_dict(names)
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    for field_id, raw_value in fields.items():
+        if not isinstance(field_id, str) or not field_id.startswith("customfield_"):
+            continue
+        if field_id in skip_ids:
+            continue
+        value = _summarize_custom_field_value(raw_value)
+        if _is_empty_custom_field_value(value):
+            continue
+        value, was_truncated = _cap_extra_field_value(
+            value, _CUSTOM_FIELD_VALUE_MAX_CHARS
+        )
+        truncated = truncated or was_truncated
+        name = display_names.get(field_id)
+        entries.append(
+            {
+                "id": field_id,
+                "name": name if isinstance(name, str) else None,
+                "value": value,
+            }
+        )
+    entries.sort(
+        key=lambda entry: (
+            entry["name"] is None,
+            (entry["name"] or "").casefold(),
+            entry["id"],
+        )
+    )
+    return entries, truncated
+
+
+def _restore_extra_field_bookkeeping(
+    response: str, resolved_extras: dict[str, Any]
+) -> str:
+    """Put extra_field_ids/unresolved_extra_fields back the way the caller
+    requested them after success_with_capped_dict bounded the response.
+
+    That helper's last resort can degrade a non-boolean top-level extra to
+    a bare `true` placeholder (or drop it outright) to fit a small output
+    budget, which leaves a caller unable to tell which field a token named,
+    or that a token resolved to nothing. Both keys are restored to their
+    real values whenever that still fits; when it doesn't, they are dropped
+    instead, because a missing key reads as "not returned" while a `true`
+    placeholder can be mistaken for the value itself -- and deleting keys
+    from the already-fitting response can only make it smaller.
+
+    `resolved_extras` holds only those two keys, and only as far as the
+    caller actually asked for them.
+    """
+    if not resolved_extras:
+        return response
+    parsed = json.loads(response)
+    degraded = [
+        key for key, value in resolved_extras.items() if parsed.get(key) != value
+    ]
+    if not degraded:
+        return response
+    for key in degraded:
+        parsed[key] = resolved_extras[key]
+    restored = json.dumps(parsed, ensure_ascii=False)
+    if len(restored) <= get_tool_max_output_length():
+        return restored
+    for key in degraded:
+        del parsed[key]
+    return json.dumps(parsed, ensure_ascii=False)
+
+
 @mcp.tool()
 def jira_get_issue(
     issue_key: str,
@@ -1512,18 +2117,52 @@ def jira_get_issue(
     Get one issue's details -- description, status, assignee,
     reporter/creator, priority, components, fix versions, due date, and
     its dependencies (issue_links -- e.g. blocks/is blocked by/relates to
-    -- and subtasks). Only the fields listed here are fetched by default;
-    other Jira fields (attachments, worklog, votes, watchers, time
-    tracking, affected versions, security level, sprint/epic link,
-    custom fields) are not requested and will not appear in the result
-    unless named via extra_fields.
+    -- and subtasks). Only the fields listed here are summarized; other
+    standard Jira fields (attachments, worklog, votes, watchers, time
+    tracking, affected versions, security level) do not appear in the
+    result unless named via extra_fields. The exception is custom fields
+    (on Jira Cloud this includes Sprint and Epic Link): the summary lists
+    every custom field this issue has a value for under issue.custom_fields,
+    as [{id, name, value}] (empty ones are left out; name is null when Jira
+    has no display name for the field -- identify that field by its id, or
+    look its name up with jira_list_fields; values are simplified -- rich
+    text to plain text, an option to its option value, a user to their
+    display name, a version/sprint and the like to its name -- and each
+    value is capped at about 1,000 characters; a value over that is cut,
+    and a list/dict value cut that way comes back as truncated JSON text,
+    not in its original shape). So to answer "which custom fields does
+    this issue have" or "what is this custom field's value", just call
+    this tool and read custom_fields; there is no need to call
+    jira_list_fields first. An empty list genuinely means the issue has no
+    custom field with a value, apart from any field named in extra_fields,
+    which appears under extra_field_values instead. The list is sorted by
+    name and, when it has to be shortened to fit the output limit, loses
+    entries from the end: a top-level custom_fields_truncated true says
+    some value was cut or the list was shortened; the bare top-level
+    truncated true stands in for it only when the output limit is too
+    small to hold even that flag. Either one means the list may be
+    incomplete. Find the field you need with jira_list_fields, then name
+    it in extra_fields for its full value.
     issue_key: an issue key (e.g. "ENG-123") or its numeric id.
-    extra_fields: optional comma-separated Jira field ids not in the
-    default set above -- standard (e.g. "votes") or custom (e.g.
-    "customfield_10010", found via your Jira admin's field
-    configuration); a name already in the default set is ignored, since
-    it's already visible under its own summarized key. Returned as
-    {field_id: raw_value} under a top-level extra_field_values (a
+    extra_fields: optional comma-separated Jira fields not in the default
+    set above -- standard or custom, named either by field id (e.g.
+    "customfield_10010") or by name (e.g. "Freshdesk ticket",
+    case-insensitive; JQL's "cf[10010]" form is accepted too, and so is
+    the name written in double quotes exactly as JQL spells it). A
+    customfield_* or cf[N] token is the field id already, so it costs no
+    extra request; a name, or a standard field id outside the default
+    set, is resolved through the site's field table first (at most one
+    such request per call; if that request fails, the token is passed
+    through as an id instead). A name that contains a comma cannot be
+    passed as a name: give its id or cf[N] form instead. Use
+    jira_list_fields to find a field's id, its name and the JQL name to
+    filter by. Use it for a standard field outside custom_fields, or to
+    get one custom field's raw value -- unsimplified, with a larger cap
+    than custom_fields applies. A field named here appears only under
+    extra_field_values, not duplicated in custom_fields. A field already
+    in the default set is ignored, since it's already visible under its
+    own summarized key. Returned as
+    {name you wrote: raw_value} under a top-level extra_field_values (a
     sibling of "issue", not nested inside it), so you can reach any
     field this tool doesn't summarize by name. An ADF-shaped (rich
     text) value is flattened to plain text first, matching description;
@@ -1532,7 +2171,12 @@ def jira_get_issue(
     field can come back as a string once it's cut, not its original
     shape. extra_field_values_truncated is set to true if any entry was
     cut, including one entirely omitted because too many fields were
-    requested to fit even a fair share of the output budget.
+    requested to fit even a fair share of the output budget. A field
+    named by name or as cf[N] also gets its id in a top-level
+    extra_field_ids {name you wrote: field id}, so you can read the raw
+    value under that id; a name that matches no single field is not
+    fetched and is listed in a top-level unresolved_extra_fields
+    [{field, candidates}] instead.
     Use this, not jira_search_issues, when you need an issue's
     dependencies or full description: issue_links/subtasks/description
     are only returned here. A description longer than
@@ -1546,12 +2190,15 @@ def jira_get_issue(
     this tool returned before summarization was added, or to reach a
     nested sub-field (e.g. status.id, not just status.name) the summary
     doesn't expose. extra_fields still controls which fields beyond the
-    default set are fetched; extra_field_values/description_truncated
-    are not produced in this mode since the raw "fields" object already
-    contains everything requested. Bigger per-issue payload than the
-    default projection, so a raw response can shrink further under a
-    small output budget (see success_with_capped_dict) than the same
-    request would at the default setting.
+    default set are fetched, and each requested value is already in the
+    raw "fields" object -- by the id extra_field_ids gives for a name
+    token; extra_field_values/description_truncated are not produced in
+    this mode. Neither is custom_fields: this mode requests exactly the
+    fields it always has, so a custom field appears here only when
+    extra_fields named it. Bigger per-issue payload than the default
+    projection, so a raw response can shrink further under a small
+    output budget (see success_with_capped_dict) than the same request
+    would at the default setting.
     """
     try:
         issue_path = _issue_path(issue_key)
@@ -1565,45 +2212,50 @@ def jira_get_issue(
         return _error(str(exc))
 
     try:
-        # Jira's `fields` query param treats a leading "-" as "exclude
-        # this field" and "*" as a wildcard selector (e.g. "*all"), not
-        # just a literal field id -- passed through unfiltered, either
-        # could override the tool's own guaranteed default field set
-        # (e.g. extra_fields="-description" would suppress the very
-        # field this tool's docstring promises is always returned).
-        # Rejected the same way an already-default name is: silently
-        # dropped rather than erroring, since a caller only ever loses
-        # an invalid/malicious token, never a legitimate field id.
-        # The default-set check is case-insensitive (Jira field ids are
-        # conventionally lowercase, e.g. "summary") so a caller writing
-        # extra_fields="Summary" is still recognized as the same field
-        # already visible under "issue.summary" -- otherwise it would
-        # both waste part of the extra-fields budget on a request Jira
-        # already answered and, if Jira's own response doesn't echo
-        # back that exact casing, end up in extra_field_values as a
-        # spurious null entry for a field the caller does have. Deduped
-        # via dict.fromkeys (order-preserving) so "a,a,b" doesn't charge
-        # the budget for "a" twice.
-        requested_extra = list(
-            dict.fromkeys(
-                stripped
-                for name in extra_fields.split(",")
-                if (stripped := name.strip())
-                and stripped.lower() not in _GET_ISSUE_FIELD_NAMES
-                and not stripped.startswith(("-", "*"))
-            )
+        # The token rules (split on commas, dedupe, drop an empty entry, a
+        # field already in the default set, and Jira's own `fields`
+        # selector syntax) live in _resolve_extra_fields, which this tool
+        # now shares with jira_search_issues; it also turns a field name
+        # into the id Jira's API actually takes, since this tool's
+        # extra_fields accepts either.
+        resolved_cloud_id = _resolve_cloud_id(cloud_id)
+        resolved_fields = _resolve_extra_fields(
+            resolved_cloud_id, extra_fields, _GET_ISSUE_FIELD_NAMES
         )
-        fields_param = _GET_ISSUE_FIELDS
-        if requested_extra:
-            fields_param = f"{fields_param},{','.join(requested_extra)}"
+        extra_field_ids = resolved_fields.ids_by_token
+        requested_extra = list(extra_field_ids)
+        fields_param = f"{_GET_ISSUE_FIELDS}{resolved_fields.fields_suffix}"
+        if raw_fields:
+            request_params: dict[str, Any] = {"fields": fields_param}
+        else:
+            # The summary lists the issue's custom fields under
+            # issue.custom_fields, so its request has to fetch them all
+            # (they are never in the fixed default set) and ask for
+            # `names` to label them without a second, field-table request.
+            request_params = {
+                "fields": (
+                    f"{fields_param},"
+                    f"{_custom_fields_selector(extra_field_ids.values())}"
+                ),
+                "expand": "names",
+            }
         result = _request(
             "GET",
-            cloud_id,
+            resolved_cloud_id,
             issue_path,
-            params={"fields": fields_param},
+            params=request_params,
         )
         if not isinstance(result, dict):
             return _error("Unexpected response format from Jira issue API")
+        # Bookkeeping about how the caller named a field, not the field's
+        # own value: a token that already spelled its id needs none of
+        # this (its extra_field_values key is the id), while a name or
+        # cf[N] token is only echoed back under the text the caller wrote.
+        resolved_extras: dict[str, Any] = {}
+        if resolved_fields.id_map:
+            resolved_extras["extra_field_ids"] = resolved_fields.id_map
+        if resolved_fields.unresolved:
+            resolved_extras["unresolved_extra_fields"] = resolved_fields.unresolved
         if raw_fields:
             # The raw "fields" object already contains every field this
             # request fetched (default set plus any requested_extra), so
@@ -1611,9 +2263,20 @@ def jira_get_issue(
             # exist to work around the summary's flattening -- don't
             # apply here. success_with_capped_dict still bounds the
             # whole thing the same way the summarized path is bounded,
-            # just without a protected top-level extra to carve out.
-            return success_with_capped_dict("issue", result)
+            # with the same protected top-level extras for how the
+            # caller named its fields, and the same restore-or-drop of
+            # that bookkeeping once it has been bounded.
+            return _restore_extra_field_bookkeeping(
+                success_with_capped_dict("issue", result, extra_fields=resolved_extras),
+                resolved_extras,
+            )
         issue = _summarize_full_issue(result)
+        custom_fields, custom_fields_truncated = _summarize_custom_fields(
+            _as_dict(result.get("fields")),
+            result.get("names"),
+            set(extra_field_ids.values()),
+        )
+        issue["custom_fields"] = custom_fields
         description_truncated = _cap_text_field(
             issue, "description", _ISSUE_DESCRIPTION_MAX_CHARS
         )
@@ -1632,6 +2295,11 @@ def jira_get_issue(
         top_level_extra: dict[str, Any] = {
             "description_truncated": description_truncated
         }
+        if custom_fields_truncated:
+            # Only when true: emitting the flag unconditionally would put
+            # a key on every response -- including the many issues with no
+            # custom fields at all -- to report that nothing was cut.
+            top_level_extra["custom_fields_truncated"] = True
         if requested_extra:
             response_fields = _as_dict(result.get("fields"))
             extra_field_values: dict[str, Any] = {}
@@ -1665,7 +2333,7 @@ def jira_get_issue(
                     extra_field_values_truncated = True
                     break
                 value, was_truncated = _cap_extra_field_value(
-                    response_fields.get(name),
+                    response_fields.get(extra_field_ids[name]),
                     min(_ISSUE_DESCRIPTION_MAX_CHARS, remaining_budget),
                 )
                 extra_field_values[name] = value
@@ -1677,44 +2345,98 @@ def jira_get_issue(
             top_level_extra["extra_field_values_truncated"] = (
                 extra_field_values_truncated
             )
-        # success_with_capped_dict already tries the full response first
-        # and only shrinks `issue` if that doesn't fit -- no need to
-        # separately build and measure a plain response here first.
-        response = success_with_capped_dict(
-            "issue", issue, extra_fields=top_level_extra
-        )
-        # description_truncated (computed above) and extra_field_values_
-        # truncated (computed in the loop above, when requested_extra is
-        # non-empty) each only reflect what happened BEFORE this call --
-        # neither says anything about success_with_capped_dict's OWN
-        # shrink phases, which can still drop "description" from `issue`
-        # (its whole-key-dropping phase, or the final id-only/empty
-        # fallback -- never its largest-collection-first phase, since
-        # description is always a plain string by this point, not a list
-        # or dict) when the overall response still doesn't fit after
-        # that. Separately, when `issue` plus extra_field_values still
-        # doesn't fit even with `issue` shrunk to nothing,
-        # success_with_capped_dict's last-resort with_extras=False
-        # fallback drops the WHOLE extras dict -- extra_field_values and
-        # its own _truncated flag included -- reporting a plain
-        # "success" with no sign either was ever requested. Re-check the
-        # actual serialized result so neither flag can report "not
-        # truncated" -- or simply vanish along with its own data -- while
-        # the underlying field is silently gone. Reparsing only happens
-        # on this otherwise-rare path (both flags were already true and
-        # no extra fields were requested, or the response fit without
-        # shrinking at all, in the common case).
-        if not description_truncated or requested_extra:
+        top_level_extra.update(resolved_extras)
+
+        def build_response(top_level_extra: dict[str, Any]) -> tuple[str, bool]:
+            """Bound the response, then patch in the flags it still needs.
+
+            Returns the response and whether custom_fields came back
+            shortened with no room left for its own flag. That flag is a
+            top-level extra, so counting its bytes while shrinking `issue`
+            is the only way to keep it: patching it in afterwards can
+            overflow a budget the response had just filled. Only this one
+            flag is reported back -- description_truncated and
+            extra_field_values_truncated keep their existing "keep the
+            unpatched response when the patch does not fit" rule.
+            """
+            # success_with_capped_dict already tries the full response
+            # first and only shrinks `issue` if that doesn't fit -- no need
+            # to separately build and measure a plain response here first.
+            response = success_with_capped_dict(
+                "issue", issue, extra_fields=top_level_extra
+            )
+            # description_truncated (computed above) and
+            # extra_field_values_truncated (computed in the loop above,
+            # when requested_extra is non-empty) each only reflect what
+            # happened BEFORE this call -- neither says anything about
+            # success_with_capped_dict's OWN shrink phases, which can
+            # still drop "description" from `issue` (its whole-key-
+            # dropping phase, or the final id-only/empty fallback -- never
+            # its largest-collection-first phase, since description is
+            # always a plain string by this point, not a list or dict)
+            # when the overall response still doesn't fit after that.
+            # Separately, when `issue` plus extra_field_values still
+            # doesn't fit even with `issue` shrunk to nothing,
+            # success_with_capped_dict's last-resort with_extras=False
+            # fallback drops the WHOLE extras dict -- extra_field_values,
+            # its own _truncated flag, and the extra_field_ids/
+            # unresolved_extra_fields bookkeeping alongside it -- reporting
+            # a plain "success" with no sign any of it was ever requested.
+            # Re-check the actual serialized result so the flag cannot
+            # report "not truncated" -- or simply vanish along with its own
+            # data -- while the underlying field is silently gone, and so
+            # the small bookkeeping (a name's id, a token that resolved to
+            # nothing) is put back when it still fits: it is a few dozen
+            # bytes next to the values that were just dropped, and without
+            # it a caller cannot even tell which field it lost. This
+            # reparse is skipped only when description is already flagged
+            # and nothing else can need checking -- no extra field
+            # requested or resolved, and no custom fields listed -- so a
+            # call that lists custom fields parses the response once every
+            # time, to see whether the list came back shortened.
+            # Shrinking `issue` shrinks issue.custom_fields before anything
+            # else on the summary does (it is the one list the common case
+            # actually populates), so a caller can receive fewer custom
+            # fields than it started with and no sign of it. custom_fields
+            # is a list, so success_with_capped_dict halves it or drops it
+            # whole; either way the length comes back shorter than what was
+            # built, and that is the condition patched as _truncated below.
+            if not (
+                not description_truncated
+                or requested_extra
+                or resolved_extras
+                or custom_fields
+            ):
+                return response, False
             parsed = json.loads(response)
             patched = False
+            custom_fields_flag_needed = False
             if not description_truncated and "description" not in parsed.get(
                 "issue", {}
             ):
                 parsed["description_truncated"] = True
                 patched = True
+            if (
+                custom_fields
+                and not custom_fields_truncated
+                and not top_level_extra.get("custom_fields_truncated")
+            ):
+                returned_custom_fields = _as_dict(parsed.get("issue")).get(
+                    "custom_fields"
+                )
+                if not isinstance(returned_custom_fields, list) or len(
+                    returned_custom_fields
+                ) < len(custom_fields):
+                    parsed["custom_fields_truncated"] = True
+                    patched = True
+                    custom_fields_flag_needed = True
             if requested_extra and "extra_field_values" not in parsed:
                 parsed["extra_field_values_truncated"] = True
                 patched = True
+            for key, value in resolved_extras.items():
+                if key not in parsed:
+                    parsed[key] = value
+                    patched = True
             if patched:
                 patched_response = json.dumps(parsed, ensure_ascii=False)
                 # `response` was already measured to fit max_output_length
@@ -1727,8 +2449,24 @@ def jira_get_issue(
                 # invalid, over-budget JSON the docstring promises never
                 # happens.
                 if len(patched_response) <= get_tool_max_output_length():
-                    response = patched_response
-        return response
+                    return patched_response, False
+            return response, custom_fields_flag_needed
+
+        response, custom_fields_flag_needed = build_response(top_level_extra)
+        if custom_fields_flag_needed:
+            # A response this tight has no room to add the flag after the
+            # fact (one short custom field and a description that just
+            # fills the budget leave fewer bytes than the flag needs), and
+            # returning an empty custom_fields list with only the generic
+            # truncated true would read as "this issue has no such field".
+            # Rebuild once with the flag reserved up front, so the shrink
+            # that shortened the list already pays for reporting it; only
+            # a budget too small to keep any extras at all loses it. The
+            # list is expected to come back shorter still -- the flag is
+            # itself part of what has to fit.
+            top_level_extra["custom_fields_truncated"] = True
+            response, _ = build_response(top_level_extra)
+        return _restore_extra_field_bookkeeping(response, resolved_extras)
     except Exception as e:
         safe_message = _safe_text(e)
         logger.error(f"Error fetching Jira issue {issue_key}: {safe_message}")
@@ -1744,6 +2482,7 @@ def jira_create_issue(
     issue_type: str = "Task",
     assignee_account_id: str = "",
     priority: str = "",
+    labels: list[str] | None = None,
 ) -> str:
     """
     Create a new issue.
@@ -1755,9 +2494,13 @@ def jira_create_issue(
     assignee_account_id: optional account id from jira_search_users.
     priority: optional priority name (e.g. "High", "Medium", "Low") -- must
     be one of the site's configured priorities.
+    labels: optional labels to set on the new issue (e.g. ["MVP"]). Each
+    label must be a single word -- Jira rejects spaces, so use "-" or "_".
     """
     try:
         if err := _clean_text_error(summary, "summary"):
+            return err
+        if labels and (err := _labels_error(labels, "labels")):
             return err
         fields: dict[str, Any] = {
             "project": {"key": project_key},
@@ -1770,6 +2513,8 @@ def jira_create_issue(
             fields["assignee"] = {"accountId": assignee_account_id}
         if priority:
             fields["priority"] = {"name": priority}
+        if labels:
+            fields["labels"] = labels
 
         result = _request(
             "POST", cloud_id, "/rest/api/2/issue", json_data={"fields": fields}
@@ -1791,6 +2536,8 @@ def jira_update_issue(
     description: str | None = None,
     assignee_account_id: str | None = None,
     priority: str | None = None,
+    add_labels: list[str] | None = None,
+    remove_labels: list[str] | None = None,
 ) -> str:
     """
     Update an existing issue. Only the fields explicitly provided are
@@ -1800,6 +2547,10 @@ def jira_update_issue(
     the issue -- pass an empty string to unassign it.
     priority: a priority name (e.g. "High") -- must be one of the site's
     configured priorities.
+    add_labels / remove_labels: labels to add to or remove from the issue
+    (e.g. add_labels=["MVP"]). Edited incrementally -- the issue's other
+    labels are kept, so there is no need to read its labels first. Each
+    label must be a single word -- Jira rejects spaces, so use "-" or "_".
     """
     try:
         fields: dict[str, Any] = {}
@@ -1824,19 +2575,123 @@ def jira_update_issue(
             ):
                 return err
             fields["priority"] = {"name": priority}
-        if not fields:
+        # Labels go through Jira's `update` verbs (add/remove) rather than
+        # `fields`, which would overwrite the whole label set and force the
+        # caller to read-modify-write.
+        label_ops: list[dict[str, str]] = []
+        for field_name, verb, values in (
+            ("add_labels", "add", add_labels),
+            ("remove_labels", "remove", remove_labels),
+        ):
+            if not values:
+                continue
+            if err := _labels_error(values, field_name):
+                return err
+            label_ops.extend({verb: label} for label in values)
+        if not fields and not label_ops:
             return _error("No fields provided to update")
 
-        _request(
-            "PUT",
-            cloud_id,
-            _issue_path(issue_key),
-            json_data={"fields": fields},
-        )
+        body: dict[str, Any] = {}
+        if fields:
+            body["fields"] = fields
+        if label_ops:
+            body["update"] = {"labels": label_ops}
+        _request("PUT", cloud_id, _issue_path(issue_key), json_data=body)
         return _success(issue_key=issue_key)
     except Exception as e:
         safe_message = _safe_text(e)
         logger.error(f"Error updating Jira issue {issue_key}: {safe_message}")
+        return _error(safe_message)
+
+
+@mcp.tool()
+def jira_list_status_changes(
+    issue_key: str,
+    cloud_id: str = "",
+    limit: int = 50,
+    start_at: int | None = None,
+) -> str:
+    """Read dated status transitions from an issue's Jira changelog.
+
+    By default fetch the latest page. Each result gives previous_start_at;
+    pass it as start_at to inspect older history until the requested time
+    window is covered. A page may have no status changes even when older
+    pages do. If latest_page_complete is false, follow next_start_at on each
+    page until it is true, then page backward. This is historical data,
+    unlike jira_list_transitions, which lists transitions currently available
+    to perform.
+    """
+    try:
+        page_size = clamp_limit(limit, max_limit=MAX_LIMIT)
+        if start_at is not None and (not isinstance(start_at, int) or start_at < 0):
+            return _error("start_at must be a non-negative integer")
+        path = _issue_path(issue_key, "/changelog")
+        latest_requested = start_at is None
+        if latest_requested:
+            first = _request(
+                "GET", cloud_id, path, params={"startAt": 0, "maxResults": 1}
+            )
+            if not isinstance(first, dict) or not isinstance(first.get("total"), int):
+                return _error("Unexpected response format from Jira changelog API")
+            offset = max(0, first["total"] - page_size)
+        else:
+            offset = start_at
+
+        for relocation in range(3 if latest_requested else 1):
+            result = _request(
+                "GET",
+                cloud_id,
+                path,
+                params={"startAt": offset, "maxResults": page_size},
+            )
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("values"), list)
+                or not isinstance(result.get("total"), int)
+            ):
+                return _error("Unexpected response format from Jira changelog API")
+            desired_offset = max(0, result["total"] - page_size)
+            if not latest_requested or desired_offset == offset or relocation == 2:
+                break
+            offset = desired_offset
+
+        latest_page_complete = offset + len(result["values"]) >= result["total"]
+        if not latest_page_complete and not result["values"]:
+            return _error("Jira returned an empty changelog page before the end")
+        changes = [
+            {
+                "at": history.get("created"),
+                "from": item.get("fromString"),
+                "to": item.get("toString"),
+            }
+            for history in result["values"]
+            if isinstance(history, dict)
+            for item in history.get("items", [])
+            if isinstance(item, dict) and item.get("field") == "status"
+        ]
+        response = _success(
+            issue_key=issue_key,
+            status_changes=changes,
+            start_at=offset,
+            returned_history_count=len(result["values"]),
+            total_history_count=result.get("total"),
+            previous_start_at=max(0, offset - page_size) if offset else None,
+            latest_page_complete=latest_page_complete,
+            next_start_at=(offset + len(result["values"]))
+            if not latest_page_complete
+            else None,
+        )
+        if len(response) > get_tool_max_output_length():
+            return _bounded_search_error(
+                "Status history page exceeds output limit; retry with a smaller limit",
+                get_tool_max_output_length(),
+            )
+        return response
+    except Exception as e:
+        safe_message = _safe_text(e)
+        logger.error(
+            f"Error listing Jira status history for {issue_key}: {safe_message}"
+        )
         return _error(safe_message)
 
 
@@ -1996,9 +2851,13 @@ def _summarize_comment(
 
 
 def _build_comments_response(
-    comments: list[dict[str, Any]], total: int, next_start_at: int | None
+    comments: list[dict[str, Any]],
+    total: int,
+    next_start_at: int | None,
+    issue_key: str = "",
 ) -> str:
     return _success(
+        **({"issue_key": issue_key} if issue_key else {}),
         total=total,
         returned_count=len(comments),
         truncated=next_start_at is not None,
@@ -2014,6 +2873,7 @@ def _fit_comments_page(
     has_more_raw: bool,
     max_output_length: int,
     *,
+    issue_key: str = "",
     raw_fields: bool = False,
 ) -> str | None:
     """Build a whole-comment prefix (each comment already body-capped by
@@ -2091,7 +2951,9 @@ def _fit_comments_page(
 
     def response_for(count: int) -> str:
         comments = [comment for _, comment in kept[:count]]
-        return _build_comments_response(comments, total, next_start_at_for(count))
+        return _build_comments_response(
+            comments, total, next_start_at_for(count), issue_key
+        )
 
     # Try every kept comment first, then halve the count until the
     # response fits -- the same halving strategy utils.py's
@@ -2145,7 +3007,9 @@ def _fit_comments_page(
             comment = dict(template)
             comment["body"] = flattened_body
             comment["body_truncated"] = _cap_text_field(comment, "body", body_max_chars)
-            return _build_comments_response([comment], total, next_start_at_for(1))
+            return _build_comments_response(
+                [comment], total, next_start_at_for(1), issue_key
+            )
 
         lo, hi = 0, _COMMENT_BODY_MAX_CHARS
         best: str | None = None
@@ -2193,6 +3057,8 @@ def jira_list_comments(
     means an agent marked it internal-only, not visible to the
     customer. Neither should be assumed public just because the other
     is null.
+    The result's issue_key identifies the issue that owns these comments,
+    including when the response contains a partial or empty page.
     start_at: offset into the full comment list -- pass the previous
     response's next_start_at to fetch the next page (0 to start over).
     tail: with start_at=0, discover Jira's current total and fetch the last
@@ -2322,6 +3188,7 @@ def jira_list_comments(
             total,
             has_more_raw,
             get_tool_max_output_length(),
+            issue_key=issue_key,
             raw_fields=raw_fields,
         )
         if response is None:

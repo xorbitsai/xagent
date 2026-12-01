@@ -18,6 +18,7 @@ from ...core.agent.context.execution import (
     COMPACT_SUMMARY_METADATA_KEY,
     COMPACT_WATERMARK_METADATA_KEY,
 )
+from ...core.agent.result_card import RESULT_CARD_MESSAGE_TYPE
 from ...core.agent.transcript import (
     build_assistant_transcript_content,
     normalize_transcript_messages,
@@ -45,6 +46,7 @@ from .task_execution_event_writer import (
     stage_delivery_fact_no_commit,
 )
 from .task_retention import touch_task_last_activity
+from .turn_settlement import TurnUsage, turn_usage_payload
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,10 @@ DELIVERY_DISPATCHED = "dispatched"
 DELIVERY_COMPLETED = "completed"
 DELIVERY_FAILED = "failed"
 DELIVERY_OUTCOME_UNKNOWN = "outcome_unknown"
+
+# ``message_metadata`` key on an assistant answer row holding the usage of the
+# run that produced the answer (see ``turn_settlement.turn_usage_payload``).
+ASSISTANT_RUN_USAGE_METADATA_KEY = "run_usage"
 
 QUESTION_MESSAGE_TYPE = "question"
 SUPERSEDED_MESSAGE_TYPE = "question_superseded"
@@ -230,6 +236,7 @@ def claim_user_message_delivery_no_commit(
     *,
     attachments: Optional[List[Dict[str, Any]]] = None,
     turn_id: str,
+    message_metadata: Optional[Dict[str, Any]] = None,
 ) -> UserMessageDeliveryClaim:
     """Stage a delivery claim without committing the caller's transaction.
 
@@ -266,6 +273,7 @@ def claim_user_message_delivery_no_commit(
         turn_id=turn_id,
         delivery_status=DELIVERY_PENDING,
         attachments=attachments,
+        message_metadata=message_metadata or None,
     )
     message = stage_chat_message_no_commit(db, message)
     # Before the insert, not after it: this is the one staging path that
@@ -402,6 +410,29 @@ def withdraw_pending_user_message_delivery_sync(task_id: int, turn_id: str) -> b
         )
         db.commit()
         return removed == 1
+
+
+def withdraw_pending_user_message_delivery_no_commit(
+    db: Session, task_id: int, turn_id: str
+) -> bool:
+    """The conditional DELETE of ``withdraw_pending_user_message_delivery_sync``
+    in the caller's transaction; returns whether the row was removed.
+
+    The caller commits, so it can remove rows of its own in the same
+    transaction.
+    """
+
+    removed = (
+        db.query(TaskChatMessage)
+        .filter(
+            TaskChatMessage.task_id == task_id,
+            TaskChatMessage.role == "user",
+            TaskChatMessage.turn_id == turn_id,
+            TaskChatMessage.delivery_status == DELIVERY_PENDING,
+        )
+        .delete(synchronize_session=False)
+    )
+    return removed == 1
 
 
 def supersede_legacy_question_rows(db: Session, *, task_id: int) -> int:
@@ -651,6 +682,7 @@ def persist_user_message(
     *,
     attachments: Optional[List[Dict[str, Any]]] = None,
     turn_id: Optional[str] = None,
+    message_metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[TaskChatMessage]:
     return _persist_message(
         db=db,
@@ -661,6 +693,7 @@ def persist_user_message(
         message_type="user_message",
         attachments=attachments,
         turn_id=turn_id,
+        message_metadata=message_metadata,
     )
 
 
@@ -673,6 +706,7 @@ def persist_user_message_no_commit(
     attachments: Optional[List[Dict[str, Any]]] = None,
     turn_id: Optional[str] = None,
     delivery_status: Optional[str] = None,
+    message_metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[TaskChatMessage]:
     """``persist_user_message`` variant that stages the row but does NOT commit.
 
@@ -703,6 +737,7 @@ def persist_user_message_no_commit(
         # callers may want to distinguish "no attachments specified" from
         # "attachments key was set, just empty".
         attachments=attachments,
+        message_metadata=message_metadata or None,
     )
     message = stage_chat_message_no_commit(db, message)
     touch_task_last_activity(db, task_id)
@@ -747,6 +782,19 @@ def persist_assistant_message(
     )
 
 
+def run_usage_message_metadata(
+    run_usage: TurnUsage | None,
+) -> Dict[str, Any] | None:
+    """The ``message_metadata`` of an answer row written by a run with usage.
+
+    ``None`` when the run recorded no usage: the row then carries no metadata,
+    exactly as a row written without this argument.
+    """
+    if run_usage is None:
+        return None
+    return {ASSISTANT_RUN_USAGE_METADATA_KEY: turn_usage_payload(run_usage)}
+
+
 def persist_assistant_message_no_commit(
     db: Session,
     task_id: int,
@@ -759,6 +807,7 @@ def persist_assistant_message_no_commit(
     content_is_reconciled: bool = False,
     source_event_id: Optional[str] = None,
     execution_event_id: Optional[str] = None,
+    message_metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[TaskChatMessage]:
     """Stage an assistant transcript row for an atomic caller-owned commit."""
 
@@ -797,6 +846,7 @@ def persist_assistant_message_no_commit(
         set_committed_value(existing, "content", normalized_content)
         set_committed_value(existing, "interactions", interactions)
         set_committed_value(existing, "attachments", None)
+        set_committed_value(existing, "message_metadata", message_metadata or None)
         return existing
     if not normalized_content:
         return None
@@ -811,6 +861,7 @@ def persist_assistant_message_no_commit(
         attachments=None,
         source_event_id=source_event_id,
         execution_event_id=execution_event_id,
+        message_metadata=message_metadata or None,
     )
     if execution_event_id is not None:
         db.add(message)
@@ -994,6 +1045,11 @@ def load_task_transcript_window(
     query = db.query(TaskChatMessage).filter(
         TaskChatMessage.task_id == task_id,
         TaskChatMessage.message_type != INPUT_REVIEW_REJECTED_MESSAGE_TYPE,
+        # A result card only displays data the run already holds in its tool
+        # results, and the agent still answers in its own words; replaying the
+        # card as a title-only assistant turn would mislead the model. The v2
+        # context skips it too.
+        TaskChatMessage.message_type.is_distinct_from(RESULT_CARD_MESSAGE_TYPE),
         or_(
             TaskChatMessage.role != "user",
             TaskChatMessage.delivery_status.is_distinct_from(DELIVERY_FAILED),
@@ -1152,6 +1208,7 @@ def _persist_message(
     turn_id: Optional[str] = None,
     delivery_status: Optional[str] = None,
     source_event_id: Optional[str] = None,
+    message_metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[TaskChatMessage]:
     normalized_content = content.strip()
     if not normalized_content and not attachments:
@@ -1170,6 +1227,7 @@ def _persist_message(
         # Pass through ``attachments`` directly so an explicit empty list
         # round-trips as ``[]`` rather than being coerced to ``NULL``.
         attachments=attachments,
+        message_metadata=message_metadata or None,
     )
     message = stage_chat_message_no_commit(db, message)
     touch_task_last_activity(db, task_id)

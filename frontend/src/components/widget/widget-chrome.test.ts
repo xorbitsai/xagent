@@ -29,6 +29,9 @@ function iframeEl() {
 }
 
 function fromIframe(type: string) {
+  if (["ready", "reconnect_request", "session_connection_open"].includes(type) && !iframeEl()?.getAttribute("src")) {
+    throw new Error(`iframe sent ${type} before it was loaded`)
+  }
   window.dispatchEvent(new MessageEvent("message", {
     data: { xagent: true, v: 1, type },
     origin: HOST,
@@ -150,10 +153,12 @@ describe("widget chrome", () => {
     expect(fabEl()).toHaveAttribute("aria-label", "Open chat")
 
     fabEl()?.click()
-    expect(fabEl()).toHaveAttribute("aria-label", "Close chat")
+    expect(fabEl()).toHaveAttribute("aria-label", "Minimize chat")
+    expect(fabEl()?.innerHTML).toContain("M16.59 8.59L12 13.17")
 
     fabEl()?.click()
     expect(fabEl()).toHaveAttribute("aria-label", "Open chat")
+    expect(fabEl()?.innerHTML).toContain("M20 2H4")
   })
 
   it("closes the panel when the iframe posts widget_close", () => {
@@ -271,13 +276,28 @@ describe("widget chrome", () => {
       return vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
     }
 
-    it("holds the message until the panel is first opened", () => {
-      const postToIframe = runWithInitialMessage()
+    // Opens the panel and waits for the iframe to load; an iframe can only
+    // send requests after that. jsdom gives a navigated iframe a new window,
+    // so the returned spy is on the loaded one.
+    async function openAndLoad() {
+      fabEl()?.click()
+      await vi.waitFor(() => expect(iframeEl()?.getAttribute("src")).toBeTruthy())
+      return vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+    }
 
-      fromIframe("initial_message_request")
-      expect(postToIframe).not.toHaveBeenCalled()
+    it("delivers the message once the panel is opened and the iframe asks for it", async () => {
+      runWithInitialMessage()
+
+      // Nothing is requested from the iframe before the first open.
+      expect(iframeEl()?.getAttribute("src")).toBeNull()
+      expect(fetchMock).not.toHaveBeenCalled()
 
       fabEl()?.click()
+      await vi.waitFor(() => expect(iframeEl()?.getAttribute("src")).toContain("embed_ticket="))
+      // jsdom gives a navigated iframe a new window, so spy on the loaded one.
+      const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+      expect(postToIframe).not.toHaveBeenCalled()
+      fromIframe("initial_message_request")
       expect(postToIframe).toHaveBeenCalledTimes(1)
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("hello agent"), HOST)
     })
@@ -291,11 +311,10 @@ describe("widget chrome", () => {
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("hello agent"), HOST)
     })
 
-    it("answers a repeated request until the iframe acknowledges, then never again", () => {
-      const postToIframe = runWithInitialMessage()
+    it("answers a repeated request until the iframe acknowledges, then never again", async () => {
+      runWithInitialMessage()
+      const postToIframe = await openAndLoad()
       fromIframe("initial_message_request")
-      // The iframe's listener went away (not ready) before the first open.
-      fabEl()?.click()
       expect(postToIframe).toHaveBeenCalledTimes(1)
 
       // Closing and reopening does not repost without a new request.
@@ -327,12 +346,12 @@ describe("widget chrome", () => {
       expect(widgetScript).toContain(`var MAX_INITIAL_MESSAGE_LENGTH = ${MAX_INITIAL_MESSAGE_LENGTH};`)
     })
 
-    it("reads the attribute at delivery, not at load", () => {
-      const postToIframe = runWithInitialMessage("early")
-      fromIframe("initial_message_request")
+    it("reads the attribute at delivery, not at load", async () => {
+      runWithInitialMessage("early")
 
       document.currentScript!.setAttribute("data-initial-message", "late")
-      fabEl()?.click()
+      const postToIframe = await openAndLoad()
+      fromIframe("initial_message_request")
 
       expect(postToIframe).toHaveBeenCalledWith(initialMessage("late"), HOST)
     })
@@ -476,6 +495,7 @@ describe("widget chrome", () => {
       "data-widget-key": "widget-secret",
       "data-prompt-context": '{"product.sku":"SKU-IN-URL-SENTINEL"}',
     })
+    fabEl()?.click()
 
     await vi.waitFor(() => {
       expect(iframeEl()!.src).toContain("embed_ticket=t")
@@ -506,21 +526,160 @@ describe("widget chrome", () => {
     fromIframe("widget_expand")
 
     expect(panelEl()).not.toHaveClass("expanded")
-    expect(postToIframe).toHaveBeenCalledWith(
-      { xagent: true, v: 1, type: "widget_expand_rejected" },
-      HOST,
-    )
+    // The size report follows the rejection; widget_expand_rejected stays for
+    // older iframes and for the resize-to-mobile collapse, which sends only
+    // that message.
+    expect(postToIframe.mock.calls).toEqual([
+      [{ xagent: true, v: 1, type: "widget_expand_rejected" }, HOST],
+      [{ xagent: true, v: 1, type: "widget_expand_state", expanded: false }, HOST],
+    ])
   })
 
-  it("does not tell the iframe to correct itself when widget_expand actually succeeds", () => {
+  it.each([
+    { name: "widget_expand", messages: ["widget_expand"], reports: [true] },
+    { name: "widget_collapse", messages: ["widget_expand", "widget_collapse"], reports: [true, false] },
+  ])("answers $name with the resulting size and nothing else", ({ messages, reports }) => {
     runWidget()
     fabEl()?.click()
     const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
 
+    for (const message of messages) fromIframe(message)
+
+    expect(panelEl()!.classList.contains("expanded")).toBe(reports.at(-1))
+    expect(postToIframe.mock.calls).toEqual(reports.map((expanded) => [
+      { xagent: true, v: 1, type: "widget_expand_state", expanded },
+      HOST,
+    ]))
+  })
+
+  it("ends on the panel's real size when a host open({ expanded: true }) lands between a menu collapse and its arrival", () => {
+    runWidget()
+    fabEl()?.click()
     fromIframe("widget_expand")
+    const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+
+    // The menu's collapse click is still in flight when the host page asks for
+    // the expanded size; the report for the host's call reaches the iframe
+    // first and the collapse is applied afterwards.
+    ;(window as unknown as { XagentWidget: { open: (options: unknown) => void } }).XagentWidget.open({ expanded: true })
+    fromIframe("widget_collapse")
+
+    expect(panelEl()).not.toHaveClass("expanded")
+    expect(postToIframe.mock.calls).toEqual([
+      [{ xagent: true, v: 1, type: "widget_expand_state", expanded: true }, HOST],
+      [{ xagent: true, v: 1, type: "widget_expand_state", expanded: false }, HOST],
+    ])
+  })
+
+  describe("data-expanded", () => {
+    const W_BAD_DATA_EXPANDED = 'Xagent Widget: data-expanded must be "true" or "false"; ignoring it.'
+    const expandState = (expanded: boolean) => ({ xagent: true, v: 1, type: "widget_expand_state", expanded })
+
+    function runExpanded(value: string | null) {
+      runWidget(value === null
+        ? { "data-widget-key": "widget-secret" }
+        : { "data-widget-key": "widget-secret", "data-expanded": value })
+      return vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+    }
+
+    it.each([
+      { name: "\"true\"", value: "true", expanded: true, warns: false },
+      { name: "\" TRUE \"", value: " TRUE ", expanded: true, warns: false },
+      { name: "\"false\"", value: "false", expanded: false, warns: false },
+      { name: "an empty value", value: "", expanded: false, warns: false },
+      { name: "no attribute", value: null, expanded: false, warns: false },
+      { name: "\"yes\"", value: "yes", expanded: false, warns: true },
+    ])("sizes the first FAB open for $name", ({ value, expanded, warns }) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+      const postToIframe = runExpanded(value)
+
+      fabEl()?.click()
+
+      expect(panelEl()).toHaveClass("open")
+      expect(panelEl()!.classList.contains("expanded")).toBe(expanded)
+      expect(postToIframe.mock.calls).toEqual(expanded ? [[expandState(true), HOST]] : [])
+      // Later opens do not read the attribute again, so it warns at most once.
+      fabEl()?.click()
+      fabEl()?.click()
+      expect(warn.mock.calls).toEqual(warns ? [[W_BAD_DATA_EXPANDED]] : [])
+    })
+
+    it("does not try again on a later open once a mobile first open spent it", () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 })
+      const postToIframe = runExpanded("true")
+      fabEl()?.click()
+      fabEl()?.click()
+
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 })
+      fabEl()?.click()
+
+      expect(panelEl()).toHaveClass("open")
+      expect(panelEl()).not.toHaveClass("expanded")
+      expect(postToIframe.mock.calls).toEqual([[expandState(false), HOST]])
+    })
+
+    it("applies only to the first open of the page view", () => {
+      runExpanded("true")
+      fabEl()?.click()
+      expect(panelEl()).toHaveClass("expanded")
+
+      fromIframe("widget_collapse")
+      fabEl()?.click()
+      fabEl()?.click()
+
+      expect(panelEl()).toHaveClass("open")
+      expect(panelEl()).not.toHaveClass("expanded")
+    })
+
+    it("reads the attribute at the first open, not at load", () => {
+      runExpanded(null)
+
+      document.currentScript!.setAttribute("data-expanded", "true")
+      fabEl()?.click()
+
+      expect(panelEl()).toHaveClass("expanded")
+    })
+
+    it("does not expand a first open on a mobile viewport, and says so", () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 })
+      const postToIframe = runExpanded("true")
+
+      fabEl()?.click()
+
+      expect(panelEl()).toHaveClass("open")
+      expect(panelEl()).not.toHaveClass("expanded")
+      expect(postToIframe.mock.calls).toEqual([[expandState(false), HOST]])
+    })
+  })
+
+  it.each([
+    { name: "expanded", expanded: true },
+    { name: "normal", expanded: false },
+  ])("answers widget_chrome_ready with the current size ($name)", ({ expanded }) => {
+    runWidget()
+    fabEl()?.click()
+    if (expanded) fromIframe("widget_expand")
+    const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+
+    fromIframe("widget_chrome_ready")
+
+    expect(panelEl()).toHaveClass("xagent-widget-chrome-ready")
+    expect(postToIframe.mock.calls).toEqual([
+      [{ xagent: true, v: 1, type: "widget_expand_state", expanded }, HOST],
+    ])
+  })
+
+  it("answers widget_chrome_ready with the size an open({ expanded: true }) set before the iframe loaded", () => {
+    runWidget()
+    ;(window as unknown as { XagentWidget: { open: (options: unknown) => void } }).XagentWidget.open({ expanded: true })
+    const postToIframe = vi.spyOn(iframeEl()!.contentWindow!, "postMessage")
+
+    fromIframe("widget_chrome_ready")
 
     expect(panelEl()).toHaveClass("expanded")
-    expect(postToIframe).not.toHaveBeenCalled()
+    expect(postToIframe.mock.calls).toEqual([
+      [{ xagent: true, v: 1, type: "widget_expand_state", expanded: true }, HOST],
+    ])
   })
 
   it("keeps the .expanded rule (and its resize-handle override) scoped above the mobile breakpoint", () => {

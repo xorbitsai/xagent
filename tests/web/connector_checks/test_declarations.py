@@ -10,11 +10,13 @@ import pytest
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import GateDecisionValue
 from xagent.web.connector_checks.declarations import (
     ConnectorChecks,
+    Contains,
     CreatedRef,
     DeclarationError,
     EachHasKeys,
     Equals,
     ExpectedVerdict,
+    FirstWhere,
     HasKeys,
     IsType,
     ItemRef,
@@ -150,6 +152,36 @@ def test_a_complete_declaration_is_valid() -> None:
     validate_connector_checks(_checks())
 
 
+def test_an_assertion_path_may_take_the_first_item_where_a_key_matches() -> None:
+    first = FirstWhere("messageType", "message")
+    validate_connector_checks(
+        _checks(
+            reads=(
+                _read(
+                    assertions=(
+                        Equals(("messages", first, "id"), "m-1"),
+                        Contains(("messages", first, "body"), "seed"),
+                    )
+                ),
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize(("key", "value"), [("", "x"), (1, "x"), ("a", 1), ("a", None)])
+def test_first_where_takes_a_non_empty_key_and_a_string_value(
+    key: Any, value: Any
+) -> None:
+    with pytest.raises(ValueError, match="FirstWhere takes a non-empty key"):
+        FirstWhere(key, value)
+
+
+@pytest.mark.parametrize("kind", [CreatedRef, ItemRef])
+def test_a_reference_path_takes_no_first_where(kind: Any) -> None:
+    with pytest.raises(ValueError, match="path"):
+        kind(("items", FirstWhere("type", "issue"), "id"))
+
+
 def test_a_connector_with_only_exemptions_is_valid() -> None:
     validate_connector_checks(
         ConnectorChecks(
@@ -185,6 +217,45 @@ def _read(**changes: Any) -> ReadCheck:
 @pytest.mark.parametrize(
     ("checks", "message"),
     [
+        pytest.param(
+            _checks(
+                writes=(
+                    _write(
+                        expected_verdicts={
+                            "jira_create_issue": ["deny"],
+                            "jira_delete_issue": "deny",
+                        }
+                    ),
+                )
+            ),
+            "expected verdict",
+            id="unhashable-verdict",
+        ),
+        pytest.param(
+            _checks(reads=(_read(assertions=StatusSuccess()),)),
+            "assertions must be a tuple",
+            id="assertions-not-a-tuple",
+        ),
+        pytest.param(
+            _checks(reads=(_read(assertions=("status",)),)),
+            "unknown assertion str",
+            id="unknown-assertion",
+        ),
+        pytest.param(
+            _checks(reads=(_read(assertions=(Length((), min=None),)),)),  # type: ignore[arg-type]
+            "length bounds",
+            id="length-min-not-an-integer",
+        ),
+        pytest.param(
+            _checks(reads=(_read(assertions=(Length((), max="1"),)),)),  # type: ignore[arg-type]
+            "length bounds",
+            id="length-max-not-an-integer",
+        ),
+        pytest.param(
+            _checks(reads=(_read(assertions=(L3Envelope(None),)),)),  # type: ignore[arg-type]
+            "keys must be a tuple",
+            id="l3-envelope-keys-not-a-tuple",
+        ),
         (_checks(app_id="Jira"), "app id"),
         (_checks(reads=(_read(id="gmail.extra"),)), "must start with 'jira.'"),
         (_checks(reads=(_read(id="jira.Extra"),)), "check id"),
@@ -209,6 +280,7 @@ def _read(**changes: Any) -> ReadCheck:
         (_checks(reads=(_read(assertions=(Length((), min=-1),)),)), "length"),
         (_checks(reads=(_read(assertions=(HasKeys((), ()),)),)), "keys"),
         (_checks(reads=(_read(assertions=(EachHasKeys(("a",), ()),)),)), "keys"),
+        (_checks(reads=(_read(assertions=(Contains(("a",), ""),)),)), "Contains"),
         (_checks(reads=(_read(assertions=(IsType((), "list"),)),)), "type"),  # type: ignore[arg-type]
         (
             _checks(reads=(_read(assertions=(HasKeys((-1,), ("a",)),)),)),
@@ -912,9 +984,22 @@ def _read(**changes: Any) -> ReadCheck:
         ),
         (_checks(sweep=_sweep(items=("issues", -1))), "invalid path segment"),
         (_checks(sweep=_sweep(items="issues")), "a path must be a tuple"),
+        (
+            _checks(sweep=_sweep(items=("issues", FirstWhere("type", "issue")))),
+            "only an assertion's path may hold FirstWhere",
+        ),
+        (
+            _checks(
+                writes=(
+                    _write(tenant_pin=_pin(path=("sites", FirstWhere("a", "b"), "id"))),
+                )
+            ),
+            "only an assertion's path may hold FirstWhere",
+        ),
         (_checks(sweep=_sweep(name=())), "name path"),
         (_checks(sweep=_sweep(name="summary")), "name path"),
         (_checks(sweep=_sweep(name=("summary", -1))), "name path"),
+        (_checks(sweep=_sweep(name=("fields", FirstWhere("a", "b")))), "name path"),
         (ConnectorChecks("custom-foo"), "result label"),
         (ConnectorChecks("a" * 65), "result label"),
     ],

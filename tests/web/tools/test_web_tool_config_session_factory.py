@@ -6,6 +6,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType, SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1874,7 +1875,7 @@ class _MediaModel:
     abilities: tuple[str, ...] = ("generate",)
 
 
-def _media_config(*, excluded_model_ids=(), **snapshot_values):
+def _media_config(*, excluded_model_ids=(), allowed_model_ids=None, **snapshot_values):
     from xagent.web.tools.config import (
         _ToolFactoryRuntimeLoadPlan,
         _ToolFactoryRuntimeSnapshot,
@@ -1899,6 +1900,7 @@ def _media_config(*, excluded_model_ids=(), **snapshot_values):
         request=None,
         user_id=1,
         excluded_model_ids=frozenset(excluded_model_ids),
+        allowed_model_ids=allowed_model_ids,
     )
     cfg._factory_runtime_snapshot = _ToolFactoryRuntimeSnapshot(
         plan=plan, **snapshot_values
@@ -3173,7 +3175,7 @@ def test_legacy_oauth_session_uses_engine_when_caller_is_connection_bound():
     caller_db = Session(bind=connection)
     cfg = WebToolConfig(db=caller_db, request=None, user_id=1)
 
-    oauth_db = cfg._new_legacy_oauth_session()
+    oauth_db = cfg._legacy_oauth_session_factory()()
     try:
         assert caller_db.get_bind() is connection
         assert oauth_db.get_bind() is engine
@@ -3301,6 +3303,84 @@ def _assert_scope_derived_caches_dropped(cfg: WebToolConfig) -> None:
     assert cfg._cached_mcp_configs is None
     assert cfg._factory_runtime_snapshot is None
     assert cfg._pending_runtime_policy is None
+
+
+def test_set_tool_selection_spec_swaps_only_a_different_selection():
+    spec = ToolSelectionSpec.from_raw(tool_categories=["basic", "mcp:store"])
+    cfg = WebToolConfig(
+        db=None, request=None, tool_selection_spec=spec, include_mcp_tools=True
+    )
+    _prime_scope_derived_caches(cfg)
+
+    # An equal selection, however its categories were ordered: a no-op that
+    # keeps the spec object and everything built for it.
+    same = ToolSelectionSpec.from_raw(tool_categories=["mcp:store", "basic"])
+    assert cfg.set_tool_selection_spec(same, include_mcp_tools=True) is False
+    assert cfg.get_tool_selection_spec() is spec
+    _assert_scope_derived_caches_primed(cfg)
+
+    # Another selection: swapped in, and what was built for the old one is dropped.
+    narrowed = ToolSelectionSpec.from_raw(tool_categories=["basic"])
+    assert cfg.set_tool_selection_spec(narrowed, include_mcp_tools=False) is True
+    assert cfg.get_tool_selection_spec() is narrowed
+    _assert_scope_derived_caches_dropped(cfg)
+
+    # The MCP flag alone counts as a change (an actor-marked turn forces it).
+    _prime_scope_derived_caches(cfg)
+    assert cfg.set_tool_selection_spec(narrowed, include_mcp_tools=True) is True
+    _assert_scope_derived_caches_dropped(cfg)
+
+
+@pytest.mark.asyncio
+async def test_a_config_scan_started_before_a_selection_change_is_not_published():
+    spec_a = ToolSelectionSpec.from_raw(tool_categories=["mcp:a"])
+    spec_ab = ToolSelectionSpec.from_raw(tool_categories=["mcp:a", "mcp:b"])
+    cfg = WebToolConfig(
+        db=None,
+        request=None,
+        user_id=1,
+        tool_selection_spec=spec_a,
+        include_mcp_tools=True,
+    )
+    visible = [{"name": "a", "config": {}}]
+    scans: list[list[str]] = []
+    in_oauth = asyncio.Event()
+    finish_oauth = asyncio.Event()
+    hold_next_scan = False
+
+    async def scan() -> list[dict[str, Any]]:
+        cfg._reset_mcp_config_load_cache_state()  # as a real scan starts
+        rows = list(visible)  # the rows are read first ...
+        scans.append([row["name"] for row in rows])
+        if hold_next_scan:
+            in_oauth.set()
+            await finish_oauth.wait()  # ... then per-server OAuth resolution is awaited
+        return rows
+
+    cfg._load_mcp_server_configs = scan  # type: ignore[method-assign]
+
+    # Nothing invalidated: one scan, published, and the next read does not scan again.
+    assert [row["name"] for row in await cfg.get_mcp_server_configs()] == ["a"]
+    assert [row["name"] for row in await cfg.get_mcp_server_configs()] == ["a"]
+    assert scans == [["a"]] and cfg._cached_mcp_configs is not None
+
+    # A scan is suspended in OAuth resolution when the owner connects B and selects it.
+    cfg._discard_cached_mcp_configs()
+    scans.clear()
+    hold_next_scan = True
+    old_scan = asyncio.create_task(cfg.get_mcp_server_configs())
+    await in_oauth.wait()
+    visible.append({"name": "b", "config": {}})
+    assert cfg.set_tool_selection_spec(spec_ab, include_mcp_tools=True) is True
+    hold_next_scan = False
+    finish_oauth.set()
+    assert [row["name"] for row in await old_scan] == ["a"]
+
+    # The old result was not kept, so the retry scans the current rows and gets B.
+    assert cfg._cached_mcp_configs is None
+    assert [row["name"] for row in await cfg.get_mcp_server_configs()] == ["a", "b"]
+    assert scans == [["a"], ["a", "b"]]
+    assert [row["name"] for row in cfg._cached_mcp_configs or []] == ["a", "b"]
 
 
 def test_set_execution_scope_swaps_the_scope_and_drops_scope_derived_caches():
@@ -3475,3 +3555,274 @@ def test_custom_api_config_loader_propagates_runtime_view_resolution_error(monke
 
     assert exc_info.value.code == ERROR_CONNECTOR_RUNTIME_UNAVAILABLE
     assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    ("getter_name", "snapshot_field", "keys_are_model_ids"),
+    [
+        ("get_image_models", "image_models", True),
+        ("get_video_models", "video_models", True),
+        ("get_asr_models", "asr_models", False),
+        ("get_tts_models", "tts_models", False),
+        ("get_music_models", "music_models", True),
+        ("get_sound_effect_models", "sound_effect_models", True),
+    ],
+)
+def test_only_the_allowed_model_survives_in_each_media_dict(
+    getter_name, snapshot_field, keys_are_model_ids
+):
+    allowed = _MediaModel("allowed-id")
+    other = _MediaModel("other-id")
+
+    def key(model):
+        # ASR/TTS dicts are legacy-keyed by model name, not by model id.
+        return model.model_id if keys_are_model_ids else f"name-{model.model_id}"
+
+    cfg = _media_config(
+        allowed_model_ids={"allowed-id"},
+        **{snapshot_field: {key(allowed): allowed, key(other): other}},
+    )
+
+    models = getattr(cfg, getter_name)()
+    assert models == {key(allowed): allowed}
+    assert other not in models.values()
+
+
+@pytest.mark.parametrize(
+    ("getter_name", "models_field", "default_field", "ability"),
+    [
+        ("get_video_model", "video_models", "video_model", "generate"),
+        ("get_asr_model", "asr_models", "asr_model", "asr"),
+        ("get_tts_model", "tts_models", "tts_model", "tts"),
+        ("get_music_model", "music_models", "music_model", "generate"),
+        (
+            "get_sound_effect_model",
+            "sound_effect_models",
+            "sound_effect_model",
+            "generate",
+        ),
+    ],
+)
+def test_a_default_outside_the_allow_list_is_repicked_from_it(
+    getter_name, models_field, default_field, ability
+):
+    unlisted_default = _MediaModel("default-id", (ability,))
+    allowed = _MediaModel("allowed-id", (ability,))
+    cfg = _media_config(
+        allowed_model_ids={"allowed-id"},
+        **{
+            models_field: {
+                unlisted_default.model_id: unlisted_default,
+                allowed.model_id: allowed,
+            },
+            default_field: unlisted_default,
+        },
+    )
+    assert getattr(cfg, getter_name)() is allowed
+
+
+@pytest.mark.parametrize(
+    ("getter_name", "ability", "wrong_ability"),
+    [
+        ("get_image_generate_model", "generate", "edit"),
+        ("get_image_edit_model", "edit", "generate"),
+    ],
+)
+def test_an_image_default_outside_the_allow_list_keeps_the_ability_check(
+    getter_name, ability, wrong_ability
+):
+    unlisted_default = _MediaModel("default-id", (ability,))
+    wrong = _MediaModel("wrong-ability", (wrong_ability,))
+    right = _MediaModel("right-ability", (ability,))
+    cfg = _media_config(
+        # Both survivors are allowed; only one of them can serve this default,
+        # and the wrong one comes first.
+        allowed_model_ids={"wrong-ability", "right-ability"},
+        image_models={"wrong": wrong, "right": right},
+        image_generate_model=unlisted_default,
+        image_edit_model=unlisted_default,
+    )
+    assert getattr(cfg, getter_name)() is right
+
+
+def test_a_default_outside_the_allow_list_without_a_capable_model_is_none():
+    unlisted_default = _MediaModel("default-id", ("generate",))
+    edit_only = _MediaModel("edit-only", ("edit",))
+    cfg = _media_config(
+        allowed_model_ids={"edit-only"},
+        image_models={"edit-only": edit_only},
+        image_generate_model=unlisted_default,
+    )
+    assert cfg.get_image_generate_model() is None
+    assert cfg.get_image_models() == {"edit-only": edit_only}
+
+
+def test_an_empty_allow_list_leaves_every_media_kind_empty():
+    image = _MediaModel("image-id", ("generate", "edit"))
+    video = _MediaModel("video-id", ("generate",))
+    asr = _MediaModel("asr-id", ("asr",))
+    tts = _MediaModel("tts-id", ("tts",))
+    music = _MediaModel("music-id", ("generate",))
+    sound_effect = _MediaModel("sound-id", ("generate",))
+    cfg = _media_config(
+        allowed_model_ids=frozenset(),
+        image_models={"image-id": image},
+        image_generate_model=image,
+        image_edit_model=image,
+        video_models={"video-id": video},
+        video_model=video,
+        asr_models={"name-asr": asr},
+        asr_model=asr,
+        tts_models={"name-tts": tts},
+        tts_model=tts,
+        music_models={"music-id": music},
+        music_model=music,
+        sound_effect_models={"sound-id": sound_effect},
+        sound_effect_model=sound_effect,
+    )
+
+    for models_getter in (
+        cfg.get_image_models,
+        cfg.get_video_models,
+        cfg.get_asr_models,
+        cfg.get_tts_models,
+        cfg.get_music_models,
+        cfg.get_sound_effect_models,
+    ):
+        assert models_getter() == {}
+    for default_getter in (
+        cfg.get_image_generate_model,
+        cfg.get_image_edit_model,
+        cfg.get_video_model,
+        cfg.get_asr_model,
+        cfg.get_tts_model,
+        cfg.get_music_model,
+        cfg.get_sound_effect_model,
+    ):
+        assert default_getter() is None
+
+
+def test_a_none_allow_list_never_loads_a_kind_mapping(monkeypatch):
+    snapshot, _ = _factory_model_snapshot("no-bound")
+    cfg = WebToolConfig(db=object(), request=None, user_id=1, allowed_model_ids=None)
+    cfg._factory_runtime_snapshot = snapshot
+
+    loads: list[str] = []
+
+    def make_spy(name):
+        def spy():
+            loads.append(name)
+            return {}
+
+        return spy
+
+    for name in (
+        "get_image_models",
+        "get_video_models",
+        "get_asr_models",
+        "get_tts_models",
+        "get_music_models",
+        "get_sound_effect_models",
+    ):
+        monkeypatch.setattr(cfg, name, make_spy(name))
+
+    for default_getter in (
+        cfg.get_image_generate_model,
+        cfg.get_image_edit_model,
+        cfg.get_video_model,
+        cfg.get_asr_model,
+        cfg.get_tts_model,
+        cfg.get_music_model,
+        cfg.get_sound_effect_model,
+    ):
+        default_getter()
+
+    assert loads == []
+
+
+def test_an_exclusion_still_wins_when_the_allow_list_names_the_same_model():
+    both = _MediaModel("both-id", ("generate",))
+    allowed_only = _MediaModel("allowed-id", ("generate",))
+    cfg = _media_config(
+        excluded_model_ids={"both-id"},
+        allowed_model_ids={"both-id", "allowed-id"},
+        music_models={"both-id": both, "allowed-id": allowed_only},
+        music_model=both,
+    )
+
+    assert cfg.get_music_models() == {"allowed-id": allowed_only}
+    # The default is on both lists: excluded wins, so it is re-picked too.
+    assert cfg.get_music_model() is allowed_only
+
+
+def test_a_dict_key_alone_never_earns_a_place_in_the_allow_list():
+    # The key names an allowed id, but the model's own model_id does not match;
+    # the other model is allowed under a key that says nothing about it.
+    key_names_allowed = _MediaModel("absent-id")
+    allowed_under_another_key = _MediaModel("allowed-id")
+    cfg = _media_config(
+        allowed_model_ids={"allowed-id"},
+        image_models={
+            "allowed-id": key_names_allowed,
+            "some-other-key": allowed_under_another_key,
+        },
+    )
+
+    assert cfg.get_image_models() == {"some-other-key": allowed_under_another_key}
+
+
+def test_the_config_reports_its_allow_list():
+    unset = WebToolConfig(db=object(), request=None, user_id=1)
+    assert unset.get_allowed_model_ids() is None
+    assert _media_config(allowed_model_ids={"image-id"}).get_allowed_model_ids() == (
+        frozenset({"image-id"})
+    )
+    assert _media_config(allowed_model_ids=frozenset()).get_allowed_model_ids() == (
+        frozenset()
+    )
+
+
+def test_no_default_stays_none_under_an_allow_list_without_loading_a_mapping(
+    monkeypatch,
+):
+    allowed = _MediaModel("allowed-id", ("generate",))
+    cfg = _media_config(
+        allowed_model_ids=frozenset({"allowed-id"}),
+        video_models={"allowed-id": allowed},
+        video_model=None,
+    )
+    loads: list[str] = []
+
+    def spy():
+        loads.append("get_video_models")
+        return {"allowed-id": allowed}
+
+    monkeypatch.setattr(cfg, "get_video_models", spy)
+
+    # A kind with no default keeps none: the allow-list bounds which model a
+    # default may be, it does not invent one.
+    assert cfg.get_video_model() is None
+    assert loads == []
+
+
+def test_a_default_inside_the_allow_list_is_kept_without_loading_a_mapping(
+    monkeypatch,
+):
+    default = _MediaModel("allowed-id", ("generate",))
+    other = _MediaModel("other-allowed-id", ("generate",))
+    cfg = _media_config(
+        allowed_model_ids=frozenset({"allowed-id", "other-allowed-id"}),
+        # The other allowed model comes first: a re-pick would return it.
+        video_models={"other-allowed-id": other, "allowed-id": default},
+        video_model=default,
+    )
+    loads: list[str] = []
+
+    def spy():
+        loads.append("get_video_models")
+        return {"other-allowed-id": other, "allowed-id": default}
+
+    monkeypatch.setattr(cfg, "get_video_models", spy)
+
+    assert cfg.get_video_model() is default
+    assert loads == []

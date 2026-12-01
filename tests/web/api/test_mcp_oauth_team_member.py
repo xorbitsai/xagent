@@ -10,6 +10,7 @@ exchange.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -166,7 +167,7 @@ class Env:
             self.discovery_calls += 1
             return _discovery(self.discovery_resource)
 
-        async def fake_register(_server, *, redirect_uri):
+        async def fake_register(_server, *, redirect_uri, client_name):
             self.register_calls += 1
             if self.on_register is not None:
                 self.on_register()
@@ -846,6 +847,20 @@ async def test_team_member_connect_keeps_this_callback_after_redirect_uri_edit(e
 
 
 @pytest.mark.asyncio
+async def test_team_member_connect_stores_the_registered_client_name(env, monkeypatch):
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CLIENT_NAME", "Tobybot")
+
+    response = await env.connect()
+
+    assert response.status_code == 303
+    env.db.expire_all()
+    flow = env.db.query(MCPOAuthFlowState).one()
+    client = env.db.get(MCPOAuthClient, flow.mcp_oauth_client_id)
+    assert client.client_id == "dynamic-client"
+    assert client.registration_client_name == "Tobybot"
+
+
+@pytest.mark.asyncio
 async def test_team_member_callback_preflight_rejects_association_holder(env):
     state = await env.connect_state()
     exchanged: list[bool] = []
@@ -1025,6 +1040,158 @@ async def test_team_member_regional_request_must_start_on_the_callback_site(
     assert env.register_calls == 0
     assert env.db.query(MCPOAuthFlowState).count() == 0
     assert env.db.query(MCPOAuthClient).count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["brand.example.com", "callback.example.com"])
+async def test_team_member_callback_site_ignores_the_advertised_callback_base(
+    env, monkeypatch, host
+):
+    """The state cookie stays on the deployment's own site, so members start there."""
+    monkeypatch.setenv("XAGENT_APP_BASE_URL", "https://callback.example.com")
+    monkeypatch.setenv(
+        "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.example.com"
+    )
+    monkeypatch.setenv("XAGENT_DUAL_ENTRY_OAUTH_ENABLED", "true")
+    monkeypatch.setenv(
+        "XAGENT_PUBLIC_ENTRIES_JSON",
+        json.dumps(
+            [
+                {
+                    "origin": origin,
+                    "region_cookie_domain": None,
+                    "google_oidc_redirect_uri": (
+                        origin + "/api/auth/oidc/google/callback"
+                    ),
+                }
+                for origin in (
+                    "https://callback.example.com",
+                    "https://brand.example.com",
+                )
+            ]
+        ),
+    )
+
+    if host == "callback.example.com":
+        response = await env.connect(request=_regional_request(host))
+        assert response.status_code == 303
+        query = parse_qs(urlparse(response.headers["location"]).query)
+        assert query["redirect_uri"] == [
+            "https://brand.example.com/api/mcp/oauth/callback"
+        ]
+        return
+
+    with pytest.raises(HTTPException) as excinfo:
+        await env.connect(request=_regional_request(host))
+    assert _http_error(excinfo)[1]["code"] == "member_regional_oauth_unsupported"
+    assert env.db.query(MCPOAuthFlowState).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_team_member_treats_a_blank_configured_callback_as_unset(
+    env, monkeypatch
+):
+    monkeypatch.setenv(
+        "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.example.com"
+    )
+    env.edit_auth(redirect_uri="   ")
+
+    assert mcp_api._team_member_mcp_oauth_definition_refusal(env.server) is None
+    response = await env.connect()
+
+    assert response.status_code == 303
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["redirect_uri"] == ["https://brand.example.com/api/mcp/oauth/callback"]
+
+
+def test_listing_offers_no_member_sign_in_for_an_invalid_callback_base(
+    env, monkeypatch, caplog
+):
+    env.edit_auth(redirect_uri=mcp_api._mcp_oauth_callback_site_redirect_uri())
+    env.db.expire_all()
+    monkeypatch.setenv("XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "http://brand.example.com")
+
+    with caplog.at_level(logging.WARNING, logger=mcp_api.logger.name):
+        assert mcp_api._team_member_sign_in_host(env.server) is None
+
+    assert any(
+        "callback configuration is invalid" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["advertised", "site"])
+async def test_team_member_accepts_either_spelling_of_the_deployment_callback(
+    env, monkeypatch, which
+):
+    monkeypatch.setenv(
+        "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL", "https://brand.example.com"
+    )
+    configured = (
+        mcp_api._default_mcp_oauth_redirect_uri()
+        if which == "advertised"
+        else mcp_api._mcp_oauth_callback_site_redirect_uri()
+    )
+    assert configured != (
+        mcp_api._mcp_oauth_callback_site_redirect_uri()
+        if which == "advertised"
+        else mcp_api._default_mcp_oauth_redirect_uri()
+    )
+    env.edit_auth(redirect_uri=configured)
+
+    response = await env.connect()
+
+    assert response.status_code == 303
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["redirect_uri"] == [configured]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "advertised"),
+    [
+        ("site", "https://cloud.tobybot.ai/api/mcp/oauth/callback"),
+        ("branded", "https://CLOUD.TOBYBOT.AI:443/api/mcp/oauth/callback"),
+    ],
+    ids=["stored_site_callback", "stored_explicit_branded_callback"],
+)
+async def test_team_member_callback_matches_the_configured_destination_spelling(
+    env, monkeypatch, stored, advertised
+):
+    # The destination spells its DNS name and default port explicitly. A
+    # stored callback on this deployment's own site resolves to the canonical
+    # destination and must not be refused; an explicitly spelled branded
+    # callback is advertised and stored exactly as configured.
+    monkeypatch.setenv("XAGENT_APP_BASE_URL", "https://site.tobybot.ai")
+    monkeypatch.delenv("XAGENT_PUBLIC_API_BASE_URL", raising=False)
+    monkeypatch.setenv(
+        "XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL", "https://CLOUD.TOBYBOT.AI:443"
+    )
+    configured = (
+        mcp_api._mcp_oauth_callback_site_redirect_uri()
+        if stored == "site"
+        else mcp_api._default_mcp_oauth_redirect_uri()
+    )
+    env.edit_auth(redirect_uri=configured)
+    assert (
+        env.db.query(UserMCPServer)
+        .filter(UserMCPServer.user_id == env.member.id)
+        .count()
+        == 0
+    )
+
+    response = await env.connect()
+
+    assert response.status_code == 303
+    assert response.headers["location"].startswith(f"{ISSUER}/authorize")
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["redirect_uri"] == [advertised]
+    env.db.expire_all()
+    flow = env.db.query(MCPOAuthFlowState).one()
+    assert flow.redirect_uri == advertised
+    client = env.db.get(MCPOAuthClient, flow.mcp_oauth_client_id)
+    assert client.redirect_uri == advertised
 
 
 @pytest.mark.asyncio

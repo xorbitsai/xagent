@@ -441,6 +441,9 @@ const taskEventMatchesControlState = (
 type TaskStateVersionEntry = {
   version: number
   runId?: string | null
+  // The status the frame at this version reported; kept across a same-version
+  // frame of the same run that reports none.
+  status?: TaskStatus
 }
 
 const canAcceptTaskControlVersion = (
@@ -472,7 +475,7 @@ const canAcceptTaskControlVersion = (
   return true
 }
 
-const acceptTaskControlVersion = (
+export const acceptTaskControlVersion = (
   message: WebSocketMessage,
   envelope: TaskControlEnvelope,
   versions: Map<number, TaskStateVersionEntry>,
@@ -481,10 +484,16 @@ const acceptTaskControlVersion = (
   if (!envelope.isStateEvent || envelope.taskId === undefined) return true
   if (envelope.stateVersion === undefined) return true
 
+  const known = versions.get(envelope.taskId)
+  const status = envelope.status
+    ?? (known?.version === envelope.stateVersion && known.runId === envelope.runId
+      ? known.status
+      : undefined)
   versions.delete(envelope.taskId)
   versions.set(envelope.taskId, {
     version: envelope.stateVersion,
     runId: envelope.runId,
+    ...(status ? { status } : {}),
   })
   if (versions.size > MAX_TRACKED_TASK_STATE_VERSIONS) {
     const oldestTaskId = versions.keys().next().value
@@ -494,7 +503,7 @@ const acceptTaskControlVersion = (
 }
 
 export interface Interaction {
-  type: "select_one" | "select_multiple" | "text_input" | "file_upload" | "confirm" | "number_input" | "action_cards" | "connect_apps" | "teammate_summary";
+  type: "select_one" | "select_multiple" | "text_input" | "file_upload" | "confirm" | "number_input" | "action_cards" | "connect_apps" | "connect_connector" | "teammate_summary";
   field: string;
   label: string;
   /** Read-only first-run overview seeded from the hired template. */
@@ -514,16 +523,37 @@ export interface Interaction {
   apps?: string[];
   /** First-run cards group builtin OAuth apps under their shared provider. */
   group_by_provider?: boolean;
+  /** For "connect_connector": display data of the app to connect (parsed by the card, never trusted). */
+  connector?: unknown;
+  /** For "connect_connector": the id the host's save/skip/state endpoints key on. */
+  interaction_id?: string;
 }
 import {
   useWebSocket,
   MessageDeliveryError,
+  type ConnectionPhase,
   type WebSocketConnection,
   type WebSocketConnectionFailure,
 } from "@/hooks/use-websocket"
 import { ResendWaiters, mayResend, sendWithResend, type ResendOwnership } from "./chat-delivery-resend"
 import { deriveConnectionNotice, type ConnectionNotice } from "./connection-notice"
+import {
+  MESSAGE_QUEUE_LIMIT,
+  classifyQueuedSendFailure,
+  classifySendNowFailure,
+  decideComposerSubmit,
+  initialMessageQueueState,
+  isBusyRefusal,
+  isLiveInputReturnReason,
+  readTurn,
+  transitionMessageQueue,
+  type MessageQueueEvent,
+  type MessageQueueState,
+  type ObservedTaskState,
+} from "./session-message-queue"
+import { toast } from "@/components/ui/sonner"
 import { generateClientMessageId, getApiUrl, getUploadApiUrl, shouldAutoOpenTaskPreview } from "@/lib/utils"
+import { parseResultCard, type ResultCardData } from "@/components/chat/connector/types"
 import { apiRequest, classifyUploadError, getApiErrorMessage, isJsonRecord, parseApiResponse } from "@/lib/api-wrapper"
 import { clientErrorTranslationKey, isInputReviewErrorCode, readClientErrorCode, type ClientErrorCode } from "@/lib/client-errors"
 import { normalizeUploadFileIds } from "@/lib/upload-file-ids"
@@ -753,7 +783,7 @@ export const normalizeInteractions = (value: unknown): Interaction[] => {
       const field = seenFields.has(baseField) ? `${baseField}_${index}` : baseField
       seenFields.add(field)
       if (
-        !["select_one", "select_multiple", "text_input", "file_upload", "confirm", "number_input", "action_cards", "connect_apps", "teammate_summary"].includes(type) ||
+        !["select_one", "select_multiple", "text_input", "file_upload", "confirm", "number_input", "action_cards", "connect_apps", "connect_connector", "teammate_summary"].includes(type) ||
         typeof field !== "string" ||
         !field.trim()
       ) {
@@ -797,6 +827,10 @@ export const normalizeInteractions = (value: unknown): Interaction[] => {
       if (Array.isArray(item.accept) || typeof item.accept === "string") normalized.accept = item.accept
       if (typeof item.multiple === "boolean") normalized.multiple = item.multiple
       if (typeof item.group_by_provider === "boolean") normalized.group_by_provider = item.group_by_provider
+      if (type === "connect_connector") {
+        if (item.connector && typeof item.connector === "object") normalized.connector = item.connector
+        if (typeof item.interaction_id === "string" && item.interaction_id) normalized.interaction_id = item.interaction_id
+      }
       if (Array.isArray(item.apps)) {
         normalized.apps = item.apps.filter((app: unknown): app is string => typeof app === "string")
       }
@@ -837,6 +871,8 @@ interface Message {
   interactionRequestId?: string
   isSystemNotice?: boolean
   isOptimistic?: boolean
+  /** Persisted connector result card (metadata.display === "result_card"). */
+  resultCard?: ResultCardData
 }
 
 export type TaskRuntimeExtensions = Record<string, Record<string, unknown>>
@@ -1683,12 +1719,14 @@ export interface AppState {
   // Current context-window usage from the latest LLM call, for the usage gauge.
   contextUsage: { tokens: number; threshold: number } | null
   sessionConversation: SessionConversationState
+  messageQueue: MessageQueueState
 }
 
 type AppAction =
   | { type: "SET_STREAM_RECOVERY"; payload: number | null }
   | { type: "RECONCILE_STREAM_OUTPUT"; payload: { runId: string; output: string; timestamp: string; interrupted: boolean } }
   | { type: "SESSION_CONVERSATION"; payload: SessionConversationAction }
+  | { type: "SET_MESSAGE_QUEUE"; payload: MessageQueueState }
   | { type: "SET_TASK_ID"; payload: number | null }
   | { type: "ADOPT_SESSION_TASK"; payload: { taskId: number; task: Task } }
   | { type: "RESET_SESSION_CONVERSATION" }
@@ -1773,6 +1811,7 @@ export const createInitialState = (): AppState => ({
   isHistoryLoading: false,
   contextUsage: null,
   sessionConversation: { ...initialSessionConversationState },
+  messageQueue: initialMessageQueueState,
 })
 
 function settlementTargetMessageIndex(
@@ -1831,6 +1870,8 @@ export function projectAppState(state: AppState, action: AppAction): AppState {
           action.payload,
         ),
       }
+    case "SET_MESSAGE_QUEUE":
+      return { ...state, messageQueue: action.payload }
     case "SET_HISTORY_LOADING":
       return { ...state, isHistoryLoading: action.payload }
 
@@ -1958,16 +1999,14 @@ export function projectAppState(state: AppState, action: AppAction): AppState {
         }
       }
 
-      // One assistant question can be delivered twice -- live, then replayed
-      // from the transcript after a reconnect -- under one event identity but
-      // with different text, because the replayed copy carries the rendered
-      // interaction list. Identity decides, never text: #2250 is the record
-      // of what text matching costs. The mounted bubble is kept rather than
-      // replaced so an open clarification form is not remounted under the
-      // visitor; the re-delivery only fills in what the bubble lacks. Content
-      // is deliberately not among those fields: one event id is one question,
-      // and the replayed copy differs only by the rendered interaction list
-      // the form already draws.
+      // A message with one event identity can be delivered twice: live, then
+      // replayed after a reconnect. A replayed question carries the rendered
+      // interaction list; a replayed answer can carry rewritten file links.
+      // Identity decides, never text: #2250 is the record of what text
+      // matching costs. The mounted bubble is kept rather than replaced so an
+      // open clarification form is not remounted under the visitor; the
+      // re-delivery only fills in what the bubble lacks. Content is
+      // deliberately not among those fields: one event id is one message.
       if (messageToAdd.role === "assistant" && isStableAssistantMessageId(messageToAdd.id)) {
         const deliveredIndex = state.messages.findIndex(
           message => message.role === "assistant" && message.id === messageToAdd.id,
@@ -2741,6 +2780,53 @@ interface SendMessageOptions {
 // not announce it. Every other case is "pending", including no Session.
 export type SessionConversationAttachment = "pending" | "attached" | "unsupported"
 
+// Whether the Session server said, in the capabilities frame of the latest
+// connection that sent one, that it takes chat frames declared as new turns.
+// It is not reset when a connection drops: only the next capabilities frame
+// changes it, and "unknown" until one has arrived. The message queue reads it
+// to decide whether to hold and send queued messages, and the Session page
+// reads it to decide whether the queue's "continue" action is available.
+// A send that carries a declaration additionally requires that the connection
+// which reported "supported" is the current one, so this value alone does not
+// authorize a send.
+export type NewTurnDeliveryCapability = "unknown" | "supported" | "unsupported"
+
+// Whether the Session server said, in the capabilities frame of the latest
+// connection that sent one, that it takes a queued message sent into the turn
+// in progress. Kept like NewTurnDeliveryCapability: only the next capabilities
+// frame changes it, and a send additionally requires that the connection which
+// reported "supported" is the current one.
+export type SendNowDeliveryCapability = NewTurnDeliveryCapability
+
+export interface SessionMessageQueueControls {
+  state: MessageQueueState
+  /**
+   * Runs `send` now, or holds `text` to be sent once the turn in progress has
+   * ended. Throws what `send` throws, and for a message that cannot be held a
+   * refusal the queue has already told the visitor about. A held message is
+   * later sent through the provider's own send function, not the `send`
+   * passed in here, carrying only its text, a message id and a new-turn
+   * declaration.
+   */
+  submit: (
+    text: string,
+    options: { hasFiles: boolean; clientMessageId?: string },
+    send: () => void | Promise<void>,
+  ) => Promise<"sent" | "queued">
+  continueSending: () => void
+  /**
+   * Sends a waiting queued message into the turn in progress instead of after
+   * it. Does nothing unless the current connection announced the capability
+   * and the conversation is attached. The outcome shows in `state`: the
+   * message leaves the list once the turn has taken it in, goes first on the
+   * next turn when it did not make it, or stops the queue when it may or may
+   * not have arrived.
+   */
+  sendNow: (clientMessageId: string) => void
+  remove: (clientMessageId: string) => void
+  clear: () => void
+}
+
 interface AppContextType {
   state: AppState
   dispatch: React.Dispatch<AppAction>
@@ -2760,6 +2846,9 @@ interface AppContextType {
   sameTaskReconnects: number
   connectionError: Error | null
   connectionNotice: ConnectionNotice
+  // The chat socket's lifecycle as use-websocket derives it. "lost" means no
+  // socket is open, none is opening and no reconnect is scheduled.
+  connectionPhase: ConnectionPhase
   startNewConversation: () => Promise<void>
   canStopTask: boolean
   stopTask: () => void
@@ -2771,6 +2860,9 @@ interface AppContextType {
   isSessionInteractionLocked: boolean
   sessionConversationState: SessionConversationState["phase"]
   sessionConversationAttachment: SessionConversationAttachment
+  newTurnDelivery: NewTurnDeliveryCapability
+  sendNowDelivery: SendNowDeliveryCapability
+  messageQueue: SessionMessageQueueControls | null
   setTaskId: (taskId: number | null, options?: { navigate?: boolean }) => void
   requestStatus: () => void
   getFilePreviewUrl: (fileId: string) => string
@@ -2803,6 +2895,12 @@ export interface AppProviderTransportCapabilities {
   // explicitly asks for it gets a stop control, because only the delegated
   // session endpoint reads a stop frame at all.
   taskStop?: TransportCapabilityState
+  // Default-closed too: only a Session page that wants messages sent while a
+  // turn is running held and sent in order asks for it. It takes effect only
+  // on a connection whose Session server accepts declared new turns. A
+  // page is expected to keep it unchanged while the provider is mounted:
+  // nothing handles it being switched off while messages are held.
+  messageQueue?: TransportCapabilityState
 }
 
 export interface AppProviderTransportConfig {
@@ -2839,6 +2937,8 @@ export interface AppProviderTransportConfig {
     files: "disabled"
     attachments?: SessionAttachmentsConfig
     agentCards: "disabled"
+    // Stays "disabled": dictation would put spoken words through the typing
+    // path, and the voice call is how a spoken message is marked.
     voice: "disabled"
     taskControls: "disabled"
   }
@@ -3121,6 +3221,94 @@ export function AppProvider({
     sessionAttachmentRef.current = next
     if (mountedRef.current) setSessionAttachment(next)
   }, [])
+
+  // Whether the current Session socket has finished attaching, read from the
+  // refs for code that runs outside a render. The same rule as
+  // sessionConversationAttachment not being "pending".
+  const isSessionAttachmentComplete = useCallback(() => {
+    const attachment = sessionAttachmentRef.current
+    return attachment.connectionIdentity === sessionConnectionIdentityRef.current
+      && (attachment.capability === "absent"
+        || (attachment.capability === "declared" && attachment.attached))
+  }, [])
+
+  // Written only from the capabilities frame of the current Session socket.
+  // The connection ref records which connection's frame wrote the value, so a
+  // send can tell a value reported by the current connection from one left
+  // over from an earlier connection.
+  const newTurnDeliveryRef = useRef<NewTurnDeliveryCapability>("unknown")
+  const newTurnDeliveryConnectionRef = useRef<string | null>(null)
+  const [newTurnDelivery, setNewTurnDelivery] =
+    useState<NewTurnDeliveryCapability>("unknown")
+  const writeNewTurnDelivery = useCallback((
+    next: NewTurnDeliveryCapability,
+    connectionIdentity: string,
+  ) => {
+    newTurnDeliveryRef.current = next
+    newTurnDeliveryConnectionRef.current = connectionIdentity
+    if (mountedRef.current) setNewTurnDelivery(next)
+  }, [])
+
+  const sendNowDeliveryRef = useRef<SendNowDeliveryCapability>("unknown")
+  const sendNowDeliveryConnectionRef = useRef<string | null>(null)
+  // The state mirrors the connection too: a reconnect that announces the same
+  // capability again still has to wake the code that waits for it.
+  const [sendNowDeliveryState, setSendNowDeliveryState] = useState<{
+    capability: SendNowDeliveryCapability
+    connectionIdentity: string | null
+  }>({ capability: "unknown", connectionIdentity: null })
+  const sendNowDelivery = sendNowDeliveryState.capability
+  const writeSendNowDelivery = useCallback((
+    next: SendNowDeliveryCapability,
+    connectionIdentity: string,
+  ) => {
+    sendNowDeliveryRef.current = next
+    sendNowDeliveryConnectionRef.current = connectionIdentity
+    if (mountedRef.current) setSendNowDeliveryState({ capability: next, connectionIdentity })
+  }, [])
+
+  // The page asks for a queue, the transport is taskless, and the Session
+  // server said on this connection that it takes declared new turns. Without
+  // the last one every submit goes out exactly as before.
+  const messageQueueOffered =
+    transport?.capabilities?.messageQueue === "enabled"
+    && sessionTransport?.allowTasklessChat === true
+  const messageQueueOfferedRef = useRef(messageQueueOffered)
+  messageQueueOfferedRef.current = messageQueueOffered
+  const messageQueueActive = messageQueueOffered && newTurnDelivery === "supported"
+  // The same condition read from the refs, for code that runs across an await.
+  const isMessageQueueOn = useCallback(
+    () => messageQueueOfferedRef.current && newTurnDeliveryRef.current === "supported",
+    [],
+  )
+  const nextQueuedSeqRef = useRef(0)
+  const translateRef = useRef(t)
+  translateRef.current = t
+  const readObservedTaskState = useCallback((): ObservedTaskState => {
+    const taskId = sessionTaskIdRef.current
+    const entry = taskId === null ? undefined : taskStateVersionsRef.current.get(taskId)
+    return { version: entry?.version, status: entry?.status }
+  }, [])
+  // Every change to the queue goes through here, except that a confirmed new
+  // conversation drops the queue along with the rest of the reset state.
+  // Without a current server declaration only what ends or empties the queue
+  // gets through. It computes from
+  // stateRef, which dispatch updates synchronously, so two calls in a row each
+  // see the state the one before left.
+  const applyMessageQueue = useCallback((event: MessageQueueEvent) => {
+    if (!messageQueueOfferedRef.current) return
+    if (
+      newTurnDeliveryRef.current !== "supported"
+      && event.type !== "REMOVE" && event.type !== "CLEAR" && event.type !== "SUPPORT_LOST"
+      && event.type !== "SEND_NOW_SUPPORT_LOST"
+    ) return
+    const current = stateRef.current.messageQueue
+    const { next, effect } = transitionMessageQueue(current, event)
+    if (next !== current) dispatch({ type: "SET_MESSAGE_QUEUE", payload: next })
+    if (effect === "send_failed") toast.error(translateRef.current("messageQueue.held.sendFailed"))
+    if (effect === "support_lost") toast.error(translateRef.current("messageQueue.supportLost"))
+    if (effect === "send_now_unknown") toast.error(translateRef.current("clientErrors.liveInputOutcomeUnknown"))
+  }, [dispatch])
 
   const rejectSessionResetFlight = useCallback(
     (
@@ -3499,6 +3687,18 @@ export function AppProvider({
             ? "declared"
             : "absent",
         })
+        const takesNewTurns = capabilities.includes("delivery_new_turn")
+        writeNewTurnDelivery(
+          takesNewTurns ? "supported" : "unsupported",
+          sessionMessageOwner.connectionIdentity,
+        )
+        if (!takesNewTurns) applyMessageQueue({ type: "SUPPORT_LOST" })
+        const takesSendNow = capabilities.includes("delivery_send_now")
+        writeSendNowDelivery(
+          takesSendNow ? "supported" : "unsupported",
+          sessionMessageOwner.connectionIdentity,
+        )
+        if (!takesSendNow) applyMessageQueue({ type: "SEND_NOW_SUPPORT_LOST" })
       }
       : undefined,
     onConnect: onConnect, // Pass the callback
@@ -3804,6 +4004,8 @@ export function AppProvider({
     options?: {
       skipHistory?: boolean
       filesDisabled?: boolean
+      // The frame arrived live on the Session socket, not from a replay.
+      liveSessionFrame?: boolean
     },
   ) => {
     // A task's WebSocket connection is per-task (or, for session transports,
@@ -4318,11 +4520,29 @@ export function AppProvider({
               return
             }
             dispatch({ type: "SET_HISTORY_LOADING", payload: false })
+            // A turn the server marks metadata.display "none" (e.g. a host-side
+            // settle message) is in the transcript for the model only; live and
+            // on replay it never becomes a chat message.
+            if (eventData.metadata?.display === "none") return
             const messageContent = eventData.message || eventData.content || ""
             const userMessageId = stableUserMessageId(
               eventData,
               message.event_id || traceEventData.event_id,
             )
+            // The echo of a message sent into the running turn: the turn took
+            // it in. Only an echo that arrives after the conversation has
+            // finished attaching counts, because the history replay draws the
+            // bubble of a message that was withdrawn again too.
+            // Only the live Session socket reaches this with an attached conversation
+            // today; the flag keeps any other caller from marking a message applied.
+            if (
+              options?.liveSessionFrame
+              && typeof eventData.turn_id === "string"
+              && eventData.turn_id.trim()
+              && isSessionAttachmentComplete()
+            ) {
+              applyMessageQueue({ type: "LIVE_INPUT_APPLIED", clientMessageId: eventData.turn_id.trim() })
+            }
 
             // Debug log
             console.log('🔍 User message debug:', {
@@ -4486,7 +4706,13 @@ export function AppProvider({
               typeof rawMessageContent === "string"
                 ? unwrapFinalAnswerContent(rawMessageContent)
                 : rawMessageContent
-            if (!messageContent) {
+            // The server sends display "chat" with the card kind in
+            // message_type / metadata.display.
+            const resultCard = eventData.message_type === "result_card"
+              || eventData.metadata?.display === "result_card"
+              ? parseResultCard(eventData.metadata?.result_card)
+              : null
+            if (!messageContent && !resultCard) {
               return
             }
             const interactions = normalizeInteractions(eventData.metadata?.interactions)
@@ -4554,18 +4780,27 @@ export function AppProvider({
                 message.event_id || traceEventData.event_id || eventData.event_id,
               )
               : null
+            // An ai_message gets its own identity variable on purpose:
+            // agentMessageId also gates the refusal and result-card content
+            // dedup exemptions below, which an ai_message must not gain.
+            const aiMessageId = isAiMessage
+              ? stableAssistantMessageId(
+                message.event_id || traceEventData.event_id || eventData.event_id,
+              )
+              : null
             // Identical refusals can belong to different turns. The persisted
             // message ID also pairs the live refusal with its history replay.
             const identifiedRefusal = eventData.message_type === "input_review_rejected"
               && agentMessageId !== null
-            if (!canonicalMessageId && !streamMessageId && !identifiedRefusal && isDuplicateMessageForViewedTask(
+            const identifiedCard = resultCard !== null && agentMessageId !== null
+            if (!canonicalMessageId && !streamMessageId && !identifiedRefusal && !identifiedCard && isDuplicateMessageForViewedTask(
               messageContent,
               'agent-message',
               isAgentMessage ? interactionRequestId : undefined,
             )) {
               return
             }
-            const msgId = canonicalMessageId ?? agentMessageId ?? generateMessageId("msg-agent")
+            const msgId = canonicalMessageId ?? agentMessageId ?? aiMessageId ?? generateMessageId("msg-agent")
             dispatch({
               type: "ADD_MESSAGE",
               payload: {
@@ -4584,6 +4819,7 @@ export function AppProvider({
                 executionSequence: message.execution_sequence,
                 interactions: interactions.length > 0 ? interactions : undefined,
                 interactionRequestId,
+                ...(resultCard ? { resultCard } : {}),
               }
             })
             // The refusal bubble is settled. The task's terminal frame owns
@@ -7094,6 +7330,19 @@ export function AppProvider({
         })
         break
 
+      case "task_started":
+        console.trace('Original message:', JSON.stringify(message), 'Handler: handleMessage (task_started)')
+        dispatch({
+          type: "UPDATE_TASK_STATUS",
+          payload: {
+            status: controlEnvelope.status || "running",
+            runId: controlEnvelope.runId,
+            stateVersion: controlEnvelope.stateVersion,
+            controlState: controlEnvelope.controlState || "running",
+          },
+        })
+        break
+
       case "agent_error":
         console.trace('Original message:', JSON.stringify(message), 'Handler: handleMessage (agent_error)')
         const agentErrorCode = getWebSocketErrorCode(message)
@@ -7303,7 +7552,7 @@ export function AppProvider({
         }
         break
     }
-  }, [applySessionStop, trustLegacyErrorProse])
+  }, [applyMessageQueue, applySessionStop, isSessionAttachmentComplete, trustLegacyErrorProse])
 
   const handleSessionMessage = (
     message: WebSocketMessage,
@@ -7505,6 +7754,7 @@ export function AppProvider({
       for (const bufferedFrame of bufferedFrames) {
         handleSessionMessage(bufferedFrame, owner)
       }
+      applyMessageQueue({ type: "OBSERVE", observed: readObservedTaskState(), snapshot: false })
       return
     }
 
@@ -7541,9 +7791,43 @@ export function AppProvider({
       }
     }
 
+    // The turn handed a message sent into it back: it will not take it in.
+    if (message.type === "live_input_returned") {
+      // The socket layer nests a frame it has no shape for: the server's own
+      // fields (turn_id, reason) arrive inside `data`.
+      const { turn_id: turnId, reason } = asMessageRecord(message.data)
+      // The checks above already end the session on a task id that is not the
+      // current one; the comparison stays so the frame is ignored if they change.
+      if (
+        binding.present
+        && binding.valid
+        && binding.taskId === sessionTaskIdRef.current
+        && typeof turnId === "string"
+        && typeof reason === "string"
+        && isLiveInputReturnReason(reason)
+      ) {
+        applyMessageQueue({
+          type: "LIVE_INPUT_RETURNED",
+          clientMessageId: turnId,
+          reason,
+          now: Date.now(),
+          // Only the server's own account of this attempt was withdrawn, so
+          // the message goes out on the next turn under an id never used.
+          ...(reason === "not_applied" ? { newClientMessageId: generateClientMessageId() } : {}),
+        })
+      }
+      return
+    }
+
     handleMessage(message, dispatch, stateRef.current, {
       skipHistory: true,
       filesDisabled,
+      liveSessionFrame: true,
+    })
+    applyMessageQueue({
+      type: "OBSERVE",
+      observed: readObservedTaskState(),
+      snapshot: message.type === "task_stream_snapshot",
     })
   }
 
@@ -7616,6 +7900,7 @@ export function AppProvider({
         : ''
     const clientMessageId = requestedClientMessageId || generateClientMessageId()
     const requestId = typeof config?.metadata?.request_id === 'string'
+      && config.metadata.request_id
       ? config.metadata.request_id
       : undefined
     // The earlier conversation a new one continues from. Only the Session
@@ -7627,6 +7912,43 @@ export function AppProvider({
     }
     if (sourceTaskId !== undefined && !sessionTransport?.allowTasklessChat) {
       throw new MessageDeliveryError("A conversation source is not supported for this connection.", "not_sent")
+    }
+    // Marks the message a new turn, or a message inserted into the turn in
+    // progress, instead of a possible answer to a pending question. Only the
+    // Session window's chat frame carries it.
+    const delivery: unknown = config?.delivery
+    if (delivery !== undefined && delivery !== "new_turn" && delivery !== "send_now") {
+      throw new MessageDeliveryError("Message not sent: the delivery declaration is not valid.", "not_sent")
+    }
+    if (delivery !== undefined && !sessionTransport?.allowTasklessChat) {
+      throw new MessageDeliveryError("A delivery declaration is not supported for this connection.", "not_sent")
+    }
+    if (delivery !== undefined && requestId !== undefined) {
+      throw new MessageDeliveryError("A delivery declaration cannot accompany an answer to a request.", "not_sent")
+    }
+    // A message spoken in a voice call is marked as such on the Session
+    // window's chat frame. A voice call sends neither a declaration nor a source.
+    const spoken = config?.inputMode === "voice"
+    if (spoken && (delivery !== undefined || sourceTaskId !== undefined)) {
+      throw new MessageDeliveryError("A spoken message cannot carry a delivery declaration or a source.", "not_sent")
+    }
+    // A server that does not take the declaration ignores it and may take the
+    // message as an answer, so a send carries it only when the current
+    // connection announced it. A resend after a lost connection reuses these
+    // arguments on the next connection before its capabilities frame arrives.
+    if (
+      delivery === "new_turn"
+      && (newTurnDeliveryRef.current !== "supported"
+        || newTurnDeliveryConnectionRef.current !== sessionConnectionIdentityRef.current)
+    ) {
+      throw new MessageDeliveryError("Message not sent: this connection does not take a delivery declaration.", "not_sent")
+    }
+    if (
+      delivery === "send_now"
+      && (sendNowDeliveryRef.current !== "supported"
+        || sendNowDeliveryConnectionRef.current !== sessionConnectionIdentityRef.current)
+    ) {
+      throw new MessageDeliveryError("Message not sent: this connection does not take a delivery declaration.", "not_sent")
     }
     const sessionDeliveryOwner =
       sessionTransport && sessionConnectionIdentityRef.current
@@ -7713,6 +8035,9 @@ export function AppProvider({
     }
 
     if (sessionTransport?.allowTasklessChat) {
+      // Read before anything below can wait: where the turn this send starts
+      // will be measured from.
+      const sinceVersion = readObservedTaskState().version
       if (!sessionDeliveryOwner) {
         throw new MessageDeliveryError(
           "Message not sent: the Session connection is not ready.",
@@ -7742,6 +8067,34 @@ export function AppProvider({
           "Message not sent: a conversation source can only start a new conversation.",
           "not_sent",
         )
+      }
+
+      if (delivery === "send_now") {
+        // A message sent into the turn in progress belongs to the bound
+        // conversation, carries nothing but its text, and is never sent a
+        // second time on another connection by this function: the caller
+        // decides that from the connection's capabilities. The optimistic
+        // bubble is left out as well: the turn's own echo draws it once the
+        // message has been taken in, and an acknowledgement saying the message
+        // is already in the conversation draws it when no echo did.
+        if (
+          sessionConversationRef.current.phase !== "bound"
+          || sourceTaskId !== undefined
+          || (files?.length ?? 0) > 0
+          || uploadedFiles.length > 0
+        ) {
+          throw new MessageDeliveryError("Message not sent: it cannot be sent into the turn in progress.", "not_sent")
+        }
+        beginSessionMessageDelivery()
+        try {
+          const ack = await sendChatMessage(message, undefined, false, clientMessageId, undefined, undefined, undefined, "send_now")
+          // The executor reads this once the send resolves; sendMessage itself
+          // returns nothing.
+          if (ack?.live_input === "applied") sendNowAppliedRef.current.add(clientMessageId)
+        } finally {
+          endSessionMessageDelivery()
+        }
+        return
       }
 
       const startsReplacementConversation =
@@ -7777,10 +8130,19 @@ export function AppProvider({
         })
       }
       const fileIds = uploadedFiles.map(file => file.fileId)
-      // A send without a source passes the same five arguments as always.
-      const chatArgs: Parameters<typeof sendChatMessage> = sourceTaskId === undefined
-        ? [message, files, config?.force, clientMessageId, requestId]
-        : [message, files, config?.force, clientMessageId, requestId, undefined, sourceTaskId]
+      // A spoken send passes the voice marker as the ninth argument. Any other
+      // send with neither a source nor a declaration passes the same five
+      // arguments as always.
+      const chatArgs: Parameters<typeof sendChatMessage> = spoken
+        ? [message, files, config?.force, clientMessageId, requestId, undefined, undefined, undefined, "voice"]
+        : delivery !== undefined
+          ? [message, files, config?.force, clientMessageId, requestId, undefined, sourceTaskId, delivery]
+          : sourceTaskId === undefined
+            ? [message, files, config?.force, clientMessageId, requestId]
+            : [message, files, config?.force, clientMessageId, requestId, undefined, sourceTaskId]
+      // Where messages queued while this send is in flight start: one of them
+      // must not go out first if this send fails.
+      const queuedFrom = nextQueuedSeqRef.current
       beginSessionMessageDelivery()
       try {
         await sendChatWithResend(
@@ -7809,8 +8171,18 @@ export function AppProvider({
           if (!transition.accepted) return
           activateSessionPreAdoptionBuffer(sessionDeliveryOwner.connectionIdentity)
         }
+        // Defensive, like the check in submitQueuedMessage: a new conversation
+        // is refused while this delivery is in flight.
+        if (sessionDeliveryOwner.deliveryGeneration === deliveryGenerationRef.current) {
+          applyMessageQueue({ type: "DELIVERY_ACCEPTED", clientMessageId, sinceVersion })
+        }
         addOptimisticUserMessage(state.taskId)
       } catch (error) {
+        // A busy refusal is left to the caller, which may queue the message
+        // itself. The generation check is defensive, as above.
+        if (!isBusyRefusal(error) && sessionDeliveryOwner.deliveryGeneration === deliveryGenerationRef.current) {
+          applyMessageQueue({ type: "DELIVERY_FAILED", queuedFrom })
+        }
         if (startsReplacementConversation) {
           if (!replacementSendStillOwned()) {
             throw error
@@ -8236,6 +8608,7 @@ export function AppProvider({
       addOptimisticUserMessage(state.taskId)
     }
   }, [
+    applyMessageQueue,
     beginSessionMessageDelivery,
     beginSessionPreAdoptionBuffer,
     activateSessionPreAdoptionBuffer,
@@ -8244,6 +8617,8 @@ export function AppProvider({
     endSessionMessageDelivery,
     filesDisabled,
     queuePendingMessage,
+    readObservedTaskState,
+    sendChatMessage,
     sendChatWithResend,
     sessionTransport,
     state.currentTask?.status,
@@ -8269,6 +8644,74 @@ export function AppProvider({
       if (mountedRef.current) setSendCallsInFlight(sendCallsInFlightRef.current)
     }
   }, [sendMessage])
+
+  const submitQueuedMessage = useCallback<SessionMessageQueueControls["submit"]>(async (text, options, send) => {
+    const queueOn = isMessageQueueOn()
+    const decision = decideComposerSubmit(stateRef.current.messageQueue, {
+      active: queueOn && sessionConversationRef.current.phase === "bound",
+      deliveryInFlight: messageDeliveryCountRef.current > 0,
+      hasFiles: options.hasFiles,
+    })
+    const refuse = (): never => {
+      toast.error(options.hasFiles
+        ? translateRef.current("messageQueue.filesNotQueued")
+        : translateRef.current("messageQueue.full", { count: MESSAGE_QUEUE_LIMIT }))
+      throw Object.assign(new Error("The message cannot be queued."), { notificationHandled: true })
+    }
+    const item = {
+      clientMessageId: options.clientMessageId || generateClientMessageId(),
+      text,
+      seq: nextQueuedSeqRef.current++,
+      status: "waiting" as const,
+    }
+    if (decision === "refuse_files" || decision === "refuse_full") refuse()
+    if (decision === "queue") {
+      applyMessageQueue({ type: "ENQUEUE", item })
+      return "queued"
+    }
+    const sinceVersion = readObservedTaskState().version
+    const generation = deliveryGenerationRef.current
+    try {
+      await send()
+      return "sent"
+    } catch (error) {
+      // A direct send refused only because a turn is running joins the queue,
+      // provided the queue is still on now: a capabilities frame that arrived
+      // during the send may have withdrawn it, and then the refusal goes back
+      // to the caller unchanged.
+      // The generation check is defensive: a new conversation is refused while
+      // a delivery is in flight, so it cannot have changed under this send.
+      if (!queueOn || !isMessageQueueOn() || !isBusyRefusal(error) || generation !== deliveryGenerationRef.current) throw error
+      if (options.hasFiles || stateRef.current.messageQueue.items.length >= MESSAGE_QUEUE_LIMIT) refuse()
+      applyMessageQueue({ type: "REQUEUE_REFUSED", item, sinceVersion })
+      return "queued"
+    }
+  }, [applyMessageQueue, isMessageQueueOn, readObservedTaskState])
+
+  // Whether a queued message can be sent into the turn in progress right now:
+  // the current connection announced it and the bound conversation is attached.
+  const canSendNowFrom = useCallback(() => (
+    messageQueueOfferedRef.current
+    && mountedRef.current
+    && sessionConversationRef.current.phase === "bound"
+    && sendNowDeliveryRef.current === "supported"
+    && sendNowDeliveryConnectionRef.current === sessionConnectionIdentityRef.current
+    && sessionConnectionIdentityRef.current !== null
+    && isSessionAttachmentComplete()
+  ), [isSessionAttachmentComplete])
+
+  const sendQueuedMessageNow = useCallback((clientMessageId: string) => {
+    if (!canSendNowFrom()) return
+    const observed = readObservedTaskState()
+    applyMessageQueue({
+      type: "SEND_NOW_REQUESTED",
+      clientMessageId,
+      sinceVersion: observed.version,
+      connection: sessionConnectionIdentityRef.current,
+      // Nothing waits on an answer: a message cannot be taken in ahead of one.
+      canInsert: observed.status !== "waiting_for_user",
+    })
+  }, [applyMessageQueue, canSendNowFrom, readObservedTaskState])
 
   const startNewConversation = useCallback((): Promise<void> => {
     const existingReset = sessionResetFlightRef.current
@@ -8588,6 +9031,162 @@ export function AppProvider({
           ? "attached"
           : "pending"
 
+  // Sends the head of the queue once the turn it waited for has ended. The
+  // server decides on it: a refusal sends it back to waiting or stops the queue.
+  useEffect(() => {
+    const queued = stateRef.current.messageQueue
+    const head = queued.items[0]
+    if (
+      !messageQueueActive
+      || queued.phase.kind !== "ready"
+      || head?.status !== "waiting"
+      || !mountedRef.current
+      || !isConnected
+      || !sessionConnectionIdentityRef.current
+      || sessionConversationRef.current.phase !== "bound"
+      || sessionConversationAttachment === "pending"
+      || messageDeliveryCountRef.current !== 0
+      || newTurnDeliveryRef.current !== "supported"
+    ) return
+    applyMessageQueue({
+      type: "SEND_STARTED",
+      clientMessageId: head.clientMessageId,
+      sinceVersion: readObservedTaskState().version,
+    })
+    trackedSendMessage(head.text, { clientMessageId: head.clientMessageId, delivery: "new_turn" }).catch((error: unknown) => {
+      if (!mountedRef.current) return
+      const { verdict, replaceId } = classifyQueuedSendFailure(error)
+      applyMessageQueue({
+        type: "SEND_FAILED",
+        clientMessageId: head.clientMessageId,
+        verdict,
+        ...(replaceId ? { newClientMessageId: generateClientMessageId() } : {}),
+      })
+    })
+  }, [
+    applyMessageQueue,
+    isConnected,
+    messageDeliveryCount,
+    messageQueueActive,
+    readObservedTaskState,
+    sessionConnectionIdentity,
+    sessionConversationAttachment,
+    state.messageQueue,
+    state.sessionConversation.phase,
+    trackedSendMessage,
+  ])
+
+  // Messages with a request into the turn in progress on the wire, and the
+  // connection each request was lost on. A message has at most one request
+  // waiting, and a request lost on a connection is not repeated on it.
+  const sendNowOnWireRef = useRef(new Set<string>())
+  const sendNowLostOnRef = useRef(new Map<string, string | null>())
+  // Messages whose acknowledgement said they are already in the conversation,
+  // until the executor has settled them.
+  const sendNowAppliedRef = useRef(new Set<string>())
+  const scanSendNow = () => {
+    if (!canSendNowFrom() || !isConnected) return
+    const connection = sessionConnectionIdentityRef.current
+    const wire = sendNowOnWireRef.current
+    const send = (clientMessageId: string, text: string) => {
+      wire.add(clientMessageId)
+      sendNowLostOnRef.current.delete(clientMessageId)
+      trackedSendMessage(text, { clientMessageId, delivery: "send_now" }).then(() => {
+        wire.delete(clientMessageId)
+        const applied = sendNowAppliedRef.current.delete(clientMessageId)
+        if (!mountedRef.current) return
+        if (applied) {
+          const current = stateRef.current
+          const stillInserting = current.messageQueue.items.some(
+            item => item.clientMessageId === clientMessageId && item.status === "inserting",
+          )
+          const bubbleId = userTurnMessageId(clientMessageId)
+          // The live echo may never have reached this connection; the message
+          // is in the conversation, so it gets a bubble until the transcript's
+          // own copy replaces it. A bubble already there is left as it is.
+          if (stillInserting) {
+            dispatch({
+              type: "ADD_MESSAGE",
+              payload: { id: bubbleId, role: "user", content: text, timestamp: Date.now().toString(), isOptimistic: true },
+            })
+          }
+        }
+        // "Already in the conversation" settles the message the way its live
+        // echo would; any other acceptance means the server holds it.
+        applyMessageQueue({ type: applied ? "LIVE_INPUT_APPLIED" : "SEND_NOW_ACCEPTED", clientMessageId })
+      }, (error: unknown) => {
+        wire.delete(clientMessageId)
+        if (!mountedRef.current) return
+        const failure = classifySendNowFailure(error)
+        if (failure === null) {
+          // The connection ended while the request waited: the same message is
+          // sent again once the next connection has announced the capability.
+          sendNowLostOnRef.current.set(clientMessageId, connection)
+          return
+        }
+        applyMessageQueue({
+          type: "SEND_NOW_FAILED",
+          clientMessageId,
+          verdict: failure.verdict,
+          now: Date.now(),
+          ...(failure.replaceId ? { newClientMessageId: generateClientMessageId() } : {}),
+        })
+      })
+    }
+    const now = Date.now()
+    const observed = readObservedTaskState()
+    // Each message is picked at most once per pass: a retry that has come due,
+    // else a request lost with its connection, else a message the server holds
+    // although the turn it was sent into has ended.
+    for (const item of stateRef.current.messageQueue.items) {
+      const { insert } = item
+      if (item.status !== "inserting" || !insert || wire.has(item.clientMessageId)) continue
+      // `atVersion` becomes the message's `resentAt`; a retry that came due
+      // keeps the one it had.
+      const resend = (atVersion: number | undefined) => {
+        applyMessageQueue({ type: "SEND_NOW_RESENT", clientMessageId: item.clientMessageId, atVersion, connection })
+        send(item.clientMessageId, item.text)
+      }
+      if (!insert.inFlight && insert.retryAt !== undefined) {
+        if (insert.retryAt <= now) resend(insert.resentAt)
+      } else if (insert.inFlight) {
+        if (insert.connection !== connection) resend(observed.version)
+        else if (sendNowLostOnRef.current.get(item.clientMessageId) !== connection) send(item.clientMessageId, item.text)
+      } else if (insert.confirmed && insert.resentAt !== observed.version) {
+        const reading = readTurn(observed, insert.since)
+        if (reading !== "unseen" && reading !== "running") resend(observed.version)
+      }
+    }
+  }
+  const scanSendNowRef = useRef(scanSendNow)
+  useLayoutEffect(() => {
+    scanSendNowRef.current = scanSendNow
+  })
+  // Runs the pass whenever the queue, the connection or its announced
+  // capabilities change, and once more when the earliest retry falls due.
+  useEffect(() => {
+    scanSendNowRef.current()
+    if (!canSendNowFrom()) return
+    let due: number | undefined
+    for (const item of stateRef.current.messageQueue.items) {
+      const { insert } = item
+      if (item.status === "inserting" && insert && !insert.inFlight && insert.retryAt !== undefined
+        && (due === undefined || insert.retryAt < due)) due = insert.retryAt
+    }
+    if (due === undefined) return
+    const timer = setTimeout(() => scanSendNowRef.current(), Math.max(0, due - Date.now()))
+    return () => clearTimeout(timer)
+  }, [
+    canSendNowFrom,
+    isConnected,
+    messageDeliveryCount,
+    sendNowDeliveryState,
+    sessionConnectionIdentity,
+    sessionConversationAttachment,
+    state.messageQueue,
+    state.sessionConversation.phase,
+  ])
+
   return (
     <AgentCardPresentationCapability.Provider value={agentCardsEnabled}>
       <LinksOpenInNewTabCapability.Provider value={linksOpenInNewTab}>
@@ -8610,6 +9209,7 @@ export function AppProvider({
           sameTaskReconnects,
           connectionError,
           connectionNotice,
+          connectionPhase,
           startNewConversation,
           canStopTask,
           stopTask,
@@ -8622,6 +9222,18 @@ export function AppProvider({
             state.sessionConversation.phase === "reload_required",
           sessionConversationState: state.sessionConversation.phase,
           sessionConversationAttachment,
+          newTurnDelivery,
+          sendNowDelivery,
+          messageQueue: messageQueueOffered
+            ? {
+              state: state.messageQueue,
+              submit: submitQueuedMessage,
+              continueSending: () => applyMessageQueue({ type: "CONTINUE" }),
+              sendNow: sendQueuedMessageNow,
+              remove: (clientMessageId) => applyMessageQueue({ type: "REMOVE", clientMessageId }),
+              clear: () => applyMessageQueue({ type: "CLEAR" }),
+            }
+            : null,
           setTaskId,
           requestStatus,
           getFilePreviewUrl,

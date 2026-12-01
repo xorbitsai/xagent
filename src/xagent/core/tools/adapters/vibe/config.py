@@ -118,6 +118,7 @@ _PUBLIC_MCP_UNAVAILABLE_REASONS = frozenset(
         "sandbox_list_tools",
         "sandbox_tool_wrap",
         "session_start",
+        "token_refresh_unavailable",
         "token_refresh_failed",
     }
 )
@@ -606,6 +607,10 @@ class BaseToolConfig(ABC):
     def get_excluded_model_ids(self) -> frozenset[str]:
         """Media model ids this task excludes, inherited by delegated agents."""
         return frozenset()
+
+    def get_allowed_model_ids(self) -> frozenset[str] | None:
+        """Media model ids this task allows, or None, inherited by delegated agents."""
+        return None
 
     @abstractmethod
     def get_db(self) -> Optional[Any]:

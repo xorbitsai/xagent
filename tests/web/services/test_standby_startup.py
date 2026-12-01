@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.abc
+import importlib.util
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +28,7 @@ from tests.integration.test_auto_migration_startup import (  # noqa: F401
 )
 from xagent.config import STANDBY as STANDBY_ENV
 from xagent.web.models import database as database_module
+from xagent.web.services import task_execution
 from xagent.web.services.release_hold import release_hold
 from xagent.web.services.standby import StandbyPhase, standby
 
@@ -99,10 +103,13 @@ def _patch_startup(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> _Sandb
         "start_retention_purge_task",
         "start_task_cleanup_retry_task",
         "start_composio_reconcile_task",
+        "start_composio_missing_account_task",
         "start_runtime_performance_monitor",
         "start_app_process_diagnostics",
     ):
-        monkeypatch.setattr(app_module, name, lambda _a, n=name: events.append(n))
+        monkeypatch.setattr(
+            app_module, name, lambda _a, n=name, **_kw: events.append(n)
+        )
     monkeypatch.setattr(
         app_module,
         "start_temp_file_cleanup_task",
@@ -175,14 +182,109 @@ async def test_startup_event_defers_every_write_and_singleton_until_activation(
         "start_task_lease_recovery_task",
         "memory_admission",
         "sandbox_cleanup",
-        "sandbox_warmup",
         "command_dispatcher",
         "start_composio_reconcile_task",
     ]
     positions = [after.index(name) for name in expected_order]
     assert positions == sorted(positions), after
+    # The warmup is not an activation step: it runs in the background afterwards.
+    warmup_task = app_module._sandbox_warmup_task
+    assert warmup_task is not None
+    await warmup_task
+    assert "sandbox_warmup" in events
     assert "init_db" not in events
     assert not release_hold.closed and standby.phase is StandbyPhase.ACTIVE
+
+
+_CHANNEL_MODULES = {
+    "xagent.web.channels.feishu.bot": "get_feishu_channel",
+    "xagent.web.channels.slack.bot": "get_slack_channel",
+    "xagent.web.channels.telegram.bot": "get_telegram_channel",
+}
+
+
+class _RecordingChannelFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Serve fake, enabled channel modules and record imports and starts."""
+
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+        # The loop each import would bind, as lark_oapi.ws.client does at import.
+        self.import_loops: list[asyncio.AbstractEventLoop | None] = []
+
+    def find_spec(self, name, path=None, target=None):
+        if name in _CHANNEL_MODULES:
+            return importlib.util.spec_from_loader(name, self)
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module) -> None:
+        name = module.__name__
+        short = name.split(".")[-2]
+        self._events.append(f"import_{short}")
+        try:
+            self.import_loops.append(asyncio.get_event_loop())
+        except RuntimeError:
+            self.import_loops.append(None)
+        events = self._events
+
+        class _Channel:
+            enabled = True
+
+            async def start(self) -> None:
+                events.append(f"channel_start_{short}")
+
+        channel = _Channel()
+        setattr(module, _CHANNEL_MODULES[name], lambda: channel)
+
+
+@pytest.mark.usefixtures("unregister_startup_task_extensions")
+@pytest.mark.asyncio
+async def test_standby_preloads_channel_modules_but_only_activation_starts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    _patch_startup(monkeypatch, events)
+    monkeypatch.setattr(
+        "xagent.web.app.get_shared_task_execution_enabled", lambda: False
+    )
+    # Undo the stub modules _patch_startup installed; the finder serves fresh ones.
+    for name in _CHANNEL_MODULES:
+        package_name, _, attribute = name.rpartition(".")
+        package = importlib.import_module(package_name)
+        # The fake import rebinds the name on the parent package as well;
+        # restoring sys.modules alone would leave that binding behind.
+        previous = getattr(package, attribute, None)
+        monkeypatch.setattr(package, attribute, previous, raising=False)
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    for task_name in ("telegram_task", "feishu_task", "slack_task"):
+        # Activation stores its channel tasks here; keep them off later tests.
+        monkeypatch.setattr(app_module.app.state, task_name, None, raising=False)
+    finder = _RecordingChannelFinder(events)
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+
+    await app_module.startup_event()
+
+    assert {"import_feishu", "import_slack", "import_telegram"} <= set(events)
+    # lark_oapi binds its receive loop at import time: the preload must run on
+    # the serving event loop, never in a worker thread with a loop of its own.
+    running = asyncio.get_running_loop()
+    assert finder.import_loops and all(loop is running for loop in finder.import_loops)
+    assert not [e for e in events if e.startswith("channel_start_")]
+    assert standby.phase is StandbyPhase.STANDBY
+
+    await standby.activate()
+    await asyncio.sleep(0)
+
+    assert {
+        "channel_start_feishu",
+        "channel_start_slack",
+        "channel_start_telegram",
+    } <= set(events)
+    # The modules were imported once, in standby, not again at activation.
+    assert len([e for e in events if e.startswith("import_")]) == 3
 
 
 @pytest.mark.usefixtures("unregister_startup_task_extensions")
@@ -231,6 +333,7 @@ async def test_shutdown_cleans_sandboxes_only_when_it_owned_them(
     for name in (
         "stop_orphan_upload_gc_task",
         "stop_composio_reconcile_task",
+        "stop_composio_missing_account_task",
         "stop_retention_purge_task",
         "stop_task_cleanup_retry_task",
         "stop_uploaded_file_recovery_task",
@@ -240,6 +343,14 @@ async def test_shutdown_cleans_sandboxes_only_when_it_owned_them(
         "stop_app_process_diagnostics",
     ):
         monkeypatch.setattr(app_module, name, AsyncMock())
+    # shutdown_event() leaves the process-wide background task manager refusing
+    # work, and nothing in this process reopens it, so give it a fresh one:
+    # later tests in this process still need the shared manager to accept work.
+    monkeypatch.setattr(
+        task_execution,
+        "background_task_manager",
+        task_execution.BackgroundTaskManager(),
+    )
     if started_as_standby:
         standby.begin()
 

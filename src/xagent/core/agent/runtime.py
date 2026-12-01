@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ from ..agent.prompt_composition import (
     build_prompt_composition,
     call_kind_from_metadata,
 )
+from ..agent.result_card import RESULT_CARD_DISPLAY, RESULT_CARD_MESSAGE_TYPE
 from ..agent.trace import (
     TraceAction,
     TraceCategory,
@@ -88,6 +89,7 @@ from .context.execution import (
     context_checkpoint_gate,
     derive_compact_threshold,
 )
+from .live_input import LiveInputMailbox, LiveInputResult, LiveUserInput
 from .prompt_prefix import PROMPT_PREFIX_KEY, PromptPrefixObserver
 from .result import normalize_tool_failure_code, tool_result_succeeded
 from .streaming import merge_streamed_tool_call_arguments
@@ -257,8 +259,50 @@ class LLMCallInterrupted(ExecutionInterrupted):
     """Raised when an active LLM call is cancelled by an execution interrupt."""
 
 
+LLM_CALL_PREEMPTED_MESSAGE = "preempted by a live user message"
+
+
+class LLMCallPreempted(Exception):
+    """A preemptible model request was dropped for a waiting live user message.
+
+    Not an :class:`ExecutionInterrupted`: the execution carries on, and only
+    the one model request is abandoned.
+    """
+
+
 class ToolCallInterrupted(ExecutionInterrupted):
     """Raised when an active tool call is cancelled by an execution interrupt."""
+
+
+async def resolve_virtual_llm(
+    *,
+    llm: Any,
+    messages: list[dict[str, Any]],
+    context: Any,
+) -> Any:
+    """Resolve a virtual model (Auto) to the concrete model one call runs on.
+
+    Returns ``llm`` itself when it has no per-call preparation hook. Unlike
+    :func:`prepare_llm_for_context` this never touches the compaction
+    threshold, so a caller resolving a *secondary* model (the compact model)
+    cannot overwrite the threshold derived from the main model's window.
+    """
+    prepare = getattr(llm, "prepare_for_call", None)
+    if not callable(prepare):
+        return llm
+    metadata = getattr(context, "metadata", None)
+    preferred_modalities = normalize_input_modalities(
+        ()
+        if not metadata or not isinstance(metadata, Mapping)
+        else metadata.get(PREFERRED_INPUT_MODALITIES_METADATA_KEY)
+    )
+    prepared = prepare(
+        messages,
+        preferred_input_modalities=preferred_modalities,
+    )
+    if inspect.isawaitable(prepared):
+        prepared = await prepared
+    return prepared
 
 
 async def prepare_llm_for_context(
@@ -274,21 +318,7 @@ async def prepare_llm_for_context(
     concrete xrouter selection, ensuring the selected model is reused after
     compaction instead of routing twice.
     """
-    prepared = llm
-    prepare = getattr(llm, "prepare_for_call", None)
-    if callable(prepare):
-        metadata = getattr(context, "metadata", None)
-        preferred_modalities = normalize_input_modalities(
-            ()
-            if not metadata or not isinstance(metadata, Mapping)
-            else metadata.get(PREFERRED_INPUT_MODALITIES_METADATA_KEY)
-        )
-        prepared = prepare(
-            messages,
-            preferred_input_modalities=preferred_modalities,
-        )
-        if inspect.isawaitable(prepared):
-            prepared = await prepared
+    prepared = await resolve_virtual_llm(llm=llm, messages=messages, context=context)
 
     context_window = getattr(prepared, "context_window", None)
     compact_config = getattr(context, "compact_config", None)
@@ -319,6 +349,47 @@ async def prepare_llm_for_context(
         )
 
     return prepared
+
+
+async def resolve_compact_llm(*, llm: Any, context: Any) -> Any:
+    """Resolve an explicitly configured compact model before it compacts.
+
+    A virtual compact model (Auto) carries no context window of its own; only
+    the concrete model it selects does. Handed over unresolved, it reads as
+    "no context_window" and switches compaction off. Patterns resolve their
+    main model per turn already, so this is for the explicit compact model
+    only, and it leaves the compaction threshold the main model's window set
+    untouched. A model that cannot be resolved yields ``None``, which
+    compaction treats as having no summarizer and so drops messages instead of
+    failing the turn.
+    """
+    if llm is None or not callable(getattr(llm, "prepare_for_call", None)):
+        return llm
+    try:
+        return await resolve_virtual_llm(
+            llm=llm,
+            messages=_messages_for_compact_routing(context),
+            context=context,
+        )
+    except (LLMCallInterrupted, ExecutionEventPersistenceError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not resolve the compact model for context compaction "
+            "(%s: %s); falling back to dropping messages. execution_id=%s",
+            type(exc).__name__,
+            exc,
+            getattr(context, "execution_id", None),
+        )
+        return None
+
+
+def _messages_for_compact_routing(context: Any) -> list[dict[str, Any]]:
+    getter = getattr(context, "get_messages_for_llm", None)
+    if not callable(getter):
+        return []
+    messages = getter()
+    return list(messages) if isinstance(messages, list) else []
 
 
 def resolved_llm_metadata(llm: Any) -> dict[str, Any]:
@@ -396,7 +467,8 @@ class PatternRuntime:
     pattern_error_reported: bool = False
     last_final_answer_stream_message_id: str | None = None
     # When this run emitted its first non-empty final-answer chunk; None when
-    # it streamed no answer text.
+    # it streamed no answer text. The first text of an answer that is later
+    # given up for a live user message counts too.
     first_final_answer_delta_at: datetime | None = None
     inline_file_delivery: InlineFileDelivery | None = None
     _approved_answers: dict[str, OutputDecision] = field(
@@ -418,10 +490,27 @@ class PatternRuntime:
         init=False,
         repr=False,
     )
+    _preemptible_llm_tasks: set[asyncio.Future[Any]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+    )
+    _preempted_llm_tasks: set[asyncio.Future[Any]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+    )
     _cache_session: AgentCacheSession = field(
         default_factory=AgentCacheSession, init=False, repr=False
     )
     _cache_pattern_count: int = field(default=0, init=False, repr=False)
+    # Messages offered while the execution runs wait here for a safe point.
+    # None means this execution does not take live input.
+    live_input: LiveInputMailbox | None = None
+    # Admits one mailbox item on behalf of the owner of this execution.
+    _live_input_injector: (
+        Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
+    ) = field(default=None, init=False, repr=False)
 
     async def _sync_cache_phase(self) -> None:
         phase = (
@@ -450,6 +539,37 @@ class PatternRuntime:
             if not task.done():
                 task.cancel()
 
+    def request_llm_preempt(self) -> bool:
+        """Cancel the in-flight preemptible model requests, if no tool is running.
+
+        Only requests started with ``preemptible=True`` are cancelled, each
+        at most once: a request already being given up is left to finish its
+        cleanup. They raise :class:`LLMCallPreempted` to their caller instead
+        of failing, unless an interrupt was also requested, which always wins,
+        or the caller's own task was cancelled, which then reaches the caller
+        as it is. Returns whether any request was cancelled.
+        """
+        if self._active_tool_tasks:
+            return False
+        cancelled = False
+        for task in list(self._preemptible_llm_tasks):
+            if not task.done() and task not in self._preempted_llm_tasks:
+                self._preempted_llm_tasks.add(task)
+                task.cancel()
+                cancelled = True
+        return cancelled
+
+    @staticmethod
+    def _caller_cancelled() -> bool:
+        """Whether the task running this call was itself asked to cancel."""
+        current = asyncio.current_task()
+        return current is not None and current.cancelling() > 0
+
+    def _raise_if_live_input_pending(self) -> None:
+        mailbox = self.live_input
+        if mailbox is not None and mailbox.pending():
+            raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE)
+
     def clear_interrupt(self) -> None:
         self._interrupt_requested = False
         self.interrupt_reason = None
@@ -472,6 +592,43 @@ class PatternRuntime:
             self.request_interrupt(self.interrupt_reason)
             return True
         return False
+
+    async def admit_live_user_messages(
+        self, context: Any, *, tools_settled: bool
+    ) -> int:
+        """Admit queued live input into ``context``; return how many were applied.
+
+        Only valid where no tool call is pending or running: a user message
+        between a tool call and its result would detach the pair from the model
+        input. Interruption is checked before each message is taken, so a stop
+        request leaves the rest in the mailbox for the owner to hand back. Each
+        message that is applied becomes the current turn. A taken message stays
+        known to the mailbox until its injector returns or raises.
+        """
+        if not tools_settled or self._active_tool_tasks:
+            raise RuntimeError(
+                "Live user messages can only be admitted when no tool call is "
+                "pending or running."
+            )
+        mailbox = self.live_input
+        injector = self._live_input_injector
+        if mailbox is None or injector is None or not mailbox.pending():
+            return 0
+        applied = 0
+        while mailbox.pending():
+            if await self.should_interrupt():
+                break
+            item = mailbox.take_next()
+            if item is None:
+                break
+            try:
+                result = await injector(item)
+            finally:
+                mailbox.settle(item)
+            if result is LiveInputResult.APPLIED:
+                applied += 1
+                self.active_turn_id = self._dag_turn_id(context)
+        return applied
 
     async def _before_work_call(self) -> bool:
         # Budget admission is separate from interruption polling: a response
@@ -532,8 +689,15 @@ class PatternRuntime:
             return False
         return True
 
-    async def run_llm_call(self, llm: Any, **kwargs: Any) -> Any:
-        """Run an LLM call as a cancellable subtask owned by this runtime."""
+    async def run_llm_call(
+        self, llm: Any, *, preemptible: bool = False, **kwargs: Any
+    ) -> Any:
+        """Run an LLM call as a cancellable subtask owned by this runtime.
+
+        A ``preemptible`` call is also dropped, with :class:`LLMCallPreempted`,
+        when a live user message is already waiting before it is sent, or when
+        :meth:`request_llm_preempt` is called while it runs.
+        """
 
         kwargs = await materialize_llm_kwargs(
             llm=llm,
@@ -545,12 +709,16 @@ class PatternRuntime:
             raise LLMCallInterrupted(
                 self.interrupt_reason or "interrupted before LLM call"
             )
+        if preemptible:
+            self._raise_if_live_input_pending()
         call = llm.chat(**kwargs)
         if not inspect.isawaitable(call):
             return call
 
         task: asyncio.Future[Any] = self._cache_session.create_task(call)
         self._active_llm_tasks.add(task)
+        if preemptible:
+            self._preemptible_llm_tasks.add(task)
         try:
             await self._sync_cache_phase()
             return await task
@@ -559,6 +727,8 @@ class PatternRuntime:
                 raise LLMCallInterrupted(
                     self.interrupt_reason or "interrupted during LLM call"
                 ) from exc
+            if task in self._preempted_llm_tasks and not self._caller_cancelled():
+                raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE) from exc
             raise
         except Exception as exc:  # noqa: BLE001
             if is_context_length_error(exc):
@@ -573,6 +743,8 @@ class PatternRuntime:
                     await asyncio.gather(task, return_exceptions=True)
             finally:
                 self._active_llm_tasks.discard(task)
+                self._preemptible_llm_tasks.discard(task)
+                self._preempted_llm_tasks.discard(task)
                 await self._sync_cache_phase()
 
     async def run_tool_call(self, invoke: Callable[[], Any]) -> Any:
@@ -607,19 +779,30 @@ class PatternRuntime:
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
 
-    async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
-        """Stream only the final user-facing answer through the outbound boundary."""
+    async def stream_final_answer(
+        self, llm: Any, *, preemptible: bool = False, **kwargs: Any
+    ) -> Any:
+        """Stream only the final user-facing answer through the outbound boundary.
+
+        A ``preemptible`` request opens the answer stream only once it has
+        answer text to send. When it is dropped for a live user message, a
+        partial answer is closed with an interrupted start frame, not a
+        failure, and :class:`LLMCallPreempted` propagates; a request dropped
+        before any text sends no frame.
+        """
 
         if self.outbound_message_handler is None or not self._has_native_stream_chat(
             llm
         ):
-            return await self.run_llm_call(llm, **kwargs)
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
 
         from .pattern.final_answer_stream import FinalAnswerStreamSession
 
         stream = FinalAnswerStreamSession(self)
-        if await stream.start() is None:
-            return await self.run_llm_call(llm, **kwargs)
+        # A request that may be given up opens the stream only once it has
+        # answer text to send, so one dropped before that sends no frame.
+        if not preemptible and await stream.start() is None:
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
 
         async def emit_text_delta(chunk: Any) -> None:
             delta = self._chunk_text_delta(chunk)
@@ -628,11 +811,14 @@ class PatternRuntime:
 
         try:
             response = await self.run_streaming_llm_call(
-                llm, on_chunk=emit_text_delta, **kwargs
+                llm, on_chunk=emit_text_delta, preemptible=preemptible, **kwargs
             )
             content = self._response_content(response)
             await stream.finish(content)
             return response
+        except LLMCallPreempted:
+            await stream.interrupt()
+            raise
         except Exception as exc:
             if self.last_final_answer_stream_message_id != stream.message_id:
                 await stream.fail(str(exc))
@@ -649,13 +835,18 @@ class PatternRuntime:
         llm: Any,
         *,
         on_chunk: Callable[[Any], Any] | None = None,
+        preemptible: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Run a native streaming LLM call and reconstruct a chat-like response."""
+        """Run a native streaming LLM call and reconstruct a chat-like response.
+
+        ``preemptible`` has the meaning it has for :meth:`run_llm_call`,
+        including for a model that has to fall back to it.
+        """
 
         stream_chat = getattr(llm, "stream_chat", None)
         if not callable(stream_chat) or not self._has_native_stream_chat(llm):
-            return await self.run_llm_call(llm, **kwargs)
+            return await self.run_llm_call(llm, preemptible=preemptible, **kwargs)
         kwargs = await materialize_llm_kwargs(
             llm=llm,
             kwargs=budget_llm_kwargs(kwargs),
@@ -665,6 +856,8 @@ class PatternRuntime:
             raise LLMCallInterrupted(
                 self.interrupt_reason or "interrupted before LLM stream"
             )
+        if preemptible:
+            self._raise_if_live_input_pending()
 
         async def consume_stream() -> Any:
             content_parts: list[str] = []
@@ -809,6 +1002,8 @@ class PatternRuntime:
 
         task: asyncio.Future[Any] = self._cache_session.create_task(consume_stream())
         self._active_llm_tasks.add(task)
+        if preemptible:
+            self._preemptible_llm_tasks.add(task)
         try:
             await self._sync_cache_phase()
             return await task
@@ -817,6 +1012,8 @@ class PatternRuntime:
                 raise LLMCallInterrupted(
                     self.interrupt_reason or "interrupted during LLM stream"
                 ) from exc
+            if task in self._preempted_llm_tasks and not self._caller_cancelled():
+                raise LLMCallPreempted(LLM_CALL_PREEMPTED_MESSAGE) from exc
             raise
         finally:
             try:
@@ -825,6 +1022,8 @@ class PatternRuntime:
                     await asyncio.gather(task, return_exceptions=True)
             finally:
                 self._active_llm_tasks.discard(task)
+                self._preemptible_llm_tasks.discard(task)
+                self._preempted_llm_tasks.discard(task)
                 await self._sync_cache_phase()
 
     def _stamp_stream_fallback(
@@ -1218,6 +1417,31 @@ class PatternRuntime:
             _normalize_stream_close_reason(error),
         )
 
+    async def interrupt_final_answer_stream(self, message_id: str) -> None:
+        """Close a partial answer as interrupted, on the same message.
+
+        The answer was cut short because a newer message is being taken in,
+        so it is not reported as an error. The new start frame carries the
+        same ``message_id`` with ``status`` ``interrupted``.
+        """
+        self._inline_stream_guards.pop(message_id, None)
+        self._reviewed_output_streams.pop(message_id, None)
+        await self._emit_outbound(
+            {
+                "type": "final_answer_start",
+                "message_id": message_id,
+                "task_id": self.execution_id,
+                "status": "interrupted",
+            }
+        )
+        logger.info(
+            "final_answer stream interrupted. task_id=%s step=%s turn=%s message_id=%s",
+            self.execution_id,
+            self.active_react_step_id,
+            self.active_turn_id,
+            message_id,
+        )
+
     def _has_native_stream_chat(self, llm: Any) -> bool:
         stream_chat = getattr(type(llm), "stream_chat", None)
         return stream_chat is not None and stream_chat is not BaseLLM.stream_chat
@@ -1327,6 +1551,15 @@ class PatternRuntime:
         result["output"] = message
         return True
 
+    @property
+    def delivers_messages(self) -> bool:
+        """Whether a message sent now reaches the user.
+
+        Without an outbound handler (a delegated sub-agent) ``send_message``
+        only buffers the message in memory.
+        """
+        return self.outbound_message_handler is not None
+
     async def send_message(
         self,
         *,
@@ -1339,6 +1572,11 @@ class PatternRuntime:
         """Emit an agent-to-user message through the runtime boundary."""
 
         outbound_metadata = dict(metadata or {})
+        if message_type != RESULT_CARD_MESSAGE_TYPE:
+            # Only a message of the card type can carry card metadata.
+            if outbound_metadata.get("display") == RESULT_CARD_DISPLAY:
+                outbound_metadata.pop("display")
+            outbound_metadata.pop("result_card", None)
         if self.output_guardrail is not None and (visible or expect_response):
             # Check structured metadata as well as the display text. A
             # provider rewrite cannot safely preserve interaction identity.

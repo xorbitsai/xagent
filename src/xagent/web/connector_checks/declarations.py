@@ -36,7 +36,9 @@ Assertions read a payload taken from the tool's normalized result
 - ``json_text_items``: the list of every text item parsed as JSON.
 - ``structured_content``: the MCP ``structuredContent`` object.
 
-A path is a tuple of object keys and list indexes into that payload. A check
+A path is a tuple of object keys and list indexes into that payload. An
+assertion's path may also hold a ``FirstWhere``: the first item of a list
+whose key has a given value. A check
 whose result is flagged ``is_error`` fails before any assertion runs.
 ``L3Envelope`` judges the result exactly as the L3 probe does
 (``evaluate_probe_result`` in ``services/connector_probe.py``) and is the only
@@ -59,7 +61,7 @@ from .codes import APP_ID_PATTERN, TOOL_NAME_PATTERN, connector_label, is_check_
 from .fixtures import FixtureRef, FixtureValue
 
 # Bumped on any change a declared check or a consumer must adapt to.
-DECLARATION_FORMAT_VERSION = 2
+DECLARATION_FORMAT_VERSION = 3
 
 _RUN_SCOPED_SUFFIX_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -75,6 +77,33 @@ JsonType = Literal["object", "array", "string", "number", "boolean", "null"]
 ExpectedVerdict = Literal["allow", "require_approval", "deny"]
 
 PayloadPath = tuple[str | int, ...]
+
+
+@dataclass(frozen=True)
+class FirstWhere:
+    """A path segment: the first item of a list whose ``key`` is ``value``.
+
+    Only an assertion's path may hold one. Teams lists a channel's system
+    messages among its messages, above the seeded one once the team's
+    membership changes (#3836), so the check that reads the seeded message
+    takes the first item whose ``messageType`` is ``"message"``.
+    """
+
+    key: str
+    value: str
+
+    def __post_init__(self) -> None:
+        if not (isinstance(self.key, str) and self.key) or not isinstance(
+            self.value, str
+        ):
+            raise ValueError(
+                "FirstWhere takes a non-empty key and a string value: "
+                f"{self.key!r}, {self.value!r}"
+            )
+
+
+# An assertion's path: a ``PayloadPath`` that may also hold ``FirstWhere``.
+AssertionPath = tuple[str | int | FirstWhere, ...]
 
 
 class DeclarationError(ValueError):
@@ -149,7 +178,7 @@ class StatusSuccess:
 class HasKeys:
     """The object at ``path`` carries every key in ``keys``."""
 
-    path: PayloadPath
+    path: AssertionPath
     keys: tuple[str, ...]
 
 
@@ -157,15 +186,23 @@ class HasKeys:
 class EachHasKeys:
     """Every item of the array at ``path`` carries every key in ``keys``."""
 
-    path: PayloadPath
+    path: AssertionPath
     keys: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Contains:
+    """The string at ``path`` contains ``value``."""
+
+    path: AssertionPath
+    value: str
 
 
 @dataclass(frozen=True)
 class IsType:
     """The value at ``path`` has JSON type ``type``."""
 
-    path: PayloadPath
+    path: AssertionPath
     type: JsonType
 
 
@@ -173,7 +210,7 @@ class IsType:
 class Length:
     """The array at ``path`` has between ``min`` and ``max`` items."""
 
-    path: PayloadPath
+    path: AssertionPath
     min: int = 0
     max: int | None = None
 
@@ -183,7 +220,7 @@ class Equals:
     """The value at ``path`` equals ``value``: typically a seeded fixture, or
     in a write step the run-scoped name or the id it created."""
 
-    path: PayloadPath
+    path: AssertionPath
     value: FixtureValue | FixtureRef | RunScopedName | CreatedRef | None
 
 
@@ -195,7 +232,14 @@ class L3Envelope:
 
 
 Assertion = (
-    StatusSuccess | HasKeys | EachHasKeys | IsType | Length | Equals | L3Envelope
+    StatusSuccess
+    | HasKeys
+    | EachHasKeys
+    | Contains
+    | IsType
+    | Length
+    | Equals
+    | L3Envelope
 )
 
 
@@ -240,8 +284,10 @@ class ToolStep:
 
 @dataclass(frozen=True)
 class TenantPin:
-    """Before any write, ``step`` reads the connection's tenant id at
-    ``path``; it must equal the registry's id, ``expected``."""
+    """Before any write, ``step`` reads, at ``path``, a value only this
+    tenant's account has: its tenant id where a tool of the connector returns
+    one, or the id of the tenant's own write-area container, which the seed
+    keeps unshared. It must equal the registry's value, ``expected``."""
 
     step: ToolStep
     path: PayloadPath
@@ -455,8 +501,11 @@ def _validate_write(app_id: str, check: WriteCheck) -> None:
         raise DeclarationError(
             f"{where}: an expected verdict is needed for exactly {sorted(write_tools)}"
         )
-    allowed = set(get_args(ExpectedVerdict))
-    if any(verdict not in allowed for verdict in verdicts.values()):
+    allowed = get_args(ExpectedVerdict)
+    if any(
+        not isinstance(verdict, str) or verdict not in allowed
+        for verdict in verdicts.values()
+    ):
         raise DeclarationError(f"{where}: unknown expected verdict")
 
 
@@ -690,6 +739,8 @@ def _validate_call(
     _validate_json_value(where, arguments)
     if payload not in get_args(PayloadSource):
         raise DeclarationError(f"{where}: unknown payload source {payload!r}")
+    if not isinstance(assertions, tuple):
+        raise DeclarationError(f"{where}: assertions must be a tuple")
     for assertion in assertions:
         _validate_assertion(where, assertion)
     if any(isinstance(item, L3Envelope) for item in assertions):
@@ -776,18 +827,27 @@ def _refuse_references(
 
 
 def _validate_assertion(where: str, assertion: Assertion) -> None:
+    if not isinstance(assertion, Assertion):
+        raise DeclarationError(f"{where}: unknown assertion {type(assertion).__name__}")
     if isinstance(assertion, StatusSuccess):
         return
     if isinstance(assertion, L3Envelope):
         _validate_keys(where, assertion.expect_keys, allow_empty=True)
         return
-    _validate_path(where, assertion.path)
+    _validate_path(where, assertion.path, first_where=True)
     if isinstance(assertion, (HasKeys, EachHasKeys)):
         _validate_keys(where, assertion.keys, allow_empty=False)
+    elif isinstance(assertion, Contains):
+        if not isinstance(assertion.value, str) or not assertion.value:
+            raise DeclarationError(f"{where}: Contains needs a non-empty string")
     elif isinstance(assertion, IsType):
         if assertion.type not in get_args(JsonType):
             raise DeclarationError(f"{where}: unknown JSON type {assertion.type!r}")
     elif isinstance(assertion, Length):
+        if type(assertion.min) is not int or (
+            assertion.max is not None and type(assertion.max) is not int
+        ):
+            raise DeclarationError(f"{where}: length bounds must be integers")
         if assertion.min < 0 or (
             assertion.max is not None and assertion.max < assertion.min
         ):
@@ -800,23 +860,32 @@ def _validate_assertion(where: str, assertion: Assertion) -> None:
             value, (str, bool, int, float, FixtureRef, RunScopedName, CreatedRef)
         ):
             raise DeclarationError(f"{where}: Equals takes a scalar value")
-    else:
-        raise DeclarationError(f"{where}: unknown assertion {type(assertion).__name__}")
 
 
 def _validate_keys(where: str, keys: tuple[str, ...], *, allow_empty: bool) -> None:
+    if not isinstance(keys, tuple):
+        raise DeclarationError(f"{where}: keys must be a tuple of strings")
     if (not keys and not allow_empty) or not all(
         isinstance(key, str) and key for key in keys
     ):
         raise DeclarationError(f"{where}: keys must be non-empty strings")
 
 
-def _validate_path(where: str, path: PayloadPath) -> None:
+def _validate_path(
+    where: str, path: AssertionPath, *, first_where: bool = False
+) -> None:
+    """``path`` is a tuple of valid segments; ``first_where`` lets it hold a
+    ``FirstWhere``, which only an assertion's path may."""
     # A string would pass as a path of one-letter keys.
     if not isinstance(path, tuple):
         raise DeclarationError(
             f"{where}: a path must be a tuple, not {type(path).__name__}"
         )
     for segment in path:
-        if not _is_path_segment(segment):
+        if isinstance(segment, FirstWhere):
+            if not first_where:
+                raise DeclarationError(
+                    f"{where}: only an assertion's path may hold FirstWhere"
+                )
+        elif not _is_path_segment(segment):
             raise DeclarationError(f"{where}: invalid path segment {segment!r}")

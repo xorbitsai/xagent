@@ -34,7 +34,7 @@ from typing import (
 from weakref import WeakValueDictionary
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import func, text
 
 from ...config import (
     get_google_restricted_scopes,
@@ -80,6 +80,7 @@ from ...core.tools.adapters.vibe.signed_upload import (
 )
 from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
+from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
     ActorMCPStdioSessionIdentity,
     resolve_actor_mcp_stdio_configs,
@@ -88,6 +89,7 @@ from ..services.mcp_runtime import (
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
+from ..services.shopify_store_locks import shopify_store_of
 from ..services.slack_actor_runtime import (
     SLACK_ACTOR_RUNTIME_REFRESH_KEY,
     SLACK_CHANNEL_ACCESS_POLICY_ENV,
@@ -106,6 +108,7 @@ from ..services.tool_credentials import (
     unresolved_tool_policy_allowlist,
 )
 from ..services.user_oauth import is_ordinary_gmail, scoped_user_oauth_query
+from ..shopify_oauth import is_shopify_provider
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,9 @@ OAUTH_TOKEN_RESOLVER_FAILURE_CODE = "oauth_token_resolver_failed"
 OAUTH_TOKEN_RESOLVER_FAILURE_MESSAGE = "OAuth token resolver failed"
 UNAVAILABLE_MCP_MESSAGE = "MCP server is unavailable."
 UNAVAILABLE_MCP_CREDENTIAL_MESSAGE = "MCP server credentials are unavailable."
+UNAVAILABLE_MCP_OAUTH_REFRESH_MESSAGE = (
+    "MCP OAuth authorization server did not respond."
+)
 # The user's only grant is a provider-level one this app no longer accepts
 # (APPS_REQUIRING_APP_SCOPED_OAUTH_GRANT); connecting the app itself fixes it.
 UNAVAILABLE_MCP_APP_SCOPED_GRANT_MESSAGE = (
@@ -145,6 +151,13 @@ UNAVAILABLE_MCP_APP_SCOPED_GRANT_MESSAGE = (
 )
 _ACTOR_OAUTH_REFRESH_LOCKS: WeakValueDictionary[
     tuple[int, int, str, str], asyncio.Lock
+] = WeakValueDictionary()
+# How often an actor resolution rereads a Shopify grant's store when the
+# grant moved to another store between the read and the row lock.
+_ACTOR_SHOPIFY_STORE_ATTEMPTS = 3
+_SHOPIFY_LOCK_EXPIRY_MARGIN = timedelta(minutes=1)
+_SHOPIFY_OAUTH_REFRESH_LOCKS: WeakValueDictionary[
+    tuple[int, int, str], asyncio.Lock
 ] = WeakValueDictionary()
 # This web-runtime allowlist is intentionally narrower than the adapter-layer
 # public summary allowlist. It accepts only credential/config resolution reasons
@@ -164,6 +177,7 @@ MCP_UNAVAILABLE_REASONS = frozenset(
         "oauth_token_required",
         OAUTH_TOKEN_RESOLVER_FAILURE_CODE,
         "runtime_connection_failed",
+        "token_refresh_unavailable",
         "token_refresh_failed",
         CLIENT_REJECTED_REASON,
     }
@@ -774,6 +788,16 @@ def _actor_oauth_refresh_lock(
     return lock
 
 
+def _shopify_oauth_refresh_lock(user_id: int, provider_name: str) -> asyncio.Lock:
+    """The in-process lock a user's own Shopify grant resolves under."""
+    key = (id(asyncio.get_running_loop()), user_id, provider_name.lower())
+    lock = _SHOPIFY_OAUTH_REFRESH_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHOPIFY_OAUTH_REFRESH_LOCKS[key] = lock
+    return lock
+
+
 def _oauth_launch_config_mapping(
     launch_config: Any,
 ) -> Mapping[str, Any] | None:
@@ -914,6 +938,18 @@ _PROVIDER_DEAD_REFRESH_TOKEN_ERROR_CODES: dict[str, frozenset[str]] = {
     # in _finish_legacy_oauth_access_token_resolution; the actor flow holds
     # its row lock across the refresh instead.
     "zendesk": frozenset({"invalid_grant"}),
+    # Assumes, as for Zendesk, that a client change answers invalid_client (the
+    # refresh path's default client-rejected code), not invalid_grant.
+    "zoom": frozenset({"invalid_grant"}),
+    # Measured on a development store (#2810): a refresh token that is not
+    # active answers 401 invalid_grant. A wrong client secret answers 400
+    # invalid_request and an unknown client id application_cannot_be_found,
+    # so a mistyped secret or id does not clear every connection. Switching
+    # to another valid Shopify app was not measured; its grants are expected
+    # to answer invalid_grant, and example.env already says they must be
+    # reconnected. The refresh token just rotated away is still accepted for
+    # a while, so a lost rotation race does not answer invalid_grant either.
+    "shopify": frozenset({"invalid_grant"}),
 }
 
 
@@ -926,6 +962,10 @@ class _OAuthRefreshClientRejected(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class _ShopifyRefreshNeedsLock(Exception):
+    """A Shopify refresh is due but the in-process refresh lock is not held."""
 
 
 class _OAuthRefreshPermanentlyInvalid(Exception):
@@ -1015,8 +1055,13 @@ def _is_permanent_oauth_refresh_error(
             error_description=error_description,
             error_subtype=error_subtype,
         )
+    provider = provider_name.lower()
+    if is_shopify_provider(provider):
+        # An admin-created "shopify-*" row refreshes on the same store
+        # endpoint as the builtin one.
+        provider = "shopify"
     return error_code in _PROVIDER_DEAD_REFRESH_TOKEN_ERROR_CODES.get(
-        provider_name.lower(), frozenset()
+        provider, frozenset()
     )
 
 
@@ -1102,14 +1147,17 @@ async def build_oauth_refresh_request(
     refresh_token: str | None,
     instance_url: str | None,
     user_id: Any,
+    redirect_uri: str | None = None,
 ) -> OAuthRefreshRequest:
     """Build the token request a refresh of this provider sends.
 
     Raises _OAuthRefreshPermanentlyInvalid when the grant lacks what the
     request needs (a refresh token, its account or its Deputy instance).
-    ``user_id`` is only used in log messages.
+    ``redirect_uri`` is the grant's recorded authorization callback; when it
+    is NULL (a pre-column grant), Deputy falls back to the configured
+    pre-switch callback. ``user_id`` is only used in log messages.
     """
-    from ..api.auth import _resolve_oauth_redirect_uri
+    from ..api.auth import _registered_oauth_redirect_uri
     from ..oauth_provider_quirks import requires_json_accept_header
 
     normalized_provider = provider_name.lower()
@@ -1196,18 +1244,11 @@ async def build_oauth_refresh_request(
         # hardcoded literal, so an admin who edits this provider row's
         # scopes doesn't leave refresh silently still sending the old
         # value.
-        # Resolved from the CURRENT provider row/env var, not whatever
-        # redirect_uri was actually used for this grant's original
-        # authorization -- UserOAuth has no per-grant redirect_uri
-        # column to read instead (no provider in this codebase needs
-        # one; Deputy is the only one requiring redirect_uri on
-        # refresh at all). If an admin changes the Deputy provider's
-        # redirect_uri (or DEPUTY_REDIRECT_URI) after users have
-        # already connected, Deputy may reject those users' next
-        # refresh with a redirect_uri mismatch until they reconnect --
-        # a known limitation, not something this function can resolve
-        # without a schema change.
-        data["redirect_uri"] = _resolve_oauth_redirect_uri(
+        # Use the URI this grant actually authorized with. New grants record
+        # it on UserOAuth.redirect_uri; a pre-column grant has none, so it
+        # keeps the configured (pre-switch) callback rather than the newly
+        # advertised one. Only Deputy requires redirect_uri on refresh.
+        data["redirect_uri"] = redirect_uri or _registered_oauth_redirect_uri(
             provider_name, provider_config
         )
         data["scope"] = (
@@ -1266,12 +1307,13 @@ async def build_oauth_refresh_request(
         # secret-exposure anti-pattern (it can end up in proxy/server
         # access logs a form body wouldn't) -- accepted here as a
         # residual risk forced by Employment Hero's documented contract,
-        # not a choice this codebase would otherwise make. No httpx/
-        # httpcore request-logging middleware exists in this codebase
-        # today (those loggers are pinned to WARNING) and the
-        # explicitly trusted (XAGENT_TRUSTED_EGRESS_PROXY) proxy sees a
-        # CONNECT tunnel for HTTPS, never this URL's query string --
-        # reassess this note if either changes.
+        # not a choice this codebase would otherwise make. Log exposure
+        # relies on the unified log redaction (every record is masked at
+        # creation) and on the httpx/httpcore loggers dropping records
+        # below WARNING; the explicitly trusted
+        # (XAGENT_TRUSTED_EGRESS_PROXY) proxy sees a CONNECT tunnel for
+        # HTTPS, never this URL's query string -- reassess this note if
+        # either changes.
         post_kwargs["params"] = {
             "grant_type": data.pop("grant_type"),
             "refresh_token": data.pop("refresh_token"),
@@ -1301,6 +1343,113 @@ def send_oauth_refresh_request(
     return client.post(request.url, timeout=10.0, **request.kwargs)
 
 
+def _oauth_token_undecryptable(oauth_account: Any) -> bool:
+    """Whether a stored token cannot be opened with the configured key."""
+    from ..models.user_oauth import is_undecryptable_oauth_token
+
+    return is_undecryptable_oauth_token(
+        getattr(oauth_account, "access_token", None)
+    ) or is_undecryptable_oauth_token(getattr(oauth_account, "refresh_token", None))
+
+
+def _oauth_token_expiring(
+    oauth_account: Any, *, margin: timedelta = timedelta(0)
+) -> bool:
+    """Whether the access token is expired or expires within the refresh skew
+    (plus ``margin``). A token without an expiry never expires."""
+    from ..services.time_utils import coerce_utc
+
+    expires_at = coerce_utc(oauth_account.expires_at)
+    if expires_at is None:
+        return False
+    return bool(
+        expires_at <= datetime.now(timezone.utc) + OAUTH_TOKEN_EXPIRY_SKEW + margin
+    )
+
+
+def _oauth_token_refresh_due(oauth_account: Any) -> bool:
+    """Whether :func:`refresh_oauth_token_if_needed` may call the provider.
+
+    It shares that function's predicates. An undecryptable token needs a
+    reconnect, not a refresh. A minute's margin covers the refresh reading
+    the clock again later: a token due by then must not be refreshed without
+    the store lock.
+    """
+    return not _oauth_token_undecryptable(oauth_account) and _oauth_token_expiring(
+        oauth_account, margin=_SHOPIFY_LOCK_EXPIRY_MARGIN
+    )
+
+
+def _lock_shopify_store_and_reread(
+    db: Any,
+    oauth_account: Any,
+    provider_name: object,
+    *,
+    may_switch_store: bool,
+) -> Any:
+    """Take the grant's Shopify store lock before a refresh, then reread it.
+
+    Shopify retires a token refreshed or granted alongside another one for
+    the same store, so refreshes and callbacks for a store take turns under
+    the lock until this transaction ends. A grant that needs no refresh is
+    returned as it is, without waiting for the lock. Whoever held the lock
+    may have stored a token that needs no refresh, so the grant is read again
+    after the wait.
+
+    The reread goes through the owner's namespace, never the row id alone: a
+    reconnect replaces the row under a new id, and SQLite can hand a deleted
+    row's id to another owner's new grant. If the owner moved to another
+    store while this waited, ``may_switch_store`` (a transaction holding no
+    other lock) releases the old store and locks the new one, once. ``None``
+    means the owner has no grant for the locked store.
+    """
+    from ..models.user_oauth import UserOAuth
+
+    store = shopify_store_of(provider_name, oauth_account.instance_url)
+    if store is None or not _oauth_token_refresh_due(oauth_account):
+        return oauth_account
+    user_id = int(oauth_account.user_id)
+    resource_owner_key = oauth_account.resource_owner_key
+    app_provider = str(oauth_account.provider)
+    grant_id = oauth_account.id
+
+    def owner_grants() -> Any:
+        return scoped_user_oauth_query(
+            db, user_id=user_id, resource_owner_key=resource_owner_key
+        ).filter(UserOAuth.provider == app_provider)
+
+    for attempt in range(2):
+        shopify_store_locks.lock_shopify_store(
+            db, provider=str(provider_name), store=store
+        )
+        # Only a grant for the locked store: one for another store is not
+        # under this lock. The same row is preferred when it is still there.
+        reread = (
+            owner_grants()
+            .filter(func.lower(UserOAuth.instance_url) == store.lower())
+            .order_by((UserOAuth.id == grant_id).desc(), UserOAuth.id.desc())
+            .populate_existing()
+            .first()
+        )
+        if reread is not None or not may_switch_store or attempt:
+            return reread
+        moved = (
+            owner_grants()
+            .with_entities(UserOAuth.instance_url)
+            .order_by(UserOAuth.id.desc())
+            .first()
+        )
+        new_store = shopify_store_of(
+            provider_name, moved.instance_url if moved else None
+        )
+        if new_store is None or new_store.lower() == store.lower():
+            return None
+        # Hold one store lock at a time: release the old store first.
+        db.rollback()
+        store = new_store
+    return None
+
+
 async def refresh_oauth_token_if_needed(
     db: Any,
     oauth_account: Any,
@@ -1309,14 +1458,12 @@ async def refresh_oauth_token_if_needed(
     flush_changes: bool = True,
 ) -> bool:
     """Check if token is expired (or close to expiring) and refresh if needed."""
-    from ..models.user_oauth import is_undecryptable_oauth_token
-
     # A ciphertext that cannot be opened with the configured key is exposed by
     # the ORM as an empty reconnect marker.  Handle it before the expiry check
     # so rows without ``expires_at`` cannot be treated as usable credentials.
-    if is_undecryptable_oauth_token(
-        getattr(oauth_account, "access_token", None)
-    ) or is_undecryptable_oauth_token(getattr(oauth_account, "refresh_token", None)):
+    # The predicates are shared with _oauth_token_refresh_due, which decides
+    # whether a Shopify refresh takes its store lock first.
+    if _oauth_token_undecryptable(oauth_account):
         logger.warning(
             "Cannot refresh %s OAuth credentials for user %s: "
             "stored token was encrypted with a rotated key; reconnect required",
@@ -1325,19 +1472,8 @@ async def refresh_oauth_token_if_needed(
         )
         return False
 
-    if not oauth_account.expires_at:
-        return True  # Assume valid if no expiration is set
-
-    # Check if expired (or expiring within 5 minutes)
-    now = datetime.now(timezone.utc)
-
-    # Handle timezone naive vs aware
-    expires_at = oauth_account.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-    if expires_at > now + OAUTH_TOKEN_EXPIRY_SKEW:
-        return True  # Token is still valid
+    if not _oauth_token_expiring(oauth_account):
+        return True  # No expiry set, or not expiring within the skew
 
     logger.info(f"Token expired for {provider_name}, attempting to refresh...")
     try:
@@ -1381,6 +1517,7 @@ async def refresh_oauth_token_if_needed(
             access_token=oauth_account.access_token,
             refresh_token=oauth_account.refresh_token,
             instance_url=getattr(oauth_account, "instance_url", None),
+            redirect_uri=getattr(oauth_account, "redirect_uri", None),
             user_id=oauth_account.user_id,
         )
         async with _oauth_refresh_http_client() as client:
@@ -2002,26 +2139,54 @@ def _load_tool_runtime_policy_snapshot(
 _APP_LOCALE_TO_BROWSER_LOCALE = {"en": "en-US", "zh": "zh-CN"}
 
 
-def _filter_excluded_media_models(
+def _media_model_permitted(
+    model_id: Any,
+    excluded_model_ids: frozenset[str],
+    allowed_model_ids: frozenset[str] | None,
+) -> bool:
+    """Whether a media model with this ``model_id`` may serve the task.
+
+    It must not be excluded and, under an allow-list, must be in it. The filter
+    and the default's early return both ask this one question.
+    """
+    return model_id not in excluded_model_ids and (
+        allowed_model_ids is None or model_id in allowed_model_ids
+    )
+
+
+def _filter_media_models(
     models: Mapping[str, Any],
     default: Any | None,
     excluded_model_ids: frozenset[str],
     *,
     ability: str | None = None,
+    allowed_model_ids: frozenset[str] | None = None,
 ) -> tuple[Dict[str, Any], Any | None]:
-    """Drop excluded media models and re-pick an excluded default.
+    """Keep the media models the task may use and re-pick a dropped default.
 
-    The re-pick uses the media dict's own order (DB row order) and checks ``ability``.
+    The re-pick uses the media dict's own order (DB row order) and checks
+    ``ability``; a kind with no default keeps none.
+
+    An exclusion matches a model's dict key or its ``model_id``. The allow-list
+    (``None`` for no bound) matches ``model_id`` only, so a model without one is
+    dropped and a model registered later is gone whatever its key says. The ASR
+    and TTS dicts are keyed by model name, not id: names that work as exclusions
+    match nothing in an allow-list, which then empties those kinds and the audio
+    tool is not built. Pass model ids.
     """
-    if not excluded_model_ids:
+    if not excluded_model_ids and allowed_model_ids is None:
         return dict(models), default
     kept = {
         key: model
         for key, model in models.items()
         if key not in excluded_model_ids
-        and getattr(model, "model_id", None) not in excluded_model_ids
+        and _media_model_permitted(
+            getattr(model, "model_id", None), excluded_model_ids, allowed_model_ids
+        )
     }
-    if default is None or getattr(default, "model_id", None) not in excluded_model_ids:
+    if default is None or _media_model_permitted(
+        getattr(default, "model_id", None), excluded_model_ids, allowed_model_ids
+    ):
         return kept, default
     replacement = next(
         (
@@ -2032,6 +2197,10 @@ def _filter_excluded_media_models(
         None,
     )
     return kept, replacement
+
+
+class _CatalogIdentityUnresolved(Exception):
+    """A server claims a catalog app that cannot be resolved to exactly one."""
 
 
 class WebToolConfig(BaseToolConfig):
@@ -2090,10 +2259,16 @@ class WebToolConfig(BaseToolConfig):
         # Closed by default; the task builder passes the task-source gate's
         # verdict for the task this config serves.
         mcp_team_member_grants_allowed: bool = False,
+        allowed_model_ids: frozenset[str] | None = None,
     ):
         # Media model ids this task excludes; the getters drop them from the
         # kind's dict and re-pick an excluded default (see the filter helper).
         self._excluded_model_ids = frozenset(excluded_model_ids)
+        # Media model ids this task may use, or None for no bound; the getters
+        # keep only these and re-pick a default outside the set.
+        self._allowed_model_ids = (
+            None if allowed_model_ids is None else frozenset(allowed_model_ids)
+        )
         # ``tool_selection_spec`` accepts :class:`ToolSelectionSpec` from
         # the tools adapter package; typed as ``Any`` here to avoid an
         # import cycle (web.tools → core.tools.adapters). The factory
@@ -2256,6 +2431,12 @@ class WebToolConfig(BaseToolConfig):
         self._cached_music_models: Optional[Dict[str, Any]] = None
         self._cached_music_model: Optional[Any] = None
         self._cached_mcp_configs: Optional[List[Dict[str, Any]]] = None
+        # Advanced by every invalidation of that cache; a scan that started
+        # before one must not publish its result.
+        self._mcp_config_cache_generation = 0
+        # Catalog projection for one MCP config-load pass (see
+        # ``_catalog_entries_for_pass``); reset at the start of every pass.
+        self._catalog_entries: tuple[Any, ...] | None = None
         self._mcp_hook_token_cache_expires_at: datetime | None = None
         self._mcp_hook_token_cache_uncacheable = False
         self._mcp_hook_generation_at_load: int | None = None
@@ -2406,27 +2587,37 @@ class WebToolConfig(BaseToolConfig):
             loader=loader,
             terminal_neutral={},
         )
-        return _filter_excluded_media_models(
-            dict(resolved), None, self._excluded_model_ids
+        return _filter_media_models(
+            dict(resolved),
+            None,
+            self._excluded_model_ids,
+            allowed_model_ids=self._allowed_model_ids,
         )[0]
 
-    def _repick_excluded_media_default(
+    def _repick_media_default(
         self,
         default: Any | None,
         models: Callable[[], Mapping[str, Any]],
         *,
         ability: str | None = None,
     ) -> Any | None:
-        """Keep a default unless excluded, then re-pick it from the remaining models.
+        """Keep a default this task may use, else re-pick it from the remaining models.
 
-        Not excluded (or no exclusions) returns it without loading the kind's dict.
+        No default, or one the task may use, is returned without loading the
+        kind's dict.
         """
-        if default is None or (
-            getattr(default, "model_id", None) not in self._excluded_model_ids
+        if default is None or _media_model_permitted(
+            getattr(default, "model_id", None),
+            self._excluded_model_ids,
+            self._allowed_model_ids,
         ):
             return default
-        return _filter_excluded_media_models(
-            models(), default, self._excluded_model_ids, ability=ability
+        return _filter_media_models(
+            models(),
+            default,
+            self._excluded_model_ids,
+            ability=ability,
+            allowed_model_ids=self._allowed_model_ids,
         )[1]
 
     def get_vision_model(self) -> Optional[Any]:
@@ -2461,7 +2652,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_image_generate_model(self) -> Optional[Any]:
         """Get default image generation model from database."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_image",
                 field_name="image_generate_model",
@@ -2474,7 +2665,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_image_edit_model(self) -> Optional[Any]:
         """Get default image editing model from database."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_image",
                 field_name="image_edit_model",
@@ -2487,7 +2678,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_video_model(self) -> Optional[Any]:
         """Get default video generation model from database."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_video",
                 field_name="video_model",
@@ -2497,6 +2688,23 @@ class WebToolConfig(BaseToolConfig):
             self.get_video_models,
             ability="generate",
         )
+
+    def _discard_cached_mcp_configs(self) -> None:
+        """Drop the cached MCP configs and any MCP load reused on top of them.
+
+        The loaded tools are only valid for the configs they were built from,
+        so every fence that forces a fresh config read forces a fresh load too.
+        """
+        from ...core.tools.adapters.vibe.mcp_tools import discard_mcp_load_reuse
+
+        self._cached_mcp_configs = None
+        self._mcp_config_cache_generation += 1
+        discard_mcp_load_reuse(self)
+
+    def _discard_runtime_derived_caches(self) -> None:
+        """Drop everything a per-turn change makes stale: the MCP configs and the prepared runtime."""
+        self._discard_cached_mcp_configs()
+        self.discard_prepared_factory_runtime()
 
     async def get_mcp_server_configs(self) -> List[Dict[str, Any]]:
         """Load MCP server configurations from database."""
@@ -2515,10 +2723,12 @@ class WebToolConfig(BaseToolConfig):
             # Once rejected, an executable config cache must not become valid
             # again merely because a refresh updated generation/expiry metadata
             # before failing.
-            self._cached_mcp_configs = None
+            self._discard_cached_mcp_configs()
 
+        generation = self._mcp_config_cache_generation
         configs = await self._load_mcp_server_configs()
-        self._store_mcp_config_cache_if_cacheable(configs)
+        if generation == self._mcp_config_cache_generation:
+            self._store_mcp_config_cache_if_cacheable(configs)
         return configs
 
     def _refused_mcp_server_configs(self, reason: str) -> List[Dict[str, Any]]:
@@ -2596,12 +2806,13 @@ class WebToolConfig(BaseToolConfig):
         self._mcp_hook_token_cache_uncacheable = False
         self._mcp_hook_generation_at_load = current_generation
         self._mcp_hook_resolution_failed = False
+        self._catalog_entries = None
 
     def _store_mcp_config_cache_if_cacheable(
         self, configs: List[Dict[str, Any]]
     ) -> None:
         if self._mcp_hook_resolution_failed or self._mcp_hook_token_cache_uncacheable:
-            self._cached_mcp_configs = None
+            self._discard_cached_mcp_configs()
             return
         self._cached_mcp_configs = configs
 
@@ -2664,9 +2875,32 @@ class WebToolConfig(BaseToolConfig):
             return False
         self._connector_runtime_turn_id = normalized_turn_id
         self._connector_runtime_view = None
-        self._cached_mcp_configs = None
-        self._factory_runtime_snapshot = None
-        self._pending_runtime_policy = None
+        self._discard_runtime_derived_caches()
+        return True
+
+    def set_tool_selection_spec(
+        self, tool_selection_spec: Optional[Any], *, include_mcp_tools: bool
+    ) -> bool:
+        """Switch the tool selection of a reused tool config.
+
+        ``WebToolConfig`` instances are cached with ``AgentService`` by task,
+        and the selection is fixed when they are built. An agent whose tools
+        were edited since must not keep running a task on the old selection
+        until the cached instance happens to expire.
+
+        No-op for an equal selection: specs are frozen value objects whose
+        members are frozensets, so equality ignores the order the categories
+        were stored in.
+        """
+
+        if (
+            self._tool_selection_spec == tool_selection_spec
+            and self._include_mcp_tools == include_mcp_tools
+        ):
+            return False
+        self._tool_selection_spec = tool_selection_spec
+        self._include_mcp_tools = include_mcp_tools
+        self._discard_runtime_derived_caches()
         return True
 
     def set_mcp_actor_execution_identity(
@@ -2677,9 +2911,7 @@ class WebToolConfig(BaseToolConfig):
         if self._mcp_actor_execution_identity == identity:
             return False
         self._mcp_actor_execution_identity = identity
-        self._cached_mcp_configs = None
-        self._factory_runtime_snapshot = None
-        self._pending_runtime_policy = None
+        self._discard_runtime_derived_caches()
         return True
 
     def set_execution_scope(self, scope: Optional[Any]) -> bool:
@@ -2714,9 +2946,7 @@ class WebToolConfig(BaseToolConfig):
         ):
             return False
         self._execution_scope = scope
-        self._cached_mcp_configs = None
-        self._factory_runtime_snapshot = None
-        self._pending_runtime_policy = None
+        self._discard_runtime_derived_caches()
         return True
 
     def _parse_numeric_task_id(self) -> Optional[int]:
@@ -2861,6 +3091,68 @@ class WebToolConfig(BaseToolConfig):
         if isinstance(auth_selector, dict) and auth_selector:
             context[str(server_id)] = dict(auth_selector)
         return context
+
+    def _task_selects_foreign_owner(
+        self, *, server_id: int, auth_context: Dict[str, Any]
+    ) -> bool:
+        """Whether task input names a grant owner the actor policy forbids.
+
+        Task input (``mcp_auth_context`` or the runtime ``auth_selector``) can
+        name the ``resource_owner_key`` whose grant the native lookup uses.
+        Under an actor policy it may name only the policy's own owner or the
+        executing user's default owner, compared exactly; anything else could
+        select another actor's grant on the same server and user (#2155).
+        Without a policy, task selectors keep their existing meaning.
+        """
+        policy = self._mcp_runtime_authorization_policy
+        if policy is None:
+            return False
+        from ..services.mcp_runtime import mcp_oauth_selection
+
+        owner = mcp_oauth_selection(auth_context, server_id).get("resource_owner_key")
+        if not owner:
+            # The native lookup falls back to the default owner for a falsy value.
+            return False
+        return owner not in (
+            policy.resource_owner_key,
+            f"xagent:user:{self._user_id}",
+        )
+
+    @staticmethod
+    def _actor_private_headers(
+        server: Any, built_headers: Mapping[str, Any] | None
+    ) -> Dict[str, Any]:
+        """The only headers an actor-private server sends.
+
+        Its credential comes from the encrypted ``auth`` fields, never from the
+        plaintext ``headers`` column, so custom headers are dropped: the static
+        key headers derived from ``auth``, plus, for MCP OAuth, the owner's
+        bearer that the runtime build selected.
+        """
+        auth_config = server._decrypt_auth_config(getattr(server, "auth", None))
+        headers: Dict[str, Any] = dict(
+            server._merge_auth_headers(None, auth_config) or {}
+        )
+        if isinstance(auth_config, Mapping) and auth_config.get("type") == "mcp_oauth":
+            bearer = (built_headers or {}).get("Authorization")
+            if bearer:
+                headers["Authorization"] = bearer
+        return headers
+
+    def _task_authorization_rejected_config(self, server: Any) -> Dict[str, Any]:
+        """The unavailable config for task-supplied authorization a policy refuses."""
+        policy_diagnostic = {
+            "code": "config_load_failed",
+            "message": "Task-supplied MCP authorization is not accepted",
+            "server_id": int(server.id),
+            "server_name": server.name,
+        }
+        self._mcp_oauth_diagnostics.append(policy_diagnostic)
+        return self._build_unavailable_mcp_config(
+            server=server,
+            reason="config_load_failed",
+            diagnostic=policy_diagnostic,
+        )
 
     def get_embedding_model(self) -> Optional[str]:
         """Load default embedding model ID from database."""
@@ -3474,6 +3766,10 @@ class WebToolConfig(BaseToolConfig):
         """Get media model ids this task excludes (inherited by sub-agents)."""
         return self._excluded_model_ids
 
+    def get_allowed_model_ids(self) -> frozenset[str] | None:
+        """Get media model ids this task allows, or None (inherited by sub-agents)."""
+        return self._allowed_model_ids
+
     def get_excluded_agent_id(self) -> Optional[int]:
         """Get agent ID to exclude from agent tools (to prevent self-calls)."""
         return getattr(self, "_excluded_agent_id", None)
@@ -3706,7 +4002,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_asr_model(self) -> Optional[Any]:
         """Get default ASR model from database."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_audio",
                 field_name="asr_model",
@@ -3752,7 +4048,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_tts_model(self) -> Optional[Any]:
         """Get default TTS model from database."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_audio",
                 field_name="tts_model",
@@ -3784,7 +4080,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_sound_effect_model(self) -> Optional[Any]:
         """Get the user's default sound effect model."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_audio",
                 field_name="sound_effect_model",
@@ -3826,7 +4122,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_music_model(self) -> Optional[Any]:
         """Get the user's default music model."""
-        return self._repick_excluded_media_default(
+        return self._repick_media_default(
             self._get_factory_model_value(
                 load_flag="load_audio",
                 field_name="music_model",
@@ -4223,6 +4519,12 @@ class WebToolConfig(BaseToolConfig):
                         composio_user_id=instance_url,
                     )
                 )
+                # The subprocess runs on Composio's grant, so its tool calls are
+                # billed to Composio rather than to the provider directly. The
+                # MCP adapter reads this to trust the accepted-request count on
+                # the tool result's ``_meta``; no env var carries it because
+                # nothing in the subprocess acts on it.
+                transport_config["composio"] = True
             else:
                 for env_key, token_type in env_mapping.items():
                     if token_type == "access_token":
@@ -4339,10 +4641,6 @@ class WebToolConfig(BaseToolConfig):
             )
         return cast(Callable[[], Any], self.get_session_factory())
 
-    def _new_legacy_oauth_session(self) -> Any:
-        """Open the transaction owner for legacy OAuth token maintenance."""
-        return self._legacy_oauth_session_factory()()
-
     async def _finish_legacy_oauth_access_token_resolution(
         self,
         *,
@@ -4352,9 +4650,13 @@ class WebToolConfig(BaseToolConfig):
         user_id: int,
         resource_owner_key: str | None,
         actor_app_id: object = None,
+        shopify_refresh_lock_held: bool = True,
     ) -> _LegacyOAuthTokenResolution:
         """``actor_app_id`` is the app an actor grant is resolved for; ordinary
-        resolutions leave it unset."""
+        resolutions leave it unset. ``shopify_refresh_lock_held=False`` means
+        the caller has not taken the in-process Shopify refresh lock: a
+        Shopify refresh then backs off with :class:`_ShopifyRefreshNeedsLock`.
+        """
         from ...web.models.user_oauth import UserOAuth
 
         if not oauth_account:
@@ -4374,6 +4676,27 @@ class WebToolConfig(BaseToolConfig):
                 "restricted scopes are disabled; reconnecting through Composio "
                 "replaces it"
             )
+            return _LegacyOAuthTokenResolution(
+                access_token=None, credential_present=True
+            )
+        if (
+            not shopify_refresh_lock_held
+            and shopify_store_of(provider_name, oauth_account.instance_url)
+            and _oauth_token_refresh_due(oauth_account)
+        ):
+            raise _ShopifyRefreshNeedsLock()
+        # A Shopify grant is reread under its store lock (see the helper).
+        oauth_account = _lock_shopify_store_and_reread(
+            oauth_db,
+            oauth_account,
+            provider_name,
+            # An actor resolution holds its grant row: it must not take
+            # another store's lock (see its resolver).
+            may_switch_store=actor_app_id is None,
+        )
+        if not oauth_account:
+            return _LegacyOAuthTokenResolution(access_token=None)
+        if not oauth_account.access_token:
             return _LegacyOAuthTokenResolution(
                 access_token=None, credential_present=True
             )
@@ -4778,6 +5101,43 @@ class WebToolConfig(BaseToolConfig):
             oauth_db.rollback()
             oauth_db.close()
 
+    @staticmethod
+    def _lock_actor_oauth_namespace(
+        oauth_db: Any,
+        actor_query: Any,
+        *,
+        user_id: int,
+        resource_owner_key: str,
+        app_id: str,
+    ) -> Any:
+        """Lock the actor namespace for this app and return its newest grant."""
+        from ...web.models.user_oauth import UserOAuth
+
+        if oauth_db.get_bind().dialect.name == "sqlite":
+            oauth_db.execute(
+                text(
+                    "UPDATE user_oauth SET id = id "
+                    "WHERE user_id = :user_id "
+                    "AND resource_owner_key = :resource_owner_key "
+                    "AND provider = :provider"
+                ),
+                {
+                    "user_id": user_id,
+                    "resource_owner_key": resource_owner_key,
+                    "provider": app_id,
+                },
+            )
+        else:
+            actor_query = actor_query.with_for_update()
+        # See the ordinary-flow branches in _resolve_legacy_oauth_access_
+        # token for why this is ordered rather than left arbitrary: the
+        # lock above prevents a *new* duplicate from forming during this
+        # resolution, but doesn't retroactively fix a namespace that
+        # already has more than one row from before locking existed (or
+        # from a provider whose identity backfill can't always derive a
+        # non-NULL provider_user_id).
+        return actor_query.order_by(UserOAuth.id.desc()).first()
+
     async def _resolve_actor_oauth_access_token_in_worker(
         self,
         *,
@@ -4818,30 +5178,59 @@ class WebToolConfig(BaseToolConfig):
                 user_id=user_id,
                 resource_owner_key=resource_owner_key,
             ).filter(UserOAuth.provider == app_id)
-            if oauth_db.get_bind().dialect.name == "sqlite":
-                oauth_db.execute(
-                    text(
-                        "UPDATE user_oauth SET id = id "
-                        "WHERE user_id = :user_id "
-                        "AND resource_owner_key = :resource_owner_key "
-                        "AND provider = :provider"
-                    ),
-                    {
-                        "user_id": user_id,
-                        "resource_owner_key": resource_owner_key,
-                        "provider": app_id,
-                    },
+            shopify = isinstance(provider_name, str) and is_shopify_provider(
+                provider_name
+            )
+            for _attempt in range(_ACTOR_SHOPIFY_STORE_ATTEMPTS):
+                # A Shopify grant's store is locked before its row, the order
+                # the callback takes them in (store, then the replaced row),
+                # so the two never wait on each other. Only the store column
+                # is read here: a loaded row would not be refreshed by the
+                # locking read.
+                peeked = (
+                    actor_query.with_entities(UserOAuth.instance_url)
+                    .order_by(UserOAuth.id.desc())
+                    .first()
+                    if shopify
+                    else None
                 )
+                peeked_store = shopify_store_of(
+                    provider_name, peeked.instance_url if peeked else None
+                )
+                if peeked_store is not None:
+                    shopify_store_locks.lock_shopify_store(
+                        oauth_db, provider=str(provider_name), store=peeked_store
+                    )
+                oauth_account = self._lock_actor_oauth_namespace(
+                    oauth_db,
+                    actor_query,
+                    user_id=user_id,
+                    resource_owner_key=resource_owner_key,
+                    app_id=app_id,
+                )
+                locked_store = shopify_store_of(
+                    provider_name,
+                    oauth_account.instance_url if oauth_account else None,
+                )
+                if (locked_store or "").lower() == (peeked_store or "").lower():
+                    break
+                # The grant changed after the peek: the actor reconnected to
+                # another store, connected at all, or disconnected. (A
+                # reconnect to the peeked store cannot land here: it holds
+                # that store's lock until it commits.) Locking another store
+                # now, with the row held, would invert the callback's order
+                # and can deadlock: release everything and read the store
+                # again.
+                logger.info(
+                    "OAUTH CONFIG: Actor Shopify grant changed store during "
+                    "resolution for user %s; retrying",
+                    user_id,
+                )
+                oauth_db.rollback()
             else:
-                actor_query = actor_query.with_for_update()
-            # See the ordinary-flow branches in _resolve_legacy_oauth_access_
-            # token for why this is ordered rather than left arbitrary: the
-            # lock above prevents a *new* duplicate from forming during this
-            # resolution, but doesn't retroactively fix a namespace that
-            # already has more than one row from before locking existed (or
-            # from a provider whose identity backfill can't always derive a
-            # non-NULL provider_user_id).
-            oauth_account = actor_query.order_by(UserOAuth.id.desc()).first()
+                raise RuntimeError(
+                    "Shopify actor grant kept changing store during resolution"
+                )
             logger.info(
                 "OAUTH CONFIG: Checked actor app credential for user %s. Found: %s",
                 user_id,
@@ -4916,12 +5305,6 @@ class WebToolConfig(BaseToolConfig):
         resource_owner_key: str | None = None,
     ) -> _LegacyOAuthTokenResolution:
         """Resolve and persist one exact OAuth owner in an isolated transaction."""
-        from ...web.mcp_apps import (
-            oauth_grant_keys_rejected_by_app_scope,
-            restrict_to_app_scoped_oauth_grant,
-        )
-        from ...web.models.user_oauth import UserOAuth
-
         if self._user_id is None:
             return _LegacyOAuthTokenResolution(access_token=None)
         user_id = int(self._user_id)
@@ -4935,8 +5318,82 @@ class WebToolConfig(BaseToolConfig):
                 resource_owner_key=resource_owner_key,
                 user_id=user_id,
             )
+        session_factory = self._legacy_oauth_session_factory()
+        if isinstance(provider_name, str) and is_shopify_provider(provider_name):
+            return await self._resolve_ordinary_shopify_oauth_access_token(
+                session_factory=session_factory,
+                provider_name=provider_name,
+                app_id=app_id,
+                app_info=app_info,
+                user_id=user_id,
+            )
+        return await self._resolve_ordinary_oauth_access_token(
+            session_factory=session_factory,
+            provider_name=provider_name,
+            app_id=app_id,
+            app_info=app_info,
+            user_id=user_id,
+        )
 
-        oauth_db = self._new_legacy_oauth_session()
+    async def _resolve_ordinary_shopify_oauth_access_token(
+        self,
+        *,
+        session_factory: Callable[[], Any],
+        provider_name: str,
+        app_id: object,
+        app_info: Mapping[str, Any] | None,
+        user_id: int,
+    ) -> _LegacyOAuthTokenResolution:
+        """Resolve a user's own Shopify grant off the event loop.
+
+        Its refresh holds the store lock across the provider request, and a
+        second resolution waiting for that lock on the event loop would stop
+        the loop, and with it the refresh it waits for. So, like an actor
+        refresh, it runs on a worker thread behind an in-process lock.
+        """
+        from ..services.db_runtime import run_db_io_cancellation_safe
+
+        def resolve(lock_held: bool) -> Callable[[], _LegacyOAuthTokenResolution]:
+            return lambda: asyncio.run(
+                self._resolve_ordinary_oauth_access_token(
+                    session_factory=session_factory,
+                    provider_name=provider_name,
+                    app_id=app_id,
+                    app_info=app_info,
+                    user_id=user_id,
+                    shopify_refresh_lock_held=lock_held,
+                )
+            )
+
+        # A token that needs no refresh is used without queueing behind
+        # this user's requests that wait for the store.
+        try:
+            return await run_db_io_cancellation_safe(resolve(False))
+        except _ShopifyRefreshNeedsLock:
+            pass
+        # Same-process waiters must not reserve a pooled connection while
+        # waiting.
+        async with _shopify_oauth_refresh_lock(user_id, provider_name):
+            return await run_db_io_cancellation_safe(resolve(True))
+
+    async def _resolve_ordinary_oauth_access_token(
+        self,
+        *,
+        session_factory: Callable[[], Any],
+        provider_name: object,
+        app_id: object,
+        app_info: Mapping[str, Any] | None,
+        user_id: int,
+        shopify_refresh_lock_held: bool = True,
+    ) -> _LegacyOAuthTokenResolution:
+        """Resolve and persist the user's own grant in an isolated transaction."""
+        from ...web.mcp_apps import (
+            oauth_grant_keys_rejected_by_app_scope,
+            restrict_to_app_scoped_oauth_grant,
+        )
+        from ...web.models.user_oauth import UserOAuth
+
+        oauth_db = session_factory()
         try:
             shared_account = self._resolve_shared_google_oauth_account(
                 oauth_db,
@@ -5040,6 +5497,7 @@ class WebToolConfig(BaseToolConfig):
                 provider_name=provider_name,
                 user_id=user_id,
                 resource_owner_key=None,
+                shopify_refresh_lock_held=shopify_refresh_lock_held,
             )
         except Exception:
             oauth_db.rollback()
@@ -5058,12 +5516,41 @@ class WebToolConfig(BaseToolConfig):
         actor_builtin_invalid: bool = False,
         actor_builtin_invalid_reason: str = "config_load_failed",
         custom_stdio: bool = False,
+        actor_private_owner_key: str | None = None,
     ) -> Dict[str, Any]:
-        """Build one MCP server config, preserving explicit unavailable outcomes."""
+        """Build one MCP server config, preserving explicit unavailable outcomes.
+
+        ``actor_private_owner_key`` is set for a server the actor-private hook
+        maps to the running actor (``services/actor_private_mcp.py``). Such a
+        server runs only over a remote HTTP transport, takes no task-supplied
+        authorization or connector runtime values, and uses exactly its
+        owner's credential.
+        """
         actor_builtin = bool(
             actor_catalog_app_info is not None
             and actor_catalog_app_info.get("auth_type") == "builtin_oauth"
         )
+        actor_private = actor_private_owner_key is not None
+        if actor_private:
+            from ..services.actor_private_mcp import actor_private_row_refused
+
+            # A private server is a custom remote HTTP server. A row with any
+            # catalog claim is refused here by the rule
+            # connect_mcp_oauth_server_for_owner shares, rather than run
+            # outside the catalog's own path.
+            if actor_private_row_refused(
+                server, self._catalog_entries_for_pass() or ()
+            ):
+                return self._build_unavailable_mcp_config(
+                    server=server,
+                    reason="invalid_configuration",
+                    message=mcp_load_failure_message(
+                        MCPFailurePhase.INVALID_CONFIGURATION
+                    ),
+                )
+        # The catalog app resolved on the way, so the allowlist lookup agrees
+        # with it instead of resolving the row a second time.
+        resolved_catalog_app: Mapping[str, Any] | None = actor_catalog_app_info
         if actor_builtin_invalid:
             policy_diagnostic = {
                 "code": actor_builtin_invalid_reason,
@@ -5078,34 +5565,30 @@ class WebToolConfig(BaseToolConfig):
                 diagnostic=policy_diagnostic,
             )
 
-        if actor_builtin and (self._mcp_auth_context or {}).get(str(server.id)):
-            policy_diagnostic = {
-                "code": "config_load_failed",
-                "message": "Task-supplied MCP authorization is not accepted",
-                "server_id": int(server.id),
-                "server_name": server.name,
-            }
-            self._mcp_oauth_diagnostics.append(policy_diagnostic)
-            return self._build_unavailable_mcp_config(
-                server=server,
-                reason="config_load_failed",
-                diagnostic=policy_diagnostic,
-            )
+        actor_owned = actor_builtin or actor_private
+        if actor_owned and (self._mcp_auth_context or {}).get(str(server.id)):
+            return self._task_authorization_rejected_config(server)
+        if actor_private:
+            # The runtime selector is refused too, not just left unread.
+            task_runtime = self._get_connector_runtime_for("mcp", int(server.id))
+            if (task_runtime or {}).get(RUNTIME_INPUT_AUTH_SELECTOR):
+                return self._task_authorization_rejected_config(server)
 
         # Actor builtins are constructed only from canonical catalog metadata
-        # and the exact actor credential. Task connector runtime values are not
-        # loaded, retained, or exposed in the serialized config.
+        # and the exact actor credential, and actor-private servers only from
+        # their row and their owner's credential. Task connector runtime values
+        # are not loaded, retained, or exposed in the serialized config.
         runtime_bindings = (
-            None if actor_builtin else getattr(server, "runtime_bindings", None)
+            None if actor_owned else getattr(server, "runtime_bindings", None)
         )
         allow_delegated_authorization = (
             False
-            if actor_builtin
+            if actor_owned
             else bool(getattr(server, "allow_delegated_authorization", False))
         )
         runtime_values = (
             None
-            if actor_builtin
+            if actor_owned
             else self._get_connector_runtime_for("mcp", int(server.id))
         )
         config: Dict[str, Any] = {
@@ -5118,7 +5601,7 @@ class WebToolConfig(BaseToolConfig):
                 else server.description
             ),
         }
-        if not actor_builtin:
+        if not actor_owned:
             config.update(
                 runtime_input_schema=getattr(server, "runtime_input_schema", None),
                 runtime_bindings=runtime_bindings,
@@ -5146,6 +5629,7 @@ class WebToolConfig(BaseToolConfig):
                 if actor_catalog_app_info is not None
                 else get_app_for_mcp_server(self.db, server)
             )
+            resolved_catalog_app = app_info
             if app_info is None:
                 logger.warning(
                     "OAuth MCP server '%s' has no matching catalog app",
@@ -5412,6 +5896,7 @@ class WebToolConfig(BaseToolConfig):
                 connection_to_transport_config,
                 connector_auth_type,
                 effective_mcp_oauth_resource,
+                resolve_mcp_task_headers,
             )
 
             resolver, registration_generation = _get_oauth_token_resolver_hook()
@@ -5488,18 +5973,7 @@ class WebToolConfig(BaseToolConfig):
             if actor_remote_oauth and (self._mcp_auth_context or {}).get(
                 str(server.id)
             ):
-                policy_diagnostic = {
-                    "code": "config_load_failed",
-                    "message": "Task-supplied MCP authorization is not accepted",
-                    "server_id": int(server.id),
-                    "server_name": server.name,
-                }
-                self._mcp_oauth_diagnostics.append(policy_diagnostic)
-                return self._build_unavailable_mcp_config(
-                    server=server,
-                    reason="config_load_failed",
-                    diagnostic=policy_diagnostic,
-                )
+                return self._task_authorization_rejected_config(server)
 
             auth_context = self._mcp_auth_context_for_server(
                 server_id=int(server.id),
@@ -5521,12 +5995,17 @@ class WebToolConfig(BaseToolConfig):
                         )
                     }
                 }
+            elif actor_private:
+                # Exactly the owner's grant: no workspace fallback.
+                auth_context = {
+                    str(server.id): {"resource_owner_key": actor_private_owner_key}
+                }
 
             remote_providers_to_resolve: list[str] = []
             remote_configured_resource: str | None = None
             remote_hook_token: _ResolvedHookToken | None = None
             remote_auth_type: str | None = None
-            if resolver is not None and not actor_remote_oauth:
+            if resolver is not None and not actor_remote_oauth and not actor_private:
                 remote_providers_to_resolve = (
                     _oauth_token_provider_candidates(app_info)
                     if app_info
@@ -5590,6 +6069,10 @@ class WebToolConfig(BaseToolConfig):
                         connection_to_transport_config(delegated_connection)
                     )
                 else:
+                    if not actor_remote_oauth and self._task_selects_foreign_owner(
+                        server_id=int(server.id), auth_context=auth_context
+                    ):
+                        return self._task_authorization_rejected_config(server)
                     try:
                         runtime_build = await build_mcp_runtime_connection(
                             self.db,
@@ -5611,9 +6094,13 @@ class WebToolConfig(BaseToolConfig):
                             reason="runtime_connection_failed",
                         )
                     if runtime_build.connection is None:
-                        if runtime_build.diagnostic is not None:
-                            self._mcp_oauth_diagnostics.append(runtime_build.diagnostic)
                         diagnostic = runtime_build.diagnostic
+                        if actor_private and isinstance(diagnostic, Mapping):
+                            # The owner key identifies an actor of the
+                            # embedding app; keep it out of diagnostics.
+                            diagnostic = {**diagnostic, "resource_owner_key": None}
+                        if diagnostic is not None:
+                            self._mcp_oauth_diagnostics.append(diagnostic)
                         diagnostic_code = (
                             diagnostic.get("code")
                             if isinstance(diagnostic, Mapping)
@@ -5627,9 +6114,17 @@ class WebToolConfig(BaseToolConfig):
                         return self._build_unavailable_mcp_config(
                             server=server,
                             reason=reason,
-                            message=UNAVAILABLE_MCP_CREDENTIAL_MESSAGE,
+                            message=(
+                                UNAVAILABLE_MCP_OAUTH_REFRESH_MESSAGE
+                                if reason == "token_refresh_unavailable"
+                                else UNAVAILABLE_MCP_CREDENTIAL_MESSAGE
+                            ),
                             diagnostic=diagnostic,
-                            failure_code="oauth_token_required",
+                            failure_code=(
+                                None
+                                if reason == "token_refresh_unavailable"
+                                else "oauth_token_required"
+                            ),
                         )
                     if actor_remote_oauth:
                         # Actor catalog execution trusts only its selected bearer.
@@ -5638,9 +6133,27 @@ class WebToolConfig(BaseToolConfig):
                                 "Authorization"
                             ]
                         }
+                    elif actor_private:
+                        runtime_build.connection["headers"] = (
+                            self._actor_private_headers(
+                                server, runtime_build.connection.get("headers")
+                            )
+                        )
                     transport_config.update(
                         connection_to_transport_config(runtime_build.connection)
                     )
+
+            task_headers = resolve_mcp_task_headers(
+                self.db,
+                url=transport_config.get("url"),
+                task_id=self._parse_numeric_task_id(),
+                user_id=self._user_id,
+            )
+            if task_headers:
+                transport_config["headers"] = {
+                    **(transport_config.get("headers") or {}),
+                    **task_headers,
+                }
 
         transport_config["concurrency_safe"] = bool(
             getattr(server, "concurrency_safe", False)
@@ -5648,6 +6161,18 @@ class WebToolConfig(BaseToolConfig):
         transport_config["concurrent_tools"] = list(
             getattr(server, "concurrent_tools", None) or []
         )
+        try:
+            transport_config.update(
+                self._catalog_read_only_tools(server, resolved_catalog_app)
+            )
+        except _CatalogIdentityUnresolved:
+            logger.warning(
+                "MCP server '%s' claims a catalog identity that does not resolve",
+                getattr(server, "name", "<unknown>"),
+            )
+            return self._build_unavailable_mcp_config(
+                server=server, reason="catalog_app_not_found"
+            )
 
         # Add Docker-specific config if managed internally
         if server.managed == "internal":
@@ -5676,6 +6201,93 @@ class WebToolConfig(BaseToolConfig):
         logger.debug(f"Loaded MCP server config: {server.name} ({server.transport})")
         return config
 
+    def _catalog_entries_for_pass(self) -> tuple[Any, ...] | None:
+        """The catalog projection for this config-load pass, or ``None`` w/o a db.
+
+        Read once (one query) on first use and dropped by
+        ``_reset_mcp_config_load_cache_state``, which starts every load pass, so
+        an admin's allowlist change or app deletion is seen on the next load.
+        Copies, not session-bound ORM rows: the session behind ``self.db`` can be
+        closed between passes.
+        """
+        if self.db is None:
+            return None
+        if self._catalog_entries is None:
+            from ...web.mcp_apps import load_catalog_entries
+
+            self._catalog_entries = load_catalog_entries(self.db)
+        return self._catalog_entries
+
+    def _catalog_read_only_tools(
+        self, server: Any, resolved_app: Mapping[str, Any] | None = None
+    ) -> Dict[str, Any]:
+        """Return ``{"read_only_tools": <declared>}`` for the server's catalog app.
+
+        ``{}`` means no allowlist is declared and the loader keeps every tool.
+        The declared value is passed through untouched (the loader parses it, see
+        ``mcp_tool_allowlist``); a key present with null is therefore declared.
+        Raises ``_CatalogIdentityUnresolved`` when the row cannot be tied to a
+        catalog app safely (see below); the builder reports it as unavailable.
+
+        ``resolved_app`` is the app the builder already resolved (OAuth branch,
+        actor catalog); when given it is used as is. Otherwise, per row identity:
+
+        * A row that *claims* a catalog identity (``auth.app_id`` or an
+          ``auth.builtin_provenance`` marker of the ``xagent`` registry) is looked
+          up by that id only. If the app is gone the row is unresolved. ``auth``
+          is caller-editable on custom servers and no cheaper evidence exists,
+          so a custom server carrying a stray ``app_id`` is reported unavailable
+          too; that only affects the caller's own server.
+        * An unstamped row (API-key and keyless catalog connect stamp nothing)
+          matches by name. No match is a plain custom server: unfiltered. More
+          than one app owning the name is unresolved when any of them declares
+          an allowlist, and unfiltered otherwise.
+
+        Without a database there is no catalog to consult: unfiltered.
+        """
+        from ...builtin_identity import builtin_provenance_identity
+        from ...web.mcp_apps import match_catalog_entries
+
+        app: Mapping[str, Any] | None = resolved_app
+        if app is None:
+            entries = self._catalog_entries_for_pass()
+            if entries is None:
+                return {}
+            auth = getattr(server, "auth", None)
+            claimed: str | None = None
+            if isinstance(auth, Mapping):
+                if "app_id" in auth:
+                    raw = auth.get("app_id")
+                    claimed = raw if isinstance(raw, str) else ""
+                elif "builtin_provenance" in auth:
+                    identity = builtin_provenance_identity(
+                        auth.get("builtin_provenance")
+                    )
+                    if identity is None:
+                        claimed = ""  # malformed marker: claims, cannot resolve
+                    elif identity[0] == "xagent":
+                        claimed = identity[1]
+                    # A marker from another registry is not a claim here.
+            if claimed is not None:
+                matches = match_catalog_entries(entries, app_id=claimed)
+                if not matches:
+                    raise _CatalogIdentityUnresolved
+            else:
+                matches = match_catalog_entries(entries, name=str(server.name))
+                if len(matches) > 1 and any(
+                    "read_only_tools" in (m.app().get("launch_config") or {})
+                    for m in matches
+                ):
+                    raise _CatalogIdentityUnresolved
+                if len(matches) != 1:
+                    return {}
+            app = matches[0].app()
+
+        launch_config = app.get("launch_config")
+        if isinstance(launch_config, Mapping) and "read_only_tools" in launch_config:
+            return {"read_only_tools": launch_config["read_only_tools"]}
+        return {}
+
     async def _load_mcp_server_config(
         self,
         *,
@@ -5687,6 +6299,7 @@ class WebToolConfig(BaseToolConfig):
         actor_builtin_invalid: bool = False,
         actor_builtin_invalid_reason: str = "config_load_failed",
         custom_stdio: bool = False,
+        actor_private_owner_key: str | None = None,
     ) -> Dict[str, Any]:
         """Isolate unexpected failures while loading one MCP server config."""
         try:
@@ -5699,6 +6312,7 @@ class WebToolConfig(BaseToolConfig):
                 actor_builtin_invalid=actor_builtin_invalid,
                 actor_builtin_invalid_reason=actor_builtin_invalid_reason,
                 custom_stdio=custom_stdio,
+                actor_private_owner_key=actor_private_owner_key,
             )
         except ConnectorRuntimeError:
             raise
@@ -5713,7 +6327,11 @@ class WebToolConfig(BaseToolConfig):
                 reason="config_load_failed",
             )
 
-    def _visible_mcp_server_query(self, team_mcp_ids: frozenset[int]) -> Any:
+    def _visible_mcp_server_query(
+        self,
+        team_mcp_ids: frozenset[int],
+        actor_private_servers: Mapping[int, str] | None = None,
+    ) -> Any:
         """Compile the production semi-join query for visible MCP servers.
 
         No join on ``user_mcpservers`` -- an inner join would drop every
@@ -5721,15 +6339,35 @@ class WebToolConfig(BaseToolConfig):
         evaluated. Extracted to its own method so a compiled-query test can
         exercise the exact object ``_load_mcp_server_configs`` uses, not a
         parallel reconstruction of it.
+
+        Actor-private servers (``services/actor_private_mcp.py``) are left out
+        unless the active policy's owner key is exactly theirs. The filter
+        lives here so every caller of this query gets it. A caller that already
+        resolved the hook passes its answer; otherwise it is resolved here,
+        and a hook failure raises the seam's typed error.
         """
         from ...web.models.mcp import MCPServer
+        from ..services.actor_private_mcp import (
+            excluded_actor_private_server_ids,
+            resolve_actor_private_mcp_servers_or_raise,
+        )
         from ..services.connector_team_scope import visible_mcp_server_clause
 
-        return (
-            self.db.query(MCPServer)
-            .filter(visible_mcp_server_clause(self._user_id, team_mcp_ids))
-            .order_by(MCPServer.id)
+        if actor_private_servers is None:
+            actor_private_servers = resolve_actor_private_mcp_servers_or_raise(
+                self.db, user_id=self._user_id
+            )
+        policy = self._mcp_runtime_authorization_policy
+        excluded = excluded_actor_private_server_ids(
+            actor_private_servers,
+            resource_owner_key=(policy.resource_owner_key if policy else None),
         )
+        query = self.db.query(MCPServer).filter(
+            visible_mcp_server_clause(self._user_id, team_mcp_ids)
+        )
+        if excluded:
+            query = query.filter(MCPServer.id.notin_(excluded))
+        return query.order_by(MCPServer.id)
 
     async def load_mcp_server_config(self, server_id: int) -> Dict[str, Any] | None:
         """Build one visible server's config exactly as a task would, uncached.
@@ -5781,6 +6419,16 @@ class WebToolConfig(BaseToolConfig):
             log_subject=self._user_id,
         )
         team_mcp_ids = team_selection.mcp_ids
+        # Resolved before the guarded region for the same reason as the team
+        # scope: a hook failure must surface as the typed error, never as
+        # "every server unavailable".
+        from ..services.actor_private_mcp import (
+            resolve_actor_private_mcp_servers_or_raise,
+        )
+
+        actor_private_servers = resolve_actor_private_mcp_servers_or_raise(
+            self.db, user_id=self._user_id
+        )
 
         try:
             from ..services.mcp_runtime import (
@@ -5792,7 +6440,9 @@ class WebToolConfig(BaseToolConfig):
                 warn_team_env_hook_missing_once,
             )
 
-            visible_query = self._visible_mcp_server_query(team_mcp_ids)
+            visible_query = self._visible_mcp_server_query(
+                team_mcp_ids, actor_private_servers
+            )
             if only_server_id is not None:
                 from ...web.models.mcp import MCPServer
 
@@ -5901,6 +6551,10 @@ class WebToolConfig(BaseToolConfig):
                 )
 
                 for visible_server in servers:
+                    if int(visible_server.id) in actor_private_servers:
+                        # Never a catalog server: it runs on its own row and
+                        # its owner's credential (``actor_private_owner_key``).
+                        continue
                     try:
                         catalog_app = classify_actor_builtin_oauth_server(
                             self.db, visible_server
@@ -6053,6 +6707,9 @@ class WebToolConfig(BaseToolConfig):
                     int(server.id), "config_load_failed"
                 ),
                 custom_stdio=int(server.id) in custom_stdio_ids,
+                # The visible query already dropped every mapped server that
+                # another owner holds, so a mapped id here is the run's own.
+                actor_private_owner_key=actor_private_servers.get(int(server.id)),
             )
             for server in servers
         ]

@@ -59,7 +59,11 @@ class WebSearchTool(AbstractBaseTool):
         return """Search the web for information using Google Search.
         Returns lightweight results with titles, links, and snippets by default.
         Set include_content=true only when every result needs page text; otherwise
-        use fetch_web_content to read one selected URL after search."""
+        use fetch_web_content to read one selected URL after search.
+        Snippets are often enough for a simple question; fetch at most one or
+        two pages, and only when they are not.
+        When reporting how information was found, name web_search for
+        searching and fetch_web_content for pages fetched with it."""
 
     @property
     def tags(self) -> list[str]:
@@ -88,5 +92,4 @@ class WebSearchTool(AbstractBaseTool):
             num_results=search_args.num_results,
             include_content=search_args.include_content,
         )
-
         return WebSearchResult(results=results).model_dump()

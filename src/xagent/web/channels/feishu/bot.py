@@ -62,8 +62,15 @@ from ...services.db_runtime import (
 )
 from ...services.execution_result_projection import project_execution_result_for_channel
 from ...services.file_turn import normalize_attachments_for_persistence
+from ...services.generation import (
+    current_generation,
+    other_generation_serves,
+    tick_allowed,
+    wait_tick,
+)
 from ...services.llm_utils import AutoModelUnavailableError
 from ...services.managed_task_lease import ManagedTaskLease
+from ...services.release_hold import release_hold
 from ...services.shared_channel_execution import SharedChannelTurn
 from ...services.task_event_bridge import get_task_event_bridge
 from ...services.task_execution_context_service import (
@@ -77,6 +84,7 @@ from ...services.uploaded_file_store import (
     compensate_staged_uploaded_files,
     stage_uploaded_file_from_local_path,
 )
+from ...services.writer_workers import run_tracked
 from ..batch_control import (
     BatchChannelControl,
     selected_task_id,
@@ -381,7 +389,7 @@ class FeishuBotInstance(BatchChannelControl[str]):
                     while not stopped():
                         lookup, cancellation = await await_task_settlement(
                             asyncio.create_task(
-                                asyncio.to_thread(lookup_channel_inputs, incoming)
+                                run_tracked(lookup_channel_inputs, incoming)
                             )
                         )
                         owner_id, pending, replays, rejected = lookup
@@ -439,7 +447,7 @@ class FeishuBotInstance(BatchChannelControl[str]):
                                             cancellation,
                                         ) = await await_task_settlement(
                                             asyncio.create_task(
-                                                asyncio.to_thread(
+                                                run_tracked(
                                                     stage_uploaded_file_from_local_path,
                                                     local_path=downloaded.path,
                                                     user_id=owner_id,
@@ -486,7 +494,7 @@ class FeishuBotInstance(BatchChannelControl[str]):
                                 active_task_id = self.active_tasks.get(open_id)
                                 accepted, cancellation = await await_task_settlement(
                                     asyncio.create_task(
-                                        asyncio.to_thread(
+                                        run_tracked(
                                             accept_channel_input,
                                             pending[0],
                                             additional_inputs=pending[1:],
@@ -1023,8 +1031,9 @@ class FeishuBotInstance(BatchChannelControl[str]):
                     chat_id,
                     loading_msg_id,
                     text_chunks[0],
-                    is_current=lambda: self._conversation_generation(open_id)
-                    == generation,
+                    is_current=lambda: (
+                        self._conversation_generation(open_id) == generation
+                    ),
                 )
             else:
                 await self._send_text(chat_id, text_chunks[0])
@@ -1343,6 +1352,10 @@ class FeishuBotInstance(BatchChannelControl[str]):
             .build()
         )
 
+        # Connect point: nothing opens once finish-only mode began, whatever
+        # path got here. No await before the connect below.
+        if release_hold.finishing:
+            return
         self.ws_client = lark.ws.Client(
             self.app_id,
             self.app_secret,
@@ -1359,6 +1372,9 @@ class FeishuBotInstance(BatchChannelControl[str]):
         except Exception as e:
             logger.error(f"Feishu bot {self.instance_id} connect failed, err: {e}")
             await self.ws_client._disconnect()
+            # The reconnect is a connect point too.
+            if release_hold.finishing:
+                return
             if self.ws_client._auto_reconnect:
                 await self.ws_client._reconnect()
             else:
@@ -1487,26 +1503,51 @@ class FeishuChannelManager:
             logger.info("Feishu channel ingress disabled on this host")
             return
         while get_channel_ingress_enabled():
-            await self._sync_bots_async()
+            serving = await self._sync_bots_async()
+            # With generations on, a sync that found this process not serving
+            # must be retried until serving is confirmed, even when shared
+            # execution is off (which otherwise ends the loop after one sync).
             if not get_shared_task_execution_enabled():
-                return
-            for bot in tuple(self.bots.values()):
-                if bot.channel_id is not None:
-                    await recover_channel_results(
-                        bot.channel_id, bot._deliver_shared_result
-                    )
+                if current_generation() is None:
+                    return
+                if serving:
+                    await asyncio.sleep(30)
+                else:
+                    await wait_tick("feishu-channels", 30)
+                continue
+            if serving:
+                for bot in tuple(self.bots.values()):
+                    if bot.channel_id is not None:
+                        await recover_channel_results(
+                            bot.channel_id, bot._deliver_shared_result
+                        )
             # CRUD may reach another web replica. The designated ingress
             # observes its committed configuration without opening extra bots.
-            await asyncio.sleep(30)
+            if serving:
+                await asyncio.sleep(30)
+            else:
+                await wait_tick("feishu-channels", 30)
 
     async def stop(self) -> None:
         for app_id in list(self.bots.keys()):
             await self._stop_bot_for_appid(app_id)
 
-    async def _sync_bots_async(self) -> None:
+    async def _sync_bots_async(self) -> bool:
         if not get_channel_ingress_enabled():
-            return
+            return False
+        # Finish-only mode ends chat intake for good (begin_finishing stopped
+        # the channels); a later channel create/update sync must not reopen it.
+        if release_hold.finishing:
+            return False
         async with self._sync_lock:
+            # Chat intake belongs to the serving generation. An unreadable
+            # record counts as not serving, so nothing new opens until serving
+            # is confirmed; only a record that names another generation closes
+            # what this one already runs (a read blip must not drop intake).
+            if not await tick_allowed("feishu-channels"):
+                if await other_generation_serves("feishu-channels"):
+                    await self.stop()
+                return False
             active_app_ids = set()
             channel_info_by_appid: Dict[str, Dict] = {}
 
@@ -1527,7 +1568,7 @@ class FeishuChannelManager:
                         }
             except Exception as e:
                 logger.error(f"Failed to load feishu channels for sync: {e}")
-                return
+                return True
 
             current_app_ids = set(self.bots.keys())
 
@@ -1539,10 +1580,17 @@ class FeishuChannelManager:
                 await self._start_bot_for_appid(
                     app_id, info["app_secret"], info["id"], info["name"]
                 )
+            return True
 
     async def _start_bot_for_appid(
         self, app_id: str, app_secret: str, channel_id: int, channel_name: str
     ) -> None:
+        # Re-checked here, with no await before the registration below: a sync
+        # that passed the guard before begin_finishing() and then waited on
+        # configuration I/O must not open intake afterwards. A bot registered
+        # before the fence is in ``self.bots`` and is stopped by it.
+        if release_hold.finishing:
+            return
         if app_id not in self.bots:
             instance_id = app_id[:8] + "..." if len(app_id) > 8 else "unknown"
             bot = FeishuBotInstance(

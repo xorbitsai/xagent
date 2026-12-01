@@ -19,9 +19,14 @@ from .interruption import (
     classify_run_result,
     interruption_reason_value,
 )
+from .live_input import LiveInputAdmission, LiveInputOffer
 from .pattern import AutoPattern, DAGPattern, LLMPlanGenerator, ReActPattern
 from .registry import ExecutionRegistry
-from .result import NO_OUTPUT_PLACEHOLDER, normalize_tool_failure_code
+from .result import (
+    COMPLETION_OUTCOMES,
+    NO_OUTPUT_PLACEHOLDER,
+    normalize_tool_failure_code,
+)
 from .runner import AgentRunner, UserMessageInjectionOutcome
 from .tracing import TraceEventCallback
 
@@ -76,6 +81,9 @@ class AgentExecutionConfig:
     # message, not to the whole session: loaded tools are never evicted, so a
     # long conversation can accumulate more than this in total.
     deferred_preload_token_budget: int = DEFAULT_PRELOAD_TOKEN_BUDGET
+    # Built-in tool categories (e.g. ``("image", "ppt")``) whose schemas are
+    # withheld the same way; empty keeps them all sent.
+    defer_builtin_tool_categories: tuple[str, ...] = ()
     preferred_input_modalities: tuple[str, ...] = ()
     execution_metadata: dict[str, Any] = field(default_factory=dict)
     budget_policy_provider: BudgetPolicyProvider | None = None
@@ -224,6 +232,23 @@ class AgentExecutionAdapter:
             execution_id=execution_id,
         )
 
+    def offer_live_user_message(
+        self,
+        execution_id: str,
+        *,
+        execution_message: str,
+        display_message: str,
+        turn_id: str,
+        admission: LiveInputAdmission,
+    ) -> LiveInputOffer:
+        return self.registry.offer_live_user_message(
+            execution_id,
+            execution_message=execution_message,
+            display_message=display_message,
+            turn_id=turn_id,
+            admission=admission,
+        )
+
     async def post_user_message(
         self,
         execution_id: str,
@@ -232,6 +257,7 @@ class AgentExecutionAdapter:
         execution_message: str | None = None,
         display_message: str | None = None,
         files: list[dict[str, Any]] | None = None,
+        message_metadata: dict[str, Any] | None = None,
         turn_id: str | None = None,
         request_interrupt: bool = True,
         reason: str | None = None,
@@ -249,6 +275,7 @@ class AgentExecutionAdapter:
             execution_message=execution_message,
             display_message=display_message,
             files=files,
+            message_metadata=message_metadata,
             turn_id=turn_id,
             request_interrupt=request_interrupt,
             reason=reason,
@@ -359,6 +386,9 @@ class AgentExecutionAdapter:
                         deferred_preload_token_budget=(
                             self.config.deferred_preload_token_budget
                         ),
+                        defer_builtin_tool_categories=(
+                            self.config.defer_builtin_tool_categories
+                        ),
                     ),
                     dag_pattern=DAGPattern(
                         LLMPlanGenerator(),
@@ -394,6 +424,9 @@ class AgentExecutionAdapter:
                 defer_connector_schemas=self.config.defer_connector_schemas,
                 deferred_preload_token_budget=(
                     self.config.deferred_preload_token_budget
+                ),
+                defer_builtin_tool_categories=(
+                    self.config.defer_builtin_tool_categories
                 ),
             ),
             "agent_react",
@@ -501,7 +534,7 @@ class AgentExecutionAdapter:
             if isinstance(error_code, str):
                 normalized["error_code"] = error_code
         completion_outcome = result.get("completion_outcome")
-        if completion_outcome in {"completed", "partial", "blocked"}:
+        if completion_outcome in COMPLETION_OUTCOMES:
             normalized["completion_outcome"] = completion_outcome
             normalized["metadata"]["completion_outcome"] = completion_outcome
         termination_reason = result.get("termination_reason")

@@ -1,12 +1,15 @@
 """Tests for the model-invocable ``store_memory`` tool."""
 
 import asyncio
+import json
 from typing import Any, cast
 
 import pytest
 
 from xagent.core.agent.context.memory_tool import (
+    FORGET_ALL_FALLBACK,
     DeleteMemoryTool,
+    ForgetAllMyMemoriesTool,
     SearchMemoryTool,
     StoreMemoryTool,
     UpdateMemoryTool,
@@ -18,6 +21,7 @@ from xagent.core.execution_scope import ExecutionScope, ExecutionScopeContext
 from xagent.core.memory.core import MemoryNote, MemoryResponse
 from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.memory.lancedb import LanceDBMemoryStore
+from xagent.core.memory.provenance import validate_memory_provenance
 from xagent.core.model.embedding import BaseEmbedding
 from xagent.web.user_isolated_memory import UserContext, UserIsolatedMemoryStore
 
@@ -33,6 +37,9 @@ class RecordingMemoryStore:
         self.add_success = add_success
         self.searches: list[dict[str, Any]] = []
         self.added: list[MemoryNote] = []
+
+    def can_delete_current_scope(self) -> bool:
+        return False
 
     def search(self, **kwargs: Any) -> list[Any]:
         self.searches.append(kwargs)
@@ -95,8 +102,83 @@ async def test_store_memory_adds_note_with_metadata() -> None:
 
 
 @pytest.mark.asyncio
+async def test_store_memory_stamps_host_provenance() -> None:
+    store = RecordingMemoryStore()
+    provenance = validate_memory_provenance(
+        {"channel_kind": "channel", "channel_id": "C123ABC", "task_id": "42"}
+    )
+    [tool, *_] = build_memory_tools(
+        memory_store=store,
+        task="Summarize what Alice said about the Q3 launch",
+        provenance=provenance,
+    )
+
+    await tool.execute(content="Team ships on Thursdays.", kind="domain_insight")
+    await tool.execute(content="User prefers bullet lists.", kind="user_preference")
+
+    first, second = store.added
+    assert first.metadata == {
+        "kind": "domain_insight",
+        "source": "store_memory",
+        "provenance": {
+            "channel_kind": "channel",
+            "channel_id": "C123ABC",
+            "task_id": "42",
+        },
+    }
+    # Each note gets its own plain JSON-serializable copy.
+    assert type(first.metadata["provenance"]) is dict
+    assert first.metadata["provenance"] is not second.metadata["provenance"]
+    # Neither the task request nor any other conversation text is stamped.
+    serialized = json.dumps(first.metadata)
+    assert "Alice" not in serialized
+    assert "Q3 launch" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_store_memory_without_provenance_keeps_legacy_metadata() -> None:
+    store = RecordingMemoryStore()
+    [tool, *_] = build_memory_tools(memory_store=store, task="task")
+
+    await tool.execute(content="Team ships on Thursdays.", kind="domain_insight")
+
+    assert store.added[0].metadata == {
+        "kind": "domain_insight",
+        "source": "store_memory",
+    }
+
+
+@pytest.mark.asyncio
+async def test_store_memory_provenance_survives_lancedb_round_trip(
+    tmp_path: Any,
+) -> None:
+    store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="provenance_round_trip",
+        embedding_model=_DeterministicEmbedding(),
+    )
+    tool = StoreMemoryTool(
+        memory_store=store,
+        task="task",
+        provenance=validate_memory_provenance(
+            {"channel_kind": "dm", "channel_id": "D42"}
+        ),
+    )
+
+    result = await tool.execute(content="User prefers concise replies.")
+
+    stored = store.get(result["memory_id"]).content
+    assert stored.metadata["provenance"] == {"channel_kind": "dm", "channel_id": "D42"}
+    assert stored.timestamp.utcoffset() is not None
+    [listed] = store.list_all()
+    assert listed.metadata["provenance"] == {"channel_kind": "dm", "channel_id": "D42"}
+
+
+@pytest.mark.asyncio
 async def test_store_memory_skips_duplicate() -> None:
-    store = RecordingMemoryStore(search_results=[object()])
+    store = RecordingMemoryStore(
+        search_results=[MemoryNote(content="same  insight AGAIN!")]
+    )
     tool = StoreMemoryTool(memory_store=store, task="task")
 
     result = await tool.execute(content="Same insight again.")
@@ -106,6 +188,65 @@ async def test_store_memory_skips_duplicate() -> None:
     assert store.added == []
     assert store.searches[0]["filters"] == {"category": "react_memory"}
     assert tool.stored_count == 0
+
+
+@pytest.mark.asyncio
+async def test_store_memory_stores_similar_but_distinct_fact() -> None:
+    # Regression (stage-sg, 2026-12-01): a different code on the same topic
+    # was skipped as a "very similar" duplicate and silently never stored.
+    existing = MemoryNote(
+        content="the user's test project is 蓝鲸, internal code BW-7319"
+    )
+    store = RecordingMemoryStore(search_results=[existing])
+    tool = StoreMemoryTool(memory_store=store, task="task")
+
+    result = await tool.execute(content="my test code is 蓝鲸-7341")
+
+    assert result == {"success": True, "stored": True, "memory_id": "mem-1"}
+    assert len(store.added) == 1
+
+
+@pytest.mark.asyncio
+async def test_store_memory_lancedb_distinct_fact_stored_duplicate_skipped(
+    tmp_path: Any,
+) -> None:
+    # The constant embedding makes every note distance 0 from every query, the
+    # worst case for a distance-only duplicate check.
+    store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="dedup",
+        embedding_model=_DeterministicEmbedding(),
+    )
+    first = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="The user's test project is 蓝鲸, internal code BW-7319."
+    )
+    distinct = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="My test code is 蓝鲸-7341."
+    )
+    repeat = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="the user's test project is 蓝鲸, internal code BW-7319"
+    )
+
+    assert first["stored"] is True
+    assert distinct["stored"] is True
+    assert repeat["stored"] is False
+    assert len(store.list_all()) == 2
+
+
+@pytest.mark.asyncio
+async def test_store_memory_in_memory_store_substring_is_not_duplicate() -> None:
+    store = InMemoryMemoryStore()
+    tool_a = StoreMemoryTool(memory_store=store, task="t")
+    await tool_a.execute(content="Deploys run on Tuesday afternoon, Singapore time.")
+    result = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="Deploys run on Tuesday"
+    )
+    dup = await StoreMemoryTool(memory_store=store, task="t").execute(
+        content="DEPLOYS run on Tuesday afternoon, Singapore time."
+    )
+
+    assert result["stored"] is True
+    assert dup["stored"] is False
 
 
 @pytest.mark.asyncio
@@ -596,6 +737,103 @@ async def test_delete_memory_persists_after_lancedb_reopen(tmp_path: Any) -> Non
         assert reopened_store.get(retained_note.id).success
 
 
+_MEMBER_A = ExecutionScope(
+    memory_dimensions={"client_application_id": "10", "end_user_id": "7"}
+)
+_MEMBER_B = ExecutionScope(
+    memory_dimensions={"client_application_id": "10", "end_user_id": "8"}
+)
+
+
+def _seed_two_members(store: UserIsolatedMemoryStore) -> dict[str, str]:
+    """Two members of one workspace under one machine owner, a second owner
+    with member A's exact dimensions, and the owner's dimension-less note."""
+    notes: dict[str, str] = {}
+    for name, user_id, scope in (
+        ("a1", 1, _MEMBER_A),
+        ("a2", 1, _MEMBER_A),
+        ("b", 1, _MEMBER_B),
+        ("other_owner", 2, _MEMBER_A),
+        ("owner_plain", 1, ExecutionScope(strict_memory_isolation=True)),
+    ):
+        with UserContext(user_id), ExecutionScopeContext(scope):
+            note = MemoryNote(content=f"note {name}")
+            assert store.add(note).success
+            notes[name] = note.id
+    return notes
+
+
+@pytest.mark.asyncio
+async def test_forget_all_my_memories_deletes_only_the_requesters_notes() -> None:
+    base_store = InMemoryMemoryStore()
+    store = UserIsolatedMemoryStore(base_store)
+    notes = _seed_two_members(store)
+
+    with UserContext(1), ExecutionScopeContext(_MEMBER_A):
+        result = await ForgetAllMyMemoriesTool(memory_store=store).execute()
+
+    assert result == {"success": True, "deleted_count": 2}
+    remaining = {name for name, id_ in notes.items() if base_store.get(id_).success}
+    assert remaining == {"b", "other_owner", "owner_plain"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope",
+    [ExecutionScope(strict_memory_isolation=True), None],
+    ids=["creator_direct", "unscoped"],
+)
+async def test_forget_all_my_memories_refuses_without_scope_dimensions(
+    scope: ExecutionScope | None,
+) -> None:
+    base_store = InMemoryMemoryStore()
+    store = UserIsolatedMemoryStore(base_store)
+    notes = _seed_two_members(store)
+
+    with UserContext(1), ExecutionScopeContext(scope):
+        result = await ForgetAllMyMemoriesTool(memory_store=store).execute()
+
+    assert result["success"] is False
+    assert result["deleted_count"] == 0
+    assert "unavailable" in result["error"]
+    assert FORGET_ALL_FALLBACK in result["error"]
+    assert all(base_store.get(id_).success for id_ in notes.values())
+
+
+@pytest.mark.asyncio
+async def test_forget_all_my_memories_reports_storage_failure() -> None:
+    class FailingStore:
+        def delete_current_scope(self) -> int:
+            raise RuntimeError("disk full")
+
+    result = await ForgetAllMyMemoriesTool(memory_store=FailingStore()).execute()
+
+    assert result == {
+        "success": False,
+        "deleted_count": None,
+        "error": "Failed to delete memories.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_forget_all_my_memories_on_lancedb(tmp_path: Any) -> None:
+    base_store = LanceDBMemoryStore(
+        db_dir=str(tmp_path),
+        collection_name="forget_all",
+        embedding_model=_DeterministicEmbedding(),
+    )
+    store = UserIsolatedMemoryStore(base_store)
+    notes = _seed_two_members(store)
+
+    with UserContext(1), ExecutionScopeContext(_MEMBER_A):
+        result = await ForgetAllMyMemoriesTool(memory_store=store).execute()
+        assert store.list_all() == []
+
+    assert result == {"success": True, "deleted_count": 2}
+    remaining = {name for name, id_ in notes.items() if base_store.get(id_).success}
+    assert remaining == {"b", "other_owner", "owner_plain"}
+
+
 def test_build_memory_tools_composition() -> None:
     assert build_memory_tools(memory_store=None, task="task") == []
     tools = build_memory_tools(memory_store=CrudMemoryStore(), task="task")
@@ -605,7 +843,40 @@ def test_build_memory_tools_composition() -> None:
         "update_memory",
         "delete_memory",
     ]
-    assert "current user explicitly asks" in tools[-1].description
+    assert "current user explicitly asks" in tools[3].description
+
+
+@pytest.mark.parametrize(
+    ("user_id", "scope", "expected"),
+    [
+        (1, _MEMBER_A, True),
+        # Creator-direct web task: strict and dimension-less.
+        (1, ExecutionScope(strict_memory_isolation=True), False),
+        (1, None, False),
+        (None, _MEMBER_A, False),
+    ],
+    ids=["external_member", "creator_direct", "unscoped", "ownerless"],
+)
+def test_build_memory_tools_offers_forget_all_only_for_bounded_scopes(
+    user_id: int | None, scope: ExecutionScope | None, expected: bool
+) -> None:
+    class Ctx:
+        def __init__(self) -> None:
+            self.metadata: dict[str, Any] = {}
+
+    context = Ctx()
+    store = UserIsolatedMemoryStore(InMemoryMemoryStore())
+
+    with UserContext(user_id), ExecutionScopeContext(scope):
+        tools = build_memory_tools(memory_store=store, task="task", context=context)
+
+    names = [tool.name for tool in tools]
+    assert ("forget_all_my_memories" in names) is expected
+    assert context.metadata["forget_all_memories_tool_enabled"] is expected
+    if expected:
+        assert names[-1] == "forget_all_my_memories"
+        assert "explicitly asks you to forget everything" in tools[-1].description
+        assert FORGET_ALL_FALLBACK in tools[-1].description
 
 
 @pytest.mark.asyncio
@@ -681,6 +952,7 @@ async def test_react_uses_selected_custom_memory_tool_factory() -> None:
     assert tools[1].name == "load_skill"
     assert factory_tools == [custom_tool]
     assert context.metadata["memory_tools_enabled"] is True
+    assert context.metadata["forget_all_memories_tool_enabled"] is False
     assert calls == [
         {
             "memory_store": store,

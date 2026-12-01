@@ -80,6 +80,7 @@ from ..models.task_auto_recovery import (
 from ..models.task_command import TaskExecutionCommand
 from ..utils.db_timezone import format_datetime_for_api
 from .db_runtime import is_database_pool_timeout, run_db_io_cancellation_safe
+from .generation import tick_allowed, wait_tick
 from .ops_signals import (
     TASK_AUTO_RESUME_UNAVAILABLE,
     clear_degradation,
@@ -91,8 +92,10 @@ from .task_auto_recovery import (
     PLANNED_RECOVERY_EVENTS,
     TASK_INTERRUPTION_PAUSED_TRIGGER_ERROR,
     auto_recovery_eligibility,
+    handover_version_step_clause,
     is_auto_resume_command_id,
     is_status_only_source,
+    person_stop_after_handover_clause,
 )
 from .task_auto_recovery_policy import (
     auto_resume_limit,
@@ -108,7 +111,9 @@ from .task_command_transport import (
     COMMAND_PENDING,
     COMMAND_PROCESSING,
     COMMAND_TERMINAL,
+    HANDOVER_COMMAND_PREFIX,
     TaskCommandKind,
+    command_id_has_prefix,
     notify_task_command_dispatcher,
     stage_task_command,
 )
@@ -1376,6 +1381,8 @@ class AutoResumeTickReport:
     inflight: int | None = None
     budget: int | None = None
     admission_full: bool = False
+    # Handed-over pauses recorded as ``shutdown`` (``promote_handover_pauses``).
+    handed_over: int = 0
     notices: list[RecoveryNotice] = field(default_factory=list)
 
     def record(self, result: _CandidateResult) -> None:
@@ -1660,11 +1667,133 @@ def scan_due(
             )
 
 
+# A handed-over pause is looked for this long after its command was staged.
+HANDOVER_PROMOTE_WINDOW = timedelta(hours=2)
+HANDOVER_PROMOTE_LIMIT = 50
+
+
+def promote_handover_pauses(now: datetime, report: AutoResumeTickReport) -> None:
+    """Record recent release hand-over pauses that nothing recorded yet.
+
+    A release hand-over's completed PAUSE is the durable mark that the pause
+    was the platform's (``release_handover``). Its host normally records it
+    (``settle_handover_sync``); when that never happened (the release was
+    aborted, the controller died) the run would rest as a user pause for
+    good. Bounded: at most ``HANDOVER_PROMOTE_LIMIT`` tasks per tick, oldest
+    first, each counted once. A candidate is a PAUSED task whose hand-over
+    PAUSE completed within ``HANDOVER_PROMOTE_WINDOW``, that is still at the
+    stop that pause produced (``state_version`` within its steps, see
+    :func:`~.task_auto_recovery.handover_pause_owner`), that no person
+    stopped, and that has no recovery row at its current ``state_version``.
+    A run its user resumed, messaged or paused again has moved past those
+    versions and is never selected, and a person's pause or cancel excludes
+    the task in the query itself: neither is re-read every tick, so they
+    cannot crowd newer pauses out of the batch. The recording is the settle
+    step's own routine, which re-checks everything under the task's lock. A
+    pause with no resumable checkpoint gets its ``manual`` row too, so it is
+    not looked at again; one whose checkpoint cannot be read now is.
+    """
+
+    from ..models.database import get_session_local
+    from .release_handover import RecordOutcome, record_handover_pause_no_commit
+
+    fence = exists().where(
+        TaskAutoRecovery.task_id == Task.id,
+        TaskAutoRecovery.run_id == Task.run_id,
+        TaskAutoRecovery.paused_state_version == Task.state_version,
+    )
+    person = aliased(TaskExecutionCommand)
+    person_stop = (
+        exists()
+        .where(
+            person.task_id == TaskExecutionCommand.task_id,
+            person_stop_after_handover_clause(
+                person,
+                TaskExecutionCommand.id,
+                TaskExecutionCommand.target_run_id,
+                TaskExecutionCommand.target_state_version,
+            ),
+        )
+        .correlate(TaskExecutionCommand)
+    )
+    with get_session_local()() as db:
+        task_ids = [
+            int(task_id)
+            for task_id in db.execute(
+                select(TaskExecutionCommand.task_id)
+                .join(
+                    Task,
+                    and_(
+                        Task.id == TaskExecutionCommand.task_id,
+                        Task.run_id == TaskExecutionCommand.target_run_id,
+                    ),
+                )
+                .where(
+                    TaskExecutionCommand.status == COMMAND_COMPLETED,
+                    TaskExecutionCommand.created_at >= now - HANDOVER_PROMOTE_WINDOW,
+                    TaskExecutionCommand.kind == TaskCommandKind.PAUSE.value,
+                    command_id_has_prefix(
+                        TaskExecutionCommand.command_id, HANDOVER_COMMAND_PREFIX
+                    ),
+                    Task.status == TaskStatus.PAUSED,
+                    Task.control_state == TaskControlState.PAUSED.value,
+                    handover_version_step_clause(
+                        func.coalesce(Task.state_version, 0), TaskExecutionCommand
+                    ),
+                    ~fence,
+                    ~person_stop,
+                )
+                # One slot per task: a task with several hand-over commands in
+                # the window must not take several.
+                .group_by(TaskExecutionCommand.task_id)
+                .order_by(func.min(TaskExecutionCommand.id))
+                .limit(HANDOVER_PROMOTE_LIMIT)
+            ).scalars()
+        ]
+        db.rollback()
+    for task_id in task_ids:
+        with get_session_local()() as db:
+            try:
+                task = db.execute(
+                    select(Task).where(Task.id == task_id).with_for_update()
+                ).scalar_one_or_none()
+                result = (
+                    record_handover_pause_no_commit(db, task, now)
+                    if task is not None
+                    else None
+                )
+                if result is None or result.outcome not in (
+                    RecordOutcome.RECORDED,
+                    RecordOutcome.NOT_RECOVERABLE,
+                    RecordOutcome.STOPPED,
+                ):
+                    db.rollback()
+                    continue
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                if is_database_pool_timeout(exc):
+                    raise
+                report.failed += 1
+                logger.exception(
+                    "component=auto-resume task_id=%s recording a handed-over "
+                    "pause failed; retrying next tick",
+                    task_id,
+                )
+                continue
+        if result.outcome is RecordOutcome.RECORDED:
+            report.handed_over += 1
+        if result.notice is not None:
+            report.notices.append(result.notice)
+
+
 def run_auto_resume_tick(*, now: datetime | None = None) -> AutoResumeTickReport:
     """One sweeper pass; synchronous, for a worker thread.
 
-    One ``EXISTS`` first: with nothing due (always, until something records
-    ``scheduled`` rows) the tick ends there. With the switch off it drains
+    With the switch on, :func:`promote_handover_pauses` runs first (records
+    release hand-over pauses nothing else did). Then one ``EXISTS``: with
+    nothing due (always, until something records ``scheduled`` rows) the tick
+    ends there. With the switch off it drains
     ``scheduled`` rows and closes ended ``dispatched`` ones (see the module
     docstring). Otherwise housekeeping runs first (it frees in-flight
     slots), then due rows are dispatched within
@@ -1684,6 +1813,9 @@ def run_auto_resume_tick(*, now: datetime | None = None) -> AutoResumeTickReport
         if not enabled:
             # Nothing is dispatched while off; queued commands meet the guard.
             _last_inflight = 0
+        if enabled:
+            # Before the due check: a handed-over pause is not due work yet.
+            promote_handover_pauses(now, report)
         with get_session_local()() as db:
             if not has_due_work(db, now, enabled=enabled):
                 return report
@@ -1747,6 +1879,9 @@ async def run_task_auto_resume_loop(*, poll_interval_seconds: int) -> None:
     failures = 0
     last_failure_log = float("-inf")
     while True:
+        if not await tick_allowed("task-auto-resume"):
+            await wait_tick("task-auto-resume", poll_interval_seconds)
+            continue
         try:
             report = await run_db_io_cancellation_safe(
                 lambda: run_auto_resume_tick(now=utc_now())
@@ -2648,10 +2783,11 @@ def _terminal_view_snapshot(db: Session, task_id: int) -> Any:
 def status_only_terminal_view(db: Session, task_id: int) -> TerminalView | None:
     """Whether a status-only caller should read ``task_id`` as failed, and why.
 
-    A read model for the public ``/v1`` task reads only: its one caller is
-    ``_load_task_info_snapshot``, which calls it only for a task it loaded
-    PAUSED with control state ``paused``; it is never written anywhere, and
-    the task row stays PAUSED. A caller
+    A read model for the public ``/v1`` task reads: ``_load_task_info_snapshot``
+    calls it only for a task it loaded PAUSED with control state ``paused``,
+    and the SDK cancel request consults it for the same rows so that it
+    refuses exactly the tasks those reads report as failed. It is never
+    written anywhere, and the task row stays PAUSED. A caller
     that sees nothing but the status cannot tell a task waiting for its next
     automatic resume from one that stopped for good, so it would wait on the
     second forever. The answer is a :class:`TerminalView` when all hold:

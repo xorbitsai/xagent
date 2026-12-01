@@ -10,6 +10,8 @@ from collections.abc import Coroutine, Sequence
 from contextvars import copy_context
 from typing import Any, Callable, Dict, List, Optional, TypeVar, cast
 
+from xagent.core.utils.blocking import run_blocking
+
 from ..core.exceptions import (
     CascadeCleanupError,
     DatabaseOperationError,
@@ -28,6 +30,12 @@ from ..core.schemas import (
     RegisterDocumentResponse,
     SparseSearchResponse,
 )
+from ..management.migration_state import (
+    ensure_collection_writable_async,
+    holding_leases,
+    verify_active_leases,
+)
+from ..storage.contracts import is_missing_collection_error
 from ..storage.factory import StorageFactory
 from ..utils.user_scope import resolve_user_scope
 from .api_compatibility import KBApiCompatibilityFacade
@@ -375,7 +383,7 @@ class KBCoordinator:
         )
         # The handle call is synchronous and blocking (file hashing + LanceDB
         # I/O); offload it so awaiting this method never stalls the event loop.
-        return await asyncio.to_thread(handle.register_document, request)
+        return await run_blocking(handle.register_document, request)
 
     def register_document_sync(
         self, request: RegisterDocumentRequest
@@ -401,7 +409,7 @@ class KBCoordinator:
             )
         )
         # Blocking LanceDB read; offload so awaiting this never stalls the loop.
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.load_document, doc_id, user_id=user_id, is_admin=is_admin
         )
 
@@ -436,7 +444,7 @@ class KBCoordinator:
             )
         )
         # Blocking LanceDB scan; offload so awaiting this never stalls the loop.
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.list_documents, user_id=user_id, is_admin=is_admin, limit=limit
         )
 
@@ -473,7 +481,7 @@ class KBCoordinator:
             )
         )
         # Blocking LanceDB delete; offload so awaiting this never stalls the loop.
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.delete_document_record, doc_id, user_id=user_id, is_admin=is_admin
         )
 
@@ -754,7 +762,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        await asyncio.to_thread(
+        await run_blocking(
             handle.write_ingestion_status,
             doc_id,
             status=status,
@@ -828,7 +836,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.load_ingestion_status,
             doc_id=doc_id,
             user_id=user_id,
@@ -890,7 +898,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        await asyncio.to_thread(
+        await run_blocking(
             handle.clear_ingestion_status,
             doc_id,
             user_id=user_id,
@@ -952,7 +960,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.rename_collection_status,
             new_name,
             user_id,
@@ -1021,14 +1029,34 @@ class KBCoordinator:
         """
         int_user_id = _normalize_user_id(user_id)
 
-        handle = await self.open_collection(
-            KBContextRequest(
-                collection=collection,
-                user_id=int_user_id,
-                is_admin=is_admin,
-                hide_missing=True,
-            )
+        request = KBContextRequest(
+            collection=self._normalize_collection(collection),
+            user_id=int_user_id,
+            is_admin=is_admin,
+            hide_missing=True,
         )
+        collection = request.collection
+        store = (await self.get_context(request)).metadata_store
+        async with holding_leases(
+            collection, operation="collection-delete", store=store
+        ):
+            return await self._delete_collection_body(
+                request, doc_ids, warnings_out, delete_orphaned_metadata
+            )
+
+    async def _delete_collection_body(
+        self,
+        request: KBContextRequest,
+        doc_ids: list[str] | None,
+        warnings_out: list[str] | None,
+        delete_orphaned_metadata: bool,
+    ) -> CollectionOperationResult:
+        collection = request.collection
+        int_user_id = request.user_id
+        is_admin = request.is_admin
+        await self._ensure_writable(request, collection)
+
+        handle = await self.open_collection(request)
 
         warnings: list[str] = warnings_out if warnings_out is not None else []
         deleted_counts: dict[str, int] = {}
@@ -1041,7 +1069,7 @@ class KBCoordinator:
         affected_doc_ids: list[str] = []
         if is_admin or doc_ids is None:
             try:
-                affected_doc_ids = await asyncio.to_thread(
+                affected_doc_ids = await run_blocking(
                     handle.list_collection_documents,
                     user_id=int_user_id,
                     is_admin=is_admin,
@@ -1073,9 +1101,10 @@ class KBCoordinator:
         if not is_admin and effective_doc_ids is None:
             effective_doc_ids = affected_doc_ids
 
+        verify_active_leases(collection)
         try:
             if is_admin:
-                result_counts = await asyncio.to_thread(
+                result_counts = await run_blocking(
                     handle.delete_collection_data,
                     user_id=int_user_id,
                     is_admin=is_admin,
@@ -1083,7 +1112,7 @@ class KBCoordinator:
                 )
                 _merge_positive_counts(deleted_counts, result_counts)
             elif effective_doc_ids:
-                result_counts = await asyncio.to_thread(
+                result_counts = await run_blocking(
                     handle.delete_documents_data,
                     effective_doc_ids,
                     user_id=int_user_id,
@@ -1110,7 +1139,7 @@ class KBCoordinator:
             # Skip config cleanup when the data-plane delete failed — removing
             # config while data rows remain would lose the user's KB state.
             try:
-                remaining = await asyncio.to_thread(
+                remaining = await run_blocking(
                     handle.count_documents,
                     user_id=None,
                     is_admin=True,
@@ -1217,14 +1246,37 @@ class KBCoordinator:
         """
         int_user_id = _normalize_user_id(user_id)
 
-        handle = await self.open_collection(
-            KBContextRequest(
-                collection=old_name,
-                user_id=int_user_id,
-                is_admin=is_admin,
-                hide_missing=True,
-            )
+        request = KBContextRequest(
+            collection=self._normalize_collection(old_name),
+            user_id=int_user_id,
+            is_admin=is_admin,
+            hide_missing=True,
         )
+        old_name = request.collection
+        # Source and target (as given and stripped): a frozen row can outlive its collection.
+        store = (await self.get_context(request)).metadata_store
+        async with holding_leases(
+            old_name,
+            new_name,
+            new_name.strip(),
+            operation="collection-rename",
+            store=store,
+        ):
+            return await self._rename_collection_body(
+                request, old_name, new_name, int_user_id, is_admin
+            )
+
+    async def _rename_collection_body(
+        self,
+        request: KBContextRequest,
+        old_name: str,
+        new_name: str,
+        int_user_id: Optional[int],
+        is_admin: bool,
+    ) -> list[str]:
+        await self._ensure_writable(request, old_name, new_name, new_name.strip())
+
+        handle = await self.open_collection(request)
 
         warnings: list[str] = []
 
@@ -1235,7 +1287,9 @@ class KBCoordinator:
         # gate: a hard exception (e.g. no DB connection) propagates out, and
         # per-table failures are returned as a non-empty warnings list (the store
         # catches them per table rather than raising) — short-circuit on those too.
-        data_warnings = await asyncio.to_thread(
+        verify_active_leases(old_name)
+        verify_active_leases(new_name)
+        data_warnings = await run_blocking(
             handle.rename_collection_data,
             new_name,
             int_user_id,
@@ -1246,7 +1300,7 @@ class KBCoordinator:
             return warnings
 
         try:
-            status_warnings = await asyncio.to_thread(
+            status_warnings = await run_blocking(
                 handle.rename_collection_status,
                 new_name,
                 int_user_id,
@@ -1285,9 +1339,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
-            handle.get_main_pointer, doc_id, step_type, model_tag
-        )
+        return await run_blocking(handle.get_main_pointer, doc_id, step_type, model_tag)
 
     def get_main_pointer_sync(
         self,
@@ -1321,7 +1373,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.set_main_pointer,
             doc_id,
             step_type,
@@ -1369,7 +1421,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(handle.list_main_pointers, doc_id, limit)
+        return await run_blocking(handle.list_main_pointers, doc_id, limit)
 
     def list_main_pointers_sync(
         self,
@@ -1399,7 +1451,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.delete_main_pointer, doc_id, step_type, model_tag
         )
 
@@ -1434,7 +1486,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.list_candidates,
             doc_id,
             step_type,
@@ -1490,7 +1542,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.promote_version_main,
             doc_id,
             step_type,
@@ -1551,7 +1603,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_cascade,
             doc_id,
             scope,
@@ -1615,7 +1667,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_document_cascade,
             doc_id,
             model_tag=model_tag,
@@ -1671,7 +1723,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_parse_cascade,
             doc_id,
             old_parse_hash=old_parse_hash,
@@ -1730,7 +1782,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_chunk_cascade,
             doc_id,
             old_parse_hash=old_parse_hash,
@@ -1788,7 +1840,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_embed_cascade,
             doc_id,
             model_tag=model_tag,
@@ -1822,6 +1874,12 @@ class KBCoordinator:
             )
         )
 
+    async def _ensure_writable(self, request: KBContextRequest, *names: str) -> None:
+        # The freeze row lives in this coordinator's store, not necessarily the ambient one.
+        store = (await self.get_context(request)).metadata_store
+        for name in dict.fromkeys(names):
+            await ensure_collection_writable_async(name, store=store)
+
     @staticmethod
     def _normalize_collection(collection: str) -> str:
         normalized = collection.strip() if isinstance(collection, str) else ""
@@ -1843,11 +1901,7 @@ class KBCoordinator:
 
     @staticmethod
     def _is_missing_collection_error(collection: str, exc: ValueError) -> bool:
-        message = str(exc)
-        return message in {
-            f"Collection '{collection}' not found",
-            "Table 'collection_metadata' was not found",
-        }
+        return is_missing_collection_error(collection, exc)
 
     @staticmethod
     def _resolve_user_scope(request: KBContextRequest) -> KBUserScope:
@@ -1912,7 +1966,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.capture_main_pointer_snapshot,
             doc_id,
             step_type,
@@ -1945,7 +1999,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.restore_main_pointer_snapshot,
             snapshot,
             operator=operator,
@@ -1984,7 +2038,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.capture_candidate_cleanup_snapshot,
             doc_id,
             scope,
@@ -2039,7 +2093,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.capture_status_snapshot,
             doc_id,
             user_id=user_id,
@@ -2079,7 +2133,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        await asyncio.to_thread(
+        await run_blocking(
             handle.restore_status_snapshot,
             doc_id,
             snapshot,
@@ -2117,7 +2171,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        await asyncio.to_thread(
+        await run_blocking(
             handle.clear_status_snapshot,
             doc_id,
             user_id=user_id,
@@ -2216,7 +2270,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.restore_candidate_cleanup_snapshot,
             snapshot,
             cleanup_executed=cleanup_executed,
@@ -2634,7 +2688,7 @@ class KBCoordinator:
                 hide_missing=True,
             )
         )
-        return await asyncio.to_thread(
+        return await run_blocking(
             handle.cleanup_embeddings_for_operation,
             doc_id=doc_id,
             parse_hash=parse_hash,
@@ -2699,6 +2753,11 @@ def reset_kb_coordinator_for_tests() -> None:
         if _coordinator is not None:
             _coordinator.reset_compatibility_caches()
         _coordinator = None
+
+
+def resolve_collection_backend(collection_info: object | None) -> KBStorageBackend:
+    """The engine a collection is bound to, defaulting to the deployment's."""
+    return get_kb_coordinator()._resolve_backend(collection_info)
 
 
 def _run_in_separate_loop(awaitable: Coroutine[Any, Any, T]) -> T:

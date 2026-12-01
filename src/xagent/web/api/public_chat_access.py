@@ -96,6 +96,16 @@ MAX_TASKLESS_SHARE_UPLOAD_FILES = 10
 # the widget/share guest must not see connector key names. Kept as one
 # named constant so the four call sites cannot drift apart.
 _NO_CONNECTOR_RUNTIME_REQUIREMENTS: ConnectorRuntimeRequirementsModel | None = None
+_widget_ticket_requirements: list[Callable[[int], bool]] = []
+
+
+def register_widget_ticket_requirement(requirement: Callable[[int], bool]) -> None:
+    """Require a signed visitor identity for an explicitly selected Agent Widget."""
+    _widget_ticket_requirements.append(requirement)
+
+
+def widget_requires_signed_visitor(agent_id: int) -> bool:
+    return any(requirement(agent_id) for requirement in _widget_ticket_requirements)
 
 
 class PublicChatAuthResponse(BaseModel):
@@ -108,6 +118,10 @@ class PublicChatAuthResponse(BaseModel):
     suggested_prompts: list[str] = []
     # Set instead of ``agent_id`` when the share token exposes a workforce.
     workforce_id: int | None = None
+    # Whether widget voice can be offered to this guest. Only a widget guest
+    # whose entity has the voice switch on and whose deployment's voice models
+    # resolve for the owner sees True; share links never do.
+    voice_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +136,7 @@ class PublicChatAccessContext:
     # Structural enforcement is tracked in #1288 (the share twin is already
     # enforced below, #1225).
     widget_workforce_id: int | None = None
+    widget_signed_visitor: bool = False
 
 
 @dataclass(frozen=True)
@@ -506,6 +521,12 @@ def get_public_chat_user(
         # message too.
         if selected_agent_id is None:
             raise _PublicTokenRejected(_PublicTokenRejectionReason.INVALID_ENTITY)
+        signed_visitor = payload.get("widget_signed_visitor") is True
+        if widget_requires_signed_visitor(selected_agent_id) != signed_visitor:
+            raise HTTPException(
+                status_code=403,
+                detail="Open this widget from its embedding application",
+            )
         ensure_widget_agent_available(
             db,
             selected_agent_id,
@@ -521,6 +542,7 @@ def get_public_chat_user(
             guest_id=guest_id,
             auth_mode=auth_mode,
             widget_agent_id=selected_agent_id,
+            widget_signed_visitor=signed_visitor,
         )
     except Exception as exc:
         projected = _project_public_token_failure(
@@ -653,6 +675,7 @@ _TICKET_GUEST_CLAIMS = (
     "channel_id",
     "widget_agent_id",
     "widget_workforce_id",
+    "widget_signed_visitor",
     "share_agent_id",
     "share_workforce_id",
 )
@@ -1350,6 +1373,8 @@ async def create_public_chat_task(
     # independent of the sanitizer's reserved-key set.
     agent_config["widget_agent_id"] = access_context.widget_agent_id
     agent_config["widget_workforce_id"] = access_context.widget_workforce_id
+    if access_context.widget_signed_visitor:
+        agent_config["widget_signed_visitor"] = True
 
     agent_id = request.agent_id
     if agent_id is None and channel and channel.config:

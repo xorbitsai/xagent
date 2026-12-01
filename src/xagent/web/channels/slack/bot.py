@@ -73,8 +73,15 @@ from ...services.file_turn import (
     build_uploaded_files_context,
     normalize_attachments_for_persistence,
 )
+from ...services.generation import (
+    current_generation,
+    other_generation_serves,
+    tick_allowed,
+    wait_tick,
+)
 from ...services.llm_utils import AutoModelUnavailableError
 from ...services.managed_task_lease import ManagedTaskLease
+from ...services.release_hold import release_hold
 from ...services.shared_channel_execution import (
     SharedChannelTurn,
 )
@@ -90,6 +97,7 @@ from ...services.uploaded_file_store import (
     compensate_staged_uploaded_files,
     stage_uploaded_file_from_local_path,
 )
+from ...services.writer_workers import run_tracked
 from .trace_handler import SlackTraceHandler
 from .utils import (
     SlackFileRef,
@@ -809,7 +817,7 @@ class SlackBotInstance:
                             raise SlackFileDownloadError("Slack attachment unavailable")
                         file_id = str(uuid4())
                         worker = asyncio.create_task(
-                            asyncio.to_thread(
+                            run_tracked(
                                 stage_uploaded_file_from_local_path,
                                 local_path=downloaded.path,
                                 user_id=owner_id,
@@ -842,7 +850,7 @@ class SlackBotInstance:
                         item.filename for item in staged
                     )
                     acceptance = asyncio.create_task(
-                        asyncio.to_thread(
+                        run_tracked(
                             accept_channel_input,
                             incoming,
                             owner_id=owner_id,
@@ -1328,6 +1336,10 @@ class SlackBotInstance:
         if not self._accepting:
             return
 
+        # Connect point: nothing opens a socket once finish-only mode began,
+        # whatever path got here (sync, retry). No await before the call.
+        if release_hold.finishing:
+            return
         self.socket_client = SocketModeClient(
             app_token=self.app_token,
             web_client=self.web_client,
@@ -1423,6 +1435,9 @@ class SlackOAuthSocketGateway:
         try:
             while self._accepting:
                 try:
+                    # Connect point, passed by every retry of this loop too.
+                    if release_hold.finishing:
+                        return
                     self.socket_client = SocketModeClient(
                         app_token=self.app_token,
                         web_client=AsyncWebClient(),
@@ -1490,17 +1505,30 @@ class SlackChannelManager:
             logger.info("Slack channel ingress disabled on this host")
             return
         while get_channel_ingress_enabled():
-            await self._sync_bots_async()
+            serving = await self._sync_bots_async()
+            # With generations on, a sync that found this process not serving
+            # must be retried until serving is confirmed, even when shared
+            # execution is off (which otherwise ends the loop after one sync).
             if not get_shared_task_execution_enabled():
-                return
-            for bot in (*self.bots.values(), *self.oauth_bots.values()):
-                if bot.channel_id is not None:
-                    await recover_channel_results(
-                        bot.channel_id, bot._deliver_shared_result
-                    )
+                if current_generation() is None:
+                    return
+                if serving:
+                    await asyncio.sleep(30)
+                else:
+                    await wait_tick("slack-channels", 30)
+                continue
+            if serving:
+                for bot in (*self.bots.values(), *self.oauth_bots.values()):
+                    if bot.channel_id is not None:
+                        await recover_channel_results(
+                            bot.channel_id, bot._deliver_shared_result
+                        )
             # CRUD may reach another web replica. The designated ingress
             # observes its committed configuration without opening extra bots.
-            await asyncio.sleep(30)
+            if serving:
+                await asyncio.sleep(30)
+            else:
+                await wait_tick("slack-channels", 30)
 
     async def stop(self) -> None:
         await self._stop_oauth_gateway()
@@ -1509,10 +1537,22 @@ class SlackChannelManager:
         for bot_token in list(self.bots):
             await self._stop_bot_for_token(bot_token)
 
-    async def _sync_bots_async(self) -> None:
+    async def _sync_bots_async(self) -> bool:
         if not get_channel_ingress_enabled():
-            return
+            return False
+        # Finish-only mode ends chat intake for good (begin_finishing stopped
+        # the channels); a later channel create/update sync must not reopen it.
+        if release_hold.finishing:
+            return False
         async with self._sync_lock:
+            # Chat intake belongs to the serving generation. An unreadable
+            # record counts as not serving, so nothing new opens until serving
+            # is confirmed; only a record that names another generation closes
+            # what this one already runs (a read blip must not drop intake).
+            if not await tick_allowed("slack-channels"):
+                if await other_generation_serves("slack-channels"):
+                    await self.stop()
+                return False
             try:
                 # One load, partitioned on the declared installation_mode.
                 # Capability probing (which keys happen to be present) is not
@@ -1530,7 +1570,7 @@ class SlackChannelManager:
                 )
             except Exception:
                 logger.exception("Failed to load Slack channels for sync")
-                return
+                return True
 
             manual_channels = tuple(
                 channel
@@ -1544,6 +1584,7 @@ class SlackChannelManager:
             )
             await self._sync_manual_bots(manual_channels)
             await self._sync_oauth_bots(oauth_channels)
+            return True
 
     async def _sync_manual_bots(
         self,
@@ -1650,6 +1691,10 @@ class SlackChannelManager:
                 await self._stop_oauth_bot(team_id)
                 existing = None
             if existing is None:
+                # Registration point: re-checked after the awaits above, with
+                # none between here and the assignment.
+                if release_hold.finishing:
+                    return
                 self.oauth_bots[team_id] = SlackBotInstance(
                     bot_token=str(info["bot_token"]),
                     app_token=None,
@@ -1682,6 +1727,9 @@ class SlackChannelManager:
         ):
             return
         await self._stop_oauth_gateway()
+        # Registration point: after the await above, none before the creation.
+        if release_hold.finishing:
+            return
         self.oauth_gateway = SlackOAuthSocketGateway(
             app_token=app_token,
             bot_lookup=self._oauth_bot_for_payload,
@@ -1713,6 +1761,12 @@ class SlackChannelManager:
         channel_id: int,
         channel_name: str,
     ) -> None:
+        # Re-checked here, with no await before the registration below: a sync
+        # that passed the guard before begin_finishing() and then waited on
+        # configuration I/O must not open intake afterwards. A bot registered
+        # before the fence is in ``self.bots`` and is stopped by it.
+        if release_hold.finishing:
+            return
         if bot_token in self.bots:
             return
         bot = SlackBotInstance(

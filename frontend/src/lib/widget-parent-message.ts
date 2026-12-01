@@ -6,9 +6,13 @@
 // unlike the parent -> iframe session protocol.
 // widget_chrome_ready/widget_chrome_not_ready: sent by WidgetChromeControls
 // on mount/unmount so widget.js knows whether the iframe currently has its
-// own close control -- see the mobile FAB-hiding guard in widget.js.
+// own close control -- see the mobile FAB-hiding guard in widget.js. widget.js
+// answers each widget_chrome_ready with the panel's current size
+// (widget_expand_state), so a menu that mounts or remounts starts out right,
+// and reports the size again after every widget_expand/widget_collapse.
 export type WidgetParentMessageType =
   | "widget_close"
+  | "widget_escape"
   | "widget_chrome_ready"
   | "widget_chrome_not_ready"
   | "widget_expand"
@@ -70,12 +74,19 @@ export function requestPromptContext(
 
 // The other direction: widget.js can reject a widget_expand (its own mobile
 // guard rejects it) and needs to correct the iframe's optimistic guess about
-// its own state; prompt_context replies go through requestPromptContext instead.
+// its own state. It also reports the panel's size after every size request
+// (the host page's or the menu's own) and in reply to widget_chrome_ready, as
+// widget_expand_state; that message carries a value, so
+// listenForWidgetExpandState below handles it.
+// prompt_context replies go through requestPromptContext instead.
+// widget_close_ends_chat comes only from the one-time chat link page, in reply
+// to widget_chrome_ready: there widget_close ends the session rather than
+// hiding a panel, so the header shows a close icon instead of minimize.
 // event.source, not origin, is the check here:
 // the embedding page is an arbitrary third-party origin the iframe can't
 // allowlist in advance (unlike the host, which set iframe.src itself and so
 // already knows this iframe's real origin for its own sends).
-export type WidgetHostMessageType = "widget_expand_rejected"
+export type WidgetHostMessageType = "widget_expand_rejected" | "widget_close_ends_chat"
 
 export function listenForWidgetHostMessage(
   type: WidgetHostMessageType,
@@ -93,9 +104,26 @@ export function listenForWidgetHostMessage(
   return () => window.removeEventListener("message", handleMessage)
 }
 
+// Listens for widget_expand_state and passes on its boolean `expanded`; any
+// other value is ignored. Same source and direct-visit guards as
+// listenForWidgetHostMessage above.
+export function listenForWidgetExpandState(
+  onState: (expanded: boolean) => void,
+): () => void {
+  const handleMessage = (event: MessageEvent) => {
+    if (window.parent === window) return
+    const data = hostMessageOfType(event, "widget_expand_state")
+    if (!data || typeof data.expanded !== "boolean") return
+    onState(data.expanded)
+  }
+  window.addEventListener("message", handleMessage)
+  return () => window.removeEventListener("message", handleMessage)
+}
+
 // Posts initial_message_request, then listens. Unlike prompt_context the parent
-// may answer long after the request: it holds the message until the visitor
-// first opens the panel. No timeout, so the caller owns the lifetime through
+// may hold the message after the request: it delivers it only once the visitor
+// has opened the panel, which the embedded widget guarantees before its iframe
+// exists. No timeout, so the caller owns the lifetime through
 // the returned cleanup. A valid message is acknowledged, and that ack is what
 // stops the parent from answering again.
 export function requestInitialMessage(

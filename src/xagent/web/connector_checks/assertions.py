@@ -27,9 +27,12 @@ from ..connector_probes import ConnectorProbe
 from ..services.connector_probe import ConnectorProbeOutcome, evaluate_probe_result
 from .declarations import (
     Assertion,
+    AssertionPath,
+    Contains,
     CreatedRef,
     EachHasKeys,
     Equals,
+    FirstWhere,
     HasKeys,
     IsType,
     L3Envelope,
@@ -56,6 +59,7 @@ _KINDS: Mapping[type, str] = {
     StatusSuccess: "status_success",
     HasKeys: "has_keys",
     EachHasKeys: "each_has_keys",
+    Contains: "contains",
     IsType: "is_type",
     Length: "length",
     Equals: "equals",
@@ -123,8 +127,8 @@ def resolve_expected(
 def value_at(raw: Any, payload: PayloadSource, path: PayloadPath) -> Any:
     """The value at ``path`` in ``raw``'s ``payload``, or ``MISSING``.
 
-    A write check reads its tenant id and a created object's id this way. A
-    result that is not a mapping, is flagged ``is_error`` or has no such
+    A write check reads its tenant pin's value and a created object's id this
+    way. A result that is not a mapping, is flagged ``is_error`` or has no such
     payload holds no value.
     """
     if not isinstance(raw, Mapping) or raw.get("is_error"):
@@ -194,9 +198,27 @@ def _parse(text: str) -> Any:
         return _MISSING
 
 
-def at_path(value: Any, path: PayloadPath) -> Any:
-    """The value at ``path`` in ``value``, or ``MISSING``."""
+def at_path(value: Any, path: AssertionPath) -> Any:
+    """The value at ``path`` in ``value``, or ``MISSING``.
+
+    A ``FirstWhere`` segment takes the first item of the list that is an
+    object whose ``key`` is the string ``value``; none is ``MISSING``.
+    """
     for segment in path:
+        if isinstance(segment, FirstWhere):
+            if not isinstance(value, list):
+                return _MISSING
+            value = next(
+                (
+                    item
+                    for item in value
+                    if isinstance(item, Mapping)
+                    and _json_equal(item.get(segment.key, _MISSING), segment.value)
+                ),
+                _MISSING,
+            )
+            # Every later segment finds nothing in MISSING.
+            continue
         if isinstance(segment, str):
             if not isinstance(value, Mapping) or segment not in value:
                 return _MISSING
@@ -221,6 +243,8 @@ def _holds(assertion: Assertion, payload: Any) -> bool:
         return isinstance(value, list) and all(
             _has_keys(item, assertion.keys) for item in value
         )
+    if isinstance(assertion, Contains):
+        return isinstance(value, str) and assertion.value in value
     if isinstance(assertion, IsType):
         return _json_type(value) == assertion.type
     if isinstance(assertion, Length):

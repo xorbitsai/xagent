@@ -1,4 +1,5 @@
 import base64
+import json
 import logging
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,10 +9,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from xagent.config import get_max_upload_size_bytes
+from xagent.core.model.video import xinference as xinference_video
 from xagent.core.model.video.ark import ArkVideoModel
 from xagent.core.model.video.base import BaseVideoModel
 from xagent.core.model.video.xinference import XinferenceVideoModel
-from xagent.core.tools.adapters.vibe.video_tool import VideoGenerationFunctionTool
+from xagent.core.tools.adapters.vibe.video_tool import (
+    VideoGenerationFunctionTool,
+    create_video_tool,
+)
 from xagent.core.tools.core.video_tool import VideoGenerationToolCore
 
 
@@ -279,6 +284,230 @@ async def test_generate_video_keeps_workspace_image_ref_for_xinference(mock_work
     assert generate_kwargs["allowed_local_media_roots"] == [
         mock_workspace.workspace_dir
     ]
+
+
+@pytest.mark.asyncio
+async def test_generate_video_converts_workspace_refs_to_data_urls_for_saas(
+    mock_workspace,
+):
+    image_path = mock_workspace.output_dir / "frame.png"
+    image_path.write_bytes(b"image bytes")
+    mock_workspace.stage_path_for_external_upload = Mock(return_value=image_path)
+    mock_workspace.discard_staged_external_upload = Mock()
+    saas_model = XinferenceVideoModel(model_name="minimax-h3", saas_api=True)
+    saas_model.generate_video = AsyncMock(
+        return_value={"task_id": "t", "status": "succeeded", "video_url": ""}
+    )
+    tool = VideoGenerationToolCore(
+        {"saas": saas_model},
+        workspace=mock_workspace,
+        default_video_model=saas_model,
+    )
+
+    result = await tool.generate_video(
+        "Animate this frame",
+        image_url="file:image-file-id",
+        reference_image_urls=["https://x.test/ref.png"],
+        seconds=4,
+    )
+
+    assert result["success"] is True
+    kwargs = saas_model.generate_video.await_args.kwargs
+    assert kwargs["first_frame_image_url"].startswith("data:image/")
+    assert kwargs["input_reference"] == kwargs["first_frame_image_url"]
+    # The list is left for the model to refuse, not converted or dropped here.
+    assert kwargs["reference_image_urls"] == ["https://x.test/ref.png"]
+    mock_workspace.discard_staged_external_upload.assert_called_once_with(image_path)
+
+
+def _saas_tool(mock_workspace):
+    saas_model = XinferenceVideoModel(model_name="minimax-h3", saas_api=True)
+    saas_model.generate_video = AsyncMock(
+        return_value={"task_id": "t", "status": "succeeded", "video_url": ""}
+    )
+    tool = VideoGenerationToolCore(
+        {"saas": saas_model},
+        workspace=mock_workspace,
+        default_video_model=saas_model,
+    )
+    return tool, saas_model
+
+
+@pytest.mark.asyncio
+async def test_saas_image_with_resolution_alias_sends_no_derived_size(mock_workspace):
+    tool, model = _saas_tool(mock_workspace)
+
+    await tool.generate_video(
+        "Animate", input_reference="https://x.test/a.png", resolution="720p"
+    )
+
+    assert "size" not in model.generate_video.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_saas_text_only_resolution_alias_still_derives_size(mock_workspace):
+    tool, model = _saas_tool(mock_workspace)
+
+    await tool.generate_video("A fox", resolution="720p")
+
+    assert model.generate_video.await_args.kwargs["size"] == "1280x720"
+
+
+@pytest.mark.asyncio
+async def test_saas_image_keeps_an_explicit_size_or_ratio(mock_workspace):
+    tool, model = _saas_tool(mock_workspace)
+
+    await tool.generate_video(
+        "Animate", input_reference="https://x.test/a.png", size="768x1344"
+    )
+    assert model.generate_video.await_args.kwargs["size"] == "768x1344"
+
+    await tool.generate_video(
+        "Animate",
+        input_reference="https://x.test/a.png",
+        resolution="720p",
+        ratio="9:16",
+    )
+    assert model.generate_video.await_args.kwargs["size"] == "720x1280"
+
+
+@pytest.mark.asyncio
+async def test_saas_unloadable_workspace_ref_is_a_categorized_parameter_error(
+    mock_workspace,
+):
+    mock_workspace.stage_path_for_external_upload = Mock(
+        side_effect=ValueError("no such file id")
+    )
+    tool, model = _saas_tool(mock_workspace)
+
+    result = await tool.generate_video("Animate", image_url="file:missing")
+
+    assert result["success"] is False
+    assert result["error_category"] == "invalid_request"
+    assert "Ark" not in result["error"] and "missing" not in result["error"]
+    model.generate_video.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_list_video_models_reports_lightning_by_running_uid(
+    monkeypatch, mock_workspace
+):
+    catalog = AsyncMock(
+        return_value={
+            "custom/fast": {"model_name": "MiniMax-H3", "lightning_inference_steps": 8},
+            "custom/four": {"model_name": "MiniMax-H3", "lightning_inference_steps": 4},
+            "custom/base": {"model_name": "MiniMax-H3"},
+        }
+    )
+    monkeypatch.setattr(xinference_video, "fetch_running_xinference_models", catalog)
+    models: dict[str, BaseVideoModel] = {
+        name: XinferenceVideoModel(model_name="MiniMax-H3", model_uid=f"custom/{name}")
+        for name in ("fast", "four", "base", "missing")
+    }
+    models["other"] = ArkVideoModel(model_name="seedance")
+    _, list_tool = create_video_tool(models, workspace=mock_workspace)
+
+    result = await list_tool.run_json_async({})
+
+    assert result["success"] is True
+    assert {
+        model["model_id"]: (
+            model["supports_lightning"],
+            model["lightning_inference_steps"],
+        )
+        for model in result["models"]
+    } == {
+        "fast": (True, 8),
+        "four": (True, 4),
+        "base": (False, None),
+        "missing": (None, None),
+        "other": (False, None),
+    }
+    catalog.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options, path_suffix, expected_mode",
+    [
+        ({}, "", None),
+        ({"use_lightning": True}, "", True),
+        (
+            {"use_lightning": False, "input_reference": "data:image/png;base64,aW1n"},
+            "/image",
+            False,
+        ),
+        (
+            {
+                "use_lightning_bool": False,
+                "first_frame_image_url": "data:image/png;base64,aW1n",
+                "last_frame_image_url": "data:image/png;base64,aW1n",
+            },
+            "/flf",
+            False,
+        ),
+    ],
+)
+async def test_generate_video_forwards_lightning_without_overriding_steps(
+    monkeypatch, mock_workspace, options, path_suffix, expected_mode
+):
+    catalog = AsyncMock(return_value={"h3": {"lightning_inference_steps": 8}})
+    monkeypatch.setattr(xinference_video, "fetch_running_xinference_models", catalog)
+    model = XinferenceVideoModel(model_name="MiniMax-H3", model_uid="h3")
+    post = AsyncMock(return_value={"data": [{"b64_json": "dmlkZW8="}]})
+    monkeypatch.setattr(
+        model, "_post_video_form" if path_suffix else "_post_video_json", post
+    )
+    generate_tool, _ = create_video_tool({"h3": model}, workspace=mock_workspace)
+
+    result = await generate_tool.run_json_async(
+        {"prompt": "Animate this scene", **options}
+    )
+
+    assert result["success"] is True
+    post.assert_awaited_once()
+    _, path, body = post.await_args.args[:3]
+    assert path == f"/v1/video/generations{path_suffix}"
+    assert body["model"] == "h3"
+    kwargs = json.loads(body["kwargs"])
+    assert "num_inference_steps" not in kwargs
+    if expected_mode is None:
+        assert "use_lightning" not in kwargs
+        catalog.assert_not_awaited()
+    else:
+        assert kwargs["use_lightning"] is expected_mode
+        catalog.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "catalog, error_category",
+    [
+        ({"h3": {"lightning_inference_steps": True}}, "invalid_request"),
+        ({"h3": {}}, "invalid_request"),
+        ({}, "provider_unavailable"),
+    ],
+)
+async def test_generate_video_requires_advertised_lightning_support(
+    monkeypatch, mock_workspace, catalog, error_category
+):
+    monkeypatch.setattr(
+        xinference_video,
+        "fetch_running_xinference_models",
+        AsyncMock(return_value=catalog),
+    )
+    model = XinferenceVideoModel(model_name="h3")
+    generate = AsyncMock()
+    monkeypatch.setattr(model, "generate_video", generate)
+    generate_tool, _ = create_video_tool({"h3": model}, workspace=mock_workspace)
+
+    result = await generate_tool.run_json_async(
+        {"prompt": "Animate this scene", "use_lightning": False}
+    )
+
+    assert result["success"] is False
+    assert result["error_category"] == error_category
+    generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

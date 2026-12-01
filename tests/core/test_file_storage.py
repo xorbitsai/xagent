@@ -118,14 +118,26 @@ def test_read_and_delete_paths_tolerate_legacy_db_keys(monkeypatch, tmp_path):
     assert not storage.exists(legacy_key)
 
 
-def test_local_file_storage_round_trips_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_home_relative_path", [False, True])
+def test_local_file_storage_round_trips_file(
+    monkeypatch, tmp_path, use_home_relative_path
+):
     storage_root = tmp_path / "objects"
-    materialize_dir = tmp_path / "materialized"
+    home = tmp_path / "home"
+    materialize_dir = home / "materialized"
     source = tmp_path / "source.txt"
     source.write_text("hello durable storage", encoding="utf-8")
 
+    if use_home_relative_path:
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XAGENT_FILE_STORAGE_URI", storage_root.as_uri())
-    monkeypatch.setenv("XAGENT_FILE_MATERIALIZE_DIR", str(materialize_dir))
+    monkeypatch.setenv(
+        "XAGENT_FILE_MATERIALIZE_DIR",
+        "~/materialized" if use_home_relative_path else str(materialize_dir),
+    )
     get_unscoped_file_storage.cache_clear()
 
     storage = get_unscoped_file_storage()
@@ -470,6 +482,62 @@ def test_s3_put_bytes_persists_sha256_metadata(tmp_path):
         "MetadataDirective": "REPLACE",
         "ContentType": "text/plain",
     }
+
+
+@pytest.mark.parametrize("method", ["put_file", "put_bytes"])
+def test_s3_writes_do_not_call_makedirs(tmp_path, method):
+    # S3 has no directories, and s3fs makedirs may send CreateBucket, which
+    # races with concurrent writers (#3719). Recording the call, rather than
+    # raising, also catches a write that tolerates the error but still sends it.
+    class WriteHandle:
+        def __init__(self, sink):
+            self.sink = sink
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def write(self, data):
+            self.sink.append(data)
+            return len(data)
+
+    class MakedirsRecordingStorage:
+        def __init__(self):
+            self.written = []
+            self.makedirs_calls = []
+
+        def open(self, path, mode, **kwargs):
+            return WriteHandle(self.written)
+
+        def makedirs(self, path, exist_ok=False):
+            self.makedirs_calls.append(path)
+
+        def info(self, path):
+            return {"size": 4}
+
+        def copy(self, source, destination, **kwargs):
+            return None
+
+    backend = MakedirsRecordingStorage()
+    storage = FsspecFileStorage(
+        fs=backend,
+        root="bucket/root",
+        backend="s3",
+        base_uri="s3://bucket/root",
+        materialize_dir=tmp_path,
+    )
+
+    if method == "put_file":
+        source = tmp_path / "data.txt"
+        source.write_bytes(b"data")
+        storage.put_file(source, "uploads/nested/data.txt", "text/plain")
+    else:
+        storage.put_bytes(b"data", "uploads/nested/data.txt", "text/plain")
+
+    assert b"".join(backend.written) == b"data"
+    assert backend.makedirs_calls == []
 
 
 def test_s3_content_hash_reads_sha256_metadata(tmp_path):

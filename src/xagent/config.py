@@ -31,7 +31,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -42,11 +42,13 @@ WEB_DIR = "XAGENT_WEB_DIR"
 FRONTEND_DIST_DIR = "XAGENT_FRONTEND_DIST_DIR"
 # Shared with the frontend build; runtime value is needed by packaged SPA CSP.
 HTML_PREVIEW_ORIGIN = "NEXT_PUBLIC_XAGENT_HTML_PREVIEW_ORIGIN"
+CSP_EXTRA_FRAME_SRC = "XAGENT_CSP_EXTRA_FRAME_SRC"
 IMAGE_DOWNLOAD_MAX_BYTES = "XAGENT_IMAGE_DOWNLOAD_MAX_BYTES"
 VIDEO_DOWNLOAD_MAX_BYTES = "XAGENT_VIDEO_DOWNLOAD_MAX_BYTES"
 REMOTE_JSON_DOWNLOAD_MAX_BYTES = "XAGENT_REMOTE_JSON_DOWNLOAD_MAX_BYTES"
 EXTERNAL_UPLOAD_DIRS = "XAGENT_EXTERNAL_UPLOAD_DIRS"
 EXTERNAL_SKILLS_LIBRARY_DIRS = "XAGENT_EXTERNAL_SKILLS_LIBRARY_DIRS"
+LOG_TRANSPORT_REQUEST_LINES = "XAGENT_LOG_TRANSPORT_REQUEST_LINES"
 AGENT_RUNTIME = "XAGENT_AGENT_RUNTIME"
 INTERACTION_PROTOCOL_MODE = "XAGENT_INTERACTION_PROTOCOL_MODE"
 INTERACTION_NATIVE_SOURCES = "XAGENT_INTERACTION_NATIVE_SOURCES"
@@ -54,6 +56,13 @@ EXECUTION_EVENT_STORAGE_ENTRIES = "XAGENT_EXECUTION_EVENT_STORAGE_ENTRIES"
 EXECUTION_EVENT_STORAGE_USER_IDS = "XAGENT_EXECUTION_EVENT_STORAGE_USER_IDS"
 SHARED_TASK_EXECUTION_ENABLED = "XAGENT_SHARED_TASK_EXECUTION_ENABLED"
 STANDBY = "XAGENT_STANDBY"
+STANDBY_STEP_TIMEOUT_SECONDS = "XAGENT_STANDBY_STEP_TIMEOUT_SECONDS"
+SANDBOX_STARTUP_CLEANUP_TIMEOUT_SECONDS = (
+    "XAGENT_SANDBOX_STARTUP_CLEANUP_TIMEOUT_SECONDS"
+)
+TASK_EVENT_BRIDGE_START_TIMEOUT_SECONDS = (
+    "XAGENT_TASK_EVENT_BRIDGE_START_TIMEOUT_SECONDS"
+)
 TASK_EXECUTION_ROLE = "XAGENT_TASK_EXECUTION_ROLE"
 WORKER_COUNT = "XAGENT_WORKER_COUNT"
 CHANNEL_INGRESS_ENABLED = "XAGENT_CHANNEL_INGRESS_ENABLED"
@@ -64,6 +73,7 @@ ENCRYPTION_MIGRATION_KEY = "XAGENT_ENCRYPTION_MIGRATION_KEY"
 DEV_FALLBACK_ENCRYPTION_KEY = "RQMpe38gK3m0szjpSmTNw_sP3Y54r6hDc6JewBoPKXc="
 INSECURE_SECRET_PLACEHOLDER = "your-secret-key-change-in-production"
 TASK_REPLY_WAIT_TIMEOUT_SECONDS = "XAGENT_TASK_REPLY_WAIT_TIMEOUT_SECONDS"
+WS_RESTART_CLOSE_WINDOW_SECONDS = "XAGENT_WS_RESTART_CLOSE_WINDOW_SECONDS"
 TASK_LEASE_TTL_SECONDS = "XAGENT_TASK_LEASE_TTL_SECONDS"
 TASK_LEASE_HEARTBEAT_SECONDS = "XAGENT_TASK_LEASE_HEARTBEAT_SECONDS"
 TASK_LEASE_RECOVERY_INTERVAL_SECONDS = "XAGENT_TASK_LEASE_RECOVERY_INTERVAL_SECONDS"
@@ -71,6 +81,7 @@ TASK_LEASE_RECOVERY_BATCH_SIZE = "XAGENT_TASK_LEASE_RECOVERY_BATCH_SIZE"
 TASK_INFRA_FAILURE_PAUSE_ENABLED = "XAGENT_TASK_INFRA_FAILURE_PAUSE_ENABLED"
 TASK_AUTO_RESUME_ENABLED = "XAGENT_TASK_AUTO_RESUME_ENABLED"
 SHUTDOWN_HANDOFF_ENABLED = "XAGENT_SHUTDOWN_HANDOFF_ENABLED"
+REFUSE_SEARCH_RESULT_FETCH = "XAGENT_REFUSE_SEARCH_RESULT_FETCH"
 TASK_AUTO_RESUME_POLL_SECONDS = "XAGENT_TASK_AUTO_RESUME_POLL_SECONDS"
 TASK_AUTO_RESUME_MAX_PER_TICK = "XAGENT_TASK_AUTO_RESUME_MAX_PER_TICK"
 TASK_AUTO_RESUME_MAX_INFLIGHT = "XAGENT_TASK_AUTO_RESUME_MAX_INFLIGHT"
@@ -187,6 +198,7 @@ _STANDARD_OTEL_EXPORTER_OTLP_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _STANDARD_OTEL_METRIC_EXPORT_INTERVAL = "OTEL_METRIC_EXPORT_INTERVAL"
 _STANDARD_OTEL_SERVICE_NAME = "OTEL_SERVICE_NAME"
 MCP_TOOL_INIT_TIMEOUT_SECONDS = "XAGENT_MCP_TOOL_INIT_TIMEOUT_SECONDS"
+MCP_TOOL_DISCOVERY_CACHE_SECONDS = "XAGENT_MCP_TOOL_DISCOVERY_CACHE_SECONDS"
 CONNECTOR_PROBE_USERS = "XAGENT_CONNECTOR_PROBE_USERS"
 CONNECTOR_SMOKE_WRITE_APPS = "XAGENT_CONNECTOR_SMOKE_WRITE_APPS"
 LLM_RETRY_DEADLINE_SECONDS = "XAGENT_LLM_RETRY_DEADLINE_SECONDS"
@@ -220,6 +232,8 @@ SANDBOX_WORKSPACE_VOLUME_ROOT = "XAGENT_SANDBOX_WORKSPACE_VOLUME_ROOT"
 SANDBOX_WORKER_ID = "XAGENT_SANDBOX_WORKER_ID"
 TASK_RUNTIME_SECRETS_TTL_SECONDS = "XAGENT_TASK_RUNTIME_SECRETS_TTL_SECONDS"
 WEB_SEARCH_PROVIDER = "XAGENT_WEB_SEARCH_PROVIDER"
+BRAVE_SEARCH_ENDPOINT = "XAGENT_BRAVE_SEARCH_ENDPOINT"
+BRAVE_SEARCH_COUNTRY = "XAGENT_BRAVE_SEARCH_COUNTRY"
 WEB_CRAWL_TLS_IMPERSONATE = "XAGENT_WEB_CRAWL_TLS_IMPERSONATE"
 TOOL_PARALLEL_ENABLED = "XAGENT_TOOL_PARALLEL_ENABLED"
 TOOL_MAX_CONCURRENCY = "XAGENT_TOOL_MAX_CONCURRENCY"
@@ -250,11 +264,16 @@ BACKGROUND_JOB_VISIBILITY_TIMEOUT_SECONDS = (
 BACKGROUND_JOB_MAX_RETRIES = "XAGENT_BACKGROUND_JOB_MAX_RETRIES"
 BACKGROUND_JOB_STALE_SECONDS = "XAGENT_BACKGROUND_JOB_STALE_SECONDS"
 BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS = "XAGENT_BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS"
+KB_MIGRATION_DEFER_DELAY_SECONDS = "XAGENT_KB_MIGRATION_DEFER_DELAY_SECONDS"
+KB_MIGRATION_DEFER_BUDGET_SECONDS = "XAGENT_KB_MIGRATION_DEFER_BUDGET_SECONDS"
 KB_MILVUS_CLEANUP_INTERVAL_SECONDS = "XAGENT_KB_MILVUS_CLEANUP_INTERVAL_SECONDS"
 KB_MILVUS_CLEANUP_ENABLED = "XAGENT_KB_MILVUS_CLEANUP_ENABLED"
 TASKLESS_UPLOAD_TTL_SECONDS = "XAGENT_TASKLESS_UPLOAD_TTL_SECONDS"
 ORPHAN_UPLOAD_SWEEP_INTERVAL_SECONDS = "XAGENT_ORPHAN_UPLOAD_SWEEP_INTERVAL_SECONDS"
 COMPOSIO_RECONCILE_INTERVAL_SECONDS = "XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS"
+COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS = (
+    "XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS"
+)
 TASK_CLEANUP_RETRY_INTERVAL_SECONDS = "XAGENT_TASK_CLEANUP_RETRY_INTERVAL_SECONDS"
 TASK_CLEANUP_MAX_ATTEMPTS = "XAGENT_TASK_CLEANUP_MAX_ATTEMPTS"
 WORKFORCE_PREVIEW_RUN_STALE_SECONDS = "XAGENT_WORKFORCE_PREVIEW_RUN_STALE_SECONDS"
@@ -288,6 +307,23 @@ WIDGET_TASK_CREATE_RATE_LIMIT = "XAGENT_WIDGET_TASK_CREATE_RATE_LIMIT"
 WIDGET_TASK_CREATE_IP_RATE_LIMIT = "XAGENT_WIDGET_TASK_CREATE_IP_RATE_LIMIT"
 WIDGET_RUN_QUOTA = "XAGENT_WIDGET_RUN_QUOTA"
 WIDGET_RUN_IP_QUOTA = "XAGENT_WIDGET_RUN_IP_QUOTA"
+WIDGET_VOICE_ASR_MODEL = "XAGENT_WIDGET_VOICE_ASR_MODEL"
+WIDGET_VOICE_TTS_MODEL = "XAGENT_WIDGET_VOICE_TTS_MODEL"
+WIDGET_VOICE_TTS_VOICE = "XAGENT_WIDGET_VOICE_TTS_VOICE"
+WIDGET_VOICE_TTS_RATE_LIMIT = "XAGENT_WIDGET_VOICE_TTS_RATE_LIMIT"
+WIDGET_VOICE_TTS_IP_RATE_LIMIT = "XAGENT_WIDGET_VOICE_TTS_IP_RATE_LIMIT"
+WIDGET_VOICE_TTS_VISITOR_DAILY_CHARS = "XAGENT_WIDGET_VOICE_TTS_VISITOR_DAILY_CHARS"
+WIDGET_VOICE_TTS_ENTITY_DAILY_CHARS = "XAGENT_WIDGET_VOICE_TTS_ENTITY_DAILY_CHARS"
+WIDGET_VOICE_TTS_SITE_DAILY_CHARS = "XAGENT_WIDGET_VOICE_TTS_SITE_DAILY_CHARS"
+WIDGET_VOICE_TTS_MAX_TEXT_CHARS = "XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS"
+WIDGET_VOICE_CONNECT_RATE_LIMIT = "XAGENT_WIDGET_VOICE_CONNECT_RATE_LIMIT"
+WIDGET_VOICE_CONNECT_IP_RATE_LIMIT = "XAGENT_WIDGET_VOICE_CONNECT_IP_RATE_LIMIT"
+WIDGET_VOICE_ASR_VISITOR_DAILY_SECONDS = "XAGENT_WIDGET_VOICE_ASR_VISITOR_DAILY_SECONDS"
+WIDGET_VOICE_ASR_ENTITY_DAILY_SECONDS = "XAGENT_WIDGET_VOICE_ASR_ENTITY_DAILY_SECONDS"
+WIDGET_VOICE_ASR_SITE_DAILY_SECONDS = "XAGENT_WIDGET_VOICE_ASR_SITE_DAILY_SECONDS"
+WIDGET_VOICE_MAX_SESSIONS = "XAGENT_WIDGET_VOICE_MAX_SESSIONS"
+WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY = "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY"
+WIDGET_VOICE_MAX_SESSIONS_PER_VISITOR = "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_VISITOR"
 SHARE_RUN_QUOTA = "XAGENT_SHARE_RUN_QUOTA"
 SHARE_RUN_GUEST_QUOTA = "XAGENT_SHARE_RUN_GUEST_QUOTA"
 GMAIL_PUBSUB_PROJECT_ID = "XAGENT_GMAIL_PUBSUB_PROJECT_ID"
@@ -334,9 +370,14 @@ OIDC_EXCHANGE_TTL_SECONDS = "XAGENT_OIDC_EXCHANGE_TTL_SECONDS"
 SESSION_SECRET = "XAGENT_SESSION_SECRET"
 OPENROUTER_OFFICIAL_PROVIDERS_ONLY = "XAGENT_OPENROUTER_OFFICIAL_PROVIDERS_ONLY"
 XROUTER_EXCLUDED_MODELS = "XAGENT_XROUTER_EXCLUDED_MODELS"
+XROUTER_CALL_HISTORY_ENABLED = "XAGENT_XROUTER_CALL_HISTORY_ENABLED"
 FORM_ANSWER_CONTINUATION_ENABLED = "XAGENT_FORM_ANSWER_CONTINUATION_ENABLED"
 MCP_OAUTH_ALLOW_PRIVATE_HOSTS = "XAGENT_MCP_OAUTH_ALLOW_PRIVATE_HOSTS"
 MCP_OAUTH_PROXY_URL = "XAGENT_MCP_OAUTH_PROXY_URL"
+MCP_OAUTH_CLIENT_NAME = "XAGENT_MCP_OAUTH_CLIENT_NAME"
+MCP_OAUTH_CALLBACK_BASE_URL = "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL"
+CONNECTOR_OAUTH_CALLBACK_BASE_URL = "XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL"
+DEFAULT_MCP_OAUTH_CLIENT_NAME = "Xagent"
 HUBSPOT_MCP_CLIENT_ID = "XAGENT_HUBSPOT_MCP_CLIENT_ID"
 HUBSPOT_MCP_CLIENT_SECRET = "XAGENT_HUBSPOT_MCP_CLIENT_SECRET"
 TOBY_PERSONAL_STDIO_ENABLED = "XAGENT_TOBY_PERSONAL_STDIO_ENABLED"
@@ -347,12 +388,20 @@ MCP_PRIVATE_ENDPOINTS = "XAGENT_MCP_PRIVATE_ENDPOINTS"
 MCP_PRIVATE_CIDRS = "XAGENT_MCP_PRIVATE_CIDRS"
 
 TOOL_MAX_OUTPUT_LENGTH = "XAGENT_TOOL_MAX_OUTPUT_LENGTH"
+FETCH_WEB_CONTENT_BUDGET = "XAGENT_FETCH_WEB_CONTENT_BUDGET"
+XINFERENCE_SAAS_VIDEO_ASYNC = "XAGENT_XINFERENCE_SAAS_VIDEO_ASYNC"
+FETCH_WEB_CONTENT_MAX_CHARS = "XAGENT_FETCH_WEB_CONTENT_MAX_CHARS"
+DEFAULT_FETCH_WEB_CONTENT_MAX_CHARS = 12_000
 TOOL_MAX_RECURSION_DEPTH = "XAGENT_TOOL_MAX_RECURSION_DEPTH"
 TOOL_MAX_FIELD_COUNT = "XAGENT_TOOL_MAX_FIELD_COUNT"
 MAX_TRACE_PAYLOAD_BYTES = "XAGENT_MAX_TRACE_PAYLOAD_BYTES"
 INLINE_FILE_DELIVERY_MAX_BYTES = "XAGENT_INLINE_FILE_DELIVERY_MAX_BYTES"
 
-WEB_SEARCH_PROVIDERS = {"auto", "google", "tavily", "exa", "zhipu"}
+WEB_SEARCH_PROVIDERS = {"auto", "google", "tavily", "exa", "zhipu", "brave"}
+BRAVE_SEARCH_ENDPOINTS = {"web", "llm_context"}
+# Returned by get_web_search_provider() for an unrecognised, non-empty value:
+# no web search tool is registered (fail closed).
+WEB_SEARCH_PROVIDER_INVALID = "invalid"
 
 
 def get_agent_runtime() -> Literal["v1", "v2"]:
@@ -508,6 +557,27 @@ def get_task_reply_wait_timeout_seconds() -> int:
     return 30
 
 
+def get_ws_restart_close_window_seconds() -> float:
+    """Window over which a planned restart spreads its WebSocket closes.
+
+    Env override, default 0 (close all at once). Negative, non-finite or
+    unparsable values fall back to 0 with a warning.
+    """
+    value = os.getenv(WS_RESTART_CLOSE_WINDOW_SECONDS)
+    if value is None or not value.strip():
+        return 0.0
+    try:
+        seconds = float(value)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    except ValueError:
+        pass
+    logger.warning(
+        "Invalid %s=%r; falling back to 0", WS_RESTART_CLOSE_WINDOW_SECONDS, value
+    )
+    return 0.0
+
+
 def get_input_review_timeout_seconds() -> float:
     """Leave part of the durable reply wait for command handoff and settlement."""
     return min(20.0, get_task_reply_wait_timeout_seconds() * 0.8)
@@ -645,6 +715,39 @@ def get_task_auto_resume_enabled() -> bool:
     """
 
     return _get_strict_bool_env(TASK_AUTO_RESUME_ENABLED, True)
+
+
+def get_log_transport_request_lines() -> bool:
+    """Whether httpx/httpcore request lines below WARNING stay in the log.
+
+    Off, the logging setup attaches a below-WARNING filter to those loggers,
+    so a third-party SDK that lowers ``httpx`` to DEBUG still cannot put a
+    full request URL into INFO. On, the filter is not attached and those
+    lines are emitted; the record factory still redacts their query values.
+    Use it only while diagnosing a client that misbehaves before the
+    credential is attached.
+
+    Priority:
+        1. XAGENT_LOG_TRANSPORT_REQUEST_LINES environment variable
+        2. False
+    """
+
+    return _get_strict_bool_env(LOG_TRANSPORT_REQUEST_LINES, False)
+
+
+def get_refuse_search_result_fetch_enabled() -> bool:
+    """Whether page-fetch tools refuse search-engine result-page URLs.
+
+    On, ``fetch_web_content`` and ``download_web_asset`` return an error for
+    such URLs without making a request and tell the model to use
+    ``web_search``. The switch exists only to roll the refusal back.
+
+    Priority:
+        1. XAGENT_REFUSE_SEARCH_RESULT_FETCH environment variable
+        2. True
+    """
+
+    return _get_strict_bool_env(REFUSE_SEARCH_RESULT_FETCH, True)
 
 
 def get_shutdown_handoff_enabled() -> bool:
@@ -1135,6 +1238,18 @@ def get_xrouter_excluded_models() -> tuple[str, ...]:
     )
 
 
+def get_xrouter_call_history_enabled() -> bool:
+    """Return whether Auto routing decisions are written to the call history.
+
+    The history stores each routing prompt (the user's text) with the candidate
+    models and the selection. On by default. Unset means on; any set value other
+    than ``1``, ``true``, ``yes`` or ``on`` (case-insensitive, surrounding
+    whitespace ignored) means off, including an empty value. Read when a process
+    first builds the routing service, so a change applies to new processes.
+    """
+    return _get_bool_env(XROUTER_CALL_HISTORY_ENABLED, True)
+
+
 def get_form_answer_continuation_enabled() -> bool:
     """Return whether the form-answer continuation text may be applied.
 
@@ -1227,6 +1342,201 @@ def get_mcp_oauth_proxy_url() -> str | None:
     return value
 
 
+def _oauth_callback_base_origin(env_name: str) -> str | None:
+    """Read one trusted callback origin, defaulting to off.
+
+    The value must be an https origin, or an http loopback origin for local
+    development. A path cannot work because callers preserve each callback's
+    own path and the browser's state cookie is scoped to that path.
+    """
+    value = _reject_url_userinfo(
+        env_name,
+        _normalized_http_env_url(env_name),
+    )
+    if value is None:
+        return None
+    parts = urlsplit(value)
+    loopback = (parts.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+    if (
+        parts.path
+        or "?" in value
+        or "#" in value
+        or not (parts.scheme == "https" or (parts.scheme == "http" and loopback))
+    ):
+        raise ValueError(
+            f"Invalid {env_name} value: {value!r}. "
+            "Expected an https origin (or an http loopback origin) without a path."
+        )
+    return value
+
+
+def get_connector_oauth_callback_base_url() -> str | None:
+    """Return the trusted public origin for this app's connector callbacks.
+
+    Priority:
+        1. XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL environment variable
+        2. None: every callback keeps the origin it is configured with
+
+    This is the default-off production switch for the first-party callback
+    paths this app serves: the builtin ``/api/auth/{provider}/callback``
+    routes, the shared Composio return, and remote MCP OAuth's
+    ``/api/mcp/oauth/callback``. It changes only the origin of a standard
+    callback. A callback on another path, or one carrying credentials, query
+    or fragment, is a custom external return and is left untouched.
+
+    Raises ``ValueError`` for a value that is not an https origin (or an http
+    loopback origin for local development): a path, query, fragment or
+    credentials are rejected.
+    """
+    return _oauth_callback_base_origin(CONNECTOR_OAUTH_CALLBACK_BASE_URL)
+
+
+def _oauth_callback_destination_origin(base: str) -> str:
+    """Canonical destination origin, keeping an accepted bracketed IPv6 base.
+
+    ``normalize_public_origin`` accepts only DNS and IPv4 hosts, while
+    ``_oauth_callback_base_origin`` also accepts a bracketed IPv6 literal. Keep
+    that configured spelling, which is what dynamic registration advertises;
+    ``urlsplit`` validates the literal and reading ``port`` enforces its range.
+    """
+    parts = urlsplit(base)
+    if ":" in (parts.hostname or "") and re.fullmatch(
+        r"\[[^\]]+\](?::[0-9]+)?", parts.netloc
+    ):
+        parts.port  # An out-of-range port is a ValueError.
+        return base
+    return normalize_public_origin(base)
+
+
+def _connector_oauth_callback_owned_origins() -> set[str]:
+    """Exact origins this deployment configures for its own callbacks.
+
+    Public entries count only when explicitly configured. The unconfigured
+    fallback can be the default development localhost, which must not make a
+    local callback eligible to move to a production origin. The public API and
+    app origins are already empty unless explicitly set.
+
+    A configured base that strict public-origin matching cannot represent is
+    skipped, not fatal: an internal frontend such as ``http://xagent_web:3000``
+    or a bracketed IPv6 frontend is no source of its own, but it must not stop
+    an eligible public API origin from being recognized.
+    """
+    origins: set[str] = set()
+    if public_entries_configured():
+        origins.update(entry.origin for entry in get_public_entries())
+    for value in (get_public_api_base_url(), get_app_base_url()):
+        if not value:
+            continue
+        parts = urlsplit(value)
+        try:
+            origin = normalize_public_origin(f"{parts.scheme}://{parts.netloc}")
+        except ValueError:
+            continue
+        origins.add(origin)
+    return origins
+
+
+def get_connector_oauth_callback_uri(current_uri: str, *, callback_path: str) -> str:
+    """Move one of this app's standard callbacks onto the configured origin.
+
+    ``current_uri`` is the URI already configured in the database or resolved
+    from the environment. When ``XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL``
+    is unset, it is returned unchanged. When it is set, only a standard
+    callback -- exactly ``callback_path``, without credentials, query or
+    fragment, on an origin this deployment configures (a trusted public entry,
+    the public API, or the explicitly configured app origin) -- moves to that
+    origin. Any other URI belongs to a custom or external return and is
+    returned byte-for-byte unchanged, so its existing registration keeps
+    working.
+
+    ``XAGENT_MCP_OAUTH_CALLBACK_BASE_URL`` remains the separate
+    dynamic-registration setting and does not select a source or destination
+    here.
+
+    Callers that exchange an authorization code must use the URI returned at
+    that flow's start, not re-resolve it from mutable configuration.
+    """
+    base = get_connector_oauth_callback_base_url()
+    if base is None:
+        return current_uri
+    try:
+        current = urlsplit(current_uri)
+    except ValueError:
+        return current_uri
+    if (
+        current.scheme not in {"http", "https"}
+        or not current.netloc
+        or current.path != callback_path
+        or current.query
+        or current.fragment
+        or "?" in current_uri
+        or "#" in current_uri
+        or "@" in current.netloc
+    ):
+        return current_uri
+    try:
+        source_origin = normalize_public_origin(f"{current.scheme}://{current.netloc}")
+        destination_origin = _oauth_callback_destination_origin(base)
+    except ValueError:
+        return current_uri
+    if source_origin not in _connector_oauth_callback_owned_origins():
+        return current_uri
+    if source_origin == destination_origin:
+        return current_uri
+    return f"{destination_origin}{callback_path}"
+
+
+def get_mcp_oauth_callback_base_url() -> str | None:
+    """Return the origin advertised in MCP OAuth Dynamic Client Registration.
+
+    Priority:
+        1. XAGENT_MCP_OAUTH_CALLBACK_BASE_URL environment variable
+        2. None: the callback is advertised on the deployment's own site
+           (XAGENT_PUBLIC_API_BASE_URL, else XAGENT_APP_BASE_URL)
+
+    Some authorization servers name a client by its redirect host on their
+    consent page. This value changes only the ``redirect_uri`` that dynamic
+    registration advertises; the browser's state cookie stays on the
+    deployment's own site. The ingress for this origin must answer
+    ``GET /api/mcp/oauth/callback`` with a redirect to the same path and query
+    on that site. Clients with a pre-registered ``client_id`` keep the
+    deployment's own callback, which is what their registration holds. After
+    it changes, servers register again on their next connect, and existing
+    grants keep refreshing with their own client rows.
+
+    ``XAGENT_CONNECTOR_OAUTH_CALLBACK_BASE_URL`` takes precedence for both
+    pre-registered and dynamic MCP clients when it is set. This older setting
+    keeps its dynamic-registration-only behavior when that variable is unset.
+
+    Raises ``ValueError`` for a value that is not an https origin (or an http
+    loopback origin, which dynamic registration also allows): a path, query,
+    fragment or credentials are rejected. A path cannot work, because the state
+    cookie is scoped to ``/api/mcp``.
+    """
+    return _oauth_callback_base_origin(MCP_OAUTH_CALLBACK_BASE_URL)
+
+
+def get_mcp_oauth_client_name() -> str:
+    """Return the ``client_name`` sent in MCP OAuth dynamic client registration.
+
+    Some authorization servers show it on their consent page. After it changes,
+    servers registered under an older name register again on their next connect,
+    and the old client rows stay for their existing grants to refresh with.
+    """
+    value = os.getenv(MCP_OAUTH_CLIENT_NAME)
+    if value is None:
+        return DEFAULT_MCP_OAUTH_CLIENT_NAME
+    value = value.strip()
+    if not value:
+        return DEFAULT_MCP_OAUTH_CLIENT_NAME
+    if len(value) > 255:
+        raise ValueError(
+            f"Invalid {MCP_OAUTH_CLIENT_NAME} value: {value!r}. "
+            "Expected at most 255 characters."
+        )
+    return value
+
+
 def _redis_url_with_database(url: str, database: int) -> str:
     """Return a Redis URL pointing at a different logical database."""
     parts = urlsplit(url)
@@ -1255,6 +1565,54 @@ def get_shared_task_execution_enabled() -> bool:
     if configured is not None and configured.strip():
         return _get_bool_env(SHARED_TASK_EXECUTION_ENABLED, False)
     return get_worker_count() is not None or get_task_execution_role() != "combined"
+
+
+def _positive_seconds_env(name: str, default: float) -> float:
+    """A strictly positive, finite number of seconds; a bad value fails closed."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number of seconds, got {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be positive and finite, got {raw!r}")
+    return value
+
+
+def get_standby_step_timeout_seconds() -> float:
+    """Upper bound for one activation step (``XAGENT_STANDBY_STEP_TIMEOUT_SECONDS``).
+
+    Default 60 s: under the host's 90 s activation budget, so a stuck step
+    fails with its name instead of leaving the host waiting in silence.
+    """
+    return _positive_seconds_env(STANDBY_STEP_TIMEOUT_SECONDS, 60.0)
+
+
+def get_sandbox_startup_cleanup_timeout_seconds() -> float:
+    """Budget after which the startup quiesce issues no further stops.
+
+    Never cancels a stop already issued; see ``bounded_quiesce``. Containers
+    deferred by it are stopped in the background after activation.
+    """
+    return _positive_seconds_env(SANDBOX_STARTUP_CLEANUP_TIMEOUT_SECONDS, 20.0)
+
+
+def get_task_event_bridge_start_timeout_seconds() -> float:
+    """How long the task event bridge may retry Redis before start fails."""
+    return _positive_seconds_env(TASK_EVENT_BRIDGE_START_TIMEOUT_SECONDS, 30.0)
+
+
+def validate_activation_timeouts() -> None:
+    """Fail at boot on a malformed activation timeout.
+
+    The three getters are strict and otherwise read only at activation time, by
+    which point the host may already have retired the serving generation.
+    """
+    get_standby_step_timeout_seconds()
+    get_sandbox_startup_cleanup_timeout_seconds()
+    get_task_event_bridge_start_timeout_seconds()
 
 
 def get_standby_enabled() -> bool:
@@ -1868,6 +2226,16 @@ def get_background_job_sweep_interval_seconds() -> int:
     )
 
 
+def get_kb_migration_defer_delay_seconds() -> int:
+    """Return how long an ingest job waits before retrying a frozen collection."""
+    return _get_positive_int_env(KB_MIGRATION_DEFER_DELAY_SECONDS, 15)
+
+
+def get_kb_migration_defer_budget_seconds() -> int:
+    """Return the longest an ingest job defers for a collection migration."""
+    return _get_positive_int_env(KB_MIGRATION_DEFER_BUDGET_SECONDS, 10 * 60)
+
+
 def get_kb_milvus_cleanup_interval_seconds() -> int:
     """Return how often the leftover Milvus rows of a Milvus deployment are purged."""
     return _get_positive_int_env(
@@ -1938,6 +2306,33 @@ def get_composio_reconcile_interval_seconds() -> int | None:
             value,
         )
         return None
+    return parsed
+
+
+def get_composio_missing_account_interval_seconds() -> int:
+    """How often grants whose Composio account is gone are cleared.
+
+    On by default: the pass only reads the grants this database stores and
+    clears their local tokens, deleting nothing in Composio, so unlike
+    the orphan cleanup it needs no operator opt-in. "0" turns it off; any
+    other value that is not an integer of at least 300 falls back to 3600.
+    """
+    value = (os.getenv(COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS) or "").strip()
+    if not value:
+        return 3600
+    if value == "0":
+        return 0
+    try:
+        parsed = int(value)
+    except ValueError:
+        parsed = 0
+    if parsed < 300:
+        logger.warning(
+            "Invalid %s=%r; using 3600",
+            COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS,
+            value,
+        )
+        return 3600
     return parsed
 
 
@@ -2317,6 +2712,167 @@ def get_widget_run_ip_quota() -> str:
     (example.env carries the same caveat for all per-IP buckets.)
     """
     return _get_rate_limit(WIDGET_RUN_IP_QUOTA, "120/hour")
+
+
+def _get_optional_setting(env_var: str) -> str | None:
+    return (os.getenv(env_var) or "").strip() or None
+
+
+def get_widget_voice_asr_model() -> str | None:
+    """The ``model_id`` of the live transcription model widget voice uses.
+
+    A deployment setting, never the owner's own model choice. Unset means
+    widget voice is not configured on this deployment.
+    """
+    return _get_optional_setting(WIDGET_VOICE_ASR_MODEL)
+
+
+def get_widget_voice_tts_model() -> str | None:
+    """The ``model_id`` of the synthesis model widget voice uses.
+
+    A deployment setting, never the owner's own model choice. Unset means
+    widget voice is not configured on this deployment.
+    """
+    return _get_optional_setting(WIDGET_VOICE_TTS_MODEL)
+
+
+def get_widget_voice_tts_voice() -> str | None:
+    """Optional voice for widget voice synthesis; unset uses the model's own."""
+    return _get_optional_setting(WIDGET_VOICE_TTS_VOICE)
+
+
+def get_widget_voice_tts_rate_limit() -> str:
+    """Per-widget-entity limit on widget guest speech synthesis requests.
+
+    The loose backstop across all callers of one widget. A reply is
+    synthesized sentence by sentence, so one spoken reply is several requests.
+    """
+    return _get_rate_limit(WIDGET_VOICE_TTS_RATE_LIMIT, "600/minute")
+
+
+def get_widget_voice_tts_ip_rate_limit() -> str:
+    """Per-caller-IP limit on widget guest speech synthesis requests.
+
+    The tight bucket: six spoken replies of twenty sentences each in one
+    minute is 120 requests from one caller.
+    """
+    return _get_rate_limit(WIDGET_VOICE_TTS_IP_RATE_LIMIT, "120/minute")
+
+
+WIDGET_VOICE_TTS_MAX_TEXT_CHARS_DEFAULT = 1000
+# The text bound of TTSStreamRequest; a larger setting could never be sent.
+WIDGET_VOICE_TTS_MAX_TEXT_CHARS_CEILING = 5000
+
+_AmountT = TypeVar("_AmountT", bound="int | None")
+
+
+def _get_widget_voice_amount(
+    env_var: str, default: _AmountT, *, ceiling: int | None = None
+) -> int | _AmountT:
+    """A widget voice amount setting.
+
+    Unset or blank is ``default`` (``None`` means no limit); ``0`` is a real
+    limit; a negative, non-integer, or above-``ceiling`` value is ``default``,
+    with a warning.
+    """
+    raw = (os.getenv(env_var) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0 or (ceiling is not None and value > ceiling):
+        logger.warning(
+            "Invalid %s=%r; falling back to %s",
+            env_var,
+            raw,
+            "no limit" if default is None else default,
+        )
+        return default
+    return value
+
+
+def get_widget_voice_tts_visitor_daily_chars() -> int | None:
+    """Daily synthesis character budget for one widget visitor (the widget
+    entity plus the caller IP); ``None`` means no limit."""
+    return _get_widget_voice_amount(WIDGET_VOICE_TTS_VISITOR_DAILY_CHARS, None)
+
+
+def get_widget_voice_tts_entity_daily_chars() -> int | None:
+    """Daily synthesis character budget for one widget agent or workforce;
+    ``None`` means no limit."""
+    return _get_widget_voice_amount(WIDGET_VOICE_TTS_ENTITY_DAILY_CHARS, None)
+
+
+def get_widget_voice_tts_site_daily_chars() -> int:
+    """Daily synthesis character budget for all widget voice on this site."""
+    return _get_widget_voice_amount(WIDGET_VOICE_TTS_SITE_DAILY_CHARS, 1_000_000)
+
+
+def get_widget_voice_tts_max_text_chars() -> int:
+    """Longest text one widget voice synthesis request may carry."""
+    return _get_widget_voice_amount(
+        WIDGET_VOICE_TTS_MAX_TEXT_CHARS,
+        WIDGET_VOICE_TTS_MAX_TEXT_CHARS_DEFAULT,
+        ceiling=WIDGET_VOICE_TTS_MAX_TEXT_CHARS_CEILING,
+    )
+
+
+def get_widget_voice_connect_ip_rate_limit() -> str:
+    """Per-caller-IP limit on widget voice transcription connection attempts.
+
+    Checked before the handshake is accepted, when no credential has been
+    read, so it is keyed per IP only.
+    """
+    return _get_rate_limit(WIDGET_VOICE_CONNECT_IP_RATE_LIMIT, "120/minute")
+
+
+def get_widget_voice_connect_rate_limit() -> str:
+    """Per-widget-entity limit on widget voice transcription connections,
+    checked once the guest credential is verified."""
+    return _get_rate_limit(WIDGET_VOICE_CONNECT_RATE_LIMIT, "120/minute")
+
+
+def get_widget_voice_asr_visitor_daily_seconds() -> int | None:
+    """Daily transcription budget, in seconds, for one widget visitor (widget
+    entity plus caller IP); ``None`` means no limit."""
+    return _get_widget_voice_amount(WIDGET_VOICE_ASR_VISITOR_DAILY_SECONDS, None)
+
+
+def get_widget_voice_asr_entity_daily_seconds() -> int | None:
+    """Daily transcription budget, in seconds, for one widget agent or
+    workforce; ``None`` means no limit."""
+    return _get_widget_voice_amount(WIDGET_VOICE_ASR_ENTITY_DAILY_SECONDS, None)
+
+
+def get_widget_voice_asr_site_daily_seconds() -> int:
+    """Daily transcription budget, in seconds, for all widget voice on this
+    site."""
+    return _get_widget_voice_amount(WIDGET_VOICE_ASR_SITE_DAILY_SECONDS, 86_400)
+
+
+def get_widget_voice_max_sessions() -> int:
+    """Cap on live widget voice transcription sessions in this process.
+
+    Counts guest sessions only; signed-in speech is never counted. Unset or
+    blank, ``0``, and an invalid value (with a warning) all mean no cap.
+    """
+    return _get_widget_voice_amount(WIDGET_VOICE_MAX_SESSIONS, 0)
+
+
+def get_widget_voice_max_sessions_per_entity() -> int:
+    """Cap on live widget voice transcription sessions per widget agent or
+    workforce in this process. Unset or blank, ``0``, and an invalid value
+    (with a warning) all mean no cap."""
+    return _get_widget_voice_amount(WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY, 0)
+
+
+def get_widget_voice_max_sessions_per_visitor() -> int:
+    """Cap on live widget voice transcription sessions per visitor of one
+    widget agent or workforce in this process. Unset or blank, ``0``, and an
+    invalid value (with a warning) all mean no cap."""
+    return _get_widget_voice_amount(WIDGET_VOICE_MAX_SESSIONS_PER_VISITOR, 0)
 
 
 def get_share_run_quota() -> str:
@@ -3019,6 +3575,16 @@ def get_html_preview_origin() -> str:
     return os.getenv(HTML_PREVIEW_ORIGIN, "").strip()
 
 
+def get_csp_extra_frame_src() -> str:
+    """Extra frame-src origins for the packaged SPA CSP, read at runtime.
+
+    A standalone Next build reads the same variable at build time instead. The
+    raw value is returned because the validator splits on ASCII whitespace only,
+    matching the Next builder.
+    """
+    return os.getenv(CSP_EXTRA_FRAME_SRC, "")
+
+
 def get_frontend_dist_dir() -> Path:
     """Get the directory holding the built frontend static export.
 
@@ -3206,7 +3772,7 @@ def get_file_materialize_dir() -> Path:
     """Get the local directory used for temporary durable-file materialization."""
     env_value = os.getenv(FILE_MATERIALIZE_DIR)
     if env_value:
-        return Path(env_value)
+        return Path(env_value).expanduser()
 
     return Path(tempfile.gettempdir()) / "xagent-materialized"
 
@@ -3942,6 +4508,25 @@ def get_mcp_tool_init_timeout_seconds() -> int:
     return _get_positive_int_env(MCP_TOOL_INIT_TIMEOUT_SECONDS, 60, minimum=0)
 
 
+def get_mcp_tool_discovery_cache_seconds() -> int:
+    """Get how long a stdio MCP server's tool listing is reused across builds.
+
+    An agent build learns a stdio server's tools by spawning it and running
+    ``initialize`` + ``tools/list``. A later build that launches the server
+    the same way (same command, args, working directory, encoding and env,
+    credentials included) reuses that listing for this long instead of
+    spawning it again.
+
+    Priority:
+        1. XAGENT_MCP_TOOL_DISCOVERY_CACHE_SECONDS environment variable
+        2. 600
+
+    Returns:
+        Seconds a listing stays reusable; 0 disables the cache.
+    """
+    return _get_positive_int_env(MCP_TOOL_DISCOVERY_CACHE_SECONDS, 600, minimum=0)
+
+
 def get_connector_probe_users() -> frozenset[str]:
     """Get the accounts allowed to run a connector's read-only probe.
 
@@ -4550,6 +5135,36 @@ def get_tool_max_output_length() -> int:
     return 50 * 1024
 
 
+def get_xinference_saas_video_async_enabled() -> bool:
+    """Whether the ``xinference-saas`` video provider uses the async job API.
+
+    Off by default: the provider keeps the single blocking
+    ``POST /v1/video/generations``. Set ``XAGENT_XINFERENCE_SAAS_VIDEO_ASYNC=true``
+    to submit ``POST /v1/videos`` jobs and poll them instead, once the server
+    exposes that API. Read on every call, so flipping it needs no restart.
+    """
+    return _get_strict_bool_env(XINFERENCE_SAAS_VIDEO_ASYNC, False)
+
+
+def get_fetch_web_content_budget_enabled() -> bool:
+    """Whether ``fetch_web_content`` trims page boilerplate and caps its output.
+
+    On by default. Set ``XAGENT_FETCH_WEB_CONTENT_BUDGET=false`` to return the
+    full extracted page again (rollback switch).
+    """
+    return _get_strict_bool_env(FETCH_WEB_CONTENT_BUDGET, True)
+
+
+def get_fetch_web_content_max_chars() -> int:
+    """Default character budget for one ``fetch_web_content`` result.
+
+    About 3k tokens. The model can ask for more per call with ``max_chars``.
+    """
+    return _get_positive_int_env(
+        FETCH_WEB_CONTENT_MAX_CHARS, DEFAULT_FETCH_WEB_CONTENT_MAX_CHARS, minimum=1_000
+    )
+
+
 def get_web_search_provider() -> str:
     """Get the preferred web search provider.
 
@@ -4557,18 +5172,60 @@ def get_web_search_provider() -> str:
         1. XAGENT_WEB_SEARCH_PROVIDER environment variable
         2. "auto"
 
-    Valid values are: auto, google, tavily, exa, zhipu.
+    Valid values are: auto, google, tavily, exa, zhipu, brave.
+
+    An unset or empty value means "auto". An unrecognised value fails closed:
+    ``WEB_SEARCH_PROVIDER_INVALID`` is returned and no search tool is
+    registered, so a deployment that pins a provider (for example for data
+    retention reasons) never silently searches through another one.
     """
-    provider = (os.getenv(WEB_SEARCH_PROVIDER) or "auto").strip().lower()
+    provider = (os.getenv(WEB_SEARCH_PROVIDER) or "").strip().lower()
+    if not provider:
+        return "auto"
     if provider in WEB_SEARCH_PROVIDERS:
         return provider
 
-    logger.warning(
-        "Invalid %s value: %r. Falling back to 'auto'.",
+    logger.error(
+        "Unrecognised %s value; web search is disabled. Valid values: %s.",
         WEB_SEARCH_PROVIDER,
-        provider,
+        ", ".join(sorted(WEB_SEARCH_PROVIDERS)),
     )
-    return "auto"
+    return WEB_SEARCH_PROVIDER_INVALID
+
+
+def get_brave_search_endpoint() -> str:
+    """Get the Brave Search endpoint: "web" (default) or "llm_context"."""
+    endpoint = (os.getenv(BRAVE_SEARCH_ENDPOINT) or "").strip().lower()
+    if not endpoint:
+        return "web"
+    if endpoint in BRAVE_SEARCH_ENDPOINTS:
+        return endpoint
+    logger.warning(
+        "Invalid %s value. Falling back to 'web'. Valid values: %s.",
+        BRAVE_SEARCH_ENDPOINT,
+        ", ".join(sorted(BRAVE_SEARCH_ENDPOINTS)),
+    )
+    return "web"
+
+
+def get_brave_search_country() -> str | None:
+    """Get the optional Brave Search country, as a lower-case two-letter code.
+
+    Unset or empty means the parameter is not sent (Brave then defaults to
+    ``US``). A value that is not exactly two ASCII letters is ignored with one
+    warning that does not echo the value.
+    """
+    raw = (os.getenv(BRAVE_SEARCH_COUNTRY) or "").strip()
+    if not raw:
+        return None
+    if len(raw) == 2 and raw.isascii() and raw.isalpha():
+        return raw.lower()
+    logger.warning(
+        "Ignoring invalid %s value (expected two ASCII letters, got %d characters).",
+        BRAVE_SEARCH_COUNTRY,
+        len(raw),
+    )
+    return None
 
 
 def get_web_crawl_tls_impersonate() -> str | None:
@@ -5019,6 +5676,7 @@ PRIMARY_PUBLIC_SITE_URL = "XAGENT_PRIMARY_PUBLIC_SITE_URL"
 DUAL_ENTRY_OAUTH_ENABLED = "XAGENT_DUAL_ENTRY_OAUTH_ENABLED"
 OAUTH_AUTHORIZATION_ENTRY_BASE_URL = "XAGENT_OAUTH_AUTHORIZATION_ENTRY_BASE_URL"
 OAUTH_CALLBACK_ORIGIN_MAP = "XAGENT_OAUTH_CALLBACK_ORIGIN_MAP"
+OAUTH_ALIAS_ENTRY_ENABLED = "XAGENT_OAUTH_ALIAS_ENTRY_ENABLED"
 
 
 def normalize_public_origin(value: str) -> str:
@@ -5149,6 +5807,20 @@ def get_primary_public_site_url() -> str | None:
 
 def get_dual_entry_oauth_enabled() -> bool:
     return _get_bool_env(DUAL_ENTRY_OAUTH_ENABLED, False)
+
+
+def get_oauth_alias_entry_enabled() -> bool:
+    """Whether a regional builtin OAuth flow may start on a non-default entry.
+
+    Priority:
+        1. ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` environment variable
+        2. ``False``
+
+    When enabled, a flow whose provider callback is registered on another
+    trusted public entry runs its launch hop, state cookie, callback and
+    completion page on that entry instead of the default authorization entry.
+    """
+    return _get_bool_env(OAUTH_ALIAS_ENTRY_ENABLED, False)
 
 
 def get_oauth_authorization_entry_origin() -> str:

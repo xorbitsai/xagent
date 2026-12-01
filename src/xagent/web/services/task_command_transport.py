@@ -55,7 +55,7 @@ from .db_runtime import (
     propagate_deferred_cancellation,
     run_db_io_cancellation_safe,
 )
-from .release_hold import release_hold
+from .release_hold import release_hold, wait_until
 from .task_admission_execution import (
     AdmissionWaiting,
     admission_execution,
@@ -327,15 +327,46 @@ def _canonical_payload(payload: dict[str, Any]) -> str:
 # ``reserved=True`` is the sweeper's door into the namespace; it has no
 # production caller until the sweeper lands, and tests exercise it.
 AUTO_RESUME_COMMAND_PREFIX = "auto-resume:"
+# Command ids of live input commands (a user message offered to a run that is
+# already executing). The id builder lives with the executor; the prefix is
+# reserved here so no other ingress can stage one.
+LIVE_INPUT_COMMAND_PREFIX = "live:"
+# Command ids of a planned release's hand-over pauses (``release_handover``).
+# Reserved like the auto-resume namespace, but staged with ``handover=True``,
+# not ``reserved``: they are ordinary pause commands, not background ones.
+HANDOVER_COMMAND_PREFIX = "release-handover:"
+
+# What a PAUSE that found nothing to pause records as its error: the run was
+# already paused, or is not running. The pause handlers set these together with
+# ``_durable_pause_not_applicable``; readers of the command history match them.
+PAUSE_ALREADY_PAUSED_ERROR = "Task is already paused"
+PAUSE_NO_LIVE_EXECUTION_ERROR = "No live execution found to pause"
+PAUSE_NOT_APPLICABLE_ERRORS = (
+    PAUSE_ALREADY_PAUSED_ERROR,
+    PAUSE_NO_LIVE_EXECUTION_ERROR,
+)
 
 
-def _normalize_command_id(command_id: str, *, reserved: bool = False) -> str:
+def command_id_has_prefix(column: Any, prefix: str) -> Any:
+    """``column`` starts with ``prefix``, exactly and case-sensitively.
+
+    ``startswith`` compiles to ``LIKE``, which ignores ASCII case on SQLite,
+    so a person's ``RELEASE-HANDOVER:...`` would pass for a reserved id.
+    """
+
+    return func.substr(column, 1, len(prefix)) == prefix
+
+
+def _normalize_command_id(
+    command_id: str, *, reserved: bool = False, reserved_live: bool = False
+) -> str:
     """Strip and validate a caller-supplied command_id.
 
     Shared by every normalization site in this module so the accepted format
     -- 1-64 URL-safe characters -- cannot drift between them. The
     ``auto-resume:`` namespace is refused unless ``reserved`` says the caller
-    is the auto-resume sweeper.
+    is the auto-resume sweeper, and the ``live:`` namespace is refused unless
+    ``reserved_live`` says the caller is staging a live input command.
     """
 
     normalized = command_id.strip()
@@ -345,6 +376,8 @@ def _normalize_command_id(command_id: str, *, reserved: bool = False) -> str:
         raise ValueError(
             f"command_id prefix {AUTO_RESUME_COMMAND_PREFIX!r} is reserved"
         )
+    if not reserved_live and normalized.startswith(LIVE_INPUT_COMMAND_PREFIX):
+        raise ValueError(f"command_id prefix {LIVE_INPUT_COMMAND_PREFIX!r} is reserved")
     return normalized
 
 
@@ -481,11 +514,16 @@ def stage_task_command(
     reply_origin: str | None = None,
     target_run_id: str | None = None,
     reserved: bool = False,
+    handover: bool = False,
+    reserved_live: bool = False,
 ) -> StagedTaskCommand:
     """Add an idempotent command row to the session without ending its transaction.
 
     ``reserved`` admits the auto-resume sweeper's command id namespace;
     every other caller leaves it False, so no ingress can stage one.
+    ``handover`` does the same for a release hand-over's pause ids
+    (``release_handover``), and ``reserved_live`` for the ids of live input
+    commands.
 
     Never calls ``db.commit()``, ``db.rollback()``, or the dispatcher notify --
     the caller owns the transaction boundary and decides what durability means
@@ -543,7 +581,11 @@ def stage_task_command(
        writer, including the dispatcher's claim, blocks for that whole span.
     """
 
-    normalized_id = _normalize_command_id(command_id, reserved=reserved)
+    normalized_id = _normalize_command_id(
+        command_id, reserved=reserved, reserved_live=reserved_live
+    )
+    if not handover and normalized_id.startswith(HANDOVER_COMMAND_PREFIX):
+        raise ValueError(f"command_id prefix {HANDOVER_COMMAND_PREFIX!r} is reserved")
     resolved_task_id = int(task_id)
 
     try:
@@ -762,7 +804,9 @@ def classify_task_command_conflict(
 
     Normalizes command_id the same way stage_task_command does -- strip plus
     full-format validation, not strip alone -- so a lookup here targets the
-    same row a duplicate-command race would have inserted.
+    same row a duplicate-command race would have inserted. It accepts only
+    ids that need no reserved namespace; a ``live:`` or ``auto-resume:`` id is
+    refused here as it is by ``enqueue_task_command``.
 
     Call only after the caller has rolled back the transaction the failed
     stage happened on -- this queries post-rollback state to tell apart a
@@ -835,8 +879,12 @@ def enqueue_task_command(
     payload: dict[str, Any],
     reply_host_id: str | None = None,
     reply_origin: str | None = None,
+    target_run_id: str | None = None,
 ) -> EnqueuedTaskCommand:
     """Commit an idempotent command and return only after it is durable.
+
+    ``target_run_id`` names the run the command is aimed at when it is not
+    the run the task row shows now, as for a turn whose START is queued.
 
     TaskCommandOwnerStateError from stage_task_command's owner pre-flush
     propagates uncaught -- it is deliberately not caught alongside
@@ -855,6 +903,7 @@ def enqueue_task_command(
             payload=payload,
             reply_host_id=reply_host_id,
             reply_origin=reply_origin,
+            target_run_id=target_run_id,
         )
         # Only a newly created row is worth committing, and the commit stays
         # inside this try so that a constraint failure surfacing there rather
@@ -946,7 +995,26 @@ _OPEN_COMMAND_AND_REPLY_PRESENCE = select(
 )
 
 
-def _command_routing_predicate(runner_id: str, now: datetime) -> Any:
+def _command_routing_predicate(
+    runner_id: str, now: datetime, db: Session | None = None
+) -> Any:
+    from .generation import current_generation, is_serving_cached
+
+    if release_hold.finishing or (
+        current_generation() is not None and not is_serving_cached(db=db)
+    ):
+        # Finishing or dormant generation: only commands of tasks whose lease
+        # this process holds, controls included. Never a task nobody or another
+        # process owns, and never one whose lease has lapsed. The serving
+        # generation recovers expired leases.
+        #
+        # Every kind of an owned task stays claimable, START, RESUME_INPUT and
+        # MESSAGE included (the closed-cap ``active_ids`` branch passes them):
+        # a run waiting for user input could never finish otherwise. A task
+        # that keeps receiving follow-ups is therefore not handed over while
+        # they keep coming; that overlap is bounded by the deadline of the
+        # host action that began finishing, not by this process.
+        return and_(Task.runner_id == runner_id, Task.lease_expires_at > now)
     if get_shared_task_execution_enabled():
         # An empty immutable target must not let another worker steal live
         # owner commands and spend the defer budget waiting for that owner.
@@ -1097,7 +1165,7 @@ def _claimable_query(
             _claim_availability_predicate(now),
             admission_eligible(),
             ~_unfinished_earlier_command(cap),
-            _command_routing_predicate(runner_id, now),
+            _command_routing_predicate(runner_id, now, db),
         )
     )
     if cap is not None and cap.batch_closed:
@@ -1224,7 +1292,7 @@ def claim_task_command(
     routable_task = exists(
         select(1).where(
             Task.id == TaskExecutionCommand.task_id,
-            _command_routing_predicate(resolved_runner_id, now),
+            _command_routing_predicate(resolved_runner_id, now, db),
         )
     )
     claimed = (
@@ -2806,6 +2874,22 @@ async def _dispatch_shared_task_command(
         )
 
     async def apply() -> bool:
+        # Finish-only mode can begin during the waits since the cap snapshot
+        # (``ensure`` can wait for an old owner, ``execute_command`` takes the
+        # task hop, the command lock and the admission release). The claim below
+        # still carries that stale cap, which would skip the closed-cap filter,
+        # and rebuilding the cap would not help: this attempt's own slot
+        # reservation makes the task look active. So at the last point before
+        # the claim, a command that would open an execution for a task none of
+        # this process's executions holds goes back to the serving generation.
+        # Returning here runs ``execute_command``'s idle check and the
+        # reservation's release below.
+        if (
+            release_hold.finishing
+            and kind.value in EXECUTION_OPENING_KINDS
+            and not background_task_manager.holds_execution(task_id)
+        ):
+            return False
         try:
             return await _dispatch_task_command(
                 executor, command_db_id=selected_id, cap=cap
@@ -3061,27 +3145,72 @@ async def dispatch_task_command_promptly(
     Fast commands usually finish during the short handoff window. Slow file or
     checkpoint work continues in its own task, allowing the socket receive loop
     to accept the next pause/message command instead of blocking behind it.
+
+    The chokepoint of the retire fence for the socket and internal producers
+    that enqueue a command and then kick it (socket handlers,
+    ``execute_existing_task``, task start, workforce pauses): once the host
+    fenced this process's writers (``app.retire_writers``) nothing is applied
+    here any more. The command row is already durable, so this only wakes the
+    dispatcher and the successor claims the row. HTTP producers that call
+    :func:`dispatch_one_task_command` directly (``api/a2a.py``) do not pass
+    through here and are not fenced; they are HTTP producers, which the retire
+    does not cover.
+
+    The dispatch task is registered for :func:`drain_prompt_dispatches` before
+    the inline wait, so a retire that starts during the wait still sees it.
     """
 
-    if not consumes_task_commands():
+    if release_hold.socket_writes_fenced or not consumes_task_commands():
         notify_task_command_dispatcher()
         return
 
     task = asyncio.get_running_loop().create_task(
         dispatch_one_task_command(executor, command_db_id=command_db_id)
     )
+    _prompt_dispatch_tasks.add(task)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
     except asyncio.TimeoutError:
-        _prompt_dispatch_tasks.add(task)
         task.add_done_callback(_consume_prompt_dispatch_result)
         return
+    except BaseException as exc:
+        # The dispatch itself failed (the caller sees that), or the caller was
+        # cancelled and the shielded dispatch keeps running detached.
+        if (
+            isinstance(exc, asyncio.CancelledError)
+            and task.cancelled()
+            and (current := asyncio.current_task()) is not None
+            and current.cancelling() == 0
+        ):
+            # The drain cancelled the dispatch, not the caller: the row is
+            # durable and the successor claims it, so the caller carries on.
+            _prompt_dispatch_tasks.discard(task)
+            return
+        if task.done():
+            _prompt_dispatch_tasks.discard(task)
+        else:
+            task.add_done_callback(_consume_prompt_dispatch_result)
+        raise
+    _prompt_dispatch_tasks.discard(task)
 
 
 def prompt_dispatch_count() -> int:
     """Detached prompt dispatches still running (``dispatch_task_command_promptly``)."""
 
     return sum(1 for task in _prompt_dispatch_tasks if not task.done())
+
+
+async def drain_prompt_dispatches(timeout: float) -> bool:
+    """Cancel the detached prompt dispatches and wait until they have finished.
+
+    ``stop_task_command_dispatcher`` does the same, but only when this process
+    runs a dispatcher task; the retire must not publish success while a
+    dispatch that started before the fence can still apply a command.
+    """
+
+    for task in list(_prompt_dispatch_tasks):
+        task.cancel()
+    return await wait_until(lambda: prompt_dispatch_count() == 0, timeout)
 
 
 def _consume_prompt_dispatch_result(task: asyncio.Task[bool]) -> None:

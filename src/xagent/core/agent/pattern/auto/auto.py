@@ -41,6 +41,7 @@ from ...runtime import (
     LLMCallInterrupted,
     PatternRuntime,
     prepare_llm_for_context,
+    resolve_compact_llm,
     resolved_llm_metadata,
 )
 from ..base import (
@@ -205,11 +206,25 @@ class _AutoChildRuntime:
         """
         return self.parent._dag_turn_id(context)
 
+    @property
+    def delivers_messages(self) -> bool:
+        return self.parent.delivers_messages
+
     async def should_interrupt(self) -> bool:
         return await self.parent.should_interrupt()
 
     async def finish_cache_session(self) -> None:
         await self.parent.finish_cache_session()
+
+    async def admit_live_user_messages(
+        self, context: Any, *, tools_settled: bool
+    ) -> int:
+        # Not reached: an auto run gets no mailbox, so nothing under it admits
+        # live input. Kept so this runtime offers every public coroutine of
+        # PatternRuntime, as patterns written against PatternRuntime expect.
+        return await self.parent.admit_live_user_messages(
+            context, tools_settled=tools_settled
+        )
 
     def clear_interrupt(self) -> None:
         self.parent.clear_interrupt()
@@ -245,6 +260,12 @@ class _AutoChildRuntime:
 
     async def fail_final_answer_stream(self, message_id: str, error: str) -> None:
         await self.parent.fail_final_answer_stream(message_id, error)
+
+    async def interrupt_final_answer_stream(self, message_id: str) -> None:
+        # Not reached: an auto run gets no mailbox, so no model request under
+        # it is given up for live input. Kept so this runtime offers every
+        # public coroutine of PatternRuntime.
+        await self.parent.interrupt_final_answer_stream(message_id)
 
     async def run_streaming_llm_call(
         self,
@@ -825,7 +846,11 @@ class AutoPattern(AgentPattern):
         compact_result = await runtime.compact_context_if_needed(
             context=context,
             # See ReActPattern for why the fallback lives at the call site.
-            llm=compact_llm if compact_llm is not None else route_llm,
+            llm=(
+                await resolve_compact_llm(llm=compact_llm, context=context)
+                if compact_llm is not None
+                else route_llm
+            ),
             metadata={"phase": "auto_decision"},
         )
         note_compaction_evidence_loss(context, compact_result)

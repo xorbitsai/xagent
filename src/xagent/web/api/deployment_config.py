@@ -17,8 +17,10 @@ from pydantic import BaseModel
 
 from ...config import (
     get_dual_entry_oauth_enabled,
+    get_oauth_alias_entry_enabled,
     get_oauth_authorization_entry_origin,
     get_primary_public_site_url,
+    get_public_entries,
 )
 
 router = APIRouter(prefix="/api", tags=["deployment"])
@@ -43,6 +45,20 @@ class DeploymentConfigResponse(BaseModel):
     oauth_authorization_origins: list[str] | None = None
 
 
+def _oauth_authorization_origins() -> list[str] | None:
+    """Origins a regional OAuth bootstrap URL may point at, default first."""
+    if not get_dual_entry_oauth_enabled():
+        return None
+    origins = [get_oauth_authorization_entry_origin()]
+    if get_oauth_alias_entry_enabled():
+        origins += [
+            entry.origin
+            for entry in get_public_entries()
+            if entry.origin not in origins
+        ]
+    return origins
+
+
 @router.get("/deployment-config", response_model=DeploymentConfigResponse)
 def get_deployment_config() -> DeploymentConfigResponse:
     """Return standalone deployment targets for the owner frontend."""
@@ -50,8 +66,6 @@ def get_deployment_config() -> DeploymentConfigResponse:
     return DeploymentConfigResponse(
         deployment_origin=None,
         app_origin=get_primary_public_site_url(),
-        oauth_authorization_origins=[get_oauth_authorization_entry_origin()]
-        if get_dual_entry_oauth_enabled()
-        else None,
+        oauth_authorization_origins=_oauth_authorization_origins(),
         region=None,
     )

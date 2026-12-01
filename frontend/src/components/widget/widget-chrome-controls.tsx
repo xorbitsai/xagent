@@ -1,9 +1,13 @@
 "use client"
 
 import React, { useCallback, useEffect, useRef, useState } from "react"
-import { History, Loader2, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, X } from "lucide-react"
+import { History, Loader2, Maximize2, MessageSquarePlus, Minimize2, Minus, MoreHorizontal, X } from "lucide-react"
 import { useI18n } from "@/contexts/i18n-context"
-import { listenForWidgetHostMessage, postToParentWidget } from "@/lib/widget-parent-message"
+import {
+  listenForWidgetExpandState,
+  listenForWidgetHostMessage,
+  postToParentWidget,
+} from "@/lib/widget-parent-message"
 
 // Exported so the standalone share-mode reset button (public-agent-chat-page.tsx)
 // can match this styling instead of drifting with its own duplicate string.
@@ -35,12 +39,15 @@ interface WidgetChromeControlsProps {
     label: string
     onClick: () => void
   }
-  // Expand/collapse state is owned here (uncontrolled) by default, which is
-  // fine as long as this component's own mount lifetime matches the panel's.
-  // Session mode's header can remount independently of the panel (its
-  // conversation content swaps to an error subtree on reconnect), which would
-  // silently reset this back to false under the panel's back; passing both
-  // props lets that caller lift the state to somewhere that doesn't unmount.
+  // Expand/collapse state is owned here (uncontrolled) by default. Session
+  // mode's header can remount independently of the panel (reconnect swaps its
+  // content to an error subtree); widget.js answers each remount's
+  // widget_chrome_ready with the current size, but until that reply lands, and
+  // with a widget.js older than that reply, a fresh mount would show the
+  // collapsed label on an expanded panel. Passing both props lets that caller
+  // keep the state somewhere that doesn't unmount. onExpandedChange is called
+  // for the visitor's own clicks and for every size widget.js reports
+  // (widget_expand_state, widget_expand_rejected).
   expanded?: boolean
   onExpandedChange?: (expanded: boolean) => void
 }
@@ -54,6 +61,10 @@ export function WidgetChromeControls({
   const { t } = useI18n()
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const [internalExpanded, setInternalExpanded] = useState(false)
+  // widget.js only hides the panel on widget_close, so the button reads as
+  // minimize. The one-time chat link page ends the session instead and says
+  // so with widget_close_ends_chat.
+  const [closeEndsChat, setCloseEndsChat] = useState(false)
   const isControlled = controlledExpanded !== undefined
   const isExpanded = isControlled ? controlledExpanded : internalExpanded
   const setIsExpanded = useCallback((next: boolean) => {
@@ -76,6 +87,19 @@ export function WidgetChromeControls({
   }, [])
 
   useEffect(() => {
+    // The host chooses whether to dismiss its panel. Let iframe controls
+    // consume the key before forwarding it from the end of the bubble phase.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return
+      // Safari can dispatch the IME's Escape after compositionend.
+      if (event.isComposing || event.keyCode === 229) return
+      postToParentWidget("widget_escape")
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [])
+
+  useEffect(() => {
     if (!isMenuOpen) return
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -89,7 +113,9 @@ export function WidgetChromeControls({
       }
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIsMenuOpen(false)
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return
+      event.preventDefault()
+      setIsMenuOpen(false)
     }
     // widget.js can hide this whole iframe from the host page's own FAB, a
     // click entirely outside this document that the two listeners above
@@ -118,8 +144,23 @@ export function WidgetChromeControls({
     // mobile guard rejects the widget_expand that caused it -- otherwise the
     // menu keeps reading "Collapse window" with nothing actually expanded,
     // and the next click (a no-op collapse from here) needs a second click
-    // after an eventual desktop-width resize to actually expand.
+    // after an eventual desktop-width resize to actually expand. Kept beside
+    // the widget_expand_state listener below: an older widget.js sends only
+    // this message, and widget.js's resize-to-mobile collapse still does.
     listenForWidgetHostMessage("widget_expand_rejected", () => setIsExpanded(false))
+  ), [setIsExpanded])
+
+  useEffect(() => (
+    listenForWidgetHostMessage("widget_close_ends_chat", () => setCloseEndsChat(true))
+  ), [])
+
+  useEffect(() => (
+    // widget.js reports the panel's actual size after every size request,
+    // including this menu's own widget_expand/widget_collapse and the host
+    // page's XagentWidget.open({ expanded }) / data-expanded, and in reply to
+    // widget_chrome_ready when this component mounts, so the menu follows the
+    // panel's actual size rather than its own guess.
+    listenForWidgetExpandState((expanded) => setIsExpanded(expanded))
   ), [setIsExpanded])
 
   const handleNewConversation = () => {
@@ -134,12 +175,13 @@ export function WidgetChromeControls({
 
   const handleToggleExpand = () => {
     setIsMenuOpen(false)
-    // Optimistic: widget.js owns the actual panel size and can't confirm
-    // back, but this is the same origin/deployment on both sides of the
-    // postMessage, not an untrusted round-trip -- nothing else can disagree
-    // with this state. The postMessage call is a side effect, so it belongs
-    // here in the click handler, not inside setIsExpanded's updater (React
-    // may invoke that updater more than once, e.g. under StrictMode).
+    // Optimistic so the menu responds immediately: widget.js owns the actual
+    // panel size and reports it back after every click (widget_expand_state,
+    // plus widget_expand_rejected when its mobile guard refuses an expand),
+    // which the two listeners above apply. The postMessage call is a side
+    // effect, so it belongs here in the click handler, not inside
+    // setIsExpanded's updater (React may invoke that updater more than once,
+    // e.g. under StrictMode).
     const next = !isExpanded
     setIsExpanded(next)
     postToParentWidget(next ? "widget_expand" : "widget_collapse")
@@ -220,11 +262,15 @@ export function WidgetChromeControls({
       <button
         type="button"
         onClick={handleClose}
-        title={t("widgetChat.close")}
-        aria-label={t("widgetChat.close")}
+        title={closeEndsChat ? t("widgetLink.close") : t("widgetChat.minimize")}
+        aria-label={closeEndsChat ? t("widgetLink.close") : t("widgetChat.minimize")}
         className={iconButtonClassName}
       >
-        <X className="w-4 h-4" />
+        {closeEndsChat ? (
+          <X className="w-4 h-4" data-icon="close" />
+        ) : (
+          <Minus className="w-4 h-4" data-icon="minimize" />
+        )}
       </button>
     </div>
   )

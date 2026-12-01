@@ -60,12 +60,13 @@ import copy
 import difflib
 import hashlib
 import inspect
-import itertools
 import json
 import logging
 import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, cast
 from uuid import uuid4
@@ -90,6 +91,7 @@ from ....tools.adapters.vibe.interaction_types import (
     OPTIONS_REQUIRED_GUIDANCE,
     SUGGESTED_VALUE_GUIDANCE,
     degrade_options_less_pickers,
+    is_live_widget,
     lacks_required_options,
 )
 from ....tools.adapters.vibe.mcp_approval_gate import (
@@ -97,6 +99,7 @@ from ....tools.adapters.vibe.mcp_approval_gate import (
     bind_tool_call_execution_context,
 )
 from ....tools.tool_result_spill import (
+    SPILL_READ_AVAILABLE_NOTE,
     SPILL_READ_TOOL_NAME,
     SPILL_RESERVED_RESULT_KEY,
     normalize_spilled_relative_path,
@@ -108,6 +111,7 @@ from ....tools.user_interaction import (
     tool_result_waits_for_user,
     user_interaction_resume_callable,
 )
+from ....utils.timezones import weekday_name
 from ...checkpoint import CheckpointPersistenceError, ExecutionEventPersistenceError
 from ...clarification import draft_from_waiting_request
 from ...context import ExecutionContext
@@ -115,9 +119,11 @@ from ...context.components import LoadedToolsComponent
 from ...context.enrichment import (
     IMAGE_EDIT_UNAVAILABLE_METADATA_KEY,
     enrich_context_with_memory,
+    is_stale_settle_message,
     latest_user_text,
     pending_user_response_lifecycle,
     pending_user_response_marker,
+    settled_interaction_id,
 )
 from ...context.execution import (
     note_compaction_evidence_loss,
@@ -125,10 +131,12 @@ from ...context.execution import (
     snapshot_container,
     tool_evidence_state,
 )
-from ...context.memory_tool import MEMORY_TOOLS_METADATA_KEY, build_memory_tools
+from ...context.memory_tool import build_memory_tools, mark_memory_tools
 from ...context.skill_tool import build_load_skill_tool
 from ...deferred_tools import (
     AVAILABLE_NAMES_SUFFIX,
+    BUILTIN_CATEGORY_MENTION_TERMS,
+    BUILTIN_DEFERRED_RULE,
     DEFAULT_PRELOAD_TOKEN_BUDGET,
     DEFERRED_RULE,
     LOAD_TOOLS_NAME,
@@ -136,11 +144,13 @@ from ...deferred_tools import (
     MAX_AUTO_LOAD_RETRIES,
     MAX_TOOLS_PER_LOAD,
     LoadToolsTool,
+    builtin_source_label,
     servers_mentioned,
     tool_names_mentioned,
 )
 from ...grounding import evidence_facts, grounding_rule
 from ...language import effective_output_language, final_answer_language_rule
+from ...live_input import LiveInputMailbox
 from ...prompt_composition import (
     BUILTIN_TOOL_ORIGIN,
     CALL_KIND_DECISION,
@@ -156,6 +166,12 @@ from ...result import (
     tool_result_succeeded,
     unwrap_final_answer_content,
 )
+from ...result_card import (
+    RESULT_CARD_TOOL_NAME,
+    ResultCardConnector,
+    RunDisplayContext,
+    bind_run_display_context,
+)
 from ...runtime import (
     DISCARDED_BUNDLED_FINAL_ANSWER_REASON,
     INTERRUPTED_DURING_LLM_STREAM_REASON,
@@ -166,12 +182,18 @@ from ...runtime import (
     UNAVAILABLE_TOOL_CALL_RESTORING_TOOLS_REASON,
     ExecutionInterrupted,
     LLMCallInterrupted,
+    LLMCallPreempted,
     PatternRuntime,
     ToolCallInterrupted,
     prepare_llm_for_context,
+    resolve_compact_llm,
     resolved_llm_metadata,
 )
-from ...tool_access import connector_tool_sources, tool_access_context
+from ...tool_access import (
+    TOOL_ACCESS_RULES,
+    connector_tool_sources,
+    tool_access_fact,
+)
 from ...trace import TraceAction, TraceCategory, TraceEventType, TraceScope
 from ..base import (
     AgentPattern,
@@ -186,6 +208,7 @@ from .duplicate_write_guard import (
     build_suppression_envelope,
     tool_requires_duplicate_write_guard,
 )
+from .tool_call_observation import observe_tool_call_batch, tool_call_parts
 from .truncation import (
     TRUNCATED_TOOL_ARGUMENTS,
     TRUNCATED_TOOL_ARGUMENTS_ERROR,
@@ -251,6 +274,53 @@ STRIP_LOG_MAX_TOOL_NAMES = 8
 STRIP_LOG_MAX_TOOL_NAME_CHARS = 64
 # One best-effort delivery turn after the work budget, never another work loop.
 ITERATION_LIMIT_DELIVERY_TIMEOUT_SECONDS = 30.0
+# Iterations added to the run's bound for each live user message applied to
+# it, so a message that arrives late still gets room to act on it. The
+# iterations added over a run never exceed max_iterations, so the iteration
+# cap of a run that keeps receiving messages is at most twice max_iterations.
+LIVE_INPUT_ITERATION_GRANT = 10
+# Times one iteration number may be repeated because a live user message
+# made its model request be skipped or cancelled. It bounds the re-issued
+# requests per iteration, so a misbehaving caller cannot hold an execution at
+# one iteration indefinitely; past it a message is admitted at the next safe
+# point, or handed back unapplied if that request gives the final answer.
+LIVE_INPUT_PREEMPT_LIMIT = 10
+
+
+class _IterationCounter:
+    """Iteration numbers for the tool loop, counting up from ``start``.
+
+    ``repeat`` makes the next number the same as the one last handed out, so
+    a model request that was cancelled or never sent does not use up an
+    iteration. It affects only the next number. ``repeats`` is how many times
+    the number last handed out has been repeated; it starts again at zero
+    whenever the count moves on to a new number.
+    """
+
+    def __init__(self, start: int) -> None:
+        self._next = start
+        self._last: int | None = None
+        self._repeat_last = False
+        self.repeats = 0
+
+    def __iter__(self) -> Iterator[int]:
+        return self
+
+    def __next__(self) -> int:
+        if self._repeat_last and self._last is not None:
+            self._repeat_last = False
+            return self._last
+        self._repeat_last = False
+        self.repeats = 0
+        self._last = self._next
+        self._next += 1
+        return self._last
+
+    def repeat(self) -> None:
+        self._repeat_last = True
+        self.repeats += 1
+
+
 # Stored-result reads a forced answer turn may make, counted over the whole
 # run: reads that ran (the budget) and paths that matched no stored result
 # (the reject cap) are counted apart so neither kind uses up the other.
@@ -332,6 +402,11 @@ class ToolCallRecord:
     # existed keep ``None``.
     tool_attempt_id: str | None = None
     assistant_message_id: str | None = None
+    # The connector (see ``ResultCardConnector``) whose tool this call ran,
+    # recorded when the call completed. Rows written before the fields
+    # existed, and calls of tools with no connector origin, keep ``None``.
+    source_server: str | None = None
+    source_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -351,6 +426,8 @@ class ToolCallRecord:
             "issued_at": self.issued_at,
             "tool_attempt_id": self.tool_attempt_id,
             "assistant_message_id": self.assistant_message_id,
+            "source_server": self.source_server,
+            "source_kind": self.source_kind,
         }
 
     @classmethod
@@ -390,6 +467,10 @@ class ToolCallRecord:
                 if data.get("assistant_message_id")
                 else None
             ),
+            source_server=(
+                str(data["source_server"]) if data.get("source_server") else None
+            ),
+            source_kind=str(data["source_kind"]) if data.get("source_kind") else None,
         )
 
 
@@ -682,6 +763,10 @@ def _is_answerable(interaction: Any) -> bool:
     embedded widget's default ``filesDisabled``: a ``file_upload`` renders
     nothing, and an ``action_cards`` whose options are all file actions
     renders no cards (``visibleOptions``, clarification-form.tsx).
+
+    A tool-authored live widget (``is_live_widget``) is deliberately *not*
+    answerable here: it is a control to act on, not a field to answer, and
+    ``_send_waiting_message`` handles it separately.
     """
 
     if not isinstance(interaction, dict):
@@ -775,6 +860,9 @@ def _unavailable_tool_call_names(
 class ReActPattern(AgentPattern):
     """Minimal ReAct loop for the execution runtime."""
 
+    def accepts_live_input(self) -> bool:
+        return not self.finalize_after_tool_result
+
     def __init__(
         self,
         llm: Any | None = None,
@@ -785,8 +873,10 @@ class ReActPattern(AgentPattern):
         # path is not a stored result, add iterations on top of this bound
         # (forced_answer_extra_iterations, at most FORCED_ANSWER_READ_BUDGET +
         # FORCED_ANSWER_READ_REJECT_CAP per run). Only forced answer turns may
-        # use them; every other turn stops at this value, which itself does
-        # not count them.
+        # use them; every other turn stops at the iteration cap (_iteration_cap),
+        # which is this value plus LIVE_INPUT_ITERATION_GRANT for each live
+        # user message applied during the run, with that addition never above
+        # this value, and which does not count the forced answer reads.
         max_iterations: int = 200,
         tool_choice: str | dict[str, Any] | None = "required",
         reasoning_mode: ReActReasoningMode | str = ReActReasoningMode.TOOL_CALLING,
@@ -802,14 +892,27 @@ class ReActPattern(AgentPattern):
         user_interaction_enabled: bool = True,
         defer_connector_schemas: bool = False,
         deferred_preload_token_budget: int = DEFAULT_PRELOAD_TOKEN_BUDGET,
+        defer_builtin_tool_categories: Iterable[str] = (),
     ) -> None:
         self.llm = llm
         # Host opt-in: connector tool schemas are withheld until the model
         # loads them (see ``deferred_tools``). Off keeps every schema sent.
         self.defer_connector_schemas = defer_connector_schemas
         self.deferred_preload_token_budget = max(0, int(deferred_preload_token_budget))
+        # Host opt-in: built-in tools of these categories (e.g. "image") are
+        # deferred the same way. Empty keeps every built-in schema sent.
+        self.defer_builtin_tool_categories: frozenset[str] = frozenset(
+            c.strip().casefold()
+            for c in (defer_builtin_tool_categories or ())
+            if isinstance(c, str) and c.strip()
+        )
+        # Whether this run has a stored-result reader tool (offered only
+        # after a result is stored). Fixed per run so the system text is too.
+        self._spill_reader_present = False
         self._deferred_tool_names: frozenset[str] = frozenset()
         self._deferred_order: tuple[str, ...] = ()
+        # Deferred built-in tools: category -> names in tool order.
+        self._deferred_builtin_categories: dict[str, tuple[str, ...]] = {}
         # Deferred tools the last provider refusal auto-loaded; the retry
         # instruction names them once and clears this.
         self._just_auto_loaded: list[str] = []
@@ -831,6 +934,7 @@ class ReActPattern(AgentPattern):
         )
         self.status = "idle"
         self.current_iteration = 0
+        self.live_input_iteration_grant = 0
         self.iteration_limit_delivery_attempted = False
         self.last_response: Any = None
         self.pending_tool_calls: list[dict[str, Any]] = []
@@ -838,6 +942,12 @@ class ReActPattern(AgentPattern):
         # One row per concrete invocation, keyed by ``_ledger_key``: the
         # invocation id, or the provider tool-call id for a legacy row.
         self.tool_ledger: dict[str, ToolCallRecord] = {}
+        # Connectors one of whose tools completed successfully in this run.
+        # A plan's steps each run their own ``ReActPattern``, so ``DAGPattern``
+        # hands every step the one set it keeps for the whole run; a pattern
+        # run alone owns its own. Filled when a call completes and rebuilt from
+        # the ledger by ``load_state``.
+        self.run_connectors: set[ResultCardConnector] = set()
         # Provider tool-call id -> ledger key of the row that id currently
         # resolves to. Maintained with exactly the dict operations the
         # pre-identity ledger (keyed by provider id) used, so its order and
@@ -849,7 +959,7 @@ class ReActPattern(AgentPattern):
         # FORCED_ANSWER_READ_REJECT_CAP forced-turn read dispositions.
         # _forced_answer_read_open says whether the current forced turn offers
         # read_tool_result; forced_answer_extra_iterations counts the
-        # iterations those dispositions added on top of max_iterations and is
+        # iterations those dispositions added on top of the iteration cap and is
         # never reset either.
         self.forced_answer_reads_used = 0
         self.forced_answer_reads_rejected = 0
@@ -1026,8 +1136,7 @@ class ReActPattern(AgentPattern):
                     context=context,
                 )
             )
-            if extra_tools and hasattr(context, "metadata"):
-                context.metadata[MEMORY_TOOLS_METADATA_KEY] = True
+            mark_memory_tools(context, extra_tools)
         skill_tool = await build_load_skill_tool(
             skill_manager=skill_manager,
             context=context,
@@ -1051,7 +1160,10 @@ class ReActPattern(AgentPattern):
         self.status = "thinking"
         tools = self._tools_with_deferral(tools, context)
         self._tool_decision_groups_by_name = self._tool_decision_groups_for_tools(tools)
-        self._connector_tool_sources = connector_tool_sources(tools)
+        self._connector_tool_sources = {
+            **connector_tool_sources(tools),
+            **self._deferred_builtin_sources(),
+        }
         # Read by get_system_context to contradict skill text naming edit_image.
         context.metadata[IMAGE_EDIT_UNAVAILABLE_METADATA_KEY] = (
             "generate_image" in self._tool_decision_groups_by_name
@@ -1079,6 +1191,13 @@ class ReActPattern(AgentPattern):
                 None,
             )
         )
+        self._spill_reader_present = spill_read_tool is not None
+        # Whether this loop takes user messages from the runtime mailbox at
+        # its safe point; decided once, on entry.
+        live_input_open = (
+            isinstance(getattr(runtime, "live_input", None), LiveInputMailbox)
+            and not self.finalize_after_tool_result
+        )
         spill_read_schema = (
             None
             if spill_read_tool is None
@@ -1086,10 +1205,13 @@ class ReActPattern(AgentPattern):
         )
 
         # The bound is re-read on every pass because a forced-turn read raises
-        # it for forced answer turns; every other turn, and every turn of a
-        # run that made no such read, stays within
-        # range(self.current_iteration, self.max_iterations).
-        for iteration in itertools.count(self.current_iteration):
+        # it for forced answer turns, and an applied live user message raises
+        # it by LIVE_INPUT_ITERATION_GRANT until the iterations added that way
+        # reach max_iterations; every other turn, and every
+        # turn of a run that made neither, stays within
+        # range(self.current_iteration, self._iteration_cap()).
+        counter = _IterationCounter(self.current_iteration)
+        for iteration in counter:
             if not self._within_iteration_bound(
                 iteration, runtime=runtime, context=context
             ):
@@ -1151,6 +1273,34 @@ class ReActPattern(AgentPattern):
             )
             if interrupted is not None:
                 return interrupted
+
+            # A forced answer turn ends the run: it takes no live message in
+            # and its model request is never given up for one, so messages
+            # still waiting are handed back with the run's result.
+            admit_live_input = live_input_open and not force_final_answer_now
+            # Past the repeat limit the request is neither skipped nor given
+            # up for a message; it is taken in at the next safe point.
+            may_preempt = (
+                admit_live_input and counter.repeats < LIVE_INPUT_PREEMPT_LIMIT
+            )
+            if admit_live_input:
+                # Pending tool calls were executed at the top of this iteration,
+                # so the batch is settled here.
+                applied = await runtime.admit_live_user_messages(
+                    context, tools_settled=not self.pending_tool_calls
+                )
+                if applied:
+                    self.live_input_iteration_grant = self._bounded_live_input_grant(
+                        self.live_input_iteration_grant
+                        + LIVE_INPUT_ITERATION_GRANT * applied
+                    )
+                    # Saved now: the checkpoint each message wrote was built
+                    # from the pattern state before this allowance, and the
+                    # next pattern checkpoint (before_llm) comes only after
+                    # routing and compaction.
+                    await runtime.checkpoint(
+                        "live_input_applied", context=context, pattern=self
+                    )
 
             route_messages = self._messages_for_llm(
                 context,
@@ -1217,7 +1367,11 @@ class ReActPattern(AgentPattern):
                     # model reuses this turn's routing decision instead of
                     # routing again on the compaction prompt, whose only user
                     # message is the whole transcript.
-                    llm=compact_llm if compact_llm is not None else call_llm,
+                    llm=(
+                        await resolve_compact_llm(llm=compact_llm, context=context)
+                        if compact_llm is not None
+                        else call_llm
+                    ),
                     metadata={"iteration": iteration},
                 )
                 note_compaction_evidence_loss(context, compact_result)
@@ -1247,7 +1401,21 @@ class ReActPattern(AgentPattern):
                     not supports_forced_tool_choice and not force_final_answer_now
                 ),
             )
+            # A message that arrived while the request was being prepared is
+            # taken in first: nothing is traced or sent for this attempt, and
+            # the retry keeps the same iteration number. A path that goes back
+            # to the top of the loop without sending a request always yields
+            # to the event loop once, so other executions and timeouts keep
+            # running however often it repeats.
+            if may_preempt and self._live_input_pending(runtime):
+                counter.repeat()
+                await asyncio.sleep(0)
+                continue
             await runtime.checkpoint("before_llm", context=context, pattern=self)
+            if may_preempt and self._live_input_pending(runtime):
+                counter.repeat()
+                await asyncio.sleep(0)
+                continue
             llm_metadata[PROMPT_COMPOSITION_KEY] = self._prompt_composition(
                 context,
                 messages,
@@ -1264,6 +1432,10 @@ class ReActPattern(AgentPattern):
             answer_streamer: ReActFinalAnswerStreamer | None = None
             protocol_retry_performed = False
             response_already_traced = False
+            # Set when a forced turn that required an explicit outcome kept
+            # the model's plain-text answer instead (see
+            # _structured_final_answer_plain_text_fallback).
+            plain_text_fallback_outcome: str | None = None
             try:
                 requested_tool_choice = (
                     "required"
@@ -1275,11 +1447,13 @@ class ReActPattern(AgentPattern):
                 effective_tool_choice = compatible_tool_choice_for_llm(
                     call_llm, requested_tool_choice
                 )
-                llm_kwargs = {
+                llm_kwargs: dict[str, Any] = {
                     "messages": messages,
                     "tools": tool_schemas or None,
                     "tool_choice": effective_tool_choice,
                 }
+                if may_preempt:
+                    llm_kwargs["preemptible"] = True
                 if tool_schemas:
                     answer_streamer = ReActFinalAnswerStreamer(runtime)
                     response = await runtime.run_streaming_llm_call(
@@ -1289,6 +1463,12 @@ class ReActPattern(AgentPattern):
                     )
                 else:
                     response = await runtime.stream_final_answer(call_llm, **llm_kwargs)
+            except LLMCallPreempted:
+                if answer_streamer is not None:
+                    await answer_streamer.interrupt()
+                counter.repeat()
+                await asyncio.sleep(0)
+                continue
             except LLMCallInterrupted:
                 if answer_streamer is not None:
                     await answer_streamer.fail(INTERRUPTED_DURING_LLM_STREAM_REASON)
@@ -1320,9 +1500,9 @@ class ReActPattern(AgentPattern):
                 if (
                     unavailable_tool_call
                     and not settlement_fence
-                    and iteration >= self.max_iterations
+                    and iteration >= self._iteration_cap()
                 ):
-                    # Past max_iterations only a forced answer turn may run;
+                    # Past the iteration cap only a forced answer turn may run;
                     # stop rather than restore the full tool set there.
                     break
                 auto_load_allowed = unavailable_tool_call and not settlement_fence
@@ -1402,7 +1582,10 @@ class ReActPattern(AgentPattern):
                 await runtime.on_llm_end(
                     context=context,
                     response=response,
-                    metadata=end_metadata,
+                    metadata={
+                        **end_metadata,
+                        **observe_tool_call_batch(call_llm, response, tool_schemas),
+                    },
                 )
             if requires_protocol_retry:
                 if protocol_retry_performed:
@@ -1449,8 +1632,8 @@ class ReActPattern(AgentPattern):
                         allowed_tool_names=recovery_allowed_names,
                     )
                 )
-                if recover_full_tool_set and iteration >= self.max_iterations:
-                    # Past max_iterations only a forced answer turn may run.
+                if recover_full_tool_set and iteration >= self._iteration_cap():
+                    # Past the iteration cap only a forced answer turn may run.
                     # Handing this one the full tool set would run ordinary
                     # work there, so stop as the loop does at its bound.
                     break
@@ -1555,17 +1738,34 @@ class ReActPattern(AgentPattern):
                     reject_mixed_control_calls=recover_full_tool_set,
                     allowed_tool_names=frozenset(self._schema_tool_names(tool_schemas)),
                 ):
-                    return await self._invalid_tool_protocol_result(
-                        runtime=runtime,
-                        context=context,
-                        iteration=iteration,
-                        answer_streamer=answer_streamer,
-                        stream_failure_message=INVALID_TOOL_PROTOCOL_AFTER_RETRY_REASON,
-                        empty_final_answer=(
-                            self._empty_final_answer_call(normalized) is not None
-                        ),
-                        response=response,
-                    )
+                    if (
+                        recovery_reason == "structured_final_answer_required"
+                        and self._structured_final_answer_plain_text_fallback(
+                            normalized, context
+                        )
+                    ):
+                        logger.warning(
+                            "ReAct forced turn answered in plain text twice "
+                            "instead of calling final_answer; keeping the text "
+                            "as a partial answer. execution_id=%s iteration=%s "
+                            "model=%s",
+                            context.execution_id,
+                            iteration,
+                            llm_metadata.get("selected_model"),
+                        )
+                        plain_text_fallback_outcome = "partial"
+                    else:
+                        return await self._invalid_tool_protocol_result(
+                            runtime=runtime,
+                            context=context,
+                            iteration=iteration,
+                            answer_streamer=answer_streamer,
+                            stream_failure_message=INVALID_TOOL_PROTOCOL_AFTER_RETRY_REASON,
+                            empty_final_answer=(
+                                self._empty_final_answer_call(normalized) is not None
+                            ),
+                            response=response,
+                        )
             original_tool_calls = normalized.get("tool_calls") or []
             kept_tool_calls, stripped_final_answers = (
                 self._strip_final_answer_bundled_with_work_tools(original_tool_calls)
@@ -1639,10 +1839,11 @@ class ReActPattern(AgentPattern):
 
             await runtime.checkpoint("after_llm", context=context, pattern=self)
             if normalized.get("done", True):
-                return await self._finalize_success(
+                return await self._finalize_outcome(
                     context=context,
                     runtime=runtime,
                     response=assistant_content or normalized.get("raw"),
+                    outcome=plain_text_fallback_outcome or "completed",
                 )
 
         # A DAG step cannot declare the parent task partially delivered: its
@@ -1668,6 +1869,7 @@ class ReActPattern(AgentPattern):
             "iterations": self.max_iterations,
             "status": self.status,
             "forced_answer_extra_iterations": self.forced_answer_extra_iterations,
+            "live_input_iteration_grant": self.live_input_iteration_grant,
         }
         if failure_code is not None:
             metadata["failure_code"] = failure_code
@@ -1798,7 +2000,9 @@ class ReActPattern(AgentPattern):
         # success means a final response was delivered, not that the requested
         # work succeeded; use the existing partial/blocked outcome contract.
         result.update(
-            termination_reason="max_iterations", iterations=self.max_iterations
+            termination_reason="max_iterations",
+            iterations=self.max_iterations,
+            live_input_iteration_grant=self.live_input_iteration_grant,
         )
         return result
 
@@ -1979,7 +2183,12 @@ class ReActPattern(AgentPattern):
     ) -> list[dict[str, Any]]:
         messages = list(
             context.get_messages_for_llm(
-                form_answer_continuation=form_answer_continuation
+                form_answer_continuation=form_answer_continuation,
+                extra_turn_text=(
+                    self._tool_turn_facts(context, tool_names or [])
+                    if has_tools and not force_final_answer
+                    else ""
+                ),
             )
         )
         if force_final_answer:
@@ -2071,26 +2280,13 @@ class ReActPattern(AgentPattern):
             )
         elif has_tools:
             active_tool_names = tool_names or []
-            # Names and the connector inventory must not change when a tool is
-            # loaded mid-run, or the system message (and every cached prefix
-            # after it) would change on the call that follows a load. Loaded
-            # deferred tools are therefore left out of the list below and the
-            # inventory is built from the whole deferred index.
-            stable_tool_names = [
-                n for n in active_tool_names if n not in self._deferred_tool_names
-            ]
-            inventory_tool_names = [*stable_tool_names, *self._deferred_order]
-            available_tools = ", ".join(stable_tool_names) or "(none)"
+            # Everything that varies by sender or by call (the date, the tool
+            # names, the connector inventory) is in the turn context, see
+            # ``_tool_turn_facts``: the system message is the same for every
+            # run of a workspace, so a provider caches it across senders.
             can_lookup_output_files = (
                 WORKSPACE_OUTPUT_FILES_TOOL_NAME in active_tool_names
             )
-            clock_zone = context.clock_zone()
-            current_date = (
-                context.created_at.astimezone(clock_zone or timezone.utc)
-                .date()
-                .isoformat()
-            )
-            clock_zone_label = clock_zone.key if clock_zone is not None else "UTC"
             missing_information_instruction = (
                 "If a tool needs missing information from the user, including a "
                 "fact-carrying argument value (one that asserts a real-world "
@@ -2169,13 +2365,19 @@ class ReActPattern(AgentPattern):
                 "When writing any final user-facing response, including plain "
                 "assistant text: "
                 f"{final_deliverable_file_reference_instructions(can_lookup=can_lookup_output_files, include_heading=False)}\n\n"
-                f"Turn-start date ({clock_zone_label}): {current_date}. "
-                "For recent, latest, current, or time-sensitive requests, use this "
-                "date when forming search queries and judging source relevance. If the "
+                "For recent, latest, current, or time-sensitive requests, use the "
+                "turn-start date in the turn context when forming search queries "
+                "and judging source relevance. If the "
                 "exact current time matters or the turn may have crossed midnight, call "
                 "the get_current_time tool if it is available. "
+                "For a weekday or a relative deadline ('by Friday', 'next Monday', "
+                "'this week'), take its date from the turn-start date and the Next 7 "
+                "days list in the turn context and state that date in your answer; "
+                "a 'by' or 'until' deadline includes items due on that date. "
+                "When you say how many items you are listing, that number must equal "
+                "the items listed. "
                 "Only call tools that are present in the current tool schema for this "
-                "LLM call; "
+                "LLM call, whose names the turn context lists; "
                 "tool names mentioned in memory, previous tasks, plans, or error "
                 "messages are unavailable unless they are included in the current "
                 "schema. If a selected skill is already present in the system "
@@ -2183,20 +2385,14 @@ class ReActPattern(AgentPattern):
                 "skill documentation tools only when you need an additional "
                 "referenced file, example, asset, or detail that is not already in "
                 "the provided skill context."
-                f"\n\nAvailable tool names for this LLM call are exactly: {available_tools}. "
-                "Never call a tool name that is not in this list."
-                f"{AVAILABLE_NAMES_SUFFIX if self._deferred_tool_names else ''}"
+                "\n\nNever call a tool name that is not in the list of available "
+                "tool names for this LLM call in the turn context."
             )
-            access_context = tool_access_context(
-                self._connector_tool_sources,
-                inventory_tool_names
-                if self._deferred_tool_names
-                else active_tool_names,
-            )
-            if access_context:
-                instruction = f"{instruction}\n\n{access_context}"
+            instruction = f"{instruction}\n\n{TOOL_ACCESS_RULES}"
             if self._deferred_tool_names:
                 instruction = f"{instruction}\n\n{DEFERRED_RULE}"
+                if self._deferred_builtin_categories:
+                    instruction = f"{instruction} {BUILTIN_DEFERRED_RULE}"
         else:
             # Reachable only with tool_choice="none", which no production
             # construction site sets. If that ever changes, this branch needs
@@ -2473,7 +2669,15 @@ class ReActPattern(AgentPattern):
             allowed_tool_names=frozenset(self._schema_tool_names(tools)),
         )
         end_metadata = dict(metadata)
-        if retry_is_invalid:
+        if (
+            retry_is_invalid
+            and recovery_reason == "structured_final_answer_required"
+            and self._structured_final_answer_plain_text_fallback(normalized, context)
+        ):
+            # The caller keeps this text as the answer; tracing it as
+            # discarded would contradict what the user receives.
+            end_metadata.update(phase="structured_final_answer_plain_text_fallback")
+        elif retry_is_invalid:
             end_metadata.update(
                 success=False,
                 phase="discarded_invalid_tool_protocol_retry",
@@ -2481,7 +2685,7 @@ class ReActPattern(AgentPattern):
         await runtime.on_llm_end(
             context=context,
             response=response,
-            metadata=end_metadata,
+            metadata={**end_metadata, **observe_tool_call_batch(llm, response, tools)},
         )
         return response, answer_streamer
 
@@ -2541,6 +2745,43 @@ class ReActPattern(AgentPattern):
         return self._empty_final_answer_call(
             normalized
         ) is not None or self._empty_plain_text_response(normalized)
+
+    @staticmethod
+    def _structured_final_answer_plain_text_fallback(
+        normalized: dict[str, Any],
+        context: Any,
+    ) -> bool:
+        """Whether a plain-text reply can stand in for a required final_answer.
+
+        A forced turn whose tool evidence was compacted asks for final_answer
+        so the run records an explicit outcome. Some models ignore
+        ``tool_choice="required"`` and answer in plain text, again after the
+        repair prompt. Failing the run then discards a usable answer -- for a
+        scheduled check-in often the exact text the run was told to return --
+        and the user sees a generic error. The caller keeps such text with
+        outcome=partial, so no completed claim rests on evidence that was
+        removed.
+
+        Like iteration-limit delivery, this does not apply to a DAG step: the
+        DAG reads only a step's success, so a partial step would let the root
+        finish as completed on unconfirmed text. Unlike that delivery, the
+        text is kept verbatim with no "not a completed task" prefix, so a
+        control reply such as ``NO_REPLY`` still reaches its caller as is.
+
+        Only a complete, non-empty answer qualifies: no tool calls, no
+        provider protocol error, and no truncated output.
+        """
+        if context.metadata.get("dag_step_id"):
+            return False
+        if normalized.get("tool_calls"):
+            return False
+        raw = normalized.get("raw")
+        if get_tool_protocol_error(raw) is not None:
+            return False
+        if response_finish_reason(raw) in {"length", "max_tokens"}:
+            return False
+        content = normalized.get("content")
+        return isinstance(content, str) and bool(content.strip())
 
     @staticmethod
     def _empty_plain_text_response(normalized: dict[str, Any]) -> bool:
@@ -2721,7 +2962,7 @@ class ReActPattern(AgentPattern):
         The two read counters are per run and are not reset here, so a later
         forced turn in the same run gets no fresh read allowance.
         forced_answer_extra_iterations is never reset: it is part of the
-        loop bound, and the iteration may already be past max_iterations.
+        loop bound, and the iteration may already be past the iteration cap.
         """
         self.force_final_answer_next = False
         self._forced_answer_read_open = False
@@ -2738,19 +2979,43 @@ class ReActPattern(AgentPattern):
             )
         )
 
+    def _iteration_cap(self) -> int:
+        """The iteration bound of an ordinary turn.
+
+        max_iterations plus the allowance the live user messages applied to
+        this run have added; the allowance is 0 for a run that applied none
+        and never exceeds max_iterations. The safe point saves it in a
+        checkpoint right after applying messages. The checkpoint each message
+        writes for itself is built from the pattern state before that, so a
+        run resumed from one has the message without its allowance. A run
+        resumes from such a checkpoint when a message was written and the
+        safe point's checkpoint was not: for example when the run is
+        cancelled during the safe point's admission, since the cancellation
+        is held back only until the message being admitted finishes or
+        LIVE_INPUT_CANCEL_GRACE_SECONDS pass, or when the process exits while
+        a later message of the same safe point is being written.
+        """
+        return self.max_iterations + self.live_input_iteration_grant
+
+    def _bounded_live_input_grant(self, grant: int) -> int:
+        """``grant`` brought into the range an allowance may take: 0 to
+        max_iterations, and 0 when max_iterations is not positive."""
+        return max(0, min(grant, self.max_iterations))
+
     def _within_iteration_bound(
         self, iteration: int, *, runtime: PatternRuntime, context: Any
     ) -> bool:
         """Whether the loop may run this iteration.
 
-        max_iterations bounds every turn, as it always has. The iterations
-        forced-turn reads added extend it only for a forced answer turn, or
-        for the pending calls such a turn left behind, so an ordinary turn
-        never runs past max_iterations.
+        The bound is max_iterations plus the allowance the applied live user
+        messages added. The iterations forced-turn reads added extend it only
+        for a forced answer turn, or for the pending calls such a turn left
+        behind, so an ordinary turn never runs past the iteration cap.
         """
-        if iteration < self.max_iterations:
+        cap = self._iteration_cap()
+        if iteration < cap:
             return True
-        if iteration >= self.max_iterations + self.forced_answer_extra_iterations:
+        if iteration >= cap + self.forced_answer_extra_iterations:
             return False
         if self.pending_tool_calls:
             return self._forced_answer_read_open or self.force_final_answer_next
@@ -2945,6 +3210,7 @@ class ReActPattern(AgentPattern):
             "reasoning_mode": self.reasoning_mode.value,
             "status": self.status,
             "current_iteration": self.current_iteration,
+            "live_input_iteration_grant": self.live_input_iteration_grant,
             "iteration_limit_delivery_attempted": self.iteration_limit_delivery_attempted,
             "max_iterations": self.max_iterations,
             "finalize_after_tool_result": self.finalize_after_tool_result,
@@ -3028,6 +3294,10 @@ class ReActPattern(AgentPattern):
             state.get("iteration_limit_delivery_attempted", False)
         )
         self.max_iterations = int(state.get("max_iterations", self.max_iterations))
+        # Bounded by the max_iterations restored on the line above.
+        self.live_input_iteration_grant = self._bounded_live_input_grant(
+            int(state.get("live_input_iteration_grant", 0) or 0)
+        )
         self.finalize_after_tool_result = bool(
             state.get("finalize_after_tool_result", self.finalize_after_tool_result)
         )
@@ -3131,6 +3401,18 @@ class ReActPattern(AgentPattern):
             self.tool_call_id_index = {}
             for key, record in self.tool_ledger.items():
                 self.tool_call_id_index[record.tool_call_id] = key
+        self._restore_run_connectors()
+
+    def _restore_run_connectors(self) -> None:
+        """Add the connectors the restored ledger recorded to the run's set.
+
+        Adds to the set in place: a ``DAGPattern`` shares it across steps.
+        """
+        for record in self.tool_ledger.values():
+            if record.status == "completed" and record.source_server:
+                self.run_connectors.add(
+                    ResultCardConnector(record.source_server, record.source_kind)
+                )
 
     async def _resume_waiting_for_user_if_needed(
         self,
@@ -3145,7 +3427,7 @@ class ReActPattern(AgentPattern):
         waiting_message_count = int(
             self.waiting_for_user_request.get("message_count", 0)
         )
-        if len(getattr(context, "messages", [])) <= waiting_message_count:
+        if not self._has_answer_after(context, waiting_message_count):
             result = {
                 "success": False,
                 "status": "waiting_for_user",
@@ -3180,6 +3462,9 @@ class ReActPattern(AgentPattern):
             waiting_request=self.waiting_for_user_request,
             response=response or "",
             tools=tools,
+            only_interaction_id=self._answering_settle_id(
+                context, waiting_message_count
+            ),
         )
         if self.pending_tool_calls:
             # Waiting checkpoints written before the pause path discarded the
@@ -3232,6 +3517,37 @@ class ReActPattern(AgentPattern):
         if self.memory_input_text is None:
             self.memory_input_text = str(memory_text or "") or None
 
+    def _is_stale_settle_message(self, message: Any) -> bool:
+        """Whether ``message`` settles an interaction this run is not waiting on.
+
+        See ``is_stale_settle_message``: a host settle only answers a request
+        of the waiting batch that carries its ``interaction_id``.
+        """
+        return is_stale_settle_message(message, self.waiting_for_user_request)
+
+    def _answering_settle_id(
+        self, context: Any, waiting_message_count: int
+    ) -> str | None:
+        """The ``interaction_id`` of the settle that answers the waiting batch.
+
+        ``None`` when the first answering user message is an ordinary reply.
+        """
+        for message in getattr(context, "messages", [])[waiting_message_count:]:
+            if getattr(message, "role", None) != "user":
+                continue
+            if self._is_stale_settle_message(message):
+                continue
+            return settled_interaction_id(message)
+        return None
+
+    def _has_answer_after(self, context: Any, waiting_message_count: int) -> bool:
+        """Whether a message that can answer the waiting request follows it."""
+        messages = getattr(context, "messages", [])
+        return any(
+            not self._is_stale_settle_message(message)
+            for message in messages[waiting_message_count:]
+        )
+
     def _mark_latest_user_message_as_waiting_response(
         self,
         *,
@@ -3245,6 +3561,8 @@ class ReActPattern(AgentPattern):
         for index in range(after_message_count, len(messages)):
             message = messages[index]
             if getattr(message, "role", None) != "user":
+                continue
+            if self._is_stale_settle_message(message):
                 continue
             metadata = getattr(message, "metadata", None)
             metadata = dict(metadata) if isinstance(metadata, dict) else {}
@@ -3265,12 +3583,16 @@ class ReActPattern(AgentPattern):
         waiting_request: Any,
         response: str,
         tools: list[Any],
+        only_interaction_id: str | None = None,
     ) -> None:
         """Queue replies only for tools that expose the optional resume callback.
 
         One user reply is queued verbatim for every resumable interaction in
         the batch; see ``_deliver_pending_tool_interaction_responses`` for why
-        that fan-out is the intended product behavior.
+        that fan-out is the intended product behavior. A host settle is the
+        exception: it names one interaction, so ``only_interaction_id`` queues
+        it for that request alone and the other tools of the batch are not
+        handed text that was never their answer.
         """
 
         if (
@@ -3285,6 +3607,10 @@ class ReActPattern(AgentPattern):
                 continue
             tool_name = str(request.get("tool_name") or "")
             if not tool_name:
+                continue
+            if only_interaction_id is not None and (
+                str(request.get("interaction_id") or "") != only_interaction_id
+            ):
                 continue
             try:
                 tool = self._find_tool(tool_name, tools)
@@ -4062,25 +4388,10 @@ class ReActPattern(AgentPattern):
         normalized: list[dict[str, Any]] = []
         issued_at = datetime.now(timezone.utc).timestamp()
         for index, tool_call in enumerate(tool_calls):
-            # Three provider shapes: a dict with a nested ``function`` payload, a
-            # flat dict, and an object with a ``function`` attribute. Each yields
-            # the same (id, name, arguments) triple.
-            if isinstance(tool_call, dict):
-                call_id = tool_call.get("id")
-                function_payload = tool_call.get("function")
-                if isinstance(function_payload, dict):
-                    name = function_payload.get("name")
-                    arguments = function_payload.get("arguments", {})
-                else:
-                    name = tool_call.get("name")
-                    arguments = tool_call.get("args", tool_call.get("arguments", {}))
-            else:
-                function_payload = getattr(tool_call, "function", None)
-                if function_payload is None:
-                    continue
-                call_id = getattr(tool_call, "id", None)
-                name = getattr(function_payload, "name", None)
-                arguments = getattr(function_payload, "arguments", {})
+            parts = tool_call_parts(tool_call)
+            if parts is None:
+                continue
+            call_id, name, arguments = parts
 
             normalized.append(
                 {
@@ -4411,6 +4722,52 @@ class ReActPattern(AgentPattern):
             ]
         return schemas
 
+    def _tool_turn_facts(self, context: Any, tool_names: list[str]) -> str:
+        """This call's date, tool names and connector inventory, for the turn
+        context.
+
+        They vary by sender and with what is loaded, and the system message
+        comes before the tool schemas in the request, so any of them in the
+        system message would leave the rest of it and every schema uncached on
+        the first call of each task. Names and inventory must still not change
+        when a tool is loaded mid-run, or the message carrying them (and every
+        cached prefix after it) would change on the call that follows a load:
+        loaded deferred tools and the stored-result reader are therefore left
+        out of the names, and the inventory is built from the whole deferred
+        index.
+        """
+        stable_tool_names = [
+            n
+            for n in tool_names
+            if n not in self._deferred_tool_names and n != SPILL_READ_TOOL_NAME
+        ]
+        inventory_tool_names = (
+            [*stable_tool_names, *self._deferred_order]
+            if self._deferred_tool_names
+            else tool_names
+        )
+        clock_zone = context.clock_zone()
+        current_date = context.created_at.astimezone(clock_zone or timezone.utc).date()
+        next_days = (current_date + timedelta(days=offset) for offset in range(1, 8))
+        next_days_text = ", ".join(
+            f"{weekday_name(day)[:3]} {day}" for day in next_days
+        )
+        clock_zone_label = clock_zone.key if clock_zone is not None else "UTC"
+        names = ", ".join(stable_tool_names) or "(none)"
+        parts = [
+            f"Turn-start date ({clock_zone_label}): {current_date} "
+            f"({weekday_name(current_date)}). Next 7 days: {next_days_text}.",
+            f"Available tool names for this LLM call are exactly: {names}."
+            f"{AVAILABLE_NAMES_SUFFIX if self._deferred_tool_names else ''}"
+            f"{SPILL_READ_AVAILABLE_NOTE if self._spill_reader_present else ''}",
+        ]
+        access_fact = tool_access_fact(
+            self._connector_tool_sources, inventory_tool_names
+        )
+        if access_fact:
+            parts.append(access_fact)
+        return "\n".join(parts)
+
     def _tool_schemas_with_builtin_controls(
         self,
         tools: list[Any],
@@ -4433,11 +4790,27 @@ class ReActPattern(AgentPattern):
             schema.get("function", {}).get("name") == WORKSPACE_OUTPUT_FILES_TOOL_NAME
             for schema in external_tools
         )
+        # Order is what a provider's prefix cache sees: the tools every sender
+        # has and the control tools first, connector tools, which differ by
+        # sender, last. Two senders of a workspace then share the longest
+        # possible tool prefix. Stable within each group.
+        connector_names = set(connector_tool_sources(tools))
+        shared = [
+            schema
+            for schema in external_tools
+            if schema.get("function", {}).get("name") not in connector_names
+        ]
+        connectors = [
+            schema
+            for schema in external_tools
+            if schema.get("function", {}).get("name") in connector_names
+        ]
         return [
-            *external_tools,
+            *shared,
             *self._builtin_tool_schemas(
                 can_lookup_output_files=can_lookup_output_files
             ),
+            *connectors,
         ]
 
     def _spilled_records(self, context: Any) -> Any:
@@ -4499,28 +4872,59 @@ class ReActPattern(AgentPattern):
         """
         self._deferred_tool_names = frozenset()
         self._deferred_order = ()
-        if not self.defer_connector_schemas or self.tool_choice == "none":
+        self._deferred_builtin_categories = {}
+        if not (self.defer_connector_schemas or self.defer_builtin_tool_categories):
+            return tools
+        if self.tool_choice == "none":
             return tools
         if any(self._tool_name(tool) == LOAD_TOOLS_NAME for tool in tools):
             return tools
-        sources = connector_tool_sources(tools)
+        connector_sources = connector_tool_sources(tools)
+        sources = connector_sources if self.defer_connector_schemas else {}
         reserved = {*self._control_tool_names(), SPILL_READ_TOOL_NAME}
-        deferred = [
-            name
-            for name in (self._tool_name(tool) for tool in tools)
-            if name in sources and name not in reserved
-        ]
+        deferred: list[str] = []
+        categories: dict[str, list[str]] = {}
+        for tool in tools:
+            name = self._tool_name(tool)
+            if name in reserved:
+                continue
+            if name in sources:
+                deferred.append(name)
+                continue
+            if name in connector_sources or not self.defer_builtin_tool_categories:
+                continue
+            category = self._tool_category_value(tool)
+            if category in self.defer_builtin_tool_categories:
+                deferred.append(name)
+                categories.setdefault(category, []).append(name)
         if not deferred:
             return tools
         self._deferred_order = tuple(deferred)
         self._deferred_tool_names = frozenset(deferred)
+        self._deferred_builtin_categories = {
+            category: tuple(names) for category, names in categories.items()
+        }
         self._preload_mentioned(tools, sources, context)
         return [
             *tools,
             LoadToolsTool(
-                lambda names: self._execute_load_tools({"names": names}, context)
+                lambda names: self._execute_load_tools({"names": names}, context),
+                builtin_categories=bool(self._deferred_builtin_categories),
             ),
         ]
+
+    @staticmethod
+    def _tool_category_value(tool: Any) -> str:
+        category = getattr(getattr(tool, "metadata", None), "category", None)
+        return str(getattr(category, "value", category) or "").strip().casefold()
+
+    def _deferred_builtin_sources(self) -> dict[str, str]:
+        """Deferred built-in tool name -> the catalog label of its category."""
+        return {
+            name: builtin_source_label(category)
+            for category, names in self._deferred_builtin_categories.items()
+            for name in names
+        }
 
     def _loaded_component(self, context: Any) -> LoadedToolsComponent:
         component = context.get_component(LOADED_TOOLS_COMPONENT)
@@ -4649,12 +5053,13 @@ class ReActPattern(AgentPattern):
         # dict.fromkeys keeps tool order, so which connector the budget has
         # room for does not depend on the process's hash seed.
         for server in servers_mentioned(
-            text, dict.fromkeys(sources[n] for n in self._deferred_order)
+            text,
+            dict.fromkeys(sources[n] for n in self._deferred_order if n in sources),
         ):
             group = [
                 n
                 for n in self._deferred_order
-                if sources[n] == server
+                if sources.get(n) == server
                 and n not in to_load
                 and n not in component.names
             ]
@@ -4667,6 +5072,24 @@ class ReActPattern(AgentPattern):
                     "Deferred preload skipped connector %r: %d tools, ~%d "
                     "tokens against %d remaining",
                     server,
+                    len(group),
+                    cost,
+                    remaining,
+                )
+        for category, names in self._deferred_builtin_categories.items():
+            terms = (category, *BUILTIN_CATEGORY_MENTION_TERMS.get(category, ()))
+            group = [n for n in names if n not in to_load and n not in component.names]
+            if not group or not servers_mentioned(text, terms):
+                continue
+            cost = sum(self._tool_schema_cost(by_name[n]) for n in group)
+            if cost <= remaining:
+                to_load.extend(group)
+                remaining -= cost
+            else:
+                logger.info(
+                    "Deferred preload skipped built-in category %r: %d tools, "
+                    "~%d tokens against %d remaining",
+                    category,
                     len(group),
                     cost,
                     remaining,
@@ -4746,9 +5169,17 @@ class ReActPattern(AgentPattern):
         """
         component = self._loaded_component(context)
         taken = set(component.names)
-        requested = list(
-            dict.fromkeys(self._resolve_deferred_name(n) or n for n in requested)
-        )
+        resolved: list[str] = []
+        for requested_name in requested:
+            exact = self._resolve_deferred_name(requested_name)
+            if exact is not None:
+                resolved.append(exact)
+                continue
+            folded = requested_name.strip().casefold()
+            resolved.extend(
+                self._deferred_builtin_categories.get(folded, ()) or [requested_name]
+            )
+        requested = list(dict.fromkeys(resolved))
         known = [n for n in requested if n in self._deferred_tool_names]
         unknown = [n for n in requested if n not in self._deferred_tool_names]
         already = [n for n in known if n in taken]
@@ -5151,6 +5582,7 @@ class ReActPattern(AgentPattern):
         interactions: list[dict[str, Any]],
         metadata: dict[str, Any],
         visible: bool = True,
+        allow_live_widgets: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Publish a message that suspends the run, and return what it carried.
 
@@ -5159,6 +5591,10 @@ class ReActPattern(AgentPattern):
         ``runtime.send_message``, which also serves non-suspending messages
         that must stay field-free, and whose callers need the published list
         back to store on the waiting request.
+
+        The one exception to the guarantee: a list made up only of tool-authored
+        live widgets (``allow_live_widgets``) is published as it is, because the
+        widget itself is what the user acts on.
 
         Appended, never substituted for the list: an entry this check cannot
         answer can still be a real control -- ``connect_apps`` is one the
@@ -5170,7 +5606,17 @@ class ReActPattern(AgentPattern):
         """
 
         published = list(interactions)
-        if not any(_is_answerable(item) for item in published):
+        # ``allow_live_widgets`` is passed only for tool-authored interactions.
+        # A live widget (``live_widget``) is the control the user acts on, so
+        # no text box is added when *every* published item is one. A batch that
+        # mixes a live widget with another tool's unanswerable entry still gets
+        # the default field, so that sibling stays answerable. Model-authored
+        # questions never pass the flag.
+        if not any(_is_answerable(item) for item in published) and not (
+            allow_live_widgets
+            and published
+            and all(is_live_widget(item) for item in published)
+        ):
             appended = dict(DEFAULT_WAITING_INTERACTION)
             appended["field"] = _unique_field(
                 str(appended["field"]),
@@ -5506,6 +5952,7 @@ class ReActPattern(AgentPattern):
             message=message,
             message_type=message_type,
             interactions=interactions,
+            allow_live_widgets=True,
             metadata={
                 "tool_calls": [
                     self._tool_message_source(
@@ -5515,6 +5962,9 @@ class ReActPattern(AgentPattern):
                     )
                     for tool_call, _ in waiting_pairs
                 ],
+                # Persisted with the waiting message so a host can tell which
+                # interactions are open (``task_interaction_settle``).
+                "interaction_ids": [request["interaction_id"] for request in requests],
             },
         )
         self.status = "waiting_for_user"
@@ -6560,6 +7010,11 @@ class ReActPattern(AgentPattern):
                 )
         return ""
 
+    @staticmethod
+    def _live_input_pending(runtime: PatternRuntime) -> bool:
+        mailbox = getattr(runtime, "live_input", None)
+        return isinstance(mailbox, LiveInputMailbox) and mailbox.pending()
+
     async def _interrupt_if_requested(
         self,
         *,
@@ -6604,8 +7059,9 @@ class ReActPattern(AgentPattern):
         The turn equality is what makes the guard strictly per-turn: the
         runner stamps a fresh turn_id on every user message (initial and
         injected), and ``active_turn_id`` is re-resolved from the latest user
-        message at each pattern start — so an explicit repeat requested in a
-        later turn always executes, while an intra-turn resume of the
+        message at each pattern start, and again whenever a live user message
+        is admitted at the loop's safe point — so an explicit repeat requested
+        in a later turn always executes, while an intra-turn resume of the
         checkpointed ledger keeps suppressing the replay.
 
         An ordinary completion is keyed by its original ``turn_id``. A
@@ -6782,6 +7238,7 @@ class ReActPattern(AgentPattern):
         tool_call = self._with_runtime_step(tool_call, runtime)
         tool_call = self._with_runtime_turn_id(tool_call, runtime)
         is_control = tool_call["name"] in CONTROL_TOOL_NAMES
+        connector = None if is_control else self._tool_connector(tool_call, tools)
         if not is_control:
             tool_call = self._with_trace_safe_tool_args(tool_call, tools)
             committed = await runtime.load_committed_tool_outcome(tool_call)
@@ -6797,6 +7254,7 @@ class ReActPattern(AgentPattern):
                     ),
                     result=result,
                     error=committed["error"],
+                    connector=connector,
                 )
                 return result
             # The duplicate-write scan runs before this call writes any ledger
@@ -6824,7 +7282,7 @@ class ReActPattern(AgentPattern):
                 await runtime.on_tool_start(tool_call=tool_call)
                 await runtime.on_tool_end(tool_call=tool_call, result=suppressed)
                 return suppressed
-        self._record_tool_call(tool_call, status="running")
+        self._record_tool_call(tool_call, status="running", connector=connector)
         recorded_terminal = False
         try:
             if is_control:
@@ -6841,8 +7299,11 @@ class ReActPattern(AgentPattern):
                 return result
             await runtime.on_tool_start(tool_call=tool_call)
             try:
-                with bind_tool_call_execution_context(
-                    self._mcp_gate_execution_context(tool_call, context, runtime)
+                with (
+                    bind_tool_call_execution_context(
+                        self._mcp_gate_execution_context(tool_call, context, runtime)
+                    ),
+                    self._bind_result_card_context(tool_call, tools, runtime),
                 ):
                     result = await runtime.run_tool_call(
                         lambda: self._execute_tool(tool_call, tools, context=context)
@@ -6925,7 +7386,11 @@ class ReActPattern(AgentPattern):
                 recorded_terminal = True
                 return result
 
-            self._record_tool_call(tool_call, status="completed", result=result)
+            self._record_tool_call(
+                tool_call,
+                status="completed",
+                result=result,
+            )
             recorded_terminal = True
             await runtime.on_tool_end(tool_call=tool_call, result=result)
             return result
@@ -7024,6 +7489,52 @@ class ReActPattern(AgentPattern):
             dag_step_id=str(dag_step_id) if dag_step_id else None,
         )
 
+    def _tool_connector(
+        self, tool_call: dict[str, Any], tools: list[Any]
+    ) -> ResultCardConnector | None:
+        """The connector the called tool belongs to, or ``None``."""
+        metadata = getattr(
+            self._match_tool(str(tool_call["name"]), tools), "metadata", None
+        )
+        server = getattr(metadata, "source_server", None)
+        if not server:
+            return None
+        kind = getattr(metadata, "source_kind", None)
+        return ResultCardConnector(str(server), str(kind) if kind else None)
+
+    def _bind_result_card_context(
+        self, tool_call: dict[str, Any], tools: list[Any], runtime: PatternRuntime
+    ) -> AbstractContextManager[None]:
+        """Give ``show_result_card`` the connectors this run has used.
+
+        ``run_connectors`` is the run-level set: it spans every step of a plan
+        and is rebuilt from the checkpointed ledger on resume. Rows written
+        before the connector was recorded on the row are resolved against the
+        current tool list instead (the best that can be done for them).
+        """
+        if tool_call.get("name") != RESULT_CARD_TOOL_NAME:
+            return nullcontext()
+        invoked = set(self.run_connectors)
+        for record in self.tool_ledger.values():
+            if (
+                record.source_server
+                or record.status != "completed"
+                or not tool_result_succeeded(record.result)
+            ):
+                continue
+            connector = self._tool_connector({"name": record.tool_name}, tools)
+            if connector is not None:
+                invoked.add(connector)
+        return bind_run_display_context(
+            RunDisplayContext(
+                invoked_connectors=frozenset(invoked),
+                send_message=runtime.send_message,
+                delivers=runtime.delivers_messages,
+                issued_at=tool_call.get("issued_at"),
+                message_source=self._tool_message_source(tool_call),
+            )
+        )
+
     def _with_runtime_turn_id(
         self, tool_call: dict[str, Any], runtime: PatternRuntime
     ) -> dict[str, Any]:
@@ -7031,7 +7542,8 @@ class ReActPattern(AgentPattern):
 
         ``runtime.active_turn_id`` carries the durable turn_id: on the real
         ``PatternRuntime`` it's set in ``on_pattern_start`` from the
-        triggering user message's metadata; on ``_DAGStepRuntime`` (dag.py)
+        triggering user message's metadata, and again whenever a live user
+        message is admitted at the loop's safe point; on ``_DAGStepRuntime`` (dag.py)
         it's a property resolving the same value from the DAG's root
         context. Either way this lets ``PatternRuntime.on_tool_start`` /
         ``on_tool_end`` / ``on_tool_error`` attribute the resulting trace
@@ -7077,7 +7589,17 @@ class ReActPattern(AgentPattern):
         settlement_turn_id: str | None = None,
         settlement_trace_pending: bool = False,
         index_tool_call_id: bool = True,
+        connector: ResultCardConnector | None = None,
     ) -> None:
+        """Write one ledger row for ``tool_call``.
+
+        The connector the call's tool belongs to is stamped on the first row
+        written for the call (``_execute_tool_safely`` passes it) and carried
+        over from the call's existing row by every later write, so a call that
+        reaches ``completed`` through any route keeps it: a direct run, a
+        replayed committed outcome, or a settlement after an approval or a
+        user interaction. A completed call adds its connector to the run's set.
+        """
         tool_call_id = str(
             tool_call.get("id") or f"tool_call_{len(self.tool_call_id_index)}"
         )
@@ -7088,6 +7610,10 @@ class ReActPattern(AgentPattern):
             tool_call_id=tool_call_id,
             invocation_id=invocation_id,
         )
+        if connector is None and existing is not None and existing.source_server:
+            connector = ResultCardConnector(
+                existing.source_server, existing.source_kind
+            )
         raw_issued_at = tool_call.get("issued_at")
         issued_at = (
             existing.issued_at
@@ -7123,8 +7649,12 @@ class ReActPattern(AgentPattern):
                 if tool_call.get("assistant_message_id")
                 else None
             ),
+            source_server=connector.name if connector else None,
+            source_kind=connector.kind if connector else None,
         )
         self._store_tool_record(record, index_tool_call_id=index_tool_call_id)
+        if connector is not None and status == "completed":
+            self.run_connectors.add(connector)
 
     @staticmethod
     def _normalized_invocation_id(value: Any) -> str | None:

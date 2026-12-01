@@ -7,6 +7,7 @@ from os import environ
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
@@ -19,6 +20,8 @@ logger = logging.getLogger("mixpanel-mcp")
 
 
 mcp = FastMCP("mixpanel-mcp")
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_LIMIT = 100
@@ -80,12 +83,31 @@ def _error(message: str, **details: Any) -> str:
     )
 
 
+_ENGAGE_REQUIRED_ROLE = "Analyst, Admin, or Owner"
+_ENGAGE_GRANT_INSTRUCTION = (
+    "give the service account the Analyst, Admin, or Owner role on this "
+    "project (Consumer cannot export user profiles); on a custom role, "
+    'enable "Export Users as CSV".'
+)
+_ENGAGE_PERMISSION_MESSAGE = (
+    "The Mixpanel service account's role lacks the download_users_csv "
+    "permission that user profile (Engage) queries need. To fix it, "
+    + _ENGAGE_GRANT_INSTRUCTION
+    + " Event queries such as mixpanel_query_user_activity do not need it."
+)
+
+
 def _engage_permission_error(error: Exception) -> dict[str, Any] | None:
     """Describe the known Engage-only permission failure.
 
     ``download_users_csv`` gates profile export through Engage. It does not
     gate event segmentation, so callers must not turn this failure into the
     broader claim that a named user's event activity cannot be queried.
+
+    The role guidance follows Mixpanel's roles table, where "Export Users
+    Report" is granted to Owner, Admin and Analyst but not Consumer, and a
+    custom role grants it as "Export Users as CSV":
+    https://docs.mixpanel.com/docs/orgs-and-projects/roles-and-permissions
     """
 
     if not isinstance(error, MixpanelAPIError) or error.status_code != 403:
@@ -96,13 +118,24 @@ def _engage_permission_error(error: Exception) -> dict[str, Any] | None:
     if "download_users_csv" in error.detail.lower():
         guidance.update(
             {
+                "message": _ENGAGE_PERMISSION_MESSAGE,
+                "mixpanel_error": str(error),
                 "error_code": "mixpanel_profile_permission_missing",
                 "required_permission": "download_users_csv",
+                "required_role": _ENGAGE_REQUIRED_ROLE,
                 "event_query_available": True,
             }
         )
     else:
-        guidance["event_query_may_be_available"] = True
+        guidance.update(
+            {
+                "event_query_may_be_available": True,
+                "possible_fix": (
+                    "If the service account lacks profile export, "
+                    + _ENGAGE_GRANT_INSTRUCTION
+                ),
+            }
+        )
     return guidance
 
 
@@ -425,7 +458,7 @@ def _request(
         ) from exc
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_list_event_names(event_type: str = "general", limit: int = 50) -> str:
     """
     List event names tracked in this project, ordered by volume.
@@ -447,7 +480,7 @@ def mixpanel_list_event_names(event_type: str = "general", limit: int = 50) -> s
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_get_top_events(event_type: str = "general", limit: int = 50) -> str:
     """
     Get the top events in this project with their volume and change vs. the
@@ -469,7 +502,7 @@ def mixpanel_get_top_events(event_type: str = "general", limit: int = 50) -> str
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_get_event_properties(event: str, limit: int = 10) -> str:
     """
     Get the top property names tracked on a given event, with their volume.
@@ -490,7 +523,7 @@ def mixpanel_get_event_properties(event: str, limit: int = 10) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_query_user_activity(
     identifier: str,
     event: str,
@@ -599,7 +632,7 @@ def mixpanel_query_user_activity(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_query_segmentation(
     event: str,
     from_date: str,
@@ -642,7 +675,7 @@ def mixpanel_query_segmentation(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_query_retention(
     from_date: str,
     to_date: str,
@@ -696,7 +729,7 @@ def mixpanel_query_retention(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_list_funnels() -> str:
     """
     List saved funnels in this project -- funnel_id and name. Use the
@@ -710,7 +743,7 @@ def mixpanel_list_funnels() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_query_funnel(
     funnel_id: int, from_date: str, to_date: str, unit: str = "day"
 ) -> str:
@@ -740,7 +773,7 @@ def mixpanel_query_funnel(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_query_engage(
     where: str = "", output_properties: str = "", session_id: str = "", page: int = 0
 ) -> str:
@@ -749,7 +782,8 @@ def mixpanel_query_engage(
     profile properties, optionally filtered. Mixpanel paginates results
     server-side in fixed-size pages; there is no client-specified limit.
     This endpoint requires the Service Account's download_users_csv
-    permission. For a named person's event behavior, use
+    permission (the Analyst, Admin, or Owner project role, or a custom role
+    with "Export Users as CSV"). For a named person's event behavior, use
     mixpanel_query_user_activity instead; an Engage permission failure does
     not mean event-level filtering is unavailable.
     where: an optional Mixpanel expression to filter profiles by, e.g.
@@ -781,11 +815,12 @@ def mixpanel_query_engage(
         return success_with_capped_dict("engage", result)
     except Exception as e:
         logger.error(f"Error querying Mixpanel engage profiles: {e}")
-        permission_error = _engage_permission_error(e)
-        return _error(str(e), **(permission_error or {}))
+        details = _engage_permission_error(e) or {}
+        message = details.pop("message", str(e))
+        return _error(message, **details)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_list_annotations(from_date: str, to_date: str) -> str:
     """
     List annotations (notes marking a point in time, e.g. a deploy or
@@ -834,7 +869,7 @@ def mixpanel_create_annotation(date: str, description: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def mixpanel_export_events(
     from_date: str, to_date: str, event: str = "", where: str = ""
 ) -> str:

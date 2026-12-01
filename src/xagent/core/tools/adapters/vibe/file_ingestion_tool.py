@@ -1,14 +1,15 @@
-import asyncio
 import logging
 import re
 import time
-from contextvars import copy_context
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Type
 
 from pydantic import BaseModel, Field
+
+from xagent.core.utils.blocking import run_blocking
 
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 
@@ -57,10 +58,17 @@ class CreateKnowledgeBaseFromFileTool(AbstractBaseTool):
 
     category = ToolCategory.KNOWLEDGE
 
-    def __init__(self, user_id: int, is_admin: bool = False) -> None:
+    def __init__(
+        self,
+        user_id: int,
+        is_admin: bool = False,
+        *,
+        embedding_model_id: Optional[str],
+    ) -> None:
         self._visibility = ToolVisibility.PUBLIC
         self.user_id = user_id
         self.is_admin = is_admin
+        self.embedding_model_id = embedding_model_id
 
     @property
     def name(self) -> str:
@@ -89,6 +97,7 @@ class CreateKnowledgeBaseFromFileTool(AbstractBaseTool):
             args,
             user_id=self.user_id,
             is_admin=self.is_admin,
+            embedding_model_id=self.embedding_model_id,
         )
 
 
@@ -128,7 +137,19 @@ async def _create_knowledge_base_from_file_impl(
     *,
     user_id: int,
     is_admin: bool = False,
+    embedding_model_id: Optional[str],
 ) -> Any:
+    from ...core.RAG_tools.core.exceptions import CollectionMigratingError
+    from ...core.RAG_tools.management.migration_state import (
+        admitted_context_async,
+        holding_leases,
+        run_in_admitted_context,
+        verify_active_leases,
+    )
+
+    collection_name = ""
+    ingested_count = 0
+    leases = AsyncExitStack()
     try:
         from sqlalchemy.orm import Session
 
@@ -140,16 +161,14 @@ async def _create_knowledge_base_from_file_impl(
             async_ensure_uploaded_file_local_path,
             log_durable_storage_fault,
         )
-        from ...core.RAG_tools.core.schemas import (
-            DEFAULT_EMBEDDING_MODEL_ID,
-            IngestionConfig,
-        )
+        from ...core.RAG_tools.core.schemas import IngestionConfig
         from ...core.RAG_tools.pipelines.document_ingestion import (
             run_document_ingestion,
         )
         from .agent_kb_service import (
             AgentKnowledgeBaseError,
             AgentKnowledgeBaseService,
+            requested_embedding_model_id,
         )
 
         tool_args = CreateKnowledgeBaseFromFileArgs.model_validate(args)
@@ -187,17 +206,30 @@ async def _create_knowledge_base_from_file_impl(
             )[:30]
             collection_name = f"{base_name}_{int(time.time())}"
 
-        config = IngestionConfig(embedding_model_id=DEFAULT_EMBEDDING_MODEL_ID)
         kb_service = AgentKnowledgeBaseService(user_id=user_id)
         collection_name = await kb_service.prepare_collection(collection_name)
         # The ingest pipeline writes a metadata row of its own; remember whether
         # the collection is ours to clean up if every file fails.
         collection_existed_before = await kb_service.collection_exists(collection_name)
+        config = IngestionConfig(
+            embedding_model_id=requested_embedding_model_id(
+                embedding_model_id, collection_existed_before
+            )
+        )
+        # One admission for every file, so a freeze between files cannot strand a partial.
+        # The lease goes in first and spans the same work, so a migration waits
+        # for this tool too.
+        await leases.enter_async_context(
+            holding_leases(collection_name, operation="agent-file-ingestion")
+        )
+        admission = await admitted_context_async(collection_name)
 
         ingested_count = 0
         errors = []
 
         for record in file_records:
+            # The pipeline reports a lost lease as a failed file; stop the run.
+            verify_active_leases(collection_name)
             try:
                 source_path = await async_ensure_uploaded_file_local_path(record)
             except DurableObjectIntegrityError:
@@ -237,7 +269,6 @@ async def _create_knowledge_base_from_file_impl(
                 )
                 continue
 
-            loop = asyncio.get_running_loop()
             func = partial(
                 run_document_ingestion,
                 collection=collection_name,
@@ -246,10 +277,14 @@ async def _create_knowledge_base_from_file_impl(
                 user_id=user_id,
                 is_admin=is_admin,
                 file_id=str(record.file_id),
+                # Before every write: a lease lost to a stalled process means a
+                # migration may already have started switching this collection.
+                commit_gate=partial(verify_active_leases, collection_name),
             )
             try:
-                request_context = copy_context()
-                result = await loop.run_in_executor(None, request_context.run, func)
+                result = await run_blocking(run_in_admitted_context, admission, func)
+            except CollectionMigratingError:
+                raise
             except Exception:
                 # Deliberately does NOT interpolate the exception, for the same
                 # reason as the durable arm above: this string is joined into the
@@ -278,6 +313,7 @@ async def _create_knowledge_base_from_file_impl(
                     collection_name,
                 )
 
+        verify_active_leases(collection_name)
         if ingested_count == 0:
             if not collection_existed_before:
                 await kb_service.cleanup_failed_collection(collection_name)
@@ -322,6 +358,19 @@ async def _create_knowledge_base_from_file_impl(
             files_ingested=ingested_count,
         ).model_dump()
 
+    except CollectionMigratingError:
+        logger.warning(
+            "Knowledge base %s is frozen for embedding migration", collection_name
+        )
+        return CreateKnowledgeBaseFromFileResult(
+            success=False,
+            collection_name=collection_name,
+            message=(
+                "The knowledge base is being upgraded to a new embedding model. "
+                "Retry shortly."
+            ),
+            files_ingested=ingested_count,
+        ).model_dump()
     except Exception as e:
         logger.exception("Error creating knowledge base from file: %s", e)
         return CreateKnowledgeBaseFromFileResult(
@@ -330,3 +379,5 @@ async def _create_knowledge_base_from_file_impl(
             message=str(e),
             files_ingested=0,
         ).model_dump()
+    finally:
+        await leases.aclose()

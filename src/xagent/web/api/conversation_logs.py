@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import math
-from datetime import timezone
-from typing import Any, Sequence
+import tempfile
+from contextlib import suppress
+from datetime import datetime, timezone
+from itertools import islice
+from typing import Annotated, Any, Iterable, Iterator, Sequence
 from typing import cast as typing_cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import (
     JSON,
     String,
@@ -25,7 +31,10 @@ from sqlalchemy.orm import Session, aliased, defer, selectinload
 from sqlalchemy.sql import ColumnElement, visitors
 from sqlalchemy.sql.elements import ColumnClause, TextClause
 from sqlalchemy.types import Boolean
+from starlette.background import BackgroundTask
 
+from ...core.agent.result_card import RESULT_CARD_DISPLAY, RESULT_CARD_MESSAGE_TYPE
+from ...core.agent.transcript import build_assistant_transcript_content
 from ..auth_dependencies import get_current_user
 from ..models.agent import Agent
 from ..models.chat_message import TaskChatMessage
@@ -48,13 +57,19 @@ from ..services.file_reference_output_service import (
     load_assistant_file_reference_records,
     reconcile_assistant_file_references,
 )
+from ..services.message_metadata import (
+    displayed_message_clause,
+    is_display_none_metadata,
+    is_display_none_user_event,
+)
 from ..services.public_trace_events import (
     is_audit_only_trace_data,
     normalize_public_trace_event,
     public_task_trace_filter,
 )
+from ..services.task_event_display import MESSAGE_EVENT_KINDS, project_event_message
 from ..services.task_runtime import mcp_runtime_authorization_policy_required_clause
-from ..utils.db_timezone import format_datetime_for_api
+from ..utils.db_timezone import format_datetime_for_api, normalize_datetime_from_db
 from .expired_task_errors import task_expired_http_error
 
 logger = logging.getLogger(__name__)
@@ -100,12 +115,52 @@ EXTERNAL_TASK_SOURCES = {
     EXTERNAL_TASK_SOURCE,
 }
 
+# One export is built in a temporary file before any byte is sent, so both the
+# row count and the byte size are capped; an over-limit export fails instead
+# of being truncated.
+EXPORT_ROW_LIMIT = 10_000
+EXPORT_BYTE_LIMIT = 50 * 1024 * 1024
+EXPORT_SPOOL_BYTES = 8 * 1024 * 1024
+EXPORT_READ_CHUNK_BYTES = 64 * 1024
+EXPORT_FETCH_BATCH = 500
+# Excel holds at most 32,767 UTF-16 code units in a cell; the conversation cell
+# is cut below that so the truncation marker still fits.
+EXPORT_CELL_CHAR_LIMIT = 32_000
+# Message rows fetched from the database at a time while a conversation cell is
+# built, so memory does not grow with the length of the history.
+EXPORT_MESSAGE_FETCH_ROWS = 20
+EXPORT_TOO_LARGE_CODE = "conversation_log_export_too_large"
+EXPORT_COLUMNS = (
+    "conversation_id",
+    "agent",
+    "channel",
+    "status",
+    "title",
+    "started_at",
+    "last_activity_at",
+    "message_count",
+    "total_tokens",
+    "first_message",
+    "latest_answer",
+    "error_message",
+    "conversation",
+)
+EXPORT_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+EXPORT_MESSAGE_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M"
+EXPORT_TIME_UNKNOWN = "[time unknown]"
+EXPORT_CONVERSATION_UNAVAILABLE = "[conversation unavailable]"
+# A spreadsheet reads a cell starting with one of these as a formula.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
-def _status_value(task: Task) -> str:
-    status = getattr(task, "status", None)
+
+def _status_text(status: Any) -> str:
     if status is None:
         return "unknown"
     return str(getattr(status, "value", status) or "unknown")
+
+
+def _status_value(task: Task) -> str:
+    return _status_text(getattr(task, "status", None))
 
 
 def _agent_config(task: Task) -> dict[str, Any]:
@@ -468,6 +523,81 @@ def _apply_task_filters(
     return query
 
 
+def _validated_source_filter(source: str) -> str:
+    """The normalized ``source`` query value; unsupported values are a 400."""
+    normalized = source.strip().lower()
+    if normalized not in {"all", *SOURCE_ORDER}:
+        raise HTTPException(status_code=400, detail="Unsupported conversation source")
+    return normalized
+
+
+def _activity_window(
+    active_from: datetime | None, active_to: datetime | None
+) -> tuple[datetime | None, datetime | None]:
+    """Validate the optional last-activity window; the interval is half-open.
+
+    Both bounds must carry a timezone offset: a naive value would be read in
+    the server's zone, which the caller cannot know. A window with
+    ``active_from >= active_to`` selects nothing, so it is rejected instead of
+    returning an empty page.
+    """
+    for name, value in (("active_from", active_from), ("active_to", active_to)):
+        if value is not None and value.utcoffset() is None:
+            raise HTTPException(
+                status_code=422, detail=f"{name} must include a timezone offset"
+            )
+    if active_from is not None and active_to is not None and active_from >= active_to:
+        raise HTTPException(
+            status_code=422, detail="active_from must be earlier than active_to"
+        )
+    return active_from, active_to
+
+
+def _window_bound_for_db(db: Session, value: datetime) -> datetime:
+    """A window bound in the form the connected database compares correctly.
+
+    Stored timestamps are UTC. PostgreSQL compares timezone-aware values by
+    instant; SQLite stores naive UTC text, so an aware bound would be compared
+    as a different string and match the wrong rows.
+    """
+    utc_value = value.astimezone(timezone.utc)
+    if db.get_bind().dialect.name == "sqlite":
+        return utc_value.replace(tzinfo=None)
+    return utc_value
+
+
+def _last_activity_expression(activity: Any) -> ColumnElement[Any]:
+    """The last-activity instant shown on a log row.
+
+    ``activity`` is ``_latest_message_activity_subquery``'s result. This is the
+    single definition used for ordering, the time window and the export.
+    """
+    return func.coalesce(activity.c.last_message_at, Task.updated_at, Task.created_at)
+
+
+def _last_activity_window_clause(
+    db: Session,
+    candidate_ids: Any,
+    start: datetime | None,
+    end: datetime | None,
+) -> ColumnElement[bool]:
+    """``Task.id`` is among ``candidate_ids`` and its last activity is in
+    ``[start, end)``.
+
+    ``candidate_ids`` is a ``select`` of the task ids that already passed the
+    scope and filters; the activity subquery is summarised over exactly those.
+    """
+    activity = _latest_message_activity_subquery(db, candidate_ids)
+    last_activity = _last_activity_expression(activity)
+    window = select(Task.id).outerjoin(activity, activity.c.task_id == Task.id)
+    window = window.where(Task.id.in_(candidate_ids))
+    if start is not None:
+        window = window.where(last_activity >= _window_bound_for_db(db, start))
+    if end is not None:
+        window = window.where(last_activity < _window_bound_for_db(db, end))
+    return Task.id.in_(window.correlate(None))
+
+
 def _base_task_query(db: Session, user: User) -> Any:
     query = db.query(Task).options(
         selectinload(Task.agent),
@@ -488,6 +618,8 @@ def _conversation_source_query(
     *,
     agent_id: int | None,
     search: str | None,
+    active_from: datetime | None = None,
+    active_to: datetime | None = None,
 ) -> tuple[Any, Any]:
     latest_run_ids = (
         db.query(
@@ -531,15 +663,36 @@ def _conversation_source_query(
         .outerjoin(latest_trigger, latest_trigger.id == latest_run.trigger_id)
     )
     query = _apply_task_filters(query, agent_id=agent_id, search=search)
+    if active_from is not None or active_to is not None:
+        query = query.filter(
+            _last_activity_window_clause(
+                db,
+                query.with_entities(Task.id).statement.correlate(None),
+                active_from,
+                active_to,
+            )
+        )
     return query, ui_source
 
 
+def _visible_chat_messages(task: Task) -> list[TaskChatMessage]:
+    return [
+        message
+        for message in getattr(task, "chat_messages", []) or []
+        if not is_display_none_metadata(message.message_metadata)
+    ]
+
+
 def _last_activity_at(task: Task) -> Any:
-    messages = list(getattr(task, "chat_messages", []) or [])
+    messages = _visible_chat_messages(task)
     if messages:
         latest_message = max(messages, key=_message_sort_key)
         return latest_message.created_at or task.updated_at or task.created_at
     return task.updated_at or task.created_at
+
+
+def _source_label(ui_source: str) -> str:
+    return SOURCE_LABELS.get(ui_source, ui_source)
 
 
 def _serialize_log_summary(
@@ -552,7 +705,7 @@ def _serialize_log_summary(
         "description": task.description,
         "status": _status_value(task),
         "source": ui_source,
-        "source_label": SOURCE_LABELS.get(ui_source, ui_source),
+        "source_label": _source_label(ui_source),
         "stored_source": task.source,
         "agent_id": int(task.agent_id) if task.agent_id is not None else None,
         "agent_name": agent.name if agent else None,
@@ -570,7 +723,7 @@ def _serialize_log_summary(
         "llm_calls": task.llm_calls or 0,
         "message_count": event_activity[0]
         if event_activity is not None
-        else len(getattr(task, "chat_messages", []) or []),
+        else len(_visible_chat_messages(task)),
     }
 
 
@@ -700,7 +853,9 @@ def _serialize_trace_events(db: Session, task_id: int) -> list[dict[str, Any]]:
         return []
     serialized: list[dict[str, Any]] = []
     for event, data in zip(events, decoded):
-        if is_audit_only_trace_data(data):
+        if is_audit_only_trace_data(data) or is_display_none_user_event(
+            str(event.event_type), data
+        ):
             continue
         event_type, public_data = normalize_public_trace_event(
             str(event.event_type), data
@@ -839,14 +994,25 @@ def _event_log_message_predicate(db: Session) -> Any:
         )
     return and_(
         audit_only.is_not(True),
+        # Hidden user messages are plumbing: the detail view omits them, so the
+        # list's count and last activity must not include them either.
+        displayed_message_clause(TaskExecutionEvent.payload["message_metadata"]),
         or_(
             TaskExecutionEvent.kind.in_(["input_accepted", "assistant_message"]),
             and_(
                 TaskExecutionEvent.kind == "agent_message",
-                expects_response,
                 hidden.is_not(True),
                 data["message"].as_string().isnot(None),
                 data["message"].as_string() != "",
+                or_(
+                    expects_response,
+                    # A result card is a displayed assistant message that asks
+                    # nothing (the detail view shows it, so the list counts it).
+                    and_(
+                        data["message_type"].as_string() == RESULT_CARD_MESSAGE_TYPE,
+                        data["metadata"]["display"].as_string() == RESULT_CARD_DISPLAY,
+                    ),
+                ),
             ),
         ),
     )
@@ -859,7 +1025,11 @@ def _latest_message_activity_subquery(db: Session, task_ids: Any) -> Any:
             TaskChatMessage.created_at.label("created_at"),
         )
         .join(Task, Task.id == TaskChatMessage.task_id)
-        .where(Task.conversation_storage_version == 1, Task.id.in_(task_ids))
+        .where(
+            Task.conversation_storage_version == 1,
+            Task.id.in_(task_ids),
+            displayed_message_clause(TaskChatMessage.message_metadata),
+        )
     )
     canonical = (
         select(
@@ -903,31 +1073,37 @@ def _load_tasks_by_id(db: Session, user: User, task_ids: list[int]) -> dict[int,
 
 
 @router.get("")
-async def list_conversation_logs(
+def list_conversation_logs(
     source: str = Query("all"),
     agent_id: int | None = Query(None),
     search: str | None = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
+    active_from: Annotated[datetime | None, Query()] = None,
+    active_to: Annotated[datetime | None, Query()] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List hidden external conversation logs.
 
     Admin users can inspect hidden external conversation logs across all users.
-    Non-admin users are limited to their own logs.
+    Non-admin users are limited to their own logs. ``active_from`` /
+    ``active_to`` restrict the rows, the per-source counts and the agent
+    options to conversations whose last activity is in ``[active_from,
+    active_to)``.
     """
-    normalized_source = source.strip().lower()
-    allowed_sources = {"all", *SOURCE_ORDER}
-    if normalized_source not in allowed_sources:
-        raise HTTPException(status_code=400, detail="Unsupported conversation source")
-
+    # FastAPI runs this sync endpoint in its worker pool so DB I/O cannot
+    # block the web event loop.
+    normalized_source = _validated_source_filter(source)
+    window_start, window_end = _activity_window(active_from, active_to)
     search_value = search.strip() if search else None
     source_query, ui_source = _conversation_source_query(
         db,
         user,
         agent_id=agent_id,
         search=search_value,
+        active_from=window_start,
+        active_to=window_end,
     )
     source_counts, agent_options = _source_summary_from_query(source_query, ui_source)
 
@@ -940,11 +1116,7 @@ async def list_conversation_logs(
     latest_message_activity = _latest_message_activity_subquery(
         db, filtered_query.with_entities(Task.id).statement.correlate(None)
     )
-    last_activity_at = func.coalesce(
-        latest_message_activity.c.last_message_at,
-        Task.updated_at,
-        Task.created_at,
-    )
+    last_activity_at = _last_activity_expression(latest_message_activity)
     page_rows = (
         filtered_query.outerjoin(
             latest_message_activity,
@@ -989,8 +1161,391 @@ async def list_conversation_logs(
     }
 
 
+def _csv_text(value: Any) -> str:
+    """A text cell safe to open in a spreadsheet.
+
+    A value starting with a formula prefix gets a leading ``'`` so it is read
+    as text; ``None`` is an empty cell.
+    """
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
+def _csv_line(cells: Iterable[Any]) -> str:
+    """One CSV record, with every text cell passed through ``_csv_text``."""
+    buffer = io.StringIO()
+    csv.writer(buffer, quoting=csv.QUOTE_ALL).writerow(
+        [
+            _csv_text(cell) if cell is None or isinstance(cell, str) else cell
+            for cell in cells
+        ]
+    )
+    return buffer.getvalue()
+
+
+def _export_timestamp(
+    value: datetime | None, fmt: str = EXPORT_TIMESTAMP_FORMAT
+) -> str | None:
+    """A stored time as UTC text in ``fmt``, which a spreadsheet reads as a date.
+
+    ``None`` stays ``None``.
+    """
+    if value is None:
+        return None
+    return normalize_datetime_from_db(value).strftime(fmt)
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+class _ExportCellBuilder:
+    """One conversation cell, built block by block without holding the history.
+
+    Only a prefix of at most ``EXPORT_CELL_CHAR_LIMIT`` UTF-16 units is kept;
+    everything after it is only counted. Excel counts a cell in UTF-16 code
+    units, so a character outside the BMP counts twice and is never split. The
+    result is the blocks joined by a blank line and cut at the limit, with a
+    marker stating how many units were dropped.
+    """
+
+    __slots__ = ("_parts", "_kept", "_dropped", "_full", "_started")
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._kept = 0
+        self._dropped = 0
+        self._full = False
+        self._started = False
+
+    def _append(self, text: str) -> None:
+        units = _utf16_units(text)
+        if self._full:
+            self._dropped += units
+            return
+        if self._kept + units <= EXPORT_CELL_CHAR_LIMIT:
+            self._parts.append(text)
+            self._kept += units
+            return
+        kept_chars = 0
+        for char in text:
+            char_units = _utf16_units(char)
+            if self._kept + char_units > EXPORT_CELL_CHAR_LIMIT:
+                break
+            self._kept += char_units
+            kept_chars += 1
+        self._parts.append(text[:kept_chars])
+        self._dropped += units - _utf16_units(text[:kept_chars])
+        self._full = True
+
+    def add_block(self, block: str) -> None:
+        if self._started:
+            self._append("\n\n")
+        self._append(block)
+        self._started = True
+
+    def finish(self) -> str:
+        text = "".join(self._parts)
+        if self._dropped:
+            text += f"\n\n[truncated: {self._dropped:,} more characters]"
+        return text
+
+
+def _export_role_label(role: str | None) -> str:
+    return (role or "").capitalize() or "Unknown"
+
+
+def _export_message_block(role: str | None, content: str | None, at: Any) -> str:
+    stamp = _export_timestamp(at, EXPORT_MESSAGE_TIMESTAMP_FORMAT)
+    when = f"[{stamp} UTC]" if stamp is not None else EXPORT_TIME_UNKNOWN
+    return f"{when} {_export_role_label(role)}:\n{content or ''}"
+
+
+def _finish_export_cells(cells: dict[int, _ExportCellBuilder]) -> dict[int, str]:
+    """Join each cell and release it, so one cell's pieces are in memory at a time."""
+    finished: dict[int, str] = {}
+    for task_id in list(cells):
+        finished[task_id] = cells.pop(task_id).finish()
+    return finished
+
+
+def _load_export_transcripts(db: Session, task_ids: Sequence[int]) -> dict[int, str]:
+    """The conversation cell for each of ``task_ids`` that has displayed messages.
+
+    A message shows when the detail page shows it, in the detail page's order.
+    A v1 message is written as stored; a v2 message is the text the detail
+    page's event projection produces, and a v2 question gets the same choice
+    text the v1 writer stores. A task whose v2 events cannot be projected gets
+    ``EXPORT_CONVERSATION_UNAVAILABLE``. A task without messages has no key.
+    Messages are read ``EXPORT_MESSAGE_FETCH_ROWS`` rows at a time and each cell
+    keeps only its truncated prefix, and a finished cell is released as soon as
+    it is joined, so memory per batch does not grow with the number of messages;
+    a single message is still read whole.
+    """
+    ids = list(task_ids)
+    cells: dict[int, _ExportCellBuilder] = {}
+
+    v1_rows = db.execute(
+        select(
+            TaskChatMessage.task_id,
+            TaskChatMessage.role,
+            TaskChatMessage.content,
+            TaskChatMessage.created_at,
+        )
+        .join(Task, Task.id == TaskChatMessage.task_id)
+        .where(
+            Task.id.in_(ids),
+            Task.conversation_storage_version == 1,
+            displayed_message_clause(TaskChatMessage.message_metadata),
+        )
+        .order_by(
+            TaskChatMessage.task_id,
+            TaskChatMessage.created_at.isnot(None),
+            TaskChatMessage.created_at,
+            TaskChatMessage.role != "user",
+            TaskChatMessage.id,
+        )
+        .execution_options(yield_per=EXPORT_MESSAGE_FETCH_ROWS)
+    )
+    try:
+        for task_id, role, content, created_at in v1_rows:
+            cells.setdefault(int(task_id), _ExportCellBuilder()).add_block(
+                _export_message_block(role, content, created_at)
+            )
+    finally:
+        v1_rows.close()
+
+    unavailable: set[int] = set()
+    v2_events = db.scalars(
+        select(TaskExecutionEvent)
+        .join(Task, Task.id == TaskExecutionEvent.task_id)
+        .where(
+            Task.id.in_(ids),
+            Task.conversation_storage_version == 2,
+            TaskExecutionEvent.scope_id == "root",
+            TaskExecutionEvent.sequence <= Task.conversation_event_sequence,
+            TaskExecutionEvent.kind.in_(MESSAGE_EVENT_KINDS),
+        )
+        .order_by(TaskExecutionEvent.task_id, TaskExecutionEvent.sequence)
+        .execution_options(yield_per=EXPORT_MESSAGE_FETCH_ROWS)
+    )
+    try:
+        for event in v2_events:
+            task_id = int(event.task_id)
+            if task_id in unavailable:
+                continue
+            try:
+                message = project_event_message(event)
+            except ValueError:
+                logger.warning(
+                    "Conversation export could not project the events of task %s",
+                    task_id,
+                    exc_info=True,
+                )
+                cells.pop(task_id, None)
+                unavailable.add(task_id)
+                continue
+            if message is None or is_display_none_metadata(message["message_metadata"]):
+                continue
+            content = message["content"]
+            if event.kind == "agent_message" and message["message_type"] == "question":
+                # The v1 writer stores a question with its choices as text; the
+                # projection keeps them as data for the page's buttons.
+                try:
+                    content = build_assistant_transcript_content(
+                        content, message["interactions"]
+                    ).strip()
+                except (TypeError, ValueError, AttributeError):
+                    logger.warning(
+                        "Conversation export could not write the choices of "
+                        "event %s (task %s)",
+                        event.event_id,
+                        task_id,
+                        exc_info=True,
+                    )
+            cells.setdefault(task_id, _ExportCellBuilder()).add_block(
+                _export_message_block(message["role"], content, message["created_at"])
+            )
+    finally:
+        v2_events.close()
+
+    transcripts = _finish_export_cells(cells)
+    for task_id in unavailable:
+        transcripts[task_id] = EXPORT_CONVERSATION_UNAVAILABLE
+    return transcripts
+
+
+def _export_rows(db: Session, result_rows: Iterator[Any]) -> Iterator[tuple[Any, ...]]:
+    """Export cells for every main-query row; conversations load one batch at a time."""
+    while batch := list(islice(result_rows, EXPORT_FETCH_BATCH)):
+        transcripts = _load_export_transcripts(db, [int(row[0]) for row in batch])
+        for (
+            task_id,
+            agent_name,
+            row_ui_source,
+            status,
+            title,
+            created_at,
+            last_activity_at,
+            message_count,
+            total_tokens,
+            description,
+            output,
+            error_message,
+        ) in batch:
+            yield (
+                int(task_id),
+                agent_name,
+                _source_label(row_ui_source),
+                _status_text(status),
+                title,
+                _export_timestamp(created_at),
+                _export_timestamp(last_activity_at),
+                int(message_count or 0),
+                int(total_tokens or 0),
+                description,
+                output,
+                error_message,
+                transcripts.get(int(task_id), ""),
+            )
+
+
+def _export_too_large(reason: str, limit: int) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={"code": EXPORT_TOO_LARGE_CODE, "reason": reason, "limit": limit},
+    )
+
+
+def _write_export_file(
+    rows: Iterable[Sequence[Any]],
+) -> tempfile.SpooledTemporaryFile[bytes]:
+    """The CSV (UTF-8 with BOM, header first) in a rewound temporary file.
+
+    Raises a 422 ``_export_too_large`` once more than ``EXPORT_ROW_LIMIT`` rows
+    or ``EXPORT_BYTE_LIMIT`` bytes would be written. On any failure the file is
+    closed before the error propagates.
+    """
+    raw = tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_BYTES)
+    wrapper = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+    try:
+        written = 0
+        wrapper.write(header := _csv_line(EXPORT_COLUMNS))
+        written += len(header.encode("utf-8"))
+        for row_count, cells in enumerate(rows, start=1):
+            if row_count > EXPORT_ROW_LIMIT:
+                raise _export_too_large("rows", EXPORT_ROW_LIMIT)
+            line = _csv_line(cells)
+            written += len(line.encode("utf-8"))
+            if written > EXPORT_BYTE_LIMIT:
+                raise _export_too_large("bytes", EXPORT_BYTE_LIMIT)
+            wrapper.write(line)
+        wrapper.flush()
+        # Detach so collecting the wrapper does not close the file.
+        wrapper.detach()
+        raw.seek(0)
+    except BaseException:
+        with suppress(ValueError):
+            wrapper.close()
+        raw.close()
+        raise
+    return raw
+
+
+def _iter_export_file(
+    raw: tempfile.SpooledTemporaryFile[bytes],
+) -> Iterator[bytes]:
+    while chunk := raw.read(EXPORT_READ_CHUNK_BYTES):
+        yield chunk
+
+
+@router.get("/export")
+def export_conversation_logs(
+    source: str = Query("all"),
+    agent_id: int | None = Query(None),
+    search: str | None = Query(None),
+    active_from: Annotated[datetime | None, Query()] = None,
+    active_to: Annotated[datetime | None, Query()] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """Export the filtered conversation logs as a CSV, one row per conversation.
+
+    Takes the list's filters and returns exactly the rows the list shows when
+    paged to the end, in the same order. More than ``EXPORT_ROW_LIMIT`` rows or
+    ``EXPORT_BYTE_LIMIT`` bytes is a 422 with no file. This is a plain ``def``
+    so FastAPI runs the blocking reads and writes in a worker thread. The
+    database session is released before the file is streamed.
+    """
+    normalized_source = _validated_source_filter(source)
+    window_start, window_end = _activity_window(active_from, active_to)
+    search_value = search.strip() if search else None
+    source_query, ui_source = _conversation_source_query(
+        db,
+        user,
+        agent_id=agent_id,
+        search=search_value,
+        active_from=window_start,
+        active_to=window_end,
+    )
+    filtered_query = source_query.filter(ui_source.isnot(None))
+    if normalized_source != "all":
+        filtered_query = filtered_query.filter(ui_source == normalized_source)
+
+    activity = _latest_message_activity_subquery(
+        db, filtered_query.with_entities(Task.id).statement.correlate(None)
+    )
+    last_activity = _last_activity_expression(activity)
+    # One row more than the limit is read so exceeding it is observable.
+    rows = (
+        filtered_query.outerjoin(activity, activity.c.task_id == Task.id)
+        .outerjoin(Agent, Agent.id == Task.agent_id)
+        .with_entities(
+            Task.id,
+            Agent.name,
+            ui_source,
+            Task.status,
+            Task.title,
+            Task.created_at,
+            last_activity,
+            activity.c.message_count,
+            Task.total_tokens,
+            Task.description,
+            Task.output,
+            Task.error_message,
+        )
+        .order_by(last_activity.desc(), Task.id.desc())
+        .limit(EXPORT_ROW_LIMIT + 1)
+        .yield_per(EXPORT_FETCH_BATCH)
+    )
+    # The result is closed here, on every path: a cursor left to garbage
+    # collection would close after the connection was back in the pool.
+    result_rows = iter(rows)
+    try:
+        raw = _write_export_file(_export_rows(db, result_rows))
+    finally:
+        result_rows.close()
+    # Return the connection to the pool now; ``get_db`` would otherwise hold it
+    # until the response has been sent.
+    db.close()
+    filename = datetime.now(timezone.utc).strftime("conversation-logs-%Y%m%d-%H%M%S")
+    return StreamingResponse(
+        _iter_export_file(raw),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}.csv"',
+            "Cache-Control": "no-store",
+        },
+        background=BackgroundTask(raw.close),
+    )
+
+
 @router.get("/{task_id}")
-async def get_conversation_log_detail(
+def get_conversation_log_detail(
     task_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -1002,6 +1557,8 @@ async def get_conversation_log_detail(
     expired answers ``410 task_expired`` to exactly those callers and 404 to
     everyone else; the list never includes it.
     """
+    # FastAPI runs this sync endpoint in its worker pool so DB I/O cannot
+    # block the web event loop.
     query = _base_task_query(db, user).filter(Task.id == task_id)
     task = query.first()
     if task is None:
@@ -1011,8 +1568,9 @@ async def get_conversation_log_detail(
     if ui_source is None:
         raise HTTPException(status_code=404, detail="Conversation log not found")
 
+    # Hidden messages (a client's resume signal) are plumbing, not conversation.
     messages = (
-        list(task.chat_messages or []) if task.conversation_storage_version == 1 else []
+        _visible_chat_messages(task) if task.conversation_storage_version == 1 else []
     )
     file_reference_records = load_assistant_file_reference_records(
         db,
@@ -1024,8 +1582,14 @@ async def get_conversation_log_detail(
 
         view = load_event_display_snapshot(db, int(task.id))
         transcript = []
-        for message in view.messages:
+        shown = [
+            message
+            for message in view.messages
+            if not is_display_none_metadata(message.get("message_metadata"))
+        ]
+        for message in shown:
             item = dict(message)
+            item.pop("message_metadata", None)
             if item["role"] == "assistant":
                 item["content"] = reconcile_assistant_file_references(
                     db,
@@ -1060,8 +1624,8 @@ async def get_conversation_log_detail(
             positioned.append((position, item))
         transcript = [item for _, item in sorted(positioned, key=lambda pair: pair[0])]
         event_activity = (
-            len(view.messages),
-            max((item["created_at"] for item in view.messages), default=None),
+            len(shown),
+            max((item["created_at"] for item in shown), default=None),
         )
     else:
         transcript = _serialize_transcript_with_events(

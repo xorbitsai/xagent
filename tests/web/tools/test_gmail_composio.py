@@ -12,14 +12,17 @@ import base64
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from email import policy
 from email.parser import BytesParser
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import httplib2
 import pytest
 from googleapiclient.discovery import build
+from mcp.types import CallToolResult
 
 from tests.web.tools.conftest import (
     ACCOUNT_ID,
@@ -27,6 +30,10 @@ from tests.web.tools.conftest import (
     COMPOSIO_USER,
     _Response,
 )
+from xagent.core.model.chat.token_context import TokenContextManager
+from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
+from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
+from xagent.core.tools.core.mcp.composio_requests import COMPOSIO_REQUESTS_META_KEY
 from xagent.web.tools import config as tools_config
 from xagent.web.tools.mcp import composio_proxy, gmail, google_api_proxy
 
@@ -47,6 +54,25 @@ _NOT_FOUND = {
         "message": "Requested entity was not found.",
         "errors": [{"message": "Not Found", "domain": "global"}],
     }
+}
+# A metadata read that names no header returns every header, in the order
+# the mail carries them; one of them is spelled differently from the name the
+# tool reads, to keep its case-insensitive lookup covered.
+_METADATA_MESSAGE = {
+    "id": "m1",
+    "threadId": "t1",
+    "snippet": "the numbers",
+    "payload": {
+        "headers": [
+            {"name": "Delivered-To", "value": "ada@example.com"},
+            {"name": "Received", "value": "by mx.example.com with SMTP id abc"},
+            {"name": "DKIM-Signature", "value": "v=1; a=rsa-sha256; d=example.com"},
+            {"name": "subject", "value": "Quarterly numbers"},
+            {"name": "To", "value": "Ada <ada@example.com>"},
+            {"name": "From", "value": "Grace <grace@example.com>"},
+            {"name": "Date", "value": "Mon, 10 Nov 2025 09:00:00 +0000"},
+        ]
+    },
 }
 _BATCH_BOUNDARY = "gmail-tools-batch"
 
@@ -82,7 +108,11 @@ def _batch_part(request_id: str, status: int, body: str) -> str:
 
 
 class FakeNativeHttp:
-    """A native grant's transport: one JSON answer, or a batch answer."""
+    """A native grant's transport: one JSON answer, or a batch answer.
+
+    ``batch_request_body`` keeps the ``multipart/mixed`` body the batch was
+    sent with, so a test can read the requests it carried.
+    """
 
     def __init__(
         self, list_body: dict[str, Any], parts: list[tuple[str, int, str]]
@@ -91,9 +121,11 @@ class FakeNativeHttp:
         self._batch_body = (
             "".join(_batch_part(*part) for part in parts) + f"--{_BATCH_BOUNDARY}--\r\n"
         )
+        self.batch_request_body = ""
 
     def request(self, uri, method=None, body=None, headers=None):
         if "batch" in uri:
+            self.batch_request_body = body
             response = httplib2.Response(
                 {"content-type": f'multipart/mixed; boundary="{_BATCH_BOUNDARY}"'}
             )
@@ -217,6 +249,78 @@ def test_search_reads_each_message_through_the_proxy(proxy, monkeypatch):
     )
 
 
+def test_search_reads_subjects_from_every_header_on_a_composio_grant(
+    proxy, monkeypatch
+):
+    """A metadata read that names no header returns every header. Asking for
+    ``metadataHeaders`` twice puts the same query name twice in one request,
+    and the proxy appears to keep one value of it (replies carried From but
+    not Subject), so every subject read "No Subject"."""
+    proxy.answer("/messages/m1", 200, _METADATA_MESSAGE)
+    proxy.answer("/messages", 200, {"messages": [{"id": "m1"}]})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result = json.loads(gmail.gmail_search_messages("q", max_results=1))
+
+    assert result["messages"] == [
+        {
+            "id": "m1",
+            "threadId": "t1",
+            "snippet": "the numbers",
+            "subject": "Quarterly numbers",
+            "from": "Grace <grace@example.com>",
+        }
+    ]
+    list_call, message_call = proxy.calls
+    assert list_call["endpoint"] == (
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+    )
+    query = [item for item in message_call["parameters"] if item["type"] == "query"]
+    assert {"name": "format", "value": "metadata", "type": "query"} in query
+    assert [item for item in query if item["name"] == "metadataHeaders"] == []
+
+
+def test_a_composio_search_with_two_label_ids_is_refused_before_sending(
+    proxy, monkeypatch
+):
+    """The tool refuses a second label id itself and points at ``query``: on a
+    Composio grant a search takes one label id, and Gmail returns only the
+    messages that carry every label given, so one search per label would
+    merge into a wider result. The shared client's refusal stays as a
+    backstop."""
+    proxy.answer("/messages", 200, {"messages": []})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result = json.loads(
+        gmail.gmail_search_messages("q", label_ids=["INBOX", "STARRED"], max_results=1)
+    )
+
+    assert result["status"] == "error"
+    assert "one label id" in result["message"]
+    assert "query" in result["message"]
+    assert proxy.calls == []
+
+
+def test_a_composio_search_with_one_label_id_carries_it_once(proxy, monkeypatch):
+    """The ``gmail.search_seed_message`` smoke check searches by a single label
+    id on this path: the list request carries that one ``labelIds``
+    parameter."""
+    proxy.answer("/messages", 200, {"messages": []})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result = json.loads(
+        gmail.gmail_search_messages(label_ids=["INBOX"], max_results=10)
+    )
+
+    assert result["status"] == "success"
+    (list_call,) = proxy.calls
+    assert list_call["endpoint"] == (
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+    )
+    label_ids = [item for item in list_call["parameters"] if item["name"] == "labelIds"]
+    assert label_ids == [{"name": "labelIds", "value": "INBOX", "type": "query"}]
+
+
 def test_search_with_no_messages_sends_only_the_list_request(proxy, monkeypatch):
     proxy.answer("/messages", 200, {"messages": []})
     monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
@@ -242,7 +346,9 @@ def test_read_threads_sends_one_request_per_thread(proxy, monkeypatch):
         ],
         "errors": None,
     }
-    assert [call["endpoint"] for call in proxy.calls] == [
+    # The two requests are sent concurrently, so the order in which they reach
+    # the proxy is not fixed; only the order of the results is.
+    assert sorted(call["endpoint"] for call in proxy.calls) == [
         "https://gmail.googleapis.com/gmail/v1/users/me/threads/t1",
         "https://gmail.googleapis.com/gmail/v1/users/me/threads/t2",
     ]
@@ -431,20 +537,18 @@ def test_a_composio_refusal_is_reported_without_secrets(proxy, monkeypatch):
 
 def test_the_batch_fallback_output_matches_a_native_batch(monkeypatch, proxy):
     """The same messages, one tool run through a real native batch and one
-    through the proxy, come back as the same JSON."""
+    through the proxy, come back as the same messages and the same error. The
+    native run still asks for the two headers by name, so the request URI in
+    the error text differs between the two paths."""
     list_body = {"messages": [{"id": "m1"}, {"id": "m2"}]}
-    native_service = build(
-        "gmail",
-        "v1",
-        http=FakeNativeHttp(
-            list_body,
-            [
-                ("1", 200, json.dumps(_MESSAGE)),
-                ("2", 404, json.dumps(_NOT_FOUND)),
-            ],
-        ),
-        static_discovery=True,
+    native_http = FakeNativeHttp(
+        list_body,
+        [
+            ("1", 200, json.dumps(_MESSAGE)),
+            ("2", 404, json.dumps(_NOT_FOUND)),
+        ],
     )
+    native_service = build("gmail", "v1", http=native_http, static_discovery=True)
 
     for name in (
         composio_proxy.COMPOSIO_API_KEY_ENV,
@@ -464,10 +568,17 @@ def test_the_batch_fallback_output_matches_a_native_batch(monkeypatch, proxy):
     monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
     proxied_output = json.loads(gmail.gmail_search_messages("q", max_results=2))
 
-    assert proxied_output == native_output
-    assert native_output["status"] == "success"
-    assert native_output["messages"][0]["subject"] == "Hello"
+    assert proxied_output["status"] == native_output["status"] == "success"
+    assert proxied_output["messages"] == native_output["messages"]
+    assert len(proxied_output["errors"]) == len(native_output["errors"]) == 1
+    assert "HttpError 404" in proxied_output["errors"][0]
     assert "HttpError 404" in native_output["errors"][0]
+    assert native_output["messages"][0]["subject"] == "Hello"
+    # A native grant still asks Gmail for the two headers by name.
+    assert (
+        "metadataHeaders=Subject&metadataHeaders=From" in native_http.batch_request_body
+    )
+    assert "metadataHeaders" not in json.dumps(proxy.calls)
 
 
 def test_a_composio_gmail_grant_gets_the_composio_launch_variables(monkeypatch):
@@ -940,3 +1051,164 @@ def test_a_group_send_echoed_with_rewritten_whitespace_stays_bounded(
     assert "A" * 64 not in text
     assert "@example.com" not in text
     assert elapsed < 1.0, "a rewritten echo must not multiply the body's cost"
+
+
+# --- Metering: one usage row per Composio request ----------------------------
+
+
+def _gmail_metering_adapter() -> MCPToolAdapter:
+    return MCPToolAdapter(
+        mcp_tool=SimpleNamespace(
+            name="gmail_search_messages",
+            description="Search Gmail messages",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "max_results": {"type": "integer"},
+                    "label_ids": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        ),
+        connection={
+            "transport": "stdio",
+            "command": "python",
+            "args": [],
+            "composio": True,
+        },
+        name_prefix="mcp_Gmail_",
+        source_server="gmail",
+    )
+
+
+def _session_running_gmail():
+    """A session whose calls run the real Gmail MCP tool in this process."""
+
+    class _GmailSession:
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments, **kwargs):
+            return await gmail.mcp.call_tool(name, arguments)
+
+    @asynccontextmanager
+    async def _fake_create_session(_connection):
+        yield _GmailSession()
+
+    return _fake_create_session
+
+
+def _answer_search(proxy, message_ids: list[str]) -> None:
+    """Answer one list request and one metadata read per message id."""
+    for message_id in message_ids:
+        proxy.answer(
+            f"/messages/{message_id}",
+            200,
+            {**_MESSAGE, "id": message_id, "threadId": f"t-{message_id}"},
+        )
+    proxy.answer("/messages", 200, {"messages": [{"id": m} for m in message_ids]})
+
+
+async def _search_through_the_adapter(monkeypatch, arguments: dict[str, Any]):
+    monkeypatch.setattr(mcp_adapter_module, "create_session", _session_running_gmail())
+    adapter = _gmail_metering_adapter()
+    with TokenContextManager() as manager:
+        result = await adapter.run_json_async(arguments)
+        details = manager.get_usage().details
+    return result, details
+
+
+@pytest.mark.asyncio
+async def test_the_gmail_result_reports_the_requests_composio_accepted(
+    proxy, monkeypatch
+):
+    _answer_search(proxy, ["msg0", "msg1"])
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async with create_connected_server_and_client_session(
+        gmail.mcp._mcp_server
+    ) as session:
+        result = await session.call_tool("gmail_search_messages", {"max_results": 2})
+
+    assert isinstance(result, CallToolResult)
+    assert result.meta == {COMPOSIO_REQUESTS_META_KEY: 3}
+    assert len(proxy.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_ten_message_search_records_its_eleven_requests(proxy, monkeypatch):
+    # One list plus one metadata read per message: eleven billed requests.
+    message_ids = [f"msg{number}" for number in range(10)]
+    _answer_search(proxy, message_ids)
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result, details = await _search_through_the_adapter(
+        monkeypatch, {"max_results": 10}
+    )
+
+    assert result["is_error"] is False
+    assert len(proxy.calls) == 11
+    assert len(details) == 11
+    assert {row["call_type"] for row in details} == {"composio"}
+    assert {row["unit"] for row in details} == {"requests"}
+    assert {row["quantity"] for row in details} == {1.0}
+    assert {row["model_id"] for row in details} == {"platform/composio"}
+
+
+@pytest.mark.asyncio
+async def test_a_composio_refusal_records_nothing(proxy, monkeypatch):
+    proxy.answer_with(500, {"error": {"message": "rate limited"}})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result, details = await _search_through_the_adapter(
+        monkeypatch, {"max_results": 10}
+    )
+
+    assert json.loads(result["content"][0]["text"])["status"] == "error"
+    assert len(proxy.calls) == 1
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_a_search_refused_before_sending_records_nothing(proxy, monkeypatch):
+    # Two label ids are refused on a Composio grant before the list request.
+    proxy.answer("/messages", 200, {"messages": []})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result, details = await _search_through_the_adapter(
+        monkeypatch, {"max_results": 1, "label_ids": ["INBOX", "STARRED"]}
+    )
+
+    assert json.loads(result["content"][0]["text"])["status"] == "error"
+    assert proxy.calls == []
+    assert details == []
+
+
+@pytest.mark.asyncio
+async def test_a_partly_failed_batch_records_only_the_accepted_requests(
+    proxy, monkeypatch
+):
+    # msg0 is read, msg1 answers 404 (Composio accepted and relayed it), and
+    # msg2 is refused by Composio itself. The list and the first two reads are
+    # billed; the refused read is not.
+    proxy.answer(
+        "/messages/msg0", 200, {**_MESSAGE, "id": "msg0", "threadId": "t-msg0"}
+    )
+    proxy.answer("/messages/msg1", 404, _NOT_FOUND)
+    proxy.by_endpoint.append(
+        ("/messages/msg2", _Response(500, {"error": {"message": "rate limited"}}))
+    )
+    proxy.answer(
+        "/messages",
+        200,
+        {"messages": [{"id": "msg0"}, {"id": "msg1"}, {"id": "msg2"}]},
+    )
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result, details = await _search_through_the_adapter(monkeypatch, {"max_results": 3})
+
+    payload = json.loads(result["content"][0]["text"])
+    assert len(payload["errors"]) == 2
+    assert len(proxy.calls) == 4
+    assert len(details) == 3

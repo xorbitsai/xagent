@@ -2,9 +2,11 @@ from .actor_mcp_connection import ActorMCPServerConnection
 from .actor_oauth_flow import ActorOAuthFlowState
 from .agent import Agent
 from .agent_api_key import AgentApiKey
+from .agent_version import AgentVersion
 from .api_idempotency_key import ApiIdempotencyKey
 from .auto_model import AutoModelCandidate, AutoModelConfig
 from .background_job import BackgroundJob, BackgroundJobStatus, BackgroundJobType
+from .browser_session import BrowserIdleEnforcement, BrowserSession
 from .chat_message import TaskChatMessage
 from .custom_api import CustomApi, UserCustomApi
 from .database import Base, get_db, get_engine, get_session_local
@@ -18,9 +20,12 @@ from .mcp import MCPServer, UserMCPServer
 from .mcp_oauth import MCPOAuthClient, MCPOAuthFlowState, MCPOAuthGrant
 from .model import Model
 from .oauth_provider import OAuthProvider
+from .oauth_revocation_fence import OAuthRevocationFence
 from .oidc_consumed_token import OidcConsumedToken
 from .public_mcp import PublicMCPApp, PublicMCPAppAudit
 from .sandbox import DurableSandboxLifecycle, SandboxInfo, SandboxSnapshot
+from .serving_generation import ServingGeneration
+from .shopify_store_lock import ShopifyStoreLock
 from .skill import UserSkill, UserSkillFile
 from .system_setting import SystemSetting
 from .task import DAGExecution, Task, TaskConnectorRuntimeContext
@@ -87,6 +92,7 @@ __all__ = [
     "TaskAdmissionPacing",
     "TaskAdmissionBucket",
     "TaskAdmissionTicket",
+    "ServingGeneration",
     "TaskExecutionCommand",
     "TaskInputReceipt",
     "ApiIdempotencyKey",
@@ -112,9 +118,12 @@ __all__ = [
     "SystemSetting",
     "Agent",
     "AgentApiKey",
+    "AgentVersion",
     "AutoModelConfig",
     "AutoModelCandidate",
     "BackgroundJob",
+    "BrowserIdleEnforcement",
+    "BrowserSession",
     "BackgroundJobStatus",
     "BackgroundJobType",
     "GmailWatchState",
@@ -131,9 +140,11 @@ __all__ = [
     "UserSkill",
     "UserSkillFile",
     "OAuthProvider",
+    "OAuthRevocationFence",
     "OidcConsumedToken",
     "PublicMCPApp",
     "PublicMCPAppAudit",
+    "ShopifyStoreLock",
     "Workforce",
     "WorkforceAgent",
     "WorkforceRun",

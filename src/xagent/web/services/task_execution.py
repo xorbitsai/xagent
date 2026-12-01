@@ -73,6 +73,10 @@ from ...core.agent.checkpoint import (
     CheckpointUnavailableError,
 )
 from ...core.agent.interruption import InterruptionReason
+from ...core.agent.result_card import (
+    RESULT_CARD_MESSAGE_TYPE,
+    result_card_metadata,
+)
 from ...core.agent.runner import (
     InjectionDisposition,
     UserMessageInjectionOutcome,
@@ -137,7 +141,13 @@ from .task_lease_service import (
     task_lease_attempt_predicate,
 )
 from .task_settlement_report import RecordedInterruption, SettlementReport
-from .turn_settlement import TurnFacts, report_turn_settled, settled_outcome
+from .turn_settlement import (
+    TurnFacts,
+    TurnUsage,
+    bind_settlement_turn,
+    report_turn_settled,
+    settled_outcome,
+)
 
 if TYPE_CHECKING:
     from .task_setup_snapshot import TaskSetupSnapshot
@@ -536,20 +546,28 @@ class _DeferredInjectionRejectedRetryableError(RuntimeError):
         self.fenced = fenced
 
 
-def _resume_cancel_settlement_error(task_source: str | None) -> str:
+def _resume_cancel_settlement_error(
+    task_source: str | None, *, explicit_cancel: bool
+) -> str:
     """Settlement text for a cancelled resume, matching a cancelled run.
 
     An external visitor reads this text in the transcript, and the external
-    cancel command recognizes it as its own settled outcome.
+    cancel command recognizes it as its own settled outcome. An SDK resume
+    stopped by an explicit cancel (``explicit_cancel``) settles with the
+    text the SDK cancel command recognizes.
     """
     from .external_task_cancel import (
         EXTERNAL_TASK_SOURCE,
         EXTERNAL_TURN_INTERRUPTED_MESSAGE,
     )
+    from .sdk_task_cancel import sdk_cancel_settlement_text
 
     if task_source == EXTERNAL_TASK_SOURCE:
         return EXTERNAL_TURN_INTERRUPTED_MESSAGE
-    return "resume execution cancelled"
+    return (
+        sdk_cancel_settlement_text(task_source, explicit_cancel=explicit_cancel)
+        or "resume execution cancelled"
+    )
 
 
 def client_safe_error_message(
@@ -1028,6 +1046,22 @@ def _persist_agent_outbound_event(
                     turn_id=turn_id,
                 )
 
+        elif (card_metadata := result_card_metadata(data)) is not None:
+            task = db.query(DatabaseTask).filter(DatabaseTask.id == task_id).first()
+            task_user_id = _task_user_id(task) if task else None
+            if task and task_user_id is not None:
+                persist_assistant_message_no_commit(
+                    db,
+                    task_id=task_id,
+                    user_id=task_user_id,
+                    content=data["message"],
+                    message_type=RESULT_CARD_MESSAGE_TYPE,
+                    message_metadata=card_metadata,
+                    source_event_id=str(trace_event.event_id),
+                    execution_event_id=execution_event_id,
+                    turn_id=turn_id,
+                )
+
         if authoritative:
             from .task_event_display import convert_display_event
 
@@ -1055,7 +1089,11 @@ def _persist_agent_outbound_event(
 
 def _agent_outbound_event_type(payload: Dict[str, Any]) -> str:
     message_type = str(payload.get("message_type") or "info")
-    if bool(payload.get("expect_response")) or message_type == "question":
+    if (
+        bool(payload.get("expect_response"))
+        or message_type == "question"
+        or result_card_metadata(payload) is not None
+    ):
         return "agent_message"
     return "agent_progress"
 
@@ -2183,10 +2221,19 @@ def _finalize_task_execution_result_isolated(
     prepared_outputs: _PreparedTaskFileOutputs | None = None,
     turn_id: str | None = None,
     input_message_id: int | None = None,
+    run_usage: TurnUsage | None = None,
 ) -> _TaskExecutionFinalization:
-    """Persist one task result in a worker-owned, ownership-fenced session."""
+    """Persist one task result in a worker-owned, ownership-fenced session.
+
+    ``run_usage`` is the usage of the run that produced ``result``; when given,
+    the answer or failure row stores it in its ``message_metadata``. It is
+    stored for the embedding application and never sent to clients.
+    """
     from ..models.chat_message import TaskChatMessage
-    from .chat_history_service import persist_assistant_message_no_commit
+    from .chat_history_service import (
+        persist_assistant_message_no_commit,
+        run_usage_message_metadata,
+    )
 
     if prepared_outputs is None:
         resolved_output_user_id = task_user_id
@@ -2554,6 +2601,7 @@ def _finalize_task_execution_result_isolated(
                     ),
                     turn_id=turn_id,
                     content_is_reconciled=True,
+                    message_metadata=run_usage_message_metadata(run_usage),
                 )
                 if (
                     assistant_message is not None
@@ -2977,6 +3025,7 @@ async def execute_task_background(
                     ),
                     turn_id=history_turn_id,
                     input_message_id=before_message_id,
+                    run_usage=(turn_facts.usage if turn_facts is not None else None),
                 )
             )
         )
@@ -3430,11 +3479,19 @@ def _finalize_resumed_task(
     result: Dict[str, Any],
     task_lease: TaskLease,
     prepared_outputs: _PreparedTaskFileOutputs,
+    run_usage: TurnUsage | None = None,
 ) -> dict[str, Any]:
-    """Persist one fenced resumed result in a single worker transaction."""
+    """Persist one fenced resumed result in a single worker transaction.
+
+    ``run_usage`` is the usage of the resumed run that produced ``result``;
+    when given, the answer or failure row stores it in its ``message_metadata``.
+    """
     from ..models.agent import Agent
     from ..models.chat_message import TaskChatMessage
-    from .chat_history_service import persist_assistant_message_no_commit
+    from .chat_history_service import (
+        persist_assistant_message_no_commit,
+        run_usage_message_metadata,
+    )
     from .task_orchestrator import sync_trigger_run_status
 
     finalized: dict[str, Any] = {
@@ -3604,6 +3661,7 @@ def _finalize_resumed_task(
                 message_type=ASSISTANT_RESPONSE_MESSAGE_TYPE,
                 turn_id=result_turn_id,
                 content_is_reconciled=True,
+                message_metadata=run_usage_message_metadata(run_usage),
             )
             orm_task = cast(Any, task)
             orm_task.output = output
@@ -3619,6 +3677,7 @@ def _finalize_resumed_task(
                     message_type=TASK_FAILURE_MESSAGE_TYPE,
                     turn_id=result_turn_id,
                     content_is_reconciled=True,
+                    message_metadata=run_usage_message_metadata(run_usage),
                 )
             orm_task = cast(Any, task)
             orm_task.output = None
@@ -3768,11 +3827,14 @@ def _settle_resumed_task_lease(
     interruption: InterruptionReason | None = None,
     report: SettlementReport | None = None,
     classify_unknown_tool_effect: bool = False,
+    run_usage: TurnUsage | None = None,
 ) -> bool:
     """Delegate resume cleanup to the shared run/runner-fenced lifecycle.
 
     ``classify_unknown_tool_effect`` is for a resumed run that raised, as
-    for a new run (see ``settle_task_lease_isolated``).
+    for a new run (see ``settle_task_lease_isolated``). ``run_usage`` is the
+    usage of the resumed run being cleaned up; it is stored on the failure
+    row the settlement writes.
     """
     from .assistant_history_safety import CLIENT_SAFE_FAILURE_MESSAGE_TYPE
     from .external_task_cancel import EXTERNAL_TURN_INTERRUPTED_MESSAGE
@@ -3787,6 +3849,7 @@ def _settle_resumed_task_lease(
             client_message_type=CLIENT_SAFE_FAILURE_MESSAGE_TYPE,
             turn_id=turn_id,
             report=report,
+            run_usage=run_usage,
         )
     return settle_task_lease_isolated(
         lease,
@@ -3795,6 +3858,7 @@ def _settle_resumed_task_lease(
         classify_unknown_tool_effect=classify_unknown_tool_effect,
         interruption=interruption,
         report=report,
+        run_usage=run_usage,
     )
 
 
@@ -4132,6 +4196,8 @@ async def execute_resume_background(
             )
 
         if lease is None:
+            from .sdk_task_cancel import sdk_cancel_settlement_text
+
             prior_status_box: list[TaskStatus] = []
             run_not_resumable_box: list[bool] = []
             ended_status_box: list[TaskStatus] = []
@@ -4147,9 +4213,21 @@ async def execute_resume_background(
                     ended_status_out=ended_status_box,
                     history_turn_id_out=history_turn_id_box,
                 ),
+                # Evaluated when the cleanup runs, after the cancellation
+                # that triggers it has been recorded as explicit or not.
                 lambda acquired: _settle_resumed_task_lease(
                     acquired,
-                    error_message="resume cancelled during lease acquisition",
+                    error_message=(
+                        sdk_cancel_settlement_text(
+                            trusted_task_source,
+                            explicit_cancel=(
+                                background_task_manager.cancel_was_requested(
+                                    resume_owner_task
+                                )
+                            ),
+                        )
+                        or "resume cancelled during lease acquisition"
+                    ),
                     turn_id=delivery_turn_id,
                 ),
             )
@@ -4409,6 +4487,9 @@ async def execute_resume_background(
                                     "display_message"
                                 ),
                                 files=pending_user_message.get("files"),
+                                message_metadata=pending_user_message.get(
+                                    "message_metadata"
+                                ),
                                 turn_id=pending_user_message.get("turn_id"),
                                 request_interrupt=False,
                                 reason="deferred websocket user message",
@@ -4651,6 +4732,9 @@ async def execute_resume_background(
             UserContext(task_owner_user_id),
             ExecutionScopeContext(execution_scope),
             bind_task_lease_context(lease),
+            # While this run executes, live input is told the turn this run's
+            # settlement reports.
+            bind_settlement_turn(task_id, lease.run_id, history_turn_id or None),
         ):
             result = await run_while_task_lease_owned(
                 agent_service.resume_execution_by_id(
@@ -4751,6 +4835,7 @@ async def execute_resume_background(
                         result=result,
                         task_lease=lease,
                         prepared_outputs=outputs_for_finalizer,
+                        run_usage=facts.usage,
                     )
                 )
             )
@@ -4881,7 +4966,12 @@ async def execute_resume_background(
         )
         return
     except asyncio.CancelledError:
-        settlement_error = _resume_cancel_settlement_error(trusted_task_source)
+        settlement_error = _resume_cancel_settlement_error(
+            trusted_task_source,
+            explicit_cancel=background_task_manager.cancel_was_requested(
+                resume_owner_task
+            ),
+        )
         logger.info(f"V2 resume background task {task_id} cancelled")
         await record_accepted_delivery()
         if delivery_turn_id is not None and not delivery_was_dispatched:
@@ -5243,7 +5333,10 @@ async def execute_resume_background(
                             # one is never resendable).
                             settlement_error = (
                                 settlement_error
-                                or _resume_cancel_settlement_error(trusted_task_source)
+                                or _resume_cancel_settlement_error(
+                                    trusted_task_source,
+                                    explicit_cancel=explicit_cancel,
+                                )
                             )
                         settlement_report = SettlementReport()
                         if pause_for_input and not explicit_cancel:
@@ -5276,6 +5369,7 @@ async def execute_resume_background(
                                         settlement_classifies_unknown_tool_effect
                                     ),
                                     report=settlement_report,
+                                    run_usage=facts.usage,
                                 )
                             )
                         # Returned, not raised: no retention to record, even

@@ -148,6 +148,49 @@ describe("ChatMessage Session file capability", () => {
     expect(appContextMock.openFilePreview).not.toHaveBeenCalled()
   })
 
+  it("renders a persisted connector result card under an assistant message", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content="Cosmos is connected. Picking up your request now."
+        resultCard={{
+          title: "Query · top customers by revenue",
+          source: { name: "Azure Cosmos DB", logo: { mark: "◎", bg: "#0078D4", fg: "#fff" } },
+          items: ["Contoso Ltd · $182,400"],
+          footnote: "1 of 1,284 customers · read-only query",
+        }}
+      />,
+    )
+    expect(screen.getByTestId("connector-result-card")).toBeInTheDocument()
+    expect(screen.getByText("Query · top customers by revenue")).toBeInTheDocument()
+    expect(screen.getByText("1 of 1,284 customers · read-only query")).toBeInTheDocument()
+  })
+
+  it("shows no generating indicator beside a result card whose message text is empty", () => {
+    const card = {
+      title: "Query · top customers",
+      source: { name: "Azure Cosmos DB", logo: { mark: "◎", bg: "#0078D4", fg: "#fff" } },
+      items: ["Contoso Ltd · $182,400"],
+    }
+    const indicator = /^common\.(planning|thinking)$/
+    // Control: the same empty message without a card does show the indicator.
+    const { unmount } = render(<ChatMessage role="assistant" content="" showEmptyStatus taskStatus="running" />)
+    expect(screen.getByText(indicator)).toBeInTheDocument()
+    unmount()
+    render(<ChatMessage role="assistant" content="" showEmptyStatus taskStatus="running" resultCard={card} />)
+    expect(screen.getByTestId("connector-result-card")).toBeInTheDocument()
+    expect(screen.queryByText(indicator)).toBeNull()
+  })
+
+  it.each([
+    ["only connector entries", [{ type: "connect_connector", field: "a", label: "A" }], false],
+    ["a connector entry beside another type", [{ type: "connect_connector", field: "a", label: "A" }, { type: "text_input", field: "b", label: "B" }], true],
+    ["no connector entry", [{ type: "text_input", field: "b", label: "B" }], true],
+  ])("keeps the separator above the form only when something other than cards renders: %s", (_label, interactions, separator) => {
+    const { container } = render(<ChatMessage role="assistant" content="Q" interactions={interactions} />)
+    expect(container.querySelector(".border-t.pt-4") !== null).toBe(separator)
+  })
+
   it("passes the resolved file capability to clarification interactions", () => {
     appContextMock.filesDisabled = true
 
@@ -833,6 +876,50 @@ describe("ChatMessage Session file capability", () => {
     )
     expect(screen.getByText(text)).toBeInTheDocument()
     expect(container.querySelectorAll(".dot")).toHaveLength(dots)
+  })
+
+  it("shows no avatar beside the status line unless the caller names the agent", () => {
+    const { container } = render(<ChatMessage role="assistant" content={null} taskStatus="running" />)
+
+    expect(container.querySelector("img")).toBeNull()
+  })
+
+  it.each([
+    ["running", null, true],
+    ["running", "reconnecting", true],
+    ["running", "lost", false],
+    ["paused", null, false],
+    ["waiting_for_user", null, false],
+  ] as const)("shows the agent's avatar while %s with notice %s, thinking: %s", (taskStatus, notice, thinking) => {
+    const { container } = render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        taskStatus={taskStatus}
+        connectionNotice={notice}
+        agent={{ name: "Maya", avatar: "/avatars/maya.png" }}
+      />,
+    )
+
+    const avatar = container.querySelector("img")
+    expect(avatar).toHaveAttribute("src", "/avatars/maya.png")
+    // The status text beside it already says what is happening.
+    expect(avatar).toHaveAttribute("alt", "")
+    expect(avatar?.classList.contains("motion-safe:animate-pulse")).toBe(thinking)
+  })
+
+  it("leaves the agent's avatar off a turn that already has its answer", () => {
+    const { container } = render(
+      <ChatMessage role="assistant" content="Here you go." agent={{ name: "Maya", avatar: "/avatars/maya.png" }} />,
+    )
+
+    expect(container.querySelector('img[src="/avatars/maya.png"]')).toBeNull()
+  })
+
+  it("marks the user's bubble as a surface the agent accent can tint", () => {
+    render(<ChatMessage role="user" content="Find flights" />)
+
+    expect(screen.getByText("Find flights").closest(".agent-accent-surface")).toHaveClass("bg-secondary")
   })
 
   it("ignores the app connection notice when the caller does not pass one", () => {

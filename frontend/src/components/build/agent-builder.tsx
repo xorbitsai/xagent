@@ -27,7 +27,6 @@ import { useApp } from "@/contexts/app-context-chat"
 import { useAuth } from "@/contexts/auth-context"
 import { useMcpApps } from "@/contexts/mcp-apps-context"
 import { renderFileMentionsHtml } from "@/components/chat/FileChip"
-import { escapeHtml } from "@/lib/html-escape"
 import { readSendDisposition, readSendErrorCode, readSendReason } from "@/components/chat/clarification-delivery"
 import { clientErrorTranslationKey } from "@/lib/client-errors"
 import type { TranslationKey } from "@/i18n/translations"
@@ -239,7 +238,7 @@ function WebhookSecretsAlert({
 }
 
 export function AgentBuilder({ agentId }: AgentBuilderProps) {
-  const MAX_INSTRUCTIONS_LENGTH = 8192;
+  const MAX_INSTRUCTIONS_LENGTH = 10000;
   const { state, setTaskId, sendMessage, dispatch, closeFilePreview } = useApp()
   const { t, locale } = useI18n()
   const { apps: officialApps, getAppIcon, refresh: refreshMcpApps } = useMcpApps()
@@ -563,13 +562,34 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       .replace(/\n$/, "");
   };
 
-  const handleInstructionsInput = () => {
+  // A fixed id keeps repeated truncations (e.g. typing at the limit)
+  // updating one toast instead of stacking new ones.
+  const warnInstructionsTruncated = (droppedCount: number) => {
+    toast.warning(
+      t("builds.configForm.instructions.truncatedToast", {
+        max: MAX_INSTRUCTIONS_LENGTH.toLocaleString(),
+        dropped: droppedCount.toLocaleString(),
+      }),
+      { id: "instructions-truncated" }
+    );
+  };
+
+  // Publishes the editor content to state. If the content is still over
+  // MAX_INSTRUCTIONS_LENGTH it keeps only the first MAX_INSTRUCTIONS_LENGTH
+  // characters. Paste clips its own text before inserting it and trims any
+  // remaining overflow from what it inserted, so this cut is the last resort
+  // for typing at the limit and for content that was already over the limit.
+  // droppedByCaller is what the caller already removed; it is added to
+  // anything cut here so one user action shows a single toast with the total.
+  const syncInstructionsFromEditor = (droppedByCaller: number) => {
     const editor = instructionsRef.current;
     if (!editor) return;
 
     let text = serializeInstructionsContent(editor);
+    let droppedCount = droppedByCaller;
 
     if (text.length > MAX_INSTRUCTIONS_LENGTH) {
+      droppedCount += text.length - MAX_INSTRUCTIONS_LENGTH;
       text = text.substring(0, MAX_INSTRUCTIONS_LENGTH);
 
       let html = renderFileMentionsHtml(text);
@@ -590,37 +610,71 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       sel?.addRange(range);
     }
 
+    if (droppedCount > 0) {
+      warnInstructionsTruncated(droppedCount);
+    }
+
     lastInstructionsRef.current = text;
     setInstructions(text);
 
     fileMention.checkTrigger();
   };
 
+  // Used as the editor's onInput handler, so it must not take arguments of
+  // its own: React passes the input event as the first argument.
+  const handleInstructionsInput = () => syncInstructionsFromEditor(0);
+
   const fileMention = useFileMention(instructionsRef, containerRef, handleInstructionsInput, t);
+
+  // Removes characters from the end of the nodes a paste just inserted until
+  // the editor fits MAX_INSTRUCTIONS_LENGTH or those nodes are gone. The room
+  // measured before the insert can be a character or two short:
+  // serializeInstructionsContent collapses runs of three or more line breaks
+  // and drops a trailing one, and an insert inside or after such a run makes
+  // those line breaks count again. Trimming the inserted nodes keeps that
+  // overflow out of the user's existing text. Returns the inserted nodes that
+  // are still in the editor, in order.
+  const trimPastedOverflow = (editor: HTMLElement, inserted: Node[]): Node[] => {
+    const kept = [...inserted];
+    let excess = serializeInstructionsContent(editor).length - MAX_INSTRUCTIONS_LENGTH;
+    while (excess > 0 && kept.length > 0) {
+      const last = kept[kept.length - 1];
+      if (last.nodeType === Node.TEXT_NODE && (last as Text).data.length > excess) {
+        const text = last as Text;
+        text.data = text.data.slice(0, text.data.length - excess);
+      } else {
+        last.parentNode?.removeChild(last);
+        kept.pop();
+      }
+      excess = serializeInstructionsContent(editor).length - MAX_INSTRUCTIONS_LENGTH;
+    }
+    return kept;
+  };
 
   const handleInstructionsPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const text = normalizeLineBreaks(e.clipboardData.getData("text/plain"));
-
-    const currentLength = lastInstructionsRef.current.length;
-    const availableSpace = MAX_INSTRUCTIONS_LENGTH - currentLength;
-
-    if (availableSpace <= 0) {
-      return;
-    }
-
-    let textToInsert = text;
-    if (text.length > availableSpace) {
-      textToInsert = text.substring(0, availableSpace);
-    }
+    const pastedText = normalizeLineBreaks(e.clipboardData.getData("text/plain"));
+    let droppedFromPaste = 0;
 
     const editor = instructionsRef.current;
     if (editor) {
       editor.focus();
       const selection = window.getSelection();
-      if (selection && selection.rangeCount > 0) {
-        const range = selection.getRangeAt(0);
-        range.deleteContents();
+      const range = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+      // Remove the selection the paste replaces before measuring, so replaced
+      // text does not count against the limit.
+      range?.deleteContents();
+      // Clip the pasted text, never the existing content, to the room left.
+      // The measurement can fall a character or two short, so any overflow
+      // left after the insert is trimmed from the inserted text as well.
+      const room = Math.max(
+        0,
+        MAX_INSTRUCTIONS_LENGTH - serializeInstructionsContent(editor).length
+      );
+      const textToInsert = pastedText.substring(0, room);
+      let keptLength = 0;
+
+      if (textToInsert) {
         const fragment = document.createDocumentFragment();
         const parts = textToInsert.split("\n");
         parts.forEach((part, index) => {
@@ -629,20 +683,37 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             fragment.appendChild(document.createElement("br"));
           }
         });
-        const lastNode = fragment.lastChild;
-        range.insertNode(fragment);
-        if (lastNode) {
-          const newRange = document.createRange();
-          newRange.setStartAfter(lastNode);
-          newRange.collapse(true);
-          selection.removeAllRanges();
-          selection.addRange(newRange);
+        const inserted = Array.from(fragment.childNodes);
+        if (range && selection) {
+          range.insertNode(fragment);
+        } else {
+          editor.appendChild(fragment);
         }
-      } else {
-        editor.innerHTML += escapeHtml(textToInsert).replace(/\n/g, "<br>");
+
+        const kept = trimPastedOverflow(editor, inserted);
+        // Each kept <br> stands for one "\n" of the pasted text.
+        keptLength = kept.reduce(
+          (total, node) =>
+            total + (node.nodeType === Node.TEXT_NODE ? (node as Text).data.length : 1),
+          0
+        );
+
+        if (range && selection) {
+          const lastKept = kept[kept.length - 1];
+          const caret = document.createRange();
+          if (lastKept) {
+            caret.setStartAfter(lastKept);
+          } else {
+            caret.setStart(range.startContainer, range.startOffset);
+          }
+          caret.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(caret);
+        }
       }
+      droppedFromPaste = pastedText.length - keptLength;
     }
-    handleInstructionsInput();
+    syncInstructionsFromEditor(droppedFromPaste);
   };
 
   // Handle click on delete button for chips
@@ -785,11 +856,59 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setTaskId(record.taskId, { navigate: false })
   }, [closeFilePreview, setTaskId])
 
+  // A chosen file's preview URL is created when the file is chosen and released
+  // when it is replaced, removed or saved, so the preview is there in the same
+  // commit as the file and never outlives it.
+  const [logoPreview, setLogoPreview] = useState<{ file: File; url: string } | null>(null)
+  const logoPreviewUrlRef = useRef<string | null>(null)
+  const releaseLogoPreview = useCallback(() => {
+    if (logoPreviewUrlRef.current) URL.revokeObjectURL(logoPreviewUrlRef.current)
+    logoPreviewUrlRef.current = null
+  }, [])
+
+  const selectLogo = useCallback((file: File) => {
+    releaseLogoPreview()
+    const url = URL.createObjectURL(file)
+    logoPreviewUrlRef.current = url
+    setLogoPreview({ file, url })
+    setLogoFile(file)
+    setLogoRemoved(false)
+  }, [releaseLogoPreview])
+
+  const removeLogo = useCallback(() => {
+    releaseLogoPreview()
+    setLogoPreview(null)
+    setLogoFile(null)
+    setLogoUrl(null)
+    setLogoRemoved(true)
+    if (fileInputRef.current) {
+      fileInputRef.current.value = ""
+    }
+  }, [releaseLogoPreview])
+
+  // A save clears the chosen file without going through removeLogo.
+  useEffect(() => {
+    if (logoFile) return
+    releaseLogoPreview()
+    setLogoPreview(null)
+  }, [logoFile, releaseLogoPreview])
+  useEffect(() => releaseLogoPreview, [releaseLogoPreview])
+
+  const logoSrc = logoFile
+    ? (logoPreview?.file === logoFile ? logoPreview.url : null)
+    : logoUrl ? `${getApiUrl()}${logoUrl}` : null
+  const logoControls = useMemo(
+    () => ({ src: logoSrc, select: selectLogo, remove: removeLogo }),
+    [logoSrc, selectLogo, removeLogo],
+  )
+
   const loadedAgentId = originalData?.id
   const builderSettings = useAgentBuilderSettingsExtension({
     agentId: localAgentId ? Number(localAgentId) : undefined,
     enabled: !readOnly && (!localAgentId || String(loadedAgentId) === localAgentId),
     saving: isCreating,
+    agentName: name,
+    logo: logoControls,
   })
   // previewConfigKey reads the model seed and the MCP list; opening a record
   // before either lands would have it invalidated straight away. This waits
@@ -1326,20 +1445,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   }
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setLogoFile(e.target.files[0])
-      setLogoRemoved(false)
-    }
+    if (e.target.files && e.target.files[0]) selectLogo(e.target.files[0])
   }
 
   const handleRemoveLogo = (e: React.MouseEvent) => {
     e.stopPropagation()
-    setLogoFile(null)
-    setLogoUrl(null)
-    setLogoRemoved(true)
-    if (fileInputRef.current) {
-      fileInputRef.current.value = ""
-    }
+    removeLogo()
   }
 
   const fileToBase64 = (file: File): Promise<string> => {
@@ -2181,7 +2292,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
       <fieldset disabled={readOnly} className={viewMode === "flow" ? "hidden" : "contents"}>
       <div className="space-y-6">
-        {/* Logo Upload */}
+        {/* Logo Upload: a distribution's avatar panel stands in for it. */}
+        {builderSettings.avatarPanel ?? (
         <div className="space-y-2">
           <Label>{t("builds.configForm.logo.label")}</Label>
           <div className="flex items-center gap-4">
@@ -2190,10 +2302,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 className={`h-16 w-16 rounded-lg border border-dashed border-muted-foreground/50 flex items-center justify-center bg-background overflow-hidden transition-colors ${readOnly ? "cursor-default" : "cursor-pointer hover:bg-muted/50"}`}
                 onClick={readOnly ? undefined : () => fileInputRef.current?.click()}
               >
-                {logoFile ? (
-                  <img src={URL.createObjectURL(logoFile)} alt="Logo" className="h-full w-full object-cover" />
-                ) : logoUrl ? (
-                  <img src={`${getApiUrl()}${logoUrl}`} alt="Logo" className="h-full w-full object-cover" />
+                {logoSrc ? (
+                  <img src={logoSrc} alt="Logo" className="h-full w-full object-cover" />
                 ) : (
                   <Upload className="h-6 w-6 text-muted-foreground" />
                 )}
@@ -2218,6 +2328,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             />
           </div>
         </div>
+        )}
 
         {/* Name */}
         <div className="space-y-2">
@@ -2303,7 +2414,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             {instructions.length >= MAX_INSTRUCTIONS_LENGTH && (
               <div className="flex items-center gap-2 mt-2 text-destructive bg-destructive/10 px-3 py-2 rounded-md text-sm">
                 <XCircle className="h-4 w-4" />
-                <span>{t("builds.configForm.instructions.maxLengthExceeded")}</span>
+                <span>
+                  {t("builds.configForm.instructions.maxLengthExceeded", {
+                    max: MAX_INSTRUCTIONS_LENGTH.toLocaleString(),
+                  })}
+                </span>
               </div>
             )}
           </div>

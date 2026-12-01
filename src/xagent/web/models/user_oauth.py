@@ -108,6 +108,21 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     provider = Column(String(50), nullable=False)  # e.g. "google-drive"
+    # The OAuth provider that issued this row's tokens, by its
+    # ``OAuthProvider.provider_name`` (``google``, ``github``, ...). It is
+    # distinct from ``provider`` above, which is the connecting app's key: a
+    # custom app ``acme-mail`` backed by Google stores ``provider="acme-mail"``
+    # and ``oauth_provider="google"``. The issuer is a fact known only when
+    # the tokens are written (the callback's provider route), so it is
+    # recorded then and never re-derived from the mutable catalog, whose
+    # ``provider_name`` an admin may change or delete afterwards.
+    #
+    # NULL means the issuer is unknown: a Composio-backed row (its grant
+    # belongs to Composio's own OAuth app, never this deployment's client),
+    # or a pre-existing native row whose issuer the backfill migration
+    # (20261115_user_oauth_issuer) could not prove. Provider-side revocation
+    # treats NULL as "do not revoke" and never guesses.
+    oauth_provider = Column(String(50), nullable=True)
     resource_owner_key = Column(
         String(USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH), nullable=True
     )
@@ -120,6 +135,12 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
         String, nullable=True
     )  # The user's ID in the provider system
     email = Column(String, nullable=True)
+    # The exact callback URI sent with the authorization that minted this
+    # grant. A provider that requires redirect_uri again on refresh (Deputy)
+    # must receive this value, not whatever the provider row advertises now.
+    # NULL means the grant predates the column or came from an older release;
+    # the refresh resolves the configured (pre-switch) callback for it.
+    redirect_uri = Column(String(1000), nullable=True)
     # A per-connection value some providers need beyond a fixed API domain,
     # reused for different shapes by whichever provider populates it:
     # Salesforce's per-org API host (a real URL), Deputy's per-install API

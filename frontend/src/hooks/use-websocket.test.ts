@@ -12,6 +12,7 @@ import {
   RECONNECT_MAX_DELAY_MS,
   classifyClose,
   reconnectDelayMs,
+  type ChatDelivery,
   type ConnectionPhaseFacts,
   type WebSocketConnection,
   deriveConnectionPhase,
@@ -20,6 +21,7 @@ import {
 } from "./use-websocket"
 import { refreshStoredAccessToken } from "@/lib/api-wrapper"
 import { AUTH_CACHE_KEY, readAuthCache, readAuthSessionSnapshot, type AuthSessionSnapshot } from "@/lib/auth-cache"
+import { AUTH_REVALIDATE_EVENT } from "@/lib/idle-session"
 
 const authState = vi.hoisted(() => ({
   user: { id: "user-1" } as { id: string } | null,
@@ -1625,6 +1627,7 @@ describe("useWebSocket normalized connections", () => {
       message: "create lazily",
       context: { timezone: expect.any(String) },
       client_message_id: "session-turn-1",
+      input_mode: "text",
     })
 
     act(() => socket.receive({
@@ -2832,6 +2835,47 @@ describe("useWebSocket normalized connections", () => {
     })
   })
 
+  it.each([4010, 1008])("asks for a session check and does not reconnect when a login socket closes with %i", async code => {
+    const revalidate = vi.fn()
+    window.addEventListener(AUTH_REVALIDATE_EVENT, revalidate)
+    const { result } = renderHook(() => useWebSocket({
+      connection: sessionConnection({
+        credentialOwner: { kind: "auth-context", accessToken: "access", userId: "user-1" },
+      }),
+    }))
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+    const socket = MockWebSocket.instances[0]
+    socket.protocol = "xagent-session-v1"
+    act(() => socket.open())
+    vi.useFakeTimers()
+    try {
+      act(() => socket.triggerClose(code))
+      // Past the longest first reconnect delay (base delay plus jitter).
+      await act(async () => { vi.advanceTimersByTime(2 * RECONNECT_BASE_DELAY_MS) })
+
+      expect(revalidate).toHaveBeenCalledOnce()
+      expect(result.current.connectionError).not.toBeNull()
+      expect(MockWebSocket.instances).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      window.removeEventListener(AUTH_REVALIDATE_EVENT, revalidate)
+    }
+  })
+
+  it("leaves the browser login alone when a socket with its own credentials closes with 4010", async () => {
+    const revalidate = vi.fn()
+    window.addEventListener(AUTH_REVALIDATE_EVENT, revalidate)
+    renderHook(() => useWebSocket({ connection: sessionConnection() }))
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+    const socket = MockWebSocket.instances[0]
+    socket.protocol = "xagent-session-v1"
+    act(() => socket.open())
+    act(() => socket.triggerClose(4010))
+
+    expect(revalidate).not.toHaveBeenCalled()
+    window.removeEventListener(AUTH_REVALIDATE_EVENT, revalidate)
+  })
+
   it.each([
     ["external credentials", () => sessionConnection()],
     ["missing auth lineage", () => ({
@@ -3535,12 +3579,14 @@ describe("useWebSocket normalized connections", () => {
         expect(socket.send).toHaveBeenCalledTimes(1)
         const raw = socket.send.mock.calls[0][0] as string
         const timezone = resolveReportedTimezone()
-        // The frame a send without a source has always produced, key order included.
+        // The frame a send without a source has always produced, key order
+        // included; a Session connection also marks how the message was entered.
         const unchanged: Record<string, unknown> = {
           type: "chat",
           message: "continue",
           client_message_id: clientMessageId,
           ...(requestId ? { request_id: requestId } : {}),
+          ...(mode === "omit" ? { input_mode: "text" } : {}),
           ...(timezone ? { context: { timezone } } : {}),
           ...(mode === "required" ? { task_id: 7 } : {}),
         }
@@ -3571,6 +3617,346 @@ describe("useWebSocket normalized connections", () => {
       act(() => socket.receive({ type: "message_accepted", client_message_id: "msg-both" }))
       await delivery
     })
+  })
+
+  describe("chat frames mark how the message was entered", () => {
+    type Shape = {
+      name: string
+      args: Parameters<ReturnType<typeof useWebSocket>["sendChatMessage"]>
+    }
+    const SHAPES: Shape[] = [
+      { name: "plain", args: ["hi", undefined, false, "m-1"] },
+      { name: "with a request id", args: ["hi", undefined, false, "m-1", "request-1"] },
+      { name: "with a source", args: ["hi", undefined, false, "m-1", undefined, undefined, 101] },
+      { name: "a new turn", args: ["hi", undefined, false, "m-1", undefined, undefined, undefined, "new_turn"] },
+      { name: "a send now", args: ["hi", undefined, false, "m-1", undefined, undefined, undefined, "send_now"] },
+      { name: "spoken", args: ["hi", undefined, false, "m-1", undefined, undefined, undefined, undefined, "voice"] },
+    ]
+
+    const openConnection = async (mode: "omit" | "required") => {
+      const hook = mode === "omit"
+        ? renderHook(() => useWebSocket({ connection: sessionConnection() }))
+        : renderHook(() => useWebSocket({ url: "ws://localhost", taskId: 7 }))
+      await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+      const socket = MockWebSocket.instances[0]
+      if (mode === "omit") socket.protocol = "xagent-session-v1"
+      act(() => socket.open())
+      return { ...hook, socket }
+    }
+
+    // Shapes the visitor-credential connection refuses before any frame goes out.
+    const refusedOnRequired = new Set(["with a source", "a new turn", "a send now"])
+
+    it.each(SHAPES.flatMap((shape) => (["omit", "required"] as const).map((mode) => [shape.name, mode, shape] as const)))(
+      "input_mode rides every session frame shape: %s on a %s connection",
+      async (_name, mode, shape) => {
+        const { result, socket } = await openConnection(mode)
+        const delivery = result.current.sendChatMessage(...shape.args)
+
+        if (mode === "required" && refusedOnRequired.has(shape.name)) {
+          await expect(delivery).rejects.toMatchObject({ disposition: "not_sent" })
+          expect(socket.send).not.toHaveBeenCalled()
+          return
+        }
+        const raw = socket.send.mock.calls[0][0] as string
+        const frame = JSON.parse(raw) as Record<string, unknown>
+        expect("input_mode" in frame).toBe(mode === "omit")
+        if (mode === "omit") expect(frame.input_mode).toBe(shape.name === "spoken" ? "voice" : "text")
+        else expect(raw).not.toContain("input_mode")
+        act(() => socket.receive({ type: "message_accepted", client_message_id: "m-1" }))
+        await delivery
+      },
+    )
+
+    it.each(["text", "voice"] as const)("a resend keeps the input mode: %s", async (value) => {
+      const { result, socket } = await openConnection("omit")
+      const args: Shape["args"] = value === "voice"
+        ? ["hi", undefined, false, "m-resend", undefined, undefined, undefined, undefined, "voice"]
+        : ["hi", undefined, false, "m-resend"]
+
+      const first = result.current.sendChatMessage(...args)
+      act(() => socket.receive({
+        type: "message_rejected",
+        client_message_id: "m-resend",
+        error_code: "message_attachment_unavailable",
+      }))
+      await expect(first).rejects.toThrow()
+      const second = result.current.sendChatMessage(...args)
+
+      const [firstFrame, secondFrame] = socket.send.mock.calls.map((call) => JSON.parse(call[0] as string))
+      expect(firstFrame.input_mode).toBe(value)
+      expect(secondFrame.input_mode).toBe(firstFrame.input_mode)
+      act(() => socket.receive({ type: "message_accepted", client_message_id: "m-resend" }))
+      await second
+    })
+
+    describe("a frame that only the input marker pushes over the size limit", () => {
+      const LIMIT = 64 * 1024
+      const bytes = (text: string) => new TextEncoder().encode(text).byteLength
+      // A message of `fill` repeated until the frame, carrying `mode` marker or not,
+      // is exactly `target` bytes. `fill` is "a" (1 byte) or "é" (2 bytes).
+      const messageFor = (fill: string, target: number, marker: string | null) => {
+        const frame = (message: string) => JSON.stringify({
+          type: "chat",
+          message,
+          client_message_id: "m-big",
+          ...(marker ? { input_mode: marker } : {}),
+          context: { timezone: resolveReportedTimezone() },
+        })
+        const base = bytes(frame(""))
+        const gap = target - base
+        const unit = bytes(fill)
+        // Odd gaps cannot be filled with 2-byte characters alone: pad with one "a".
+        const message = fill.repeat(Math.floor(gap / unit)) + "a".repeat(gap % unit)
+        expect(bytes(frame(message))).toBe(target)
+        return message
+      }
+      const send = async (message: string, mode: "omit" | "required", voice: boolean) => {
+        const { result, socket } = await openConnection(mode)
+        const args: Shape["args"] = voice
+          ? [message, undefined, false, "m-big", undefined, undefined, undefined, undefined, "voice"]
+          : [message, undefined, false, "m-big"]
+        const delivery = result.current.sendChatMessage(...args)
+        const raw = socket.send.mock.calls[0][0] as string
+        act(() => socket.receive({ type: "message_accepted", client_message_id: "m-big" }))
+        await delivery
+        return raw
+      }
+
+      it.each(["text", "voice"] as const)("keeps the marker on a frame at the limit: %s", async (marker) => {
+        const voice = marker === "voice"
+        // Exactly at the limit with the marker: sent with it.
+        const atLimit = messageFor("a", LIMIT, marker)
+        const kept = await send(atLimit, "omit", voice)
+        expect(bytes(kept)).toBe(LIMIT)
+        expect(JSON.parse(kept).input_mode).toBe(marker)
+      })
+
+      it.each(["text", "voice"] as const)("drops the marker of a frame one byte over: %s", async (marker) => {
+        const voice = marker === "voice"
+        const message = messageFor("a", LIMIT + 1, marker)
+        const raw = await send(message, "omit", voice)
+        const frame = JSON.parse(raw) as Record<string, unknown>
+        expect("input_mode" in frame).toBe(false)
+        expect(Object.keys(frame)).toEqual(["type", "message", "client_message_id", "context"])
+        expect(bytes(raw)).toBeLessThanOrEqual(LIMIT)
+      })
+
+      it.each(["text", "voice"] as const)("counts UTF-8 bytes, not characters: %s", async (marker) => {
+        const voice = marker === "voice"
+        const message = messageFor("é", LIMIT + 1, marker)
+        // Fewer characters than bytes: a length check would let the frame through.
+        expect(message.length).toBeLessThan(LIMIT)
+        const raw = await send(message, "omit", voice)
+        expect(raw).not.toContain("input_mode")
+        expect(bytes(raw)).toBeLessThanOrEqual(LIMIT)
+      })
+
+      it.each(["text", "voice"] as const)("keeps the marker when the frame is over without it too: %s", async (marker) => {
+        const voice = marker === "voice"
+        const unmarkedAlready = messageFor("a", LIMIT + 1, null)
+        const raw = await send(unmarkedAlready, "omit", voice)
+        expect(JSON.parse(raw).input_mode).toBe(marker)
+        expect(bytes(raw)).toBeGreaterThan(LIMIT)
+      })
+
+      it.each(["text", "voice"] as const)("leaves a short message with the marker: %s", async (marker) => {
+        const raw = await send("short", "omit", marker === "voice")
+        expect(JSON.parse(raw).input_mode).toBe(marker)
+      })
+
+      it("sends a visitor-connection frame exactly as serialized", async () => {
+        const message = messageFor("a", LIMIT + 1, "text")
+        const raw = await send(message, "required", false)
+        expect(raw).not.toContain("input_mode")
+        expect(raw).toBe(JSON.stringify({
+          type: "chat",
+          message,
+          client_message_id: "m-big",
+          context: { timezone: resolveReportedTimezone() },
+          task_id: 7,
+        }))
+      })
+    })
+  })
+
+  describe("chat frames with a delivery declaration", () => {
+    const openSocket = async () => {
+      const hook = renderHook(() => useWebSocket({ connection: sessionConnection() }))
+      await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+      const socket = MockWebSocket.instances[0]
+      socket.protocol = "xagent-session-v1"
+      act(() => socket.open())
+      return { ...hook, socket }
+    }
+    const sentFrame = (socket: MockWebSocket, index = 0) =>
+      JSON.parse(socket.send.mock.calls[index][0] as string) as Record<string, unknown>
+
+    it("a declared new turn travels on the chat frame and a pending-question refusal maps to its code", async () => {
+      const { result, socket } = await openSocket()
+
+      const plain = result.current.sendChatMessage("plain", undefined, false, "msg-plain")
+      expect(sentFrame(socket, 0)).not.toHaveProperty("delivery")
+      act(() => socket.receive({ type: "message_accepted", client_message_id: "msg-plain" }))
+      await plain
+
+      const declared = result.current.sendChatMessage(
+        "declared", undefined, false, "msg-declared", undefined, undefined, undefined, "new_turn",
+      )
+      expect(sentFrame(socket, 1)).toMatchObject({
+        message: "declared",
+        client_message_id: "msg-declared",
+        delivery: "new_turn",
+      })
+      act(() => socket.receive({ type: "message_accepted", client_message_id: "msg-declared" }))
+      await declared
+
+      const refusal = async (id: string, frame: Record<string, unknown>) => {
+        const sent = result.current.sendChatMessage(
+          "queued", undefined, false, id, undefined, undefined, undefined, "new_turn",
+        )
+        const outcome = sent.then(() => null, (error: unknown) => error)
+        act(() => socket.receive({ type: "message_rejected", client_message_id: id, ...frame }))
+        return outcome
+      }
+
+      expect(await refusal("m-answer", {
+        rejection_outcome: "not_accepted", error_code: "interaction_response_required",
+      })).toMatchObject({
+        errorCode: "interaction_response_required",
+        disposition: "rejected",
+        message: "This conversation is waiting on a question above; answer it to continue.",
+      })
+    })
+
+    it("accepts the send_now delivery declaration", async () => {
+      const { result, socket } = await openSocket()
+      const sent = result.current.sendChatMessage(
+        "now", undefined, false, "msg-now", undefined, undefined, undefined, "send_now",
+      )
+      expect(sentFrame(socket, 0)).toMatchObject({
+        type: "chat",
+        message: "now",
+        client_message_id: "msg-now",
+        delivery: "send_now",
+      })
+      act(() => socket.receive({ type: "message_accepted", client_message_id: "msg-now" }))
+      await expect(sent).resolves.toEqual({ client_message_id: "msg-now", turn_id: "msg-now" })
+    })
+
+    it("resolves an applied acknowledgement with its marker", async () => {
+      const { result, socket } = await openSocket()
+      const sent = result.current.sendChatMessage(
+        "now", undefined, false, "msg-now", undefined, undefined, undefined, "send_now",
+      )
+      act(() => socket.receive({
+        type: "message_accepted", client_message_id: "msg-now", turn_id: "msg-now", live_input: "applied",
+      }))
+      await expect(sent).resolves.toEqual({
+        client_message_id: "msg-now", turn_id: "msg-now", live_input: "applied",
+      })
+    })
+
+    it.each([
+      ["a different string", "pending"],
+      ["a boolean", true],
+    ])("ignores an acknowledgement marker that is %s", async (_name, marker) => {
+      const { result, socket } = await openSocket()
+      const sent = result.current.sendChatMessage(
+        "now", undefined, false, "msg-now", undefined, undefined, undefined, "send_now",
+      )
+      act(() => socket.receive({
+        type: "message_accepted", client_message_id: "msg-now", turn_id: "msg-now", live_input: marker,
+      }))
+      await expect(sent).resolves.toEqual({ client_message_id: "msg-now", turn_id: "msg-now" })
+    })
+
+    it("does not read the marker on a rejection", async () => {
+      const { result, socket } = await openSocket()
+      const sent = result.current.sendChatMessage(
+        "now", undefined, false, "msg-now", undefined, undefined, undefined, "send_now",
+      )
+      const settled = sent.then(() => "resolved", () => "rejected")
+      act(() => socket.receive({
+        type: "message_rejected", client_message_id: "msg-now", rejection_outcome: "not_accepted",
+        error_code: "live_input_not_running", live_input: "applied",
+      }))
+      await expect(settled).resolves.toBe("rejected")
+    })
+
+    it("still refuses an unknown delivery declaration", async () => {
+      const { result, socket } = await openSocket()
+      const sent = result.current.sendChatMessage(
+        "now", undefined, false, "msg-bad", undefined, undefined, undefined, "inject" as unknown as ChatDelivery,
+      )
+      await expect(sent).rejects.toMatchObject({
+        message: "Message not sent: the delivery declaration is not valid.",
+        disposition: "not_sent",
+      })
+      expect(socket.send).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("chat frames checked against their delivery declaration", () => {
+    const DELIVERY_REFUSALS = {
+      connection: "A delivery declaration is not supported for this connection.",
+      request: "A delivery declaration cannot accompany an answer to a request.",
+      value: "Message not sent: the delivery declaration is not valid.",
+    } as const
+    const DELIVERIES = [undefined, "new_turn", "send_now", "inject"] as const
+    const CONNECTIONS = ["omit", "required"] as const
+    const REQUEST_IDS = [undefined, "request-1"] as const
+    const CASES = DELIVERIES.flatMap((delivery) => CONNECTIONS.flatMap((mode) => (
+      REQUEST_IDS.map((requestId) => [delivery, mode, requestId] as const)
+    )))
+
+    // The refusal a frame shape meets first, in the order the checks run.
+    const expectedRefusal = (
+      delivery: (typeof DELIVERIES)[number],
+      mode: "omit" | "required",
+      requestId: string | undefined,
+    ): string | null => {
+      if (delivery === undefined) return null
+      if (mode !== "omit") return DELIVERY_REFUSALS.connection
+      if (requestId) return DELIVERY_REFUSALS.request
+      if (delivery !== "new_turn" && delivery !== "send_now") return DELIVERY_REFUSALS.value
+      return null
+    }
+
+    it.each(CASES)(
+      "handles delivery %s on a %s connection with request id %s",
+      async (delivery, mode, requestId) => {
+        const hook = mode === "omit"
+          ? renderHook(() => useWebSocket({ connection: sessionConnection() }))
+          : renderHook(() => useWebSocket({ url: "ws://localhost", taskId: 7 }))
+        await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+        const socket = MockWebSocket.instances[0]
+        if (mode === "omit") socket.protocol = "xagent-session-v1"
+        act(() => socket.open())
+        const refusal = expectedRefusal(delivery, mode, requestId)
+
+        const sent = hook.result.current.sendChatMessage(
+          "continue", undefined, false, "msg-delivery", requestId, undefined, undefined,
+          delivery as ChatDelivery | undefined,
+        )
+
+        if (refusal) {
+          const outcome = sent.then(() => "delivered", (error: unknown) => error)
+          // Checked before awaiting: a frame that went out would wait for an ack.
+          await act(async () => {})
+          expect(socket.send).not.toHaveBeenCalled()
+          expect(await outcome).toMatchObject({ message: refusal, disposition: "not_sent" })
+          return
+        }
+
+        expect(socket.send).toHaveBeenCalledTimes(1)
+        const frame = JSON.parse(socket.send.mock.calls[0][0] as string) as Record<string, unknown>
+        if (delivery === undefined) expect(frame).not.toHaveProperty("delivery")
+        else expect(frame.delivery).toBe(delivery)
+        act(() => socket.receive({ type: "message_accepted", client_message_id: "msg-delivery" }))
+        await sent
+      },
+    )
   })
 
   it("rejects a coded unsuccessful 2xx batch upload before sending chat", async () => {

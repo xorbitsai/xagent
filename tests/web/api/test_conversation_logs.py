@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import csv
+import gc
+import io
 import logging
+import random
+import re
 import secrets
+import tempfile
+import tracemalloc
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
 import pytest
@@ -11,6 +18,7 @@ from sqlalchemy import and_, column, event, exists, literal_column, select, text
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.types import Boolean
 
+from xagent.web.api import conversation_logs
 from xagent.web.models.agent import Agent, AgentStatus
 from xagent.web.models.chat_message import TaskChatMessage
 from xagent.web.models.database import get_engine
@@ -723,6 +731,1289 @@ def test_conversation_logs_list_sorts_by_last_message_activity() -> None:
         stale_activity_task_id,
     ]
     assert logs[0]["last_activity_at"] == "2026-01-01T12:00:00+00:00"
+
+
+WINDOW_START = datetime(2026, 3, 10, tzinfo=timezone.utc)
+WINDOW_END = datetime(2026, 3, 11, tzinfo=timezone.utc)
+WINDOW_PARAMS = {
+    "active_from": "2026-03-10T00:00:00Z",
+    "active_to": "2026-03-11T00:00:00Z",
+}
+
+
+def _listed_ids(headers: dict[str, str], **params: Any) -> list[int]:
+    response = client.get("/api/conversation-logs", params=params, headers=headers)
+    assert response.status_code == 200, response.text
+    return [item["task_id"] for item in response.json()["logs"]]
+
+
+def _displayed_activity_in_window(
+    headers: dict[str, str], start: datetime, end: datetime
+) -> set[int]:
+    response = client.get(
+        "/api/conversation-logs", params={"per_page": 100}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    return {
+        item["task_id"]
+        for item in response.json()["logs"]
+        if start <= datetime.fromisoformat(item["last_activity_at"]) < end
+    }
+
+
+@pytest.mark.parametrize("inside", [True, False], ids=["inside", "outside"])
+@pytest.mark.parametrize("has_messages", [True, False], ids=["messages", "bare"])
+def test_activity_window_matches_displayed_last_activity_for_v1_rows(
+    has_messages: bool, inside: bool
+) -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    agent_id = _create_agent_row(user_id=user_id, name="Window Agent")
+    in_window = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
+    before = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
+    after = datetime(2026, 3, 12, 12, tzinfo=timezone.utc)
+    target_time = in_window if inside else after
+    opposite_time = before if inside else in_window
+
+    target_id = _create_task_row(
+        user_id=user_id,
+        title="target",
+        source="sdk",
+        is_visible=False,
+        agent_id=agent_id,
+        created_at=before,
+        # With messages, the message time decides; updated_at points the other
+        # way so a filter that read it instead would disagree with the list.
+        updated_at=opposite_time if has_messages else target_time,
+    )
+    if has_messages:
+        _add_chat_message(
+            task_id=target_id,
+            user_id=user_id,
+            role="user",
+            content="hello",
+            created_at=target_time,
+        )
+    # Controls on both sides of the window keep the result set non-trivial.
+    control_in = _create_task_row(
+        user_id=user_id,
+        title="control in",
+        source="sdk",
+        is_visible=False,
+        agent_id=agent_id,
+        created_at=before,
+        updated_at=in_window,
+    )
+    _create_task_row(
+        user_id=user_id,
+        title="control out",
+        source="sdk",
+        is_visible=False,
+        agent_id=agent_id,
+        created_at=before,
+        updated_at=before,
+    )
+
+    expected = _displayed_activity_in_window(headers, WINDOW_START, WINDOW_END)
+    assert (target_id in expected) is inside
+    assert control_in in expected
+    assert set(_listed_ids(headers, per_page=100, **WINDOW_PARAMS)) == expected
+
+
+def test_activity_window_scopes_counts_agents_and_logs_together() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    alpha = _create_agent_row(user_id=user_id, name="Alpha")
+    beta = _create_agent_row(user_id=user_id, name="Beta")
+    gamma = _create_agent_row(user_id=user_id, name="Gamma")
+    inside = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
+    outside = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
+
+    def make(title: str, source: str, agent_id: int, when: datetime) -> int:
+        return _create_task_row(
+            user_id=user_id,
+            title=title,
+            source=source,
+            is_visible=False,
+            agent_id=agent_id,
+            created_at=outside,
+            updated_at=when,
+        )
+
+    alpha_rest = make("alpha rest in", "sdk", alpha, inside)
+    make("alpha widget out", "widget", alpha, outside)
+    beta_widget = make("beta widget in", "widget", beta, inside)
+    make("gamma rest out", "sdk", gamma, outside)
+    make("gamma widget out", "widget", gamma, outside)
+
+    response = client.get(
+        "/api/conversation-logs", params=WINDOW_PARAMS, headers=headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert {item["task_id"] for item in body["logs"]} == {alpha_rest, beta_widget}
+    assert body["source_counts"] == {
+        "all": 2,
+        "widget": 1,
+        "rest_api": 1,
+        "shared_link": 0,
+        "webhook": 0,
+    }
+    assert {item["agent_id"] for item in body["agents"]} == {alpha, beta}
+    assert body["pagination"]["total"] == 2
+
+
+@pytest.mark.parametrize(
+    ("row_offset_us", "bound", "included"),
+    [(0, "start", True), (0, "end", False), (-1, "end", True), (-1, "start", False)],
+    ids=["at-start", "at-end", "just-before-end", "just-before-start"],
+)
+def test_activity_window_is_half_open(
+    row_offset_us: int, bound: str, included: bool
+) -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    edge = datetime(2026, 3, 10, 0, 0, 0, 123456, tzinfo=timezone.utc)
+    row_time = edge + timedelta(microseconds=row_offset_us)
+    task_id = _create_task_row(
+        user_id=user_id,
+        title="edge",
+        source="sdk",
+        is_visible=False,
+        created_at=row_time,
+        updated_at=row_time,
+    )
+    far = timedelta(days=1)
+    if bound == "start":
+        params = {
+            "active_from": edge.isoformat(),
+            "active_to": (edge + far).isoformat(),
+        }
+    else:
+        params = {
+            "active_from": (edge - far).isoformat(),
+            "active_to": edge.isoformat(),
+        }
+
+    assert (task_id in _listed_ids(headers, **params)) is included
+
+
+def test_activity_window_converts_offsets_to_utc() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    stored = datetime(2026, 11, 16, 1, 0, tzinfo=timezone.utc)
+    task_id = _create_task_row(
+        user_id=user_id,
+        title="utc 01:00",
+        source="sdk",
+        is_visible=False,
+        created_at=stored,
+        updated_at=stored,
+    )
+
+    offset_hit = _listed_ids(headers, active_from="2026-11-16T08:30:00+08:00")
+    utc_hit = _listed_ids(headers, active_from="2026-11-16T00:30:00Z")
+    offset_miss = _listed_ids(headers, active_from="2026-11-16T09:30:00+08:00")
+    utc_miss = _listed_ids(headers, active_from="2026-11-16T01:30:00Z")
+
+    assert offset_hit == utc_hit == [task_id]
+    assert offset_miss == utc_miss == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"active_from": "2026-03-10T00:00:00"},
+        {"active_to": "2026-03-10T00:00:00"},
+        {"active_from": "2026-03-10T00:00:00Z", "active_to": "2026-03-10T00:00:00Z"},
+        {"active_from": "2026-03-11T00:00:00Z", "active_to": "2026-03-10T00:00:00Z"},
+        {"active_from": "yesterday"},
+        {"active_to": "not-a-date"},
+    ],
+    ids=[
+        "naive-from",
+        "naive-to",
+        "from-equals-to",
+        "from-after-to",
+        "unparseable-from",
+        "unparseable-to",
+    ],
+)
+def test_activity_window_rejects_invalid_input(params: dict[str, str]) -> None:
+    response = client.get(
+        "/api/conversation-logs", params=params, headers=_admin_headers()
+    )
+
+    assert response.status_code == 422, response.text
+
+
+def test_list_sql_has_no_time_window_clause_without_time_parameters() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    _create_task_row(
+        user_id=user_id,
+        title="row",
+        source="sdk",
+        is_visible=False,
+        updated_at=datetime(2026, 3, 10, 12, tzinfo=timezone.utc),
+    )
+
+    def summary_statements(**params: Any) -> list[str]:
+        with _capture_sql_statements() as statements:
+            response = client.get(
+                "/api/conversation-logs", params=params, headers=headers
+            )
+        assert response.status_code == 200, response.text
+        return [
+            statement
+            for statement, _parameters in statements
+            if "GROUP BY" in statement and "count(tasks.id)" in statement
+        ]
+
+    without_window = summary_statements()
+    with_window = summary_statements(**WINDOW_PARAMS)
+
+    assert len(without_window) == 1
+    assert "task_chat_messages" not in without_window[0]
+    assert "task_execution_events" not in without_window[0]
+    assert len(with_window) == 1
+    assert "task_chat_messages" in with_window[0]
+    assert "task_execution_events" in with_window[0]
+
+
+EXPORT_URL = "/api/conversation-logs/export"
+EXPORT_HEADER = [
+    "conversation_id",
+    "agent",
+    "channel",
+    "status",
+    "title",
+    "started_at",
+    "last_activity_at",
+    "message_count",
+    "total_tokens",
+    "first_message",
+    "latest_answer",
+    "error_message",
+    "conversation",
+]
+FORMULA_PREFIXES = ["=", "+", "-", "@", "\t", "\r"]
+
+
+def _export(headers: dict[str, str], **params: Any) -> Any:
+    return client.get(EXPORT_URL, params=params, headers=headers)
+
+
+def _csv_rows(response: Any) -> list[list[str]]:
+    text = response.content.decode("utf-8-sig")
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def _exported_by_column(response: Any) -> list[dict[str, str]]:
+    header, *rows = _csv_rows(response)
+    return [dict(zip(header, row)) for row in rows]
+
+
+def _set_task_fields(task_id: int, **fields: Any) -> None:
+    db = _direct_db_session()
+    try:
+        db.query(Task).filter(Task.id == task_id).update(fields)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_export_returns_csv_with_bom_and_fixed_header() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    _create_task_row(user_id=user_id, title="row", source="sdk", is_visible=False)
+
+    response = _export(headers)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/csv")
+    assert response.headers["cache-control"] == "no-store"
+    assert re.fullmatch(
+        r'attachment; filename="conversation-logs-\d{8}-\d{6}\.csv"',
+        response.headers["content-disposition"],
+    )
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    assert _csv_rows(response)[0] == EXPORT_HEADER
+    assert len(_csv_rows(response)) == 2
+
+
+def test_export_with_no_rows_is_only_the_header() -> None:
+    response = _export(_admin_headers(), **WINDOW_PARAMS)
+
+    assert response.status_code == 200, response.text
+    assert _csv_rows(response) == [EXPORT_HEADER]
+
+
+def test_export_columns_carry_the_listed_values() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    agent_id = _create_agent_row(user_id=user_id, name="Export Agent")
+    created = datetime(2026, 3, 1, 8, tzinfo=timezone.utc)
+    last_message = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
+    task_id = _create_task_row(
+        user_id=user_id,
+        title="Export title",
+        description="first words",
+        output_text="latest reply",
+        source="widget",
+        is_visible=False,
+        agent_id=agent_id,
+        created_at=created,
+        updated_at=created,
+    )
+    _set_task_fields(task_id, error_message="boom")
+    _add_chat_message(
+        task_id=task_id,
+        user_id=user_id,
+        role="user",
+        content="hi",
+        created_at=created,
+    )
+    _add_chat_message(
+        task_id=task_id,
+        user_id=user_id,
+        role="assistant",
+        content="hello",
+        created_at=last_message,
+    )
+
+    (listed,) = client.get("/api/conversation-logs", headers=headers).json()["logs"]
+    (row,) = _exported_by_column(_export(headers))
+
+    assert listed["message_count"] == 2
+    assert row == {
+        "conversation_id": str(task_id),
+        "agent": "Export Agent",
+        "channel": "Widget",
+        "status": "completed",
+        "title": "Export title",
+        "started_at": "2026-03-01 08:00:00",
+        "last_activity_at": "2026-03-10 12:00:00",
+        "message_count": str(listed["message_count"]),
+        "total_tokens": "8",
+        "first_message": "first words",
+        "latest_answer": "latest reply",
+        "error_message": "boom",
+        "conversation": (
+            "[2026-03-01 08:00 UTC] User:\nhi\n\n[2026-03-10 12:00 UTC] Assistant:\nhello"
+        ),
+    }
+
+
+def test_export_prefixes_formula_like_text_in_every_text_column() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    agent_id = _create_agent_row(user_id=user_id, name="=agent")
+    task_id = _create_task_row(
+        user_id=user_id,
+        title="+title",
+        description="-first",
+        output_text="@answer",
+        source="sdk",
+        is_visible=False,
+        agent_id=agent_id,
+    )
+    _set_task_fields(task_id, error_message="\t=error")
+
+    (row,) = _exported_by_column(_export(headers))
+
+    assert row["agent"] == "'=agent"
+    assert row["title"] == "'+title"
+    assert row["first_message"] == "'-first"
+    assert row["latest_answer"] == "'@answer"
+    assert row["error_message"] == "'\t=error"
+    assert not row["channel"].startswith("'")
+    assert not row["status"].startswith("'")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(f"{prefix}1+1", f"'{prefix}1+1") for prefix in FORMULA_PREFIXES]
+    + [("plain text", "plain text"), ("a=b", "a=b"), ("", ""), (None, "")],
+)
+def test_csv_text_neutralises_formula_prefixes(
+    value: str | None, expected: str
+) -> None:
+    assert conversation_logs._csv_text(value) == expected
+
+
+def test_csv_line_guards_every_text_cell_and_leaves_numbers() -> None:
+    cells: list[Any] = ["=x"] * len(EXPORT_HEADER)
+    cells[EXPORT_HEADER.index("conversation_id")] = 7
+    cells[EXPORT_HEADER.index("message_count")] = 0
+
+    parsed = next(
+        csv.reader(io.StringIO(conversation_logs._csv_line(cells), newline=""))
+    )
+
+    for name, cell in zip(EXPORT_HEADER, parsed):
+        if name in ("conversation_id", "message_count"):
+            assert not cell.startswith("'")
+        else:
+            assert cell == "'=x", name
+
+
+def test_export_quotes_every_field_so_separators_cannot_split_cells() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    _create_task_row(
+        user_id=user_id,
+        title="safe;=1+1",
+        description="first, second",
+        output_text="plain text",
+        source="sdk",
+        is_visible=False,
+    )
+
+    response = _export(headers)
+
+    text = response.content.decode("utf-8-sig")
+    assert '"safe;=1+1"' in text
+    assert '"first, second"' in text
+    (row,) = _exported_by_column(response)
+    assert row["title"] == "safe;=1+1"
+    assert row["latest_answer"] == "plain text"
+
+
+def test_export_has_the_same_rows_in_the_same_order_as_the_listing() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    alpha = _create_agent_row(user_id=user_id, name="Alpha")
+    base = datetime(2026, 3, 10, tzinfo=timezone.utc)
+    db = _direct_db_session()
+    try:
+        for index in range(105):
+            # Groups of rows share one activity time so the id tie-break is
+            # part of the order being compared.
+            when = base + timedelta(minutes=index // 3)
+            db.add(
+                Task(
+                    user_id=user_id,
+                    title=f"bulk {index}",
+                    description=f"needle {index}" if index % 2 else f"hay {index}",
+                    status=TaskStatus.COMPLETED,
+                    source="widget" if index % 5 == 0 else "sdk",
+                    is_visible=False,
+                    agent_id=alpha,
+                    created_at=when,
+                    updated_at=when,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    def listed(params: dict[str, Any]) -> list[str]:
+        ids: list[str] = []
+        page = 1
+        while True:
+            response = client.get(
+                "/api/conversation-logs",
+                params={**params, "per_page": 100, "page": page},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
+            ids.extend(str(item["task_id"]) for item in body["logs"])
+            if page >= body["pagination"]["total_pages"]:
+                return ids
+            page += 1
+
+    filters: list[dict[str, Any]] = [
+        {},
+        {
+            "source": "rest_api",
+            "search": "needle",
+            "agent_id": alpha,
+            "active_from": "2026-03-10T00:05:00Z",
+            "active_to": "2026-03-10T00:30:00Z",
+        },
+    ]
+    for params in filters:
+        expected = listed(params)
+        assert expected
+        exported = [
+            row["conversation_id"]
+            for row in _exported_by_column(_export(headers, **params))
+        ]
+        assert exported == expected
+    assert len(listed({})) == 105
+
+
+def test_export_rejects_an_unsupported_source_and_a_naive_time() -> None:
+    headers = _admin_headers()
+
+    assert _export(headers, source="internal").status_code == 400
+    assert _export(headers, active_from="2026-03-10T00:00:00").status_code == 422
+
+
+def test_export_is_scoped_to_the_callers_own_logs_unless_admin() -> None:
+    admin_headers = _admin_headers()
+    bob_headers = _register_second_user(username="bob")
+    admin_id = _user_id("admin")
+    bob_id = _user_id("bob")
+    admin_task = _create_task_row(
+        user_id=admin_id, title="admin row", source="sdk", is_visible=False
+    )
+    bob_task = _create_task_row(
+        user_id=bob_id, title="bob row", source="sdk", is_visible=False
+    )
+
+    bob_ids = {r["conversation_id"] for r in _exported_by_column(_export(bob_headers))}
+    admin_ids = {
+        r["conversation_id"] for r in _exported_by_column(_export(admin_headers))
+    }
+
+    assert bob_ids == {str(bob_task)}
+    assert admin_ids == {str(admin_task), str(bob_task)}
+
+
+def test_export_requires_authentication() -> None:
+    response = client.get(EXPORT_URL)
+
+    assert response.status_code in (401, 403), response.text
+
+
+class _RecordingSpool(tempfile.SpooledTemporaryFile):  # type: ignore[type-arg]
+    instances: list[Any] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _RecordingSpool.instances.append(self)
+
+
+@pytest.fixture
+def _recorded_spools(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    _RecordingSpool.instances = []
+    monkeypatch.setattr(
+        conversation_logs.tempfile, "SpooledTemporaryFile", _RecordingSpool
+    )
+    return _RecordingSpool.instances
+
+
+def _three_rows() -> None:
+    user_id = _user_id("admin")
+    for index in range(3):
+        _create_task_row(
+            user_id=user_id, title=f"row {index}", source="sdk", is_visible=False
+        )
+
+
+@pytest.mark.parametrize("reason", ["rows", "bytes"])
+def test_export_over_a_limit_is_a_422_without_a_file_or_a_cursor_error(
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    _recorded_spools: list[Any],
+) -> None:
+    headers = _admin_headers()
+    _three_rows()
+    if reason == "rows":
+        limit = 2
+        monkeypatch.setattr(conversation_logs, "EXPORT_ROW_LIMIT", limit)
+    else:
+        header_bytes = len(conversation_logs._csv_line(EXPORT_HEADER).encode("utf-8"))
+        limit = header_bytes + 10
+        monkeypatch.setattr(conversation_logs, "EXPORT_BYTE_LIMIT", limit)
+
+    with caplog.at_level(logging.DEBUG):
+        response = _export(headers)
+        # The result cursor must already be closed; a late close would run
+        # after the connection went back to the pool.
+        gc.collect()
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == {
+        "code": "conversation_log_export_too_large",
+        "reason": reason,
+        "limit": limit,
+    }
+    assert "text/csv" not in response.headers["content-type"]
+    assert _recorded_spools and all(spool.closed for spool in _recorded_spools)
+    assert "Error closing cursor" not in caplog.text
+
+
+def test_export_exactly_at_the_row_limit_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    _three_rows()
+    monkeypatch.setattr(conversation_logs, "EXPORT_ROW_LIMIT", 3)
+
+    response = _export(headers)
+
+    assert response.status_code == 200, response.text
+    assert len(_csv_rows(response)) == 4
+
+
+def test_export_exactly_at_the_byte_limit_succeeds_and_one_byte_less_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    _three_rows()
+    # The limit counts the CSV text; the BOM is not part of it.
+    size = len(_export(headers).content) - len(b"\xef\xbb\xbf")
+
+    monkeypatch.setattr(conversation_logs, "EXPORT_BYTE_LIMIT", size)
+    at_limit = _export(headers)
+    monkeypatch.setattr(conversation_logs, "EXPORT_BYTE_LIMIT", size - 1)
+    below_limit = _export(headers)
+
+    assert at_limit.status_code == 200, at_limit.text
+    assert len(_csv_rows(at_limit)) == 4
+    assert below_limit.status_code == 422, below_limit.text
+
+
+def test_export_releases_the_connection_before_the_first_byte_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    _create_task_row(
+        user_id=_user_id("admin"), title="row", source="sdk", is_visible=False
+    )
+    order: list[str] = []
+    outstanding = 0
+    original_iter = conversation_logs._iter_export_file
+    pool_return_event = "checkin"  # codespell:ignore checkin
+
+    def recording_iter(raw: Any) -> Any:
+        for chunk in original_iter(raw):
+            order.append(f"first-chunk(outstanding={outstanding})")
+            yield chunk
+            return
+
+    def on_checkout(*_args: Any) -> None:
+        nonlocal outstanding
+        outstanding += 1
+        order.append("checkout")
+
+    def on_checkin(*_args: Any) -> None:
+        nonlocal outstanding
+        outstanding -= 1
+        order.append("returned")
+
+    monkeypatch.setattr(conversation_logs, "_iter_export_file", recording_iter)
+    engine = get_engine()
+    event.listen(engine, "checkout", on_checkout)
+    event.listen(engine, pool_return_event, on_checkin)
+    try:
+        response = _export(headers)
+    finally:
+        event.remove(engine, "checkout", on_checkout)
+        event.remove(engine, pool_return_event, on_checkin)
+
+    assert response.status_code == 200, response.text
+    first_chunk = next(i for i, name in enumerate(order) if "first-chunk" in name)
+    assert "returned" in order[:first_chunk], order
+    assert order[first_chunk] == "first-chunk(outstanding=0)", order
+
+
+def _add_messages(
+    task_id: int,
+    user_id: int,
+    messages: list[tuple[str, str, datetime | None]],
+    *,
+    message_type: str = "chat",
+    message_metadata: dict[str, Any] | None = None,
+    interactions: list[dict[str, Any]] | None = None,
+) -> None:
+    """Insert messages in order; a ``None`` time is stored as a NULL ``created_at``."""
+    db = _direct_db_session()
+    try:
+        for role, content, created_at in messages:
+            row = TaskChatMessage(
+                task_id=task_id,
+                user_id=user_id,
+                role=role,
+                content=content,
+                message_type=message_type,
+                message_metadata=message_metadata,
+                interactions=interactions,
+                created_at=created_at or datetime(2000, 1, 1, tzinfo=timezone.utc),
+            )
+            db.add(row)
+            db.flush()
+            if created_at is None:
+                db.execute(
+                    text(
+                        "UPDATE task_chat_messages SET created_at = NULL WHERE id = :i"
+                    ),
+                    {"i": row.id},
+                )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _sdk_task(user_id: int, title: str = "conv") -> int:
+    return _create_task_row(
+        user_id=user_id, title=title, source="sdk", is_visible=False
+    )
+
+
+def _conversation_cells(headers: dict[str, str]) -> dict[str, str]:
+    return {
+        row["conversation_id"]: row["conversation"]
+        for row in _exported_by_column(_export(headers))
+    }
+
+
+def _minute(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 3, 1, hour, minute, tzinfo=timezone.utc)
+
+
+def test_export_conversation_follows_the_detail_transcript_order() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    task_id = _sdk_task(user_id)
+    _add_messages(
+        task_id,
+        user_id,
+        [
+            # Same instant, assistant stored first: the detail page lists the
+            # user message first.
+            ("assistant", "a-same", _minute(9, 5)),
+            ("user", "u-same", _minute(9, 5)),
+            ("user", "u-early", _minute(9, 0)),
+            ("assistant", "a-late", _minute(9, 30)),
+            ("user", "u-null", None),
+        ],
+    )
+
+    transcript = client.get(
+        f"/api/conversation-logs/{task_id}", headers=headers
+    ).json()["transcript"]
+    expected_blocks = []
+    for message in transcript:
+        if message["message_type"] == "compaction":
+            continue
+        created = message["created_at"]
+        when = (
+            f"[{datetime.fromisoformat(created):%Y-%m-%d %H:%M} UTC]"
+            if created
+            else "[time unknown]"
+        )
+        expected_blocks.append(
+            f"{when} {message['role'].capitalize()}:\n{message['content']}"
+        )
+
+    cell = _conversation_cells(headers)[str(task_id)]
+    assert [m["content"] for m in transcript] == [
+        "u-null",
+        "u-early",
+        "u-same",
+        "a-same",
+        "a-late",
+    ]
+    assert cell == "\n\n".join(expected_blocks)
+    assert cell.startswith("[time unknown] User:\nu-null\n\n")
+
+
+def test_export_conversation_leaves_out_hidden_messages_only() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    task_id = _sdk_task(user_id)
+    _add_messages(
+        task_id,
+        user_id,
+        [("user", "shown", _minute(9, 0))],
+    )
+    _add_messages(
+        task_id,
+        user_id,
+        [("user", "hidden", _minute(9, 1))],
+        message_metadata={"display": "none", "kind": "connector_settled"},
+    )
+    _add_messages(
+        task_id,
+        user_id,
+        [("assistant", "card", _minute(9, 2))],
+        message_metadata={"display": "result_card"},
+    )
+
+    assert _conversation_cells(headers)[str(task_id)] == (
+        "[2026-03-01 09:00 UTC] User:\nshown\n\n[2026-03-01 09:02 UTC] Assistant:\ncard"
+    )
+
+
+@pytest.mark.parametrize("message_type", ["question", "chat_response"])
+def test_export_conversation_writes_stored_assistant_text_verbatim(
+    message_type: str,
+) -> None:
+    from xagent.core.agent.transcript import build_assistant_transcript_content
+
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    task_id = _sdk_task(user_id)
+    interactions = [
+        {
+            "type": "select_one",
+            "label": "Pick",
+            "options": [{"value": "a", "label": "Option A"}],
+        }
+    ]
+    stored = "Which one?" + build_assistant_transcript_content("", interactions)
+    _add_messages(
+        task_id,
+        user_id,
+        [("assistant", stored, _minute(9, 0))],
+        message_type=message_type,
+        interactions=interactions,
+    )
+
+    assert _conversation_cells(headers)[str(task_id)] == (
+        f"[2026-03-01 09:00 UTC] Assistant:\n{stored}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "label"),
+    [
+        ("user", "User"),
+        ("assistant", "Assistant"),
+        ("system", "System"),
+        ("", "Unknown"),
+        (None, "Unknown"),
+    ],
+)
+def test_export_role_label(role: str | None, label: str) -> None:
+    assert conversation_logs._export_role_label(role) == label
+
+
+def test_export_message_with_empty_content_keeps_its_title_line() -> None:
+    assert conversation_logs._export_message_block("user", None, _minute(9)) == (
+        "[2026-03-01 09:00 UTC] User:\n"
+    )
+
+
+def test_export_conversation_is_empty_without_messages() -> None:
+    headers = _admin_headers()
+    task_id = _sdk_task(_user_id("admin"))
+
+    assert _conversation_cells(headers)[str(task_id)] == ""
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _reference_join_then_truncate(blocks: list[str]) -> str:
+    """The cell as one string: blocks joined by a blank line, then cut."""
+    text = "\n\n".join(blocks)
+    total = _units(text)
+    if total <= conversation_logs.EXPORT_CELL_CHAR_LIMIT:
+        return text
+    kept_units = 0
+    kept_chars = 0
+    for char in text:
+        units = _units(char)
+        if kept_units + units > conversation_logs.EXPORT_CELL_CHAR_LIMIT:
+            break
+        kept_units += units
+        kept_chars += 1
+    return f"{text[:kept_chars]}\n\n[truncated: {total - kept_units:,} more characters]"
+
+
+def _build_cell(blocks: list[str]) -> str:
+    cell = conversation_logs._ExportCellBuilder()
+    for block in blocks:
+        cell.add_block(block)
+    return cell.finish()
+
+
+def _random_blocks(seed: int) -> list[str]:
+    rng = random.Random(seed)
+    alphabet = "ab\n\U0001f600\u4e2d"
+
+    def block() -> str:
+        kind = rng.random()
+        if kind < 0.1:
+            return ""
+        if kind < 0.2:
+            return "\U0001f600" * rng.randint(1, 4_000)
+        return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 9_000)))
+
+    blocks = [block() for _ in range(rng.randint(1, 6))]
+    if seed % 3 == 0:
+        # Aim the joined length at the limit, within a few units either side.
+        target = conversation_logs.EXPORT_CELL_CHAR_LIMIT + rng.randint(-3, 3)
+        head = blocks[:-1]
+        used = _units("\n\n".join(head)) + (2 if head else 0)
+        blocks = [*head, "a" * max(0, target - used)]
+    return blocks
+
+
+_HEADER = "[2026-03-01 09:00 UTC] User:\n"
+CELL_CASES = {
+    "cut_inside_body": ["a" * 20_000, _HEADER + "b" * 20_000],
+    "cut_inside_next_header": ["a" * 31_990, _HEADER + "b" * 50],
+    "cut_inside_separator": ["a" * 31_999, "next"],
+    "cut_on_emoji_then_short_block": ["a" * 31_999 + "\U0001f600", "xx"],
+    "exactly_at_limit": ["a" * 15_999, "b" * 16_000],
+    "one_unit_over": ["a" * 15_999, "b" * 16_001],
+}
+
+
+@pytest.mark.parametrize("blocks", CELL_CASES.values(), ids=list(CELL_CASES))
+def test_export_cell_builder_matches_join_then_truncate(blocks: list[str]) -> None:
+    assert _build_cell(blocks) == _reference_join_then_truncate(blocks)
+
+
+def test_export_cell_builder_matches_join_then_truncate_on_random_input() -> None:
+    for seed in range(400):
+        blocks = _random_blocks(seed)
+        got = _build_cell(blocks)
+        want = _reference_join_then_truncate(blocks)
+        assert got == want, f"seed={seed} lens={[len(b) for b in blocks]}"
+
+
+@pytest.mark.parametrize(
+    ("text_value", "kept_chars", "dropped"),
+    [
+        ("a" * 32_000, 32_000, 0),
+        ("a" * 32_001, 32_000, 1),
+        ("a" * 31_999 + "\U0001f600" + "b", 31_999, 3),
+    ],
+)
+def test_export_cell_builder_counts_utf16_units_and_never_splits_a_pair(
+    text_value: str, kept_chars: int, dropped: int
+) -> None:
+    result = _build_cell([text_value])
+
+    tail = f"\n\n[truncated: {dropped} more characters]" if dropped else ""
+    assert result == text_value[:kept_chars] + tail
+    assert _units(result) <= 32_767
+
+
+def test_export_conversation_cell_is_truncated_in_the_file() -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    task_id = _sdk_task(user_id)
+    _add_messages(task_id, user_id, [("user", "x" * 40_000, _minute(9, 0))])
+
+    cell = _conversation_cells(headers)[str(task_id)]
+
+    assert cell.endswith("\n\n[truncated: 8,029 more characters]")
+    assert len(cell.encode("utf-16-le")) // 2 <= 32_767
+
+
+def test_export_timestamp_converts_to_utc_and_keeps_none() -> None:
+    zone = timezone(timedelta(hours=8))
+    moment = datetime(2026, 3, 1, 16, 30, 45, tzinfo=zone)
+
+    assert conversation_logs._export_timestamp(moment) == "2026-03-01 08:30:45"
+    assert conversation_logs._export_timestamp(None) is None
+    assert conversation_logs._export_timestamp(
+        datetime(2026, 3, 1, 8, 30, 45, 999999, tzinfo=timezone.utc)
+    ) == ("2026-03-01 08:30:45")
+    assert conversation_logs._export_timestamp(moment.replace(tzinfo=None)) == (
+        "2026-03-01 16:30:45"
+    )
+
+
+def _v2_task(user_id: int, title: str = "v2") -> int:
+    task_id = _sdk_task(user_id, title)
+    _set_task_fields(task_id, conversation_storage_version=2, run_id="run-1")
+    return task_id
+
+
+def _add_v2_event(
+    task_id: int, key: str, kind: str, payload: dict[str, Any], at: datetime
+) -> str:
+    from xagent.web.services.task_execution_event_writer import (
+        append_fact_no_commit,
+    )
+
+    with _direct_db_session() as db:
+        row = append_fact_no_commit(
+            db,
+            task_id=task_id,
+            kind=kind,
+            key=key,
+            run_id="run-1",
+            turn_id=key,
+            payload=payload,
+            occurred_at=at,
+        )
+        event_id = str(row.event_id)
+        db.commit()
+    return event_id
+
+
+def _add_v2_input(task_id: int, key: str, content: str, at: datetime) -> None:
+    _add_v2_event(
+        task_id, key, "input_accepted", {"content": content, "message_type": "user"}, at
+    )
+
+
+def test_export_conversation_reads_each_row_from_its_own_task_across_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    expected: dict[str, str] = {}
+    for index in range(5):
+        if index % 2:
+            task_id = _v2_task(user_id, f"row {index}")
+            _add_v2_input(task_id, f"k{index}", f"text {index}", _minute(9, index))
+            # A v1-style row on a v2 task is not part of its conversation.
+            _add_messages(task_id, user_id, [("user", "stray", _minute(9, index))])
+        else:
+            task_id = _sdk_task(user_id, f"row {index}")
+            _add_messages(
+                task_id, user_id, [("user", f"text {index}", _minute(9, index))]
+            )
+        expected[str(task_id)] = f"[2026-03-01 09:0{index} UTC] User:\ntext {index}"
+    monkeypatch.setattr(conversation_logs, "EXPORT_FETCH_BATCH", 2)
+
+    assert _conversation_cells(headers) == expected
+
+
+def test_export_conversation_marks_only_the_task_whose_events_cannot_be_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    broken = _v2_task(user_id, "broken")
+    _add_v2_input(broken, "b1", "readable before the bad event", _minute(9, 0))
+    _add_v2_input(broken, "b2", 5, _minute(9, 1))  # type: ignore[arg-type]
+    _add_v2_input(broken, "b3", "skipped after the bad event", _minute(9, 2))
+    healthy = _v2_task(user_id, "healthy")
+    _add_v2_input(healthy, "h1", "fine", _minute(9, 3))
+
+    with caplog.at_level(logging.WARNING):
+        cells = _conversation_cells(headers)
+
+    assert cells == {
+        str(broken): "[conversation unavailable]",
+        str(healthy): "[2026-03-01 09:03 UTC] User:\nfine",
+    }
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert [m for m in warnings if "could not project" in m] == [
+        f"Conversation export could not project the events of task {broken}"
+    ]
+    (record,) = [r for r in caplog.records if "could not project" in r.getMessage()]
+    assert record.exc_info is not None
+    assert "event_id=" in str(record.exc_info[1])
+
+
+CHOICES = [
+    {
+        "type": "select_one",
+        "label": "Pick",
+        "options": [{"value": "a", "label": "Option A"}],
+    }
+]
+
+
+def _v2_question(task_id: int, content: str, interactions: Any) -> str:
+    return _add_v2_event(
+        task_id,
+        "q1",
+        "agent_message",
+        {
+            "message": content,
+            "expect_response": True,
+            "visible": True,
+            "metadata": {"interactions": interactions},
+        },
+        _minute(9, 0),
+    )
+
+
+def _body(cell: str) -> str:
+    """The cell without its first header line."""
+    return cell.split(":\n", 1)[1]
+
+
+def test_export_v2_question_keeps_its_choices_like_v1() -> None:
+    from xagent.web.services.chat_history_service import (
+        persist_assistant_message_no_commit,
+    )
+
+    headers = _admin_headers()
+    user_id = _user_id("admin")
+    v2 = _v2_task(user_id, "v2")
+    _v2_question(v2, "  Which one?", CHOICES)
+    v1 = _sdk_task(user_id, "v1")
+    with _direct_db_session() as db:
+        persist_assistant_message_no_commit(
+            db,
+            v1,
+            user_id,
+            "  Which one?",
+            message_type="question",
+            interactions=CHOICES,
+            content_is_reconciled=True,
+        )
+        db.commit()
+
+    cells = _conversation_cells(headers)
+
+    assert "- Pick: a: Option A" in cells[str(v2)]
+    assert _body(cells[str(v2)]) == _body(cells[str(v1)])
+
+
+def test_export_v2_assistant_message_with_choices_is_not_doubled() -> None:
+    from xagent.core.agent.transcript import build_assistant_transcript_content
+
+    headers = _admin_headers()
+    v2 = _v2_task(_user_id("admin"), "v2")
+    stored = build_assistant_transcript_content("Which one?", CHOICES)
+    _add_v2_event(
+        v2,
+        "a1",
+        "assistant_message",
+        {"content": stored, "message_type": "question", "interactions": CHOICES},
+        _minute(9, 0),
+    )
+
+    cell = _conversation_cells(headers)[str(v2)]
+
+    assert _body(cell) == stored
+    assert cell.count("Option A") == 1
+
+
+def test_export_v2_question_with_malformed_choices_falls_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    headers = _admin_headers()
+    v2 = _v2_task(_user_id("admin"), "v2")
+    event_id = _v2_question(
+        v2, "Which one?", [{"type": "select_one", "label": "Pick", "options": 5}]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        cell = _conversation_cells(headers)[str(v2)]
+
+    assert cell == "[2026-03-01 09:00 UTC] Assistant:\nWhich one?"
+    (record,) = [r for r in caplog.records if event_id in r.getMessage()]
+    assert record.exc_info is not None
+
+
+def test_finish_export_cells_releases_each_cell_before_joining_the_next() -> None:
+    cells: dict[int, conversation_logs._ExportCellBuilder] = {}
+    tracemalloc.start()
+    try:
+        for task_id in range(20):
+            cell = conversation_logs._ExportCellBuilder()
+            for part in range(30):
+                cell.add_block(f"{task_id:02}{part:02}" * 250)
+            cells[task_id] = cell
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        finished = conversation_logs._finish_export_cells(cells)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert cells == {}
+    assert sorted(finished) == list(range(20))
+    assert peak < 1.5 * before
+
+
+def test_load_export_transcripts_peak_memory_is_independent_of_history_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xagent.web.services.task_execution_event_writer import append_fact_no_commit
+
+    _admin_headers()
+    user_id = _user_id("admin")
+    body = "x" * 50_000
+    count = 200
+    v1 = _sdk_task(user_id, "v1 long")
+    _add_messages(
+        task_id=v1,
+        user_id=user_id,
+        messages=[
+            ("user", body, _minute(9, 0) + timedelta(seconds=i)) for i in range(count)
+        ],
+    )
+    v2 = _v2_task(user_id, "v2 long")
+    with _direct_db_session() as db:
+        for i in range(count):
+            append_fact_no_commit(
+                db,
+                task_id=v2,
+                kind="input_accepted",
+                key=f"k{i}",
+                run_id="run-1",
+                turn_id=f"k{i}",
+                payload={"content": body, "message_type": "user"},
+                occurred_at=_minute(9, 0) + timedelta(seconds=i),
+            )
+        db.commit()
+    expected = {
+        v1: _reference_join_then_truncate(
+            [
+                conversation_logs._export_message_block(
+                    "user", body, _minute(9, 0) + timedelta(seconds=i)
+                )
+                for i in range(count)
+            ]
+        ),
+    }
+    expected[v2] = expected[v1]
+    monkeypatch.setattr(conversation_logs, "EXPORT_MESSAGE_FETCH_ROWS", 2)
+
+    def load() -> dict[int, str]:
+        with _direct_db_session() as db:
+            return conversation_logs._load_export_transcripts(db, [v1, v2])
+
+    load()  # warm caches so only the call's own allocations are measured
+    tracemalloc.start()
+    try:
+        result = load()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert result == expected
+    assert peak < 2 * 1024 * 1024
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_export_closes_conversation_results_when_reading_fails(
+    version: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.engine import cursor, result
+
+    _admin_headers()
+    user_id = _user_id("admin")
+    if version == 1:
+        task_id = _sdk_task(user_id)
+        _add_messages(task_id, user_id, [("user", "hello", _minute(9, 0))])
+        monkeypatch.setattr(conversation_logs, "_export_message_block", _boom)
+    else:
+        task_id = _v2_task(user_id)
+        _add_v2_input(task_id, "k1", "hello", _minute(9, 0))
+        monkeypatch.setattr(conversation_logs, "project_event_message", _boom)
+    # The v1 query returns a row result, the v2 query a scalar result.
+    closed: list[str] = []
+    for owner in (result.Result, cursor.CursorResult, result.FilterResult):
+        original = owner.close
+
+        def spy(self: Any, _original: Any = original) -> None:
+            closed.append("scalar" if isinstance(self, result.FilterResult) else "row")
+            _original(self)
+
+        monkeypatch.setattr(owner, "close", spy)
+
+    with _direct_db_session() as db:
+        with pytest.raises(RuntimeError, match="reading failed"):
+            conversation_logs._load_export_transcripts(db, [task_id])
+
+    assert "row" in closed if version == 1 else "scalar" in closed
+
+
+def _boom(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("reading failed")
 
 
 def test_conversation_logs_list_does_not_preload_off_page_messages() -> None:

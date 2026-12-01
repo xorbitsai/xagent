@@ -29,8 +29,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -83,6 +85,32 @@ class TurnUsage:
     tool_calls: int
     tool_errors: int
     by_model: tuple[TurnModelUsage, ...]
+
+
+def turn_usage_payload(usage: TurnUsage) -> dict[str, Any]:
+    """Serialize one run's usage as the JSON stored on its answer row.
+
+    Display data, not a billing record: it carries what the run observed, as
+    ``TurnUsage`` does. The keys mirror ``TurnUsage`` field for field, with
+    each model entry keeping its ``model_id``. It copies fields and never
+    raises; callers check for ``None`` before calling.
+    """
+    return {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "llm_calls": usage.llm_calls,
+        "tool_calls": usage.tool_calls,
+        "tool_errors": usage.tool_errors,
+        "by_model": [
+            {
+                "model_id": m.model_id,
+                "model_name": m.model_name,
+                "input_tokens": m.input_tokens,
+                "output_tokens": m.output_tokens,
+            }
+            for m in usage.by_model
+        ],
+    }
 
 
 _UNSETTLED_ANSWER_STATUSES = frozenset({"paused", "waiting_for_user"})
@@ -254,6 +282,48 @@ def set_turn_settled_hook(hook: TurnSettledHook | None) -> None:
     """
     global _turn_settled_hook
     _turn_settled_hook = hook
+
+
+# The turn id each executing run's settlement will report, keyed by task and
+# run. The value carries a token so that a block leaving removes only its own
+# entry, whichever of two overlapping blocks for the same run leaves first.
+_settlement_turns: dict[tuple[int, str], tuple[object, str | None]] = {}
+_settlement_turns_lock = threading.Lock()
+
+
+@contextmanager
+def bind_settlement_turn(
+    task_id: int, run_id: str | None, turn_id: str | None
+) -> Iterator[None]:
+    """Record, while a run executes, the turn id its settlement will report.
+
+    ``turn_id`` is None when the settlement will not know it until the run
+    ends. With no ``run_id`` nothing is recorded. Leaving the block removes
+    only this block's own entry.
+    """
+    if run_id is None:
+        yield
+        return
+    key = (task_id, run_id)
+    token = object()
+    with _settlement_turns_lock:
+        _settlement_turns[key] = (token, turn_id)
+    try:
+        yield
+    finally:
+        with _settlement_turns_lock:
+            entry = _settlement_turns.get(key)
+            if entry is not None and entry[0] is token:
+                del _settlement_turns[key]
+
+
+def settlement_turn_for_run(task_id: int, run_id: str | None) -> str | None:
+    """The turn id the executing run ``run_id`` of ``task_id`` will report, or None."""
+    if run_id is None:
+        return None
+    with _settlement_turns_lock:
+        entry = _settlement_turns.get((task_id, run_id))
+    return entry[1] if entry is not None else None
 
 
 def build_error_code(raw: Any) -> str | None:

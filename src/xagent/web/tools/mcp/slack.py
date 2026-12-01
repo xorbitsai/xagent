@@ -69,6 +69,13 @@ def _write_tool(fn: Callable[..., str]) -> Callable[..., str]:
     return mcp.tool()(fn)
 
 
+def _runtime_policy_installed() -> bool:
+    """Whether a runtime policy is installed; the server then offers no write
+    tools, slack_join_channel included."""
+
+    return os.environ.get(_CHANNEL_ACCESS_POLICY_ENV_VAR) is not None
+
+
 def _drop_tools_the_policy_forbids() -> None:
     """Hide the write tools from a server started under a runtime policy.
 
@@ -79,7 +86,7 @@ def _drop_tools_the_policy_forbids() -> None:
     each write tool remains the enforcement; this only stops offering them.
     """
 
-    if os.environ.get(_CHANNEL_ACCESS_POLICY_ENV_VAR) is None:
+    if not _runtime_policy_installed():
         return
     for name in sorted(_WRITE_TOOL_NAMES):
         mcp.remove_tool(name)
@@ -325,6 +332,21 @@ class _SlackNotAMemberError(_SlackActionableError):
     """
 
 
+class _SlackRateLimitError(_SlackActionableError):
+    """Slack returned HTTP 429 and the connector has no retry left."""
+
+    def __init__(self, method: str, retry_after: int | None) -> None:
+        wait = (
+            f" Retry-After: {retry_after} seconds." if retry_after is not None else ""
+        )
+        super().__init__(
+            f"Slack rate limited {method} (HTTP 429).{wait} "
+            "Do not call Slack tools again right away. "
+            "Tell the user that Slack asked you to wait and share any results "
+            "already collected."
+        )
+
+
 def _request(
     method: str,
     path: str,
@@ -334,16 +356,15 @@ def _request(
 ) -> dict[str, Any]:
     """Call a Slack Web API method.
 
-    Slack always answers with HTTP 200, even on failure — success/failure is
-    only signalled by the body's "ok" boolean plus an "error" code, so error
-    detection here is on that field, not on raise_for_status().
+    Slack reports application errors in HTTP 200 responses through the body's
+    "ok" boolean and "error" code. HTTP failures are also checked.
 
     Write calls pass json_data rather than params: message text can exceed
     URL length limits, and query strings are commonly logged in plaintext by
     proxies/load balancers, which would leak message content.
 
-    Rate limiting is the one non-200 case worth special handling: on a 429
-    with a small Retry-After, wait once and retry instead of failing.
+    A 429 with a small Retry-After gets one retry. A terminal 429 becomes
+    an actionable error that tells callers to wait.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -370,15 +391,22 @@ def _request(
         # Never consume a response received after the grant expired while the
         # request was in flight, including a 429 that would otherwise sleep.
         _channel_access_policy()
-        if response.status_code == 429 and attempt == 0:
-            try:
-                retry_after = int(response.headers.get("Retry-After", "0"))
-            except ValueError:
-                retry_after = 0
-            if 0 < retry_after <= MAX_RETRY_AFTER_SECONDS:
-                time.sleep(retry_after)
-                continue
-        break
+        if response.status_code != 429:
+            break
+        try:
+            retry_after = int(response.headers.get("Retry-After", ""))
+        except ValueError:
+            retry_after = None
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        if (
+            attempt == 0
+            and retry_after is not None
+            and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
+        ):
+            time.sleep(retry_after)
+            continue
+        raise _SlackRateLimitError(path, retry_after)
     response.raise_for_status()
     payload: dict[str, Any] = response.json()
     if not payload.get("ok"):
@@ -510,13 +538,15 @@ def _request_requiring_membership(
     json_data: dict[str, Any] | None = None,
     membership_already_proven: bool = False,
 ) -> dict[str, Any]:
-    """Call a Slack endpoint that requires the bot to already be a channel
-    member, and raise an actionable error if it isn't yet.
+    """Call a Slack endpoint that can fail because the bot is not a member of
+    the channel, and raise an actionable error if it does.
 
-    This covers conversations.history/replies/info (regardless of which
-    *:history scopes are granted), reactions.add/remove, and
-    files.completeUploadExternal — none of them work for a channel the bot
-    hasn't joined. chat.postMessage is the one exception for a *public*
+    conversations.history/replies (regardless of which *:history scopes are
+    granted), reactions.add/remove, and files.completeUploadExternal need
+    membership: none of them work for a channel the bot hasn't joined.
+    conversations.info is routed through here too, because a conversation
+    hidden from the bot fails it with the same codes (e.g.
+    channel_not_found). chat.postMessage is the one exception for a *public*
     channel (chat:write.public lets a bot post there without joining), but
     can still hit this for a private channel/DM, so slack_post_message uses
     this too.
@@ -544,7 +574,8 @@ def _request_requiring_membership(
     joining changes the channel's member list, which is visible to everyone
     in it, so the calling agent should check with the user first and only
     then call slack_join_channel — never silently, just because a call
-    failed.
+    failed. Under a runtime policy slack_join_channel is not offered, so the
+    error asks for a channel member to `/invite` the bot instead.
     """
     not_a_member_codes = _NOT_A_MEMBER_CODES_BY_PATH.get(
         path, _DEFAULT_NOT_A_MEMBER_CODES
@@ -576,13 +607,23 @@ def _request_requiring_membership(
             # not_in_channel is unambiguous per Slack's own docs — no need
             # to hedge.
             cause = "because the bot isn't a member of it"
+        if _runtime_policy_installed():
+            # slack_join_channel is not offered under a policy (see
+            # _drop_tools_the_policy_forbids), so only a member can add it.
+            advice = (
+                "tell the user the bot has to be added first — a member of "
+                "the channel needs to run `/invite @<this app's bot name>`."
+            )
+        else:
+            advice = (
+                "ask the user whether to add the bot to it; if they agree, "
+                "call slack_join_channel (only works for a public channel) — "
+                "for a private channel or DM, a member needs to run "
+                "`/invite @<this app's bot name>` instead."
+            )
         raise _SlackNotAMemberError(
-            f"{e.code}: the bot cannot access this channel — {cause}. If "
-            "the channel is genuinely there: ask the user whether to add "
-            "the bot to it; if they agree, call slack_join_channel (only "
-            "works for a public channel) — for a private channel or DM, "
-            "a member needs to run `/invite @<this app's bot name>` "
-            "instead."
+            f"{e.code}: the bot cannot access this channel — {cause}. If the "
+            f"channel is genuinely there: {advice}"
         ) from None
 
 
@@ -667,7 +708,12 @@ def slack_list_channels(
     limit: int = MAX_CHANNELS,
 ) -> str:
     """
-    List public channels in the connected Slack workspace (id, name, is_archived).
+    List public channels in the connected Slack workspace (id, name,
+    is_archived, is_member).
+    is_member: whether this connector's bot is in the channel — true or
+    false as Slack reports it, null when Slack did not say (unknown, not
+    false). Before reading a listed channel, apply
+    slack_get_channel_history's membership rule.
     Use this to resolve a channel name to an id before posting, or to build
     the option list for an ask_user_question when the user has not named a
     channel. The list is discovery, not permission: do not read every
@@ -727,6 +773,10 @@ def slack_list_channels(
                         "id": channel.get("id"),
                         "name": channel.get("name"),
                         "is_archived": channel.get("is_archived", False),
+                        # None when Slack omits it: unknown, not "not a
+                        # member" — a wrong False would make the agent refuse
+                        # a channel it can read.
+                        "is_member": channel.get("is_member"),
                     }
                 )
                 if len(channels) >= max_channels:
@@ -815,11 +865,20 @@ def slack_get_channel_history(
     Each message includes its "ts" (needed for slack_get_thread_replies,
     slack_add_reaction, and replying via slack_post_message's thread_ts) and,
     when it starts a thread, "thread_ts" and "reply_count".
-    If the bot isn't a member of the channel yet, you'll get an actionable
-    error instead of an empty/opaque failure: check with the user before
-    calling slack_join_channel to add the bot (only works for a public
-    channel), or ask a member to `/invite` the bot for a private channel or
-    DM.
+    Membership rule: this connector reads with a bot token, and a bot can
+    read a public channel only while it is a member. A public channel that
+    slack_list_channels returned with is_member false cannot be read yet:
+    do not call slack_get_channel_history, slack_get_thread_replies or
+    slack_search_messages on it — tell the user the bot has to be added
+    first (a member of the channel runs `/invite @<this app's bot name>`).
+    When slack_join_channel is available, you may instead offer to add the
+    bot with it, and call it only once the user agrees. An archived channel
+    cannot be joined or invited into; say so instead. If the user says the
+    bot has since been added, list the channels again or read once: an
+    earlier listing may be stale. For a conversation the listing does not
+    cover (a private channel, a DM, an id passed directly, or a channel
+    named without listing first), just read it: if the bot cannot, the read
+    fails with an error that says what to do, not an empty result.
     Scope rule: read only conversations the user asked for — named in this
     request, described unambiguously as a set by its membership (e.g. "every
     channel whose name starts with support-"), or selected in a previous
@@ -884,11 +943,8 @@ def slack_get_thread_replies(
     thread_ts: the parent message's "ts".
     cursor: pass the next_cursor from a previous call's response to fetch
     the next page of replies.
-    If the bot isn't a member of the channel yet, you'll get an actionable
-    error instead of an empty/opaque failure: check with the user before
-    calling slack_join_channel to add the bot (only works for a public
-    channel), or ask a member to `/invite` the bot for a private channel or
-    DM.
+    If the bot isn't a member of the channel, see
+    slack_get_channel_history's membership rule.
     """
     try:
         channel_id = _resolve_channel_id(channel)
@@ -930,11 +986,8 @@ def slack_get_channel_info(channel: str) -> str:
     """
     Get metadata for a channel, private channel, or DM — including its
     topic, purpose, member count, and archived/private flags.
-    If the bot isn't a member of the channel yet, you'll get an actionable
-    error instead of an empty/opaque failure: check with the user before
-    calling slack_join_channel to add the bot (only works for a public
-    channel), or ask a member to `/invite` the bot for a private channel or
-    DM.
+    slack_get_channel_history's membership rule does not block this call; if
+    it fails because the bot isn't a member, follow the error.
     """
     try:
         channel_id = _resolve_channel_id(channel)
@@ -1069,10 +1122,7 @@ def slack_search_messages(
     Search a channel, private channel, or DM's recent history (and, by
     default, its threads' replies) for messages containing `query`
     (case-insensitive substring match). If the bot isn't a member of the
-    channel yet, you'll get an actionable error instead of an empty/opaque
-    failure: check with the user before calling slack_join_channel to add
-    the bot (only works for a public channel), or ask a member to `/invite`
-    the bot for a private channel or DM.
+    channel, see slack_get_channel_history's membership rule.
     limit: max matching messages to return (default 50, capped at 1000).
     scan_limit: max messages to scan from the conversation's history to look
     for matches in (default 200, capped at 1000) — distinct from `limit`,
@@ -1144,15 +1194,9 @@ def slack_search_messages(
 
         threads_scanned = 0
         thread_replies_truncated = False
-        # An actionable error from the history scan (not a member, missing
-        # scope) describes a channel-wide or connection-wide bot state, not
-        # something specific to whichever page hit it — every
-        # conversations.replies call below would fail the exact same way,
-        # so skip the (up to MAX_SEARCH_THREADS) doomed calls entirely
-        # rather than re-discovering the same failure per thread. Checked
-        # on the common _SlackActionableError base, not one specific
-        # subclass, so this covers missing_scope the same way it covers
-        # not-a-member.
+        # Stop after an actionable history error. A membership or scope
+        # problem can affect the whole search, and a rate limit asks callers
+        # to wait before making further requests.
         if include_thread_replies and not isinstance(scan_error, _SlackActionableError):
             for parent in threaded_parents:
                 if threads_scanned >= MAX_SEARCH_THREADS or len(matches) >= max_matches:
@@ -1185,21 +1229,12 @@ def slack_search_messages(
                     # gap distinct from threads never attempted at all
                     # (below) — it must still flag truncated even though
                     # threads_scanned already counts the attempt for budget
-                    # purposes. An actionable "call slack_join_channel"
-                    # message always wins over a later transient one (rate
-                    # limit, etc.) or over the history-pagination failure
-                    # above, so a membership problem is never masked by an
-                    # unrelated failure elsewhere in this same call.
+                    # purposes. An actionable error takes precedence over
+                    # an unrelated history or thread failure.
                     scan_error = _prefer_actionable_error(scan_error, thread_exc)
                     if isinstance(thread_exc, _SlackActionableError):
-                        # Discovered mid-loop rather than up front (the
-                        # earlier history scan succeeded, so the guard
-                        # above this loop didn't catch it) — but not a
-                        # member / missing scope are both channel-wide or
-                        # connection-wide bot states, not specific to this
-                        # thread, so every remaining parent would fail
-                        # identically. Stop instead of repeating the same
-                        # doomed call up to MAX_SEARCH_THREADS times.
+                        # Return the matches collected before the failure
+                        # and stop scanning further threads.
                         break
                     continue
                 # A thread with over 200 replies is only partially scanned —

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any,
@@ -292,6 +292,14 @@ FilterExpression = Union[
 ]
 
 
+def is_missing_collection_error(collection_name: str, exc: BaseException) -> bool:
+    """Whether a ``get_collection`` error means the row or its table is missing."""
+    return str(exc) in {
+        f"Collection '{collection_name}' not found",
+        "Table 'collection_metadata' was not found",
+    }
+
+
 class MetadataStore(ABC):
     """Control-plane metadata storage contract."""
 
@@ -312,6 +320,40 @@ class MetadataStore(ABC):
     @abstractmethod
     async def save_collection(self, collection: CollectionInfo) -> None:
         """Create or update collection metadata."""
+
+    @abstractmethod
+    async def save_collection_if_absent(self, collection: CollectionInfo) -> bool:
+        """Create the row only when no row with that name exists.
+
+        A writer that decided the row was missing must not overwrite one that
+        appeared since (it may already carry a different binding). Returns
+        whether it inserted.
+        """
+
+    @abstractmethod
+    async def update_collection_fields(
+        self,
+        collection: CollectionInfo,
+        field_names: Iterable[str],
+        *,
+        require_uninitialized: bool = False,
+        expected_model_id: Optional[str] = None,
+        expected_updated_at: Optional[datetime] = None,
+    ) -> bool:
+        """Update only ``field_names`` of an existing collection row.
+
+        Whole-row writes let a writer that read before a concurrent change put
+        the old values back. Callers that do not own a column must not write it.
+
+        The binding columns are written only while the guard holds:
+        ``require_uninitialized`` means the row is not fully bound yet,
+        ``expected_model_id`` means it still stores exactly that value (used by
+        the alias-to-canonical rewrite), ``expected_updated_at`` means the row
+        was not written since it was read with that ``updated_at`` (a stored
+        NULL, never written since creation, also matches). A guarded update that
+        matches no row returns ``False`` instead of overwriting; an unguarded
+        update raises ``ValueError`` when the row is missing.
+        """
 
     @abstractmethod
     async def list_collections(

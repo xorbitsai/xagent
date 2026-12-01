@@ -79,6 +79,10 @@ from ..services.hot_path_cache import (
 )
 from ..services.llm_utils import AutoModelUnavailableError, resolve_llms_from_names
 from ..services.managed_file_ref import async_ensure_uploaded_file_local_path
+from ..services.message_metadata import (
+    displayed_message_clause,
+    is_display_none_metadata,
+)
 from ..services.model_service import _get_visible_user_ids
 from ..services.public_trace_events import public_task_trace_filter
 from ..services.task_auto_recovery import current_auto_recovery_view
@@ -351,6 +355,11 @@ async def create_task(
                 )
             has_access = own_model is not None
             if not has_access:
+                return None
+            # A model the visibility hook hides from this user is not accessible.
+            from ..services.model_service import _passes_model_visibility_hook
+
+            if not _passes_model_visibility_hook(db, authenticated_user_id, db_model):
                 return None
 
             return str(db_model.model_id)
@@ -837,7 +846,11 @@ async def get_tasks(
                     .replace("_", "\\_")
                 )
                 pattern = f"%{escaped}%"
-                legacy_messages = select(TaskChatMessage.task_id).where(
+                # Correlated to the outer task so the database only reads the
+                # messages of tasks already inside the user/visibility scope,
+                # instead of matching every user's messages first.
+                legacy_message_match = select(TaskChatMessage.id).where(
+                    TaskChatMessage.task_id == Task.id,
                     or_(
                         TaskChatMessage.role == "user",
                         and_(
@@ -848,10 +861,12 @@ async def get_tasks(
                         ),
                     ),
                     TaskChatMessage.content.ilike(pattern, escape="\\"),
+                    # Hidden messages are plumbing, not searchable conversation.
+                    displayed_message_clause(TaskChatMessage.message_metadata),
                 )
                 # SQL narrows candidates before the shared public projection
                 # applies provenance, audit/checkpoint and question visibility
-                # rules. Never match raw diagnostics or hidden event metadata.
+                # rules. Never match raw diagnostics or not-displayed event metadata.
                 candidate_events = (
                     db.query(TaskExecutionEvent)
                     .join(Task, Task.id == TaskExecutionEvent.task_id)
@@ -887,6 +902,10 @@ async def get_tasks(
                     except ValueError:
                         # Invalid/unknown persisted payloads fail closed.
                         continue
+                    if message and is_display_none_metadata(
+                        message.get("message_metadata")
+                    ):
+                        continue
                     if (
                         message
                         and message["role"] == "assistant"
@@ -912,7 +931,7 @@ async def get_tasks(
                         ),
                         and_(
                             Task.conversation_storage_version == 1,
-                            Task.id.in_(legacy_messages),
+                            legacy_message_match.exists(),
                         ),
                         and_(
                             Task.conversation_storage_version == 2,

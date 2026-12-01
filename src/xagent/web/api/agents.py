@@ -9,8 +9,6 @@ from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import String
-from sqlalchemy import cast as sql_cast
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -34,7 +32,7 @@ from ..models.agent import Agent, AgentOrigin, AgentStatus
 from ..models.chat_message import TaskChatMessage
 from ..models.database import get_db, release_db_connection_if_clean
 from ..models.model import Model as DBModel
-from ..models.task import Task
+from ..models.task import Task, preview_task_agent_matches, preview_task_flag
 from ..models.user import User
 from ..schemas.agent import PromptContextFieldDeclaration, PromptContextFieldList
 from ..schemas.agent_api_key import (
@@ -72,10 +70,19 @@ from ..services.agent_team_scope import (
     owned_agent_clause,
     owns_agent,
 )
+from ..services.agent_versions import ConfigActor
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
 from ..services.llm_utils import AutoModelUnavailableError, UserAwareModelStorage
+from ..services.message_metadata import displayed_message_clause
+from ..services.widget_voice_switch import (
+    OwnerCaller,
+    OwnerWidgetVoiceResponse,
+    WidgetVoiceSwitchRequest,
+    get_agent_voice,
+    put_agent_voice,
+)
 from ..services.workforce_access import get_visible_agent_ids
 from ..tools.config import WebToolConfig
 from ..user_isolated_memory import UserContext
@@ -818,7 +825,10 @@ async def create_agent(
             if logo_url:
                 agent = (
                     store.update_agent_fields(
-                        user_id, int(agent.id), {"logo_url": logo_url}
+                        user_id,
+                        int(agent.id),
+                        {"logo_url": logo_url},
+                        actor=ConfigActor.user(user_id, entry_point="web"),
                     )
                     or agent
                 )
@@ -1050,15 +1060,18 @@ class AgentPreviewTaskBinding(BaseModel):
 
 
 @router.get("/{agent_id}/preview-task", response_model=AgentPreviewTaskResponse | None)
-async def get_agent_preview_task(
+def get_agent_preview_task(
     agent_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AgentPreviewTaskResponse | None:
     """Find this editor's latest preview, without exposing teammates' transcripts."""
+    # FastAPI runs this sync endpoint in its worker pool so DB I/O cannot
+    # block the web event loop.
     user_id = int(current_user.id)
     if AgentStore(db).get_owned_agent(user_id, agent_id) is None:
         raise HTTPException(status_code=404, detail="Agent not found")
+    postgresql = db.get_bind().dialect.name == "postgresql"
     task = (
         db.query(Task)
         .filter(
@@ -1076,12 +1089,14 @@ async def get_agent_preview_task(
             # Compare serialized JSON scalars, never cast client JSON to an
             # integer/bool: malformed legacy values must not break PostgreSQL
             # history reads. SQLite serializes JSON true as 1.
-            sql_cast(Task.agent_config["is_preview"], String).in_(("true", "1")),
+            preview_task_flag(postgresql=postgresql),
             or_(
-                sql_cast(Task.agent_config["preview_agent_id"], String)
-                == str(agent_id),
-                sql_cast(Task.agent_config["preview_history_agent_id"], String)
-                == str(agent_id),
+                preview_task_agent_matches(
+                    "preview_agent_id", agent_id, postgresql=postgresql
+                ),
+                preview_task_agent_matches(
+                    "preview_history_agent_id", agent_id, postgresql=postgresql
+                ),
             ),
         )
         .order_by(Task.id.desc())
@@ -1091,7 +1106,12 @@ async def get_agent_preview_task(
         return None
     sample = (
         db.query(TaskChatMessage)
-        .filter(TaskChatMessage.task_id == task.id, TaskChatMessage.role == "user")
+        .filter(
+            TaskChatMessage.task_id == task.id,
+            TaskChatMessage.role == "user",
+            # A not-displayed settle message is never the sample the user submitted.
+            displayed_message_clause(TaskChatMessage.message_metadata),
+        )
         .order_by(TaskChatMessage.id.asc())
         .first()
     )
@@ -1150,8 +1170,8 @@ async def update_agent(
         store = AgentStore(db)
         user_id = int(current_user.id)
         # Resolve team scope once and reuse it for the read, the name check,
-        # and the write, instead of re-resolving (extra TeamMember query) and
-        # re-SELECTing the agent inside each store call.
+        # and the write instead of re-resolving it (extra TeamMember query).
+        # The write still re-reads the agent under its row lock.
         team_scope = get_agent_team_scope(db, user_id)
         agent = store.get_owned_agent(user_id, agent_id, team_scope)
 
@@ -1239,15 +1259,13 @@ async def update_agent(
             # still raise IntegrityError here (see the matching handling in
             # create_agent above).
             try:
-                agent = (
-                    store.update_agent_fields(
-                        user_id,
-                        agent_id,
-                        updates,
-                        team_scope=team_scope,
-                        agent=agent,
-                    )
-                    or agent
+                updated = store.update_agent_fields(
+                    user_id,
+                    agent_id,
+                    updates,
+                    team_scope=team_scope,
+                    agent=agent,
+                    actor=ConfigActor.user(user_id, entry_point="web"),
                 )
             except IntegrityError as exc:
                 db.rollback()
@@ -1256,6 +1274,11 @@ async def update_agent(
                 raise HTTPException(
                     status_code=400, detail="Agent with this name already exists"
                 ) from exc
+            if updated is None:
+                # Deleted, or no longer manageable by this user, since the
+                # read above; nothing was written.
+                raise HTTPException(status_code=404, detail="Agent not found")
+            agent = updated
 
         logger.info(f"Updated agent {agent_id} for user {current_user.id}")
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
@@ -1515,7 +1538,10 @@ async def enable_agent_share_link(
         if not agent.share_token:
             updates["share_token"] = _new_share_token()
         updated_agent = store.update_agent_fields(
-            int(current_user.id), agent_id, updates
+            int(current_user.id),
+            agent_id,
+            updates,
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if updated_agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1546,6 +1572,7 @@ async def rotate_agent_share_link(
                 "share_token": _new_share_token(),
                 "share_updated_at": datetime.now(timezone.utc),
             },
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1578,6 +1605,7 @@ async def disable_agent_share_link(
                 "share_token": None,
                 "share_updated_at": datetime.now(timezone.utc),
             },
+            actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1605,7 +1633,10 @@ async def get_agent_widget_key(
             raise HTTPException(status_code=404, detail="Agent not found")
         if not agent.widget_key:
             agent = store.update_agent_fields(
-                user_id, agent_id, {"widget_key": new_widget_key()}
+                user_id,
+                agent_id,
+                {"widget_key": new_widget_key()},
+                actor=ConfigActor.user(user_id, entry_point="web"),
             )
             if agent is None:
                 raise HTTPException(status_code=404, detail="Agent not found")
@@ -1635,7 +1666,10 @@ async def rotate_agent_widget_key(
         if store.get_owned_agent(user_id, agent_id) is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         agent = store.update_agent_fields(
-            user_id, agent_id, {"widget_key": new_widget_key()}
+            user_id,
+            agent_id,
+            {"widget_key": new_widget_key()},
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1650,6 +1684,34 @@ async def rotate_agent_widget_key(
         logger.error(f"Failed to rotate widget key for agent {agent_id}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/{agent_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def get_agent_widget_voice(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OwnerWidgetVoiceResponse:
+    """Whether widget voice is on for this agent, and whether it can work.
+
+    Gated like agent editing. The voice provider is asked only while the switch
+    is on; ``available`` is ``None`` otherwise.
+    """
+    # Plain values first: the request session returns its connection next.
+    caller = OwnerCaller.of(current_user)
+    return await get_agent_voice(db, caller, agent_id)
+
+
+@router.put("/{agent_id}/widget-voice", response_model=OwnerWidgetVoiceResponse)
+async def put_agent_widget_voice(
+    agent_id: int,
+    request: WidgetVoiceSwitchRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OwnerWidgetVoiceResponse:
+    """Turn widget voice on or off for this agent."""
+    caller = OwnerCaller.of(current_user)
+    return await put_agent_voice(db, caller, agent_id, request.enabled)
 
 
 @router.post("/{agent_id}/logo", response_model=dict)
@@ -1677,7 +1739,16 @@ async def upload_agent_logo(
         if not logo_url:
             raise HTTPException(status_code=400, detail="Failed to save logo")
 
-        store.update_agent_fields(user_id, agent_id, {"logo_url": logo_url})
+        updated = store.update_agent_fields(
+            user_id,
+            agent_id,
+            {"logo_url": logo_url},
+            actor=ConfigActor.user(user_id, entry_point="web"),
+        )
+        if updated is None:
+            # Deleted, or no longer manageable by this user, since the read
+            # above; nothing was written.
+            raise HTTPException(status_code=404, detail="Agent not found")
 
         logger.info(f"Updated logo for agent {agent_id}")
         return {"logo_url": logo_url}

@@ -36,6 +36,7 @@ from xagent.config import (
     DEEPDOC_XINFERENCE_TIMEOUT_SECONDS,
     DEEPDOC_XINFERENCE_URL,
     DEEPDOC_XINFERENCE_USERNAME,
+    DEFAULT_MCP_OAUTH_CLIENT_NAME,
     EXTERNAL_MEDIA_URL_TTL_SECONDS,
     EXTERNAL_SKILLS_LIBRARY_DIRS,
     EXTERNAL_UPLOAD_DIRS,
@@ -59,6 +60,8 @@ from xagent.config import (
     HOT_PATH_CACHE_TTL_SECONDS,
     HOT_PATH_TASK_CACHE_TTL_SECONDS,
     KB_COLLECTIONS_TIMEOUT_SECONDS,
+    KB_MIGRATION_DEFER_BUDGET_SECONDS,
+    KB_MIGRATION_DEFER_DELAY_SECONDS,
     KB_MILVUS_CLEANUP_ENABLED,
     KB_MILVUS_CLEANUP_INTERVAL_SECONDS,
     KB_SEARCH_TIMEOUT_SECONDS,
@@ -66,7 +69,10 @@ from xagent.config import (
     MAX_TRACE_PAYLOAD_BYTES,
     MAX_UPLOAD_SIZE,
     MCP_OAUTH_ALLOW_PRIVATE_HOSTS,
+    MCP_OAUTH_CALLBACK_BASE_URL,
+    MCP_OAUTH_CLIENT_NAME,
     MCP_OAUTH_PROXY_URL,
+    MCP_TOOL_DISCOVERY_CACHE_SECONDS,
     MCP_TOOL_INIT_TIMEOUT_SECONDS,
     NATIVE_BROWSER_APP_NAME,
     NATIVE_BROWSER_ENABLED,
@@ -123,6 +129,8 @@ from xagent.config import (
     WEB_CRAWL_TLS_IMPERSONATE,
     WEB_DIR,
     WEB_SEARCH_PROVIDER,
+    WEB_SEARCH_PROVIDERS,
+    XROUTER_CALL_HISTORY_ENABLED,
     XROUTER_EXCLUDED_MODELS,
     ExternalUploadsDirConfigurationError,
     format_file_size,
@@ -133,6 +141,8 @@ from xagent.config import (
     get_background_job_stale_seconds,
     get_background_job_sweep_interval_seconds,
     get_background_job_visibility_timeout_seconds,
+    get_brave_search_country,
+    get_brave_search_endpoint,
     get_browser_cua_driver_command,
     get_browser_cua_driver_max_elements,
     get_browser_cua_driver_socket,
@@ -175,6 +185,8 @@ from xagent.config import (
     get_hot_path_cache_ttl_seconds,
     get_hot_path_task_cache_ttl_seconds,
     get_kb_collections_timeout_seconds,
+    get_kb_migration_defer_budget_seconds,
+    get_kb_migration_defer_delay_seconds,
     get_kb_milvus_cleanup_enabled,
     get_kb_milvus_cleanup_interval_seconds,
     get_kb_search_timeout_seconds,
@@ -182,7 +194,10 @@ from xagent.config import (
     get_max_trace_payload_bytes,
     get_max_upload_size_bytes,
     get_mcp_oauth_allow_private_hosts,
+    get_mcp_oauth_callback_base_url,
+    get_mcp_oauth_client_name,
     get_mcp_oauth_proxy_url,
+    get_mcp_tool_discovery_cache_seconds,
     get_mcp_tool_init_timeout_seconds,
     get_native_browser_app_name,
     get_native_browser_enabled,
@@ -237,6 +252,7 @@ from xagent.config import (
     get_web_crawl_tls_impersonate,
     get_web_dir,
     get_web_search_provider,
+    get_xrouter_call_history_enabled,
     get_xrouter_excluded_models,
     in_sandbox_tool_runner,
     validate_sandbox_namespace,
@@ -465,11 +481,23 @@ class TestEnvironmentVariableConstants:
     def test_xrouter_excluded_models_constant(self):
         assert XROUTER_EXCLUDED_MODELS == "XAGENT_XROUTER_EXCLUDED_MODELS"
 
+    def test_xrouter_call_history_enabled_constant(self):
+        assert XROUTER_CALL_HISTORY_ENABLED == "XAGENT_XROUTER_CALL_HISTORY_ENABLED"
+
     def test_mcp_oauth_allow_private_hosts_constant(self):
         assert MCP_OAUTH_ALLOW_PRIVATE_HOSTS == "XAGENT_MCP_OAUTH_ALLOW_PRIVATE_HOSTS"
 
     def test_mcp_oauth_proxy_url_constant(self):
         assert MCP_OAUTH_PROXY_URL == "XAGENT_MCP_OAUTH_PROXY_URL"
+
+    def test_mcp_oauth_callback_base_url_constant(self):
+        assert MCP_OAUTH_CALLBACK_BASE_URL == "XAGENT_MCP_OAUTH_CALLBACK_BASE_URL"
+
+    def test_mcp_oauth_client_name_constant(self):
+        assert MCP_OAUTH_CLIENT_NAME == "XAGENT_MCP_OAUTH_CLIENT_NAME"
+
+    def test_mcp_oauth_client_name_default_constant(self):
+        assert DEFAULT_MCP_OAUTH_CLIENT_NAME == "Xagent"
 
     def test_file_storage_uri_constant(self):
         assert FILE_STORAGE_URI == "XAGENT_FILE_STORAGE_URI"
@@ -522,6 +550,14 @@ class TestEnvironmentVariableConstants:
         assert (
             BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS
             == "XAGENT_BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS"
+        )
+        assert (
+            KB_MIGRATION_DEFER_DELAY_SECONDS
+            == "XAGENT_KB_MIGRATION_DEFER_DELAY_SECONDS"
+        )
+        assert (
+            KB_MIGRATION_DEFER_BUDGET_SECONDS
+            == "XAGENT_KB_MIGRATION_DEFER_BUDGET_SECONDS"
         )
         assert TRIGGER_DISPATCHER_ENABLED == "XAGENT_TRIGGER_DISPATCHER_ENABLED"
         assert (
@@ -717,6 +753,26 @@ class TestOpenRouterConfig:
         )
 
 
+class TestXrouterCallHistoryConfig:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(None, True, id="unset-is-on"),
+            pytest.param("true", True, id="true"),
+            pytest.param(" ON ", True, id="on-padded-uppercase"),
+            pytest.param("false", False, id="false"),
+            pytest.param("0", False, id="zero"),
+            pytest.param("", False, id="empty-is-off"),
+        ],
+    )
+    def test_xrouter_call_history_enabled(self, monkeypatch, value, expected):
+        if value is None:
+            monkeypatch.delenv(XROUTER_CALL_HISTORY_ENABLED, raising=False)
+        else:
+            monkeypatch.setenv(XROUTER_CALL_HISTORY_ENABLED, value)
+        assert get_xrouter_call_history_enabled() is expected
+
+
 class TestFormAnswerContinuationConfig:
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -775,6 +831,61 @@ class TestMCPOAuthConfig:
         monkeypatch.setenv(MCP_OAUTH_PROXY_URL, value)
         with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_PROXY_URL"):
             get_mcp_oauth_proxy_url()
+
+    def test_callback_base_url_returns_none_when_unset_or_blank(self, monkeypatch):
+        monkeypatch.delenv(MCP_OAUTH_CALLBACK_BASE_URL, raising=False)
+        assert get_mcp_oauth_callback_base_url() is None
+
+        for blank in ("", "   "):
+            monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, blank)
+            assert get_mcp_oauth_callback_base_url() is None
+
+    def test_callback_base_url_is_trimmed(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, " https://brand.example.com/ ")
+        assert get_mcp_oauth_callback_base_url() == "https://brand.example.com"
+
+    def test_callback_base_url_accepts_an_http_loopback_origin(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, "http://localhost:8000")
+        assert get_mcp_oauth_callback_base_url() == "http://localhost:8000"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "brand.example.com",
+            "https://brand.example.com/?x=1",
+            "https://brand.example.com/#x",
+            "https://user:pass@brand.example.com",
+            "https://brand.example.com/prefix",
+            "https://brand.example.com?",
+            "https://brand.example.com#",
+            "http://brand.example.com",
+        ],
+    )
+    def test_callback_base_url_rejects_invalid_values(self, monkeypatch, value):
+        monkeypatch.setenv(MCP_OAUTH_CALLBACK_BASE_URL, value)
+        with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_CALLBACK_BASE_URL"):
+            get_mcp_oauth_callback_base_url()
+
+    def test_client_name_defaults_when_unset_or_blank(self, monkeypatch):
+        monkeypatch.delenv(MCP_OAUTH_CLIENT_NAME, raising=False)
+        assert get_mcp_oauth_client_name() == "Xagent"
+
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "   ")
+        assert get_mcp_oauth_client_name() == "Xagent"
+
+    def test_client_name_is_trimmed(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "  Tobybot  ")
+        assert get_mcp_oauth_client_name() == "Tobybot"
+
+    def test_client_name_accepts_255_characters(self, monkeypatch):
+        value = "a" * 255
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, value)
+        assert get_mcp_oauth_client_name() == value
+
+    def test_client_name_rejects_values_over_255_characters(self, monkeypatch):
+        monkeypatch.setenv(MCP_OAUTH_CLIENT_NAME, "a" * 256)
+        with pytest.raises(ValueError, match="XAGENT_MCP_OAUTH_CLIENT_NAME"):
+            get_mcp_oauth_client_name()
 
     def test_hubspot_credentials_are_trimmed(self, monkeypatch):
         monkeypatch.setenv(config.HUBSPOT_MCP_CLIENT_ID, " client-id ")
@@ -880,6 +991,18 @@ class TestCeleryBackgroundJobConfig:
         assert get_background_job_max_retries() == 3
         assert get_background_job_stale_seconds() == 7200
         assert get_background_job_sweep_interval_seconds() == 300
+
+    def test_kb_migration_defer_defaults(self, monkeypatch):
+        monkeypatch.delenv(KB_MIGRATION_DEFER_DELAY_SECONDS, raising=False)
+        monkeypatch.delenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, raising=False)
+        assert get_kb_migration_defer_delay_seconds() == 15
+        assert get_kb_migration_defer_budget_seconds() == 600
+
+    def test_kb_migration_defer_env_overrides(self, monkeypatch):
+        monkeypatch.setenv(KB_MIGRATION_DEFER_DELAY_SECONDS, "20")
+        monkeypatch.setenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, "1200")
+        assert get_kb_migration_defer_delay_seconds() == 20
+        assert get_kb_migration_defer_budget_seconds() == 1200
 
     def test_kb_milvus_cleanup_interval_default(self, monkeypatch):
         monkeypatch.delenv(KB_MILVUS_CLEANUP_INTERVAL_SECONDS, raising=False)
@@ -1000,9 +1123,49 @@ class TestGetWebSearchProvider:
         monkeypatch.setenv(WEB_SEARCH_PROVIDER, " Google ")
         assert get_web_search_provider() == "google"
 
-    def test_invalid_web_search_provider_falls_back_to_auto(self, monkeypatch):
-        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "bing")
+    def test_brave_web_search_provider(self, monkeypatch):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "Brave")
+        assert get_web_search_provider() == "brave"
+
+    def test_empty_web_search_provider_means_auto(self, monkeypatch):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "  ")
         assert get_web_search_provider() == "auto"
+
+    def test_invalid_web_search_provider_fails_closed(self, monkeypatch, caplog):
+        monkeypatch.setenv(WEB_SEARCH_PROVIDER, "bing")
+        with caplog.at_level("ERROR"):
+            provider = get_web_search_provider()
+        assert provider not in WEB_SEARCH_PROVIDERS
+        assert provider != "auto"
+        assert WEB_SEARCH_PROVIDER in caplog.text
+
+
+class TestGetBraveSearchCountry:
+    def test_values(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_BRAVE_SEARCH_COUNTRY", raising=False)
+        assert get_brave_search_country() is None
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", " Au ")
+        assert get_brave_search_country() == "au"
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", "")
+        assert get_brave_search_country() is None
+
+    def test_invalid_value_ignored(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_COUNTRY", "AUS")
+        assert get_brave_search_country() is None
+
+
+class TestGetBraveSearchEndpoint:
+    def test_default_and_values(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_BRAVE_SEARCH_ENDPOINT", raising=False)
+        assert get_brave_search_endpoint() == "web"
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_ENDPOINT", " LLM_Context ")
+        assert get_brave_search_endpoint() == "llm_context"
+
+    def test_unknown_value_uses_web_and_warns(self, monkeypatch, caplog):
+        monkeypatch.setenv("XAGENT_BRAVE_SEARCH_ENDPOINT", "bogus")
+        with caplog.at_level("WARNING"):
+            assert get_brave_search_endpoint() == "web"
+        assert "XAGENT_BRAVE_SEARCH_ENDPOINT" in caplog.text
 
 
 class TestGetWebCrawlTlsImpersonate:
@@ -1123,6 +1286,13 @@ class TestFileStorageConfig:
         monkeypatch.setenv(FILE_MATERIALIZE_DIR, "/custom/materialized")
 
         assert get_file_materialize_dir() == Path("/custom/materialized")
+
+    def test_file_materialize_dir_expands_home(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv(FILE_MATERIALIZE_DIR, "~/materialized")
+
+        assert get_file_materialize_dir() == tmp_path / "materialized"
 
     def test_preview_tmp_dir_default(self, monkeypatch):
         monkeypatch.delenv(PREVIEW_TMP_DIR, raising=False)
@@ -1365,6 +1535,24 @@ def test_get_html_preview_origin(monkeypatch, value, expected):
     if value is not None:
         monkeypatch.setenv(config.HTML_PREVIEW_ORIGIN, value)
     assert config.get_html_preview_origin() == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, ""),
+        ("", ""),
+        (
+            " https://widget.example.com https://*.chat.example.com ",
+            " https://widget.example.com https://*.chat.example.com ",
+        ),
+    ],
+)
+def test_get_csp_extra_frame_src(monkeypatch, value, expected):
+    monkeypatch.delenv(config.CSP_EXTRA_FRAME_SRC, raising=False)
+    if value is not None:
+        monkeypatch.setenv(config.CSP_EXTRA_FRAME_SRC, value)
+    assert config.get_csp_extra_frame_src() == expected
 
 
 class TestGetFrontendDistDir:
@@ -1885,6 +2073,30 @@ class TestMcpToolInitTimeout:
     def test_invalid_falls_back(self, monkeypatch):
         monkeypatch.setenv(MCP_TOOL_INIT_TIMEOUT_SECONDS, "not-a-number")
         assert get_mcp_tool_init_timeout_seconds() == 60
+
+
+class TestMcpToolDiscoveryCacheSeconds:
+    """Test get_mcp_tool_discovery_cache_seconds() function."""
+
+    def test_default(self, monkeypatch):
+        monkeypatch.delenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, raising=False)
+        assert get_mcp_tool_discovery_cache_seconds() == 600
+
+    def test_env_override(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "120")
+        assert get_mcp_tool_discovery_cache_seconds() == 120
+
+    def test_zero_disables(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "0")
+        assert get_mcp_tool_discovery_cache_seconds() == 0
+
+    def test_invalid_falls_back(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "not-a-number")
+        assert get_mcp_tool_discovery_cache_seconds() == 600
+
+    def test_negative_falls_back(self, monkeypatch):
+        monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, "-5")
+        assert get_mcp_tool_discovery_cache_seconds() == 600
 
 
 class TestGetSandboxCpus:
@@ -2535,6 +2747,132 @@ class TestTriggerRateLimitConfig:
         assert get_trigger_crud_rate_limit() == "5/minute"
 
 
+class TestWidgetVoiceConfig:
+    """Widget voice settings: models, budgets, session caps and the text limit."""
+
+    _AMOUNTS = [
+        (
+            "get_widget_voice_tts_visitor_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_VISITOR_DAILY_CHARS",
+            None,
+        ),
+        (
+            "get_widget_voice_tts_entity_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_ENTITY_DAILY_CHARS",
+            None,
+        ),
+        (
+            "get_widget_voice_tts_site_daily_chars",
+            "XAGENT_WIDGET_VOICE_TTS_SITE_DAILY_CHARS",
+            1_000_000,
+        ),
+        (
+            "get_widget_voice_tts_max_text_chars",
+            "XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS",
+            1000,
+        ),
+        (
+            "get_widget_voice_asr_visitor_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_VISITOR_DAILY_SECONDS",
+            None,
+        ),
+        (
+            "get_widget_voice_asr_entity_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_ENTITY_DAILY_SECONDS",
+            None,
+        ),
+        (
+            "get_widget_voice_asr_site_daily_seconds",
+            "XAGENT_WIDGET_VOICE_ASR_SITE_DAILY_SECONDS",
+            86_400,
+        ),
+        (
+            "get_widget_voice_max_sessions",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS",
+            0,
+        ),
+        (
+            "get_widget_voice_max_sessions_per_entity",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_ENTITY",
+            0,
+        ),
+        (
+            "get_widget_voice_max_sessions_per_visitor",
+            "XAGENT_WIDGET_VOICE_MAX_SESSIONS_PER_VISITOR",
+            0,
+        ),
+    ]
+
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_unset_or_blank_is_the_default(
+        self, monkeypatch, func_name, env_var, default, raw
+    ):
+        if raw is None:
+            monkeypatch.delenv(env_var, raising=False)
+        else:
+            monkeypatch.setenv(env_var, raw)
+        assert getattr(config, func_name)() == default
+
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_zero_is_a_real_limit(self, monkeypatch, func_name, env_var, default):
+        monkeypatch.setenv(env_var, "0")
+        assert getattr(config, func_name)() == 0
+
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_value_is_parsed(self, monkeypatch, func_name, env_var, default):
+        monkeypatch.setenv(env_var, " 250 ")
+        assert getattr(config, func_name)() == 250
+
+    @pytest.mark.parametrize("raw", ["-5", "lots", "1.5"])
+    @pytest.mark.parametrize("func_name,env_var,default", _AMOUNTS)
+    def test_invalid_value_is_the_default_with_a_warning(
+        self, monkeypatch, caplog, func_name, env_var, default, raw
+    ):
+        monkeypatch.setenv(env_var, raw)
+        assert getattr(config, func_name)() == default
+        assert f"Invalid {env_var}=" in caplog.text
+
+    @pytest.mark.parametrize("raw,expected", [("5000", 5000), ("5001", 1000)])
+    def test_max_text_chars_is_capped(self, monkeypatch, caplog, raw, expected):
+        monkeypatch.setenv("XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS", raw)
+        assert config.get_widget_voice_tts_max_text_chars() == expected
+        assert ("Invalid XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS=" in caplog.text) == (
+            raw == "5001"
+        )
+
+    def test_max_text_chars_over_the_ceiling_is_the_default(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WIDGET_VOICE_TTS_MAX_TEXT_CHARS", "999999")
+        assert config.get_widget_voice_tts_max_text_chars() == 1000
+
+    def test_ceiling_matches_the_synthesis_request_bound(self):
+        from xagent.web.schemas.speech import TTSStreamRequest
+
+        bound = next(
+            m.max_length
+            for m in TTSStreamRequest.model_fields["text"].metadata
+            if hasattr(m, "max_length")
+        )
+        assert config.WIDGET_VOICE_TTS_MAX_TEXT_CHARS_CEILING == bound
+
+    @pytest.mark.parametrize(
+        "func_name,env_var",
+        [
+            ("get_widget_voice_asr_model", "XAGENT_WIDGET_VOICE_ASR_MODEL"),
+            ("get_widget_voice_tts_model", "XAGENT_WIDGET_VOICE_TTS_MODEL"),
+            ("get_widget_voice_tts_voice", "XAGENT_WIDGET_VOICE_TTS_VOICE"),
+        ],
+    )
+    def test_model_and_voice_settings(self, monkeypatch, func_name, env_var):
+        getter = getattr(config, func_name)
+        monkeypatch.delenv(env_var, raising=False)
+        assert getter() is None
+        monkeypatch.setenv(env_var, "  ")
+        assert getter() is None
+        monkeypatch.setenv(env_var, "  x  ")
+        assert getter() == "x"
+
+
 class TestShareRateLimitConfig:
     """Config for public share-channel rate limits and run quotas (#973)."""
 
@@ -2615,6 +2953,26 @@ class TestShareRateLimitConfig:
         ),
         ("get_widget_run_quota", "XAGENT_WIDGET_RUN_QUOTA", "500/day"),
         ("get_widget_run_ip_quota", "XAGENT_WIDGET_RUN_IP_QUOTA", "120/hour"),
+        (
+            "get_widget_voice_tts_rate_limit",
+            "XAGENT_WIDGET_VOICE_TTS_RATE_LIMIT",
+            "600/minute",
+        ),
+        (
+            "get_widget_voice_tts_ip_rate_limit",
+            "XAGENT_WIDGET_VOICE_TTS_IP_RATE_LIMIT",
+            "120/minute",
+        ),
+        (
+            "get_widget_voice_connect_ip_rate_limit",
+            "XAGENT_WIDGET_VOICE_CONNECT_IP_RATE_LIMIT",
+            "120/minute",
+        ),
+        (
+            "get_widget_voice_connect_rate_limit",
+            "XAGENT_WIDGET_VOICE_CONNECT_RATE_LIMIT",
+            "120/minute",
+        ),
     ]
 
     @pytest.mark.parametrize("func_name,env_var,default", _CASES)
@@ -2695,6 +3053,37 @@ class TestComposioReconcileConfig:
         for invalid in ("5", "hourly"):
             monkeypatch.setenv("XAGENT_COMPOSIO_RECONCILE_INTERVAL_SECONDS", invalid)
             assert get_composio_reconcile_interval_seconds() is None
+
+
+class TestComposioMissingAccountConfig:
+    """How often grants whose Composio account is gone are cleared."""
+
+    def test_on_by_default(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.delenv(
+            "XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", raising=False
+        )
+        assert get_composio_missing_account_interval_seconds() == 3600
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", " ")
+        assert get_composio_missing_account_interval_seconds() == 3600
+
+    def test_zero_turns_it_off(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", "0")
+        assert get_composio_missing_account_interval_seconds() == 0
+
+    def test_a_set_interval_has_a_floor(self, monkeypatch):
+        from xagent.config import get_composio_missing_account_interval_seconds
+
+        monkeypatch.setenv("XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", "900")
+        assert get_composio_missing_account_interval_seconds() == 900
+        for invalid in ("5", "hourly", "-1"):
+            monkeypatch.setenv(
+                "XAGENT_COMPOSIO_MISSING_ACCOUNT_INTERVAL_SECONDS", invalid
+            )
+            assert get_composio_missing_account_interval_seconds() == 3600
 
 
 class TestTaskCleanupRetryConfig:
@@ -4196,6 +4585,7 @@ _AUTO_RESUME_INT_SETTINGS = [
 _AUTO_RESUME_BOOL_SETTINGS = [
     ("TASK_INFRA_FAILURE_PAUSE_ENABLED", "get_task_infra_failure_pause_enabled", True),
     ("TASK_AUTO_RESUME_ENABLED", "get_task_auto_resume_enabled", True),
+    ("REFUSE_SEARCH_RESULT_FETCH", "get_refuse_search_result_fetch_enabled", True),
 ]
 
 
@@ -4367,6 +4757,11 @@ def test_dispatcher_interactive_reserve_env_parsing(
             "DISPATCH_ACCEPT_REQUESTED_CLASS",
             "XAGENT_DISPATCH_ACCEPT_REQUESTED_CLASS",
             "get_dispatch_accept_requested_class_enabled",
+        ),
+        (
+            "LOG_TRANSPORT_REQUEST_LINES",
+            "XAGENT_LOG_TRANSPORT_REQUEST_LINES",
+            "get_log_transport_request_lines",
         ),
     ],
 )
@@ -5007,3 +5402,94 @@ def test_execution_event_storage_getters_raw_parsing(monkeypatch, getter, env, l
 def test_execution_event_storage_getters_do_not_validate(monkeypatch):
     monkeypatch.setenv(config.EXECUTION_EVENT_STORAGE_USER_IDS, "1, abc, -2")
     assert config.get_execution_event_storage_user_ids() == ["1", "abc", "-2"]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, 0.0),
+        ("", 0.0),
+        ("20", 20.0),
+        ("2.5", 2.5),
+        ("0", 0.0),
+        ("-1", 0.0),
+        ("inf", 0.0),
+        ("nan", 0.0),
+        ("1e400", 0.0),
+        ("bad", 0.0),
+    ],
+)
+def test_ws_restart_close_window(value, expected, monkeypatch):
+    from xagent.config import get_ws_restart_close_window_seconds
+
+    monkeypatch.delenv("XAGENT_WS_RESTART_CLOSE_WINDOW_SECONDS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("XAGENT_WS_RESTART_CLOSE_WINDOW_SECONDS", value)
+    assert get_ws_restart_close_window_seconds() == expected
+
+
+_ACTIVATION_TIMEOUTS = [
+    ("XAGENT_STANDBY_STEP_TIMEOUT_SECONDS", "get_standby_step_timeout_seconds", 60.0),
+    (
+        "XAGENT_SANDBOX_STARTUP_CLEANUP_TIMEOUT_SECONDS",
+        "get_sandbox_startup_cleanup_timeout_seconds",
+        20.0,
+    ),
+    (
+        "XAGENT_TASK_EVENT_BRIDGE_START_TIMEOUT_SECONDS",
+        "get_task_event_bridge_start_timeout_seconds",
+        30.0,
+    ),
+]
+
+
+@pytest.mark.parametrize("env,getter,default", _ACTIVATION_TIMEOUTS)
+def test_activation_timeouts_default_override_and_blank(
+    monkeypatch, env, getter, default
+):
+    fn = getattr(config, getter)
+    monkeypatch.delenv(env, raising=False)
+    assert fn() == default
+    monkeypatch.setenv(env, "  ")
+    assert fn() == default
+    monkeypatch.setenv(env, "2.5")
+    assert fn() == 2.5
+
+
+@pytest.mark.parametrize("env,getter,default", _ACTIVATION_TIMEOUTS)
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "garbage"])
+def test_activation_timeouts_reject_invalid_values(
+    monkeypatch, env, getter, default, value
+):
+    monkeypatch.setenv(env, value)
+    with pytest.raises(ValueError, match=env):
+        getattr(config, getter)()
+    with pytest.raises(ValueError, match=env):
+        config.validate_activation_timeouts()
+
+
+def test_validate_activation_timeouts_accepts_defaults(monkeypatch):
+    for env, _, _ in _ACTIVATION_TIMEOUTS:
+        monkeypatch.delenv(env, raising=False)
+    config.validate_activation_timeouts()
+
+
+class TestFetchWebContentBudgetConfig:
+    @pytest.mark.parametrize("value", ["", "  ", "yess", "maybe"])
+    def test_blank_or_mistyped_value_keeps_the_default_on(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_BUDGET", value)
+        assert config.get_fetch_web_content_budget_enabled() is True
+
+    @pytest.mark.parametrize("value", ["false", "0", "off"])
+    def test_explicit_false_turns_it_off(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_BUDGET", value)
+        assert config.get_fetch_web_content_budget_enabled() is False
+
+    def test_max_chars_default_and_bounds(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", raising=False)
+        assert config.get_fetch_web_content_max_chars() == 12_000
+        monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", "20000")
+        assert config.get_fetch_web_content_max_chars() == 20_000
+        for bad in ("abc", "999", "-5"):
+            monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", bad)
+            assert config.get_fetch_web_content_max_chars() == 12_000

@@ -10,6 +10,7 @@ import { isCanonicalUuid } from "@/lib/widget-session-upload"
 import { generateClientMessageId, getWsUrl, getUploadApiUrl } from "@/lib/utils"
 import { isFinalAnswerStreamEventType } from "@/lib/streaming-final-answer"
 import { websocketAuthProtocols } from "@/lib/websocket-auth"
+import { AUTH_REVALIDATE_EVENT, IDLE_SESSION_CLOSE_CODE } from "@/lib/idle-session"
 
 interface RecentMessage {
   message: string
@@ -138,6 +139,9 @@ interface WebSocketMessage {
 interface MessageDeliveryAck {
   client_message_id: string
   turn_id: string
+  // Present when a server answered a send-now frame by saying the message is
+  // already in the conversation.
+  live_input?: "applied"
 }
 
 // Files that were already uploaded elsewhere and are attached to a chat frame
@@ -147,6 +151,12 @@ export interface ChatMessageFileIds {
   fileIds?: readonly string[]
   maxFileIds?: number
 }
+
+// The delivery declarations a chat frame can carry. "new_turn": the message
+// starts a new turn and is never taken as the answer to a pending question.
+// "send_now": the message is inserted into the turn in progress and is never
+// taken as the answer to a pending question.
+export type ChatDelivery = "new_turn" | "send_now"
 
 export type MessageDeliveryDisposition = "not_sent" | "rejected" | "outcome_unknown"
 
@@ -255,6 +265,23 @@ type LoginKind = "auth" | "external" | "widget-session"
 
 // Only the Session window omits the task id; the embedding page owns its reconnects.
 const isSessionConnection = (connection: WebSocketConnection) => connection.chatTaskIdMode === "omit"
+
+// The session chat server closes the connection on a chat frame above this many
+// UTF-8 bytes. Mirrors that server's limit; a frame is never cut to fit it.
+const SESSION_CHAT_FRAME_MAX_BYTES = 64 * 1024
+
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength
+
+// The frame text to send. The input marker is only a label: when carrying it is
+// what pushes a frame over the limit, the frame goes without it.
+function chatFrameText(messageData: Record<string, unknown>): string {
+  const text = JSON.stringify(messageData)
+  if (!("input_mode" in messageData) || utf8Bytes(text) <= SESSION_CHAT_FRAME_MAX_BYTES) return text
+  const rest = { ...messageData }
+  delete rest.input_mode
+  const unmarked = JSON.stringify(rest)
+  return utf8Bytes(unmarked) <= SESSION_CHAT_FRAME_MAX_BYTES ? unmarked : text
+}
 
 const loginKindOf = (connection: WebSocketConnection): LoginKind => {
   if (isSessionConnection(connection)) return "widget-session"
@@ -1273,6 +1300,15 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
         }
 
         if (disposition === "permanent") {
+          // 4010: the server ended the login while connected. 1008: a
+          // handshake rejected by an endpoint without 4001. Ask the auth
+          // layer to confirm with the server; it never reconnects here.
+          if (
+            owner.connection.credentialOwner.kind === "auth-context"
+            && (event.code === IDLE_SESSION_CLOSE_CODE || event.code === 1008)
+          ) {
+            window.dispatchEvent(new Event(AUTH_REVALIDATE_EVENT))
+          }
           reportPermanentFailure(
             owner,
             new Error(
@@ -1370,6 +1406,7 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
                 pending.resolve({
                   client_message_id: clientMessageId,
                   turn_id: typeof data.turn_id === 'string' ? data.turn_id : clientMessageId,
+                  ...(data.live_input === 'applied' ? { live_input: 'applied' as const } : {}),
                 })
               } else {
                 const hasErrorCode = Object.prototype.hasOwnProperty.call(data, "error_code")
@@ -1669,6 +1706,12 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
     // The earlier conversation a new one continues from; the same on every
     // attempt of one send.
     sourceTaskId?: number,
+    // Declares the frame a new message that is never taken as the answer to a
+    // pending question. The same on every attempt of one send.
+    chatDelivery?: ChatDelivery,
+    // Marks a message spoken in a voice call. The same on every attempt of one
+    // send; every other Session message is sent as typed.
+    inputMode?: "voice",
   ): Promise<MessageDeliveryAck> => {
     const timestamp = Date.now()
     const owner = socketOwnerRef.current
@@ -1728,6 +1771,20 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
         || sourceTaskId > MAX_SOURCE_TASK_ID
       ) {
         throw deliveryError("Message not sent: the conversation source is not valid.", "not_sent")
+      }
+    }
+    // The server closes the connection on a frame whose delivery declaration
+    // is unknown or arrives together with a request id, and only a taskless
+    // Session connection takes one, so those frames are refused here first.
+    if (chatDelivery !== undefined) {
+      if (connection.chatTaskIdMode !== "omit") {
+        throw deliveryError("A delivery declaration is not supported for this connection.", "not_sent")
+      }
+      if (requestId) {
+        throw deliveryError("A delivery declaration cannot accompany an answer to a request.", "not_sent")
+      }
+      if (chatDelivery !== "new_turn" && chatDelivery !== "send_now") {
+        throw deliveryError("Message not sent: the delivery declaration is not valid.", "not_sent")
       }
     }
 
@@ -1798,6 +1855,9 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
         ...(requestId ? { request_id: requestId } : {}),
         ...(fileIds ? { file_ids: [...fileIds] } : {}),
         ...(sourceTaskId !== undefined ? { source_task_id: sourceTaskId } : {}),
+        ...(chatDelivery ? { delivery: chatDelivery } : {}),
+        // The session window marks a message spoken in a voice call; every other session message is typed.
+        ...(isSessionConnection(connection) ? { input_mode: inputMode ?? "text" } : {}),
         ...(reportedTimezone ? { context: { timezone: reportedTimezone } } : {}),
         ...(connection.chatTaskIdMode === "required" ? { task_id: currentTaskId } : {}),
       }
@@ -1971,7 +2031,7 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
       }
 
       try {
-        socket.send(JSON.stringify(messageData))
+        socket.send(chatFrameText(messageData))
       } catch (error) {
         const pending = pendingDeliveriesRef.current.get(clientMessageId)
         if (

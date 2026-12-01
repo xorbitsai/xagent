@@ -246,6 +246,7 @@ CLIENT_RESERVED_AGENT_CONFIG_KEYS: frozenset[str] = frozenset(
         "guest_id",
         "widget_agent_id",
         "widget_workforce_id",
+        "widget_signed_visitor",
         "widget_client_ip",
         "share_agent_id",
         "share_workforce_id",

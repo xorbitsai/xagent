@@ -253,7 +253,7 @@ describe("SessionAgentChatPage", () => {
     // this close button) never rendering here; a regression that added it
     // without the panel actually being able to close would go uncaught
     // without this.
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).not.toBeInTheDocument()
     expect(app.provider?.token).toBeUndefined()
     expect(app.provider?.transport?.legacyErrorProse).toBe("untrusted")
     expect(app.provider?.transport?.session).toEqual({
@@ -273,6 +273,7 @@ describe("SessionAgentChatPage", () => {
     expect(app.provider?.transport?.capabilities).toEqual({
       linksOpenInNewTab: "enabled",
       taskStop: "enabled",
+      messageQueue: "enabled",
     })
   })
 
@@ -387,7 +388,7 @@ describe("SessionAgentChatPage", () => {
     // No conversation yet — nothing to reset, but the "..." trigger still
     // renders since expand/collapse is always offered regardless.
     expect(screen.getByRole("button", { name: "widgetChat.moreOptions" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "widgetChat.close" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "widgetChat.minimize" })).toBeInTheDocument()
   })
 
   it("renders the conversation with files disabled and gates reset on pending work", () => {
@@ -658,7 +659,7 @@ describe("SessionAgentChatPage", () => {
     expect(screen.getByText("widgetSession.unavailable.description")).toBeInTheDocument()
     expect(screen.queryByText("widgetChat.status.initializing")).not.toBeInTheDocument()
     expect(screen.queryByText("widgetChat.status.connecting")).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).not.toBeInTheDocument()
   })
 
   it("removes all conversation controls after degradation with an existing Agent", () => {
@@ -680,7 +681,7 @@ describe("SessionAgentChatPage", () => {
     // itself, not just its menu. A regression that only dropped the menu
     // item's own render path (leaving the close button behind) would slip
     // past the two assertions above alone.
-    expect(screen.queryByRole("button", { name: "widgetChat.close" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "widgetChat.minimize" })).not.toBeInTheDocument()
     expect(screen.queryByTestId("session-conversation-panel")).not.toBeInTheDocument()
     expect(app.provider?.transport?.session?.connection).toBeNull()
   })
@@ -747,6 +748,61 @@ describe("SessionAgentChatPage", () => {
       expect(app.provider?.transport?.session?.files).toBe("disabled")
     },
   )
+  describe("process view", () => {
+    const panelProcessView = () => [
+      app.panelProps?.showProcessView,
+      app.panelProps?.collapseProcessSteps,
+    ]
+    const withProcessView = (processView?: "collapsed" | "hidden") => activeSession(
+      processView ? { capabilities: { processView } } : {},
+    )
+
+    it.each([
+      ["no advertisement", undefined, [true, false]],
+      ["collapsed", "collapsed", [true, true]],
+      ["hidden", "hidden", [false, false]],
+    ] as const)("passes process view %s to the conversation panel", (_label, processView, expected) => {
+      setBridge("active", withProcessView(processView))
+      app.state.taskId = 71
+      render(<SessionAgentChatPage />)
+
+      expect(panelProcessView()).toEqual(expected)
+    })
+
+    it("holds a value that arrives mid-session through the next refresh", () => {
+      setBridge("active", withProcessView())
+      app.state.taskId = 71
+      const { rerender } = render(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([true, false])
+
+      setBridge("active", withProcessView("hidden"))
+      rerender(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([false, false])
+
+      setBridge("refreshing", null)
+      bridge.value.agent = activeSession().agent
+      rerender(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([false, false])
+    })
+
+    it("keeps the last value while refreshing and follows the next advertisement", () => {
+      setBridge("active", withProcessView("hidden"))
+      app.state.taskId = 71
+      const { rerender } = render(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([false, false])
+
+      setBridge("refreshing", null)
+      bridge.value.agent = activeSession().agent
+      rerender(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([false, false])
+
+      // A session that advertises nothing means "show": the server stopped hiding.
+      setBridge("active", withProcessView())
+      rerender(<SessionAgentChatPage />)
+      expect(panelProcessView()).toEqual([true, false])
+    })
+  })
+
   describe("file attachments", () => {
     const withUploads = (overrides: Record<string, unknown> = {}) => activeSession({
       capabilities: {

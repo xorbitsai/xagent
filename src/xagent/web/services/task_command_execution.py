@@ -144,11 +144,22 @@ from .file_turn import (
 from .file_turn import (
     resolve_turn_file_infos,
 )
+from .live_input_command import (
+    LIVE_INPUT_COMMAND_SCOPE,
+    execute_live_input_command,
+    live_input_returned_frame,
+    parse_live_input_payload,
+)
 from .managed_file_ref import (
     DurableObjectIntegrityError,
     DurableStorageOperationError,
     log_durable_storage_fault,
 )
+from .message_metadata import (
+    is_display_none_metadata,
+    validate_server_message_metadata,
+)
+from .sdk_task_cancel import SDK_COMMAND_SCOPE, cancel_sdk_task_unserialized
 from .task_command_terminal_events import (
     TerminalTaskEventDraft,
     TerminalTaskEventMessageCode,
@@ -192,6 +203,10 @@ from .task_execution_controller import (
 from .task_interaction_close import (
     active_interaction_id_sync,
     close_legacy_resume_interaction_sync,
+)
+from .task_interaction_settle import (
+    task_waits_on_interaction_sync,
+    turn_delivery_exists_sync,
 )
 from .task_lease_service import TaskLease, bind_task_lease_context
 from .task_runtime import (
@@ -822,6 +837,7 @@ def _claim_user_message_delivery_isolated(
     turn_id: str,
     expected_run_id: str | None,
     expected_status: TaskStatus,
+    message_metadata: dict[str, Any] | None = None,
 ) -> _UserMessageDeliverySnapshot:
     """Claim a live-control message in one worker-owned short Session."""
 
@@ -835,6 +851,7 @@ def _claim_user_message_delivery_isolated(
                     content=content,
                     attachments=attachments,
                     turn_id=turn_id,
+                    message_metadata=message_metadata,
                 )
             except IntegrityError:
                 db.rollback()
@@ -1119,6 +1136,7 @@ def _prepare_task_message_sync(
     durable_attempt_count: int,
     durable_target_run_id: str | None,
     pause_accepted: bool,
+    message_metadata: dict[str, Any] | None = None,
 ) -> _TaskMessagePreparation:
     """Authorize, normalize, and detach one task message off the event loop."""
 
@@ -1198,6 +1216,9 @@ def _prepare_task_message_sync(
 
         file_info_list: list[dict[str, Any]] = []
         execution_context = deepcopy(raw_context)
+        # Message metadata is server-set and travels as its own argument; a
+        # client must not smuggle it in through the free-form context.
+        execution_context.pop("message_metadata", None)
         if files:
             file_ids = [
                 str(file_ref.get("file_id"))
@@ -1217,13 +1238,17 @@ def _prepare_task_message_sync(
                     missing_id,
                 )
         if task_created:
-            task_title = f"Chat: {user_message}"
+            # A not-displayed message is plumbing, never a title or description.
+            title_source = (
+                "" if is_display_none_metadata(message_metadata) else user_message
+            )
+            task_title = f"Chat: {title_source}" if title_source else "Untitled Task"
             if len(task_title) > 50:
                 task_title = task_title[:50] + "..."
             task = Task(
                 user_id=actor_user_id,
                 title=task_title,
-                description=user_message,
+                description=title_source,
                 status=TaskStatus.PENDING,
                 execution_mode=get_default_task_execution_mode(),
                 connector_runtime_selected_refs=[],
@@ -1286,6 +1311,7 @@ def _prepare_task_message_sync(
             attachments=deepcopy(persisted_attachments) or None,
             file_ids=tuple(str(file_info["file_id"]) for file_info in file_info_list),
             turn_id=turn_id,
+            message_metadata=deepcopy(message_metadata) if message_metadata else None,
         )
         claimed_created_turn = None
         existing_delivery_snapshot: _UserMessageDeliverySnapshot | None = None
@@ -1750,6 +1776,17 @@ async def handle_task_message(
         raw_context = message_data.get("context", {})
         raw_files = message_data.get("files", [])
         user = message_data.get("user")
+        # Set only by server code (``task_interaction_settle``); a client frame
+        # that carries the key is refused before it is queued.
+        try:
+            message_metadata = validate_server_message_metadata(
+                message_data.get("message_metadata")
+            )
+        except ValueError as exc:
+            raise ClientVisibleValidationError(
+                "Invalid message metadata",
+                error_code=ClientErrorCode.INVALID_MESSAGE,
+            ) from exc
         authorized_task_id: int | None = None
 
         if user is None:
@@ -1775,6 +1812,31 @@ async def handle_task_message(
 
         actor_user_id = int(user.id)
         actor_is_admin = bool(user.is_admin)
+        settled_interaction_id = (message_metadata or {}).get("interaction_id")
+        if settled_interaction_id is not None:
+            # A settle answers one waiting interaction. If the task no longer
+            # waits on it (a real answer won the race, it finished, or it waits
+            # on another question), applying it would inject a stray message
+            # into a running turn, start a new one or close the live question,
+            # so it is dropped as an accepted no-op before anything is touched.
+            # A retried attempt is not stale: an earlier attempt may have
+            # injected the settle, which is what moved the task out of waiting.
+            # Its delivery row is the proof, and the reconciliation in
+            # ``_prepare_task_message_sync`` must see the retry.
+            if not await run_db_io_cancellation_safe(
+                lambda: (
+                    task_waits_on_interaction_sync(task_id, settled_interaction_id)
+                    or turn_delivery_exists_sync(task_id, turn_id)
+                )
+            ):
+                logger.info(
+                    "task %s: dropping settle for interaction %s; the task does "
+                    "not wait on it",
+                    task_id,
+                    settled_interaction_id,
+                )
+                await finish_delivery(True)
+                return
         pause_accepted = _is_task_pause_accepted(task_id)
         preparation = await run_db_io_cancellation_safe(
             lambda: _prepare_task_message_sync(
@@ -1791,6 +1853,7 @@ async def handle_task_message(
                 ),
                 durable_target_run_id=message_data.get("_durable_target_run_id"),
                 pause_accepted=pause_accepted,
+                message_metadata=message_metadata,
             )
         )
         routing = preparation.routing
@@ -2328,6 +2391,7 @@ async def handle_task_message(
                                 turn_id=turn_id,
                                 expected_run_id=routing.run_id,
                                 expected_status=task_status,
+                                message_metadata=message_metadata,
                             )
                         )
                     recovered_delivery = None
@@ -2406,6 +2470,7 @@ async def handle_task_message(
                                         execution_message=user_message_for_llm,
                                         display_message=display_user_message,
                                         files=display_file_refs,
+                                        message_metadata=message_metadata,
                                         turn_id=turn_id,
                                         request_interrupt=True,
                                         reason="new websocket user message",
@@ -2795,6 +2860,7 @@ async def handle_task_message(
                                     "execution_message": user_message_for_llm,
                                     "display_message": display_user_message,
                                     "files": display_file_refs,
+                                    "message_metadata": message_metadata,
                                     "turn_id": turn_id,
                                     # The pre-injection observation, carried
                                     # rather than re-read: the deferred path
@@ -3270,9 +3336,18 @@ def _apply_pause_requested_isolated(
             # RUNNING rows that predate run ids.
             values["run_id"] = str(uuid.uuid4())
 
+        # Idempotent per run: a row already PAUSE_REQUESTED has had this write
+        # (the command is at-least-once, and its retry follows a failed event
+        # sink while the run is still unwinding). Writing it again would bump
+        # ``state_version`` a second time, so the run would settle PAUSED one
+        # step past what the release handover's ownership rule accepts.
         statement = update(Task).where(
             Task.id == task_id,
             Task.status == TaskStatus.RUNNING,
+            or_(
+                Task.control_state.is_(None),
+                Task.control_state != TaskControlState.PAUSE_REQUESTED.value,
+            ),
         )
         statement = (
             statement.where(Task.run_id.is_(None))
@@ -3287,6 +3362,24 @@ def _apply_pause_requested_isolated(
         )
         if int(getattr(result, "rowcount", 0) or 0) == 1:
             db.commit()
+            return PauseWriteOutcome.APPLIED
+
+        if (
+            expected_run_id is not None
+            and db.query(Task.id)
+            .filter(
+                Task.id == task_id,
+                Task.status == TaskStatus.RUNNING,
+                Task.run_id == expected_run_id,
+                Task.control_state == TaskControlState.PAUSE_REQUESTED.value,
+                task_lease_holder_predicate(owner_leases, now=utc_now()),
+            )
+            .first()
+            is not None
+        ):
+            # An earlier attempt of this pause already recorded it under the
+            # same fence: the retry carries on (event, acknowledgement) and
+            # leaves the version where it is.
             return PauseWriteOutcome.APPLIED
 
         current = db.query(Task.run_id, Task.status).filter(Task.id == task_id).first()
@@ -3404,6 +3497,8 @@ async def _pause_cap_held_commands_without_agent(
     ):
         return False
     pause_failure = (
+        # Literal text: the client-safe guard reads literals (a test pins them to
+        # the transport's PAUSE_*_ERROR constants).
         "Task is already paused"
         if status == TaskStatus.PAUSED
         else "No live execution found to pause"
@@ -4636,13 +4731,16 @@ async def _execute_durable_task_command(
         # socket, and delivery ledger from first-party rows. A MESSAGE that
         # names a scope is not that command: "external" belongs to the
         # embedding application's execution core, reached through the
-        # registered seam, and any other value names a core that does not
-        # exist here -- running the first-party core against it would inject
-        # the message while attributing it to the wrong audience. Equality
-        # rather than set membership so an unhashable payload value lands in
-        # the terminal rejection instead of raising ``TypeError`` into the
-        # retry path.
+        # registered seam, "live_input" is a message for a run already
+        # executing in this process and is handled by its own module, and
+        # any other value names a core that does not exist here -- running
+        # the first-party core against it would inject the message while
+        # attributing it to the wrong audience. Equality rather than set
+        # membership so an unhashable payload value lands in the terminal
+        # rejection instead of raising ``TypeError`` into the retry path.
         scope_value = command.payload["scope"]
+        if scope_value == LIVE_INPUT_COMMAND_SCOPE:
+            return await execute_live_input_command(command)
         if scope_value != EXTERNAL_COMMAND_SCOPE:
             raise TaskCommandRejected(
                 f"Message command {command.command_id} names task scope "
@@ -4676,10 +4774,20 @@ async def _execute_durable_task_command(
     auto_resume = command.kind == TaskCommandKind.RESUME and (
         command.command_id.startswith(AUTO_RESUME_COMMAND_PREFIX)
     )
+    # An SDK cancel aimed at a turn that was still queued when it was
+    # requested targets that turn's run while the row holds the run before
+    # it, or none. Its core compares the target itself, against the run the
+    # payload names.
+    sdk_queued_cancel = (
+        command.kind == TaskCommandKind.CANCEL
+        and command.payload.get("scope") == SDK_COMMAND_SCOPE
+        and _sdk_queued_run_id(command.payload) is not None
+    )
     if (
         command.kind != TaskCommandKind.MESSAGE
         and command.target_run_id is not None
         and not auto_resume
+        and not sdk_queued_cancel
     ):
         current_run_id = await run_db_io_cancellation_safe(
             lambda: _load_command_task_run_id(command.task_id)
@@ -4914,6 +5022,7 @@ async def _execute_durable_task_command(
                 if (
                     scope_value is not EXTERNAL_COMMAND_SCOPE_ABSENT
                     and scope_value != EXTERNAL_COMMAND_SCOPE
+                    and scope_value != SDK_COMMAND_SCOPE
                 ):
                     raise TaskCommandRejected(
                         f"Cancel command {command.command_id} names task scope "
@@ -4921,7 +5030,15 @@ async def _execute_durable_task_command(
                         reason="unsupported_scope",
                     )
                 async with task_execution_controller.command(command.task_id):
-                    if scope_value == EXTERNAL_COMMAND_SCOPE:
+                    if scope_value == SDK_COMMAND_SCOPE:
+                        await cancel_sdk_task_unserialized(
+                            task_id=command.task_id,
+                            agent_id=agent_id,
+                            expected_run_id=command.target_run_id,
+                            expected_state_version=target_state_version,
+                            queued_run_id=_sdk_queued_run_id(message_data),
+                        )
+                    elif scope_value == EXTERNAL_COMMAND_SCOPE:
                         await cancel_external_task_unserialized(
                             task_id=command.task_id,
                             agent_id=agent_id,
@@ -4956,6 +5073,13 @@ async def _execute_durable_task_command(
     if resume_result is not None:
         result["resume_outcome"] = resume_result.outcome.value
     return result
+
+
+def _sdk_queued_run_id(message_data: dict[str, Any]) -> str | None:
+    """The queued run an SDK cancel names, or ``None`` when it names none."""
+
+    raw = message_data.get("queued_run_id")
+    return raw if isinstance(raw, str) and raw else None
 
 
 def _command_scope(command: ClaimedTaskCommand) -> str | None:
@@ -4993,6 +5117,24 @@ async def _broadcast_terminal_command_error(
     error: BaseException,
 ) -> None:
     scope = _command_scope(command)
+    if scope == LIVE_INPUT_COMMAND_SCOPE:
+        # The sender is waiting for this message to be admitted; report it as
+        # not delivered rather than as a command error. The payload is read as
+        # the executor reads it: one it would refuse as malformed names no
+        # usable turn, so no notice is sent for it.
+        payload = parse_live_input_payload(command)
+        if payload is None:
+            logger.warning(
+                "live input command %s failed terminally with a malformed payload;"
+                " no notice was sent",
+                command.command_id,
+            )
+            return
+        await publish_task_event(
+            live_input_returned_frame(command.task_id, payload.turn_id, "unavailable"),
+            command.task_id,
+        )
+        return
     # Two things separate an external-scope cancel from every other command
     # that exhausts its budget, and both come from who reads the frame. The
     # wording has to be true about the turn, which takes reading the task.

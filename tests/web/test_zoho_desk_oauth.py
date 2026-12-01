@@ -307,3 +307,31 @@ def test_launch_without_a_valid_stored_connection_asks_to_reconnect(
             access_token=TOKEN,
             instance_url=instance_url,
         )
+
+
+def test_registry_provider_row_matches_the_oauth_helper():
+    from xagent.web.builtin_mcp_registry import get_builtin_oauth_provider_rows
+
+    (row,) = [
+        row
+        for row in get_builtin_oauth_provider_rows()
+        if row["provider_name"] == zoho_desk_oauth.PROVIDER_NAME
+    ]
+    assert row["auth_url"] == zoho_desk_oauth.AUTHORIZE_URL
+    assert row["token_url"] == zoho_desk_oauth.token_url("us")
+
+
+@pytest.mark.parametrize(
+    ("code", "client_rejected"),
+    [
+        ("invalid_client", True),
+        ("invalid_client_secret", True),
+        ("invalid_code", False),
+    ],
+)
+def test_refresh_client_errors_are_told_apart_from_a_dead_token(
+    code: str, client_rejected: bool
+):
+    from xagent.web.oauth_client_verification import is_client_rejected
+
+    assert is_client_rejected("zoho-desk", 200, {"error": code}) is client_rejected

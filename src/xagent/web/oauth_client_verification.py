@@ -147,6 +147,7 @@ UNVERIFIABLE: dict[str, str] = {
     "zendesk": "the token endpoint is on the customer's own subdomain",
     "shopify": "the token endpoint is on the merchant's own store host",
     "deputy": "the token endpoint is on the customer's own install",
+    "zoho-desk": "the token endpoint is on the account's own data center",
 }
 # Pre-registered MCP clients, by credential provider. HubSpot answered a
 # made-up client with 400 invalid_request "missing or invalid refresh token"
@@ -183,6 +184,8 @@ _REFRESH_CLIENT_REJECTED_CODES: dict[str, frozenset[str]] = {
     "github": frozenset({"incorrect_client_credentials"}),
     "salesforce": frozenset({"invalid_client_id", "invalid_client"}),
     "slack": frozenset({"invalid_client", "invalid_client_id", "bad_client_secret"}),
+    # Zoho Accounts documents both for a client problem on a refresh.
+    "zoho-desk": frozenset({"invalid_client", "invalid_client_secret"}),
 }
 # Vendors whose rejection is not a bare error code.
 _REFRESH_RULES: dict[str, Rule] = {"meta": _meta, "intercom": _intercom}

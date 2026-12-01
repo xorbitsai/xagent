@@ -236,3 +236,37 @@ def test_disconnecting_the_whole_app_clears_its_default(db, user):
     db.commit()
 
     assert db.query(UserOAuthDefaultAccount).count() == 0
+
+
+def _in_use(db: Session, user: User, owner: str = ALICE) -> int | None:
+    return service.get_effective_default_user_oauth_account_id(
+        db, user_id=int(user.id), resource_owner_key=owner, provider="gmail"
+    )
+
+
+def test_without_a_default_the_newest_credential_is_in_use(db, user):
+    _grant(db, user, subject="personal")
+    support = _grant(db, user, subject="support")
+
+    assert _in_use(db, user) == support.id
+
+
+def test_the_default_credential_is_in_use_over_a_newer_one(db, user):
+    personal = _grant(db, user, subject="personal")
+    _grant(db, user, subject="support")
+    service.set_default_user_oauth_account(
+        db,
+        user_id=int(user.id),
+        resource_owner_key=ALICE,
+        provider="gmail",
+        account_id=int(personal.id),
+    )
+    db.commit()
+
+    assert _in_use(db, user) == personal.id
+
+
+def test_an_actor_without_credentials_has_none_in_use(db, user):
+    _grant(db, user, owner=BOB, subject="bobs")
+
+    assert _in_use(db, user) is None

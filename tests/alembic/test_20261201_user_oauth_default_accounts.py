@@ -72,6 +72,8 @@ def _assert_table_shape(connection: sa.Connection) -> None:
         tuple(u["column_names"]) for u in inspector.get_unique_constraints(TABLE)
     }
     assert ("user_id", "resource_owner_key", "provider") in uniques
+    indexes = {tuple(i["column_names"]) for i in inspector.get_indexes(TABLE)}
+    assert ("oauth_account_id",) in indexes
 
 
 def _commit(connection: sa.Connection) -> None:

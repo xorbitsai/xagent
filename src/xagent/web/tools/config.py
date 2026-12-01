@@ -5110,7 +5110,11 @@ class WebToolConfig(BaseToolConfig):
         resource_owner_key: str,
         app_id: str,
     ) -> Any:
-        """Lock the actor namespace for this app and return its newest grant."""
+        """Lock the actor namespace for this app and return the grant in use.
+
+        That is its default grant when it has one, otherwise its newest
+        (``get_effective_default_user_oauth_account_id``).
+        """
         from ...web.models.user_oauth import UserOAuth
 
         if oauth_db.get_bind().dialect.name == "sqlite":
@@ -5139,6 +5143,7 @@ class WebToolConfig(BaseToolConfig):
         #
         # An actor holding several credentials for the app (several Gmail
         # accounts) has one marked as its default; that one comes first.
+        # Without a valid default this is the newest row, as before.
         from ...web.services.user_oauth import get_default_user_oauth_account_id
 
         default_id = get_default_user_oauth_account_id(

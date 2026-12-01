@@ -246,6 +246,36 @@ def get_default_user_oauth_account_id(
     return int(row[0]) if row is not None else None
 
 
+def get_effective_default_user_oauth_account_id(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    provider: str,
+) -> int | None:
+    """The credential the runtime uses for the actor's app.
+
+    The explicit default when it is still the actor's credential for that app,
+    otherwise the newest one; None when the actor has none. The runtime, the
+    connect callback and the connector list all go by this one rule.
+    """
+    default_id = get_default_user_oauth_account_id(
+        db, user_id=user_id, resource_owner_key=resource_owner_key, provider=provider
+    )
+    if default_id is not None:
+        return default_id
+    newest = (
+        scoped_user_oauth_query(
+            db, user_id=user_id, resource_owner_key=_actor_owner_key(resource_owner_key)
+        )
+        .filter(UserOAuth.provider == provider)
+        .with_entities(UserOAuth.id)
+        .order_by(UserOAuth.id.desc())
+        .first()
+    )
+    return int(newest[0]) if newest is not None else None
+
+
 def set_default_user_oauth_account(
     db: Session,
     *,
@@ -258,6 +288,11 @@ def set_default_user_oauth_account(
 
     Returns False, changing nothing, when the credential is not this actor's
     credential for that app. Never commits.
+
+    The caller serializes writers for the actor's app the way the connect
+    callback does (the actor's personal link, then its ``User`` row, both
+    locked ``FOR UPDATE``); otherwise two concurrent calls may both insert and
+    one fails on the unique constraint.
     """
     owner_key = _actor_owner_key(resource_owner_key)
     owned = (
@@ -306,7 +341,9 @@ def delete_scoped_user_oauth_account(
     credential for that app). Clears the app's default when it named this
     credential, and deletes a Composio-backed credential's connected account
     after the caller commits, like ``delete_scoped_user_oauth_accounts``.
-    Never commits.
+    No other credential is promoted: with no default the newest is in use
+    (``get_effective_default_user_oauth_account_id``). Never commits; the
+    caller serializes writers as for ``set_default_user_oauth_account``.
     """
     owner_key = _actor_owner_key(resource_owner_key)
     query = scoped_user_oauth_query(

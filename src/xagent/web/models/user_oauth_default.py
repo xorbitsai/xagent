@@ -1,6 +1,14 @@
 """Which of an actor's several credentials for one app is the default."""
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.sql import func
 
 from .database import Base
@@ -27,6 +35,8 @@ class UserOAuthDefaultAccount(Base):  # type: ignore[no-any-unimported]
             "provider",
             name="uq_user_oauth_default_account_owner_provider",
         ),
+        # Deleting a credential looks up the defaults naming it.
+        Index("ix_user_oauth_default_accounts_oauth_account_id", "oauth_account_id"),
     )
 
     id = Column(Integer, primary_key=True)

@@ -28,6 +28,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 TABLE = "user_oauth_default_accounts"
 UNIQUE = "uq_user_oauth_default_account_owner_provider"
+ACCOUNT_INDEX = "ix_user_oauth_default_accounts_oauth_account_id"
 
 
 def upgrade() -> None:
@@ -71,9 +72,11 @@ def upgrade() -> None:
         ),
         sa.UniqueConstraint("user_id", "resource_owner_key", "provider", name=UNIQUE),
     )
+    op.create_index(ACCOUNT_INDEX, TABLE, ["oauth_account_id"])
 
 
 def downgrade() -> None:
     if not sa.inspect(op.get_bind()).has_table(TABLE):
         return
+    op.drop_index(ACCOUNT_INDEX, table_name=TABLE)
     op.drop_table(TABLE)

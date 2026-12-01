@@ -134,7 +134,7 @@ def test_a_connect_past_the_limit_is_refused(gmail, monkeypatch):
     response = _connect_as(gmail, THIRD)
 
     assert response.status_code == 409
-    assert "maximum" in response.body.decode()
+    assert "most Gmail accounts allowed" in response.body.decode()
     assert sorted(_subjects(db)) == sorted([PERSONAL, SUPPORT])
     assert fake.paths("DELETE") == [f"/connected_accounts/{fake.created[-1]}"]
 
@@ -201,3 +201,86 @@ def test_only_a_toby_members_gmail_keeps_several_accounts(
     flow = SimpleNamespace(actor_flow=actor_flow, app_id=app_id)
 
     assert composio_auth._keeps_several_accounts(flow) is keeps
+
+
+def _in_use_subject(db, user) -> str | None:
+    from xagent.web.services.user_oauth import (
+        get_effective_default_user_oauth_account_id,
+    )
+
+    in_use = get_effective_default_user_oauth_account_id(
+        db, user_id=int(user.id), resource_owner_key=OWNER, provider="gmail"
+    )
+    return None if in_use is None else str(db.get(UserOAuth, in_use).provider_user_id)
+
+
+def test_a_new_account_never_changes_the_account_in_use(gmail, monkeypatch):
+    """A (default), B, C; A disconnected, so C is in use; connecting D keeps C."""
+    from xagent.web.services.user_oauth import delete_scoped_user_oauth_account
+
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    for subject in (PERSONAL, SUPPORT, THIRD):
+        _connect_as(gmail, subject)
+    first = next(row for row in _grants(db) if row.provider_user_id == PERSONAL)
+    delete_scoped_user_oauth_account(
+        db,
+        user_id=int(user.id),
+        resource_owner_key=OWNER,
+        provider="gmail",
+        account_id=int(first.id),
+    )
+    db.commit()
+    assert _in_use_subject(db, user) == THIRD
+
+    _connect_as(gmail, "440248495921238986423")
+
+    assert _in_use_subject(db, user) == THIRD
+
+
+def _native_gmail(db, user, subject: str) -> UserOAuth:
+    row = UserOAuth(
+        user_id=int(user.id),
+        provider="gmail",
+        resource_owner_key=OWNER,
+        provider_user_id=subject,
+        access_token="native-google-token",
+        refresh_token="native-refresh",
+        token_type="Bearer",
+        oauth_provider="google",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_a_composio_connect_replaces_the_members_native_gmail(gmail, monkeypatch):
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    _native_gmail(db, user, "990248495921238986429")
+
+    assert _connect_as(gmail, SUPPORT).status_code == 200
+
+    assert [(row.provider_user_id, row.token_type) for row in _grants(db)] == [
+        (SUPPORT, "composio")
+    ]
+    assert _in_use_subject(db, user) == SUPPORT
+
+
+def test_a_native_gmail_does_not_count_toward_the_limit(gmail, monkeypatch):
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    monkeypatch.setenv(MAX_ACCOUNTS, "1")
+    _native_gmail(db, user, "990248495921238986429")
+
+    assert _connect_as(gmail, SUPPORT).status_code == 200
+
+
+def test_with_the_switch_off_the_email_is_not_stored(gmail):
+    db, _user, _fake = gmail
+
+    assert _connect_as(gmail, SUPPORT, email="support@example.com").status_code == 200
+
+    (grant,) = _grants(db)
+    assert grant.email is None

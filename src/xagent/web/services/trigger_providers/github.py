@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from dataclasses import dataclass
 import hmac
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from pydantic import ValidationError
@@ -32,10 +32,10 @@ from ..github_provisioning import (
     async_provisioning_lock,
     create_hook,
     delete_hooks_for_callback,
-    lock_trigger_row,
-    release_non_row_locked_transaction,
     ensure_fresh_token,
     join_binding,
+    lock_trigger_row,
+    release_non_row_locked_transaction,
     resolve_github_account,
     split_binding,
     update_hook,

@@ -90,9 +90,9 @@ def resolve_github_account(
 async def ensure_fresh_token(db: Session, account: UserOAuth) -> str:
     """Refresh an expiring grant (GitHub OAuth Apps normally never expire)."""
     from ..tools.config import (
+        _oauth_token_expiring,
         _OAuthRefreshClientRejected,
         _OAuthRefreshPermanentlyInvalid,
-        _oauth_token_expiring,
         refresh_oauth_token_if_needed,
     )
 

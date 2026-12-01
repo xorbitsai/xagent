@@ -163,6 +163,17 @@ ALLOWED: dict[str, tuple[int, str]] = {
     # All four offloaded generation checks only read the serving-generation
     # row; cancellation cannot leave a shared-state write behind.
     "web/services/generation.py": (4, READ),
+    "web/services/github_provisioning.py": (
+        1,
+        "Waits on the in-process per-trigger provisioning lock; it touches no "
+        "database, vector store or other shared state.",
+    ),
+    "web/services/trigger_providers/github.py": (
+        3,
+        "Three calls, all GitHub REST requests (update/create/delete of a "
+        "repository webhook); they only use the network and write nothing "
+        "to the database or any other shared state of this process.",
+    ),
     "web/services/gmail_triggers.py": (
         5,
         "Gmail Pub/Sub webhook collection (collect_gmail_pubsub_events): "

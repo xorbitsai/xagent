@@ -126,6 +126,7 @@ def _race(factory, user_id: int, monkeypatch) -> dict[str, Any]:
     second.start()
     first.join(15)
     second.join(15)
+    assert not first.is_alive() and not second.is_alive(), "a callback hung"
     return outcomes
 
 

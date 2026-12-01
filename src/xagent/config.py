@@ -3781,7 +3781,7 @@ def get_file_materialize_dir() -> Path:
     """Get the local directory used for temporary durable-file materialization."""
     env_value = os.getenv(FILE_MATERIALIZE_DIR)
     if env_value:
-        return Path(env_value)
+        return Path(env_value).expanduser()
 
     return Path(tempfile.gettempdir()) / "xagent-materialized"
 
@@ -5685,6 +5685,7 @@ PRIMARY_PUBLIC_SITE_URL = "XAGENT_PRIMARY_PUBLIC_SITE_URL"
 DUAL_ENTRY_OAUTH_ENABLED = "XAGENT_DUAL_ENTRY_OAUTH_ENABLED"
 OAUTH_AUTHORIZATION_ENTRY_BASE_URL = "XAGENT_OAUTH_AUTHORIZATION_ENTRY_BASE_URL"
 OAUTH_CALLBACK_ORIGIN_MAP = "XAGENT_OAUTH_CALLBACK_ORIGIN_MAP"
+OAUTH_ALIAS_ENTRY_ENABLED = "XAGENT_OAUTH_ALIAS_ENTRY_ENABLED"
 
 
 def normalize_public_origin(value: str) -> str:
@@ -5815,6 +5816,20 @@ def get_primary_public_site_url() -> str | None:
 
 def get_dual_entry_oauth_enabled() -> bool:
     return _get_bool_env(DUAL_ENTRY_OAUTH_ENABLED, False)
+
+
+def get_oauth_alias_entry_enabled() -> bool:
+    """Whether a regional builtin OAuth flow may start on a non-default entry.
+
+    Priority:
+        1. ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` environment variable
+        2. ``False``
+
+    When enabled, a flow whose provider callback is registered on another
+    trusted public entry runs its launch hop, state cookie, callback and
+    completion page on that entry instead of the default authorization entry.
+    """
+    return _get_bool_env(OAUTH_ALIAS_ENTRY_ENABLED, False)
 
 
 def get_oauth_authorization_entry_origin() -> str:

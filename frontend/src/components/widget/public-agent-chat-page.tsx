@@ -155,9 +155,9 @@ const isShareTokenExpired = (token: string): boolean => {
 // read back under guest B's token (two-tab race, post-expiry re-auth, or a
 // pre-#973 legacy token), which would otherwise leave that task permanently
 // unreachable. Falls back to a stable bucket on any decode failure.
-const shareGuestIdFromToken = (token: string): string => {
+const guestIdFromToken = (token: string, fallback = "anonymous"): string => {
   const guestId = decodeJwtClaims(token)?.guest_id
-  return typeof guestId === "string" && guestId ? guestId : "anonymous"
+  return typeof guestId === "string" && guestId ? guestId : fallback
 }
 
 type PublicMessageConfig = Record<string, unknown>
@@ -200,7 +200,7 @@ function PublicConversationContent({
     // task minted under one guest is never read back under another's token — a
     // two-tab race, a post-expiry re-auth, or a pre-#973 legacy token would
     // otherwise leave that task permanently unreachable. #973.
-    ? `${authMode}_task_${routeToken}_${agentId ?? "anonymous"}_${shareGuestIdFromToken(accessToken)}`
+    ? `${authMode}_task_${routeToken}_${agentId ?? "anonymous"}_${guestIdFromToken(accessToken)}`
     // Include the owner id so two different widgets embedded on the same site
     // (which share a guest id) don't collide on one stored task. A workforce
     // widget has no agentId, so fall back to its workforceId.
@@ -827,7 +827,7 @@ export function PublicAgentChatPage({
       <PublicConversationContent
         authMode={authMode}
         routeToken={routeToken}
-        normalizedGuestId={normalizedGuestId}
+        normalizedGuestId={guestIdFromToken(resolvedAuthResult.access_token, normalizedGuestId ?? "anonymous")}
         accessToken={resolvedAuthResult.access_token}
         agentId={resolvedAuthResult.agent_id ?? searchAgentId ?? null}
         workforceId={resolvedAuthResult.workforce_id ?? null}

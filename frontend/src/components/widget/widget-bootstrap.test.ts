@@ -1,6 +1,11 @@
+import { createHash, webcrypto } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { evaluateWidgetScript, widgetScript } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, openWidget, widgetScript } from "@/test-utils/widget-script"
+
+function guestStorageKeys() {
+  return Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)).sort()
+}
 
 function runWidget(attributes: Record<string, string>, evaluate = evaluateWidgetScript) {
   const script = document.createElement("script")
@@ -46,7 +51,9 @@ describe("widget bootstrap", () => {
     fetchMock.mockReset()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    document.body.replaceChildren()
+    await Promise.resolve()
     if (currentScriptDescriptor) {
       Object.defineProperty(document, "currentScript", currentScriptDescriptor)
     } else {
@@ -69,6 +76,7 @@ describe("widget bootstrap", () => {
 
   it("also boots the exact uninstrumented browser artifact", () => {
     runWidget({ "data-token": "legacy-token" }, () => window.eval(widgetScript))
+    openWidget()
     expect(document.querySelector<HTMLIFrameElement>(".xagent-widget-iframe")?.src).toBe(
       "https://chat.example/widget/chat/legacy-token?guest_id=guest-fixed&voice=1",
     )
@@ -134,6 +142,7 @@ describe("widget bootstrap", () => {
     ] as Array<[string, Record<string, string>, string]>)("%s", (_tzLabel, tzAttrs, tzSuffix) => {
       it.each(cases)("guest-token mode with data-voice %s", (_label, value, delegated, warns) => {
         runWidget({ "data-token": "legacy-token", ...tzAttrs, ...voiceAttrs(value) })
+        openWidget()
         expect(frame()?.getAttribute("allow")).toBe(delegated ? "clipboard-write; microphone" : "clipboard-write")
         expect(frame()?.src).toBe(
           "https://chat.example/widget/chat/legacy-token?guest_id=guest-fixed" +
@@ -149,6 +158,7 @@ describe("widget bootstrap", () => {
           headers: { "Content-Type": "application/json" },
         }))
         runWidget({ "data-widget-key": "widget-secret", ...tzAttrs, ...voiceAttrs(value) })
+        openWidget()
         await vi.waitFor(() => {
           expect(frame()?.src).toContain("embed_ticket=")
         })
@@ -164,6 +174,7 @@ describe("widget bootstrap", () => {
       it.each(cases)("session mode with data-voice %s", (_label, value, delegated, warns) => {
         fetchMock.mockReturnValueOnce(new Promise(() => undefined))
         runWidget({ "data-encrypted-context": GRANT, ...tzAttrs, ...voiceAttrs(value) })
+        openWidget()
         expect(frame()?.getAttribute("allow")).toBe(delegated ? "clipboard-write; microphone" : "clipboard-write")
         const query = [delegated ? "voice=1" : "", tzSuffix.replace(/^&/, "")].filter(Boolean).join("&")
         expect(frame()?.src).toBe("https://chat.example/widget/chat/session" + (query ? `?${query}` : ""))
@@ -173,6 +184,7 @@ describe("widget bootstrap", () => {
 
     it("needs no server data to decide on the microphone", async () => {
       runWidget({ "data-token": "legacy-token" })
+      openWidget()
       expect(fetchMock).toHaveBeenCalledTimes(0)
 
       document.body.innerHTML = ""
@@ -189,6 +201,8 @@ describe("widget bootstrap", () => {
         headers: { "Content-Type": "application/json" },
       }))
       runWidget({ "data-widget-key": "widget-secret" })
+      expect(fetchMock).toHaveBeenCalledTimes(0)
+      openWidget()
       await vi.waitFor(() => {
         expect(frame()?.src).toContain("embed_ticket=")
       })
@@ -211,6 +225,7 @@ describe("widget bootstrap", () => {
     }))
 
     runWidget({ "data-widget-key": "widget-secret" })
+    openWidget()
 
     const guestId = localStorage.getItem("xagent_guest_id")
     expect(guestId).toBe("guest_4fzyo82mvyqnk000qvgin")
@@ -219,6 +234,100 @@ describe("widget bootstrap", () => {
         `https://chat.example/widget/chat/default?guest_id=${guestId}&agent_id=17&embed_ticket=ticket%2Fone&voice=1`,
       )
     })
+  })
+
+  it("keeps stable and separate guest ids for different scopes on one origin", async () => {
+    vi.stubGlobal("crypto", webcrypto)
+    fetchMock.mockImplementation(async () => Response.json({ ticket: "ticket/one", agent_id: 17 }))
+    const aliceScope = "account-ref-01-\u03bb"
+    const bobScope = "account-ref-02"
+    const scopedKey = (scope: string) => `xagent_guest_id:${createHash("sha256").update(scope).digest("hex")}`
+
+    for (const scope of [aliceScope, bobScope, aliceScope, undefined]) {
+      runWidget({ "data-widget-key": "widget-secret", ...(scope ? { "data-guest-scope": scope } : {}) })
+    }
+
+    const iframes = Array.from(document.querySelectorAll<HTMLIFrameElement>(".xagent-widget-iframe"))
+    expect(iframes.map(iframe => iframe.hasAttribute("src"))).toEqual([false, false, false, false])
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Opened while the scoped ids may still be hashing: each waits for its id.
+    document.querySelectorAll(".xagent-widget-container").forEach(container => openWidget(container))
+    await vi.waitFor(() => expect(iframes.map(iframe => iframe.hasAttribute("src"))).toEqual([true, true, true, true]))
+    const [aliceId, bobId, returningAliceId, unscopedId] = iframes.map(iframe => {
+      expect(iframe.src).not.toContain("account-ref")
+      return new URL(iframe.src).searchParams.get("guest_id")
+    })
+
+    expect(aliceId).toMatch(/^guest_/)
+    expect(bobId).toMatch(/^guest_/)
+    expect(bobId).not.toBe(aliceId)
+    expect(returningAliceId).toBe(aliceId)
+    expect(unscopedId).toBe("guest-fixed")
+    expect(aliceId).not.toBe(unscopedId)
+    expect(bobId).not.toBe(unscopedId)
+    expect(localStorage.getItem(scopedKey(aliceScope))).toBe(aliceId)
+    expect(localStorage.getItem(scopedKey(bobScope))).toBe(bobId)
+    expect(guestStorageKeys()).toEqual(["xagent_guest_id", scopedKey(aliceScope), scopedKey(bobScope)].sort())
+    expect(localStorage.getItem("xagent_guest_id")).toBe("guest-fixed")
+    expect(fetchMock.mock.calls.map(([, request]) => request.body)).toEqual(
+      Array(4).fill(JSON.stringify({ widget_key: "widget-secret" })),
+    )
+  })
+
+  it.each([
+    { label: "empty", scope: "", crypto: webcrypto, error: "data-guest-scope must be non-empty" },
+    { label: "lacking Web Crypto", scope: "opaque-ref", crypto: {}, error: "data-guest-scope requires Web Crypto" },
+    {
+      label: "with a failed digest",
+      scope: "opaque-ref",
+      crypto: { subtle: { digest: () => Promise.reject(new Error("opaque-ref")) } },
+      error: "could not initialize data-guest-scope",
+    },
+  ])("does not fall back to the unscoped guest when $label", async ({ scope, crypto, error }) => {
+    vi.stubGlobal("crypto", crypto)
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+
+    runWidget({ "data-widget-key": "widget-secret", "data-guest-scope": scope })
+    document.querySelector<HTMLElement>(".xagent-widget-fab")?.click()
+
+    await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(error)))
+    expect(errorSpy.mock.calls.flat().join(" ")).not.toContain("opaque-ref")
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(document.querySelector(".xagent-widget-iframe[src]")).toBeNull()
+    expect(guestStorageKeys()).toEqual(["xagent_guest_id"])
+    expect(localStorage.getItem("xagent_guest_id")).toBe("guest-fixed")
+  })
+
+  it("does not request a ticket after a scoped widget is removed during hashing", async () => {
+    let finishDigest!: (value: ArrayBuffer) => void
+    const digest = new Promise<ArrayBuffer>(resolve => { finishDigest = resolve })
+    vi.stubGlobal("crypto", { subtle: { digest: () => digest } })
+
+    runWidget({ "data-widget-key": "widget-secret", "data-guest-scope": "opaque-ref" })
+    openWidget()
+    document.querySelector(".xagent-widget-container")?.remove()
+    finishDigest(new ArrayBuffer(32))
+    await digest
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(guestStorageKeys()).toEqual(["xagent_guest_id"])
+  })
+
+  it("ignores data-guest-scope in signed session mode", () => {
+    vi.stubGlobal("crypto", {})
+    fetchMock.mockImplementation(() => new Promise(() => {}))
+
+    runWidget({ "data-encrypted-context": "signed-grant-guest-scope-test", "data-guest-scope": "opaque-ref" })
+    openWidget()
+
+    expect(document.querySelector<HTMLIFrameElement>(".xagent-widget-iframe")?.src).toBe(
+      "https://chat.example/widget/chat/session?voice=1",
+    )
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "https://chat.example/v1/external/chat/sessions",
+      expect.objectContaining({ body: JSON.stringify({ encrypted_context: "signed-grant-guest-scope-test" }) }),
+    )
+    expect(guestStorageKeys()).toEqual(["xagent_guest_id"])
   })
 
   it("loads an embed-ticket iframe URL without exposing the widget key", async () => {
@@ -231,6 +340,8 @@ describe("widget bootstrap", () => {
     }))
 
     runWidget({ "data-widget-key": "widget-secret" })
+    expect(fetchMock).not.toHaveBeenCalled()
+    openWidget()
 
     await vi.waitFor(() => {
       expect(document.querySelector<HTMLIFrameElement>(".xagent-widget-iframe")?.src).toBe(
@@ -256,6 +367,7 @@ describe("widget bootstrap", () => {
     fetchMock.mockResolvedValueOnce(new Response("forbidden", { status: 403 }))
 
     runWidget({ "data-widget-key": "widget-secret" })
+    openWidget()
 
     await vi.waitFor(() => {
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("embed authorization failed"))
@@ -268,6 +380,7 @@ describe("widget bootstrap", () => {
     fetchMock.mockRejectedValueOnce(new Error("network unavailable"))
 
     runWidget({ "data-widget-key": "widget-secret" })
+    openWidget()
 
     await vi.waitFor(() => {
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("embed authorization request failed"))
@@ -277,11 +390,129 @@ describe("widget bootstrap", () => {
 
   it("keeps the deprecated non-default token channel available without a ticket", () => {
     runWidget({ "data-token": "legacy-token" })
+    openWidget()
 
     expect(fetchMock).not.toHaveBeenCalled()
     expect(document.querySelector<HTMLIFrameElement>(".xagent-widget-iframe")?.src).toBe(
       "https://chat.example/widget/chat/legacy-token?guest_id=guest-fixed&voice=1",
     )
+  })
+
+  describe("lazy iframe load", () => {
+    const FRAME = ".xagent-widget-iframe"
+    const hostOpen = (options?: unknown) =>
+      (window as unknown as { XagentWidget: { open: (options?: unknown) => void } }).XagentWidget.open(options)
+    const frameEl = () => document.querySelector<HTMLIFrameElement>(FRAME)
+    const ticketResponse = () => new Response(JSON.stringify({ ticket: "ticket/one", agent_id: 17 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })
+
+    beforeEach(() => {
+      Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__xagentWidgetGrants")
+    })
+
+    it.each([
+      ["session mode", { "data-encrypted-context": "eyJhbGciOiJIUzI1NiJ9.grant-one.sig" }],
+      ["guest widget key", { "data-widget-key": "widget-secret" }],
+      ["guest data-token", { "data-token": "legacy-token" }],
+    ] as Array<[string, Record<string, string>]>)("does not navigate the iframe before the first open: %s", async (_label, attrs) => {
+      vi.useFakeTimers()
+      try {
+        fetchMock.mockReturnValue(new Promise(() => undefined))
+        runWidget(attrs)
+        await vi.advanceTimersByTimeAsync(60 * 60_000)
+        expect(frameEl()?.getAttribute("src")).toBeNull()
+        if (!attrs["data-encrypted-context"]) expect(fetchMock).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([
+      ["session mode", { "data-encrypted-context": "eyJhbGciOiJIUzI1NiJ9.grant-one.sig" }, 0],
+      ["guest widget key", { "data-widget-key": "widget-secret" }, 1],
+      ["guest data-token", { "data-token": "legacy-token" }, 0],
+    ] as Array<[string, Record<string, string>, number]>)("loads the iframe once on the first open, however it is opened: %s", async (_label, attrs, tickets) => {
+      const opens: Array<[string, () => void]> = [
+        ["FAB click", () => openWidget()],
+        ["XagentWidget.open()", () => hostOpen()],
+        ["XagentWidget.open({ message })", () => hostOpen({ message: "hi" })],
+        ["XagentWidget.open({ expanded })", () => hostOpen({ expanded: true })],
+      ]
+      for (const [, open] of opens) {
+        document.body.innerHTML = ""
+        Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__xagentWidgetGrants")
+        fetchMock.mockReset()
+        fetchMock.mockImplementation((url: string) =>
+          String(url).includes("embed-ticket") ? Promise.resolve(ticketResponse()) : new Promise(() => undefined))
+        runWidget(attrs)
+        const exchanges = fetchMock.mock.calls.length
+        const assigned: string[] = []
+        const descriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src")!
+        Object.defineProperty(frameEl()!, "src", {
+          configurable: true,
+          get: () => descriptor.get!.call(frameEl()),
+          set: (value: string) => { assigned.push(value); descriptor.set!.call(frameEl(), value) },
+        })
+        open()
+        await vi.waitFor(() => expect(assigned.length).toBe(1))
+        openWidget()
+        openWidget()
+        openWidget()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(assigned.length).toBe(1)
+        const embedTickets = fetchMock.mock.calls.filter(([url]) => String(url).includes("embed-ticket")).length
+        expect(embedTickets).toBe(tickets)
+        expect(fetchMock.mock.calls.length).toBe(exchanges + tickets)
+      }
+    })
+
+    it("uses the guest id read at startup", async () => {
+      fetchMock.mockResolvedValueOnce(ticketResponse())
+      runWidget({ "data-widget-key": "widget-secret" })
+      localStorage.setItem("xagent_guest_id", "guest-changed-elsewhere")
+      openWidget()
+      await vi.waitFor(() => expect(frameEl()?.src).toContain("embed_ticket="))
+      expect(frameEl()?.src).toContain("guest_id=guest-fixed")
+      expect(frameEl()?.src).not.toContain("guest-changed-elsewhere")
+    })
+
+    it.each([
+      ["a non-2xx response", () => fetchMock.mockResolvedValueOnce(new Response("forbidden", { status: 403 }))],
+      ["a response without a ticket", () => fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200 }))],
+      ["a rejected request", () => fetchMock.mockRejectedValueOnce(new Error("network unavailable"))],
+      ["a synchronous throw", () => fetchMock.mockImplementationOnce(() => { throw new Error("blocked") })],
+    ] as Array<[string, () => void]>)("retries the embed ticket on the next open after %s", async (_label, failFirst) => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined)
+      failFirst()
+      runWidget({ "data-widget-key": "widget-secret" })
+      openWidget()
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(frameEl()?.getAttribute("src")).toBeNull()
+      fetchMock.mockResolvedValueOnce(ticketResponse())
+      openWidget()
+      openWidget()
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(frameEl()?.src).toContain("embed_ticket="))
+    })
+
+    it("does not load the iframe when the guest id cannot be read", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+      const realGetItem = window.localStorage.getItem.bind(window.localStorage)
+      vi.spyOn(window.localStorage, "getItem").mockImplementation((key) => {
+        if (key === "xagent_guest_id") throw new Error("storage blocked")
+        return realGetItem(key)
+      })
+      // The script stops at startup, but the button is already clickable.
+      expect(() => runWidget({ "data-widget-key": "widget-secret" })).toThrow("storage blocked")
+      openWidget()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(frameEl()?.getAttribute("src")).toBeNull()
+      expect(errorSpy).not.toHaveBeenCalled()
+    })
   })
 
   describe("panel resize", () => {

@@ -52,6 +52,10 @@ _SLACK_TIER_1 = "#3571"
 # message or a file, a reaction is named by an existing emoji, no tool reads
 # the tenant id, and the bot grant only reads.
 _SLACK_WRITE_CHECKS = "#3743"
+# The connectors' test accounts in the smoke monitor, Magento's smoke store
+# among them; it decides what a connector with no family issue of its own
+# still lacks.
+_SMOKE_TEST_ACCOUNTS = "#3262"
 # Tier 2 runs structural reads only: no seeded objects and no write checks.
 _TIER_2 = "#3573"
 WRITE_WITHOUT_CLEANUP = (
@@ -623,6 +627,215 @@ def _slack_checks() -> ConnectorChecks:
     )
 
 
+_MAGENTO_PRODUCT_KEYS = (
+    "sku",
+    "name",
+    "price",
+    "status",
+    "visibility",
+    "type_id",
+    "attribute_set_id",
+    "created_at",
+    "updated_at",
+)
+_MAGENTO_ORDER_KEYS = (
+    "entity_id",
+    "increment_id",
+    "state",
+    "status",
+    "customer_email",
+    "grand_total",
+    "currency",
+    "created_at",
+    "updated_at",
+)
+_MAGENTO_CUSTOMER_KEYS = (
+    "id",
+    "email",
+    "firstname",
+    "lastname",
+    "group_id",
+    "created_at",
+)
+_MAGENTO_CATEGORY_KEYS = (
+    "id",
+    "parent_id",
+    "name",
+    "is_active",
+    "position",
+    "level",
+    "product_count",
+    "children_data",
+)
+# What a list tool of the Magento server returns besides its items, which sit
+# one level down under the same name ({"products": {"products": [...]}}).
+_MAGENTO_LIST_KEYS = ("has_more", "next_page", "truncated")
+
+
+def _magento_checks() -> ConnectorChecks:
+    """Magento's Tier 1 checks: reads only, on the smoke store's seed.
+
+    The seed is a closed category ``Smoke Fixtures`` holding the products
+    ``smoke-fixture-tee`` (25) and ``smoke-fixture-mug`` (12.5), the customer
+    ``smoke-fixture-customer@example.com``, and that customer's order
+    ``000000001`` (one tee and two mugs, pending, grand total 65). The tenant
+    registry records the ids and SKUs; the names, prices and the order's
+    increment id are the seed layout's, and the checks assert them as written.
+
+    Two list reads filter on the seed instead of reading a store-wide page:
+    other products exist on the store (a manual ``xagent-smoke-...`` one, and
+    whatever a write leaves for the store's cleanup), and the order list sorts
+    newest first, so an unfiltered page would start with the newer write-area
+    order ``000000002``. Magento's product search has no fixed order without
+    a sort, so the product list finds each seeded product by its SKU.
+
+    No write check: the server deletes nothing, and Magento's REST API cannot
+    delete an order comment at all, so a write check would have no cleanup.
+    """
+    category = FixtureRef("magento.seed.category_id")
+    tee = FixtureRef("magento.seed.tee_sku")
+    mug = FixtureRef("magento.seed.mug_sku")
+    customer = FixtureRef("magento.seed.customer_id")
+    order = FixtureRef("magento.seed.order_id")
+    increment_id = "000000001"
+    email = "smoke-fixture-customer@example.com"
+    products = ("products", "products")
+    # A path takes a literal, not a fixture key, so the listed products are
+    # found by the seed's SKUs and each is then held to its fixture; the
+    # fixture keys also keep the check from running on a store with no seed.
+    listed_tee = FirstWhere("sku", "smoke-fixture-tee")
+    listed_mug = FirstWhere("sku", "smoke-fixture-mug")
+    orders = ("orders", "orders")
+    customers = ("customers", "customers")
+    return ConnectorChecks(
+        "magento",
+        reads=(
+            _declared_l3("magento"),
+            ReadCheck(
+                "magento.get_seed_product",
+                "magento_get_product",
+                {"sku": tee},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(("product",), _MAGENTO_PRODUCT_KEYS),
+                    Equals(("product", "sku"), tee),
+                    Equals(("product", "name"), "Smoke Fixture Tee"),
+                    Equals(("product", "price"), 25),
+                    Equals(("product", "status"), 1),
+                ),
+            ),
+            ReadCheck(
+                "magento.find_seed_products",
+                "magento_list_products",
+                {"sku_like": "smoke-fixture", "limit": 10},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys((), ("products", *_MAGENTO_LIST_KEYS)),
+                    Length(products, 2, 2),
+                    EachHasKeys(products, _MAGENTO_PRODUCT_KEYS),
+                    Equals((*products, listed_tee, "sku"), tee),
+                    Equals((*products, listed_tee, "price"), 25),
+                    Equals((*products, listed_mug, "sku"), mug),
+                    Equals((*products, listed_mug, "price"), 12.5),
+                    Equals(("has_more",), False),
+                ),
+            ),
+            ReadCheck(
+                "magento.get_seed_order",
+                "magento_get_order",
+                {"order_id": order},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(("order",), _MAGENTO_ORDER_KEYS),
+                    Equals(("order", "entity_id"), order),
+                    Equals(("order", "increment_id"), increment_id),
+                    Equals(("order", "status"), "pending"),
+                    Equals(("order", "grand_total"), 65),
+                    Equals(("order", "customer_email"), email),
+                ),
+            ),
+            ReadCheck(
+                "magento.find_seed_order",
+                "magento_list_orders",
+                {"increment_id": increment_id, "limit": 10},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys((), ("orders", *_MAGENTO_LIST_KEYS)),
+                    Length(orders, 1, 1),
+                    EachHasKeys(orders, _MAGENTO_ORDER_KEYS),
+                    Equals((*orders, 0, "entity_id"), order),
+                    Equals((*orders, 0, "increment_id"), increment_id),
+                ),
+            ),
+            ReadCheck(
+                "magento.get_seed_customer",
+                "magento_get_customer",
+                {"customer_id": customer},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(("customer",), _MAGENTO_CUSTOMER_KEYS),
+                    Equals(("customer", "id"), customer),
+                    Equals(("customer", "email"), email),
+                    Equals(("customer", "firstname"), "Smoke"),
+                    Equals(("customer", "lastname"), "Customer"),
+                ),
+            ),
+            ReadCheck(
+                "magento.find_seed_customer",
+                "magento_list_customers",
+                {"email_like": "smoke-fixture-customer", "limit": 10},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys((), ("customers", *_MAGENTO_LIST_KEYS)),
+                    Length(customers, 1, 1),
+                    EachHasKeys(customers, _MAGENTO_CUSTOMER_KEYS),
+                    Equals((*customers, 0, "id"), customer),
+                    Equals((*customers, 0, "email"), email),
+                ),
+            ),
+            ReadCheck(
+                "magento.get_seed_category",
+                "magento_get_category",
+                {"category_id": category},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(("category",), _MAGENTO_CATEGORY_KEYS),
+                    Equals(("category", "id"), category),
+                    Equals(("category", "name"), "Smoke Fixtures"),
+                    Equals(("category", "is_active"), True),
+                ),
+            ),
+            # Rooted at the seed category, one level down: the tree endpoint
+            # is the one that fills in product_count and children_data.
+            ReadCheck(
+                "magento.read_seed_category_tree",
+                "magento_get_category_tree",
+                {"root_category_id": category, "depth": 1},
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(("category",), _MAGENTO_CATEGORY_KEYS),
+                    Equals(("category", "id"), category),
+                    Equals(("category", "name"), "Smoke Fixtures"),
+                    IsType(("category", "product_count"), "number"),
+                    IsType(("category", "children_data"), "array"),
+                ),
+            ),
+        ),
+        # Neither write can be cleaned up: the server has no tool that
+        # deletes a product, and Magento's REST API has no call that deletes
+        # an order comment at all (the smoke store's own daily cleanup is not
+        # a tool a write check can call).
+        exemptions=_exemptions(
+            issue=_SMOKE_TEST_ACCOUNTS,
+            in_place_edits=("magento_update_product",),
+            writes_without_cleanup=(
+                "magento_create_product",
+                "magento_add_order_comment",
+            ),
+        ),
+    )
+
+
 def _onedrive_checks() -> ConnectorChecks:
     """OneDrive's Tier 1 read checks (#3569), on the closed seed folder of
     the test account's drive and the text note in it."""
@@ -1079,6 +1292,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
             ),
             *_exemptions(
                 issue=_GITHUB_TIER_1,
+                reads=("github_count_commits", "github_list_branches"),
                 in_place_edits=("github_update_release",),
                 writes_without_cleanup=(
                     "github_comment_on_issue",
@@ -1454,6 +1668,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
         reads=(UnprobeableCheck("jira-ticket.l3_probe", "write_only"),),
         exemptions=(ToolExemption("jira_ticket_create", WRITE_WITHOUT_CLEANUP),),
     ),
+    "magento": _magento_checks(),
     "miro": ConnectorChecks(
         "miro",
         reads=(
@@ -2205,7 +2420,6 @@ LEGACY_CONNECTORS: frozenset[str] = frozenset(
         "granola",
         "instagram",
         "linkedin",
-        "magento",
         "meta-ads",
         "myob",
         "posthog",

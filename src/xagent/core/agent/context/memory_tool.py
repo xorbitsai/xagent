@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import unicodedata
 from collections.abc import Sequence
 from typing import Any, Literal, get_args
 
@@ -44,9 +46,14 @@ FORGET_ALL_FALLBACK = (
 # Cap per ReAct run. Each DAG step runs its own ReActPattern, so a DAG
 # task gets a fresh cap per step rather than one shared task-wide cap.
 DEFAULT_MAX_STORES_PER_RUN = 5
-# Cosine distance passed to search(similarity_threshold=...): lower = stricter
-# dedup (fewer results count as duplicates).
-DEFAULT_DEDUP_DISTANCE_THRESHOLD = 0.9
+# Candidate window for the duplicate check. Semantic proximity only nominates
+# candidates; a candidate is a duplicate only when its text is identical after
+# normalization. A cosine distance cut-off alone cannot separate "same fact"
+# from "different fact on the same topic" (a loose cut-off skipped a distinct
+# fact that merely shared a topic with an existing memory), and the lexical
+# fallbacks of the stores have no distance at all.
+DEFAULT_DEDUP_DISTANCE_THRESHOLD = 0.3
+DEDUP_CANDIDATE_LIMIT = 10
 DEFAULT_SEARCH_LIMIT = 5
 MAX_SEARCH_LIMIT = 20
 
@@ -89,6 +96,19 @@ class StoreMemoryArgs(BaseModel):
         default="domain_insight",
         description="What kind of insight this memory captures.",
     )
+
+
+_DEDUP_STRIP = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def _normalize_for_dedup(text: Any) -> str:
+    """Case, width, whitespace and punctuation-insensitive form of ``text``.
+
+    Digits and letters are kept, so "code BW-7319" and "code BW-7341" differ.
+    """
+    if not isinstance(text, str):
+        return ""
+    return _DEDUP_STRIP.sub(" ", unicodedata.normalize("NFKC", text).casefold()).strip()
 
 
 class StoreMemoryTool:
@@ -184,7 +204,7 @@ class StoreMemoryTool:
                     "success": True,
                     "stored": False,
                     "message": (
-                        "A very similar memory already exists; skipped storing a duplicate."
+                        "An identical memory already exists; skipped storing a duplicate."
                     ),
                 }
 
@@ -218,14 +238,20 @@ class StoreMemoryTool:
         try:
             results = search(
                 query=content,
-                k=1,
+                k=DEDUP_CANDIDATE_LIMIT,
                 filters={"category": self.category},
                 similarity_threshold=self.dedup_distance_threshold,
             )
         except Exception:
             logger.exception("store_memory dedup search failed; storing anyway")
             return None
-        return results[0] if results else None
+        target = _normalize_for_dedup(content)
+        if not target:
+            return None
+        for candidate in results or []:
+            if _normalize_for_dedup(getattr(candidate, "content", None)) == target:
+                return candidate
+        return None
 
     def _add(self, content: str, kind: str) -> str | None:
         # No request text here: it is conversation content, and a note

@@ -12,6 +12,7 @@
 // and reports the size again after every widget_expand/widget_collapse.
 export type WidgetParentMessageType =
   | "widget_close"
+  | "widget_escape"
   | "widget_chrome_ready"
   | "widget_chrome_not_ready"
   | "widget_expand"
@@ -120,8 +121,9 @@ export function listenForWidgetExpandState(
 }
 
 // Posts initial_message_request, then listens. Unlike prompt_context the parent
-// may answer long after the request: it holds the message until the visitor
-// first opens the panel. No timeout, so the caller owns the lifetime through
+// may hold the message after the request: it delivers it only once the visitor
+// has opened the panel, which the embedded widget guarantees before its iframe
+// exists. No timeout, so the caller owns the lifetime through
 // the returned cleanup. A valid message is acknowledged, and that ack is what
 // stops the parent from answering again.
 export function requestInitialMessage(

@@ -32,7 +32,7 @@ export const RETRY_AFTER_FALLBACK_MS = 1000
 export const SESSION_REFRESH_THRESHOLD_MS = 60000
 // widget.js:80 SESSION_STABLE_CONNECTION_MS.
 export const STABLE_CONNECTION_MS = 60000
-// widget.js:1618 `state.rapidRecoveries >= 3` in runRecoveryFlow: the fourth
+// widget.js runRecoveryFlow `state.rapidRecoveries >= 3`: the fourth
 // rapid recovery inside one stability window trips the breaker.
 export const MAX_RAPID_RECOVERIES = 3
 

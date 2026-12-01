@@ -87,6 +87,19 @@ export function WidgetChromeControls({
   }, [])
 
   useEffect(() => {
+    // The host chooses whether to dismiss its panel. Let iframe controls
+    // consume the key before forwarding it from the end of the bubble phase.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return
+      // Safari can dispatch the IME's Escape after compositionend.
+      if (event.isComposing || event.keyCode === 229) return
+      postToParentWidget("widget_escape")
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [])
+
+  useEffect(() => {
     if (!isMenuOpen) return
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -100,7 +113,9 @@ export function WidgetChromeControls({
       }
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIsMenuOpen(false)
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return
+      event.preventDefault()
+      setIsMenuOpen(false)
     }
     // widget.js can hide this whole iframe from the host page's own FAB, a
     // click entirely outside this document that the two listeners above

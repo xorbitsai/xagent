@@ -165,6 +165,8 @@ from .services.writer_workers import (
     run_tracked_to_completion,
 )
 from .startup_admission import run_host_startup_admissions
+from .xinference_integration import register_xinference_mcp_credentials
+from .xinference_integration import router as xinference_integration_router
 
 # Configure logging when running under gunicorn/uwsgi (no __main__.py)
 setup_logging()  # Uses XAGENT_LOG_LEVEL env var or defaults to INFO
@@ -2122,6 +2124,8 @@ app.include_router(triggers_router)
 app.include_router(workforces_router)
 app.include_router(channel_router, prefix="/api/channels", tags=["Channels"])
 app.include_router(widget_router)
+register_xinference_mcp_credentials()
+app.include_router(xinference_integration_router)
 app.include_router(share_router)
 app.include_router(shopify_webhooks_router)
 # Public SDK surface, mounted under /v1. Auth via xag_* API key,
@@ -2289,7 +2293,9 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     # Reopen process-local task admission before any trigger, command, or
     # channel ingress can create background execution work for this lifespan.
     from .services.task_execution import background_task_manager
+    from .services.triggers import accept_host_trigger_runs
 
+    accept_host_trigger_runs()
     if not get_shared_task_execution_enabled():
         background_task_manager.start_accepting()
 
@@ -2361,6 +2367,7 @@ async def _start_shared_task_runtime(app_instance: FastAPI) -> None:
         stop_task_event_bridge,
     )
     from .services.task_execution import background_task_manager
+    from .services.triggers import shutdown_host_trigger_runs
 
     global _task_command_dispatcher_task, _trigger_dispatcher_task
     await start_task_event_bridge(
@@ -2387,6 +2394,7 @@ async def _start_shared_task_runtime(app_instance: FastAPI) -> None:
             _trigger_dispatcher_task = None
         await close_task_coordinators()
         await background_task_manager.shutdown()
+        await shutdown_host_trigger_runs()
         await manager.stop_stream_reconciliation()
         await stop_task_event_bridge()
         raise
@@ -3493,6 +3501,7 @@ async def shutdown_event() -> None:
     from .services.task_coordinator_runtime import close_task_coordinators
     from .services.task_execution import background_task_manager
     from .services.task_lease_service import wait_for_heartbeat_manager_idle
+    from .services.triggers import shutdown_host_trigger_runs
     from .services.turn_settlement import drain_turn_settlement_hooks
 
     # The diagnostics line keeps reporting while execution drains, and is
@@ -3500,6 +3509,7 @@ async def shutdown_event() -> None:
     try:
         await close_task_coordinators()
         await background_task_manager.shutdown()
+        await shutdown_host_trigger_runs()
         await drain_turn_settlement_hooks()
         await wait_for_heartbeat_manager_idle()
         from .api.websocket import manager
@@ -3528,9 +3538,7 @@ async def shutdown_event() -> None:
     shutdown_task_runtime_hook_executor()
     unregister_local_browser_runtime()
 
-    from .services.chrome_mcp_runtime import (
-        shutdown_chrome_execution_session_pool,
-    )
+    from .services.chrome_mcp_runtime import shutdown_chrome_execution_session_pool
 
     try:
         await shutdown_chrome_execution_session_pool()

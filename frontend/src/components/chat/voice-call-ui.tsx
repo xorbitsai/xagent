@@ -176,6 +176,7 @@ export function VoiceCallBar({ call, compact = false, onEnd }: {
       // handled. Only end the call when Escape is pressed in the composer.
       const composer = root.current?.closest("form") ?? root.current
       if (!(event.target instanceof Node) || !composer?.contains(event.target)) return
+      event.preventDefault()
       endCall()
     }
     document.addEventListener("keydown", onKeyDown)

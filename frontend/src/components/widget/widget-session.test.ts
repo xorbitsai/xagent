@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { useWidgetSession, WS_CLOSE_RECONNECT_JITTER_MAX_MS } from "./use-widget-session"
-import { evaluateWidgetScript } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, openWidget } from "@/test-utils/widget-script"
 
 export const HOST = "https://chat.example"
 export const GRANT = "eyJhbGciOiJIUzI1NiJ9.grant-one.sig"
@@ -37,6 +37,10 @@ function fromSpecificIframe(
   type: string,
   extra: Record<string, unknown> = {},
 ) {
+  // The iframe only exists as a page once the first open has loaded it.
+  if (["ready", "reconnect_request", "session_connection_open"].includes(type) && !frame?.getAttribute("src")) {
+    throw new Error(`iframe sent ${type} before it was loaded`)
+  }
   window.dispatchEvent(new MessageEvent("message", {
     data: { xagent: true, v: 1, type, ...extra },
     origin: HOST,
@@ -49,6 +53,7 @@ function fromIframe(type: string, extra: Record<string, unknown> = {}) {
 }
 
 function bridgeWidgetSessionHook(frame: HTMLIFrameElement) {
+  if (!frame.getAttribute("src")) throw new Error("bridging a hook to an iframe that was never loaded")
   const parent = {
     postMessage: vi.fn((message: Record<string, unknown>) => {
       act(() => {
@@ -216,6 +221,7 @@ describe("widget session mode", () => {
   it("harness boots the guest path unchanged", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { ticket: "t", agent_id: 17 }))
     runWidget({ "data-widget-key": "widget-secret" })
+    openWidget()
     await vi.waitFor(() => {
       expect(iframeEl()?.src).toContain("/widget/chat/default")
     })
@@ -225,6 +231,7 @@ describe("widget session mode", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
 
     runWidget({ "data-encrypted-context": GRANT, "data-timezone": "Australia/Perth" })
+    openWidget()
 
     expect(iframeEl()?.src).toBe(`${HOST}/widget/chat/session?voice=1&timezone=Australia%2FPerth`)
   })
@@ -233,6 +240,7 @@ describe("widget session mode", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { ticket: "t", agent_id: 17 }))
 
     runWidget({ "data-widget-key": "widget-secret", "data-timezone": "Australia/Perth" })
+    openWidget()
 
     await vi.waitFor(() => {
       expect(iframeEl()?.src).toContain("&timezone=Australia%2FPerth")
@@ -244,6 +252,7 @@ describe("widget session mode", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
 
     runWidget({ "data-encrypted-context": GRANT, "data-timezone": "   " })
+    openWidget()
 
     expect(iframeEl()?.src).toBe(`${HOST}/widget/chat/session?voice=1`)
   })
@@ -254,6 +263,7 @@ describe("widget session mode", () => {
     // A lone surrogate makes encodeURIComponent throw; the widget must fall
     // back to a plain iframe URL rather than never assigning src.
     runWidget({ "data-encrypted-context": GRANT, "data-timezone": "\uD800" })
+    openWidget()
 
     expect(iframeEl()?.src).toBe(`${HOST}/widget/chat/session?voice=1`)
   })
@@ -262,6 +272,7 @@ describe("widget session mode", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { ticket: "t", agent_id: 17 }))
 
     runWidget({ "data-widget-key": "widget-secret", "data-timezone": "\uD800" })
+    openWidget()
 
     await vi.waitFor(() => {
       expect(iframeEl()?.src).toContain("/widget/chat/default")
@@ -275,6 +286,10 @@ describe("widget session mode", () => {
 
     runWidget({ "data-encrypted-context": GRANT })
 
+    // The grant is exchanged while loading; the iframe itself waits for the
+    // first open.
+    expect(iframeEl()?.getAttribute("src")).toBeNull()
+    openWidget()
     expect(iframeEl()?.src).toBe(`${HOST}/widget/chat/session?voice=1`)
     // Two MutationObservers now exist in session mode: the widget's own
     // panel-removal teardown (armed before mode.attach runs) and this
@@ -383,6 +398,7 @@ describe("widget session mode", () => {
     })
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const duplicateScript = runWidget({ "data-encrypted-context": GRANT })
 
     expect(document.querySelectorAll(".xagent-widget-container")).toHaveLength(1)
@@ -392,6 +408,7 @@ describe("widget session mode", () => {
     expect(duplicateScript.hasAttribute("data-encrypted-context")).toBe(false)
 
     runWidget({ "data-encrypted-context": `${GRANT}-other` })
+    openWidget(document.querySelectorAll(".xagent-widget-container")[1])
 
     const frames = Array.from(document.querySelectorAll<HTMLIFrameElement>(".xagent-widget-iframe"))
     expect(frames).toHaveLength(2)
@@ -429,6 +446,7 @@ describe("widget session mode", () => {
     const absoluteExpiresAt = body.session.absolute_expires_at
     fetchMock.mockResolvedValueOnce(jsonResponse(200, body))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
@@ -461,6 +479,7 @@ describe("widget session mode", () => {
     async function exchangeAndReady(body: Record<string, unknown>) {
       fetchMock.mockResolvedValueOnce(jsonResponse(200, body))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
       await flushAsync()
@@ -516,6 +535,7 @@ describe("widget session mode", () => {
         .mockResolvedValueOnce(jsonResponse(200, first))
         .mockResolvedValueOnce(jsonResponse(200, second))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
       await flushAsync()
@@ -539,6 +559,7 @@ describe("widget session mode", () => {
         reconnect_token: "rt_second",
       })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
@@ -557,6 +578,7 @@ describe("widget session mode", () => {
   it("re-sends the current state on every ready", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
@@ -576,6 +598,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_third", reconnect_token: "rt_third" })))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fourth", reconnect_token: "rt_fourth" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await flushAsync()
@@ -606,6 +629,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_second", reconnect_token: "rt_second" })))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_third", reconnect_token: "rt_third" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
     fromIframe("reconnect_request", { reason: "ws_closed" })
@@ -621,6 +645,7 @@ describe("widget session mode", () => {
     vi.useFakeTimers()
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -642,6 +667,7 @@ describe("widget session mode", () => {
       reconnect_token: `rt_${exchanges++}`,
     }))))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -679,6 +705,7 @@ describe("widget session mode", () => {
         reconnect_token: `rt_${exchanges++}`,
       }))))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
       await vi.advanceTimersByTimeAsync(0)
       fromIframe("ready")
@@ -717,6 +744,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fourth", reconnect_token: "rt_fourth" })))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fifth", reconnect_token: "rt_fifth" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -770,6 +798,7 @@ describe("widget session mode", () => {
       }))
       .mockImplementation(() => Promise.resolve(jsonResponse(200, exchangeBody())))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -812,6 +841,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fourth", reconnect_token: "rt_fourth" })))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fifth", reconnect_token: "rt_fifth" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -871,6 +901,7 @@ describe("widget session mode", () => {
       })
       .mockImplementationOnce(() => new Promise<Response>(() => undefined))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -903,6 +934,7 @@ describe("widget session mode", () => {
   it("ignores messages from a foreign origin, a foreign source, or a foreign shape", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
@@ -929,6 +961,7 @@ describe("widget session mode", () => {
   it("keeps malformed and late lifecycle callbacks inert across a live controller's teardown", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const frame = iframeEl()!
     const frameWindow = frame.contentWindow!
     const post = spyOnIframePostMessage(frame)
@@ -967,6 +1000,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(errorResponse(401, "signature_invalid"))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -998,6 +1032,7 @@ describe("widget session mode", () => {
       },
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1022,6 +1057,7 @@ describe("widget session mode", () => {
       },
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy.mock.calls).toEqual([[
@@ -1052,6 +1088,7 @@ describe("widget session mode", () => {
         },
       }))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
 
       await vi.waitFor(() => expect(errorSpy.mock.calls).toEqual([[
@@ -1084,6 +1121,7 @@ describe("widget session mode", () => {
         },
       }))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
 
       await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1123,6 +1161,7 @@ describe("widget session mode", () => {
         },
       }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await flushAsync()
     fromIframe("ready")
@@ -1158,6 +1197,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(jsonResponse(403, makeData()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1179,6 +1219,7 @@ describe("widget session mode", () => {
     const data = Object.assign(Object.create(null), { error })
     fetchMock.mockResolvedValueOnce(directJsonResponse(403, data))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1229,6 +1270,7 @@ describe("widget session mode", () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
       fetchMock.mockResolvedValueOnce(jsonResponse(403, makeData()))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
 
       await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1270,6 +1312,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(errorResponse(status as number, code as string))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1286,6 +1329,7 @@ describe("widget session mode", () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
       fetchMock.mockResolvedValueOnce(errorResponse(403, unknownCode))
       runWidget({ "data-encrypted-context": GRANT })
+      openWidget()
       const post = spyOnIframePostMessage()
 
       await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -1301,6 +1345,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { session_token: "st_only" }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await flushAsync()
@@ -1323,6 +1368,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(502, { error: { code: "upstream_unavailable" } }))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_recovered" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
 
@@ -1350,6 +1396,7 @@ describe("widget session mode", () => {
       new Response("<html>bad gateway</html>", { status: 502 }),
     ))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
 
     await vi.advanceTimersByTimeAsync(0)
@@ -1421,6 +1468,7 @@ describe("widget session mode", () => {
       },
     })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
 
@@ -1576,6 +1624,7 @@ describe("widget session mode", () => {
       },
     }, { "Retry-After": "1" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
 
@@ -1678,6 +1727,7 @@ describe("widget session mode", () => {
         reconnect_token: "rt_second",
       })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await flushAsync()
@@ -1715,6 +1765,7 @@ describe("widget session mode", () => {
       })))
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await flushAsync()
     const post = spyOnIframePostMessage()
@@ -1755,6 +1806,7 @@ describe("widget session mode", () => {
       }))
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     fromIframe("reconnect_request", { reason: "ws_closed" })
     firePageRestore()
@@ -1788,6 +1840,7 @@ describe("widget session mode", () => {
       })
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     const post = spyOnIframePostMessage()
     fromIframe("ready")
@@ -1817,6 +1870,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(errorResponse(409, "widget_disabled"))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
@@ -1853,6 +1907,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(errorResponse(409, "widget_disabled"))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     // Wait for the exchange to actually finish failing (terminal latch set),
     // not just for fetch() to have been called — the response body still
@@ -1878,6 +1933,7 @@ describe("widget session mode", () => {
       })))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fresh" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
@@ -1900,6 +1956,7 @@ describe("widget session mode", () => {
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
       .mockResolvedValueOnce(errorResponse(status as number, code as string))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     await flushAsync()
@@ -1926,6 +1983,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -1976,6 +2034,7 @@ describe("widget session mode", () => {
       .mockResolvedValue(jsonResponse(502, { error: { code: "upstream_unavailable" } }))
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -2019,6 +2078,7 @@ describe("widget session mode", () => {
       .mockResolvedValue(jsonResponse(502, { error: { code: "upstream_unavailable" } }))
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
     await vi.advanceTimersByTimeAsync(1_000)
@@ -2050,6 +2110,7 @@ describe("widget session mode", () => {
       })
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
@@ -2087,6 +2148,7 @@ describe("widget session mode", () => {
       })))
 
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")
 
@@ -2107,6 +2169,7 @@ describe("widget session mode", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
 
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(
@@ -2140,6 +2203,7 @@ describe("widget session mode", () => {
       }))
       .mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_real" })))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
 
@@ -2163,6 +2227,7 @@ describe("widget session mode", () => {
       firstSignal = init.signal as AbortSignal
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_second" })))
@@ -2199,6 +2264,7 @@ describe("widget session mode", () => {
       })
       .mockResolvedValue(jsonResponse(502, { error: { code: "upstream_unavailable" } }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
 
@@ -2227,6 +2293,7 @@ describe("widget session mode", () => {
       resolveExchange = resolve
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     fromIframe("reconnect_request", { reason: "ws_closed" })
@@ -2253,6 +2320,7 @@ describe("widget session mode", () => {
         resolveFourth = resolve
       }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const frame = iframeEl()
     if (!frame) throw new Error("iframe not mounted")
     const bridge = bridgeWidgetSessionHook(frame)
@@ -2298,15 +2366,15 @@ describe("widget session mode", () => {
     vi.useFakeTimers()
     fetchMock.mockResolvedValue(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    const panel = document.querySelector(".xagent-widget-panel")
+    act(() => document.querySelector<HTMLButtonElement>(".xagent-widget-fab")?.click())
+    expect(panel?.classList.contains("open")).toBe(true)
     const frame = iframeEl()
     if (!frame) throw new Error("iframe not mounted")
     const bridge = bridgeWidgetSessionHook(frame)
     const { result } = renderHook(() => useWidgetSession())
     await vi.advanceTimersByTimeAsync(0)
     expect(result.current.status).toBe("active")
-    const panel = document.querySelector(".xagent-widget-panel")
-    act(() => document.querySelector<HTMLButtonElement>(".xagent-widget-fab")?.click())
-    expect(panel?.classList.contains("open")).toBe(true)
     const requests = fetchMock.mock.calls.length
     const markup = document.body.innerHTML
     const toIframe = bridge.postToIframe.mock.calls.length
@@ -2341,6 +2409,7 @@ describe("widget session mode", () => {
       })))
     })
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const frame = iframeEl()
     if (!frame) throw new Error("iframe not mounted")
     const bridge = bridgeWidgetSessionHook(frame)
@@ -2681,6 +2750,7 @@ describe("widget session mode", () => {
         })))
         vi.useFakeTimers()
         runWidget({ "data-encrypted-context": GRANT })
+        openWidget()
         await vi.advanceTimersByTimeAsync(0)
         fetchMock
           .mockResolvedValueOnce(jsonResponse(503, { error: { code: "service_unavailable" } }, { "Retry-After": "2" }))
@@ -2755,6 +2825,7 @@ describe("widget session mode", () => {
       resolveFirst = resolve
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_second" })))
@@ -2792,6 +2863,7 @@ describe("widget session mode", () => {
       resolveFirst = resolve
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => {
@@ -2829,6 +2901,7 @@ describe("widget session mode", () => {
         resolveSecond = resolve
       }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     firePageRestore()
@@ -2862,6 +2935,7 @@ describe("widget session mode", () => {
       rejectFirst = reject
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -2901,6 +2975,7 @@ describe("widget session mode", () => {
       resolveFirst = resolve
     }))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => {
@@ -2930,6 +3005,7 @@ describe("widget session mode", () => {
       session_token_expires_at: new Date(Date.now() + 10_000).toISOString(),
     }))))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
@@ -2953,6 +3029,7 @@ describe("widget session mode", () => {
     // The exchange never settles: the page was frozen mid-flight.
     fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -2974,6 +3051,7 @@ describe("widget session mode", () => {
         return new Promise(() => undefined)
       })
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.advanceTimersByTimeAsync(0)
 
     firePageRestore()
@@ -2990,6 +3068,7 @@ describe("widget session mode", () => {
   it("does nothing on a bfcache restore with a healthy session", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     // vi.waitFor's condition above (fetchMock call count) goes true the
     // instant fetch() is invoked, before the mocked Response's .json() body
@@ -3009,6 +3088,7 @@ describe("widget session mode", () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined)
     fetchMock.mockResolvedValueOnce(errorResponse(403, "agent_not_granted"))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     // Same race as above: let goTerminal() actually latch state.terminalCode
     // before firePageShow, or this test would spuriously re-trigger the load
@@ -3030,6 +3110,7 @@ describe("widget session mode", () => {
       { "Retry-After": "1" },
     )))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     fromIframe("ready")
     await vi.advanceTimersByTimeAsync(3_000)
@@ -3051,11 +3132,174 @@ describe("widget session mode", () => {
   it("does nothing on a normal (non-persisted) pageshow", async () => {
     fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
 
     firePageShow(false)
     await Promise.resolve()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  describe("before the first open", () => {
+    const hostOpen = (options?: unknown) =>
+      (window as unknown as { XagentWidget: { open: (options?: unknown) => void } }).XagentWidget.open(options)
+
+    it("leaves the iframe unloaded while still exchanging the grant", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0][0]).toBe(EXCHANGE_URL)
+      expect(iframeEl()?.getAttribute("src")).toBeNull()
+      openWidget()
+      expect(iframeEl()?.src).toBe(`${HOST}/widget/chat/session?voice=1`)
+    })
+
+    it("refreshes a stale session before handing it to a lazily loaded iframe", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(20 * 60_000)
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fresh" })))
+      openWidget()
+      const post = spyOnIframePostMessage()
+      fromIframe("ready")
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1][0]).toBe(RECONNECT_URL)
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(post.mock.calls[0][0]).toMatchObject({ type: "session_update", session_token: "st_fresh" })
+    })
+
+    it.each([
+      ["a fresh token", 0, 1],
+      ["a stale token", 20 * 60_000, 2],
+    ])("does not recover on bfcache restore before the iframe loads: %s", async (_label, idleMs, requestsAfterOpen) => {
+      vi.useFakeTimers()
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(idleMs)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      for (let i = 0; i < 4; i += 1) {
+        firePageRestore()
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_fresh" })))
+      openWidget()
+      const post = spyOnIframePostMessage()
+      fromIframe("ready")
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(fetchMock).toHaveBeenCalledTimes(requestsAfterOpen)
+      expect(post.mock.calls.map(([message]) => (message as Record<string, unknown>).type)).toEqual(["session_update"])
+    })
+
+    it("keeps the full recovery budget for the first connection after a restore re-ran the exchange", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(0)
+
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      firePageRestore()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(20 * 60_000)
+
+      openWidget()
+      const post = spyOnIframePostMessage()
+      for (const token of ["st_r1", "st_r2", "st_r3"]) {
+        fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: token })))
+      }
+      fromIframe("ready")
+      await vi.advanceTimersByTimeAsync(0)
+      fromIframe("reconnect_request", { reason: "ws_closed" })
+      await vi.advanceTimersByTimeAsync(0)
+      fromIframe("reconnect_request", { reason: "ws_closed" })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(post.mock.calls.map(([message]) => (message as Record<string, unknown>).type)).toEqual([
+        "session_update",
+        "session_update",
+        "session_update",
+      ])
+      expect(post.mock.calls.map(([message]) => (message as Record<string, unknown>).session_token)).toEqual([
+        "st_r1",
+        "st_r2",
+        "st_r3",
+      ])
+    })
+
+    it("retries a backed-off exchange as soon as the panel opens", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      openWidget()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it("re-runs an exchange interrupted by a restore and still loads on first open", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
+      runWidget({ "data-encrypted-context": GRANT })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody({ session_token: "st_second" })))
+      firePageRestore()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1][0]).toBe(EXCHANGE_URL)
+      expect(iframeEl()?.getAttribute("src")).toBeNull()
+
+      openWidget()
+      const post = spyOnIframePostMessage()
+      fromIframe("ready")
+      expect(post).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "session_update", session_token: "st_second" }),
+        HOST,
+      )
+    })
+
+    it("never loads the iframe after the widget container is removed", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      runWidget({ "data-encrypted-context": GRANT })
+      const fab = document.querySelector<HTMLButtonElement>(".xagent-widget-fab")!
+      const frame = iframeEl()!
+      document.querySelector(".xagent-widget-container")?.remove()
+      await flushAsync()
+
+      fab.click()
+
+      expect(frame.getAttribute("src")).toBeNull()
+    })
+
+    it("does not load an iframe that was removed on its own", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
+      runWidget({ "data-encrypted-context": GRANT })
+      const frame = iframeEl()!
+      frame.remove()
+      await flushAsync()
+
+      hostOpen()
+
+      expect(frame.getAttribute("src")).toBeNull()
+    })
   })
 
   it("tears down listeners and pending requests when the session iframe leaves the DOM", async () => {
@@ -3066,6 +3310,7 @@ describe("widget session mode", () => {
       return new Promise(() => undefined)
     })
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
     document.querySelector(".xagent-widget-container")?.remove()
@@ -3097,6 +3342,7 @@ describe("widget session mode", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, exchangeBody()))
     const clearTimeoutSpy = vi.spyOn(window, "clearTimeout")
     runWidget({ "data-encrypted-context": GRANT })
+    openWidget()
     const post = spyOnIframePostMessage()
     await vi.advanceTimersByTimeAsync(0)
     fromIframe("ready")

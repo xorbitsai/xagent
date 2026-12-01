@@ -1317,6 +1317,7 @@ Build when you need.`,
     }
   },
   tools: {
+    oauthLinkAlreadyUsed: "This authorization link was already used. Check the connector’s connection status.",
     configHeader: {
       title: "Tool Configuration",
       description: "Configure web-search credentials and SQL connections",
@@ -2424,8 +2425,8 @@ Build when you need.`,
       duplicateProfile: "Each routing profile can only be mapped once.",
       unknownProfile: "Profile {profile} is no longer available. Select another profile before saving.",
       profileModalityMismatch: "Profile {profile} does not match this model's image, audio or video abilities. Select a matching profile or update the model's abilities before saving.",
-      moveUp: "Move candidate up",
-      moveDown: "Move candidate down",
+      moveUp: "Move {name} up",
+      moveDown: "Move {name} down",
       fallback: "Fallback model",
       selectFallback: "Select a fallback model",
       fallbackHelp: "Kept out of routing while other candidates remain. Used only when routing fails, when the selected model is unavailable (provider down, timed out, rate limited, out of quota, credential rejected, model not found), or when no other candidate accepts the attached content. Auto never falls back to an unconfigured provider.",

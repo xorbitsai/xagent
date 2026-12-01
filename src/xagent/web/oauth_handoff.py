@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..config import (
     get_dual_entry_oauth_enabled,
+    get_oauth_alias_entry_enabled,
     get_oauth_authorization_entry_origin,
     get_public_entries,
     normalize_public_origin,
@@ -75,6 +76,32 @@ class OAuthHandoffAdapter(Protocol):
         ...
 
 
+def _trusted_entry_origins() -> set[str]:
+    return {entry.origin for entry in get_public_entries()}
+
+
+def oauth_alias_entry_origin(callback_uri: str) -> str | None:
+    """The non-default trusted entry hosting ``callback_uri``, if enabled.
+
+    Returns ``None`` when ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` is off, when the
+    callback is not on a trusted public entry, or when it is on the default
+    authorization entry (whose flow is unchanged).
+    """
+    if not get_oauth_alias_entry_enabled():
+        return None
+    try:
+        parts = urlsplit(callback_uri)
+        origin = normalize_public_origin(f"{parts.scheme}://{parts.netloc}")
+    except ValueError:
+        return None
+    if (
+        origin not in _trusted_entry_origins()
+        or origin == get_oauth_authorization_entry_origin()
+    ):
+        return None
+    return origin
+
+
 def handoff_context(
     request: Request,
 ) -> tuple[OAuthHandoffAdapter, OAuthHandoffContext]:
@@ -86,7 +113,12 @@ def handoff_context(
         not context.product
         or not context.environment
         or not re.fullmatch(r"[a-z0-9-]+", context.region)
-        or context.authorization_entry_origin != get_oauth_authorization_entry_origin()
+        or (
+            context.authorization_entry_origin not in _trusted_entry_origins()
+            if get_oauth_alias_entry_enabled()
+            else context.authorization_entry_origin
+            != get_oauth_authorization_entry_origin()
+        )
     ):
         raise HTTPException(
             503, "Invalid regional OAuth configuration", headers=HEADERS
@@ -122,11 +154,27 @@ def issue_handoff(
     *,
     kind: Literal["builtin", "mcp"],
     resource: dict[str, Any],
+    authorization_entry_origin: str | None = None,
 ) -> dict[str, str]:
+    """Mint a launch ticket redeemable on one authorization entry.
+
+    ``authorization_entry_origin`` defaults to the adapter's entry. Another
+    trusted entry is accepted only for builtin flows with
+    ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`` on.
+    """
     from .api.auth import create_access_token
     from .auth_sessions import user_session_claims
 
     _, context = handoff_context(request)
+    target_origin = authorization_entry_origin or context.authorization_entry_origin
+    if target_origin != context.authorization_entry_origin and (
+        kind != "builtin"
+        or not get_oauth_alias_entry_enabled()
+        or target_origin not in _trusted_entry_origins()
+    ):
+        raise HTTPException(
+            503, "Invalid regional OAuth configuration", headers=HEADERS
+        )
     entry = request_public_entry(request)
     claims = {
         **user_session_claims(user),
@@ -136,7 +184,7 @@ def issue_handoff(
         "product": context.product,
         "environment": context.environment,
         "region": context.region,
-        "target_origin": context.authorization_entry_origin,
+        "target_origin": target_origin,
         "return_origin": entry.origin,
         "resource": resource,
         "jti": secrets.token_urlsafe(24),
@@ -144,7 +192,7 @@ def issue_handoff(
     ticket = create_access_token(claims, expires_delta=TICKET_TTL)
     return {
         "launch_mode": "regional_bootstrap",
-        "authorization_url": context.authorization_entry_origin
+        "authorization_url": target_origin
         + "/api/oauth/launch/"
         + context.region
         + "?"
@@ -220,25 +268,29 @@ def redeem_handoff(
         )
 
     adapter, context = handoff_context(request)
+    # The entry this ticket must be redeemed on. Without the alias flag it is
+    # always the adapter's entry; with it, the request's own trusted entry,
+    # which the ticket's target_origin must then name exactly.
+    served_origin = context.authorization_entry_origin
+    if get_oauth_alias_entry_enabled():
+        served_origin = request_public_entry(request).origin
     hosts = request.headers.getlist("x-forwarded-host") or request.headers.getlist(
         "host"
     )
     try:
         actual_origin = (
-            normalize_public_origin(
-                urlsplit(context.authorization_entry_origin).scheme + "://" + hosts[0]
-            )
+            normalize_public_origin(urlsplit(served_origin).scheme + "://" + hosts[0])
             if len(hosts) == 1
             else None
         )
     except ValueError:
         actual_origin = None
     if (
-        actual_origin != context.authorization_entry_origin
+        actual_origin != served_origin
         or region != context.region
         or list(request.query_params.keys()) not in (["ticket"], ["ticket", "confirm"])
         or any(len(request.query_params.getlist(k)) != 1 for k in request.query_params)
-        or request_public_entry(request).origin != context.authorization_entry_origin
+        or request_public_entry(request).origin != served_origin
     ):
         reject()
     try:
@@ -252,7 +304,7 @@ def redeem_handoff(
         or claims.get("product") != context.product
         or claims.get("environment") != context.environment
         or claims.get("region") != region
-        or claims.get("target_origin") != context.authorization_entry_origin
+        or claims.get("target_origin") != served_origin
         or claims.get("return_origin") not in {e.origin for e in get_public_entries()}
         or type(claims.get("user_id")) is not int
         or not 0 < claims["user_id"] <= 2**31 - 1
@@ -296,6 +348,16 @@ def redeem_handoff(
             reject()
         validate_builtin_resource(db, provider, options.app_id)
         via_composio = composio_app is not None
+        # Only a native builtin flow whose callback is still registered on
+        # this alias entry may start here; its state cookie must reach it.
+        if served_origin != context.authorization_entry_origin and (
+            via_composio
+            or oauth_alias_entry_origin(
+                auth._resolve_oauth_redirect_uri(provider, db_provider)
+            )
+            != served_origin
+        ):
+            reject()
         if db_provider is not None:
             target = str(db_provider.name)
         else:
@@ -324,7 +386,7 @@ def redeem_handoff(
         target = str(server.name) if server is not None else "MCP server"
 
     cookie_path = f"/api/oauth/launch/{region}"
-    secure = urlsplit(context.authorization_entry_origin).scheme == "https"
+    secure = urlsplit(served_origin).scheme == "https"
     confirm = request.query_params.get("confirm")
     if confirm is None:
         return _confirmation_page(

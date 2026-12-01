@@ -117,6 +117,7 @@ from ..oauth_provider_quirks import (
     requires_json_accept_header,
     requires_pkce,
 )
+from ..oauth_scope_check import missing_required_scopes
 from ..schemas.voice_preferences import VoiceConversationPreferences
 from ..services import gmail_provisioning
 from ..services.auth_attempts import (
@@ -6086,6 +6087,30 @@ def _generic_oauth_callback(
                     "Cannot connect Shopify", html.escape(exc.message)
                 )
 
+        # The user (or an admin) can grant fewer scopes than the authorize
+        # request asked for. Reject before anything is stored, so the
+        # connector is not shown as connected with tools that would fail.
+        required_scopes, _ = _merged_oauth_scopes(
+            db_provider.default_scopes,
+            target_app_info.get("oauth_scopes")
+            if app_id and isinstance(target_app_info, dict)
+            else None,
+            provider,
+        )
+        missing_scopes = missing_required_scopes(
+            provider, required_scopes, token_data.get("scope")
+        )
+        if missing_scopes:
+            _log_oauth_callback_rejection(
+                provider, "scope_missing", app_id=app_id, actor_flow=is_actor_flow
+            )
+            return _oauth_popup_feedback_response(
+                "Permissions missing",
+                f"{html.escape(provider)} did not grant all required permissions "
+                f"(missing: {html.escape(', '.join(missing_scopes))}).",
+                "Please connect again and approve all requested permissions.",
+            )
+
         salesforce_instance_url = token_data.get("instance_url")
         if _is_salesforce_provider(provider) and (
             not isinstance(salesforce_instance_url, str) or not salesforce_instance_url
@@ -7438,6 +7463,7 @@ def start_oauth_authorization(
     completion_origin = _oauth_completion_origin(provider_callback_origin)
     from ..oauth_handoff import (
         issue_handoff,
+        oauth_alias_entry_origin,
         regional_launch_requested,
         validate_builtin_resource,
     )
@@ -7447,6 +7473,14 @@ def start_oauth_authorization(
 
         validate_builtin_resource(db, provider, payload.app_id)
         payload.redirect = request_public_entry(request).origin
+        # A native callback registered on another trusted entry (an alias
+        # domain) runs the whole flow on that entry, so the page that finishes
+        # it is the callback's own origin rather than a mapped one.
+        alias_origin = (
+            oauth_alias_entry_origin(callback_url) if composio_app is None else None
+        )
+        if alias_origin is not None:
+            completion_origin = alias_origin
         result = issue_handoff(
             request,
             user,
@@ -7455,6 +7489,7 @@ def start_oauth_authorization(
                 "provider": provider,
                 "options": payload.model_dump(),
             },
+            authorization_entry_origin=alias_origin,
         )
         result["callback_origin"] = completion_origin
         result["provider_callback_origin"] = provider_callback_origin

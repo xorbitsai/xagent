@@ -1,6 +1,16 @@
 import logging
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    false,
+    text,
+)
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from sqlalchemy.types import TypeDecorator
@@ -68,6 +78,9 @@ USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH = 512
 COMPOSIO_TOKEN_TYPE = "composio"
 _ORDINARY_OWNER_CLAUSE = text("resource_owner_key IS NULL")
 _ACTOR_OWNER_CLAUSE = text("resource_owner_key IS NOT NULL")
+# At most one default account per actor and app (see ``is_default``).
+_ACTOR_DEFAULT_CLAUSE = text("resource_owner_key IS NOT NULL AND is_default")
+USER_OAUTH_LABEL_MAX_LENGTH = 100
 
 
 class UserOAuth(Base):  # type: ignore[no-any-unimported]
@@ -100,6 +113,15 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
             unique=True,
             sqlite_where=_ACTOR_OWNER_CLAUSE,
             postgresql_where=_ACTOR_OWNER_CLAUSE,
+        ),
+        Index(
+            "uq_user_oauth_actor_default",
+            "user_id",
+            "resource_owner_key",
+            "provider",
+            unique=True,
+            sqlite_where=_ACTOR_DEFAULT_CLAUSE,
+            postgresql_where=_ACTOR_DEFAULT_CLAUSE,
         ),
     )
 
@@ -135,6 +157,16 @@ class UserOAuth(Base):  # type: ignore[no-any-unimported]
         String, nullable=True
     )  # The user's ID in the provider system
     email = Column(String, nullable=True)
+    # Member-owned preferences for an actor that holds several grants for one
+    # app (for example two Gmail accounts). ``label`` is an optional name the
+    # member gives the account ("Support"); NULL means no label. ``is_default``
+    # marks the account used when a request names none; the partial unique
+    # index ``uq_user_oauth_actor_default`` allows at most one per actor and
+    # app. When no row is marked, the earliest-created grant is the default,
+    # which is the only grant a single-account actor has. Ordinary
+    # (non-actor) rows never set either column.
+    label = Column(String(USER_OAUTH_LABEL_MAX_LENGTH), nullable=True)
+    is_default = Column(Boolean, nullable=False, default=False, server_default=false())
     # The exact callback URI sent with the authorization that minted this
     # grant. A provider that requires redirect_uri again on refresh (Deputy)
     # must receive this value, not whatever the provider row advertises now.

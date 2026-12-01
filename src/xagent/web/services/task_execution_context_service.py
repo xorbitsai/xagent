@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from ...core.file_ref import build_file_id_ref
+from ...core.utils.security import is_credential_key
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
 from .trace_event_types import (
@@ -196,13 +197,40 @@ def summarize_tool_event(data: Dict[str, Any]) -> Optional[str]:
     summary = _summarize_generic_result(result)
     if not summary:
         return None
-    if "payload omitted" in summary:
-        params_summary = _summarize_generic_result(
-            data.get("tool_params"), max_length=120
-        )
-        if params_summary:
-            summary = f"{summary} (tool_params: {params_summary})"
+    # Identifiers such as spreadsheet_id live only in the call arguments, so
+    # the next round cannot resume without them.
+    params_summary = _summarize_tool_params(data.get("tool_params"))
+    if params_summary:
+        summary = f"{summary} (tool_params: {params_summary})"
     return f"- Tool {tool_name} previously returned: {summary}"
+
+
+def _summarize_tool_params(
+    params: Any,
+    *,
+    max_length: int = 120,
+) -> Optional[str]:
+    """Summarize tool arguments, letting short scalars outbid long payloads."""
+    if not params:
+        return None
+    if isinstance(params, dict):
+        scalars = {
+            str(key): value
+            for key, value in params.items()
+            # The credential-key rule covers values, not header names such as
+            # authorization, which it only recognises in "name: value" text.
+            if not is_credential_key(str(key))
+            and "authorization" not in str(key).lower()
+            and _is_param_scalar(value)
+        }
+        if not scalars:
+            return None
+        params = dict(sorted(scalars.items(), key=lambda item: len(str(item[1]))))
+    return _summarize_generic_result(params, max_length=max_length)
+
+
+def _is_param_scalar(value: Any) -> bool:
+    return isinstance(value, (str, int, float, bool)) and str(value).strip() != ""
 
 
 def load_latest_execution_failure_summary(

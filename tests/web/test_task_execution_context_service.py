@@ -173,7 +173,73 @@ def test_summarize_tool_event_builds_link_from_file_id_and_filename():
     assert "[report.pdf](file:report-id)" in summary
 
 
-def test_summarize_execution_failure_event_excludes_raw_diagnostics():
+def test_summarize_tool_event_keeps_tool_params_identifiers():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_spreadsheet",
+            "success": True,
+            "tool_params": {
+                "spreadsheet_id": "sheet-abc123",
+                "range": "Sheet1!A1:N25",
+                "values": [["row"] * 40 for _ in range(40)],
+            },
+            "result": {"range": "Sheet1!A1:N25", "rows": 25},
+        }
+    )
+
+    assert summary is not None
+    assert "sheet-abc123" in summary
+    assert summary.count("tool_params:") == 1
+
+
+def test_summarize_tool_event_does_not_repeat_params_for_omitted_payload():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_file",
+            "success": True,
+            "tool_params": {"file_path": "logo.png"},
+            "result": "\x89PNG\r\n\x1a\n" + ("\x80" * 100),
+        }
+    )
+
+    assert summary is not None
+    assert "non-text payload omitted" in summary
+    assert summary.count("tool_params:") == 1
+    assert summary.count("logo.png") == 1
+
+
+def test_summarize_tool_event_drops_sensitive_tool_params():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "call_api",
+            "success": True,
+            "tool_params": {
+                "api_key": "sk-live-not-a-real-key",
+                "authorization": "Bearer not-a-real-token",
+                "password": "hunter2",
+                "spreadsheet_id": "sheet-abc123",
+            },
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert "sheet-abc123" in summary
+    for secret in ("sk-live-not-a-real-key", "Bearer", "hunter2", "api_key"):
+        assert secret not in summary
+
+
+def test_summarize_tool_event_without_params_keeps_result_only_format():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "web_search",
+            "success": True,
+            "result": {"query": "example"},
+        }
+    )
+
+    assert summary == '- Tool web_search previously returned: {"query": "example"}'
+
     summary = summarize_execution_failure_event(
         {
             "status": "failed",

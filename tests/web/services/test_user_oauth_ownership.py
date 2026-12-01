@@ -1,5 +1,6 @@
 """Owner-scoped lookup and revocation for builtin OAuth credentials."""
 
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -542,6 +543,51 @@ def test_a_label_must_be_unique_ignoring_case_within_the_actors_app(accounts) ->
 
     db.expire_all()
     assert db.get(UserOAuth, accounts.ids["b"]).label is None
+
+
+def test_concurrent_labels_on_sqlite_cannot_both_take_one_name(accounts) -> None:
+    """SQLite ignores FOR UPDATE: the setter takes the write lock before it
+    reads the siblings, so a second session labelling another account waits
+    for the first to commit and then sees its label."""
+    first = accounts.db
+    second = sessionmaker(bind=first.get_bind(), autoflush=False)()
+    outcome: list[BaseException | None] = []
+
+    def label(db, name: str, value: str) -> None:
+        set_actor_account_label(
+            db,
+            user_id=accounts.user_id,
+            resource_owner_key=ALICE,
+            account_id=accounts.ids[name],
+            label=value,
+        )
+        db.commit()
+
+    def label_in_second() -> None:
+        try:
+            label(second, "b", "work")
+            outcome.append(None)
+        except BaseException as e:  # reported on the main thread
+            second.rollback()
+            outcome.append(e)
+
+    set_actor_account_label(
+        first,
+        user_id=accounts.user_id,
+        resource_owner_key=ALICE,
+        account_id=accounts.ids["a"],
+        label="Work",
+    )
+    worker = threading.Thread(target=label_in_second)
+    worker.start()
+    # Let the second session reach the sibling read (or block before it)
+    # while the first still holds its uncommitted label.
+    worker.join(0.5)
+    first.commit()
+    worker.join(10)
+    second.close()
+
+    assert len(outcome) == 1 and isinstance(outcome[0], ActorAccountLabelTaken)
 
 
 def test_a_label_longer_than_the_column_is_refused(accounts) -> None:

@@ -311,19 +311,21 @@ def _locked_siblings(db: Session, account: UserOAuth) -> list[UserOAuth]:
     """Every row of the account's actor and app, locked for this transaction.
 
     The lock serializes concurrent label and default changes of one actor's
-    app on PostgreSQL; SQLite serializes writers itself.
+    app, so the sibling rows a change checks cannot change before it
+    commits. PostgreSQL locks the rows read. SQLite ignores ``FOR UPDATE``,
+    so a no-op write of the same rows first takes its database write lock
+    (as ``WebToolConfig._locked_actor_oauth_query`` does); a concurrent
+    writer then waits until this transaction ends.
     """
-    return (
-        _actor_app_query(
-            db,
-            user_id=int(account.user_id),
-            resource_owner_key=str(account.resource_owner_key),
-            provider=str(account.provider),
-        )
-        .with_for_update()
-        .populate_existing()
-        .all()
+    query = _actor_app_query(
+        db,
+        user_id=int(account.user_id),
+        resource_owner_key=str(account.resource_owner_key),
+        provider=str(account.provider),
     )
+    if db.get_bind().dialect.name == "sqlite":
+        query.update({UserOAuth.id: UserOAuth.id}, synchronize_session=False)
+    return query.with_for_update().populate_existing().all()
 
 
 def set_actor_account_label(

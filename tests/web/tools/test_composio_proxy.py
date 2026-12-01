@@ -1641,16 +1641,18 @@ def test_an_unknown_account_lists_the_accounts_without_their_ids(two_accounts):
     assert ACCOUNT_ID not in message and SECOND_ACCOUNT_ID not in message
 
 
-def test_a_name_matching_two_accounts_is_ambiguous(two_accounts, monkeypatch):
+def test_a_label_two_accounts_share_is_ambiguous(two_accounts, monkeypatch):
+    """Labels are unique per actor and app, but a shared one (a legacy row,
+    say) is refused rather than guessed."""
     accounts = [
-        _ACCOUNTS[0],
         composio_proxy.ConnectedAccount(
-            id=SECOND_ACCOUNT_ID,
-            ref=2,
-            email="b@example.com",
-            label="a@example.com",
-            default=False,
-        ),
+            id=account.id,
+            ref=account.ref,
+            email=account.email,
+            label="Shared",
+            default=account.default,
+        )
+        for account in _ACCOUNTS
     ]
     monkeypatch.setenv(
         composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
@@ -1658,10 +1660,45 @@ def test_a_name_matching_two_accounts_is_ambiguous(two_accounts, monkeypatch):
     )
 
     with pytest.raises(ValueError, match="matches more than one account"):
-        composio_proxy.select_connected_account("A@example.com")
+        composio_proxy.select_connected_account("shared")
 
 
-def test_an_account_is_named_by_address_else_label_else_its_ref():
+@pytest.mark.parametrize("default_index", [0, 1, 2])
+def test_every_reported_name_selects_its_account_despite_colliding_labels(
+    proxy, monkeypatch, default_index
+):
+    """A label may equal another account's address or ``account-<ref>``
+    name; the name a result reports still selects its own account, whichever
+    account is the default."""
+    specs = [
+        ("ca_a", 1, "a@example.com", None),
+        ("ca_b", 2, "b@example.com", "a@example.com"),
+        ("ca_c", 3, None, "account-1"),
+    ]
+    accounts = [
+        composio_proxy.ConnectedAccount(
+            id=id_, ref=ref, email=email, label=label, default=index == default_index
+        )
+        for index, (id_, ref, email, label) in enumerate(specs)
+    ]
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts(accounts),
+    )
+
+    assert [account.name for account in accounts] == [
+        "a@example.com",
+        "b@example.com",
+        "account-3",
+    ]
+    for account in accounts:
+        assert composio_proxy.select_connected_account(account.name) == account
+    # A label still selects its account when no name claims it.
+    labelled = composio_proxy.select_connected_account("Account-1 ")
+    assert labelled is not None and labelled.id == "ca_a"
+
+
+def test_an_account_is_named_by_address_else_its_ref():
     def account(email: str | None, label: str | None):
         return composio_proxy.ConnectedAccount(
             id="ca_x", ref=7, email=email, label=label, default=True
@@ -1669,8 +1706,9 @@ def test_an_account_is_named_by_address_else_label_else_its_ref():
 
     assert account("a@example.com", "Work").name == "a@example.com"
     assert account("a@example.com", "Work").describe() == "a@example.com (Work)"
-    assert account(None, "Old").name == account(None, "Old").describe() == "Old"
-    assert account(None, None).name == account(None, None).describe() == "account-7"
+    assert account(None, "Old").name == "account-7"
+    assert account(None, "Old").describe() == "account-7 (Old)"
+    assert account(None, None).describe() == "account-7"
 
 
 def test_an_account_without_address_or_label_is_selected_by_its_name(

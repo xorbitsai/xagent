@@ -211,17 +211,16 @@ class ConnectedAccount:
     def name(self) -> str:
         """The name results report the account by, which a call can pass back.
 
-        The address, else the label, else ``account-<ref>``: a grant whose
-        address was never read and that has no label still gets a stable name
-        the model can select it by.
+        The address, else ``account-<ref>`` (a grant whose address was never
+        read). Never the label: a label is a member-chosen alias that may
+        equal another account's address, while a name must select its own
+        account (see ``select_connected_account``).
         """
-        return self.email or self.label or f"account-{self.ref}"
+        return self.email or f"account-{self.ref}"
 
     def describe(self) -> str:
-        """How the account is listed to the model: ``email (label)``."""
-        if self.email and self.label:
-            return f"{self.email} ({self.label})"
-        return self.name
+        """How the account is listed to the model: ``name (label)``."""
+        return f"{self.name} ({self.label})" if self.label else self.name
 
 
 def encode_connected_accounts(accounts: Iterable[ConnectedAccount]) -> str:
@@ -242,15 +241,18 @@ def connected_accounts() -> tuple[ConnectedAccount, ...]:
 
 
 def select_connected_account(name: str | None) -> ConnectedAccount | None:
-    """The launched account a tool call names, by address, label or name.
+    """The launched account a tool call names: ``account-<ref>``, address or label.
 
-    ``name`` is compared with each account's address, label and ``name``
-    (what results report the account by), ignoring
-    case and surrounding blanks; None or blank names the default account.
-    Returns None for a process launched without an account list, which
-    serves its one account whatever the call names. A name that matches no
-    account, or more than one, raises ``ValueError`` listing the accounts the
-    call can name.
+    ``name`` is compared ignoring case and surrounding blanks, in that order
+    of precedence: the first kind any account matches decides, so a label
+    that equals another account's address or ``account-<ref>`` never shadows
+    it, and every account's ``name`` (what results report) selects that
+    account. Refs are unique and so are addresses (one row per provider
+    identity), so only two accounts sharing a label can be ambiguous. None
+    or blank names the default account. Returns None for a process launched
+    without an account list, which serves its one account whatever the call
+    names. A name that matches no account, or more than one, raises
+    ``ValueError`` listing the accounts the call can name.
     """
     accounts = connected_accounts()
     if not accounts:
@@ -258,24 +260,23 @@ def select_connected_account(name: str | None) -> ConnectedAccount | None:
     key = (name or "").strip().casefold()
     if not key:
         return next(account for account in accounts if account.default)
-    matches = [
-        account
-        for account in accounts
-        if key
-        in {
-            account.name.casefold(),
-            (account.email or "").casefold(),
-            (account.label or "").casefold(),
-        }
-    ]
+    matches: list[ConnectedAccount] = []
+    for alias in (
+        lambda account: f"account-{account.ref}",
+        lambda account: (account.email or "").casefold(),
+        lambda account: (account.label or "").casefold(),
+    ):
+        matches = [account for account in accounts if alias(account) == key]
+        if matches:
+            break
     if len(matches) == 1:
         return matches[0]
     available = ", ".join(account.describe() for account in accounts)
     problem = "matches more than one account" if matches else "matches no account"
     raise ValueError(
         f"account {name!r} {problem}. Available accounts: {available}. Pass "
-        "one of these addresses or labels, or omit account to use the "
-        "default account."
+        "one of these names or labels, or omit account to use the default "
+        "account."
     )
 
 

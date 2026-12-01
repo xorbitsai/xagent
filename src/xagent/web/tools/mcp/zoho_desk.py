@@ -366,17 +366,22 @@ def _success_with_capped_list(
         # Even the ids do not fit (only under a very small configured limit).
         # The output filter would slice anything longer into broken JSON, so
         # fall back to ever smaller envelopes and return the first that fits.
-        fallbacks = (
-            {field: [], "truncated": True, "omitted_count": len(items)},
-            {"truncated": True, "omitted_count": len(items)},
+        # The last two drop the status key: a configured limit can be as
+        # small as 36 characters, below even {"status":"success",...}.
+        fallbacks: tuple[dict[str, Any], ...] = (
+            {
+                "status": "success",
+                field: [],
+                "truncated": True,
+                "omitted_count": len(items),
+            },
+            {"status": "success", "truncated": True, "omitted_count": len(items)},
+            {"status": "success", "truncated": True},
             {"truncated": True},
+            {},
         )
-        for extra in fallbacks:
-            response = json.dumps(
-                {"status": "success", **extra},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        for fallback in fallbacks:
+            response = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
             if len(response) <= max_output_length:
                 break
     return response

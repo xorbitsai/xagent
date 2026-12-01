@@ -363,11 +363,22 @@ def _success_with_capped_list(
         kept = kept[: len(kept) // 2]
         response = _build(kept)
     if len(response) > max_output_length:
-        # Even the ids do not fit (only under a very small configured limit):
-        # keep the envelope valid JSON and say how many were left out.
-        response = _success(
-            **{**payload, field: []}, truncated=True, omitted_count=len(items)
+        # Even the ids do not fit (only under a very small configured limit).
+        # The output filter would slice anything longer into broken JSON, so
+        # fall back to ever smaller envelopes and return the first that fits.
+        fallbacks = (
+            {field: [], "truncated": True, "omitted_count": len(items)},
+            {"truncated": True, "omitted_count": len(items)},
+            {"truncated": True},
         )
+        for extra in fallbacks:
+            response = json.dumps(
+                {"status": "success", **extra},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            if len(response) <= max_output_length:
+                break
     return response
 
 

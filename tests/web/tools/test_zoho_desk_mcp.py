@@ -912,3 +912,17 @@ def test_trimmed_page_points_only_at_a_get_tool_that_exists(
     else:
         assert "fetch each" not in message
         assert "smaller limit" in message
+
+
+@pytest.mark.parametrize("cap", [40, 64, 100])
+@pytest.mark.parametrize("count", [0, 3])
+def test_page_under_a_tiny_output_cap_is_still_valid_json_within_it(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, cap: int, count: int
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: cap)
+    _install(monkeypatch, _ok({"data": [{"id": str(n)} for n in range(count)]}))
+    raw = zoho_desk.zoho_desk_list_ticket_comments("9")
+    assert len(raw) <= cap
+    payload = _payload(raw)
+    assert payload["status"] == "success"
+    assert payload["truncated"] is True

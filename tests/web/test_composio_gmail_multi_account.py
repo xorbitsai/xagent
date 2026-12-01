@@ -284,3 +284,37 @@ def test_with_the_switch_off_the_email_is_not_stored(gmail):
 
     (grant,) = _grants(db)
     assert grant.email is None
+
+
+def test_a_connect_replaces_an_account_waiting_for_reconnect(gmail, monkeypatch):
+    """A row whose token was cleared needs a reconnect and cannot run; like a
+    native row it is replaced, so it can neither stay in use nor fill the
+    limit."""
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    monkeypatch.setenv(MAX_ACCOUNTS, "1")
+    _connect_as(gmail, PERSONAL)
+    (personal,) = _grants(db)
+    personal.access_token = ""
+    db.commit()
+
+    assert _connect_as(gmail, SUPPORT).status_code == 200
+
+    assert _subjects(db) == [SUPPORT]
+    assert _in_use_subject(db, user) == SUPPORT
+
+
+def test_turning_the_switch_off_goes_back_to_one_account(gmail, monkeypatch):
+    from xagent.web.models.user_oauth_default import UserOAuthDefaultAccount
+
+    db, user, _fake = gmail
+    monkeypatch.setenv(MULTI_FLAG, "true")
+    _connect_as(gmail, PERSONAL)
+    _connect_as(gmail, SUPPORT)
+    monkeypatch.setenv(MULTI_FLAG, "false")
+
+    assert _connect_as(gmail, THIRD).status_code == 200
+
+    assert _subjects(db) == [THIRD]
+    assert db.query(UserOAuthDefaultAccount).count() == 0
+    assert _in_use_subject(db, user) == THIRD

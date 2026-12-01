@@ -256,8 +256,8 @@ def get_effective_default_user_oauth_account_id(
     """The credential the runtime uses for the actor's app.
 
     The explicit default when it is still the actor's credential for that app,
-    otherwise the newest one; None when the actor has none. The runtime, the
-    connect callback and the connector list all go by this one rule.
+    otherwise the newest one; None when the actor has none. The connect
+    callback uses this; the runtime's locked lookup orders rows the same way.
     """
     default_id = get_default_user_oauth_account_id(
         db, user_id=user_id, resource_owner_key=resource_owner_key, provider=provider
@@ -276,6 +276,18 @@ def get_effective_default_user_oauth_account_id(
     return int(newest[0]) if newest is not None else None
 
 
+def _lock_owner_user(db: Session, user_id: int) -> None:
+    """Serialize writers of one user's credentials.
+
+    The connect callback locks the actor's link and then this same ``User``
+    row before it writes, so a caller that locks only this row waits for a
+    callback (and the reverse) without a lock cycle.
+    """
+    from ..models.user import User
+
+    db.query(User.id).filter(User.id == user_id).with_for_update().one()
+
+
 def set_default_user_oauth_account(
     db: Session,
     *,
@@ -289,12 +301,11 @@ def set_default_user_oauth_account(
     Returns False, changing nothing, when the credential is not this actor's
     credential for that app. Never commits.
 
-    The caller serializes writers for the actor's app the way the connect
-    callback does (the actor's personal link, then its ``User`` row, both
-    locked ``FOR UPDATE``); otherwise two concurrent calls may both insert and
-    one fails on the unique constraint.
+    Locks the ``User`` row first, so concurrent writers for the same user
+    (another call, a connect callback, a disconnect) run one at a time.
     """
     owner_key = _actor_owner_key(resource_owner_key)
+    _lock_owner_user(db, user_id)
     owned = (
         scoped_user_oauth_query(db, user_id=user_id, resource_owner_key=owner_key)
         .filter(UserOAuth.id == int(account_id), UserOAuth.provider == provider)
@@ -342,10 +353,11 @@ def delete_scoped_user_oauth_account(
     credential, and deletes a Composio-backed credential's connected account
     after the caller commits, like ``delete_scoped_user_oauth_accounts``.
     No other credential is promoted: with no default the newest is in use
-    (``get_effective_default_user_oauth_account_id``). Never commits; the
-    caller serializes writers as for ``set_default_user_oauth_account``.
+    (``get_effective_default_user_oauth_account_id``). Never commits. Locks
+    the ``User`` row first, like ``set_default_user_oauth_account``.
     """
     owner_key = _actor_owner_key(resource_owner_key)
+    _lock_owner_user(db, user_id)
     query = scoped_user_oauth_query(
         db, user_id=user_id, resource_owner_key=owner_key
     ).filter(UserOAuth.id == int(account_id), UserOAuth.provider == provider)

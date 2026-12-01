@@ -55,10 +55,11 @@ flows associate nothing.
 Several Gmail accounts (``XAGENT_TOBY_GMAIL_MULTI_ACCOUNT_ENABLED``): an actor
 Gmail connect then adds the account instead of replacing the actor's Gmail
 rows. It replaces only the Composio row of the same Google account and the
-actor's native Gmail rows, refuses a new account past
-``XAGENT_TOBY_GMAIL_MAX_ACCOUNTS`` (409, and the new Composio account is
-deleted), and records a default so the account in use does not change (the
-first account connected is the default). Ordinary connects and other apps
+actor's Gmail rows that cannot run (native ones, and ones waiting for a
+reconnect), refuses a new account past ``XAGENT_TOBY_GMAIL_MAX_ACCOUNTS``
+(409, and the new Composio account is deleted), and records a default so the
+account in use does not change (the first account connected becomes the
+default). Ordinary connects and other apps
 always replace.
 
 A begin needs a state carrying the Composio marker, a verification carries a
@@ -1940,9 +1941,9 @@ def _replace_same_account(
 ) -> int | None:
     """Make room for this account, keeping the owner's other Composio accounts.
 
-    Drops the owner's native (non-Composio) rows for the app, which a
-    Composio connect has always replaced, and the Composio rows of this same
-    account. Refuses a new account once the owner already has the most
+    Drops the owner's rows for the app that cannot run (native ones, and
+    ones whose token was cleared to ask for a reconnect), which a Composio
+    connect has always replaced, and the Composio rows of this same account. Refuses a new account once the owner already has the most
     allowed. Returns the account in use before this connect, unless it was
     one of the rows replaced here.
     """
@@ -1959,18 +1960,23 @@ def _replace_same_account(
     rows = (
         scoped_user_oauth_query(db, user_id=flow.user_id, resource_owner_key=owner_key)
         .filter(UserOAuth.provider == flow.app_id)
-        .with_entities(UserOAuth.id, UserOAuth.provider_user_id, UserOAuth.token_type)
+        .with_entities(
+            UserOAuth.id,
+            UserOAuth.provider_user_id,
+            UserOAuth.token_type,
+            UserOAuth.access_token,
+        )
         .all()
     )
-    composio_rows = [row for row in rows if row[2] == COMPOSIO_TOKEN_TYPE]
-    same = [int(row[0]) for row in composio_rows if row[1] == provider_user_id]
-    if not same and len(composio_rows) >= get_toby_gmail_max_accounts():
+    # A native row, or one whose token was cleared to ask for a reconnect,
+    # cannot run; a Composio connect replaces it, as it always has.
+    usable = [row for row in rows if row[2] == COMPOSIO_TOKEN_TYPE and row[3]]
+    unusable = [int(row[0]) for row in rows if row not in usable]
+    same = [int(row[0]) for row in usable if row[1] == provider_user_id]
+    if not same and len(usable) >= get_toby_gmail_max_accounts():
         db.rollback()
         raise _Rejected("account_limit_reached", _account_limit_response(), True)
-    replaced = same + [int(row[0]) for row in rows if row[2] != COMPOSIO_TOKEN_TYPE]
-    for row_id in replaced:
-        if row_id in same:
-            continue
+    for row_id in unusable:
         delete_scoped_user_oauth_account(
             db,
             user_id=flow.user_id,
@@ -1999,19 +2005,21 @@ def _keep_the_account_in_use(
 
     The account that was in use stays the default; when there was none, or it
     was the account just reconnected, the new row is. So the first account
-    connected is the default, and adding another never switches accounts.
+    connected becomes the default, and adding another never switches
+    accounts.
     """
     from .services.user_oauth import set_default_user_oauth_account
 
     owner_key = flow.owner_key
     assert owner_key is not None
-    set_default_user_oauth_account(
+    recorded = set_default_user_oauth_account(
         db,
         user_id=flow.user_id,
         resource_owner_key=owner_key,
         provider=flow.app_id,
         account_id=grant_id if in_use is None else in_use,
     )
+    assert recorded, "the account in use is the owner's own Gmail account"
 
 
 def _store_grant(

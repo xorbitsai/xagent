@@ -796,6 +796,19 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
+      - name: Test user OAuth account preferences migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/migrations/test_20261201_user_oauth_account_prefs.py -m postgresql 2>&1 | tee pg-user-oauth-account-prefs.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-user-oauth-account-prefs.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-user-oauth-account-prefs.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
       - name: Test agent version recording (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
         shell: bash

@@ -42,6 +42,20 @@ for, and only accepted under, its app's own provider:
    for the app's runtime to execute. A completion refused after its flow is
    spent deletes the account it activated.
 
+Before the identity read, an app with a ``required_scope`` (Gmail) refuses an
+account whose granted scope (``state.val.scope``) lacks it: Google lets the
+member untick that permission and the account is ACTIVE anyway, but every
+call fails. The account's ``state.val.displayName`` is stored as the grant's
+``email`` when it is an email address.
+
+An actor connect of a ``multi_account`` app (Gmail) keeps the actor's other
+accounts: reconnecting the same provider account (same identity) refreshes
+its row in place, keeping its id, ``created_at``, label and default mark, and
+deletes the replaced Composio account after commit (Composio never dedupes:
+it activates a new account per sign-in). Another account is added, the first
+one marked default, up to ``MULTI_ACCOUNT_LIMIT``; past it the connect is
+refused. Every other connect replaces the owner's rows for the app.
+
 An ordinary (web) connect has no owner key and no actor link. Its start mints
 the same signed state and single-use flow row, but binds the browser with the
 ordinary OAuth proof cookie and its ``browser_nonce_hash`` claim; it is
@@ -172,6 +186,7 @@ from .composio_apps import INSTAGRAM_AUTH_BACKEND_ENV as INSTAGRAM_AUTH_BACKEND_
 from .composio_apps import INSTAGRAM_GRAPH_ME_URL as INSTAGRAM_GRAPH_ME_URL
 from .composio_apps import INSTAGRAM_TOOLKIT_SLUG as INSTAGRAM_TOOLKIT_SLUG
 from .composio_apps import META_PROVIDER as META_PROVIDER
+from .composio_apps import MULTI_ACCOUNT_LIMIT as MULTI_ACCOUNT_LIMIT
 from .composio_apps import SALESFORCE_APP_ID as SALESFORCE_APP_ID
 from .composio_apps import SALESFORCE_AUTH_BACKEND_ENV as SALESFORCE_AUTH_BACKEND_ENV
 from .composio_apps import SALESFORCE_CONNECT_GUIDANCE as SALESFORCE_CONNECT_GUIDANCE
@@ -183,6 +198,7 @@ from .composio_apps import _salesforce_userinfo_url as _salesforce_userinfo_url
 from .composio_apps import _uses_composio as _uses_composio
 from .composio_apps import composio_app as composio_app
 from .composio_apps import composio_web_app as composio_web_app
+from .composio_apps import is_multi_account_app as is_multi_account_app
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Query, Session
@@ -327,6 +343,32 @@ def _identity_host_invalid_page(app_id: str) -> HTMLResponse:
         f"The {app.label} account Composio returned doesn't name an address "
         f"this app can use, so {app.label} wasn't connected.",
         f"Close this window, select Connect again, and {app.identity_host_help}",
+        status_code=400,
+    )
+
+
+def _scope_missing_page(app_id: str) -> HTMLResponse:
+    """The account was not granted the permission the app's tools need."""
+    label = COMPOSIO_APPS[app_id].label
+    return _page(
+        f"{label} wasn't connected",
+        f"The permission to use {label} wasn't allowed during sign-in, so "
+        f"{label} wasn't connected.",
+        "Close this window, select Connect again, and when you sign in, make "
+        f"sure the box that allows access to {label} is ticked.",
+        status_code=400,
+    )
+
+
+def _account_limit_page(app_id: str) -> HTMLResponse:
+    """The actor already holds the most accounts the app allows."""
+    label = COMPOSIO_APPS[app_id].label
+    return _page(
+        f"{label} wasn't connected",
+        f"You already have {MULTI_ACCOUNT_LIMIT} {label} accounts connected, "
+        "the most you can connect.",
+        f"Close this window, disconnect a {label} account you no longer "
+        "need, and then select Connect again.",
         status_code=400,
     )
 
@@ -700,6 +742,56 @@ def fetch_provider_user_id(
         )
         raise ComposioError("identity_missing")
     return provider_user_id
+
+
+def _account_state(account: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The connected account's ``state.val``: what Composio learned at sign-in
+    (granted ``scope``, ``displayName``...); empty when it reports none."""
+    state = account.get("state")
+    value = state.get("val") if isinstance(state, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def check_granted_scope(app_id: str, account: Mapping[str, Any]) -> None:
+    """Refuse an account that was not granted its app's ``required_scope``.
+
+    ``account`` is the connected account ``verify_account`` returned; its
+    ``state.val.scope`` lists the granted scopes, space separated (seen live
+    for Gmail). Raises the rejected ``scope_missing``: the member connects
+    again and allows the permission.
+    """
+    required = COMPOSIO_APPS[app_id].required_scope
+    if required is None:
+        return
+    granted = _account_state(account).get("scope")
+    if not isinstance(granted, str) or required not in granted.split():
+        logger.warning(
+            "Composio %s account lacks its required scope",
+            COMPOSIO_APPS[app_id].label,
+        )
+        raise ComposioError("scope_missing", rejected=True)
+
+
+# Shaped like an address, and no longer than one can be (RFC 5321).
+_EMAIL_RE = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]+")
+_MAX_EMAIL_LENGTH = 254
+
+
+def account_email(account: Mapping[str, Any]) -> str | None:
+    """The connected account's address, when Composio reports one.
+
+    ``state.val.displayName`` is the Gmail address for a Google account (seen
+    live); for an app whose display name is something else it is not shaped
+    like an address and None is returned.
+    """
+    name = _account_state(account).get("displayName")
+    if (
+        isinstance(name, str)
+        and len(name) <= _MAX_EMAIL_LENGTH
+        and _EMAIL_RE.fullmatch(name)
+    ):
+        return name
+    return None
 
 
 def delete_account(api_key: str, account_id: str) -> bool:
@@ -1798,6 +1890,7 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             user_id=composio_user,
             toolkit_slug=COMPOSIO_APPS[app_id].toolkit_slug,
         )
+        check_granted_scope(app_id, account)
         provider_user_id = fetch_provider_user_id(
             config,
             account_id=account_id,
@@ -1811,12 +1904,18 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             account_id=account_id,
             composio_user=composio_user,
             provider_user_id=provider_user_id,
+            email=account_email(account),
+            sibling_emails=_sibling_emails(
+                db, config, flow=match.flow, provider_user_id=provider_user_id
+            ),
         )
     except ComposioError as exc:
         _log_rejection(exc.reason, app_id, actor_flow=actor_flow)
         delete_account(config.api_key, account_id)
         if exc.reason == "identity_host_invalid":
             response = _identity_host_invalid_page(app_id)
+        elif exc.reason == "scope_missing":
+            response = _scope_missing_page(app_id)
         elif exc.rejected:
             response = _reject("composio_rejected", actor_flow).response
         else:
@@ -1879,6 +1978,153 @@ def _ordinary_catalog_app(db: Session, app_id: str) -> dict[str, Any] | None:
     return app_info
 
 
+def _sibling_emails(
+    db: Session, config: ComposioConfig, *, flow: _Flow, provider_user_id: str
+) -> dict[str, str]:
+    """Addresses for the actor's other accounts of the app that have none.
+
+    Read only when this connect will add a second or later account of a
+    ``multi_account`` app (no account with the same identity, below the
+    limit), so the account list can show every account's address; grants
+    stored before addresses were read have none. Keyed by connected account
+    id. Best effort and done before ``_store_grant`` takes any lock: the
+    Composio lookups run with no transaction open, an unreadable account is
+    skipped, and ``_store_grant`` applies an address only to a row that
+    still names that account and still has none.
+    """
+    from .models.user_oauth import UserOAuth
+    from .services.user_oauth import scoped_user_oauth_query
+
+    if not flow.actor_flow or not is_multi_account_app(flow.app_id):
+        return {}
+    rows = (
+        scoped_user_oauth_query(
+            db, user_id=flow.user_id, resource_owner_key=flow.owner_key
+        )
+        .filter(
+            UserOAuth.provider == flow.app_id,
+            UserOAuth.token_type == COMPOSIO_TOKEN_TYPE,
+        )
+        .with_entities(
+            UserOAuth.provider_user_id, UserOAuth.access_token, UserOAuth.email
+        )
+        .all()
+    )
+    db.rollback()
+    if (
+        not rows
+        or len(rows) >= MULTI_ACCOUNT_LIMIT
+        or any(row.provider_user_id == provider_user_id for row in rows)
+    ):
+        return {}
+    emails: dict[str, str] = {}
+    for row in rows:
+        sibling_id = _valid_account_id(row.access_token)
+        if row.email is not None or sibling_id is None:
+            continue
+        try:
+            sibling = _get_account(config, sibling_id)
+        except ComposioError:
+            continue
+        email = account_email(sibling) if sibling is not None else None
+        if email is not None:
+            emails[sibling_id] = email
+    return emails
+
+
+def _add_or_refresh_account(
+    db: Session,
+    *,
+    flow: _Flow,
+    account_id: str,
+    composio_user: str,
+    provider_user_id: str,
+    email: str | None,
+    sibling_emails: Mapping[str, str],
+) -> None:
+    """Store an actor grant of a ``multi_account`` app beside its others.
+
+    Runs under ``_store_grant``'s locks and leaves the commit to it. A
+    non-Composio row of the owner for the app (a native grant from before the
+    switch) is replaced, as any Composio connect replaces it, so the owner's
+    rows for the app are all Composio accounts afterwards.
+
+    The account with the same identity (``provider_user_id``) is refreshed in
+    place: its connected account id, Composio user id and, when Composio
+    reports one, address change, while its id, ``created_at``, label and
+    default mark stay. The replaced connected account stays ACTIVE at
+    Composio, so it is deleted once this commits. Otherwise a new row is
+    added, marked default only when it is the owner's first for the app, or
+    the connect is refused with ``account_limit_reached`` when the owner
+    already holds ``MULTI_ACCOUNT_LIMIT``.
+    """
+    from .models.user_oauth import UserOAuth
+    from .services.user_oauth import (
+        delete_scoped_user_oauth_accounts,
+        scoped_user_oauth_query,
+    )
+
+    owner_rows = (
+        scoped_user_oauth_query(
+            db, user_id=flow.user_id, resource_owner_key=flow.owner_key
+        )
+        .filter(UserOAuth.provider == flow.app_id)
+        .order_by(UserOAuth.id)
+        .populate_existing()
+        .all()
+    )
+    native_ids = [
+        int(row.id) for row in owner_rows if row.token_type != COMPOSIO_TOKEN_TYPE
+    ]
+    if native_ids:
+        delete_scoped_user_oauth_accounts(
+            db,
+            user_id=flow.user_id,
+            resource_owner_key=flow.owner_key,
+            providers=[flow.app_id],
+            account_ids=native_ids,
+        )
+    accounts = [row for row in owner_rows if row.token_type == COMPOSIO_TOKEN_TYPE]
+    same = next(
+        (row for row in accounts if row.provider_user_id == provider_user_id), None
+    )
+    if same is not None:
+        refreshed = cast(Any, same)
+        replaced = str(refreshed.access_token or "")
+        refreshed.access_token = account_id
+        refreshed.instance_url = composio_user
+        if email is not None:
+            refreshed.email = email
+        # Flushed first: the deletion skips an account a row still names.
+        db.flush()
+        if replaced:
+            schedule_account_deletions(db, user_id=flow.user_id, account_ids=[replaced])
+        return
+    if len(accounts) >= MULTI_ACCOUNT_LIMIT:
+        db.rollback()
+        raise _Rejected("account_limit_reached", _account_limit_page(flow.app_id), True)
+    for row in accounts:
+        if row.email is None:
+            row.email = sibling_emails.get(str(row.access_token or ""))
+    db.add(
+        UserOAuth(
+            user_id=flow.user_id,
+            provider=flow.app_id,
+            resource_owner_key=flow.owner_key,
+            provider_user_id=provider_user_id,
+            access_token=account_id,
+            token_type=COMPOSIO_TOKEN_TYPE,
+            oauth_provider=None,
+            refresh_token=None,
+            expires_at=None,
+            instance_url=composio_user,
+            scope=None,
+            email=email,
+            is_default=not accounts,
+        )
+    )
+
+
 def _store_grant(
     db: Session,
     *,
@@ -1886,7 +2132,15 @@ def _store_grant(
     account_id: str,
     composio_user: str,
     provider_user_id: str,
+    email: str | None,
+    sibling_emails: Mapping[str, str],
 ) -> Response:
+    """Bind the verified account as the flow owner's grant and commit.
+
+    ``email`` is the account's address (``account_email``), stored when
+    known. ``sibling_emails`` are ``_sibling_emails``' addresses, used only
+    when an actor adds another account of a ``multi_account`` app.
+    """
     from .api.auth import _lock_actor_link, _oauth_success_response
     from .models.user import User
     from .models.user_oauth import UserOAuth
@@ -1915,33 +2169,44 @@ def _store_grant(
         from .api.auth import _ensure_user_mcp_server
 
         _ensure_user_mcp_server(db, flow.user_id, app_info)
-    # Replaces this flow owner's own row for the app, never another owner's;
-    # a replaced Composio account is deleted once this commits.
-    delete_scoped_user_oauth_accounts(
-        db,
-        user_id=flow.user_id,
-        resource_owner_key=flow.owner_key,
-        providers=[flow.app_id],
-    )
-    db.add(
-        UserOAuth(
-            user_id=flow.user_id,
-            provider=flow.app_id,
-            resource_owner_key=flow.owner_key,
+    if flow.actor_flow and is_multi_account_app(flow.app_id):
+        _add_or_refresh_account(
+            db,
+            flow=flow,
+            account_id=account_id,
+            composio_user=composio_user,
             provider_user_id=provider_user_id,
-            access_token=account_id,
-            token_type=COMPOSIO_TOKEN_TYPE,
-            # The grant behind a Composio account was issued to Composio's own
-            # OAuth app, never this deployment's client, so there is no
-            # native issuer to record or revoke with.
-            oauth_provider=None,
-            refresh_token=None,
-            expires_at=None,
-            instance_url=composio_user,
-            scope=None,
-            email=None,
+            email=email,
+            sibling_emails=sibling_emails,
         )
-    )
+    else:
+        # Replaces this flow owner's own row for the app, never another
+        # owner's; a replaced Composio account is deleted once this commits.
+        delete_scoped_user_oauth_accounts(
+            db,
+            user_id=flow.user_id,
+            resource_owner_key=flow.owner_key,
+            providers=[flow.app_id],
+        )
+        db.add(
+            UserOAuth(
+                user_id=flow.user_id,
+                provider=flow.app_id,
+                resource_owner_key=flow.owner_key,
+                provider_user_id=provider_user_id,
+                access_token=account_id,
+                token_type=COMPOSIO_TOKEN_TYPE,
+                # The grant behind a Composio account was issued to Composio's
+                # own OAuth app, never this deployment's client, so there is
+                # no native issuer to record or revoke with.
+                oauth_provider=None,
+                refresh_token=None,
+                expires_at=None,
+                instance_url=composio_user,
+                scope=None,
+                email=email,
+            )
+        )
     db.commit()
     return _oauth_success_response(
         redirect_url=flow.redirect, email=None, provider_label=flow.app_id

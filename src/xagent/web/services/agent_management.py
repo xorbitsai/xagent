@@ -1507,7 +1507,8 @@ class AgentManagementRuntime:
         agent_id: int,
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
-        """Change the name, description, instructions or model slots of an agent.
+        """Change the name, description, instructions, execution mode or model
+        slots of an agent.
 
         Raises :class:`AgentTextTooLongError`, :class:`DuplicateAgentNameError`
         or :class:`ModelSlotsUnusableError` when a change is refused;

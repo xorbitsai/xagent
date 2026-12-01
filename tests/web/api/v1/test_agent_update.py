@@ -1,10 +1,10 @@
 """Integration tests for ``PATCH /v1/agents/{agent_id}``.
 
-The route changes the name, description, instructions and model slots through
-the write the web app uses. Every refusal leaves the agent row, the agent
-cache and the log untouched. A failure inside the write is reported as an
-unknown outcome, a failure reading the response after the write is not, and
-in both the stored change stays.
+The route changes the name, description, instructions, execution mode and
+model slots through the write the web app uses. Every refusal leaves the agent
+row, the agent cache and the log untouched. A failure inside the write is
+reported as an unknown outcome, a failure reading the response after the write
+is not, and in both the stored change stays.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import asyncio
 import contextlib
 import logging
 import threading
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import patch
 
 import pytest
@@ -22,13 +22,19 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.postgres_disposable import disposable_database_factory
+from xagent.config import get_agent_pattern_for_execution_mode
 from xagent.core.tools.adapters.vibe.agent_model_resolution import AGENT_MODEL_KEYS
 from xagent.web import models as _all_models  # noqa: F401  (registers every table)
-from xagent.web.models.agent import Agent
+from xagent.web.models.agent import Agent, ExecutionMode
 from xagent.web.models.agent_version import AgentVersion
 from xagent.web.models.database import Base
+from xagent.web.models.task import ExecutionMode as TaskExecutionMode
 from xagent.web.models.user import User, UserModel
-from xagent.web.schemas.v1 import V1AgentModelSlots, V1AgentUpdateRequest
+from xagent.web.schemas.v1 import (
+    V1AgentExecutionMode,
+    V1AgentModelSlots,
+    V1AgentUpdateRequest,
+)
 from xagent.web.services import agent_management
 from xagent.web.services.agent_host_settings import set_agent_host_settings_writer
 from xagent.web.services.agent_management import AgentManagementRuntime
@@ -64,13 +70,12 @@ from .test_skills import _KEY_KINDS, _error, _headers_for, _key_for
 pytestmark = pytest.mark.usefixtures("_test_db")
 
 TEXT_FIELDS = ("name", "description", "instructions")
-UPDATE_FIELDS = (*TEXT_FIELDS, "models")
+UPDATE_FIELDS = (*TEXT_FIELDS, "execution_mode", "models")
 UPDATE_LOG = "personal key agent update:"
 UNKNOWN_LOG = "personal key agent update outcome unknown:"
 CACHE_CLEAR = "xagent.web.services.agent_store.invalidate_agent_cache"
-# Request fields that are not among the four the route accepts.
+# Request fields that are not among the ones the route accepts.
 UNSUPPORTED_FIELDS = (
-    "execution_mode",
     "knowledge_bases",
     "skills",
     "tool_categories",
@@ -216,6 +221,20 @@ _REFUSALS = [
         _ABSOLUTE,
     ),
     ("null", {"name": None}, 400, "name cannot be null; omit it to keep"),
+    *(
+        (f"execution-mode-{label}", {"execution_mode": value}, 422, "(execution_mode)")
+        for label, value in [
+            ("upper-case", "THINK"),
+            ("leading-space", " think"),
+            ("graph", "graph"),
+            ("react", "react"),
+            ("empty", ""),
+            ("number", 5),
+            ("bool", True),
+            ("object", {"mode": "think"}),
+            ("too-long", "x" * 21),
+        ]
+    ),
     ("models-null", {"models": None}, 400, _NULL_MODELS),
     ("instructions-too-long", {"instructions": "x" * 10_001}, 400, _TOO_LONG),
     ("description-too-long", {"description": "x" * 10_001}, 400, _TOO_LONG),
@@ -378,9 +397,9 @@ _REFUSED_FIELD_BODIES = [{field: 1} for field in UNSUPPORTED_FIELDS]
     _EXTRA_BODIES + _REFUSED_FIELD_BODIES,
     ids=["+".join(body) for body in _EXTRA_BODIES + _REFUSED_FIELD_BODIES],
 )
-def test_only_four_fields_are_accepted(caplog, body):
-    assert len(UNSUPPORTED_FIELDS) == 17
-    # The request model declares exactly the four fields.
+def test_only_the_update_fields_are_accepted(caplog, body):
+    assert len(UNSUPPORTED_FIELDS) == 16
+    # The request model declares exactly the update fields.
     assert set(V1AgentUpdateRequest.model_fields) == set(UPDATE_FIELDS)
     holder = Holder()
     agent_id = _seed(holder.user_id, **_STORED)
@@ -400,6 +419,104 @@ def test_only_four_fields_are_accepted(caplog, body):
 @pytest.mark.parametrize("schema", [V1AgentUpdateRequest, V1AgentModelSlots])
 def test_every_update_field_is_described(schema):
     assert all(field.description for field in schema.model_fields.values())
+
+
+@pytest.mark.parametrize("mode", list(ExecutionMode), ids=lambda m: m.value)
+def test_execution_mode_accepts_each_mode(caplog, mode):
+    holder = Holder()
+    # A stored value that differs from the one sent, so the write is real.
+    stored = "think" if mode.value == "balanced" else "balanced"
+    agent_id = _seed(holder.user_id, execution_mode=stored, **_STORED)
+
+    with caplog.at_level(logging.INFO):
+        resp = _patch(holder, agent_id, {"execution_mode": mode.value})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["execution_mode"] == mode.value
+    read = client.get(f"/v1/agents/{agent_id}", headers=_bearer(holder.key))
+    assert read.json()["execution_mode"] == mode.value
+    assert _row(agent_id)["execution_mode"] == mode.value
+    records = _update_records(caplog)
+    assert len(records) == 1
+    assert records[0].args[3] == "execution_mode"
+
+
+# (id, request body, status, stored mode afterwards)
+_EXECUTION_MODE_STATES = [
+    ("omitted", {}, 200, "balanced"),
+    ("null", {"execution_mode": None}, 400, "balanced"),
+    ("empty", {"execution_mode": ""}, 422, "balanced"),
+    ("same", {"execution_mode": "balanced"}, 200, "balanced"),
+    ("different", {"execution_mode": "think"}, 200, "think"),
+]
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "after"),
+    [row[1:] for row in _EXECUTION_MODE_STATES],
+    ids=[row[0] for row in _EXECUTION_MODE_STATES],
+)
+def test_execution_mode_five_states(body, status, after):
+    holder = Holder()
+    agent_id = _seed(holder.user_id, execution_mode="balanced", **_STORED)
+    before = _row(agent_id)
+
+    resp = _patch(holder, agent_id, body)
+
+    assert resp.status_code == status, resp.text
+    if body.get("execution_mode", "") is None:
+        assert resp.json()["error"] == {
+            "code": "invalid_input",
+            "message": (
+                "execution_mode cannot be null; omit it to keep the stored value."
+            ),
+        }
+    row = _row(agent_id)
+    assert row["execution_mode"] == after
+    if after == "balanced":
+        # Nothing is written, not even the update time.
+        assert row == before
+    else:
+        assert {k: v for k, v in row.items() if k != "updated_at"} == {
+            k: v for k, v in before.items() if k != "updated_at"
+        } | {"execution_mode": after}
+
+
+def test_stored_legacy_mode_is_refused_back_and_can_be_replaced():
+    holder = Holder()
+    agent_id = _seed(holder.user_id, execution_mode="graph", **_STORED)
+    before = _row(agent_id)
+
+    refused = _patch(holder, agent_id, {"execution_mode": "graph"})
+
+    error = _error(refused, 422, "invalid_input")
+    assert "(execution_mode)" in error["message"]
+    assert _row(agent_id) == before
+
+    replaced = _patch(holder, agent_id, {"execution_mode": "balanced"})
+
+    assert replaced.status_code == 200, replaced.text
+    assert _row(agent_id)["execution_mode"] == "balanced"
+
+
+_RUNTIME_PATTERNS = {
+    "flash": "single_call",
+    "balanced": "react",
+    "think": "dag_plan_execute",
+    "auto": "auto",
+}
+
+
+@pytest.mark.parametrize(("mode", "pattern"), list(_RUNTIME_PATTERNS.items()))
+def test_execution_mode_maps_to_its_runtime_pattern(mode, pattern):
+    assert get_agent_pattern_for_execution_mode(mode) == pattern
+
+
+def test_update_execution_modes_are_the_runtime_modes():
+    expected = set(_RUNTIME_PATTERNS)
+    assert set(get_args(V1AgentExecutionMode)) == expected
+    assert {m.value for m in ExecutionMode} == expected
+    assert {m.value for m in TaskExecutionMode} == expected
 
 
 def test_request_slots_are_the_slots_merged():
@@ -558,6 +675,12 @@ _LOG_REQUESTS = [
         "description,instructions,models[general,small_fast,visual,compact],name",
     ),
     ("instructions", {"instructions": "SECRET-BODY"}, "instructions"),
+    ("execution-mode", {"execution_mode": "think"}, "execution_mode"),
+    (
+        "execution-mode-and-name",
+        {"execution_mode": "think", "name": "renamed"},
+        "execution_mode,name",
+    ),
     (
         "all",
         {"name": "n2", "description": "SECRET-D", "instructions": "SECRET-BODY"},
@@ -606,6 +729,7 @@ _KEPT_AS_STORED = [
         {"instructions": "stored i"},
         {"instructions": "  stored i\n"},
     ),
+    ("execution-mode", {"execution_mode": "think"}, {"execution_mode": "think"}),
     *(
         (
             f"cleared-{name}-slot",
@@ -742,12 +866,13 @@ def test_cancelled_update_still_logs(caplog):
         ("name", False),
         ("description", False),
         ("instructions", True),
+        ("execution_mode", True),
         ("models", True),
     ],
 )
 def test_update_workforce_fingerprint_by_field(field, fingerprint_changes):
     holder = Holder()
-    agent_id = _seed(holder.user_id, **_STORED)
+    agent_id = _seed(holder.user_id, execution_mode="balanced", **_STORED)
     ok = _add_model("ok", links=((holder.user_id, True, False),))
 
     def fingerprint() -> dict[str, Any]:
@@ -758,7 +883,12 @@ def test_update_workforce_fingerprint_by_field(field, fingerprint_changes):
             db.close()
 
     before = fingerprint()
-    body = {"models": {"general": ok}} if field == "models" else {field: "changed"}
+    if field == "models":
+        body = {"models": {"general": ok}}
+    elif field == "execution_mode":
+        body = {"execution_mode": "think"}
+    else:
+        body = {field: "changed"}
     assert _patch(holder, agent_id, body).status_code == 200
 
     assert (fingerprint() != before) is fingerprint_changes

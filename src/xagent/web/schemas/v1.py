@@ -297,13 +297,21 @@ _CREATE_MODELS_DESCRIPTION = (
 )
 
 
+V1AgentExecutionMode = Literal["flash", "balanced", "think", "auto"]
+
+
 class V1AgentCreateRequest(BaseModel):
     """Body for ``POST /v1/agents``."""
 
     name: str = Field(..., min_length=1, max_length=200)
     description: Optional[str] = None
     instructions: Optional[str] = None
-    execution_mode: Optional[str] = "balanced"
+    execution_mode: Optional[str] = Field(
+        default="balanced",
+        description=(
+            "Use one of flash, balanced, think or auto. Other values are not supported."
+        ),
+    )
     models: Optional[dict[str, Any]] = Field(
         default=None,
         description=_CREATE_MODELS_DESCRIPTION,
@@ -323,7 +331,12 @@ class V1AgentTemplateCreateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = None
     instructions: Optional[str] = None
-    execution_mode: Optional[str] = None
+    execution_mode: Optional[str] = Field(
+        default=None,
+        description=(
+            "Use one of flash, balanced, think or auto. Other values are not supported."
+        ),
+    )
     models: Optional[dict[str, Any]] = Field(
         default=None,
         description=_CREATE_MODELS_DESCRIPTION,
@@ -355,7 +368,13 @@ class V1AgentResponse(BaseModel):
     name: str
     description: Optional[str] = None
     instructions: Optional[str] = None
-    execution_mode: str
+    execution_mode: str = Field(
+        description=(
+            "An agent saved by other paths can hold another value, which is "
+            "not supported. Send one of flash, balanced, think or auto to "
+            "change it."
+        ),
+    )
     models: Optional[dict[str, Any]] = None
     knowledge_bases: list[str]
     skills: list[str]
@@ -461,7 +480,7 @@ class V1AgentUpdateRequest(BaseModel):
     the previous configuration while its cached agent runtime is alive, which
     depends on the task's state.
 
-    Changing ``instructions`` or ``models`` also rejects, with
+    Changing ``instructions``, ``execution_mode`` or ``models`` also rejects, with
     ``workforce_config_changed``, the next turn of an ongoing workforce
     conversation in which this agent is the manager or an enabled worker. A
     preview conversation in the workforce builder is not checked, and neither
@@ -520,6 +539,18 @@ class V1AgentUpdateRequest(BaseModel):
             "The agent's new instructions. The length rule of `description` "
             "applies, measured against the stored instructions, and so does "
             "the 1000000-character bound."
+        ),
+    )
+    execution_mode: Optional[V1AgentExecutionMode] = Field(
+        default=None,
+        description=(
+            "How a task of this agent works: 'flash' answers in one model "
+            "call, 'balanced' reasons and calls tools step by step, 'think' "
+            "plans the steps first and then runs them, and 'auto' lets the "
+            "model choose. Any other value, a different case included, "
+            "returns 422. A new task uses the new mode at once; a task that "
+            "already runs can keep the previous mode while its cached agent "
+            "runtime is alive."
         ),
     )
     models: Optional[V1AgentModelSlots] = Field(

@@ -212,23 +212,23 @@ def _summarize_tool_params(
     *,
     max_length: int = 120,
 ) -> Optional[str]:
-    """Render short tool arguments as a JSON object, identifiers first."""
+    """Render only identifier-like arguments as a JSON object.
+
+    The resumed round needs these to find the resource again; the credential
+    screens on key names and values are a backstop, not a guarantee.
+    """
     if not isinstance(params, dict):
         return None
     candidates = [
         (str(key), value)
         for key, value in params.items()
-        # Two layers: the key name rules out arguments that name a credential,
-        # and the value screen below catches a secret behind a data-like name.
-        if not is_credential_key(str(key))
+        if _is_identifier_param_name(str(key))
+        and not is_credential_key(str(key))
         and not is_credential_header_name(str(key))
         and _is_param_scalar(value)
         and not _looks_like_secret_value(value)
     ]
-    ordered = sorted(
-        candidates,
-        key=lambda item: (not _is_identifier_param_name(item[0]), len(str(item[1]))),
-    )
+    ordered = sorted(candidates, key=lambda item: len(str(item[1])))
     summary: Dict[str, Any] = {}
     for key, value in ordered:
         candidate = {**summary, key: value}

@@ -276,7 +276,10 @@ def test_summarize_tool_event_drops_secret_shaped_values():
         {
             "tool_name": "web_search",
             "success": True,
-            "tool_params": {"q": "sk-live-not-a-real-key", "path": "/tmp/report.md"},
+            "tool_params": {
+                "query": "sk-live-not-a-real-key",
+                "path": "/tmp/report.md",
+            },
             "result": {"ok": True},
         }
     )
@@ -286,7 +289,33 @@ def test_summarize_tool_event_drops_secret_shaped_values():
     assert "/tmp/report.md" in summary
 
 
-def test_summarize_tool_event_keeps_identifiers_among_short_numbers():
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("auth_header", "Basic dXNlcjpwYXNz"),
+        ("q", "ghp_abcdefghijklmnopqrst"),
+        ("body", '{"secretValue": "x"}'),
+        ("conn", "AccountKey=abc123"),
+        ("pwd", "hunter2"),
+    ],
+)
+def test_summarize_tool_event_skips_non_identifier_params(key, value):
+    summary = summarize_tool_event(
+        {
+            "tool_name": "call_api",
+            "success": True,
+            "tool_params": {key: value, "document_id": "doc-123"},
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert "doc-123" in summary
+    assert f'"{key}"' not in summary
+    assert value not in summary
+
+
+def test_summarize_tool_event_keeps_only_identifier_params():
     tool_params: dict = {"spreadsheet_id": "sheet-abc123"}
     tool_params.update({f"n{index:02d}": index for index in range(12)})
 
@@ -300,7 +329,8 @@ def test_summarize_tool_event_keeps_identifiers_among_short_numbers():
     )
 
     assert summary is not None
-    assert "sheet-abc123" in summary
+    assert summary.endswith('(tool_params: {"spreadsheet_id": "sheet-abc123"})')
+    assert "n00" not in summary
 
 
 def test_summarize_tool_event_truncates_params_to_a_complete_json_object():

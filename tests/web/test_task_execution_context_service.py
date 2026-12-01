@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -229,6 +230,100 @@ def test_summarize_tool_event_drops_sensitive_tool_params():
         assert secret not in summary
 
 
+def test_summarize_tool_event_ignores_non_dict_tool_params():
+    for params in (
+        [{"api_key": "sk-live-not-a-real-key"}],
+        '{"api_key": "sk-live-not-a-real-key"}',
+    ):
+        summary = summarize_tool_event(
+            {
+                "tool_name": "call_api",
+                "success": True,
+                "tool_params": params,
+                "result": {"ok": True},
+            }
+        )
+
+        assert summary == '- Tool call_api previously returned: {"ok": true}'
+
+
+def test_summarize_tool_event_drops_credential_header_params():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "call_api",
+            "success": True,
+            "tool_params": {
+                "cookie": "sid=secret-session",
+                "Set-Cookie": "sid=secret-session",
+                "proxy_authorization": "Basic dXNlcjpwYXNz",
+                "authorization_id": "auth-123",
+                "spreadsheet_id": "sheet-abc123",
+            },
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert "authorization_id" in summary
+    assert "auth-123" in summary
+    assert "sheet-abc123" in summary
+    for secret in ("cookie", "sid=", "Basic", "dXNlcjpwYXNz"):
+        assert secret not in summary
+
+
+def test_summarize_tool_event_drops_secret_shaped_values():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "web_search",
+            "success": True,
+            "tool_params": {"q": "sk-live-not-a-real-key", "path": "/tmp/report.md"},
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert "sk-live-not-a-real-key" not in summary
+    assert "/tmp/report.md" in summary
+
+
+def test_summarize_tool_event_keeps_identifiers_among_short_numbers():
+    tool_params: dict = {"spreadsheet_id": "sheet-abc123"}
+    tool_params.update({f"n{index:02d}": index for index in range(12)})
+
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_spreadsheet",
+            "success": True,
+            "tool_params": tool_params,
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    assert "sheet-abc123" in summary
+
+
+def test_summarize_tool_event_truncates_params_to_a_complete_json_object():
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_spreadsheet",
+            "success": True,
+            "tool_params": {
+                "spreadsheet_id": "sheet-abc123",
+                "a": "x" * 100,
+                "b": "y" * 100,
+                "c": "z" * 100,
+            },
+            "result": {"ok": True},
+        }
+    )
+
+    assert summary is not None
+    raw_params = summary.rsplit("(tool_params: ", 1)[1][:-1]
+    assert len(raw_params) <= 120
+    assert json.loads(raw_params) == {"spreadsheet_id": "sheet-abc123"}
+
+
 def test_summarize_tool_event_without_params_keeps_result_only_format():
     summary = summarize_tool_event(
         {
@@ -240,6 +335,8 @@ def test_summarize_tool_event_without_params_keeps_result_only_format():
 
     assert summary == '- Tool web_search previously returned: {"query": "example"}'
 
+
+def test_summarize_execution_failure_event_excludes_raw_diagnostics():
     summary = summarize_execution_failure_event(
         {
             "status": "failed",

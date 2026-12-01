@@ -10,9 +10,11 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from ...core.file_ref import build_file_id_ref
-from ...core.utils.security import is_credential_key
+from ...core.utils.security import is_credential_header_name, is_credential_key
 from ...skills.utils import create_skill_manager
 from ..models.task import TraceEvent
+from ..schemas.agent import PROMPT_CONTEXT_PRIMITIVES
+from .client_error_messages import mask_provider_secrets
 from .trace_event_types import (
     GENERAL_ERROR_EVENT_TYPES,
     STEP_GENERAL_ERROR_EVENT_TYPE,
@@ -210,27 +212,46 @@ def _summarize_tool_params(
     *,
     max_length: int = 120,
 ) -> Optional[str]:
-    """Summarize tool arguments, letting short scalars outbid long payloads."""
-    if not params:
+    """Render short tool arguments as a JSON object, identifiers first."""
+    if not isinstance(params, dict):
         return None
-    if isinstance(params, dict):
-        scalars = {
-            str(key): value
-            for key, value in params.items()
-            # The credential-key rule covers values, not header names such as
-            # authorization, which it only recognises in "name: value" text.
-            if not is_credential_key(str(key))
-            and "authorization" not in str(key).lower()
-            and _is_param_scalar(value)
-        }
-        if not scalars:
-            return None
-        params = dict(sorted(scalars.items(), key=lambda item: len(str(item[1]))))
-    return _summarize_generic_result(params, max_length=max_length)
+    candidates = [
+        (str(key), value)
+        for key, value in params.items()
+        # Two layers: the key name rules out arguments that name a credential,
+        # and the value screen below catches a secret behind a data-like name.
+        if not is_credential_key(str(key))
+        and not is_credential_header_name(str(key))
+        and _is_param_scalar(value)
+        and not _looks_like_secret_value(value)
+    ]
+    ordered = sorted(
+        candidates,
+        key=lambda item: (not _is_identifier_param_name(item[0]), len(str(item[1]))),
+    )
+    summary: Dict[str, Any] = {}
+    for key, value in ordered:
+        candidate = {**summary, key: value}
+        if len(json.dumps(candidate, ensure_ascii=False)) > max_length:
+            break
+        summary = candidate
+    return json.dumps(summary, ensure_ascii=False) if summary else None
 
 
 def _is_param_scalar(value: Any) -> bool:
-    return isinstance(value, (str, int, float, bool)) and str(value).strip() != ""
+    return isinstance(value, PROMPT_CONTEXT_PRIMITIVES) and str(value).strip() != ""
+
+
+def _looks_like_secret_value(value: Any) -> bool:
+    text = str(value)
+    return mask_provider_secrets(text) != text
+
+
+_IDENTIFIER_PARAM_SUFFIXES = ("id", "key", "name", "range", "path", "url", "query")
+
+
+def _is_identifier_param_name(name: str) -> bool:
+    return name.strip().lower().endswith(_IDENTIFIER_PARAM_SUFFIXES)
 
 
 def load_latest_execution_failure_summary(

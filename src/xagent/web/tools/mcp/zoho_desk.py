@@ -439,6 +439,73 @@ def _record(path: str, field: str, params: dict[str, Any] | None = None) -> str:
     return success_with_capped_dict(field, body)
 
 
+def _success_with_body(field: str, record: dict[str, Any]) -> str:
+    """One message record (a thread or comment) that keeps its text when it
+    does not fit the output limit.
+
+    The generic dict trimming keeps a prefix of keys in response order, which
+    can drop both body fields and keep only metadata. Here the body comes
+    first: the HTML ``content`` is left out when ``plainText`` is there, the
+    other fields are dropped largest first (``id`` is always kept), and the
+    text is cut to what still fits, with ``truncated`` and a message saying
+    what was left out.
+    """
+    max_output_length = get_tool_max_output_length()
+    full = _success(**{field: record})
+    if len(full) <= max_output_length:
+        return full
+
+    source = next(
+        (key for key in ("plainText", "content") if isinstance(record.get(key), str)),
+        None,
+    )
+    if source is None:
+        return success_with_capped_dict(field, record)
+    text: str = record[source]
+    meta = {k: v for k, v in record.items() if k not in ("plainText", "content")}
+    left_out = ["content"] if source == "plainText" and "content" in record else []
+
+    def _build(kept_meta: dict[str, Any], body: str) -> str:
+        omitted = left_out + sorted(set(meta) - set(kept_meta))
+        note = f"{source} was cut to fit the output size limit"
+        if omitted:
+            note += f"; left out: {', '.join(omitted)}"
+        return _success(
+            **{field: {**kept_meta, source: body}},
+            truncated=True,
+            message=note + ".",
+        )
+
+    kept = dict(meta)
+    droppable = sorted(
+        (k for k in kept if k != "id"),
+        key=lambda k: len(json.dumps(kept[k], ensure_ascii=False, default=str)),
+        reverse=True,
+    )
+    while len(_build(kept, "")) > max_output_length and droppable:
+        kept.pop(droppable.pop(0))
+    if len(_build(kept, "")) > max_output_length:
+        # Not even the id and an empty body fit (a tiny configured limit).
+        return success_with_capped_dict(field, record)
+
+    # The longest prefix of the text that still fits.
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(_build(kept, text[:middle])) <= max_output_length:
+            low = middle
+        else:
+            high = middle - 1
+    return _build(kept, text[:low])
+
+
+def _message_record(path: str, field: str) -> str:
+    body = _request("GET", path, {"include": "plainText"})
+    if not body:
+        raise RuntimeError(f"Zoho Desk returned no {field} for {path}")
+    return _success_with_body(field, body)
+
+
 def _require_a_filter(filters: dict[str, Any], names: str) -> None:
     if all(value is None or value == "" for value in filters.values()):
         raise ValueError(f"Give at least one of: {names}")
@@ -661,15 +728,16 @@ def zoho_desk_list_ticket_threads(
 
 @mcp.tool(annotations=READ_ONLY)
 def zoho_desk_get_ticket_thread(ticket_id: str, thread_id: str) -> str:
-    """Fetch one message (thread) on a Zoho Desk ticket in full, including
-    its body as HTML (content) and as plain text (plainText)."""
+    """Fetch one message (thread) on a Zoho Desk ticket, including its body
+    as HTML (content) and as plain text (plainText). If it is too long for
+    the output limit, the HTML is left out and the plain text is cut;
+    truncated and message say so."""
     return _run(
         "zoho_desk_get_ticket_thread",
-        lambda: _record(
+        lambda: _message_record(
             f"/tickets/{url_path_id(ticket_id, 'ticket_id')}"
             f"/threads/{url_path_id(thread_id, 'thread_id')}",
             "thread",
-            {"include": "plainText"},
         ),
     )
 
@@ -705,15 +773,15 @@ def zoho_desk_list_ticket_comments(
 @mcp.tool(annotations=READ_ONLY)
 def zoho_desk_get_ticket_comment(ticket_id: str, comment_id: str) -> str:
     """Fetch one comment on a Zoho Desk ticket, including its body as HTML
-    (content) and as plain text (plainText). A body too long for the output
-    limit is shortened."""
+    (content) and as plain text (plainText). If it is too long for the
+    output limit, the HTML is left out and the plain text is cut; truncated
+    and message say so."""
     return _run(
         "zoho_desk_get_ticket_comment",
-        lambda: _record(
+        lambda: _message_record(
             f"/tickets/{url_path_id(ticket_id, 'ticket_id')}"
             f"/comments/{url_path_id(comment_id, 'comment_id')}",
             "comment",
-            {"include": "plainText"},
         ),
     )
 

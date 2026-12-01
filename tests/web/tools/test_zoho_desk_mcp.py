@@ -889,20 +889,24 @@ def test_get_ticket_comment_reads_one_comment_in_full(
 def test_comment_too_long_for_a_page_is_recoverable_by_its_get_tool(
     monkeypatch: pytest.MonkeyPatch, configured_env: None
 ):
-    """A legal comment bigger than the default cap is left out of the page
-    with its id and a pointer to a tool that exists; that tool returns a
-    bounded version of it."""
-    huge = {"id": "m1", "content": "x" * 60000, "plainText": "y" * 60000}
+    """A comment of the documented maximum (32,000 characters), returned as
+    both HTML and plain text, is left out of the page with its id and a
+    pointer to a tool that exists; that tool returns its text."""
+    # Pinned: an ambient XAGENT_TOOL_MAX_OUTPUT_LENGTH must not decide
+    # whether the page is trimmed.
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 51200)
+    text = "word " * 6400  # 32,000 characters
+    huge = {"id": "m1", "content": f"<p>{text}</p>", "plainText": text}
     _install(monkeypatch, _ok({"data": [huge]}), _ok(huge))
-    page = zoho_desk.zoho_desk_list_ticket_comments("9", limit=1)
-    payload = _payload(page)
+    payload = _payload(zoho_desk.zoho_desk_list_ticket_comments("9", limit=1))
     assert payload["comments"] == []
     assert payload["omitted_ids"] == ["m1"]
     assert "zoho_desk_get_ticket_comment" in payload["message"]
 
-    single = zoho_desk.zoho_desk_get_ticket_comment("9", "m1")
-    assert len(single) <= zoho_desk.get_tool_max_output_length()
-    assert _payload(single)["status"] == "success"
+    single = _payload(zoho_desk.zoho_desk_get_ticket_comment("9", "m1"))
+    assert single["comment"]["plainText"] == text
+    assert "content" not in single["comment"]
+    assert single["truncated"] is True
 
 
 @pytest.mark.parametrize(
@@ -944,3 +948,80 @@ def test_page_under_a_tiny_output_cap_is_still_valid_json_within_it(
     payload = _payload(raw)
     assert payload["status"] == "success"
     assert payload["truncated"] is True
+
+
+_GETTERS = [
+    (lambda: zoho_desk.zoho_desk_get_ticket_comment("9", "m1"), "comment"),
+    (lambda: zoho_desk.zoho_desk_get_ticket_thread("9", "m1"), "thread"),
+]
+
+
+def _body_last(text: str, **extra: Any) -> dict[str, Any]:
+    """Metadata first, both body fields last: the order in which a prefix of
+    keys would keep only metadata."""
+    return {
+        "id": "m1",
+        "commentedTime": "2026-12-01T00:00:00.000Z",
+        "isPublic": False,
+        **extra,
+        "content": f"<div>{text}</div>",
+        "plainText": text,
+    }
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_keeps_the_text_whatever_the_field_order(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 51200)
+    text = "x" * 32000
+    _install(monkeypatch, _ok(_body_last(text)))
+    raw = call()
+    payload = _payload(raw)
+    assert len(raw) <= 51200
+    assert payload[field]["plainText"] == text
+    assert payload[field]["id"] == "m1"
+    assert payload[field]["isPublic"] is False
+    assert "content" in payload["message"]
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_cuts_the_text_to_fit_and_drops_big_metadata_first(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 2000)
+    text = "The customer asked for a refund. " * 500
+    _install(monkeypatch, _ok(_body_last(text, attachments=[{"name": "a" * 5000}])))
+    raw = call()
+    payload = _payload(raw)
+    assert len(raw) <= 2000
+    assert payload["truncated"] is True
+    record = payload[field]
+    assert record["id"] == "m1"
+    assert "attachments" not in record
+    assert text.startswith(record["plainText"])
+    assert len(record["plainText"]) > 1000
+    assert "attachments" in payload["message"]
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_without_plain_text_cuts_the_html(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 1000)
+    html = "<p>" + "y" * 5000 + "</p>"
+    _install(monkeypatch, _ok({"id": "m1", "content": html}))
+    payload = _payload(call())
+    assert html.startswith(payload[field]["content"])
+    assert payload["truncated"] is True
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_that_fits_is_returned_whole(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    record = {"id": "m1", "content": "<p>hi</p>", "plainText": "hi"}
+    _install(monkeypatch, _ok(record))
+    payload = _payload(call())
+    assert payload[field] == record
+    assert "truncated" not in payload

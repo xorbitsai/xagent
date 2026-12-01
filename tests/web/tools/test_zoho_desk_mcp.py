@@ -756,18 +756,36 @@ def test_add_comment_is_internal_by_default(
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("call", "message"),
     [
-        lambda: zoho_desk.zoho_desk_add_comment("9", content="x", content_type="md"),
-        lambda: zoho_desk.zoho_desk_add_comment("9", content=" "),
-        lambda: zoho_desk.zoho_desk_send_reply(
-            "9", content="x", to="", from_email_address="s@b.c"
+        (
+            lambda: zoho_desk.zoho_desk_add_comment(
+                "9", content="x", content_type="md"
+            ),
+            "content_type must be one of",
+        ),
+        (
+            lambda: zoho_desk.zoho_desk_add_comment("9", content=" "),
+            "content cannot be empty",
+        ),
+        (
+            lambda: zoho_desk.zoho_desk_send_reply(
+                "9", content="x", to="", from_email_address="s@b.c"
+            ),
+            "to cannot be empty",
         ),
     ],
 )
-def test_bad_write_input_is_refused_before_any_request(configured_env: None, call):
+def test_bad_write_input_is_refused_before_any_request(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, message: str
+):
+    # No responses queued: a request attempt is recorded, then fails.
+    recorder = _Recorder()
+    monkeypatch.setattr(zoho_desk._session, "request", recorder)
     payload = _payload(call())
+    assert recorder.calls == []
     assert payload["status"] == "error"
+    assert message in payload["message"]
 
 
 def test_search_does_not_offer_a_page_past_its_reach(

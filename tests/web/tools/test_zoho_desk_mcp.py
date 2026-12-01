@@ -394,6 +394,7 @@ READ_TOOLS = {
     "zoho_desk_list_ticket_threads",
     "zoho_desk_get_ticket_thread",
     "zoho_desk_list_ticket_comments",
+    "zoho_desk_get_ticket_comment",
     "zoho_desk_get_contact",
     "zoho_desk_search_contacts",
 }
@@ -855,3 +856,59 @@ def test_check_before_retry_survives_a_long_diagnostic(
     assert payload["message"].startswith("The ticket may have been created")
     assert "zoho_desk_search_tickets before creating it again" in payload["message"]
     assert len(payload["message"]) < 1100
+
+
+def test_get_ticket_comment_reads_one_comment_in_full(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    recorder = _install(monkeypatch, _ok({"id": "m1", "content": "<p>hi</p>"}))
+    payload = _payload(zoho_desk.zoho_desk_get_ticket_comment("9", "m1"))
+    assert recorder.call["url"].endswith("/api/v1/tickets/9/comments/m1")
+    assert recorder.call["params"] == {"include": "plainText"}
+    assert payload["comment"]["id"] == "m1"
+
+
+def test_comment_too_long_for_a_page_is_recoverable_by_its_get_tool(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    """A legal comment bigger than the default cap is left out of the page
+    with its id and a pointer to a tool that exists; that tool returns a
+    bounded version of it."""
+    huge = {"id": "m1", "content": "x" * 60000, "plainText": "y" * 60000}
+    _install(monkeypatch, _ok({"data": [huge]}), _ok(huge))
+    page = zoho_desk.zoho_desk_list_ticket_comments("9", limit=1)
+    payload = _payload(page)
+    assert payload["comments"] == []
+    assert payload["omitted_ids"] == ["m1"]
+    assert "zoho_desk_get_ticket_comment" in payload["message"]
+
+    single = zoho_desk.zoho_desk_get_ticket_comment("9", "m1")
+    assert len(single) <= zoho_desk.get_tool_max_output_length()
+    assert _payload(single)["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("call", "get_tool"),
+    [
+        (lambda: zoho_desk.zoho_desk_list_tickets(limit=8), "zoho_desk_get_ticket"),
+        (
+            lambda: zoho_desk.zoho_desk_list_ticket_threads("9", limit=8),
+            "zoho_desk_get_ticket_thread",
+        ),
+        (lambda: zoho_desk.zoho_desk_list_departments(limit=8), None),
+    ],
+)
+def test_trimmed_page_points_only_at_a_get_tool_that_exists(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, get_tool
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 600)
+    _install(
+        monkeypatch,
+        _ok({"data": [{"id": str(n), "x": "x" * 150} for n in range(8)]}),
+    )
+    message = _payload(call())["message"]
+    if get_tool:
+        assert get_tool in message
+    else:
+        assert "fetch each" not in message
+        assert "smaller limit" in message

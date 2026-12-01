@@ -325,13 +325,15 @@ def _ids_of(items: list[Any]) -> list[Any]:
     return [item.get("id") for item in items if isinstance(item, dict)]
 
 
-def _success_with_capped_list(field: str, payload: dict[str, Any]) -> str:
+def _success_with_capped_list(
+    field: str, payload: dict[str, Any], get_tool: str | None = None
+) -> str:
     """A success payload, halving ``payload[field]`` until it fits the output
     limit.
 
     Halved entries belong to the page already fetched, so they are not on the
     next page. Their ids are returned, so a caller can still fetch each one
-    with the matching get tool.
+    with ``get_tool``, which bounds a single record on its own.
     """
     max_output_length = get_tool_max_output_length()
     items = payload[field]
@@ -346,8 +348,12 @@ def _success_with_capped_list(field: str, payload: dict[str, Any]) -> str:
             message=(
                 f"Returned {len(kept)} of {len(items)} {field}; the rest did "
                 "not fit the output size limit and are not on the next page. "
-                "Their ids are in omitted_ids: fetch each with the get tool, "
-                "or re-run with a smaller limit."
+                "Their ids are in omitted_ids: "
+                + (
+                    f"fetch each with {get_tool}, or re-run with a smaller limit."
+                    if get_tool
+                    else "re-run with a smaller limit."
+                )
             ),
         )
 
@@ -374,6 +380,7 @@ def _page(
     from_index: int,
     params: dict[str, Any],
     max_from: int | None = None,
+    get_tool: str | None = None,
 ) -> str:
     """One page of a Desk list or search endpoint.
 
@@ -411,7 +418,7 @@ def _page(
             f"Search reaches only the first {max_from + 1} matches; narrow the "
             "filters to see the rest."
         )
-    return _success_with_capped_list(field, payload)
+    return _success_with_capped_list(field, payload, get_tool)
 
 
 def _record(path: str, field: str, params: dict[str, Any] | None = None) -> str:
@@ -521,6 +528,7 @@ def zoho_desk_list_tickets(
             limit=limit,
             max_limit=100,
             from_index=from_index,
+            get_tool="zoho_desk_get_ticket",
             params={
                 "departmentIds": department_id,
                 "status": status,
@@ -590,6 +598,7 @@ def zoho_desk_search_tickets(
             limit=limit,
             max_limit=100,
             from_index=from_index,
+            get_tool="zoho_desk_get_ticket",
             params={**filters, "sortBy": _sort(sort_by, _TICKET_SEARCH_SORTS)},
             max_from=SEARCH_MAX_FROM,
         )
@@ -633,6 +642,7 @@ def zoho_desk_list_ticket_threads(
             limit=limit,
             max_limit=200,
             from_index=from_index,
+            get_tool="zoho_desk_get_ticket_thread",
             params={},
         ),
     )
@@ -659,7 +669,9 @@ def zoho_desk_list_ticket_comments(
 ) -> str:
     """
     List the comments on a Zoho Desk ticket. Comments are notes added by
-    agents; isPublic says whether the customer can see one.
+    agents; isPublic says whether the customer can see one. A comment too
+    long for the page is left out and its id returned; read it with
+    zoho_desk_get_ticket_comment.
 
     limit: entries per page, 1-100 (default 20).
     from_index: where the page starts, 0 for the first page; pass back the
@@ -673,7 +685,24 @@ def zoho_desk_list_ticket_comments(
             limit=limit,
             max_limit=100,
             from_index=from_index,
+            get_tool="zoho_desk_get_ticket_comment",
             params={"include": "plainText"},
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def zoho_desk_get_ticket_comment(ticket_id: str, comment_id: str) -> str:
+    """Fetch one comment on a Zoho Desk ticket, including its body as HTML
+    (content) and as plain text (plainText). A body too long for the output
+    limit is shortened."""
+    return _run(
+        "zoho_desk_get_ticket_comment",
+        lambda: _record(
+            f"/tickets/{url_path_id(ticket_id, 'ticket_id')}"
+            f"/comments/{url_path_id(comment_id, 'comment_id')}",
+            "comment",
+            {"include": "plainText"},
         ),
     )
 
@@ -727,6 +756,7 @@ def zoho_desk_search_contacts(
             limit=limit,
             max_limit=100,
             from_index=from_index,
+            get_tool="zoho_desk_get_contact",
             params=filters,
             max_from=SEARCH_MAX_FROM,
         )

@@ -72,6 +72,10 @@ from .db_runtime import (
 )
 from .mcp_server_management import HolderConnectorNames, holder_connector_names
 from .skill_management import SkillManagementRuntime, is_valid_personal_skill_name
+from .triggers import (
+    collect_github_trigger_teardowns,
+    unregister_deleted_trigger_bindings,
+)
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -750,6 +754,9 @@ class AgentManagementService:
         logo_url = cast("str | None", agent.logo_url)
         agent_owner_user_id = int(agent.user_id)
         agent_team_id = cast("int | None", agent.team_id)
+        # The agent's triggers cascade away with it; snapshot the ones that own
+        # external resources first so their teardown can run after the commit.
+        trigger_teardowns = collect_github_trigger_teardowns(self.db, agent_id=agent_id)
         try:
             self.store.stage_delete_agent(agent)
             self.db.commit()
@@ -762,6 +769,16 @@ class AgentManagementService:
         except Exception:
             self.db.rollback()
             raise
+
+        if trigger_teardowns:
+            try:
+                unregister_deleted_trigger_bindings(trigger_teardowns)
+            except Exception:
+                # The delete is committed; teardown failures must not fail it.
+                logger.exception(
+                    "Failed to tear down trigger bindings of deleted agent %s",
+                    agent_id,
+                )
 
         try:
             invalidate_agent_cache(

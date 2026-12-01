@@ -255,6 +255,8 @@ def _default_trigger_name(trigger_type: str) -> str:
         return "Scheduled trigger"
     if trigger_type == TriggerType.GMAIL.value:
         return "Gmail trigger"
+    if trigger_type == TriggerType.GITHUB.value:
+        return "GitHub trigger"
     return "Agent trigger"
 
 
@@ -734,7 +736,53 @@ def _validate_config(
             user_id=user_id,
             oauth_account_id=getattr(typed, "oauth_account_id", None),
         )
+    if trigger_type == TriggerType.GITHUB.value:
+        _resolve_github_account_id(
+            db, user_id=user_id, oauth_account_id=typed.oauth_account_id
+        )
+        if existing_config is not None:
+            _keep_github_binding_identity(typed, existing_config)
+        # The repository binding; the provider appends "#<hook id>" once the
+        # hook exists.
+        return str(typed.repository).lower()
     return None
+
+
+def _resolve_github_account_id(
+    db: Session, *, user_id: int, oauth_account_id: int
+) -> None:
+    """Require the selected account to be one of the owner's GitHub grants."""
+    account = get_scoped_user_oauth_account(
+        db,
+        user_id=int(user_id),
+        account_id=int(oauth_account_id),
+        resource_owner_key=None,
+    )
+    if account is None or account.provider != "github":
+        raise TriggerServiceError("GitHub account not found")
+
+
+def _keep_github_binding_identity(typed: Any, existing_config: dict[str, Any]) -> None:
+    """Pin a GitHub trigger's repository and account for its whole lifetime.
+
+    The webhook lives on one repository and was created with one account, and
+    every teardown path depends on both staying put; changing either means
+    creating a new trigger.
+    """
+    try:
+        existing = parse_trigger_config(TriggerType.GITHUB.value, existing_config)
+    except ValidationError:
+        return  # unreadable legacy config: nothing to pin against
+    if str(typed.repository).lower() != str(existing.repository).lower():
+        raise TriggerServiceError(
+            "A GitHub trigger's repository cannot be changed; "
+            "create a new trigger for the other repository"
+        )
+    if int(typed.oauth_account_id) != int(existing.oauth_account_id):
+        raise TriggerServiceError(
+            "A GitHub trigger's connected account cannot be changed; "
+            "create a new trigger to use another account"
+        )
 
 
 def _trigger_connector_runtime_payload(config: dict[str, Any] | None) -> Any:
@@ -794,7 +842,20 @@ def _register_trigger_with_provider(db: Session, trigger: AgentTrigger) -> None:
     provider = maybe_get_trigger_provider(str(trigger.type))
     if provider is None:
         return
+    trigger_id = int(trigger.id)
+    callback_id = str(trigger.callback_id) if trigger.callback_id else None
     _run_provider_coro(provider.register(db, trigger, trigger.config))
+    if callback_id is not None:
+        # The row may have been deleted during provisioning, and SQLite can
+        # hand its integer id to another trigger. Never refresh or return the
+        # row that now answers to this id.
+        current = (
+            db.query(AgentTrigger.callback_id)
+            .filter(AgentTrigger.id == trigger_id)
+            .scalar()
+        )
+        if current != callback_id:
+            raise TriggerNotFoundError("Trigger not found")
     db.refresh(trigger)
 
 
@@ -813,6 +874,29 @@ def _unregister_trigger_binding(
     _run_provider_coro(
         provider.unregister(db, trigger, config, resource_id=resource_id)
     )
+
+
+def collect_github_trigger_teardowns(
+    db: Session, *, agent_id: int | None = None, workforce_id: int | None = None
+) -> list[tuple[AgentTrigger, str, dict[str, Any], str | None]]:
+    """Snapshot an owner's GitHub triggers before its cascade delete.
+
+    A GitHub trigger's repository and account never change, so the snapshot
+    cannot go stale. Triggers are expunged so the tuples stay readable from
+    the worker threads of :func:`unregister_deleted_trigger_bindings`.
+    """
+    query = db.query(AgentTrigger).filter(AgentTrigger.type == TriggerType.GITHUB.value)
+    if agent_id is not None:
+        query = query.filter(AgentTrigger.agent_id == agent_id)
+    if workforce_id is not None:
+        query = query.filter(AgentTrigger.workforce_id == workforce_id)
+    teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]] = []
+    for trigger in query.all():
+        config = dict(trigger.config or {})
+        resource_id = str(trigger.resource_id) if trigger.resource_id else None
+        db.expunge(trigger)
+        teardowns.append((trigger, str(trigger.type), config, resource_id))
+    return teardowns
 
 
 def unregister_deleted_trigger_bindings(
@@ -1040,6 +1124,13 @@ def _create_trigger(
         callback_id = _new_callback_id()
         plain_secret = secret or _new_webhook_secret()
         secret_encrypted = encrypt_value(plain_secret)
+    elif resolved_type == TriggerType.GITHUB.value:
+        # The secret is installed into the GitHub hook by the provider and is
+        # never shown to the caller.
+        if secret:
+            raise TriggerServiceError("github triggers manage their own secret")
+        callback_id = _new_callback_id()
+        secret_encrypted = encrypt_value(_new_webhook_secret())
 
     next_run_at = None
     if resolved_type == TriggerType.SCHEDULED.value and enabled:
@@ -1134,12 +1225,26 @@ def _apply_trigger_updates(
             existing_config=old_config,
         )
         setattr(trigger, "config", config)
+        if (
+            str(trigger.type) == TriggerType.GITHUB.value
+            and old_resource_id
+            and old_resource_id.partition("#")[0] == resource_id
+        ):
+            # Same repository: keep the recorded hook binding so the provider
+            # updates the existing hook instead of orphaning it.
+            resource_id = old_resource_id
         setattr(trigger, "resource_id", resource_id)
     if trigger.provider is None:
         setattr(trigger, "provider", str(trigger.type))
     if str(trigger.type) == TriggerType.WEBHOOK.value and trigger.callback_id is None:
         setattr(trigger, "callback_id", _new_callback_id())
-    if "secret" in updates and updates["secret"]:
+    if str(trigger.type) == TriggerType.GITHUB.value:
+        if updates.get("secret"):
+            raise TriggerServiceError("github triggers manage their own secret")
+        if updates.get("rotate_secret"):
+            # Re-registration below pushes the new secret to the GitHub hook.
+            setattr(trigger, "secret_encrypted", encrypt_value(_new_webhook_secret()))
+    elif "secret" in updates and updates["secret"]:
         plain_secret = str(updates["secret"])
         setattr(trigger, "secret_encrypted", encrypt_value(plain_secret))
     elif updates.get("rotate_secret"):

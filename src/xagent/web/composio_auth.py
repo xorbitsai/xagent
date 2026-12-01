@@ -1952,11 +1952,15 @@ def _replace_same_account(
     from .services.user_oauth import (
         delete_scoped_user_oauth_account,
         get_effective_default_user_oauth_account_id,
+        lock_user_oauth_writers,
         scoped_user_oauth_query,
     )
 
     owner_key = flow.owner_key
     assert owner_key is not None
+    # Everything below reads, then writes, the owner's Gmail rows and default;
+    # two callbacks for the same owner must not both decide on the same rows.
+    lock_user_oauth_writers(db, flow.user_id)
     rows = (
         scoped_user_oauth_query(db, user_id=flow.user_id, resource_owner_key=owner_key)
         .filter(UserOAuth.provider == flow.app_id)

@@ -276,17 +276,30 @@ def get_effective_default_user_oauth_account_id(
     return int(newest[0]) if newest is not None else None
 
 
-def _lock_owner_user(db: Session, user_id: int) -> bool:
-    """Serialize writers of one user's credentials.
+def lock_user_oauth_writers(db: Session, user_id: int) -> bool:
+    """Serialize writers of one user's credentials; False when the user is gone.
 
-    The connect callback locks the actor's link and then this same ``User``
-    row before it writes, so a caller that locks only this row waits for a
-    callback (and the reverse) without a lock cycle. Callers must not hold a
-    lock on any ``user_oauth`` row when they call in, or the order breaks.
-    On SQLite ``FOR UPDATE`` is a no-op. Returns False when the user is gone.
+    PostgreSQL locks the ``User`` row ``FOR UPDATE``. SQLite ignores that
+    clause, and pysqlite's default transaction handling does not even begin a
+    transaction for a read, so a no-op write on the row takes the database's
+    write lock instead (as ``api/auth.py`` does for preferences). Either way
+    the lock is held until the transaction ends, so the caller's reads after
+    this see every earlier writer's commit.
+
+    The connect callback locks the actor's link, then this row, before it
+    writes; a caller that locks only this row waits for a callback (and the
+    reverse) without a lock cycle. Call it before reading anything the write
+    depends on, and before locking any ``user_oauth`` row.
     """
+    from sqlalchemy import text
+
     from ..models.user import User
 
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(
+            text("UPDATE users SET id = id WHERE id = :user_id"), {"user_id": user_id}
+        )
+        return db.query(User.id).filter(User.id == user_id).first() is not None
     return (
         db.query(User.id).filter(User.id == user_id).with_for_update().first()
         is not None
@@ -310,7 +323,7 @@ def set_default_user_oauth_account(
     (another call, a connect callback, a disconnect) run one at a time.
     """
     owner_key = _actor_owner_key(resource_owner_key)
-    if not _lock_owner_user(db, user_id):
+    if not lock_user_oauth_writers(db, user_id):
         return False
     owned = (
         scoped_user_oauth_query(db, user_id=user_id, resource_owner_key=owner_key)
@@ -363,7 +376,7 @@ def delete_scoped_user_oauth_account(
     the ``User`` row first, like ``set_default_user_oauth_account``.
     """
     owner_key = _actor_owner_key(resource_owner_key)
-    if not _lock_owner_user(db, user_id):
+    if not lock_user_oauth_writers(db, user_id):
         return 0
     query = scoped_user_oauth_query(
         db, user_id=user_id, resource_owner_key=owner_key

@@ -927,9 +927,6 @@ class AgentService:
                 # exactly what this default, non-team-governed tool config
                 # needs.
 
-                def get_allowed_skills(self) -> list[Any] | None:
-                    return None
-
                 def get_allowed_tools(self) -> list[Any] | None:
                     return None
 

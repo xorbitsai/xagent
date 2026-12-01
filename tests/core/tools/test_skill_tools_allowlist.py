@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -84,10 +84,13 @@ def test_empty_allowlist_blocks_everything(workspace, skills_root):
 )
 def test_not_allowed_looks_exactly_like_missing(workspace, skills_root, call):
     tools = _tools(workspace, skills_root, ["public_skill"])
+    # Control: an unrestricted instance reaches the real missing-skill branch
+    # (the name is absent from every configured root).
+    unrestricted = _tools(workspace, skills_root, None)
     with pytest.raises(FileNotFoundError) as denied:
         call(tools, "private_skill")
     with pytest.raises(FileNotFoundError) as missing:
-        call(tools, "does_not_exist")
+        call(unrestricted, "does_not_exist")
     assert str(denied.value).replace("private_skill", "X") == str(
         missing.value
     ).replace("does_not_exist", "X")
@@ -161,3 +164,25 @@ def test_factory_tools_follow_config_and_service_updates(workspace, skills_root)
     assert asyncio.run(read_doc("private_skill")) == "# private_skill"
     with pytest.raises(FileNotFoundError):
         asyncio.run(read_doc("public_skill"))
+
+
+def test_default_service_config_honors_set_allowed_skills(workspace, skills_root):
+    """The built-in default tool config must return the stored allowlist."""
+    service = AgentService(name="default", id="svc-default", llm=MagicMock())
+    assert service.tool_config.get_allowed_skills() is None
+    with (
+        patch.object(
+            ToolFactory, "create_workspace_async", AsyncMock(return_value=workspace)
+        ),
+        patch(
+            "xagent.core.tools.adapters.vibe.skill_tools._get_all_skill_roots",
+            return_value=[skills_root],
+        ),
+    ):
+        tools = asyncio.run(create_skill_tools_from_config(service.tool_config))
+    read = next(t for t in tools if t.name == "read_skill_doc")
+    assert asyncio.run(read.func("private_skill")) == "# private_skill"  # type: ignore[attr-defined]
+
+    service.set_allowed_skills([])
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(read.func("private_skill"))  # type: ignore[attr-defined]

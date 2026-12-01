@@ -3,6 +3,7 @@ import json
 import logging
 import mimetypes
 import os
+from collections.abc import Callable
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -204,9 +205,66 @@ def _check_composio_batch_budget(
         )
 
 
+# Appended to the description of every tool that takes ``account``.
+_ACCOUNT_DOC = """
+    account: which connected Gmail account to use, by its email address or
+    its label (case-insensitive). Omit it to use the default account. Pass it
+    when the user names an account, and when replying, pass the account the
+    message was received on (the 'account' field of search and read
+    results). If the request could mean more than one account, ask the user
+    which one before calling. An account that isn't connected returns an
+    error listing the connected ones.
+    """
+
+
+def _takes_account(tool: Callable[..., str]) -> Callable[..., str]:
+    """Append the ``account`` argument's guidance to the tool's description."""
+    tool.__doc__ = f"{tool.__doc__}{_ACCOUNT_DOC}"
+    return tool
+
+
+def _on_account(
+    account: str | None, call: Callable[[], str], *, items: str | None = None
+) -> str:
+    """Run one tool call on the connected account it names.
+
+    ``account`` (an address or label, see
+    ``composio_proxy.select_connected_account``) picks the account every
+    request of ``call`` is proxied as; None picks the default. A process
+    launched with one account (no ``COMPOSIO_CONNECTED_ACCOUNTS``: a native
+    grant, or a single-account launch) serves that account whatever is
+    named. An unknown name returns an error listing the accounts.
+
+    When the actor has several accounts, the result names the one used: an
+    ``account`` member (its address) on the result, and on each entry of its
+    ``items`` list (``messages``, ``threads``), so a later reply can be sent
+    from the account a message arrived on. With one account the result is
+    unchanged.
+    """
+    try:
+        selected = composio_proxy.select_connected_account(account)
+    except ValueError as e:
+        return json.dumps({"status": "error", "message": str(e)})
+    with composio_proxy.using_connected_account(selected):
+        result = call()
+    if selected is None or len(composio_proxy.connected_accounts()) < 2:
+        return result
+    tag = selected.email or selected.describe()
+    payload = json.loads(result)
+    payload["account"] = tag
+    if items is not None:
+        for entry in payload.get(items) or []:
+            entry["account"] = tag
+    return json.dumps(payload)
+
+
 @mcp.tool()
+@_takes_account
 def gmail_search_messages(
-    query: str = "", label_ids: list[str] | None = None, max_results: int = 10
+    query: str = "",
+    label_ids: list[str] | None = None,
+    max_results: int = 10,
+    account: str | None = None,
 ) -> str:
     """
     Search and list Gmail messages with optional query and label filters.
@@ -217,6 +275,14 @@ def gmail_search_messages(
     write any other condition into query (for example 'is:unread' or
     'label:<name>').
     """
+    return _on_account(
+        account,
+        lambda: _search_messages(query, label_ids, max_results),
+        items="messages",
+    )
+
+
+def _search_messages(query: str, label_ids: list[str] | None, max_results: int) -> str:
     try:
         composio_grant = composio_proxy.serves_composio_grant()
         if composio_grant:
@@ -308,12 +374,17 @@ def gmail_search_messages(
 
 
 @mcp.tool()
-def gmail_read_threads(thread_ids: list[str]) -> str:
+@_takes_account
+def gmail_read_threads(thread_ids: list[str], account: str | None = None) -> str:
     """
     Read one or more Gmail threads by ID.
     On a Composio-backed grant at most 100 thread ids are read in one call
     (one proxy request per thread); ask for more in smaller calls.
     """
+    return _on_account(account, lambda: _read_threads(thread_ids), items="threads")
+
+
+def _read_threads(thread_ids: list[str]) -> str:
     try:
         if composio_proxy.serves_composio_grant():
             _check_composio_batch_budget(len(thread_ids), "thread_ids")
@@ -494,7 +565,10 @@ def _send_through_proxy(
 
 
 @mcp.tool()
-def gmail_send_messages(messages: list[dict], action: str = "draft") -> str:
+@_takes_account
+def gmail_send_messages(
+    messages: list[dict], action: str = "draft", account: str | None = None
+) -> str:
     """
     Send multiple Gmail messages or save them as drafts. Calling this tool triggers an interactive user confirmation in the UI to choose "Save to drafts" or "Send" before any message is sent.
     messages should be a list of dicts with 'to', 'subject', 'body', and optionally 'cc', 'bcc', 'attachments'.
@@ -523,6 +597,10 @@ def gmail_send_messages(messages: list[dict], action: str = "draft") -> str:
     first is sent. At most 100 messages are sent or drafted in one call on a
     Composio grant.
     """
+    return _on_account(account, lambda: _send_messages(messages, action))
+
+
+def _send_messages(messages: list[dict], action: str) -> str:
     try:
         if not isinstance(messages, list):
             raise ValueError("'messages' must be a list of message dicts")
@@ -554,6 +632,7 @@ def gmail_send_messages(messages: list[dict], action: str = "draft") -> str:
 
 
 @mcp.tool()
+@_takes_account
 def gmail_manage_labels(
     action: str,
     label_id: str | None = None,
@@ -561,12 +640,29 @@ def gmail_manage_labels(
     message_id: str | None = None,
     add_label_ids: list[str] | None = None,
     remove_label_ids: list[str] | None = None,
+    account: str | None = None,
 ) -> str:
     """
     Manage Gmail labels: list, get, create, update, delete labels, or apply/remove labels on messages.
     Use this to organize Gmail by managing labels and applying them to emails.
     action must be one of: 'list', 'get', 'create', 'update', 'delete', 'modify_message'.
     """
+    return _on_account(
+        account,
+        lambda: _manage_labels(
+            action, label_id, name, message_id, add_label_ids, remove_label_ids
+        ),
+    )
+
+
+def _manage_labels(
+    action: str,
+    label_id: str | None,
+    name: str | None,
+    message_id: str | None,
+    add_label_ids: list[str] | None,
+    remove_label_ids: list[str] | None,
+) -> str:
     try:
         service = get_gmail_service()
 

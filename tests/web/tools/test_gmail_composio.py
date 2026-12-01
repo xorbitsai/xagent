@@ -9,6 +9,7 @@ Execute endpoint. Composio is faked here; no request leaves the process.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import time
@@ -1212,3 +1213,185 @@ async def test_a_partly_failed_batch_records_only_the_accepted_requests(
     assert len(payload["errors"]) == 2
     assert len(proxy.calls) == 4
     assert len(details) == 3
+
+
+# --- Several Gmail accounts ------------------------------------------------------
+
+SECOND_ACCOUNT_ID = "ca_gmail_account_2"
+_ACCOUNTS = [
+    composio_proxy.ConnectedAccount(
+        id=ACCOUNT_ID, email="a@example.com", label="Personal", default=True
+    ),
+    composio_proxy.ConnectedAccount(
+        id=SECOND_ACCOUNT_ID, email="b@example.com", label="Work", default=False
+    ),
+]
+
+
+def _launch_with(monkeypatch, accounts: list[composio_proxy.ConnectedAccount]) -> None:
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts(accounts),
+    )
+
+
+@pytest.fixture
+def two_accounts(proxy, monkeypatch):
+    """A launch with two accounts, the first the default."""
+    _launch_with(monkeypatch, _ACCOUNTS)
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+    return proxy
+
+
+def _sent_as(proxy) -> set[str]:
+    return {call["connected_account_id"] for call in proxy.calls}
+
+
+def test_every_gmail_tool_takes_an_optional_account():
+    for tool in (
+        gmail.gmail_search_messages,
+        gmail.gmail_read_threads,
+        gmail.gmail_send_messages,
+        gmail.gmail_manage_labels,
+    ):
+        assert inspect.signature(tool).parameters["account"].default is None
+        doc = tool.__doc__ or ""
+        assert "Omit it to use the default account" in doc
+        assert "pass the account the\n    message was received on" in doc
+        assert "ask the user" in doc
+
+
+def test_a_search_without_an_account_runs_on_the_default(two_accounts):
+    two_accounts.answer("/messages/m1", 200, _MESSAGE)
+    two_accounts.answer("/messages", 200, {"messages": [{"id": "m1"}]})
+
+    result = json.loads(gmail.gmail_search_messages(max_results=1))
+
+    assert _sent_as(two_accounts) == {ACCOUNT_ID}
+    assert result["account"] == "a@example.com"
+    assert [message["account"] for message in result["messages"]] == ["a@example.com"]
+
+
+@pytest.mark.parametrize("account", ["work", " B@Example.com "])
+def test_a_search_runs_on_the_account_it_names(two_accounts, account):
+    two_accounts.answer("/messages/m1", 200, _MESSAGE)
+    two_accounts.answer("/messages", 200, {"messages": [{"id": "m1"}]})
+
+    result = json.loads(gmail.gmail_search_messages(max_results=1, account=account))
+
+    assert _sent_as(two_accounts) == {SECOND_ACCOUNT_ID}
+    assert result["messages"][0]["account"] == "b@example.com"
+    assert result["messages"][0]["id"] == "m1"
+
+
+def test_every_thread_of_a_batch_is_read_on_the_named_account(two_accounts):
+    """The batch fallback sends each request from a worker thread; each runs
+    in a copy of the caller's context, so all go out as the named account."""
+    for thread_id in ("t1", "t2", "t3"):
+        two_accounts.answer(f"/threads/{thread_id}", 200, {"id": thread_id})
+
+    result = json.loads(gmail.gmail_read_threads(["t1", "t2", "t3"], account="Work"))
+
+    assert len(two_accounts.calls) == 3
+    assert _sent_as(two_accounts) == {SECOND_ACCOUNT_ID}
+    assert [(t["id"], t["account"]) for t in result["threads"]] == [
+        ("t1", "b@example.com"),
+        ("t2", "b@example.com"),
+        ("t3", "b@example.com"),
+    ]
+
+
+def test_a_send_names_the_account_it_was_sent_from(two_accounts):
+    two_accounts.answer("/messages/send", 200, {"id": "sent-1"})
+
+    result = json.loads(
+        gmail.gmail_send_messages(
+            [{"to": "c@example.com", "subject": "Hi", "body": "Hello"}],
+            action="send",
+            account="b@example.com",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["account"] == "b@example.com"
+    assert _sent_as(two_accounts) == {SECOND_ACCOUNT_ID}
+
+
+def test_a_label_change_names_its_account(two_accounts):
+    two_accounts.answer("/labels", 200, {"labels": [{"id": "INBOX"}]})
+
+    result = json.loads(gmail.gmail_manage_labels("list", account="personal"))
+
+    assert result["labels"] == [{"id": "INBOX"}]
+    assert result["account"] == "a@example.com"
+    assert _sent_as(two_accounts) == {ACCOUNT_ID}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: gmail.gmail_search_messages(account="c@example.com"),
+        lambda: gmail.gmail_read_threads(["t1"], account="c@example.com"),
+        lambda: gmail.gmail_send_messages(
+            [{"to": "x@example.com", "subject": "s", "body": "b"}],
+            action="send",
+            account="c@example.com",
+        ),
+        lambda: gmail.gmail_manage_labels("list", account="c@example.com"),
+    ],
+    ids=["search", "read", "send", "labels"],
+)
+def test_an_unknown_account_lists_the_connected_ones_and_sends_nothing(
+    two_accounts, call
+):
+    result = json.loads(call())
+
+    assert result["status"] == "error"
+    assert "'c@example.com' matches no account" in result["message"]
+    assert "a@example.com (Personal), b@example.com (Work)" in result["message"]
+    assert two_accounts.calls == []
+    assert _secrets_in(json.dumps(result)) == []
+    assert SECOND_ACCOUNT_ID not in json.dumps(result)
+
+
+def test_with_one_account_the_result_is_unchanged(proxy, monkeypatch):
+    _launch_with(monkeypatch, _ACCOUNTS[:1])
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+    proxy.answer("/messages/m1", 200, _MESSAGE)
+    proxy.answer("/messages", 200, {"messages": [{"id": "m1"}]})
+
+    plain = json.loads(gmail.gmail_search_messages(max_results=1))
+    named = json.loads(gmail.gmail_search_messages(max_results=1, account="Personal"))
+
+    assert plain == named
+    assert "account" not in plain
+    assert "account" not in plain["messages"][0]
+    unknown = json.loads(gmail.gmail_search_messages(account="b@example.com"))
+    assert "Available accounts: a@example.com (Personal)" in unknown["message"]
+
+
+def test_without_an_account_list_the_launched_account_serves_any_name(
+    proxy, monkeypatch
+):
+    """A native grant, or a launch with no list, has one account: the name is
+    not checked and the result is unchanged."""
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+    proxy.answer("/labels", 200, {"labels": []})
+
+    result = json.loads(gmail.gmail_manage_labels("list", account="anything"))
+
+    assert result == {"status": "success", "labels": []}
+    assert _sent_as(proxy) == {ACCOUNT_ID}
+
+
+def test_a_composio_error_on_the_named_account_hides_its_id(two_accounts):
+    two_accounts.answer_with(
+        401, {"error": {"message": f"account {SECOND_ACCOUNT_ID} is not active"}}
+    )
+    two_accounts.by_endpoint.clear()
+
+    result = json.loads(gmail.gmail_manage_labels("list", account="Work"))
+
+    assert result["status"] == "error"
+    assert SECOND_ACCOUNT_ID not in json.dumps(result)
+    assert result["account"] == "b@example.com"

@@ -4,7 +4,16 @@ A Composio-backed grant holds Composio ids, not a provider token: Composio
 keeps the token and injects it into the call. A connector's MCP subprocess is
 launched with ``COMPOSIO_API_KEY``, ``COMPOSIO_CONNECTED_ACCOUNT_ID`` and
 ``COMPOSIO_USER_ID`` (``tools/config.py``); a connector's runtime sends its
-calls through ``proxy_request``. Facebook and Instagram keep their own
+calls through ``proxy_request``.
+
+An actor of a multi-account app (Gmail) can hold several connected accounts.
+Its subprocess also gets ``COMPOSIO_CONNECTED_ACCOUNTS``, a JSON list of every
+usable one (``ConnectedAccount``), the default first, and
+``COMPOSIO_CONNECTED_ACCOUNT_ID`` names that default. A tool resolves the
+account a call names with ``select_connected_account`` and runs the call
+inside ``using_connected_account``, which every proxied request of that call
+(a batch's worker threads included: they run in a copy of the caller's
+context) sends as its connected account. Facebook and Instagram keep their own
 Graph-specific client (``meta_graph.py``).
 
 Composio adds the user's token to the call, and nothing here relies on it
@@ -43,10 +52,11 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -59,6 +69,7 @@ COMPOSIO_CONNECTED_ACCOUNTS_URL = (
 COMPOSIO_API_KEY_ENV = "COMPOSIO_API_KEY"
 COMPOSIO_CONNECTED_ACCOUNT_ID_ENV = "COMPOSIO_CONNECTED_ACCOUNT_ID"
 COMPOSIO_USER_ID_ENV = "COMPOSIO_USER_ID"
+COMPOSIO_CONNECTED_ACCOUNTS_ENV = "COMPOSIO_CONNECTED_ACCOUNTS"
 _LAUNCH_SECRET_ENVS = (
     COMPOSIO_API_KEY_ENV,
     COMPOSIO_CONNECTED_ACCOUNT_ID_ENV,
@@ -179,6 +190,108 @@ def serves_composio_grant() -> bool:
     return bool(os.environ.get(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV))
 
 
+@dataclass(frozen=True)
+class ConnectedAccount:
+    """One of an actor's connected accounts for this app, as launched.
+
+    ``id`` is the Composio connected account id, a launch secret like
+    ``COMPOSIO_CONNECTED_ACCOUNT_ID``; ``email`` and ``label`` are what the
+    model may name the account by, either None when unknown or unset.
+    ``default`` marks the account a call that names none uses.
+    """
+
+    id: str
+    email: str | None
+    label: str | None
+    default: bool
+
+    def describe(self) -> str:
+        """How the account is shown to the model: ``email (label)``."""
+        if self.email and self.label:
+            return f"{self.email} ({self.label})"
+        return self.email or self.label or "the account with no known address"
+
+
+def encode_connected_accounts(accounts: Iterable[ConnectedAccount]) -> str:
+    """The ``COMPOSIO_CONNECTED_ACCOUNTS`` value for these accounts."""
+    return json.dumps([asdict(account) for account in accounts])
+
+
+def connected_accounts() -> tuple[ConnectedAccount, ...]:
+    """Every account this process was launched with, the default first.
+
+    Empty when ``COMPOSIO_CONNECTED_ACCOUNTS`` is unset: a native grant, or
+    the Composio grant of a single-account app, serves its one account.
+    """
+    raw = os.environ.get(COMPOSIO_CONNECTED_ACCOUNTS_ENV)
+    if not raw:
+        return ()
+    return tuple(ConnectedAccount(**item) for item in json.loads(raw))
+
+
+def select_connected_account(name: str | None) -> ConnectedAccount | None:
+    """The launched account a tool call names, by address or label.
+
+    ``name`` is compared with each account's address and label, ignoring
+    case and surrounding blanks; None or blank names the default account.
+    Returns None for a process launched without an account list, which
+    serves its one account whatever the call names. A name that matches no
+    account, or more than one, raises ``ValueError`` listing the accounts the
+    call can name.
+    """
+    accounts = connected_accounts()
+    if not accounts:
+        return None
+    key = (name or "").strip().casefold()
+    if not key:
+        return next(account for account in accounts if account.default)
+    matches = [
+        account
+        for account in accounts
+        if key in {(account.email or "").casefold(), (account.label or "").casefold()}
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    available = ", ".join(account.describe() for account in accounts)
+    problem = "matches more than one account" if matches else "matches no account"
+    raise ValueError(
+        f"account {name!r} {problem}. Available accounts: {available}. Pass "
+        "one of these addresses or labels, or omit account to use the "
+        "default account."
+    )
+
+
+# The connected account the tool call being handled runs on, when it named
+# one; None means the launched default (``COMPOSIO_CONNECTED_ACCOUNT_ID``).
+_selected_account_id: ContextVar[str | None] = ContextVar(
+    "composio_selected_account_id", default=None
+)
+
+
+@contextmanager
+def using_connected_account(account: ConnectedAccount | None) -> Iterator[None]:
+    """Send every proxied request made inside as ``account``.
+
+    None (no account list, see ``select_connected_account``) leaves the
+    launched account in place.
+    """
+    if account is None:
+        yield
+        return
+    token = _selected_account_id.set(account.id)
+    try:
+        yield
+    finally:
+        _selected_account_id.reset(token)
+
+
+def _connected_account_id() -> str:
+    """The connected account a proxied request is sent as."""
+    return _selected_account_id.get() or _required_env(
+        COMPOSIO_CONNECTED_ACCOUNT_ID_ENV
+    )
+
+
 @dataclass
 class _RequestCount:
     """What one metered tool call has counted, and what can still count.
@@ -244,7 +357,8 @@ def redact(value: Any) -> Any:
 
 
 def _launch_secrets() -> list[str]:
-    """The launch variables that are set, read once per use.
+    """The launch variables that are set, and the id of every listed
+    connected account, read once per use.
 
     A pass that redacts a value per fragment reads them once and hands the
     list down: reading three environment variables per fragment is what a
@@ -254,7 +368,7 @@ def _launch_secrets() -> list[str]:
         secret
         for secret in (os.environ.get(name) for name in _LAUNCH_SECRET_ENVS)
         if secret
-    ]
+    ] + [account.id for account in connected_accounts()]
 
 
 def _redact(value: Any, secrets: list[str]) -> Any:
@@ -852,12 +966,12 @@ def _checked_parameter(value: Any, kind: str) -> str:
 
 
 def connected_account_base_url() -> str | None:
-    """The launched grant's connected account ``base_url`` as Composio keeps
-    it, None when the account has none. Raises ``ComposioProxyError`` when
+    """The connected account's ``base_url`` as Composio keeps it (the call's
+    account, see ``using_connected_account``), None when it has none. Raises ``ComposioProxyError`` when
     Composio does not answer with the account, or answers in a shape this
     client does not know."""
     api_key = _required_env(COMPOSIO_API_KEY_ENV)
-    connected_account_id = _required_env(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV)
+    connected_account_id = _connected_account_id()
     try:
         response = requests.request(
             method="GET",
@@ -942,7 +1056,7 @@ def _proxy_payload(
 ) -> dict[str, Any]:
     """The JSON body one Proxy Execute call would carry, without sending it."""
     pairs = _checked_query_pairs(query)
-    connected_account_id = _required_env(COMPOSIO_CONNECTED_ACCOUNT_ID_ENV)
+    connected_account_id = _connected_account_id()
     user_id = _required_env(COMPOSIO_USER_ID_ENV)
 
     parameters = [

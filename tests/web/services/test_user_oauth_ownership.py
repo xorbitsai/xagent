@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -578,14 +578,26 @@ def test_concurrent_labels_on_sqlite_cannot_both_take_one_name(accounts) -> None
         account_id=accounts.ids["a"],
         label="Work",
     )
+    # The second session's first write is the one that waits for the lock:
+    # the setter's no-op lock UPDATE, or, without it, the label UPDATE after
+    # its sibling read. Release the first session only once it is reached.
     worker = threading.Thread(target=label_in_second)
-    worker.start()
-    # Let the second session reach the sibling read (or block before it)
-    # while the first still holds its uncommitted label.
-    worker.join(0.5)
-    first.commit()
-    worker.join(10)
-    second.close()
+    write_reached = threading.Event()
+
+    def on_execute(conn, cursor, statement, *args) -> None:
+        if threading.get_ident() == worker.ident and statement.startswith("UPDATE"):
+            write_reached.set()
+
+    engine = first.get_bind()
+    event.listen(engine, "before_cursor_execute", on_execute)
+    try:
+        worker.start()
+        assert write_reached.wait(10), "the second session never reached a write"
+        first.commit()
+        worker.join(10)
+    finally:
+        event.remove(engine, "before_cursor_execute", on_execute)
+        second.close()
 
     assert len(outcome) == 1 and isinstance(outcome[0], ActorAccountLabelTaken)
 

@@ -10,11 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from ...config import get_trigger_callback_base_url
 from ..auth_dependencies import get_current_user
 from ..models.chat_message import TaskChatMessage
 from ..models.database import get_db
 from ..models.task import Task
-from ...config import get_trigger_callback_base_url
 from ..models.trigger import (
     AgentTrigger,
     TriggerAuditOutcome,

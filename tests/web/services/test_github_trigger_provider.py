@@ -1026,3 +1026,176 @@ def test_string_account_id_selects_that_account_for_teardown(db_session, owner, 
 
     assert github.hooks == {}
     assert set(github.tokens) == {"Bearer gho_selected"}
+
+
+def _create_disabled(db, user, agent, **config):
+    return create_agent_trigger(
+        db,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_type="github",
+        enabled=False,
+        config={"repository": "Acme/Widgets", **config},
+    )[0]
+
+
+def test_account_is_fixed_before_the_first_remote_write(db_session, owner, github):
+    """An update cannot change the account once registration has chosen it."""
+    user, agent = owner
+    _connect_github(db_session, user, token="gho_test", provider_user_id="1")
+    other = _connect_github(db_session, user, token="gho_other", provider_user_id="2")
+    # Make the older account the default by connecting `other` only afterwards.
+    db_session.delete(other)
+    db_session.commit()
+    disabled = _create_disabled(db_session, user, agent)
+    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gate():
+        entered.set()
+        assert release.wait(20)
+
+    github.post_gate = _gate
+    enable = _in_thread(
+        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
+    )
+    assert entered.wait(20)
+    # The hook request is in flight: the account is already pinned.
+    pinned = _committed(trigger_id, lambda r: r.config.get("oauth_account_id"))
+    assert pinned is not None
+    newer = _connect_github(db_session, user, token="gho_newer", provider_user_id="3")
+    with pytest.raises(TriggerServiceError, match="account cannot be changed"):
+        _update_in_new_session(
+            user_id,
+            agent_id,
+            trigger_id,
+            {"config": {"repository": "Acme/Widgets", "oauth_account_id": newer.id}},
+        )
+    release.set()
+    enable()
+    assert set(github.tokens) == {"Bearer gho_test"}
+
+
+def test_delete_during_first_registration_tears_down_with_the_creating_account(
+    db_session, owner, github
+):
+    user, agent = owner
+    _connect_github(db_session, user, token="gho_test", provider_user_id="1")
+    disabled = _create_disabled(db_session, user, agent)
+    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gate():
+        entered.set()
+        assert release.wait(20)
+
+    github.post_gate = _gate
+    enable = _in_thread(
+        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
+    )
+    assert entered.wait(20)
+    _connect_github(db_session, user, token="gho_newer", provider_user_id="2")
+
+    def _delete():
+        db = next(get_db())
+        try:
+            delete_agent_trigger(
+                db, user_id=user_id, agent_id=agent_id, trigger_id=trigger_id
+            )
+        finally:
+            db.close()
+
+    delete = _in_thread(_delete)
+    _wait_for(lambda: _committed(trigger_id, lambda r: r.id) is None)
+    github.tokens.clear()
+    release.set()
+    try:
+        enable()
+    except InvalidRequestError:
+        pass  # the update's final refresh found the row already deleted
+    delete()
+
+    assert github.hooks == {}
+    assert set(github.tokens) == {"Bearer gho_test"}
+
+
+def test_registration_does_not_write_into_a_row_that_reused_the_trigger_id(
+    db_session, owner, github
+):
+    user, agent = owner
+    _connect_github(db_session, user)
+    disabled = _create_disabled(db_session, user, agent)
+    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gate():
+        entered.set()
+        assert release.wait(20)
+
+    github.post_gate = _gate
+    enable = _in_thread(
+        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
+    )
+    assert entered.wait(20)
+
+    def _delete():
+        db = next(get_db())
+        try:
+            delete_agent_trigger(
+                db, user_id=user_id, agent_id=agent_id, trigger_id=trigger_id
+            )
+        finally:
+            db.close()
+
+    delete = _in_thread(_delete)
+    _wait_for(lambda: _committed(trigger_id, lambda r: r.id) is None)
+    # SQLite hands the freed highest id to the next insert.
+    replacement = _create_disabled(db_session, user, agent, repository="Acme/Other")
+    assert replacement.id == trigger_id
+    replacement_id = replacement.id
+    release.set()
+    try:
+        enable()
+    except InvalidRequestError:
+        pass
+    delete()
+
+    db_session.expire_all()
+    row = db_session.get(AgentTrigger, replacement_id)
+    assert row.resource_id == "acme/other"  # nothing of the old binding
+    assert "oauth_account_id" not in (row.config or {})
+    assert row.provisioning_status is None
+    assert github.hooks == {}
+
+
+def test_teardown_ignores_a_same_repository_trigger_that_reused_the_id(
+    db_session, owner, github
+):
+    from xagent.web.services.triggers import unregister_deleted_trigger_bindings
+
+    user, agent = owner
+    _connect_github(db_session, user)
+    original = _create(db_session, user, agent)
+    snapshot = (
+        original,
+        "github",
+        dict(original.config),
+        str(original.resource_id),
+    )
+    original_id = original.id
+    db_session.expunge(original)
+    db_session.delete(db_session.get(AgentTrigger, original_id))
+    db_session.commit()  # the row goes away without its teardown
+    replacement = _create(db_session, user, agent)  # same repository, reused id
+    assert replacement.id == original_id
+
+    unregister_deleted_trigger_bindings([snapshot])
+
+    urls = [h["config"]["url"] for h in github.hooks.values()]
+    assert len(urls) == 1 and urls[0].endswith(str(replacement.callback_id))

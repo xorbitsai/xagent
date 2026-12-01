@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import dataclass
 import hmac
 import json
 import logging
@@ -98,6 +99,37 @@ def _obj(value: object) -> dict[str, Any]:
 def _stored_config(trigger: AgentTrigger) -> dict[str, Any]:
     config = trigger.config
     return dict(config) if isinstance(config, dict) else {}
+
+
+@dataclass(frozen=True)
+class _TriggerIdentity:
+    """What makes a row *this* trigger: its id alone is not enough on SQLite.
+
+    ``callback_id`` is random and unique across all triggers, so matching it
+    proves the row is the same trigger and not a later one that reused its
+    integer id.
+    """
+
+    trigger_id: int
+    callback_id: str
+    user_id: int
+
+
+def _reload_verified(db: Session, identity: _TriggerIdentity) -> AgentTrigger | None:
+    """Row-lock the trigger and confirm it is still the one registration began with.
+
+    Returns None (releasing the lock) when the row is gone or its id now belongs
+    to a different trigger.
+    """
+    row = lock_trigger_row(db, identity.trigger_id)
+    if (
+        row is None
+        or not identity.callback_id
+        or str(row.callback_id or "") != identity.callback_id
+    ):
+        db.rollback()
+        return None
+    return row
 
 
 def _text(value: object) -> str | None:
@@ -340,36 +372,56 @@ class GithubProvider:
     async def register(
         self, db: Session, trigger: AgentTrigger, config: Any
     ) -> RegistrationResult:
-        trigger_id = int(trigger.id)
-        trigger_config = self.validate_config(_stored_config(trigger))
+        # The trigger's identity, captured before anything can change the row.
+        # SQLite reuses the id of a deleted highest-id row, so every write-back
+        # below re-verifies this identity rather than trusting the integer id.
+        identity = _TriggerIdentity(
+            trigger_id=int(trigger.id),
+            callback_id=str(trigger.callback_id or ""),
+            user_id=int(trigger.user_id),
+        )
         try:
             base_url = get_trigger_callback_base_url()
             if not base_url:
                 raise GithubProvisioningError(CALLBACK_BASE_URL_MISSING_ERROR)
-            # Token refresh commits, so it runs before the row lock is taken.
-            account = resolve_github_account(
-                db,
-                user_id=int(trigger.user_id),
-                oauth_account_id=trigger_config.oauth_account_id,
-            )
-            token = await ensure_fresh_token(db, account)
-            # Serialize read secret -> hook write -> persist per trigger, so a
-            # stale request cannot reinstall an older secret after a newer
-            # one was committed and installed.
-            async with async_provisioning_lock(trigger_id):
-                fresh = lock_trigger_row(db, trigger_id)
+            # Serialize account choice -> hook write -> persist per trigger, so
+            # a stale request cannot reinstall an older secret and a concurrent
+            # update/delete cannot act on an account the hook was not made with.
+            async with async_provisioning_lock(identity.trigger_id):
+                fresh = _reload_verified(db, identity)
                 if fresh is None or not bool(fresh.enabled):
                     return RegistrationResult(status=TriggerProvisioningStatus.PENDING)
-                if not fresh.callback_id or not fresh.secret_encrypted:
+                if not fresh.secret_encrypted:
                     raise GithubProvisioningError(
                         "GitHub trigger has no callback secret"
                     )
+                current = self.validate_config(_stored_config(fresh))
+                account = resolve_github_account(
+                    db,
+                    user_id=identity.user_id,
+                    oauth_account_id=current.oauth_account_id,
+                )
+                if current.oauth_account_id is None:
+                    # Make the account authoritative before the first remote
+                    # write: updates may no longer change it and teardown reads
+                    # it from the config, so both use the account that creates
+                    # the hook.
+                    stored = _stored_config(fresh)
+                    stored["oauth_account_id"] = int(account.id)
+                    setattr(fresh, "config", stored)
+                    db.add(fresh)
+                    db.commit()
+                # Refresh commits, which also ends the row lock: reload after.
+                token = await ensure_fresh_token(db, account)
+                fresh = _reload_verified(db, identity)
+                if fresh is None or not bool(fresh.enabled):
+                    return RegistrationResult(status=TriggerProvisioningStatus.PENDING)
                 current = self.validate_config(_stored_config(fresh))
                 repository = str(current.repository)
                 _, hook_id = split_binding(
                     str(fresh.resource_id) if fresh.resource_id else None
                 )
-                callback_url = github_callback_url(base_url, str(fresh.callback_id))
+                callback_url = github_callback_url(base_url, identity.callback_id)
                 secret = decrypt_value(str(fresh.secret_encrypted))
                 events = hook_events_for(_stored_config(fresh))
                 release_non_row_locked_transaction(db)
@@ -393,12 +445,12 @@ class GithubProvider:
                         secret=secret,
                         events=events,
                     )
-                # The row may have been deleted during the HTTP call (SQLite has
-                # no row lock); its deleter's teardown removes this hook by
-                # callback URL, so there is nothing to persist.
-                latest = lock_trigger_row(db, trigger_id)
+                # The row may have been deleted (or its id reused by another
+                # trigger) during the HTTP call. Then its deleter's teardown,
+                # which waits for this lock, removes the hook by callback URL,
+                # so there is nothing to persist.
+                latest = _reload_verified(db, identity)
                 if latest is None:
-                    db.rollback()
                     return RegistrationResult(status=TriggerProvisioningStatus.PENDING)
                 binding = join_binding(repository.lower(), hook.hook_id)
                 setattr(latest, "resource_id", binding)
@@ -408,12 +460,6 @@ class GithubProvider:
                     TriggerProvisioningStatus.ACTIVE.value,
                 )
                 setattr(latest, "provisioning_error", None)
-                stored = _stored_config(latest)
-                if stored.get("oauth_account_id") is None:
-                    # Pin the account that created the hook: teardown must use
-                    # it even after a newer GitHub account is connected.
-                    stored["oauth_account_id"] = int(account.id)
-                    setattr(latest, "config", stored)
                 db.add(latest)
                 db.commit()
                 return RegistrationResult(
@@ -421,14 +467,24 @@ class GithubProvider:
                 )
         except GithubProvisioningError as exc:
             logger.warning(
-                "GitHub hook provisioning failed for trigger %s: %s", trigger_id, exc
+                "GitHub hook provisioning failed for trigger %s: %s",
+                identity.trigger_id,
+                exc,
             )
             db.rollback()
+            try:
+                target = _reload_verified(db, identity)
+            except GithubProvisioningError:
+                target = None  # lock timeout: the failure stays unrecorded
+            if target is None:
+                return RegistrationResult(
+                    status=TriggerProvisioningStatus.FAILED, error=str(exc)
+                )
             setattr(
-                trigger, "provisioning_status", TriggerProvisioningStatus.FAILED.value
+                target, "provisioning_status", TriggerProvisioningStatus.FAILED.value
             )
-            setattr(trigger, "provisioning_error", str(exc))
-            db.add(trigger)
+            setattr(target, "provisioning_error", str(exc))
+            db.add(target)
             db.commit()
             return RegistrationResult(
                 status=TriggerProvisioningStatus.FAILED, error=str(exc)
@@ -468,6 +524,7 @@ class GithubProvider:
                     current = lock_trigger_row(db, trigger_id)
                     if (
                         current is not None
+                        and str(current.callback_id or "") == callback_id
                         and bool(current.enabled)
                         and split_binding(
                             str(current.resource_id) if current.resource_id else None

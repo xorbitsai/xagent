@@ -1580,10 +1580,14 @@ def test_a_request_outside_a_batch_is_not_cut_off_at_its_timeout(monkeypatch, pr
 SECOND_ACCOUNT_ID = "ca_proxy_account_2"
 _ACCOUNTS = [
     composio_proxy.ConnectedAccount(
-        id=ACCOUNT_ID, email="a@example.com", label="Personal", default=True
+        id=ACCOUNT_ID, ref=1, email="a@example.com", label="Personal", default=True
     ),
     composio_proxy.ConnectedAccount(
-        id=SECOND_ACCOUNT_ID, email="b@example.com", label="Work", default=False
+        id=SECOND_ACCOUNT_ID,
+        ref=2,
+        email="b@example.com",
+        label="Work",
+        default=False,
     ),
 ]
 
@@ -1642,6 +1646,7 @@ def test_a_name_matching_two_accounts_is_ambiguous(two_accounts, monkeypatch):
         _ACCOUNTS[0],
         composio_proxy.ConnectedAccount(
             id=SECOND_ACCOUNT_ID,
+            ref=2,
             email="b@example.com",
             label="a@example.com",
             default=False,
@@ -1656,16 +1661,36 @@ def test_a_name_matching_two_accounts_is_ambiguous(two_accounts, monkeypatch):
         composio_proxy.select_connected_account("A@example.com")
 
 
-def test_an_account_without_address_or_label_is_described_plainly():
+def test_an_account_is_named_by_address_else_label_else_its_ref():
+    def account(email: str | None, label: str | None):
+        return composio_proxy.ConnectedAccount(
+            id="ca_x", ref=7, email=email, label=label, default=True
+        )
+
+    assert account("a@example.com", "Work").name == "a@example.com"
+    assert account("a@example.com", "Work").describe() == "a@example.com (Work)"
+    assert account(None, "Old").name == account(None, "Old").describe() == "Old"
+    assert account(None, None).name == account(None, None).describe() == "account-7"
+
+
+def test_an_account_without_address_or_label_is_selected_by_its_name(
+    proxy, monkeypatch
+):
+    """A grant whose address was never read and that has no label is
+    reported as ``account-<ref>``; passing that back selects it, also when
+    it is not the default."""
     bare = composio_proxy.ConnectedAccount(
-        id="ca_x", email=None, label=None, default=True
+        id=SECOND_ACCOUNT_ID, ref=9, email=None, label=None, default=False
     )
-    labeled = composio_proxy.ConnectedAccount(
-        id="ca_y", email=None, label="Old", default=False
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts([_ACCOUNTS[0], bare]),
     )
 
-    assert bare.describe() == "the account with no known address"
-    assert labeled.describe() == "Old"
+    assert composio_proxy.select_connected_account(" Account-9 ") == bare
+    with pytest.raises(ValueError) as raised:
+        composio_proxy.select_connected_account("account-8")
+    assert "a@example.com (Personal), account-9" in str(raised.value)
 
 
 def test_a_request_inside_an_account_scope_is_sent_as_that_account(two_accounts):

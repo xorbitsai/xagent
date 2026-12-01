@@ -207,8 +207,9 @@ def _check_composio_batch_budget(
 
 # Appended to the description of every tool that takes ``account``.
 _ACCOUNT_DOC = """
-    account: which connected Gmail account to use, by its email address or
-    its label (case-insensitive). Omit it to use the default account. Pass it
+    account: which connected Gmail account to use, by its email address, its
+    label, or the name search and read results report it by
+    (case-insensitive). Omit it to use the default account. Pass it
     when the user names an account, and when replying, pass the account the
     message was received on (the 'account' field of search and read
     results). If the request could mean more than one account, ask the user
@@ -228,7 +229,7 @@ def _on_account(
 ) -> str:
     """Run one tool call on the connected account it names.
 
-    ``account`` (an address or label, see
+    ``account`` (an address, label or name, see
     ``composio_proxy.select_connected_account``) picks the account every
     request of ``call`` is proxied as; None picks the default. A process
     launched with one account (no ``COMPOSIO_CONNECTED_ACCOUNTS``: a native
@@ -236,9 +237,10 @@ def _on_account(
     named. An unknown name returns an error listing the accounts.
 
     When the actor has several accounts, the result names the one used: an
-    ``account`` member (its address) on the result, and on each entry of its
-    ``items`` list (``messages``, ``threads``), so a later reply can be sent
-    from the account a message arrived on. With one account the result is
+    ``account`` member (``ConnectedAccount.name``, the address when known)
+    on the result, and on each entry of its ``items`` list (``messages``,
+    ``threads``), so a later call, such as a reply, can pass it back to run
+    on the account a message arrived on. With one account the result is
     unchanged.
     """
     try:
@@ -249,7 +251,7 @@ def _on_account(
         result = call()
     if selected is None or len(composio_proxy.connected_accounts()) < 2:
         return result
-    tag = selected.email or selected.describe()
+    tag = selected.name
     payload = json.loads(result)
     payload["account"] = tag
     if items is not None:

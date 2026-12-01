@@ -5204,6 +5204,7 @@ class WebToolConfig(BaseToolConfig):
         accounts = tuple(
             ConnectedAccount(
                 id=str(row.access_token),
+                ref=cast(int, row.id),
                 email=cast(str | None, row.email),
                 label=cast(str | None, row.label),
                 default=index == 0,

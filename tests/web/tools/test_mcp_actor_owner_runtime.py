@@ -2329,6 +2329,14 @@ def _add_composio_gmail_accounts(
     db.commit()
 
 
+def _grant_ids(db: Session) -> dict[str, int]:
+    """Each Gmail grant's row id by its Composio connected account id."""
+    return {
+        str(row.access_token): int(row.id)
+        for row in db.query(UserOAuth).filter_by(provider="gmail")
+    }
+
+
 async def _gmail_env(db_session) -> dict[str, str]:
     configs = await _config(db_session, policy=_policy()).get_mcp_server_configs()
     assert len(configs) == 1
@@ -2356,17 +2364,26 @@ async def test_every_usable_gmail_account_is_launched_default_first(
 
     env = await _gmail_env(db_session)
 
+    refs = _grant_ids(db_session.db)
     assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_marked"
     assert json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"]) == [
         {
             "id": "ca_marked",
+            "ref": refs["ca_marked"],
             "email": "c@example.com",
             "label": "Support",
             "default": True,
         },
-        {"id": "ca_first", "email": "a@example.com", "label": None, "default": False},
+        {
+            "id": "ca_first",
+            "ref": refs["ca_first"],
+            "email": "a@example.com",
+            "label": None,
+            "default": False,
+        },
         {
             "id": "ca_second",
+            "ref": refs["ca_second"],
             "email": "b@example.com",
             "label": "Work",
             "default": False,
@@ -2411,7 +2428,13 @@ async def test_a_single_gmail_account_launches_as_before_with_its_list(
 
     assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_only"
     assert json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"]) == [
-        {"id": "ca_only", "email": None, "label": None, "default": True}
+        {
+            "id": "ca_only",
+            "ref": _grant_ids(db_session.db)["ca_only"],
+            "email": None,
+            "label": None,
+            "default": True,
+        }
     ]
 
 

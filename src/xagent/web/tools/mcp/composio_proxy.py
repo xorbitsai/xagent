@@ -195,21 +195,33 @@ class ConnectedAccount:
     """One of an actor's connected accounts for this app, as launched.
 
     ``id`` is the Composio connected account id, a launch secret like
-    ``COMPOSIO_CONNECTED_ACCOUNT_ID``; ``email`` and ``label`` are what the
-    model may name the account by, either None when unknown or unset.
-    ``default`` marks the account a call that names none uses.
+    ``COMPOSIO_CONNECTED_ACCOUNT_ID``. ``ref`` is the account's grant row id,
+    stable and not secret (xagent-saas exposes it as the account id).
+    ``email`` and ``label`` are None when unknown or unset. ``default`` marks
+    the account a call that names none uses.
     """
 
     id: str
+    ref: int
     email: str | None
     label: str | None
     default: bool
 
+    @property
+    def name(self) -> str:
+        """The name results report the account by, which a call can pass back.
+
+        The address, else the label, else ``account-<ref>``: a grant whose
+        address was never read and that has no label still gets a stable name
+        the model can select it by.
+        """
+        return self.email or self.label or f"account-{self.ref}"
+
     def describe(self) -> str:
-        """How the account is shown to the model: ``email (label)``."""
+        """How the account is listed to the model: ``email (label)``."""
         if self.email and self.label:
             return f"{self.email} ({self.label})"
-        return self.email or self.label or "the account with no known address"
+        return self.name
 
 
 def encode_connected_accounts(accounts: Iterable[ConnectedAccount]) -> str:
@@ -230,9 +242,10 @@ def connected_accounts() -> tuple[ConnectedAccount, ...]:
 
 
 def select_connected_account(name: str | None) -> ConnectedAccount | None:
-    """The launched account a tool call names, by address or label.
+    """The launched account a tool call names, by address, label or name.
 
-    ``name`` is compared with each account's address and label, ignoring
+    ``name`` is compared with each account's address, label and ``name``
+    (what results report the account by), ignoring
     case and surrounding blanks; None or blank names the default account.
     Returns None for a process launched without an account list, which
     serves its one account whatever the call names. A name that matches no
@@ -248,7 +261,12 @@ def select_connected_account(name: str | None) -> ConnectedAccount | None:
     matches = [
         account
         for account in accounts
-        if key in {(account.email or "").casefold(), (account.label or "").casefold()}
+        if key
+        in {
+            account.name.casefold(),
+            (account.email or "").casefold(),
+            (account.label or "").casefold(),
+        }
     ]
     if len(matches) == 1:
         return matches[0]

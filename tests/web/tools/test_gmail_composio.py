@@ -1220,10 +1220,14 @@ async def test_a_partly_failed_batch_records_only_the_accepted_requests(
 SECOND_ACCOUNT_ID = "ca_gmail_account_2"
 _ACCOUNTS = [
     composio_proxy.ConnectedAccount(
-        id=ACCOUNT_ID, email="a@example.com", label="Personal", default=True
+        id=ACCOUNT_ID, ref=1, email="a@example.com", label="Personal", default=True
     ),
     composio_proxy.ConnectedAccount(
-        id=SECOND_ACCOUNT_ID, email="b@example.com", label="Work", default=False
+        id=SECOND_ACCOUNT_ID,
+        ref=2,
+        email="b@example.com",
+        label="Work",
+        default=False,
     ),
 ]
 
@@ -1282,6 +1286,34 @@ def test_a_search_runs_on_the_account_it_names(two_accounts, account):
     assert _sent_as(two_accounts) == {SECOND_ACCOUNT_ID}
     assert result["messages"][0]["account"] == "b@example.com"
     assert result["messages"][0]["id"] == "m1"
+
+
+def test_an_account_with_no_address_or_label_round_trips_by_its_name(
+    proxy, monkeypatch
+):
+    """A non-default account with neither address nor label is reported as
+    ``account-<ref>``; a reply that passes that back runs on it."""
+    bare = composio_proxy.ConnectedAccount(
+        id=SECOND_ACCOUNT_ID, ref=2, email=None, label=None, default=False
+    )
+    _launch_with(monkeypatch, [_ACCOUNTS[0], bare])
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+    proxy.answer("/threads/t1", 200, {"id": "t1"})
+    proxy.answer("/messages/send", 200, {"id": "sent-1"})
+
+    read = json.loads(gmail.gmail_read_threads(["t1"], account="account-2"))
+    reported = read["threads"][0]["account"]
+    sent = json.loads(
+        gmail.gmail_send_messages(
+            [{"to": "c@example.com", "subject": "Re", "body": "Hi"}],
+            action="send",
+            account=reported,
+        )
+    )
+
+    assert reported == "account-2"
+    assert sent["status"] == "success" and sent["account"] == "account-2"
+    assert _sent_as(proxy) == {SECOND_ACCOUNT_ID}
 
 
 def test_every_thread_of_a_batch_is_read_on_the_named_account(two_accounts):

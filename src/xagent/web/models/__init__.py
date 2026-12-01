@@ -58,6 +58,7 @@ from .user_api_key import UserApiKey
 from .user_channel import SlackOAuthFlowState, UserChannel
 from .user_identity import UserIdentity
 from .user_oauth import UserOAuth
+from .user_oauth_default import UserOAuthDefaultAccount
 from .workforce import Workforce, WorkforceAgent, WorkforceBuilderMessage, WorkforceRun
 
 __all__ = [
@@ -75,6 +76,7 @@ __all__ = [
     "UserDefaultModel",
     "UserApiKey",
     "UserOAuth",
+    "UserOAuthDefaultAccount",
     "UserChannel",
     "SlackOAuthFlowState",
     "UserIdentity",

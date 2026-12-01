@@ -99,7 +99,7 @@ def test_upgrade_to_head_and_back(engine: sa.Engine) -> None:
         command.stamp(config, DOWN_REVISION)
         _commit(connection)
 
-        command.upgrade(config, "head")
+        command.upgrade(config, REVISION)
         _commit(connection)
         _assert_table_shape(connection)
         assert (
@@ -116,7 +116,7 @@ def test_upgrade_to_head_and_back(engine: sa.Engine) -> None:
         assert "agents" in sa.inspect(connection).get_table_names()
 
         _commit(connection)
-        command.upgrade(config, "head")
+        command.upgrade(config, REVISION)
         _commit(connection)
         _assert_table_shape(connection)
 

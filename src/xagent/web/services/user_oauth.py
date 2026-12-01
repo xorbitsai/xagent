@@ -18,6 +18,7 @@ from ..models.user_oauth import (
     USER_OAUTH_RESOURCE_OWNER_KEY_MAX_LENGTH,
     UserOAuth,
 )
+from ..models.user_oauth_default import UserOAuthDefaultAccount
 
 GMAIL_OAUTH_PROVIDER = "gmail"
 
@@ -178,5 +179,149 @@ def delete_scoped_user_oauth_accounts(
     # once the caller commits this local delete.
     composio_accounts = composio_account_ids(query)
     deleted = int(query.delete(synchronize_session=False))
+    _delete_default_rows(
+        db,
+        user_id=user_id,
+        resource_owner_key=resource_owner_key,
+        providers=provider_keys,
+    )
+    schedule_account_deletions(db, user_id=user_id, account_ids=composio_accounts)
+    return deleted
+
+
+def _actor_owner_key(resource_owner_key: str | None) -> str:
+    owner_key = normalize_user_oauth_resource_owner_key(resource_owner_key)
+    if owner_key is None:
+        raise ValueError("only actor-owned credentials have a default account")
+    return owner_key
+
+
+def _delete_default_rows(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    providers: Sequence[str],
+) -> None:
+    """Drop the default rows of the given apps; ordinary owners have none."""
+    owner_key = normalize_user_oauth_resource_owner_key(resource_owner_key)
+    if owner_key is None or not providers:
+        return
+    db.query(UserOAuthDefaultAccount).filter(
+        UserOAuthDefaultAccount.user_id == user_id,
+        UserOAuthDefaultAccount.resource_owner_key == owner_key,
+        UserOAuthDefaultAccount.provider.in_(tuple(providers)),
+    ).delete(synchronize_session=False)
+
+
+def get_default_user_oauth_account_id(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    provider: str,
+) -> int | None:
+    """The actor's default credential for one app, or None when it has none.
+
+    A default whose credential is gone, or no longer the actor's credential
+    for that app, counts as none.
+    """
+    owner_key = _actor_owner_key(resource_owner_key)
+    row = (
+        db.query(UserOAuth.id)
+        .join(
+            UserOAuthDefaultAccount,
+            UserOAuthDefaultAccount.oauth_account_id == UserOAuth.id,
+        )
+        .filter(
+            UserOAuthDefaultAccount.user_id == user_id,
+            UserOAuthDefaultAccount.resource_owner_key == owner_key,
+            UserOAuthDefaultAccount.provider == provider,
+            UserOAuth.user_id == user_id,
+            UserOAuth.resource_owner_key == owner_key,
+            UserOAuth.provider == provider,
+        )
+        .first()
+    )
+    return int(row[0]) if row is not None else None
+
+
+def set_default_user_oauth_account(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    provider: str,
+    account_id: int,
+) -> bool:
+    """Make one of the actor's credentials for an app its default.
+
+    Returns False, changing nothing, when the credential is not this actor's
+    credential for that app. Never commits.
+    """
+    owner_key = _actor_owner_key(resource_owner_key)
+    owned = (
+        scoped_user_oauth_query(db, user_id=user_id, resource_owner_key=owner_key)
+        .filter(UserOAuth.id == int(account_id), UserOAuth.provider == provider)
+        .with_entities(UserOAuth.id)
+        .first()
+    )
+    if owned is None:
+        return False
+    existing = (
+        db.query(UserOAuthDefaultAccount)
+        .filter(
+            UserOAuthDefaultAccount.user_id == user_id,
+            UserOAuthDefaultAccount.resource_owner_key == owner_key,
+            UserOAuthDefaultAccount.provider == provider,
+        )
+        .first()
+    )
+    if existing is None:
+        db.add(
+            UserOAuthDefaultAccount(
+                user_id=user_id,
+                resource_owner_key=owner_key,
+                provider=provider,
+                oauth_account_id=int(account_id),
+            )
+        )
+    else:
+        existing.oauth_account_id = int(account_id)  # type: ignore[assignment]
+    db.flush()
+    return True
+
+
+def delete_scoped_user_oauth_account(
+    db: Session,
+    *,
+    user_id: int,
+    resource_owner_key: str | None,
+    provider: str,
+    account_id: int,
+) -> int:
+    """Delete one of the actor's credentials for an app, leaving the others.
+
+    Returns how many rows were deleted (0 when it is not this actor's
+    credential for that app). Clears the app's default when it named this
+    credential, and deletes a Composio-backed credential's connected account
+    after the caller commits, like ``delete_scoped_user_oauth_accounts``.
+    Never commits.
+    """
+    owner_key = _actor_owner_key(resource_owner_key)
+    query = scoped_user_oauth_query(
+        db, user_id=user_id, resource_owner_key=owner_key
+    ).filter(UserOAuth.id == int(account_id), UserOAuth.provider == provider)
+    from ..composio_auth import composio_account_ids, schedule_account_deletions
+
+    composio_accounts = composio_account_ids(query)
+    deleted = int(query.delete(synchronize_session=False))
+    if deleted:
+        db.query(UserOAuthDefaultAccount).filter(
+            UserOAuthDefaultAccount.user_id == user_id,
+            UserOAuthDefaultAccount.resource_owner_key == owner_key,
+            UserOAuthDefaultAccount.provider == provider,
+            UserOAuthDefaultAccount.oauth_account_id == int(account_id),
+        ).delete(synchronize_session=False)
     schedule_account_deletions(db, user_id=user_id, account_ids=composio_accounts)
     return deleted

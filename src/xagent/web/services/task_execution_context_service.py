@@ -198,11 +198,16 @@ def summarize_tool_event(data: Dict[str, Any]) -> Optional[str]:
 
     result = data.get("result")
     summary = _summarize_generic_result(result)
-    if not summary:
-        return None
     # Identifiers such as spreadsheet_id live only in the call arguments, so
     # the next round cannot resume without them.
     params_summary = _summarize_tool_params(data.get("tool_params"))
+    if not summary:
+        if not params_summary:
+            return None
+        return (
+            f"- Tool {tool_name} previously returned no output "
+            f"(tool_params: {params_summary})"
+        )
     if params_summary:
         summary = f"{summary} (tool_params: {params_summary})"
     return f"- Tool {tool_name} previously returned: {summary}"

@@ -193,6 +193,37 @@ def test_summarize_tool_event_keeps_tool_params_identifiers():
     assert summary.count("tool_params:") == 1
 
 
+@pytest.mark.parametrize("result", ["", " \n\t "])
+def test_summarize_tool_event_keeps_params_when_result_is_empty(result):
+    summary = summarize_tool_event(
+        {
+            "tool_name": "read_file",
+            "success": True,
+            "tool_params": {"file_path": "/tmp/report.md"},
+            "result": result,
+        }
+    )
+
+    assert (
+        summary
+        == '- Tool read_file previously returned no output (tool_params: {"file_path": "/tmp/report.md"})'
+    )
+
+
+def test_summarize_tool_event_without_output_or_usable_params_returns_none():
+    assert (
+        summarize_tool_event(
+            {
+                "tool_name": "read_file",
+                "success": True,
+                "tool_params": {"q": "sk-live-not-a-real-key"},
+                "result": "",
+            }
+        )
+        is None
+    )
+
+
 def test_summarize_tool_event_does_not_repeat_params_for_omitted_payload():
     summary = summarize_tool_event(
         {

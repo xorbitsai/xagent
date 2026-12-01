@@ -1,6 +1,9 @@
-"""Integration tests for listing and revoking an agent's runtime keys over /v1."""
+"""Integration tests for listing, adding and revoking an agent's runtime keys
+over /v1."""
 
+import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,6 +16,7 @@ from xagent.web.models.agent_api_key import AgentApiKey
 from xagent.web.models.database import get_engine
 from xagent.web.models.workforce import Workforce
 from xagent.web.services import agent_management
+from xagent.web.services.agent_management import AgentManagementRuntime
 from xagent.web.services.agent_team_scope import (
     AgentTeamScope,
     set_agent_team_scope_hook,
@@ -159,6 +163,56 @@ def _revoke(key: str | None, agent_id: int, key_id: int):
         f"/v1/agents/{agent_id}/api-keys/{key_id}",
         headers=_bearer(key) if key is not None else {},
     )
+
+
+def _add(key: str | None, agent_id: int, body=None):
+    return client.post(
+        f"/v1/agents/{agent_id}/api-keys",
+        headers=_bearer(key) if key is not None else {},
+        json={} if body is None else body,
+    )
+
+
+def _rotate(key: str, agent_id: int):
+    return client.post(f"/v1/agents/{agent_id}/api-key", headers=_bearer(key))
+
+
+def _personal_credential() -> tuple[str, str]:
+    """A personal key's secret and its public prefix."""
+    created = client.post("/api/me/personal-keys", headers=_admin_headers()).json()
+    return created["full_key"], created["key_prefix"]
+
+
+def _record_generated_keys(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Collect the plaintext of every key the add path generates."""
+    real = agent_management.generate_api_key
+    generated: list[str] = []
+
+    def record(*args, **kwargs):
+        candidate = real(*args, **kwargs)
+        generated.append(candidate[0])
+        return candidate
+
+    monkeypatch.setattr(agent_management, "generate_api_key", record)
+    return generated
+
+
+def _added_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("runtime key added:")
+    ]
+
+
+def _compensation_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith(
+            ("Compensated undelivered", "Failed to compensate")
+        )
+    ]
 
 
 def _authenticates(runtime_key: str) -> bool:
@@ -695,6 +749,7 @@ def test_requires_a_usable_personal_key(credential):
 
     _error(_list(presented, agent_id), 401, "invalid_api_key")
     _error(_revoke(presented, agent_id, target.id), 401, "invalid_api_key")
+    _error(_add(presented, agent_id), 401, "invalid_api_key")
     assert _key_table() == before
 
 
@@ -707,3 +762,457 @@ def test_ids_outside_the_column_range_are_rejected(agent_id, key_id):
     assert _revoke(key, agent_id, key_id).status_code == 422
     if key_id == 1:
         assert _list(key, agent_id).status_code == 422
+        assert _add(key, agent_id).status_code == 422
+
+
+# ===== adding =====
+
+
+def test_add_leaves_every_other_key_unchanged():
+    key = _personal_key()
+    agent_id = _seed_agent()
+    active = _seed_key(agent_id)
+    paused = _seed_key(agent_id, paused=True)
+    revoked = _seed_key(agent_id, revoked_at=datetime.now(timezone.utc))
+    before = _key_table()
+
+    resp = _add(key, agent_id, {"label": "next"})
+
+    assert resp.status_code == 200, resp.text
+    after = _key_table()
+    assert after[:3] == before
+    assert [row[0] for row in after] == [
+        active.id,
+        paused.id,
+        revoked.id,
+        resp.json()["id"],
+    ]
+    assert _authenticates(resp.json()["full_key"])
+    assert _authenticates(active.full_key)
+
+
+def test_add_returns_the_documented_fields_once():
+    key = _personal_key()
+    agent_id = _seed_agent()
+
+    resp = _add(key, agent_id, {"label": "prod-2026-12"})
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body) == {"id", "label", "key_prefix", "full_key", "created_at"}
+    assert body["full_key"].startswith(f"xag_{body['key_prefix']}_")
+    assert datetime.fromisoformat(body["created_at"]).tzinfo is not None
+    listed = _list(key, agent_id)
+    assert [(item["id"], item["label"]) for item in listed.json()] == [
+        (body["id"], "prod-2026-12")
+    ]
+    assert body["full_key"] not in listed.text
+
+
+_LABEL_ACCEPTED = [
+    ("omitted", {}, None),
+    ("null", {"label": None}, None),
+    ("plain", {"label": "prod-2026-12"}, "prod-2026-12"),
+    ("surrounding-spaces", {"label": "  a "}, "  a "),
+    ("hundred-ascii", {"label": "a" * 100}, "a" * 100),
+    ("hundred-cjk", {"label": "中" * 100}, "中" * 100),
+    ("hundred-emoji", {"label": "\U0001f600" * 100}, "\U0001f600" * 100),
+]
+_LABEL_REFUSED = [
+    ("empty", {"label": ""}),
+    ("spaces", {"label": "   "}),
+    ("newline", {"label": "\n"}),
+    ("too-long", {"label": "a" * 101}),
+    ("nul", {"label": "a\x00b"}),
+    ("number", {"label": 5}),
+    ("extra-field", {"label": "a", "agent_id": 1}),
+    ("not-an-object", ["a"]),
+]
+
+
+@pytest.mark.parametrize(
+    ("body", "stored"),
+    [row[1:] for row in _LABEL_ACCEPTED],
+    ids=[row[0] for row in _LABEL_ACCEPTED],
+)
+def test_add_accepts_these_labels_as_sent(body, stored):
+    key = _personal_key()
+    agent_id = _seed_agent()
+
+    resp = _add(key, agent_id, body)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["label"] == stored
+    assert _stored(resp.json()["id"]).label == stored
+
+
+def test_add_accepts_a_label_an_existing_key_already_has():
+    key = _personal_key()
+    agent_id = _seed_agent()
+    existing = _seed_key(agent_id, label="prod")
+
+    resp = _add(key, agent_id, {"label": "prod"})
+
+    assert resp.status_code == 200, resp.text
+    assert {_stored(existing.id).label, _stored(resp.json()["id"]).label} == {"prod"}
+
+
+@pytest.mark.parametrize(
+    "body", [row[1] for row in _LABEL_REFUSED], ids=[row[0] for row in _LABEL_REFUSED]
+)
+def test_add_refuses_these_bodies_and_writes_nothing(body):
+    key = _personal_key()
+    agent_id = _seed_agent()
+    _seed_key(agent_id)
+    before = _key_table()
+
+    _error(_add(key, agent_id, body), 422, "invalid_input")
+
+    assert _key_table() == before
+
+
+def test_add_refuses_a_missing_body():
+    key = _personal_key()
+    agent_id = _seed_agent()
+    before = _key_table()
+
+    resp = client.post(f"/v1/agents/{agent_id}/api-keys", headers=_bearer(key))
+
+    _error(resp, 422, "invalid_input")
+    assert _key_table() == before
+
+
+@pytest.mark.parametrize("kind", _UNMANAGEABLE)
+def test_add_on_unmanageable_agent_is_agent_not_found(kind, team_scopes, monkeypatch):
+    key = _personal_key()
+    own_agent = _seed_agent()
+    own_key = _seed_key(own_agent)
+    agent_id = _unmanageable_agent(kind, team_scopes)
+    if kind != "missing":
+        _seed_key(agent_id)
+    before = _key_table()
+    real = agent_management.acquire_runtime_key_transition_fence
+    locked: list[int] = []
+
+    def record(db, locked_agent_id):
+        locked.append(locked_agent_id)
+        return real(db, locked_agent_id)
+
+    monkeypatch.setattr(
+        agent_management, "acquire_runtime_key_transition_fence", record
+    )
+
+    refused = _add(key, agent_id, {"label": "x"})
+
+    _error(refused, 404, "agent_not_found")
+    assert refused.content == _add(key, _MISSING_ID + 1).content
+    assert _key_table() == before
+    assert locked == []
+    assert _authenticates(own_key.full_key)
+    assert _add(key, own_agent).status_code == 200
+    assert locked == [own_agent]
+
+
+@pytest.mark.parametrize("lost", ["agent-restricted", "caller-demoted"])
+def test_add_rechecks_ownership_under_the_agent_lock(lost, team_scopes, monkeypatch):
+    key = _personal_key()
+    _register_second_user("bob")
+    if lost == "agent-restricted":
+        team_scopes[_user_id()] = AgentTeamScope(team_id=1, is_team_admin=False)
+        agent_id = _seed_agent("bob", team_id=1, visibility="team")
+    else:
+        team_scopes[_user_id()] = AgentTeamScope(team_id=1, is_team_admin=True)
+        agent_id = _seed_agent("bob", team_id=1, visibility="admins")
+    _seed_key(agent_id)
+    before = _key_table()
+    real = agent_management.acquire_runtime_key_transition_fence
+
+    locked: list[int] = []
+
+    def lose_access_then_lock(db, locked_agent_id):
+        locked.append(locked_agent_id)
+        if lost == "agent-restricted":
+            _set_visibility(agent_id, "admins")
+        else:
+            team_scopes[_user_id()] = AgentTeamScope(team_id=1, is_team_admin=False)
+        return real(db, locked_agent_id)
+
+    monkeypatch.setattr(
+        agent_management, "acquire_runtime_key_transition_fence", lose_access_then_lock
+    )
+
+    _error(_add(key, agent_id), 404, "agent_not_found")
+    assert locked == [agent_id]
+    assert _key_table() == before
+
+
+@pytest.mark.parametrize(
+    ("scope", "stored_as", "reachable"),
+    [
+        (
+            AgentTeamScope(team_id=1, is_team_admin=False),
+            {"team_id": 1, "visibility": "team"},
+            True,
+        ),
+        (
+            AgentTeamScope(team_id=1, is_team_admin=False),
+            {"team_id": 1, "visibility": "admins"},
+            False,
+        ),
+        (
+            AgentTeamScope(team_id=1, is_team_admin=True),
+            {"team_id": 1, "visibility": "admins"},
+            True,
+        ),
+        (None, {"owner": "admin", "team_id": 1, "visibility": "team"}, True),
+    ],
+    ids=[
+        "member-team-visible",
+        "member-restricted",
+        "team-admin-restricted",
+        "no-membership-own-team-agent",
+    ],
+)
+def test_add_follows_the_agent_ownership_rule(scope, stored_as, reachable, team_scopes):
+    key = _personal_key()
+    _register_second_user("bob")
+    if scope is not None:
+        team_scopes[_user_id()] = scope
+    agent_id = _seed_agent(stored_as.pop("owner", "bob"), **stored_as)
+    target = _seed_key(agent_id)
+
+    added = _add(key, agent_id)
+    revoked = _revoke(key, agent_id, target.id)
+
+    if reachable:
+        assert added.status_code == 200, added.text
+        assert revoked.status_code == 200, revoked.text
+    else:
+        _error(added, 404, "agent_not_found")
+        _error(revoked, 404, "agent_not_found")
+        assert [row[0] for row in _key_table()] == [target.id]
+
+
+def test_add_retries_a_prefix_collision(monkeypatch):
+    key = _personal_key()
+    agent_id = _seed_agent()
+    existing = _seed_key(agent_id)
+    real = agent_management.generate_api_key
+    candidates = iter(
+        [("xag_%s_%s" % (existing.key_prefix, "a" * 32), existing.key_prefix, "h")]
+    )
+    monkeypatch.setattr(
+        agent_management,
+        "generate_api_key",
+        lambda *args, **kwargs: next(candidates, None) or real(*args, **kwargs),
+    )
+
+    resp = _add(key, agent_id)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["key_prefix"] != existing.key_prefix
+    assert len(_key_table()) == 2
+
+
+def test_add_reports_exhausted_prefix_collisions(monkeypatch, caplog):
+    key = _personal_key()
+    agent_id = _seed_agent()
+    existing = _seed_key(agent_id)
+    before = _key_table()
+    monkeypatch.setattr(
+        agent_management,
+        "generate_api_key",
+        lambda *_a, **_k: (
+            "xag_%s_%s" % (existing.key_prefix, "a" * 32),
+            existing.key_prefix,
+            "h",
+        ),
+    )
+    caplog.set_level(logging.INFO, logger=agent_management.__name__)
+
+    resp = _add(key, agent_id)
+
+    assert _error(resp, 409, "internal_error")["message"] == (
+        "Runtime key creation conflict."
+    )
+    assert _key_table() == before
+    assert _added_lines(caplog) == []
+
+
+def test_rotate_after_add_revokes_the_added_key_too():
+    key = _personal_key()
+    agent_id = _seed_agent()
+    _seed_key(agent_id)
+    added = _add(key, agent_id).json()
+
+    rotated = _rotate(key, agent_id)
+
+    assert rotated.status_code == 200, rotated.text
+    listed = _list(key, agent_id).json()
+    assert [item["key_prefix"] for item in listed] == [rotated.json()["key_prefix"]]
+    assert _stored(added["id"]).revoked_at is not None
+    assert not _authenticates(added["full_key"])
+
+
+def test_add_logs_the_calling_credential(caplog):
+    personal, personal_prefix = _personal_credential()
+    agent_id = _seed_agent()
+    caplog.set_level(logging.INFO, logger=agent_management.__name__)
+
+    resp = _add(personal, agent_id, {"label": "line1\nline2"})
+
+    body = resp.json()
+    assert _added_lines(caplog) == [
+        f"runtime key added: credential=personal_key:{personal_prefix} "
+        f"user_id={_user_id()} agent_id={agent_id} key_id={body['id']} "
+        f"key_prefix={body['key_prefix']} label='line1\\nline2' committed=yes"
+    ]
+    assert body["full_key"] not in caplog.text
+    assert personal not in caplog.text
+
+
+@pytest.mark.parametrize("compensation", ["succeeds", "fails"])
+def test_undelivered_added_key_is_revoked_after_a_failed_response(
+    monkeypatch, caplog, compensation
+):
+    personal, personal_prefix = _personal_credential()
+    agent_id = _seed_agent()
+    active = _seed_key(agent_id)
+    paused = _seed_key(agent_id, paused=True)
+    before = _key_table()
+    generated = _record_generated_keys(monkeypatch)
+
+    def build_fails(*_args, **_kwargs):
+        raise RuntimeError("response construction failed")
+
+    monkeypatch.setattr(agent_management, "normalize_datetime_from_db", build_fails)
+    if compensation == "fails":
+
+        def compensate_fails(_receipt):
+            raise RuntimeError("compensation failed")
+
+        monkeypatch.setattr(
+            AgentManagementRuntime,
+            "_compensate_runtime_key_sync",
+            staticmethod(compensate_fails),
+        )
+    caplog.set_level(logging.INFO, logger=agent_management.__name__)
+
+    resp = _add(personal, agent_id, {"label": "gone"})
+
+    assert resp.status_code == 500, resp.text
+    after = _key_table()
+    assert after[:2] == before
+    (new_row,) = after[2:]
+    new_id, new_prefix = new_row[0], new_row[4]
+    assert _added_lines(caplog) == [
+        f"runtime key added: credential=personal_key:{personal_prefix} "
+        f"user_id={_user_id()} agent_id={agent_id} key_id={new_id} "
+        f"key_prefix={new_prefix} label='gone' committed=unknown"
+    ]
+    (compensated,) = _compensation_lines(caplog)
+    if compensation == "succeeds":
+        assert new_row[7] is not None
+        assert f"id={new_id} " in compensated
+        assert (
+            "new_key_revoked=1, prior_keys_restored=0, expected_prior=0" in compensated
+        )
+    else:
+        assert new_row[7] is None
+        assert compensated.startswith("Failed to compensate undelivered runtime key")
+        assert f"id={new_id} " in compensated
+    assert _authenticates(active.full_key)
+    assert paused.id == after[1][0]
+    assert len(generated) == 1
+    assert generated[0] not in caplog.text
+    assert personal not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_add_revokes_the_undelivered_key(monkeypatch, caplog):
+    personal, personal_prefix = _personal_credential()
+    user_id = _user_id()
+    agent_id = _seed_agent()
+    active = _seed_key(agent_id)
+    before = _key_table()
+    committed = threading.Event()
+    release = threading.Event()
+    real = agent_management.AgentManagementService.add_agent_runtime_key
+
+    def pause_after_commit(service, *args, **kwargs):
+        added = real(service, *args, **kwargs)
+        committed.set()
+        assert release.wait(timeout=30)
+        return added
+
+    monkeypatch.setattr(
+        agent_management.AgentManagementService,
+        "add_agent_runtime_key",
+        pause_after_commit,
+    )
+    caplog.set_level(logging.INFO, logger=agent_management.__name__)
+    operation = asyncio.create_task(
+        AgentManagementRuntime().add_agent_runtime_key(
+            user_id=user_id,
+            credential_ref=f"personal_key:{personal_prefix}",
+            agent_id=agent_id,
+            label="cancelled",
+        )
+    )
+
+    assert await asyncio.to_thread(committed.wait, 30)
+    operation.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(operation, timeout=30)
+
+    after = _key_table()
+    assert after[:1] == before
+    (new_row,) = after[1:]
+    assert new_row[7] is not None
+    assert len(_added_lines(caplog)) == 1
+    assert f"key_id={new_row[0]} " in _added_lines(caplog)[0]
+    assert _added_lines(caplog)[0].endswith("label='cancelled' committed=yes")
+    (compensated,) = _compensation_lines(caplog)
+    assert "new_key_revoked=1, prior_keys_restored=0, expected_prior=0" in compensated
+    assert _authenticates(active.full_key)
+
+
+def test_add_reports_a_failed_commit_as_an_error(monkeypatch, caplog):
+    personal, personal_prefix = _personal_credential()
+    agent_id = _seed_agent()
+    _seed_key(agent_id)
+    before = _key_table()
+    real_stage = AgentApiKeyService.stage_added_key
+    real_commit = Session.commit
+    staged: list[Session] = []
+
+    def stage(self, *args, **kwargs):
+        staged.append(self.db)
+        return real_stage(self, *args, **kwargs)
+
+    def commit(self):
+        if self in staged:
+            raise RuntimeError("commit failed")
+        return real_commit(self)
+
+    monkeypatch.setattr(AgentApiKeyService, "stage_added_key", stage)
+    monkeypatch.setattr(Session, "commit", commit)
+    generated = _record_generated_keys(monkeypatch)
+    caplog.set_level(logging.INFO, logger=agent_management.__name__)
+
+    resp = _add(personal, agent_id, {"label": "doomed"})
+
+    assert staged, "the key was staged before the commit failed"
+    assert resp.status_code == 500, resp.text
+    assert _key_table() == before
+    (line,) = _added_lines(caplog)
+    assert line.startswith(
+        f"runtime key added: credential=personal_key:{personal_prefix} "
+    )
+    assert line.endswith("label='doomed' committed=unknown")
+    (compensated,) = _compensation_lines(caplog)
+    assert "new_key_revoked=0" in compensated
+    assert len(generated) == 1
+    assert generated[0] not in caplog.text
+    assert personal not in caplog.text

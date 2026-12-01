@@ -5,6 +5,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Path, Query, Request
 
 from ...schemas.v1 import (
+    AgentRuntimeKeyCreateRequest,
+    AgentRuntimeKeyCreateResponse,
     AgentRuntimeKeyItem,
     AgentRuntimeKeyRevokeResponse,
     RuntimeKeyResponse,
@@ -23,6 +25,7 @@ from ...schemas.v1 import (
     V1ModelForAgent,
 )
 from ...services.agent_management import (
+    AddedRuntimeKeySnapshot,
     AgentConnectorsNotSharedError,
     AgentConnectorsSnapshot,
     AgentCreateSpec,
@@ -62,6 +65,18 @@ def _runtime_key_response(api_key: RuntimeKeySnapshot) -> RuntimeKeyResponse:
     return RuntimeKeyResponse(
         full_key=api_key.full_key,
         key_prefix=api_key.key_prefix,
+        created_at=api_key.created_at,
+    )
+
+
+def _added_runtime_key_response(
+    api_key: AddedRuntimeKeySnapshot,
+) -> AgentRuntimeKeyCreateResponse:
+    return AgentRuntimeKeyCreateResponse(
+        id=api_key.id,
+        label=api_key.label,
+        key_prefix=api_key.key_prefix,
+        full_key=api_key.full_key,
         created_at=api_key.created_at,
     )
 
@@ -391,6 +406,45 @@ async def rotate_agent_runtime_key(
     if api_key is None:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
     return _runtime_key_response(api_key)
+
+
+@router.post("/{agent_id}/api-keys", response_model=AgentRuntimeKeyCreateResponse)
+async def add_agent_runtime_key(
+    request: AgentRuntimeKeyCreateRequest,
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> AgentRuntimeKeyCreateResponse:
+    """Add one runtime key to an agent the key holder can manage.
+
+    The agent's other keys are not revoked and keep working; revoke an old
+    key with ``DELETE /v1/agents/{agent_id}/api-keys/{key_id}`` once nothing
+    uses it. This is the opposite of ``POST /v1/agents/{agent_id}/api-key``
+    (singular), which revokes all of the agent's keys, the one added here
+    included, and issues a single new one.
+
+    ``full_key`` is in this response only. If the call times out or returns a
+    5xx error, the key may still have been created: wait a few seconds, list
+    the agent's keys, and revoke any key with this label that you do not hold
+    before retrying.
+    """
+    user, key = authed
+    try:
+        api_key = await AgentManagementRuntime().add_agent_runtime_key(
+            user_id=int(user.id),
+            credential_ref=f"personal_key:{key.key_prefix}",
+            agent_id=agent_id,
+            label=request.label,
+        )
+    except KeyRotationConflict:
+        raise V1ApiError(
+            V1ErrorCode.INTERNAL_ERROR, 409, "Runtime key creation conflict."
+        )
+    if api_key is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _added_runtime_key_response(api_key)
 
 
 @router.get("/{agent_id}/api-keys", response_model=list[AgentRuntimeKeyItem])

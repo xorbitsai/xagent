@@ -46,6 +46,7 @@ from ..services.agent_store import (
     UnsharedConnectorsError,
     invalidate_agent_cache,
 )
+from ..utils.db_timezone import normalize_datetime_from_db
 from .agent_team_scope import get_agent_team_scope
 from .agent_versions import (
     VERSIONED_FIELDS,
@@ -399,6 +400,17 @@ class RuntimeKeySnapshot:
 
     full_key: str
     key_prefix: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class AddedRuntimeKeySnapshot:
+    """One-shot runtime key added next to an agent's other keys."""
+
+    id: int
+    label: str | None
+    key_prefix: str
+    full_key: str
     created_at: datetime
 
 
@@ -1072,6 +1084,63 @@ class AgentManagementService:
         )
         self.runtime_key_receipt = self.key_service.runtime_key_receipt
         return response
+
+    def add_agent_runtime_key(
+        self,
+        *,
+        user_id: int,
+        agent_id: int,
+        label: str | None,
+        runtime_key_candidate: ApiKeyCandidate | None = None,
+    ) -> AddedRuntimeKeySnapshot | None:
+        """Add one runtime key to an agent the user can manage, keeping the
+        agent's other keys as they are.
+
+        Returns ``None`` when the user cannot manage the agent. That is
+        checked before the agent row is locked and before any key is read,
+        and again under the agent's runtime-key transition fence with a
+        freshly resolved team scope, which is the check that decides.
+
+        Only the asynchronous runtime may call this: it compensates a key
+        that was committed but not delivered, using ``runtime_key_receipt``.
+        """
+        if self.store.get_owned_agent(user_id, agent_id) is None:
+            return None
+
+        def stage() -> tuple[AgentApiKey, str] | None:
+            if not acquire_runtime_key_transition_fence(self.db, agent_id):
+                return None
+            if (
+                self.store.get_owned_agent(
+                    user_id, agent_id, get_agent_team_scope(self.db, user_id)
+                )
+                is None
+            ):
+                return None
+            staged = self.key_service.stage_added_key(
+                agent_id, label=label, candidate=runtime_key_candidate
+            )
+            self.runtime_key_receipt = self.key_service.runtime_key_receipt
+            return staged
+
+        def build(
+            staged: tuple[AgentApiKey, str] | None,
+        ) -> AddedRuntimeKeySnapshot | None:
+            if staged is None:
+                return None
+            row, full_key = staged
+            self.db.refresh(row)
+            return AddedRuntimeKeySnapshot(
+                id=int(row.id),
+                label=cast("str | None", row.label),
+                key_prefix=str(row.key_prefix),
+                full_key=full_key,
+                created_at=normalize_datetime_from_db(cast(datetime, row.created_at)),
+            )
+
+        return self.key_service.complete_runtime_key_delivery(
+            stage=stage, build_response=build
+        )
 
     def _validate_models(
         self, models: dict[str, Any] | None, *, user_id: int
@@ -2619,6 +2688,97 @@ class AgentManagementRuntime:
             outcome = AgentManagementRuntime._run_runtime_key_session_operation(
                 rotate_attempt
             )
+            if (
+                isinstance(outcome.error, KeyRotationConflict)
+                and _is_runtime_key_prefix_collision(outcome.error)
+                and attempt + 1 < PREFIX_COLLISION_RETRIES
+            ):
+                continue
+            return outcome
+        error = KeyRotationConflict(
+            "Failed to generate a unique runtime key prefix after retrying."
+        )
+        return _RuntimeKeyDeliveryOutcome(
+            result=None,
+            receipt=None,
+            error=error,
+            traceback=error.__traceback__,
+        )
+
+    async def add_agent_runtime_key(
+        self,
+        *,
+        user_id: int,
+        credential_ref: str,
+        agent_id: int,
+        label: str | None,
+    ) -> AddedRuntimeKeySnapshot | None:
+        """Add a runtime key to an agent the user can manage; no other key of
+        the agent changes.
+
+        Returns ``None`` when the user cannot manage the agent. A key that was
+        written but not delivered, because the response failed or the caller
+        was cancelled, is then revoked by compensation when possible;
+        compensation can fail or find the key paused, and the key then stays.
+        Raises :class:`~.api_keys.KeyRotationConflict` when no unique key
+        prefix was found.
+
+        ``credential_ref`` names the credential the request was made with. It
+        is written to one log line for every key row that was staged and whose
+        commit was attempted; ``committed=unknown`` means the compensation
+        line that follows decides what became of the key.
+        """
+        return await self._run_runtime_key_delivery(
+            lambda: self._add_agent_runtime_key_with_retry_sync(
+                user_id=user_id,
+                credential_ref=credential_ref,
+                agent_id=agent_id,
+                label=label,
+            )
+        )
+
+    @staticmethod
+    def _add_agent_runtime_key_with_retry_sync(
+        *,
+        user_id: int,
+        credential_ref: str,
+        agent_id: int,
+        label: str | None,
+    ) -> _RuntimeKeyDeliveryOutcome[AddedRuntimeKeySnapshot]:
+        for attempt in range(PREFIX_COLLISION_RETRIES):
+            candidate = generate_api_key(None, kind=ApiKeyKind.AGENT)
+
+            def add_attempt(
+                service: AgentManagementService,
+                candidate: ApiKeyCandidate = candidate,
+            ) -> AddedRuntimeKeySnapshot | None:
+                return service.add_agent_runtime_key(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    label=label,
+                    runtime_key_candidate=candidate,
+                )
+
+            outcome = AgentManagementRuntime._run_runtime_key_session_operation(
+                add_attempt
+            )
+            receipt = outcome.receipt
+            if receipt is not None:
+                # A receipt means the key row was written and a commit was
+                # attempted. When the error is not None, the commit may or may
+                # not have happened; the compensation lines that follow, keyed
+                # by the same key id, settle what became of the key.
+                logger.info(
+                    "runtime key added: credential=%s user_id=%d agent_id=%d "
+                    "key_id=%d key_prefix=%s label=%r committed=%s",
+                    credential_ref,
+                    user_id,
+                    agent_id,
+                    receipt.key_id,
+                    receipt.key_prefix,
+                    label,
+                    "yes" if outcome.error is None else "unknown",
+                )
             if (
                 isinstance(outcome.error, KeyRotationConflict)
                 and _is_runtime_key_prefix_collision(outcome.error)

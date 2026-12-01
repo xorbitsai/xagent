@@ -10,7 +10,7 @@ import logging
 import re
 import shutil
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .....core.workspace import TaskWorkspace
 from .....skills.library import SkillScopeContext
@@ -81,14 +81,20 @@ class SkillTools:
         workspace: TaskWorkspace,
         skills_roots: Optional[List[str]] = None,
         skill_scope_context: SkillScopeContext | None = None,
+        allowed_skills_provider: Callable[[], Optional[List[str]]] | None = None,
     ):
         """Initialize with workspace binding.
 
         Args:
             workspace: The workspace to bind to
             skills_roots: Optional list of skills directory paths. If None, uses default.
+            allowed_skills_provider: Optional callable returning the skills the
+                agent may currently use. It is called on every tool call (not
+                captured at construction) so a per-turn change is honored.
+                ``None`` from the provider, or no provider, means unrestricted.
         """
         self.workspace = workspace
+        self._allowed_skills_provider = allowed_skills_provider
 
         if skills_roots is None:
             self.skills_roots = _get_all_skill_roots()
@@ -99,6 +105,14 @@ class SkillTools:
             skills_roots=[Path(p) for p in self.skills_roots],
             context=self.skill_scope_context,
         )
+
+    def _ensure_skill_allowed(self, skill_name: str) -> None:
+        """Make a skill outside the allowlist indistinguishable from a missing one."""
+        if self._allowed_skills_provider is None:
+            return
+        allowed = self._allowed_skills_provider()
+        if allowed is not None and skill_name not in set(allowed):
+            raise FileNotFoundError(f"Skill not found: '{skill_name}'")
 
     def _find_skill_dir(self, skill_name: str) -> Optional[Path]:
         """Find skill directory across all roots."""
@@ -144,6 +158,7 @@ class SkillTools:
 
         _validate_skill_name(skill)
         _validate_skill_path(path)
+        self._ensure_skill_allowed(skill)
 
         record = await self._get_skill_record(skill)
         if record is not None:
@@ -203,6 +218,7 @@ class SkillTools:
         _validate_skill_name(skill)
         if path != ".":
             _validate_skill_path(path)
+        self._ensure_skill_allowed(skill)
 
         record = await self._get_skill_record(skill)
         if record is not None:
@@ -295,6 +311,7 @@ class SkillTools:
         """
         _validate_skill_name(skill)
         _validate_skill_path(path)
+        self._ensure_skill_allowed(skill)
 
         record = await self._get_skill_record(skill)
         if record is not None:
@@ -384,12 +401,14 @@ def create_skill_tools(
     workspace: TaskWorkspace,
     skills_roots: Optional[List[str]] = None,
     skill_scope_context: SkillScopeContext | None = None,
+    allowed_skills_provider: Callable[[], Optional[List[str]]] | None = None,
 ) -> List[FunctionTool]:
     """Create skill documentation access tools bound to workspace."""
     tools_instance = SkillTools(
         workspace,
         skills_roots=skills_roots,
         skill_scope_context=skill_scope_context,
+        allowed_skills_provider=allowed_skills_provider,
     )
     return tools_instance.get_tools()
 
@@ -414,7 +433,14 @@ async def create_skill_tools_from_config(config: "BaseToolConfig") -> List[Any]:
             if hasattr(config, "get_skill_scope_context")
             else None
         )
-        return create_skill_tools(workspace, skill_scope_context=skill_scope_context)
+        # Read the allowlist on every call: AgentService.set_allowed_skills may
+        # change it between turns while these tool instances are reused.
+        get_allowed = getattr(config, "get_allowed_skills", None)
+        return create_skill_tools(
+            workspace,
+            skill_scope_context=skill_scope_context,
+            allowed_skills_provider=get_allowed if callable(get_allowed) else None,
+        )
     except Exception as e:
         logger.warning(f"Failed to create skill tools: {e}")
         return []

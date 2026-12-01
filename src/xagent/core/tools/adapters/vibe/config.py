@@ -827,6 +827,9 @@ class ToolConfig(BaseToolConfig):
     def get_allowed_skills(self) -> Optional[List[str]]:
         return self.allowed_skills
 
+    def set_allowed_skills(self, allowed_skills: Optional[List[str]]) -> None:
+        self.allowed_skills = allowed_skills
+
     def get_user_id(self) -> Optional[int]:
         return self.user_id
 

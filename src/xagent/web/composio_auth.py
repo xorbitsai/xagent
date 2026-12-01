@@ -55,8 +55,8 @@ flows associate nothing.
 Several Gmail accounts (``XAGENT_TOBY_GMAIL_MULTI_ACCOUNT_ENABLED``): an actor
 Gmail connect then adds the account instead of replacing the actor's Gmail
 rows. It replaces only the Composio row of the same Google account and the
-actor's Gmail rows that cannot run (native ones, and ones waiting for a
-reconnect), refuses a new account past ``XAGENT_TOBY_GMAIL_MAX_ACCOUNTS``
+actor's Gmail rows that cannot run (native ones, and ones whose token was
+cleared to ask for a reconnect; a token the current key cannot read is kept), refuses a new account past ``XAGENT_TOBY_GMAIL_MAX_ACCOUNTS``
 (409, and the new Composio account is deleted), and records a default so the
 account in use does not change (the first account connected becomes the
 default). Ordinary connects and other apps

@@ -54,10 +54,12 @@ its visible catalog apps (a registry app when there is one):
 deployment's own `XAGENT_OAUTH_CALLBACK_ORIGIN_MAP`, an object of callback
 alias origin to the origin it completes on. Only entries whose completion
 origin equals the expected origin add an accepted alias; entries pointing
-elsewhere are ignored. Unset or empty accepts only the expected origin. A
-region that turns on the alias entry (`XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`)
-starts the authorization on the alias and completes on the alias itself,
-which L1 does not model yet; it needs a separate adaptation.
+elsewhere are ignored. Unset or empty accepts only the expected origin. L1
+starts each launch without the regional launch header
+(`x-xagent-oauth-launch-version: 2`), so the alias entry switch
+(`XAGENT_OAUTH_ALIAS_ENTRY_ENABLED`), which applies only to regional launches,
+does not change what L1 checks. L1 does not cover a provider's regional flow
+on its alias entry.
 
 With `--completion-origin`, each launch additionally gets an
 `oauth:<provider>:completion` check (and `oauth:<provider>:composio:completion`

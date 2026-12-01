@@ -401,7 +401,7 @@ def test_callback_origin_on_an_accepted_alias_completing_on_the_expected_origin(
             "provider_callback_origin": ALIAS,
         },
         expected_origin="https://cloud.example.com",
-        accepted_origins={ALIAS},
+        alias_origins={ALIAS},
     )
 
     assert result.ok, result.reason
@@ -416,7 +416,7 @@ def test_callback_origin_on_an_accepted_alias_completing_elsewhere_fails() -> No
             "provider_callback_origin": ALIAS,
         },
         expected_origin="https://cloud.example.com",
-        accepted_origins={ALIAS},
+        alias_origins={ALIAS},
     )
 
     assert not result.ok
@@ -433,13 +433,13 @@ def test_callback_origin_outside_the_accepted_set_names_the_alias() -> None:
         status_code=200,
         payload={"callback_origin": "https://elsewhere.example.net"},
         expected_origin="https://cloud.example.com",
-        accepted_origins={ALIAS},
+        alias_origins={ALIAS},
     )
 
     assert not result.ok
     assert result.reason == (
         "callback origin is https://elsewhere.example.net, expected "
-        "https://cloud.example.com or its alias https://cloud.tobybot.ai"
+        "https://cloud.example.com or https://cloud.tobybot.ai"
     )
 
 
@@ -468,7 +468,7 @@ def test_launch_provider_origin_prefers_an_accepted_start_report() -> None:
         l1.launch_provider_origin(
             payload,
             expected_origin="https://cloud.example.com",
-            accepted_origins={ALIAS},
+            alias_origins={ALIAS},
         )
         == ALIAS
     )
@@ -481,13 +481,13 @@ def test_launch_provider_origin_falls_back_to_the_expected_origin() -> None:
         l1.launch_provider_origin(
             payload,
             expected_origin="https://cloud.example.com",
-            accepted_origins={ALIAS},
+            alias_origins={ALIAS},
         )
         == "https://cloud.example.com"
     )
     assert (
         l1.launch_provider_origin(
-            {}, expected_origin="https://cloud.example.com", accepted_origins={ALIAS}
+            {}, expected_origin="https://cloud.example.com", alias_origins={ALIAS}
         )
         == "https://cloud.example.com"
     )

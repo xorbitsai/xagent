@@ -11,7 +11,7 @@ from __future__ import annotations
 import html
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -40,16 +40,6 @@ class OAuthTarget:
     app_id: str
     needs_account: bool = False
     auth_backend: str | None = None
-
-
-def _accepted_origins(
-    expected_origin: str | None, accepted_origins: Iterable[str]
-) -> set[str]:
-    """The expected origin plus the normalized alias origins accepted for it."""
-    accepted = set(accepted_origins)
-    if expected_origin is not None:
-        accepted.add(expected_origin)
-    return accepted
 
 
 def format_result(result: CheckResult) -> str:
@@ -195,19 +185,33 @@ def normalize_origin(value: object) -> str | None:
     return f"{scheme}://{host}:{port}"
 
 
+def _alias_completion_result(
+    name: str, alias: str, completion: str, expected_origin: str
+) -> CheckResult:
+    """A start on an accepted alias must also complete on the expected origin."""
+    if completion == normalize_origin(expected_origin):
+        return CheckResult(name, True)
+    return CheckResult(
+        name,
+        False,
+        f"callback origin {alias} is an alias of {expected_origin}, "
+        f"but the completion origin is {completion}",
+    )
+
+
 def check_callback_origin(
     provider: str,
     *,
     status_code: int,
     payload: object,
     expected_origin: str,
-    accepted_origins: Iterable[str] = (),
+    alias_origins: Collection[str] = (),
 ) -> CheckResult:
     """The provider's configured callback must live on this environment.
 
     Read from the launch start, so it is checked even when the client ID is
-    missing and the redirect is never built. ``accepted_origins`` names the
-    normalized alias origins the deployment's callback map translates back to
+    missing and the redirect is never built. ``alias_origins`` names only the
+    normalized aliases the deployment's callback map translates back to
     ``expected_origin``; an alias passes only when the start also reports
     ``expected_origin`` as the completion origin.
     """
@@ -221,7 +225,8 @@ def check_callback_origin(
     # The frontend uses callback_origin for the popup completion message. It
     # must remain a usable origin even when a newer field names the provider
     # callback separately.
-    if start_callback_origin(payload) is None:
+    completion = start_callback_origin(payload)
+    if completion is None:
         return CheckResult(name, False, "launch start returned no callback origin")
     actual = start_provider_callback_origin(payload)
     if actual is None:
@@ -229,30 +234,13 @@ def check_callback_origin(
             name, False, "launch start returned no provider callback origin"
         )
     expected = normalize_origin(expected_origin)
-    accepted = _accepted_origins(expected, accepted_origins)
     if actual == expected:
         return CheckResult(name, True)
-    if actual in accepted:
-        completion = start_callback_origin(payload)
-        if completion != expected:
-            return CheckResult(
-                name,
-                False,
-                f"callback origin {actual} is an alias of {expected_origin}, "
-                f"but the completion origin is {completion}",
-            )
-        return CheckResult(name, True)
-    aliases = sorted(origin for origin in accepted if origin != expected)
-    if not aliases:
-        return CheckResult(
-            name, False, f"callback origin is {actual}, expected {expected_origin}"
-        )
-    noun = "alias" if len(aliases) == 1 else "aliases"
+    if actual in alias_origins:
+        return _alias_completion_result(name, actual, completion, expected_origin)
+    expected_text = " or ".join([expected_origin, *sorted(alias_origins)])
     return CheckResult(
-        name,
-        False,
-        f"callback origin is {actual}, expected {expected_origin} "
-        f"or its {noun} {', '.join(aliases)}",
+        name, False, f"callback origin is {actual}, expected {expected_text}"
     )
 
 
@@ -312,20 +300,17 @@ def launch_provider_origin(
     payload: object,
     *,
     expected_origin: str,
-    accepted_origins: Iterable[str] = (),
+    alias_origins: Collection[str] = (),
 ) -> str:
     """The provider-facing origin a launch's redeem must use.
 
-    A start that reports an accepted origin pins the redeem to it, so the two
-    cannot disagree; ``accepted_origins`` are the normalized aliases the
+    A start that reports an accepted alias pins the redeem to it, so the two
+    cannot disagree; ``alias_origins`` are the normalized aliases the
     deployment maps back to ``expected_origin``. A missing or unaccepted report
     leaves the expected origin, which the redeem then has to match.
     """
-    expected = normalize_origin(expected_origin)
     reported = start_provider_callback_origin(payload)
-    if reported is not None and reported in _accepted_origins(
-        expected, accepted_origins
-    ):
+    if reported is not None and reported in alias_origins:
         return reported
     return expected_origin
 

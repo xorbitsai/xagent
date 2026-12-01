@@ -276,6 +276,22 @@ def test_a_callback_alias_mapped_to_the_expected_origin_passes() -> None:
     assert "PASS oauth:google:authorize" in lines
 
 
+def test_the_callback_origin_map_normalizes_its_keys_and_values() -> None:
+    fake = FakeDeployment()
+    fake.provider_callback_origins["google"] = CALLBACK_ALIAS
+
+    code, lines = _run(
+        fake,
+        "--callback-origin-map",
+        '{"HTTPS://Cloud.TobyBot.ai:443/": "https://Cloud.Example.COM:443/"}',
+    )
+
+    assert code == 0, lines
+    assert _failures(lines) == []
+    assert "PASS oauth:google:callback" in lines
+    assert "PASS oauth:google:authorize" in lines
+
+
 def test_the_callback_origin_map_environment_variable_is_read() -> None:
     fake = FakeDeployment()
     fake.provider_callback_origins["google"] = CALLBACK_ALIAS
@@ -347,7 +363,7 @@ def test_a_map_value_pointing_elsewhere_does_not_accept_the_alias() -> None:
         "FAIL oauth:google:callback: callback origin is https://cloud.tobybot.ai, "
         "expected https://cloud.example.com"
     ) in lines
-    assert not [line for line in lines if "or its alias" in line]
+    assert not [line for line in lines if "or https://" in line]
 
 
 def test_a_base_start_with_an_alias_redeem_fails_authorize() -> None:
@@ -386,7 +402,7 @@ def test_an_alias_start_with_a_base_redeem_fails_authorize() -> None:
 
 
 def test_providers_on_the_base_and_on_an_alias_pass_in_one_run() -> None:
-    # The live stage SG/AU shape: only some providers moved to the alias.
+    # The live production SG/AU shape: only some providers moved to the alias.
     fake = FakeDeployment()
     fake.provider_callback_origins["google"] = CALLBACK_ALIAS
 

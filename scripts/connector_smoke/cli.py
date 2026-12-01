@@ -54,7 +54,7 @@ def run_l1(
     expected_origin_explicit: bool,
     oauth_accounts: Mapping[str, str],
     expected_completion_origin: str | None = None,
-    accepted_origins: frozenset[str] = frozenset(),
+    alias_origins: frozenset[str] = frozenset(),
 ) -> list[l1.CheckResult]:
     try:
         client.login(login, password, login_field=login_field, login_start=login_start)
@@ -77,7 +77,7 @@ def run_l1(
                     expected_completion_origin,
                     expected_origin,
                     expected_origin_explicit,
-                    accepted_origins,
+                    alias_origins,
                 )
             )
         else:
@@ -88,7 +88,7 @@ def run_l1(
                     expected_origin,
                     oauth_accounts,
                     expected_completion_origin,
-                    accepted_origins,
+                    alias_origins,
                 )
             )
     return results
@@ -101,7 +101,7 @@ def _check_composio_target(
     expected_completion_origin: str | None,
     expected_origin: str,
     expected_origin_explicit: bool,
-    accepted_origins: frozenset[str],
+    alias_origins: frozenset[str],
 ) -> list[l1.CheckResult]:
     provider = target.provider
     name = f"oauth:{provider}:composio"
@@ -149,7 +149,7 @@ def _check_composio_target(
                 status_code=start.status_code,
                 payload=start.payload,
                 expected_origin=expected_origin,
-                accepted_origins=accepted_origins,
+                alias_origins=alias_origins,
             )
         )
         if origin is None:
@@ -182,7 +182,7 @@ def _check_composio_target(
                 l1.launch_provider_origin(
                     start.payload,
                     expected_origin=expected_origin,
-                    accepted_origins=accepted_origins,
+                    alias_origins=alias_origins,
                 )
                 if expected_origin_explicit
                 else origin
@@ -198,7 +198,7 @@ def _check_oauth_target(
     expected_origin: str,
     oauth_accounts: Mapping[str, str],
     expected_completion_origin: str | None,
-    accepted_origins: frozenset[str],
+    alias_origins: frozenset[str],
 ) -> list[l1.CheckResult]:
     provider = target.provider
     account = oauth_accounts.get(provider)
@@ -220,7 +220,7 @@ def _check_oauth_target(
             status_code=start.status_code,
             payload=start.payload,
             expected_origin=expected_origin,
-            accepted_origins=accepted_origins,
+            alias_origins=alias_origins,
         )
     ]
     if expected_completion_origin is not None:
@@ -250,7 +250,7 @@ def _check_oauth_target(
             expected_origin=l1.launch_provider_origin(
                 start.payload,
                 expected_origin=expected_origin,
-                accepted_origins=accepted_origins,
+                alias_origins=alias_origins,
             ),
         )
     )
@@ -439,15 +439,9 @@ def main(
         expected_completion_origin = l1.normalize_origin(args.completion_origin)
         if expected_completion_origin is None:
             parser.error("--completion-origin must be an http(s) origin")
-    callback_origin_map = _parse_origin_map(args.callback_origin_map, parser)
-    accepted_origins = {
-        expected_origin,
-        *(
-            alias
-            for alias, completion in callback_origin_map.items()
-            if completion == expected_origin
-        ),
-    }
+    alias_origins = _mapped_aliases(
+        _parse_origin_map(args.callback_origin_map, parser), expected_origin
+    )
     try:
         cookies = _parse_pairs(
             _arg_or_env(args.cookie, env, ENV_COOKIES), separator=";"
@@ -489,7 +483,7 @@ def main(
             expected_origin_explicit=bool(args.callback_origin),
             oauth_accounts=oauth_accounts,
             expected_completion_origin=expected_completion_origin,
-            accepted_origins=frozenset(accepted_origins),
+            alias_origins=alias_origins,
         )
 
     return _report(results, out)
@@ -726,11 +720,22 @@ def _parse_list(values: Iterable[str]) -> set[str]:
     }
 
 
+def _mapped_aliases(
+    origin_map: Mapping[str, str], expected_origin: str
+) -> frozenset[str]:
+    """The map's aliases that translate back to the expected origin."""
+    return frozenset(
+        alias
+        for alias, completion in origin_map.items()
+        if completion == expected_origin
+    )
+
+
 def _parse_origin_map(
     value: str | None, parser: argparse.ArgumentParser
 ) -> dict[str, str]:
     """The deployment's callback alias map as origin to origin, empty when unset."""
-    if not value or not value.strip():
+    if not value:
         return {}
     try:
         parsed = json.loads(value)

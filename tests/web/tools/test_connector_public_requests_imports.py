@@ -48,6 +48,7 @@ MIGRATED_MODULES = [
             "word",
             "xero",
             "zendesk",
+            "zoho_desk",
             "zoom",
         )
     ],

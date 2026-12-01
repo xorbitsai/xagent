@@ -90,6 +90,7 @@ ERROR_ENVELOPE_SERVER_MODULES = frozenset(
         "word",
         "xero",
         "zendesk",
+        "zoho_desk",
         "zoom",
     }
 )

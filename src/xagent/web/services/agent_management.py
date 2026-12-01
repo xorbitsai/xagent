@@ -49,7 +49,7 @@ from ..services.agent_store import (
 )
 from .agent_team_scope import get_agent_team_scope
 from .triggers import (
-    collect_github_trigger_teardowns_for_agent,
+    collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
 from .api_keys import (
@@ -739,9 +739,7 @@ class AgentManagementService:
         agent_team_id = cast("int | None", agent.team_id)
         # The agent's triggers cascade away with it; snapshot the ones that own
         # external resources first so their teardown can run after the commit.
-        trigger_teardowns = collect_github_trigger_teardowns_for_agent(
-            self.db, agent_id
-        )
+        trigger_teardowns = collect_github_trigger_teardowns(self.db, agent_id=agent_id)
         try:
             self.store.stage_delete_agent(agent)
             self.db.commit()

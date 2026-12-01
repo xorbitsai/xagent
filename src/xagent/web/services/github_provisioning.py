@@ -197,7 +197,7 @@ def create_hook(
         )
     except requests.RequestException as exc:
         raise GithubProvisioningError(
-            f"GitHub is unreachable ({type(exc).__name__}); will retry"
+            f"GitHub is unreachable ({type(exc).__name__}); save the trigger again to retry"
         ) from exc
     if int(response.status_code) != 201:
         _raise_for(response, repository, "create the webhook")
@@ -223,7 +223,7 @@ def update_hook(
         )
     except requests.RequestException as exc:
         raise GithubProvisioningError(
-            f"GitHub is unreachable ({type(exc).__name__}); will retry"
+            f"GitHub is unreachable ({type(exc).__name__}); save the trigger again to retry"
         ) from exc
     if int(response.status_code) == 404:
         return None

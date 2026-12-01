@@ -393,15 +393,11 @@ class GithubProvider:
                         secret=secret,
                         events=events,
                     )
-                # The row may have changed during the HTTP call (SQLite has no
-                # row lock). Persist the binding only if it still targets this
-                # repository; otherwise a concurrent update/delete owns the
-                # row, and its teardown removes this hook by callback URL.
+                # The row may have been deleted during the HTTP call (SQLite has
+                # no row lock); its deleter's teardown removes this hook by
+                # callback URL, so there is nothing to persist.
                 latest = lock_trigger_row(db, trigger_id)
-                if latest is None or (
-                    str(self.validate_config(_stored_config(latest)).repository).lower()
-                    != repository.lower()
-                ):
+                if latest is None:
                     db.rollback()
                     return RegistrationResult(status=TriggerProvisioningStatus.PENDING)
                 binding = join_binding(repository.lower(), hook.hook_id)
@@ -412,6 +408,12 @@ class GithubProvider:
                     TriggerProvisioningStatus.ACTIVE.value,
                 )
                 setattr(latest, "provisioning_error", None)
+                stored = _stored_config(latest)
+                if stored.get("oauth_account_id") is None:
+                    # Pin the account that created the hook: teardown must use
+                    # it even after a newer GitHub account is connected.
+                    stored["oauth_account_id"] = int(account.id)
+                    setattr(latest, "config", stored)
                 db.add(latest)
                 db.commit()
                 return RegistrationResult(

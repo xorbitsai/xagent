@@ -731,10 +731,41 @@ def _validate_config(
             oauth_account_id=getattr(typed, "oauth_account_id", None),
         )
     if trigger_type == TriggerType.GITHUB.value:
+        if existing_config is not None:
+            _keep_github_binding_identity(config, typed, existing_config)
         # The repository binding; the provider appends "#<hook id>" once the
         # hook exists.
         return str(typed.repository).lower()
     return None
+
+
+def _keep_github_binding_identity(
+    config: dict[str, Any], typed: Any, existing_config: dict[str, Any]
+) -> None:
+    """Pin a GitHub trigger's repository and account for its whole lifetime.
+
+    The webhook lives on one repository and was created with one account, and
+    every teardown path depends on both staying put; changing either means
+    creating a new trigger. An omitted account keeps the stored one.
+    """
+    try:
+        existing = parse_trigger_config(TriggerType.GITHUB.value, existing_config)
+    except ValidationError:
+        return  # unreadable legacy config: nothing to pin against
+    if str(typed.repository).lower() != str(existing.repository).lower():
+        raise TriggerServiceError(
+            "A GitHub trigger's repository cannot be changed; "
+            "create a new trigger for the other repository"
+        )
+    if existing.oauth_account_id is None:
+        return
+    if typed.oauth_account_id is None:
+        config["oauth_account_id"] = existing.oauth_account_id
+    elif int(typed.oauth_account_id) != int(existing.oauth_account_id):
+        raise TriggerServiceError(
+            "A GitHub trigger's connected account cannot be changed; "
+            "create a new trigger to use another account"
+        )
 
 
 def _trigger_connector_runtime_payload(config: dict[str, Any] | None) -> Any:
@@ -815,25 +846,22 @@ def _unregister_trigger_binding(
     )
 
 
-def collect_github_trigger_teardowns_for_agent(
-    db: Session, agent_id: int
+def collect_github_trigger_teardowns(
+    db: Session, *, agent_id: int | None = None, workforce_id: int | None = None
 ) -> list[tuple[AgentTrigger, str, dict[str, Any], str | None]]:
-    """Snapshot an agent's GitHub triggers before the agent's cascade delete.
+    """Snapshot an owner's GitHub triggers before its cascade delete.
 
-    GitHub teardown is keyed on each trigger's immutable callback id and its
-    repository, so the snapshot cannot go stale under a concurrent first
-    registration. Triggers are expunged so the tuples stay readable from the
-    worker threads of :func:`unregister_deleted_trigger_bindings`.
+    A GitHub trigger's repository and account never change, so the snapshot
+    cannot go stale. Triggers are expunged so the tuples stay readable from
+    the worker threads of :func:`unregister_deleted_trigger_bindings`.
     """
+    query = db.query(AgentTrigger).filter(AgentTrigger.type == TriggerType.GITHUB.value)
+    if agent_id is not None:
+        query = query.filter(AgentTrigger.agent_id == agent_id)
+    if workforce_id is not None:
+        query = query.filter(AgentTrigger.workforce_id == workforce_id)
     teardowns: list[tuple[AgentTrigger, str, dict[str, Any], str | None]] = []
-    for trigger in (
-        db.query(AgentTrigger)
-        .filter(
-            AgentTrigger.agent_id == agent_id,
-            AgentTrigger.type == TriggerType.GITHUB.value,
-        )
-        .all()
-    ):
+    for trigger in query.all():
         config = dict(trigger.config or {})
         resource_id = str(trigger.resource_id) if trigger.resource_id else None
         db.expunge(trigger)

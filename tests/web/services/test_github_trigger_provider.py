@@ -466,24 +466,82 @@ def test_unchanged_update_reuses_hook_and_rotation_pushes_new_secret(
     assert github.calls[-1][2]["config"]["secret"] == _secret(trigger)
 
 
-def test_changing_repository_moves_the_hook(db_session, owner, github):
+def test_repository_cannot_be_changed_after_creation(db_session, owner, github):
     user, agent = owner
     _connect_github(db_session, user)
     trigger = _create(db_session, user, agent)
 
+    with pytest.raises(TriggerServiceError, match="repository cannot be changed"):
+        update_agent_trigger(
+            db_session,
+            user_id=user.id,
+            agent_id=agent.id,
+            trigger_id=trigger.id,
+            updates={"config": {"repository": "Acme/Gadgets"}},
+        )
+    # Same repository with different casing is the same repository.
     update_agent_trigger(
         db_session,
         user_id=user.id,
         agent_id=agent.id,
         trigger_id=trigger.id,
-        updates={"config": {"repository": "Acme/Gadgets"}},
+        updates={"config": {"repository": "acme/widgets"}},
+    )
+    assert trigger.resource_id == "acme/widgets#1001"
+
+
+def test_account_is_pinned_at_registration_and_cannot_be_changed(
+    db_session, owner, github
+):
+    user, agent = owner
+    first = _connect_github(db_session, user, token="gho_test", provider_user_id="1")
+    other = _connect_github(db_session, user, token="gho_other", provider_user_id="2")
+    trigger = create_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_type="github",
+        config={"repository": "Acme/Widgets", "oauth_account_id": first.id},
+    )[0]
+    assert trigger.config["oauth_account_id"] == first.id
+
+    # An update that omits the account keeps the pinned one.
+    update_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_id=trigger.id,
+        updates={"config": {"repository": "Acme/Widgets", "event_types": ["push"]}},
+    )
+    assert trigger.config["oauth_account_id"] == first.id
+    with pytest.raises(TriggerServiceError, match="account cannot be changed"):
+        update_agent_trigger(
+            db_session,
+            user_id=user.id,
+            agent_id=agent.id,
+            trigger_id=trigger.id,
+            updates={
+                "config": {"repository": "Acme/Widgets", "oauth_account_id": other.id}
+            },
+        )
+
+
+def test_default_account_is_pinned_so_a_newer_connection_cannot_hijack_teardown(
+    db_session, owner, github
+):
+    user, agent = owner
+    _connect_github(db_session, user, token="gho_test", provider_user_id="1")
+    trigger = _create(db_session, user, agent)  # no account id: newest is used
+    assert trigger.config["oauth_account_id"] is not None
+    _connect_github(db_session, user, token="gho_newer", provider_user_id="2")
+    github.tokens.clear()
+
+    delete_agent_trigger(
+        db_session, user_id=user.id, agent_id=agent.id, trigger_id=trigger.id
     )
 
-    assert github.methods() == ["POST", "GET", "DELETE", "POST"]
-    assert github.calls[2][1].endswith("/repos/Acme/Widgets/hooks/1001") or (
-        github.calls[2][1].endswith("/repos/acme/widgets/hooks/1001")
-    )
-    assert trigger.resource_id == "acme/gadgets#1002"
+    assert github.hooks == {}
+    assert set(github.tokens) == {"Bearer gho_test"}
 
 
 def test_permission_failure_is_a_provisioning_error(db_session, owner, github):
@@ -643,6 +701,26 @@ def test_teardown_keeps_the_rotated_oauth_pair(
         fresh.close()
 
 
+def _wait_for(predicate, timeout: float = 20.0) -> None:
+    """Poll until predicate() is true; the observable acknowledgment of a race step."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not reached")
+
+
+def _committed(trigger_id: int, read):
+    """Read a trigger value through a fresh session (what other requests see)."""
+    db = next(get_db())
+    try:
+        row = db.get(AgentTrigger, trigger_id)
+        return None if row is None else read(row)
+    finally:
+        db.close()
+
+
 def _in_thread(fn):
     """Run fn in a thread; join() re-raises its exception."""
     box: dict[str, Any] = {}
@@ -710,7 +788,8 @@ def test_stale_reassertion_cannot_overwrite_a_newer_secret(db_session, owner, gi
             user_id, agent_id, trigger_id, {"rotate_secret": True}
         )
     )
-    time.sleep(1)  # the rotation commits, then waits on the busy hook
+    # The rotation has committed its new secret while the old PATCH is blocked.
+    _wait_for(lambda: _committed(trigger_id, lambda r: _secret(r)) != initial_secret)
     release.set()
     older()
     newer()
@@ -745,7 +824,8 @@ def test_delayed_disable_cannot_delete_a_re_enabled_hook(db_session, owner, gith
     enable = _in_thread(
         lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
     )
-    time.sleep(1)
+    # The re-enable has committed while the disable's DELETE is still blocked.
+    _wait_for(lambda: _committed(trigger_id, lambda r: bool(r.enabled)) is True)
     release.set()
     disable()
     enable()
@@ -781,9 +861,7 @@ def test_unregister_skips_a_hook_the_enabled_trigger_still_owns(
     assert 1001 in github.hooks
 
 
-def test_delete_waits_for_a_first_registration_and_removes_its_hook(
-    db_session, owner, github
-):
+def test_delete_racing_a_first_registration_removes_its_hook(db_session, owner, github):
     user, agent = owner
     _connect_github(db_session, user)
     disabled = create_agent_trigger(
@@ -820,7 +898,8 @@ def test_delete_waits_for_a_first_registration_and_removes_its_hook(
             db.close()
 
     delete = _in_thread(_delete)
-    time.sleep(1)
+    # The delete has committed while the registration's POST is still blocked.
+    _wait_for(lambda: _committed(trigger_id, lambda r: r.id) is None)
     release.set()
     try:
         enable()
@@ -907,50 +986,6 @@ def test_teardown_with_a_hookless_snapshot_still_removes_the_hook(
     unregister_deleted_trigger_bindings([stale])
 
     assert github.hooks == {}
-
-
-def test_repository_move_racing_first_registration_removes_the_old_hook(
-    db_session, owner, github
-):
-    user, agent = owner
-    _connect_github(db_session, user)
-    disabled = create_agent_trigger(
-        db_session,
-        user_id=user.id,
-        agent_id=agent.id,
-        trigger_type="github",
-        enabled=False,
-        config={"repository": "Acme/Widgets"},
-    )[0]
-    trigger_id, agent_id, user_id = disabled.id, agent.id, user.id
-
-    entered = threading.Event()
-    release = threading.Event()
-
-    def _gate():
-        entered.set()
-        assert release.wait(20)
-
-    github.post_gate = _gate
-    enable = _in_thread(
-        lambda: _update_in_new_session(user_id, agent_id, trigger_id, {"enabled": True})
-    )
-    assert entered.wait(20)
-    github.post_gate = None
-    move = _in_thread(
-        lambda: _update_in_new_session(
-            user_id,
-            agent_id,
-            trigger_id,
-            {"config": {"repository": "Acme/Gadgets"}},
-        )
-    )
-    time.sleep(1)
-    release.set()
-    enable()
-    move()
-
-    assert sorted(github.hook_repos[h] for h in github.hooks) == ["acme/gadgets"]
 
 
 def test_deleting_an_agent_removes_its_github_hooks(db_session, owner, github):

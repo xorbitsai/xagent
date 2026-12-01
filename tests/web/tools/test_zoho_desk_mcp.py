@@ -984,7 +984,9 @@ def test_message_getter_keeps_the_text_whatever_the_field_order(
     assert payload[field]["plainText"] == text
     assert payload[field]["id"] == "m1"
     assert payload[field]["isPublic"] is False
+    # The text is whole, so the message only reports the HTML left out.
     assert "content" in payload["message"]
+    assert "cut" not in payload["message"]
 
 
 @pytest.mark.parametrize(("call", "field"), _GETTERS)
@@ -1027,3 +1029,51 @@ def test_message_getter_that_fits_is_returned_whole(
     payload = _payload(call())
     assert payload[field] == record
     assert "truncated" not in payload
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_gives_the_text_priority_over_metadata(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    """Metadata smaller than the cap but bigger than the room left for the
+    text is dropped before the text is cut, and the message lists only the
+    first few dropped names."""
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 4000)
+    text = "z" * 3000
+    many = {f"field{n:03d}": "v" * 20 for n in range(60)}
+    _install(monkeypatch, _ok(_body_last(text, **many)))
+    raw = call()
+    payload = _payload(raw)
+    assert len(raw) <= 4000
+    assert payload[field]["plainText"] == text
+    assert payload[field]["id"] == "m1"
+    assert "cut" not in payload["message"]
+    assert "more" in payload["message"]
+
+
+@pytest.mark.parametrize(("call", "field"), _GETTERS)
+def test_message_getter_uses_the_html_when_plain_text_is_empty(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
+):
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 1000)
+    html = "<p>" + "y" * 5000 + "</p>"
+    _install(monkeypatch, _ok({"id": "m1", "plainText": "", "content": html}))
+    payload = _payload(call())
+    assert html.startswith(payload[field]["content"])
+    assert len(payload[field]["content"]) > 500
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_page_at_a_36_character_cap_survives_the_parent_output_filter(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, count: int
+):
+    """Through the no-spill path: the parent filter cuts strings at the same
+    cap, and the result must still parse."""
+    from xagent.core.tools.adapters.vibe.output_filter import OutputValueFilter
+
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 36)
+    _install(monkeypatch, _ok({"data": [{"id": str(n)} for n in range(count)]}))
+    filtered = OutputValueFilter(
+        max_chars=36, max_fields=1000, max_recursion=20
+    ).filter(zoho_desk.zoho_desk_list_ticket_comments("9"))
+    assert json.loads(filtered)["truncated"] is True

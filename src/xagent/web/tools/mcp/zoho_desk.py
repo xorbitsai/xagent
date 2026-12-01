@@ -81,6 +81,8 @@ _URL_QUERY_PATTERN = re.compile(r"(/[^\s?'\"()<>]*)\?[^\s'\"()<>]+")
 DEFAULT_TIMEOUT_SECONDS = 30
 # A rate-limited GET is retried once, only when Zoho names a short wait.
 MAX_RETRY_AFTER_SECONDS = 30
+# How many left-out field names a trimmed record's message lists.
+_MAX_NAMED_FIELDS = 10
 
 
 class _OutcomeUnknownError(RuntimeError):
@@ -449,11 +451,11 @@ def _success_with_body(field: str, record: dict[str, Any]) -> str:
     does not fit the output limit.
 
     The generic dict trimming keeps a prefix of keys in response order, which
-    can drop both body fields and keep only metadata. Here the body comes
-    first: the HTML ``content`` is left out when ``plainText`` is there, the
-    other fields are dropped largest first (``id`` is always kept), and the
-    text is cut to what still fits, with ``truncated`` and a message saying
-    what was left out.
+    can drop both body fields and keep only metadata. Here the text comes
+    first: the HTML ``content`` is left out when there is plain text, other
+    fields are dropped largest first while the whole text still does not fit
+    (``id`` is always kept), and only then is the text cut. ``truncated``
+    and ``message`` say what was left out and whether the text was cut.
     """
     max_output_length = get_tool_max_output_length()
     full = _success(**{field: record})
@@ -461,7 +463,11 @@ def _success_with_body(field: str, record: dict[str, Any]) -> str:
         return full
 
     source = next(
-        (key for key in ("plainText", "content") if isinstance(record.get(key), str)),
+        (
+            key
+            for key in ("plainText", "content")
+            if isinstance(record.get(key), str) and record[key]
+        ),
         None,
     )
     if source is None:
@@ -472,13 +478,21 @@ def _success_with_body(field: str, record: dict[str, Any]) -> str:
 
     def _build(kept_meta: dict[str, Any], body: str) -> str:
         omitted = left_out + sorted(set(meta) - set(kept_meta))
-        note = f"{source} was cut to fit the output size limit"
+        notes = []
+        if len(body) < len(text):
+            notes.append(f"{source} was cut to fit the output size limit")
         if omitted:
-            note += f"; left out: {', '.join(omitted)}"
+            shown = ", ".join(omitted[:_MAX_NAMED_FIELDS])
+            more = len(omitted) - _MAX_NAMED_FIELDS
+            notes.append(
+                "left out to fit the output size limit: "
+                + shown
+                + (f" and {more} more" if more > 0 else "")
+            )
         return _success(
             **{field: {**kept_meta, source: body}},
             truncated=True,
-            message=note + ".",
+            message="; ".join(notes) + ".",
         )
 
     kept = dict(meta)
@@ -487,14 +501,18 @@ def _success_with_body(field: str, record: dict[str, Any]) -> str:
         key=lambda k: len(json.dumps(kept[k], ensure_ascii=False, default=str)),
         reverse=True,
     )
-    while len(_build(kept, "")) > max_output_length and droppable:
+    while len(_build(kept, text)) > max_output_length and droppable:
         kept.pop(droppable.pop(0))
     if len(_build(kept, "")) > max_output_length:
         # Not even the id and an empty body fit (a tiny configured limit).
         return success_with_capped_dict(field, record)
 
-    # The longest prefix of the text that still fits.
-    low, high = 0, len(text)
+    whole = _build(kept, text)
+    if len(whole) <= max_output_length:
+        return whole
+    # The longest prefix that still fits. Every cut version carries the same
+    # "was cut" note, so length only grows with the prefix from here.
+    low, high = 0, len(text) - 1
     while low < high:
         middle = (low + high + 1) // 2
         if len(_build(kept, text[:middle])) <= max_output_length:

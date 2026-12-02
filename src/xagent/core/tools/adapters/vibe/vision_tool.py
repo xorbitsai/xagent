@@ -64,11 +64,11 @@ class VisionTool:
         # visual model is configured) is not a usable default: no core, no
         # default id, so the tool asks for ``model_id`` instead of promising a
         # default that would only refuse.
-        _has_vision = model_reads_images(vision_model)
-        self._default_id = (
-            getattr(vision_model, "model_id", None) if _has_vision else None
-        )
-        self.core = self._create_core(vision_model) if _has_vision else None
+        self._default_id: str | None = None
+        self.core: VisionCore | None = None
+        if vision_model is not None and model_reads_images(vision_model):
+            self._default_id = getattr(vision_model, "model_id", None)
+            self.core = self._create_core(vision_model)
 
     def _create_core(self, model: BaseLLM) -> VisionCore:
         workspace = self.workspace

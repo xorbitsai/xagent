@@ -4,9 +4,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { resolveTranslation } from "@/i18n/translations"
 import type { ConnectorConnectResult } from "@/lib/page-extension-contracts"
-import { cosmosConnector, cosmosResultCard } from "./fixtures"
+import { cosmosConnector, cosmosResultCard, googleConnector, zendeskConnector } from "./fixtures"
 
-const api = vi.hoisted(() => ({ saveConnector: vi.fn(), skipConnector: vi.fn(), getConnectorState: vi.fn(), resumeConnector: vi.fn() }))
+const api = vi.hoisted(() => ({ saveConnector: vi.fn(), skipConnector: vi.fn(), getConnectorState: vi.fn(), resumeConnector: vi.fn(), completeConnector: vi.fn() }))
+const popup = vi.hoisted(() => ({ openBuiltinOAuthPopup: vi.fn() }))
+vi.mock("@/lib/oauth-connect", () => popup)
 vi.mock("@/lib/connector-connect", () => api)
 vi.mock("@/contexts/i18n-context", () => ({
   useI18n: () => ({
@@ -348,6 +350,95 @@ describe("ConnectorConnectCard", () => {
       await waitFor(() => expect(api.resumeConnector).toHaveBeenCalledTimes(2))
       expect(await screen.findByText("Couldn't continue the task. Try again.")).toBeInTheDocument()
     })
+  })
+})
+
+describe("ConnectorConnectCard native route", () => {
+  const props = (over: Record<string, unknown> = {}) => ({ connector: googleConnector, pending: true, ...over })
+  beforeEach(() => {
+    Object.values(api).forEach((m) => m.mockReset())
+    popup.openBuiltinOAuthPopup.mockReset()
+    api.getConnectorState.mockResolvedValue(result({ state: "pending", taskResumed: null }))
+  })
+  afterEach(() => cleanup())
+
+  it("shows the sign-in button, Not now and the note, with no fields", async () => {
+    render(<ConnectorConnectCard {...props()} />)
+    expect(screen.getByText("Native")).toBeInTheDocument()
+    expect(screen.getByText("Not connected")).toBeInTheDocument()
+    expect(screen.getByText("Lets your team use events and schedules")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled()
+    expect(screen.getByText("Opens Google Calendar's own sign-in. I never see your password.")).toBeInTheDocument()
+    expect(screen.queryByRole("textbox")).toBeNull()
+    await act(async () => {})
+  })
+
+  it("runs the app-scoped popup, then asks the host to complete, and settles connected", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: true })
+    api.completeConnector.mockResolvedValue(result({ secretMasked: null, taskResumed: true }))
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith({ provider: "google", appId: "google-calendar", account: undefined })
+    expect(api.completeConnector).toHaveBeenCalledWith(googleConnector.interaction_id)
+    expect(screen.getByText("Connected")).toBeInTheDocument()
+    expect(screen.queryByText(/stored in your vault/)).toBeNull()
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull()
+  })
+
+  it("does not call the host when the popup is blocked, and says how to fix it", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: false, popupBlocked: true })
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    expect(api.completeConnector).not.toHaveBeenCalled()
+    expect(screen.getByRole("alert")).toHaveTextContent("Popup blocked")
+    expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled()
+  })
+
+  it("stays pending with an error when the host says the app is not usable yet", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: true })
+    api.completeConnector.mockResolvedValue(result({ state: "failed", taskResumed: null }))
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    expect(screen.getByText("Couldn't connect")).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent("I can't use Google Calendar yet")
+    expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled()
+  })
+
+  it("shows an error and does not call the host when the popup closes without success", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: false })
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    expect(api.completeConnector).not.toHaveBeenCalled()
+    expect(screen.getByRole("alert")).toHaveTextContent("The sign-in didn't finish")
+  })
+
+  it("asks for the account label first when the provider needs one, and passes it to the popup", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: true })
+    api.completeConnector.mockResolvedValue(result({ secretMasked: null }))
+    render(<ConnectorConnectCard {...props({ connector: zendeskConnector })} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Zendesk" })) })
+    expect(popup.openBuiltinOAuthPopup).not.toHaveBeenCalled()
+    fireEvent.change(await screen.findByLabelText("Zendesk subdomain"), { target: { value: "Acme" } })
+    await act(async () => { fireEvent.submit(screen.getByLabelText("Zendesk subdomain").closest("form")!) })
+    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith({ provider: "zendesk", appId: "zendesk", account: "acme" })
+    expect(screen.getByText("Connected")).toBeInTheDocument()
+  })
+
+  it("is read-only when the task is not waiting on it", async () => {
+    render(<ConnectorConnectCard {...props({ pending: false })} />)
+    expect(screen.getByText("No longer needed")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Sign in with Google" })).toBeNull()
+    await act(async () => {})
+  })
+
+  it("Not now skips without opening the popup", async () => {
+    api.skipConnector.mockResolvedValue(result({ state: "skipped", taskResumed: true }))
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Not now" })) })
+    expect(popup.openBuiltinOAuthPopup).not.toHaveBeenCalled()
+    expect(screen.getByText("Skipped")).toBeInTheDocument()
   })
 })
 

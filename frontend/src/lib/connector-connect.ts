@@ -11,3 +11,5 @@ export const skipConnector: ConnectorConnectExtension["skipConnector"] = async (
 export const getConnectorState: ConnectorConnectExtension["getConnectorState"] = async () => UNAVAILABLE_RESULT
 
 export const resumeConnector: ConnectorConnectExtension["resumeConnector"] = async () => UNAVAILABLE_RESULT
+
+export const completeConnector: ConnectorConnectExtension["completeConnector"] = async () => UNAVAILABLE_RESULT

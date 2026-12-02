@@ -175,7 +175,7 @@ export type AgentChannelProfileSectionComponent =
 // as-is and defines no type for it.
 //
 // The module `lib/connector-connect.ts` is the extension point. It must export
-// the four functions of `ConnectorConnectExtension` as named exports. The OSS
+// the five functions of `ConnectorConnectExtension` as named exports. The OSS
 // default has no host service behind it and answers every call with
 // `state: "unavailable"` without calling any endpoint; a distribution that
 // provides the service replaces the module. `parseConnectorConnectResult`
@@ -223,4 +223,11 @@ export interface ConnectorConnectExtension {
   /** The stored state of the interaction, to restore a card after a reload. */
   getConnectorState(interactionId: string): Promise<ConnectorConnectResult>
   resumeConnector(interactionId: string): Promise<ConnectorConnectResult>
+  /**
+   * Native cards: called after the sign-in popup reports success. The host must
+   * check on its own that the connection is usable; the popup is not trusted.
+   * A `connected` result settles the interaction like a save does; any other
+   * state leaves the card pending.
+   */
+  completeConnector(interactionId: string): Promise<ConnectorConnectResult>
 }

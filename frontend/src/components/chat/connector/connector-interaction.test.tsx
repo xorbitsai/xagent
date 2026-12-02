@@ -3,13 +3,13 @@ import React from "react"
 import { cleanup, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { resolveTranslation } from "@/i18n/translations"
-import { cosmosConnector } from "./fixtures"
+import { cosmosConnector, googleConnector, zendeskConnector } from "./fixtures"
 import { parseConnectorInfo, parseResultCard } from "./types"
 
 const appMock = vi.hoisted(() => ({ state: { currentTask: null as unknown, isHistoryLoading: false } }))
 vi.mock("@/contexts/app-context-chat", () => ({ useApp: () => appMock }))
 vi.mock("@/lib/connector-connect", () => ({
-  saveConnector: vi.fn(), skipConnector: vi.fn(), resumeConnector: vi.fn(), getConnectorState: vi.fn().mockResolvedValue({ state: "pending", tools: [] }),
+  saveConnector: vi.fn(), skipConnector: vi.fn(), completeConnector: vi.fn(), resumeConnector: vi.fn(), getConnectorState: vi.fn().mockResolvedValue({ state: "pending", tools: [] }),
 }))
 vi.mock("@/contexts/i18n-context", () => ({
   useI18n: () => ({
@@ -102,6 +102,14 @@ describe("wire parsers", () => {
   })
   it("rejects a payload without usable fields or a name", () => {
     expect(parseConnectorInfo({ ...cosmosConnector, fields: [] }, "i")).toBeNull()
+    // A native card has no fields but needs a provider and an app to sign in to.
+    expect(parseConnectorInfo(googleConnector, "i")).toMatchObject({ route: "native", fields: [], provider: "google", sign_in_label: "Sign in with Google" })
+    expect(parseConnectorInfo({ ...googleConnector, provider: "" }, "i")).toBeNull()
+    expect(parseConnectorInfo({ ...googleConnector, app_id: "" }, "i")).toBeNull()
+    expect(parseConnectorInfo(zendeskConnector, "i")?.oauth_account_input).toEqual(zendeskConnector.oauth_account_input)
+    expect(parseConnectorInfo({ ...zendeskConnector, oauth_account_input: { label: "x" } }, "i")?.oauth_account_input).toBeUndefined()
+    // Sign-in data on a key card is dropped.
+    expect(parseConnectorInfo({ ...cosmosConnector, provider: "google" }, "i")?.provider).toBeUndefined()
     expect(parseConnectorInfo({ ...cosmosConnector, fields: [{ label: "no key" }] }, "i")).toBeNull()
     expect(parseConnectorInfo({ ...cosmosConnector, name: "" }, "i")).toBeNull()
     expect(parseConnectorInfo("nope", "i")).toBeNull()

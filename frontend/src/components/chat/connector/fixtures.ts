@@ -23,6 +23,32 @@ export const cosmosConnector: ConnectorInfo = {
   agent_name: "Cesar",
 }
 
+export const googleConnector: ConnectorInfo = {
+  interaction_id: "66666666-7777-8888-9999-000000000000",
+  app_id: "google-calendar",
+  name: "Google Calendar",
+  logo: { mark: "G", bg: "#4285F4", fg: "#fff", icon_url: null },
+  route: "native",
+  what: "events and schedules",
+  key_label: "",
+  how: [],
+  fields: [],
+  probe: { checks: ["native"], found: "native" },
+  agent_name: "Cesar",
+  provider: "google",
+  sign_in_label: "Sign in with Google",
+}
+
+export const zendeskConnector: ConnectorInfo = {
+  ...googleConnector,
+  interaction_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  app_id: "zendesk",
+  name: "Zendesk",
+  provider: "zendesk",
+  sign_in_label: "Sign in with Zendesk",
+  oauth_account_input: { label: "Zendesk subdomain", placeholder: "acme", help: "", suffix: ".zendesk.com" },
+}
+
 export const cosmosResultCard: ResultCardData = {
   title: "Query · top customers by revenue",
   source: { name: "Azure Cosmos DB", logo: cosmosConnector.logo },

@@ -226,6 +226,11 @@ async def _create_knowledge_base_from_file_impl(
 
         ingested_count = 0
         documents_left = 0
+        # Files that registered a document but did not import it whole: those
+        # are the ones that leave an empty document behind, so only they may be
+        # named as such. A file that failed before registering anything (not on
+        # disk, failed restore, raised) leaves no document to point at.
+        partial_filenames: list[str] = []
         errors = []
 
         for record in file_records:
@@ -322,6 +327,8 @@ async def _create_knowledge_base_from_file_impl(
                     f"Failed to ingest {record.filename} "
                     f"(failed at step {result.failed_step})"
                 )
+                if result.produced_documents:
+                    partial_filenames.append(record.filename)
             else:
                 ingested_count += 1
                 logger.info(
@@ -355,8 +362,8 @@ async def _create_knowledge_base_from_file_impl(
             message = (
                 f"Failed to ingest any files. Errors: {'; '.join(errors)}. "
                 f"The knowledge base '{collection_name}' keeps a document with no "
-                "content for each of these files; delete those documents, or fix "
-                "the files and import them again."
+                f"content for {', '.join(partial_filenames)}; delete those "
+                "documents, or fix the files and import them again."
             )
 
         try:
@@ -373,7 +380,7 @@ async def _create_knowledge_base_from_file_impl(
                 success=False,
                 collection_name=collection_name,
                 message=(
-                    f"Ingested {ingested_count} of {documents_left} file(s) into "
+                    f"Ingested {ingested_count} of {len(file_records)} file(s) into "
                     f"'{collection_name}' but could not publish it, so it is not "
                     f"listed yet. Do not re-import; retry publishing: {exc}"
                 ),

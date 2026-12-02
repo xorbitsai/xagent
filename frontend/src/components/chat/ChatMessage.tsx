@@ -87,12 +87,38 @@ interface TraceEvent {
   result_type?: string;
 }
 
+function publicToolEvents(events: TraceEvent[] | undefined): TraceEvent[] {
+  if (!Array.isArray(events)) return [];
+
+  return events.flatMap((event) => {
+    const type = event?.event_type;
+    if (type !== "tool_execution_start" && type !== "tool_execution_end" && type !== "tool_execution_failed") {
+      return [];
+    }
+    const toolName = getRawToolName(event);
+    if (!toolName) return [];
+    return [{
+      event_type: type,
+      event_id: event.event_id,
+      step_id: event.step_id,
+      timestamp: event.timestamp,
+      data: {
+        tool_name: toolName,
+        tool_call_id: event.data?.tool_call_id,
+        invocation_id: event.data?.invocation_id,
+        success: event.data?.success,
+      },
+    }];
+  });
+}
+
 export interface ChatMessageProps {
   role: "user" | "assistant" | "system";
   content: React.ReactNode;
   rawContent?: string;
   traceEvents?: TraceEvent[];
   showProcessView?: boolean;
+  toolCallsOnly?: boolean;
   // Handed to the trace renderer only: steps start folded. It takes no part in
   // any other decision this message makes.
   collapseProcessSteps?: boolean;
@@ -355,10 +381,11 @@ export function ChatMessage({
   role,
   content,
   rawContent,
-  traceEvents,
+  traceEvents: allTraceEvents,
   // Default matches TaskConversationPanelProps: an unwired caller gets the
   // internal-page behavior; public surfaces opt out explicitly.
   showProcessView = true,
+  toolCallsOnly = false,
   collapseProcessSteps = false,
   showInterruptedStatus = true,
   taskStatus,
@@ -383,6 +410,7 @@ export function ChatMessage({
   const router = useRouter();
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
+  const traceEvents = toolCallsOnly ? publicToolEvents(allTraceEvents) : allTraceEvents;
 
   const handleAgentClick = (agentId: string, agentName: string) => {
     router.push(getAgentTaskHref(agentId));
@@ -404,7 +432,7 @@ export function ChatMessage({
     : "";
 
   const hasTraceEvents = Array.isArray(traceEvents) && traceEvents.length > 0;
-  const shouldShowProcess = !!showProcessView && hasTraceEvents;
+  const shouldShowProcess = (showProcessView || toolCallsOnly) && hasTraceEvents;
 
   // traceEvents comes straight off an external WS/API payload, so validate
   // that each entry is actually an object here, once, rather than repeating
@@ -601,6 +629,7 @@ export function ChatMessage({
         <TraceEventRenderer
           events={traceEvents}
           taskStatus={resolvedProcessStatus}
+          toolCallsOnly={toolCallsOnly}
           collapseSteps={collapseProcessSteps}
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}

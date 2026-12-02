@@ -10,6 +10,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Clock3,
+  Code2,
   FileText,
   Hash,
   LayoutGrid,
@@ -98,18 +99,6 @@ interface AgentSummary {
   can_edit?: boolean
 }
 
-interface TemplateSummary {
-  id: string
-  name: string
-  description: string
-  category?: string
-  featured?: boolean
-  persona?: { name?: string; avatar?: string | null; role?: string }
-  hired?: boolean
-  hired_agent_id?: number | null
-  type?: string
-}
-
 interface SidebarProps {
   isCollapsible?: boolean
   className?: string
@@ -174,32 +163,38 @@ function SectionMenu({
   pathname,
   t,
   onNavigate,
+  tone = "menu",
 }: {
   group: NavigationGroup
   pathname: string
   t: Translate
   onNavigate?: () => void
+  /** `sidebar` matches the sidebar footer links: no description line, no outer padding. */
+  tone?: "menu" | "sidebar"
 }) {
   const ownsActiveRoute = group.items.some((item) => isNavigationItemActive(item, pathname))
   const [collapsedOverride, setCollapsedOverride] = useState<boolean | null>(null)
   const collapsed = collapsedOverride ?? Boolean(group.defaultCollapsed && !ownsActiveRoute)
   const title = group.titleKey ? t(group.titleKey) : group.title
   const contentId = React.useId()
+  const inSidebar = tone === "sidebar"
 
   return (
-    <div className="px-2 py-1">
+    <div className={inSidebar ? undefined : "px-2 py-1"}>
       <button
         type="button"
         aria-label={title}
         aria-expanded={!collapsed}
         aria-controls={contentId}
         onClick={() => setCollapsedOverride(!collapsed)}
-        className={cn("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-accent", !collapsed && "bg-muted/70")}
+        className={inSidebar
+          ? cn("flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-white hover:text-foreground", !collapsed && "text-foreground")
+          : cn("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-accent", !collapsed && "bg-muted/70")}
       >
-        {group.icon && <group.icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+        {group.icon && <group.icon className={inSidebar ? "h-4 w-4 shrink-0" : "h-3.5 w-3.5 shrink-0 text-muted-foreground"} />}
         <span className="min-w-0 flex-1">
-          <span className="block truncate font-medium">{title}</span>
-          {group.descriptionKey && <span className="mt-0.5 block truncate text-[10px] leading-relaxed text-muted-foreground">{t(group.descriptionKey)}</span>}
+          <span className={cn("block truncate", !inSidebar && "font-medium")}>{title}</span>
+          {!inSidebar && group.descriptionKey && <span className="mt-0.5 block truncate text-[10px] leading-relaxed text-muted-foreground">{t(group.descriptionKey)}</span>}
         </span>
         {collapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
       </button>
@@ -237,96 +232,6 @@ function WorkspaceMenuItem({ item, pathname, t, onNavigate }: {
         {item.descriptionKey && <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">{t(item.descriptionKey)}</span>}
       </span>
     </Link>
-  )
-}
-
-function TeammatePickerDialog({
-  open,
-  onOpenChange,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}) {
-  const router = useRouter()
-  const { locale, t } = useI18n()
-  const [templates, setTemplates] = useState<TemplateSummary[]>([])
-  const [loading, setLoading] = useState(false)
-  const [category, setCategory] = useState("All")
-
-  useEffect(() => {
-    if (!open) return
-    let cancelled = false
-    setLoading(true)
-    apiRequest(`${getApiUrl()}/api/templates/?lang=${locale}`)
-      .then(async (response) => response.ok ? response.json() : [])
-      .then((data: unknown) => {
-        if (!cancelled) setTemplates(Array.isArray(data) ? data.filter((item): item is TemplateSummary => Boolean(item && typeof item === "object" && "id" in item && "name" in item)) : [])
-      })
-      .catch(() => { if (!cancelled) setTemplates([]) })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [locale, open])
-
-  const agentTemplates = templates.filter((template) => (template.type || "agent") === "agent")
-  const categories = ["All", ...Array.from(new Set(agentTemplates.map((template) => template.category).filter(Boolean) as string[]))]
-  const visibleTemplates = agentTemplates.filter((template) => category === "All" || template.category === category).slice(0, 7)
-
-  const go = (href: string) => {
-    onOpenChange(false)
-    router.push(href)
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(520px,calc(100vw-24px))] max-w-none gap-0 overflow-hidden rounded-[20px] border-border bg-background p-0 shadow-2xl">
-        <div className="border-b border-border px-5 pb-4 pt-5">
-          <div className="text-[9px] font-bold uppercase tracking-[0.18em] text-muted-foreground">XAGENT</div>
-          <DialogTitle className="mt-1 text-xl font-semibold tracking-tight">{t("workspace.addTeammate")}</DialogTitle>
-          <p className="mt-1 text-sm text-muted-foreground">{t("workspace.pickJob")}</p>
-        </div>
-        <div className="max-h-[62vh] overflow-y-auto p-4">
-          <div className="flex items-center gap-3 rounded-2xl border border-[#d9defb] bg-[#f7f8ff] p-3">
-            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-[#2536e0] shadow-sm"><Sparkles className="h-4 w-4" /></span>
-            <div className="min-w-0 flex-1">
-              <b className="block text-sm font-semibold">{t("workspace.buildOwn")}</b>
-              <span className="block text-xs text-muted-foreground">{t("workspace.buildDescription")}</span>
-            </div>
-            <button onClick={() => go("/build?create=true")} className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#2536e0] px-4 text-xs font-semibold text-white hover:bg-[#1e2fdb]">
-              <Sparkles className="h-3.5 w-3.5" /> {t("workspace.build")}
-            </button>
-          </div>
-
-          <div className="my-4 flex gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {categories.slice(0, 7).map((item) => (
-              <button key={item} onClick={() => setCategory(item)} className={cn("rounded-full px-3 py-1.5 text-xs font-medium", category === item ? "bg-[#eef1fe] text-[#2536e0]" : "text-muted-foreground hover:bg-accent")}>{item === "All" ? t("workspace.all") : categoryLabel(t, item)}</button>
-            ))}
-          </div>
-
-          {loading ? (
-            <div className="grid place-items-center py-12"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>
-          ) : (
-            <div className="space-y-1">
-              {visibleTemplates.map((template) => {
-                const target = template.hired && template.hired_agent_id ? getAgentTaskHref(template.hired_agent_id) : `/templates/${encodeURIComponent(template.id)}`
-                return (
-                  <button key={template.id} onClick={() => go(target)} className="group flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left hover:bg-accent">
-                    <PersonaAvatar persona={{ name: template.persona?.name || template.name, avatar: template.persona?.avatar }} sizeClassName="h-9 w-9" textClassName="text-xs" decorative />
-                    <span className="min-w-0 flex-1">
-                      <b className="flex items-center gap-2 text-[13px] font-semibold"><span className="truncate">{template.persona?.name || template.name}</span>{template.featured && <span className="rounded-full bg-[#eef1fe] px-2 py-0.5 text-[8px] font-bold uppercase tracking-wide text-[#2536e0]">{t("workspace.featured")}</span>}</b>
-                      <span className="mt-0.5 block truncate text-xs text-muted-foreground">{template.persona?.role || template.description}</span>
-                    </span>
-                    <ChevronRight className="h-4 w-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
-                  </button>
-                )
-              })}
-            </div>
-          )}
-        </div>
-        <div className="border-t border-border p-3">
-          <button onClick={() => go("/templates")} className="flex h-9 w-full items-center justify-center gap-2 rounded-full border border-border text-xs font-semibold hover:bg-accent">{t("workspace.seeAll")} <ChevronRight className="h-3.5 w-3.5" /></button>
-        </div>
-      </DialogContent>
-    </Dialog>
   )
 }
 
@@ -464,7 +369,6 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
   }>({ query: "", agents: [], tasks: [], hasNext: false })
   const [startOpen, setStartOpen] = useState(false)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
-  const [pickerOpen, setPickerOpen] = useState(false)
   const [routinesOpen, setRoutinesOpen] = useState(false)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -820,7 +724,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         <PopoverContent align="end" sideOffset={8} className="w-56 rounded-2xl p-1.5 shadow-xl">
           <button onClick={() => { setStartOpen(false); router.push(`/task?new=${generateClientMessageId()}`) }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#eef1fe] text-[#2536e0]"><Sparkles className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.newTask")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
           <div className="my-1 h-px bg-border" />
-          <button onClick={() => { setStartOpen(false); setPickerOpen(true) }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#f4efff] text-[#7657d8]"><Bot className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.addTeammate")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
+          <button onClick={() => { setStartOpen(false); router.push("/templates") }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#f4efff] text-[#7657d8]"><Bot className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.addTeammate")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
         </PopoverContent>
       </Popover>
   )
@@ -900,7 +804,6 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
 
   const workspaceDialogs = (
     <>
-      <TeammatePickerDialog open={pickerOpen} onOpenChange={setPickerOpen} />
       <RoutinesDialog open={routinesOpen} onOpenChange={setRoutinesOpen} agents={agents} />
       <Dialog open={Boolean(taskAction)} onOpenChange={(open) => { if (!open && !savingTaskRef.current) setTaskAction(null) }}>
         <DialogContent showCloseButton={!savingTask}>
@@ -928,7 +831,8 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         <div className="space-y-0.5 px-2">
           {primaryUserMenuItems.map((item) => <WorkspaceMenuItem key={item.href} item={item} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         </div>
-        {builderNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
+        {/* The desktop sidebar shows Builder in its own footer; the phone home view has no footer. */}
+        {roomy && builderNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         {workspaceUserMenuItems.map((item) => <WorkspaceMenuItem key={item.href} item={item} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         <div className="space-y-0.5 px-2">
           {settingsMenuItems.map((item) => (
@@ -1022,6 +926,14 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
             <button onClick={() => setSidebarOpen(true)} className={railButton} aria-label={t("workspace.openNavigation")} title={t("workspace.openNavigation")}><PanelLeftOpen className="h-4 w-4" /></button>
             <Link href="/files" aria-label={t("workspace.files")} title={t("workspace.files")} className={cn(railButton, pathname.startsWith("/files") && "bg-white text-[#2536e0]")}><FileText className="h-4 w-4" /></Link>
             <button type="button" onClick={() => setConnectorsOpen(true)} aria-label={t("nav.toolsAndApps")} title={t("nav.toolsAndApps")} className={railButton}><Wrench className="h-4 w-4" /></button>
+            {/* Agent builder pages pin the rail, so opening the sidebar would do nothing there. */}
+            {!isAgentBuilderPage && builderNavigationGroups.map((group) => {
+              const title = group.titleKey ? t(group.titleKey) : group.title
+              const Icon = group.icon ?? Code2
+              const active = group.items.some((item) => isNavigationItemActive(item, pathname))
+              // The rail has no room for the Builder links, so it opens the full sidebar where they live.
+              return <button key={group.id ?? group.title} type="button" onClick={() => setSidebarOpen(true)} aria-label={title} title={title} className={cn(railButton, active && "bg-white text-[#2536e0]")}><Icon className="h-4 w-4" /></button>
+            })}
           </div>
           <div className="mt-2 flex w-full justify-center border-t border-[#ececf1] pt-3">
             <button onClick={() => setSidebarOpen(true)} aria-label={profileLabel} title={profileLabel} className="grid h-9 w-9 place-items-center rounded-full bg-[#2536e0] text-xs font-semibold uppercase text-white">{userLabel.charAt(0)}</button>
@@ -1063,7 +975,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
           {teamListBody}
         </div>
 
-        <div className="border-t border-[#ececf1] px-2.5 py-2">
+        <div className="max-h-[45vh] shrink-0 overflow-y-auto border-t border-[#ececf1] px-2.5 py-2 [scrollbar-width:thin]">
           <Link href="/files" className={cn("flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[12.5px] font-medium text-muted-foreground hover:bg-white hover:text-foreground", pathname.startsWith("/files") && "bg-white text-[#2536e0]")}><FileText className="h-4 w-4" /> {t("workspace.files")}</Link>
           <button
             type="button"
@@ -1073,6 +985,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
             <Wrench className="h-4 w-4" /> {t("nav.toolsAndApps")}
           </button>
           <button onClick={() => setRoutinesOpen(true)} className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-white hover:text-foreground"><RotateCcw className="h-4 w-4" /> {t("workspace.recurringJobs")}</button>
+          {builderNavigationGroups.map((group) => <SectionMenu key={group.id ?? group.title} group={group} pathname={pathname} t={t} tone="sidebar" />)}
         </div>
 
         <div ref={userMenuRef} className="relative border-t border-[#ececf1] p-2.5">

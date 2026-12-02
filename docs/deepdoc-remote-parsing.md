@@ -27,7 +27,9 @@ Two facts shape this design:
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service in **one** request.
 - On remote failure, parsing automatically falls back to local inference so
-  ingestion never breaks.
+  ingestion never breaks — unless the local models are switched off (see
+  [the local-models switch](#the-local-models-switch)), where the parse fails
+  with the reason instead.
 - Zero user-facing change: no new `ParseMethod`, no frontend change. Existing
   knowledge bases already set to `deepdoc` get the speedup for free.
 
@@ -58,7 +60,9 @@ flowchart TD
     C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
     R --> S{Remote succeeded?}
     S -- yes --> T[Translate elements<br/>decode base64 crops to artifacts/]
-    S -- "no (unreachable / timeout / 4xx / 5xx / bad body)" --> W[warning log + progress notice] --> L
+    S -- "no (unreachable / timeout / 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
+    F -- "false" --> X[DeepDocRemoteUnavailableError<br/>read_file: PDF text layer<br/>other callers: the parse fails]
+    F -- "true (default)" --> W[warning log + progress notice] --> L
     L --> P[ParseResult -> ParsedParagraph -> LanceDB]
     T --> P
     U --> P
@@ -85,7 +89,7 @@ sequenceDiagram
     RC-->>DP: elements (image replaced by local path)
     DP->>DP: _translate_remote_elements -> ParseResult
     DP-->>W: ParseResult
-    Note over DP,RC: any failure -> DeepDocRemoteError -><br/>warning -> local fallback
+    Note over DP,RC: any failure -> DeepDocRemoteError -><br/>warning -> local fallback<br/>(with the local models off: DeepDocRemoteUnavailableError)
 ```
 
 ## 5. Configuration (xagent side)
@@ -97,30 +101,49 @@ sequenceDiagram
 | `XAGENT_DEEPDOC_XINFERENCE_API_KEY` | no | falls back to bare `XINFERENCE_API_KEY`, then no auth header | Sent directly as the bearer token. |
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
+| `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
+| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `read_file` only, and only with the local models off: how long it waits for one remote parse. |
+| `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `read_file` only: how many pages of a PDF's embedded text layer it reads. |
+| `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `read_file` only: how long reading the embedded text layer may take. |
 
 Authentication is whichever of the two the cluster uses: a username/password
 pair mints a short-lived JWT, an API key is sent as-is, and a cluster started
 without authentication needs neither. A failed token exchange is a remote
-failure like any other — it falls back locally, and it happens before the upload
-so a rejected credential never costs a PDF's worth of bandwidth.
+failure like any other — it falls back locally (or fails, with the local models
+off), and it happens before the upload so a rejected credential never costs a
+PDF's worth of bandwidth.
 
-There is deliberately **no fallback toggle on the ingest path**: fallback is
-always on there, which is what makes the switch transparent. A malformed URL
-degrades to local mode with a warning rather than failing every parse.
+### The local-models switch
 
-`read_file` is the one exception, because it is the one caller that cannot
-afford a local parse. Local DeepDoc runs in the web process's thread pool, so
-one large PDF leaves that process unresponsive for minutes.
-`XAGENT_READ_FILE_LOCAL_DEEPDOC=false` keeps `read_file` on the remote service
-only: it waits `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` seconds (default 90),
-and when the service is unavailable — or not configured — it reads the PDF's
-own text layer instead (at most `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages,
-default 500, within `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds,
-default 10). The text handed to the model says why full recognition was
-unavailable, which pages have no readable text (scanned pages, typically), and
-which pages were not read at all. The default is `true`, so open-source
-behaviour is unchanged, and knowledge base import never uses this setting: it
-keeps falling back locally.
+`XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` (default `true`) says whether DeepDoc may
+parse a PDF with the local models. The parser itself reads it, so one switch
+covers every caller: `read_file`, other tools that read uploaded files, and
+knowledge base import, including callers added later. It is read per process,
+so a deployment can set it per container — for example off in the web process
+while a background worker keeps it on.
+
+With it off, a PDF is parsed by the remote service and nothing else. When the
+service fails, or when no remote URL is configured at all, the parse raises
+`DeepDocRemoteUnavailableError` carrying the reason, and no local parser is
+instantiated. What the caller does with that differs:
+
+- `read_file` — and anything else that reads a document through
+  `extract_text_from_document` — answers from the PDF's own text layer instead,
+  after waiting `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` seconds (default 90)
+  for the remote service. The text layer is the embedded text, no OCR: at most
+  `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages (default 500), read within
+  `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds (default 10). The text
+  handed to the model says why full recognition was unavailable, which pages
+  have no readable text (scanned pages, typically), and which pages were not
+  read at all.
+- Every other caller, knowledge base import included, **fails** with that
+  reason: no local pass and no text-layer fallback. The parser logs the reason
+  on the way out.
+
+The default is `true`, so open-source behaviour is unchanged: remote first, then
+local. Note that a malformed URL degrades to local mode with a warning rather
+than failing every parse — with this switch off, "local mode" means the parse
+fails.
 
 ## 6. Server API contract
 

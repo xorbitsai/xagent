@@ -6,11 +6,16 @@ Excel, CSV, and Markdown files with fallback mechanisms.
 """
 
 import logging
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
 
+from xagent.core.tools.core.document_parser import (
+    DocumentCapabilities,
+    DocumentParseArgs,
+    parse_document,
+)
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
     _extract_with_python_docx,
@@ -24,8 +29,12 @@ from xagent.providers.pdf_parser import deepdoc_remote
 from xagent.providers.pdf_parser.deepdoc import DeepDocParser
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
+    DeepDocRemoteError,
     DeepDocRemoteUnavailableError,
 )
+
+LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
+REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
 
 
 class TestIsDocumentFile:
@@ -511,8 +520,8 @@ class TestExtractDocumentWithoutLocalDeepdoc:
 
     @pytest.fixture(autouse=True)
     def local_deepdoc_disabled(self, monkeypatch):
-        monkeypatch.setenv("XAGENT_READ_FILE_LOCAL_DEEPDOC", "false")
-        monkeypatch.delenv("XAGENT_DEEPDOC_XINFERENCE_URL", raising=False)
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
 
     @pytest.fixture
     def pdf(self, tmp_path):
@@ -542,10 +551,7 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert document.complete is True
         assert document.text == "Recognised text"
         assert [call.parser_name for call in parse_calls] == ["deepdoc"]
-        assert parse_calls[0].parser_kwargs == {
-            "local_pdf_fallback": False,
-            "remote_timeout_seconds": 90,
-        }
+        assert parse_calls[0].parser_kwargs == {"remote_timeout_seconds": 90}
 
     def test_an_unavailable_service_falls_back_to_the_text_layer(
         self, monkeypatch, pdf, caplog
@@ -649,7 +655,7 @@ class TestExtractDocumentWithLocalDeepdoc:
     """The default stays byte-identical to the parser chain that came before."""
 
     def test_the_switch_on_keeps_the_parser_chain(self, monkeypatch, tmp_path):
-        monkeypatch.delenv("XAGENT_READ_FILE_LOCAL_DEEPDOC", raising=False)
+        monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
         pdf = write_pdf(tmp_path / "report.pdf", ["Anything", None])
         tried = []
 
@@ -687,14 +693,136 @@ class TestExtractDocumentWithLocalDeepdoc:
         assert _parsers_for_extension(".xlsx") == ["deepdoc"]
 
 
+class FakeLocalPdfParser:
+    """Stand-in for ``DeepDocPdfParser`` that returns canned bboxes."""
+
+    def __init__(self, bboxes):
+        self.bboxes = bboxes
+        self.calls = []
+
+    def parse_into_bboxes(self, file_path, **kwargs):
+        self.calls.append({"file_path": file_path, **kwargs})
+        return self.bboxes
+
+
+def kb_parse_args(pdf_path):
+    """The arguments a knowledge base import hands to ``parse_document``.
+
+    It passes ``doc_id`` and nothing else, so no PDF setting of any kind
+    reaches the parser from there -- the parser has to read the switch itself
+    for the deployment-wide value to apply.
+    """
+    return DocumentParseArgs(
+        file_path=str(pdf_path),
+        capabilities=DocumentCapabilities(),
+        parser_kwargs={"doc_id": "kb-doc"},
+    )
+
+
+class TestParseDocumentWithoutLocalDeepdoc:
+    """Every caller obeys the switch, not just read_file.
+
+    A knowledge base import goes through the same ``parse_document`` ->
+    ``DeepDocParser`` path with its own arguments, so with the local models off
+    it has to fail -- reporting the reason -- rather than quietly running a
+    multi-minute local parse or returning an empty document.
+    """
+
+    @pytest.fixture
+    def pdf(self, tmp_path):
+        return write_pdf(tmp_path / "kb.pdf", ["Knowledge base page"])
+
+    @pytest.fixture
+    def remote_failing(self, monkeypatch):
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        remote = Mock(
+            side_effect=DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429", reason=REASON_BUSY
+            )
+        )
+        monkeypatch.setattr(deepdoc_remote, "parse_document_remote", remote)
+        return remote
+
+    async def test_the_switch_off_fails_the_parse_and_skips_the_local_parser(
+        self, monkeypatch, pdf, remote_failing
+    ):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        local_parser = FakeLocalPdfParser(
+            [{"layout_type": "text", "text": "local parse"}]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        causes = []
+        cause = excinfo.value.__cause__
+        while cause is not None:
+            if isinstance(cause, DeepDocRemoteUnavailableError):
+                causes.append(cause.reason)
+            cause = cause.__cause__
+
+        assert causes == [REASON_BUSY]
+        assert local_parser.calls == []
+
+    async def test_the_switch_off_fails_when_no_remote_is_configured(
+        self, monkeypatch, pdf
+    ):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+        local_parser = FakeLocalPdfParser(
+            [{"layout_type": "text", "text": "local parse"}]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        assert isinstance(excinfo.value.__cause__, DeepDocRemoteUnavailableError)
+        assert (
+            excinfo.value.__cause__.reason == "document recognition is not configured"
+        )
+        assert local_parser.calls == []
+
+    async def test_the_switch_on_still_falls_back_to_the_local_models(
+        self, monkeypatch, pdf, remote_failing
+    ):
+        """The shipped default: remote first, local second, nothing reported."""
+        monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+        local_parser = FakeLocalPdfParser(
+            [
+                {
+                    "layout_type": "text",
+                    "text": "Locally recognised",
+                    "positions": [[1, 10, 20, 30, 40]],
+                }
+            ]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        result = await parse_document(kb_parse_args(pdf))
+
+        assert [segment.text for segment in result.text_segments] == [
+            "Locally recognised"
+        ]
+        assert result.metadata["deepdoc_backend"] == "local"
+        assert len(local_parser.calls) == 1
+
+
 class TestEndToEndRemoteRejection:
     """The real parser chain, with only the HTTP transport faked."""
 
     def test_the_remote_rejection_is_recognised_through_parse_document(
         self, monkeypatch, tmp_path
     ):
-        monkeypatch.setenv("XAGENT_READ_FILE_LOCAL_DEEPDOC", "false")
-        monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_URL", "http://deepdoc.invalid")
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
         pdf = write_pdf(tmp_path / "report.pdf", ["Recognisable first page", None])
 
         def handler(request):

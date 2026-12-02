@@ -3,8 +3,8 @@
 Set ``XAGENT_DEEPDOC_XINFERENCE_URL`` to route PDF parsing to a GPU host
 instead of running local ONNX inference. Any failure raises
 :class:`DeepDocRemoteError`, which the caller treats as "fall back to local
-parsing" -- fallback is on by default, and a caller that disabled it (see
-:func:`xagent.config.get_read_file_local_deepdoc_enabled`) turns the failure
+parsing" unless the deployment switched the local models off (see
+:func:`xagent.config.get_deepdoc_local_pdf_enabled`); that turns the failure
 into :class:`DeepDocRemoteUnavailableError` instead. Each error carries a short
 ``reason`` for the model, alongside the detail that stays in the log.
 
@@ -175,11 +175,11 @@ class DeepDocRemoteError(Exception):
 
 
 class DeepDocRemoteUnavailableError(Exception):
-    """Recognition is unavailable and the caller disabled the local fallback.
+    """Recognition is unavailable and the deployment disabled the local models.
 
     Raised by :class:`~xagent.providers.pdf_parser.deepdoc.DeepDocParser`
     instead of parsing locally, so the caller can read the PDF's own text layer
-    and tell the model why it had to.
+    (``read_file``) or report why the parse failed (everything else).
     """
 
     def __init__(self, reason: str) -> None:

@@ -176,7 +176,7 @@ DEEPDOC_XINFERENCE_TIMEOUT_SECONDS = "XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS"
 DEEPDOC_XINFERENCE_MODEL_UID = "XAGENT_DEEPDOC_XINFERENCE_MODEL_UID"
 DEEPDOC_XINFERENCE_USERNAME = "XAGENT_DEEPDOC_XINFERENCE_USERNAME"
 DEEPDOC_XINFERENCE_PASSWORD = "XAGENT_DEEPDOC_XINFERENCE_PASSWORD"
-READ_FILE_LOCAL_DEEPDOC = "XAGENT_READ_FILE_LOCAL_DEEPDOC"
+DEEPDOC_LOCAL_PDF_ENABLED = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 READ_FILE_PDF_REMOTE_WAIT_SECONDS = "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
 READ_FILE_PDF_TEXT_MAX_PAGES = "XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES"
 READ_FILE_PDF_TEXT_TIMEOUT_SECONDS = "XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS"
@@ -4345,17 +4345,21 @@ def get_deepdoc_xinference_password() -> str | None:
     return os.getenv(DEEPDOC_XINFERENCE_PASSWORD) or None
 
 
-def get_read_file_local_deepdoc_enabled() -> bool:
-    """Return whether ``read_file`` may run local DeepDoc on a PDF.
+def get_deepdoc_local_pdf_enabled() -> bool:
+    """Return whether DeepDoc may parse a PDF with the local models.
 
-    Local DeepDoc is one CPU-bound pass over the whole document in the web
-    process's thread pool, which takes minutes for a large PDF and leaves that
-    process unresponsive meanwhile. Deployments that cannot afford it turn this
-    off: ``read_file`` then uses the remote recognition service only, and reads
-    the PDF's own text layer when the service is unavailable. Knowledge base
-    import is not affected either way.
+    Local DeepDoc is one CPU-bound pass over the whole document, in whatever
+    process parses it, and takes minutes for a large PDF. Turning this off
+    leaves DeepDoc with the remote recognition service only: when that service
+    is unavailable, or when no remote URL is configured, the parse fails with
+    the reason instead of falling back to local inference. ``read_file`` answers
+    such a failure from the PDF's own text layer; every other caller, knowledge
+    base import included, fails.
+
+    The value is read per process, so a deployment can set it differently per
+    container.
     """
-    return _get_bool_env(READ_FILE_LOCAL_DEEPDOC, True)
+    return _get_bool_env(DEEPDOC_LOCAL_PDF_ENABLED, True)
 
 
 def get_read_file_pdf_remote_wait_seconds() -> int:

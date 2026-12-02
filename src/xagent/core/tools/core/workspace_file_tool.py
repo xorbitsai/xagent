@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel
 
 from ....config import (
-    get_read_file_local_deepdoc_enabled,
+    get_deepdoc_local_pdf_enabled,
     get_read_file_pdf_remote_wait_seconds,
     get_read_file_pdf_text_max_pages,
     get_read_file_pdf_text_timeout_seconds,
@@ -87,13 +87,10 @@ def extract_document(file_path: str) -> ExtractedDocument:
     """Extract a document's text, preferring recognition over the text layer.
 
     A PDF is read through its text layer only when the deployment has switched
-    local DeepDoc off, which makes the text layer the fallback for an
+    DeepDoc's local models off, which makes the text layer the fallback for an
     unavailable remote service rather than a first choice.
     """
-    if (
-        Path(file_path).suffix.lower() == ".pdf"
-        and not get_read_file_local_deepdoc_enabled()
-    ):
+    if Path(file_path).suffix.lower() == ".pdf" and not get_deepdoc_local_pdf_enabled():
         return _extract_pdf_without_local_deepdoc(file_path)
     return ExtractedDocument(
         text=_extract_with_parser_fallbacks(file_path), complete=True
@@ -240,7 +237,6 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
                     use_local_parser=True,
                 ),
                 parser_kwargs={
-                    "local_pdf_fallback": False,
                     "remote_timeout_seconds": get_read_file_pdf_remote_wait_seconds(),
                 },
             )

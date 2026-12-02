@@ -34,6 +34,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
 )
 
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
+LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 
 
 # ==========================================
@@ -107,6 +108,16 @@ def remote_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     these tests are asserting.
     """
     monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def local_models_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with local DeepDoc enabled, the shipped default.
+
+    Same reason as ``remote_env_unset``: a developer ``.env`` must not be able
+    to switch the local models off for a test that asserts the fallback runs.
+    """
+    monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
 
 
 @pytest.fixture
@@ -1447,13 +1458,18 @@ class TestUntrustedNumericMetadataIsCoerced:
 
 
 class TestRemoteOnlyPdfParsing:
-    """``local_pdf_fallback=False`` reports the failure instead of parsing locally.
+    """With the local models off, a failure is reported instead of parsed locally.
 
-    This is what ``read_file`` asks for when a deployment has turned local
-    DeepDoc off: the remote service either answers, or the caller reads the
-    PDF's text layer instead. A local parse in between would be exactly the
+    One process-wide switch decides this for every caller of the parser, so
+    there is no per-call argument to test: the environment variable is the only
+    input. ``read_file`` answers the failure from the PDF's text layer; the
+    knowledge base import fails. A local parse in between would be exactly the
     minutes of CPU the setting exists to avoid.
     """
+
+    @pytest.fixture(autouse=True)
+    def local_models_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
 
     @pytest.mark.asyncio
     async def test_remote_failure_raises_the_client_reason(
@@ -1477,7 +1493,7 @@ class TestRemoteOnlyPdfParsing:
         )
 
         with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
-            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+            await DeepDocParser().parse(str(pdf_file))
 
         assert excinfo.value.reason == deepdoc_remote.REASON_BUSY
         assert isinstance(excinfo.value.__cause__, DeepDocRemoteError)
@@ -1519,22 +1535,51 @@ class TestRemoteOnlyPdfParsing:
         )
 
         with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
-            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+            await DeepDocParser().parse(str(pdf_file))
 
         assert excinfo.value.reason == deepdoc_remote.REASON_UNUSABLE
         assert not crop.exists(), "crop from the discarded remote result was kept"
 
     @pytest.mark.asyncio
+    async def test_the_failure_reason_is_logged_without_the_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """A caller with no reader to report to -- the knowledge base import -- still gets the reason."""
+        pdf_file = tmp_path / "logged.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 504",
+                reason=deepdoc_remote.REASON_TIMEOUT,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with capture_deepdoc_warnings() as warnings:
+            with pytest.raises(DeepDocRemoteUnavailableError):
+                await DeepDocParser().parse(str(pdf_file))
+
+        assert deepdoc_remote.REASON_TIMEOUT in warnings.text
+        assert str(tmp_path) not in warnings.text
+
+    @pytest.mark.asyncio
     async def test_an_unconfigured_remote_raises_before_the_local_parser(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """No remote server and no local fallback means nothing to parse with."""
+        """No remote server and no local models means nothing to parse with."""
         pdf_file = tmp_path / "unconfigured.pdf"
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
         arm_local_parser_tripwire(monkeypatch)
 
         with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
-            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+            await DeepDocParser().parse(str(pdf_file))
 
         assert excinfo.value.reason == "document recognition is not configured"
 
@@ -1563,12 +1608,10 @@ class TestRemoteOnlyPdfParsing:
         result = await parser.parse(
             str(pdf_file),
             doc_id="wait_doc",
-            local_pdf_fallback=False,
             remote_timeout_seconds=12.5,
         )
 
         assert recorded["timeout_seconds"] == 12.5
-        assert "local_pdf_fallback" not in result.metadata
         assert "remote_timeout_seconds" not in result.metadata
         assert [segment.text for segment in result.text_segments] == ["remote page"]
 
@@ -1583,7 +1626,7 @@ class TestRemoteOnlyPdfParsing:
         tmp_path: Path,
         remote_configured: str,
     ) -> None:
-        """Only a PDF can go remote, so these knobs cannot apply to anything else."""
+        """Only a PDF can go remote, so none of the PDF settings can apply here."""
         txt_file = tmp_path / "notes.txt"
         txt_file.write_text("plain text", encoding="utf-8")
         arm_remote_tripwire(monkeypatch)
@@ -1591,11 +1634,9 @@ class TestRemoteOnlyPdfParsing:
         result = await DeepDocParser().parse(
             str(txt_file),
             doc_id="notes",
-            local_pdf_fallback=False,
             remote_timeout_seconds=1.0,
         )
 
         assert [segment.text for segment in result.text_segments] == ["plain text"]
         assert result.metadata["deepdoc_backend"] == "local"
-        assert "local_pdf_fallback" not in result.metadata
         assert "remote_timeout_seconds" not in result.metadata

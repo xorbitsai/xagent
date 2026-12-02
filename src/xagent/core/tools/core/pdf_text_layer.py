@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 # A page whose non-whitespace characters are at least half unmappable is a page
 # the text layer failed to encode, not a page full of typos. Same threshold and
@@ -36,13 +36,13 @@ class PdfTextLayer:
             ``text`` is None for a page with no readable text -- a scanned
             page, or one whose font encoding produced only noise.
         stopped_by: What ended reading early, or None when every page was read.
-        unread_from: First page number that was never read, or None if none.
+            When set, reading stopped after ``pages[-1]``, so the first page
+            left unread is ``len(pages) + 1``.
     """
 
     total_pages: int
     pages: list[tuple[int, str | None]]
     stopped_by: Literal["page_limit", "time_limit"] | None
-    unread_from: int | None
 
 
 def read_pdf_text_layer(
@@ -50,7 +50,6 @@ def read_pdf_text_layer(
     *,
     max_pages: int,
     timeout_seconds: float,
-    clock: Callable[[], float] = time.monotonic,
 ) -> PdfTextLayer:
     """Read a PDF's embedded text page by page, under a page and a time cap.
 
@@ -62,42 +61,36 @@ def read_pdf_text_layer(
         path: PDF file to read.
         max_pages: Stop after reading this many pages.
         timeout_seconds: Stop once reading has taken at least this long.
-        clock: Monotonic clock, injectable so the time cap can be tested
-            without sleeping.
 
     Returns:
         The pages read, plus which pages were not.
 
     Raises:
-        ImportError: If pymupdf, part of the optional document-processing
+        ImportError: If PyMuPDF, part of the optional document-processing
             extra, is not installed.
-        Exception: Whatever pymupdf raises for a file it cannot open, such as a
+        Exception: Whatever PyMuPDF raises for a file it cannot open, such as a
             broken or password-protected PDF. The caller decides what that
             means.
     """
-    import pymupdf
+    import fitz
 
-    started = clock()
+    started = time.monotonic()
     pages: list[tuple[int, str | None]] = []
     stopped_by: Literal["page_limit", "time_limit"] | None = None
 
-    with pymupdf.open(path) as document:
+    with fitz.open(path) as document:
         total_pages: int = document.page_count
         while len(pages) < min(total_pages, max_pages):
             page_number = len(pages) + 1
             pages.append((page_number, _page_text(document[page_number - 1])))
-            if page_number < total_pages and clock() - started >= timeout_seconds:
+            elapsed = time.monotonic() - started
+            if page_number < total_pages and elapsed >= timeout_seconds:
                 stopped_by = "time_limit"
                 break
         if stopped_by is None and total_pages > max_pages:
             stopped_by = "page_limit"
 
-    return PdfTextLayer(
-        total_pages=total_pages,
-        pages=pages,
-        stopped_by=stopped_by,
-        unread_from=None if stopped_by is None else len(pages) + 1,
-    )
+    return PdfTextLayer(total_pages=total_pages, pages=pages, stopped_by=stopped_by)
 
 
 def _page_text(page: Any) -> str | None:
@@ -152,22 +145,27 @@ def format_pdf_text_layer(layer: PdfTextLayer, *, reason: str) -> str:
             f"{_format_page_ranges(unreadable)}."
         )
     if layer.stopped_by is not None:
-        note.append(_unread_pages_note(layer))
+        note.append(unread_pages_note(layer))
     blocks = ["\n".join(note) + "]"]
     for page, text in layer.pages:
         blocks.append(f"--- Page {page} ---\n{_NO_TEXT if text is None else text}")
     return "\n\n".join(blocks)
 
 
-def _unread_pages_note(layer: PdfTextLayer) -> str:
-    """Return the note line for the pages a cap left unread."""
-    if layer.unread_from == layer.total_pages:
-        unread = f"Page {layer.unread_from} was not read"
+def unread_pages_note(layer: PdfTextLayer) -> str:
+    """Return the note line for the pages a cap left unread.
+
+    Also used by ``read_file`` when every page it managed to read was blank:
+    there the same line keeps the error from concluding "scanned" for the whole
+    document when the rest of it was never read.
+    """
+    read = len(layer.pages)
+    if read + 1 == layer.total_pages:
+        unread = f"Page {read + 1} was not read"
     else:
-        unread = f"Pages {layer.unread_from}-{layer.total_pages} were not read"
+        unread = f"Pages {read + 1}-{layer.total_pages} were not read"
     if layer.stopped_by == "time_limit":
         return f"{unread} (text extraction time limit reached)."
-    read = layer.pages[-1][0]
     pages = "page" if read == 1 else "pages"
     return f"{unread} (text extraction stopped at {read} {pages})."
 

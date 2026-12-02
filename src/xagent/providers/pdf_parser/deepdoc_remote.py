@@ -170,12 +170,7 @@ class DeepDocRemoteError(Exception):
 
     def __init__(self, message: str, *, reason: str) -> None:
         super().__init__(message)
-        self._reason = reason
-
-    @property
-    def reason(self) -> str:
-        """Return the model-facing reason, e.g. ``the ... service is busy``."""
-        return self._reason
+        self.reason = reason
 
 
 class DeepDocRemoteUnavailableError(Exception):
@@ -188,12 +183,7 @@ class DeepDocRemoteUnavailableError(Exception):
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
-        self._reason = reason
-
-    @property
-    def reason(self) -> str:
-        """Return the model-facing reason the client reported."""
-        return self._reason
+        self.reason = reason
 
 
 def is_remote_configured() -> bool:
@@ -339,13 +329,45 @@ def _report_http_error(response: httpx.Response) -> tuple[str, str]:
     so the whole client keeps one failure type.
     """
     code, message = _error_details(response)
-    detail = f"HTTP {response.status_code}"
+    detail = _http_error_detail(response.status_code, code, message)
+    logger.warning("Remote DeepDoc request failed: %s", detail)
+    return _reason_for_status(response.status_code, code), detail
+
+
+def _http_error_detail(status: int, code: Optional[str], message: Optional[str]) -> str:
+    """Render a failed response's status and gateway detail as one line."""
+    detail = f"HTTP {status}"
     if code is not None:
         detail += f", code {code}"
     if message is not None:
         detail += f": {message}"
-    logger.warning("Remote DeepDoc request failed: %s", detail)
-    return _reason_for_status(response.status_code, code), detail
+    return detail
+
+
+def _reason_for_token_status(status: int) -> str:
+    """Return the model-facing reason for a refused credential exchange.
+
+    The document has not been uploaded yet, so any status other than an auth
+    rejection points at the deployment -- a wrong endpoint path, a proxy, a
+    broken gateway -- rather than at the document.
+    """
+    if status in (httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN):
+        return _reason_for_status(status, None)
+    return (
+        "the document recognition service could not authenticate this deployment "
+        f"(HTTP {status})"
+    )
+
+
+def _report_token_error(response: httpx.Response) -> tuple[str, str]:
+    """Log why the credential exchange failed; return ``(reason, detail)``.
+
+    Raises nothing, for the same reason as :func:`_report_http_error`.
+    """
+    code, message = _error_details(response)
+    detail = _http_error_detail(response.status_code, code, message)
+    logger.warning("Remote DeepDoc token exchange failed: %s", detail)
+    return _reason_for_token_status(response.status_code), detail
 
 
 def _post_pdf(
@@ -370,6 +392,7 @@ def _post_pdf(
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.
+        DeepDocRemoteError: If the credential exchange is refused.
         ValueError: If remote mode is unconfigured, the extension is not
             ``.pdf``, ``zoomin`` is out of range, or the body is not a JSON
             object.
@@ -413,8 +436,16 @@ def _post_pdf(
         ),
     }
     # The token exchange happens before the upload so a rejected credential
-    # costs nothing; it shares the caller's transport for testability.
-    headers = _build_headers(base_url, transport)
+    # costs nothing; it shares the caller's transport for testability. No
+    # document is on the wire yet, so a refusal here is reported as a
+    # deployment authentication problem rather than as a rejected document.
+    try:
+        headers = _build_headers(base_url, transport)
+    except httpx.HTTPStatusError as exc:
+        reason, detail = _report_token_error(exc.response)
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc token exchange failed: {detail}", reason=reason
+        ) from exc
 
     def _send(filename: str, fh: Any) -> dict[str, Any]:
         with httpx.Client(timeout=timeout, transport=transport) as client:
@@ -628,6 +659,10 @@ def parse_document_remote(
             timeout_seconds=timeout_seconds,
         )
         elements = _normalize_elements(payload, save_image)
+    except DeepDocRemoteError:
+        # The credential exchange failed before any upload and already logged
+        # its own status, code and message.
+        raise
     except httpx.HTTPStatusError as exc:
         reason, detail = _report_http_error(exc.response)
         raise DeepDocRemoteError(

@@ -2,14 +2,17 @@
 
 The PDFs are generated on the fly with pymupdf, so a test page is a page the
 same library reads back: text where text was written, nothing where it was not.
-The time cap is driven by an injected clock, which keeps these tests instant.
+The time cap is driven by a monkeypatched ``time.monotonic``, which keeps these
+tests instant.
 """
 
+from itertools import chain, repeat
 from pathlib import Path
 
 import pymupdf
 import pytest
 
+from xagent.core.tools.core import pdf_text_layer
 from xagent.core.tools.core.pdf_text_layer import (
     PdfTextLayer,
     _format_page_ranges,
@@ -31,8 +34,12 @@ def write_pdf(path: Path, page_texts: list[str | None]) -> Path:
 
 
 def ticking_clock(ticks: list[float]):
-    """Return a clock that yields ``ticks`` in order, one per reading."""
-    values = iter(ticks)
+    """Return a ``time.monotonic`` stand-in yielding ``ticks``, then the last.
+
+    Repeating the final value rather than raising keeps anything else that
+    reads the clock during the test from tripping over an exhausted iterator.
+    """
+    values = chain(ticks, repeat(ticks[-1]))
     return lambda: next(values)
 
 
@@ -55,7 +62,6 @@ class TestReadPdfTextLayer:
             (3, "Third page text"),
         ]
         assert layer.stopped_by is None
-        assert layer.unread_from is None
 
     def test_the_page_limit_stops_reading_and_names_the_rest(
         self, tmp_path: Path
@@ -66,7 +72,6 @@ class TestReadPdfTextLayer:
 
         assert layer.pages == [(1, "one"), (2, "two")]
         assert layer.stopped_by == "page_limit"
-        assert layer.unread_from == 3
         assert layer.total_pages == 3
 
     def test_a_page_limit_covering_the_whole_document_stops_nothing(
@@ -78,35 +83,29 @@ class TestReadPdfTextLayer:
 
         assert [page for page, _ in layer.pages] == [1, 2]
         assert layer.stopped_by is None
-        assert layer.unread_from is None
 
     def test_the_time_limit_stops_reading_and_names_the_rest(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         pdf = write_pdf(tmp_path / "slow.pdf", ["one", "two", "three", "four"])
-
-        layer = read_pdf_text_layer(
-            str(pdf),
-            max_pages=10,
-            timeout_seconds=10,
-            clock=ticking_clock([0.0, 6.0, 12.0]),
+        monkeypatch.setattr(
+            pdf_text_layer.time, "monotonic", ticking_clock([0.0, 6.0, 12.0])
         )
+
+        layer = read_pdf_text_layer(str(pdf), max_pages=10, timeout_seconds=10)
 
         assert layer.pages == [(1, "one"), (2, "two")]
         assert layer.stopped_by == "time_limit"
-        assert layer.unread_from == 3
 
     def test_time_spent_on_the_last_page_leaves_nothing_unread(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         pdf = write_pdf(tmp_path / "last.pdf", ["one", "two"])
-
-        layer = read_pdf_text_layer(
-            str(pdf),
-            max_pages=10,
-            timeout_seconds=10,
-            clock=ticking_clock([0.0, 6.0, 12.0]),
+        monkeypatch.setattr(
+            pdf_text_layer.time, "monotonic", ticking_clock([0.0, 6.0, 12.0])
         )
+
+        layer = read_pdf_text_layer(str(pdf), max_pages=10, timeout_seconds=10)
 
         assert [page for page, _ in layer.pages] == [1, 2]
         assert layer.stopped_by is None
@@ -186,7 +185,6 @@ class TestFormatPdfTextLayer:
                 (71, None),
             ],
             stopped_by=None,
-            unread_from=None,
         )
 
         text = format_pdf_text_layer(layer, reason="the service is busy")
@@ -208,7 +206,6 @@ class TestFormatPdfTextLayer:
             total_pages=2,
             pages=[(1, "one"), (2, "two")],
             stopped_by=None,
-            unread_from=None,
         )
 
         text = format_pdf_text_layer(layer, reason="busy")
@@ -221,7 +218,6 @@ class TestFormatPdfTextLayer:
             total_pages=620,
             pages=[(1, "one"), (2, "two")],
             stopped_by="page_limit",
-            unread_from=3,
         )
 
         text = format_pdf_text_layer(layer, reason="busy")
@@ -234,13 +230,11 @@ class TestFormatPdfTextLayer:
             total_pages=2,
             pages=[(1, "one")],
             stopped_by="page_limit",
-            unread_from=2,
         )
         stopped_by_time = PdfTextLayer(
             total_pages=2,
             pages=[(1, "one")],
             stopped_by="time_limit",
-            unread_from=2,
         )
 
         assert (
@@ -257,7 +251,6 @@ class TestFormatPdfTextLayer:
             total_pages=620,
             pages=[(1, "one"), (2, None)],
             stopped_by="time_limit",
-            unread_from=3,
         )
 
         text = format_pdf_text_layer(layer, reason="busy")

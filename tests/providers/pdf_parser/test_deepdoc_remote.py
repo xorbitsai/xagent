@@ -118,6 +118,7 @@ def routed_transport(
     token: str = "jwt-token",
     token_status: int = 200,
     token_payload: Any = None,
+    parse_status: int = 200,
     sink: Optional[list[httpx.Request]] = None,
 ) -> httpx.MockTransport:
     """Return a transport that answers ``/token`` and the parse endpoint apart.
@@ -137,7 +138,7 @@ def routed_transport(
                 else {"access_token": token, "token_type": "bearer"}
             )
             return httpx.Response(token_status, json=body, request=request)
-        return httpx.Response(200, json=parse_payload, request=request)
+        return httpx.Response(parse_status, json=parse_payload, request=request)
 
     return httpx.MockTransport(handler)
 
@@ -789,6 +790,95 @@ class TestParseDocumentRemoteFailures:
             "credentials (HTTP 401)"
         )
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
+
+    @pytest.mark.parametrize(
+        ("status", "token_payload", "expected_detail"),
+        [
+            pytest.param(
+                404,
+                {"error": {"code": "not_found", "message": "no such route"}},
+                "HTTP 404, code not_found: no such route",
+                id="missing-endpoint",
+            ),
+            pytest.param(
+                500,
+                {"error": {"message": "database down"}},
+                "HTTP 500: database down",
+                id="server-error",
+            ),
+        ],
+    )
+    def test_a_token_exchange_http_error_is_a_deployment_problem(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        status: int,
+        token_payload: Any,
+        expected_detail: str,
+    ) -> None:
+        """No document is on the wire yet, so this is not a rejected document."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        monkeypatch.setenv(USERNAME_ENV, "admin")
+        monkeypatch.setenv(PASSWORD_ENV, "admin123")
+        requests: list[httpx.Request] = []
+
+        with caplog.at_level(
+            logging.WARNING, logger="xagent.providers.pdf_parser.deepdoc_remote"
+        ):
+            with pytest.raises(DeepDocRemoteError) as excinfo:
+                parse_document_remote(
+                    str(source),
+                    ext=".pdf",
+                    save_image=RecordingSaveImage(),
+                    _transport=routed_transport(
+                        sample_payload(),
+                        token_status=status,
+                        token_payload=token_payload,
+                        sink=requests,
+                    ),
+                )
+
+        assert excinfo.value.reason == (
+            "the document recognition service could not authenticate this "
+            f"deployment (HTTP {status})"
+        )
+        assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
+        assert f"Remote DeepDoc token exchange failed: {expected_detail}" in (
+            caplog.text
+        )
+
+    def test_a_rejected_upload_keeps_the_credential_reason(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A 401 answering the upload itself is still about the credentials."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        monkeypatch.setenv(USERNAME_ENV, "admin")
+        monkeypatch.setenv(PASSWORD_ENV, "admin123")
+        requests: list[httpx.Request] = []
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=routed_transport(
+                    {"detail": "Unauthorized"},
+                    parse_status=401,
+                    sink=requests,
+                ),
+            )
+
+        assert excinfo.value.reason == (
+            "the document recognition service rejected this deployment's "
+            "credentials (HTTP 401)"
+        )
+        assert [request.url.path for request in requests] == [
+            TOKEN_ENDPOINT,
+            PARSE_ENDPOINT,
+        ]
 
     @pytest.mark.parametrize(
         "ext",

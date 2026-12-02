@@ -1665,6 +1665,31 @@ class TestErrorBodyIsKept:
             "the document recognition service rejected the document (HTTP 422)"
         )
 
+    def test_a_top_level_list_body_is_not_quoted(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A JSON array where an object belongs carries no code or message."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with caplog.at_level(
+            logging.WARNING, logger="xagent.providers.pdf_parser.deepdoc_remote"
+        ):
+            with pytest.raises(DeepDocRemoteError) as excinfo:
+                parse_document_remote(
+                    str(source),
+                    ext=".pdf",
+                    save_image=RecordingSaveImage(),
+                    _transport=json_transport(
+                        [{"detail": "not an error object"}], status_code=500
+                    ),
+                )
+
+        assert excinfo.value.reason == (
+            "the document recognition service failed (HTTP 500)"
+        )
+        assert "not an error object" not in caplog.text
+
 
 class TestPerCallTimeout:
     """``timeout_seconds`` lets a reader-facing caller wait less than an ingest."""

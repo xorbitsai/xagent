@@ -551,3 +551,95 @@ async def test_sdk_classifies_capacity_without_treating_other_failures_as_capaci
     assert guarded.value.__cause__ is None
     assert guarded.value.__context__ is None
     assert str(guarded.value) == str(raised.value)
+
+
+class TestClaudeOverloadedOnSSEError:
+    """Anthropic may deliver `overloaded_error` as a structured SSE error
+    event on an HTTP 200 stream rather than as HTTP 529.
+
+    The Claude adapter must classify it as `LLMCapacityError` so the shared
+    retry layer treats it identically to the HTTP-529 path, while a non-overload
+    error on the same status stays generic.
+    """
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+    async def test_claude_overloaded_error_on_http_200_raises_capacity(
+        self, mocker, stream
+    ) -> None:
+        from anthropic import APIStatusError as AnthropicStatusError
+
+        body = {
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "Overloaded"},
+        }
+        llm = ClaudeLLM("claude-sonnet-4", base_url=None, api_key="k")
+        client = mocker.AsyncMock()
+        client.messages.create.side_effect = AnthropicStatusError(
+            "Overloaded",
+            response=httpx.Response(200, request=REQUEST),
+            body=body,
+        )
+        llm._client = client
+
+        with pytest.raises(LLMCapacityError, match="Try again.*switch"):
+            if stream:
+                async for _ in llm.stream_chat([{"role": "user", "content": "hi"}]):
+                    pass
+            else:
+                await llm.chat([{"role": "user", "content": "hi"}])
+
+    async def test_claude_non_overload_error_on_http_200_stays_generic_chat(
+        self, mocker
+    ) -> None:
+        """A non-overload error on HTTP 200 must not be classified as capacity."""
+        from anthropic import APIStatusError as AnthropicStatusError
+
+        body = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "Bad input"},
+        }
+        llm = ClaudeLLM("claude-sonnet-4", base_url=None, api_key="k")
+        client = mocker.AsyncMock()
+        client.messages.create.side_effect = AnthropicStatusError(
+            "Bad input",
+            response=httpx.Response(200, request=REQUEST),
+            body=body,
+        )
+        llm._client = client
+
+        with pytest.raises(Exception) as exc_info:
+            await llm.chat([{"role": "user", "content": "hi"}])
+
+        assert not isinstance(exc_info.value, LLMCapacityError)
+
+    async def test_claude_non_overload_error_on_http_200_stays_generic_stream(
+        self, mocker
+    ) -> None:
+        """A non-overload streaming error on HTTP 200 yields an ERROR chunk,
+        not a capacity error.
+        """
+        from anthropic import APIStatusError as AnthropicStatusError
+
+        from xagent.core.model.chat.types import ChunkType
+
+        body = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "Bad input"},
+        }
+        llm = ClaudeLLM("claude-sonnet-4", base_url=None, api_key="k")
+        client = mocker.AsyncMock()
+        client.messages.create.side_effect = AnthropicStatusError(
+            "Bad input",
+            response=httpx.Response(200, request=REQUEST),
+            body=body,
+        )
+        llm._client = client
+
+        chunks = [
+            chunk
+            async for chunk in llm.stream_chat([{"role": "user", "content": "hi"}])
+        ]
+
+        assert len(chunks) == 1
+        assert chunks[0].type == ChunkType.ERROR
+        assert not isinstance(chunks[0].raw, LLMCapacityError)

@@ -43,7 +43,7 @@ from xagent.core.agent.result import tool_result_succeeded
 from xagent.core.agent.runtime import NO_DELIVERABLE_FINAL_ANSWER_REASON
 from xagent.core.file_ref import WORKSPACE_OUTPUT_FILES_TOOL_NAME
 from xagent.core.model.chat.basic.router import RouterLLM
-from xagent.core.model.chat.exceptions import LLMToolProtocolError
+from xagent.core.model.chat.exceptions import LLMCapacityError, LLMToolProtocolError
 from xagent.core.model.chat.tool_protocol import (
     ToolProtocolViolation,
     tool_protocol_error_response,
@@ -14858,3 +14858,43 @@ def test_react_repeated_guard_leaves_unpaged_runs_unmarked() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_react_emits_capacity_refusal_trace_on_react_model_call_error() -> None:
+    """A capacity error on the principal ReAct model-call path emits the
+    `action_error_llm_capacity` trace event before re-raising.
+
+    Regression for the reviewer finding that the `except Exception as exc:`
+    arm of the ReAct model call did not call `runtime.on_llm_error`, so an
+    `LLMCapacityError` that exhausted retries never surfaced the capacity
+    refusal trace event on this path.
+    """
+
+    class CapacityErrorLLM:
+        async def chat(self, **kwargs: Any) -> Any:
+            del kwargs
+            raise LLMCapacityError()
+
+    llm = CapacityErrorLLM()
+    pattern = ReActPattern(max_iterations=3)
+    context = ExecutionContext(
+        system_prompt="You are helpful.", execution_id="task-cap"
+    )
+    context.add_user_message("Calculate 2+2")
+    tracer = TraceEventRecorder()
+    runtime = PatternRuntime(execution_id="task-cap", tracer=tracer)
+
+    with pytest.raises(LLMCapacityError):
+        await pattern.run(context=context, tools=[], llm=llm, runtime=runtime)
+
+    capacity_events = [
+        event
+        for event in tracer.events
+        if event["event_type"] == "action_error_llm_capacity"
+    ]
+    assert len(capacity_events) == 1, (
+        f"Expected exactly one capacity refusal trace event, got "
+        f"{len(capacity_events)}: {capacity_events}"
+    )
+    assert capacity_events[0]["data"]["success"] is False

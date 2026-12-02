@@ -33,6 +33,24 @@ from .tool_choice import supports_forced_tool_choice
 logger = logging.getLogger(__name__)
 
 
+def _is_anthropic_overloaded(error: Exception) -> bool:
+    """Detect an Anthropic `overloaded_error` delivered outside HTTP 529.
+
+    Anthropic may send `overloaded_error` as a structured SSE error event
+    on an HTTP 200 stream, arriving as an `APIStatusError` whose
+    `status_code` is 200 rather than 529.  Inspect the parsed body for the
+    structured `error.type` so these transient capacity failures are
+    classified identically to the HTTP-529 path.
+    """
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        return False
+    error_obj = body.get("error")
+    if not isinstance(error_obj, dict):
+        return False
+    return error_obj.get("type") == "overloaded_error"
+
+
 class ModelCatalogUnavailableError(RuntimeError):
     """Raised when a compatible endpoint does not implement model listing."""
 
@@ -785,12 +803,9 @@ class ClaudeLLM(BaseLLM):
             return content
 
         except Exception as e:
-            if (
-                APIStatusError is not None
-                and isinstance(e, APIStatusError)
-                and e.status_code == 529
-            ):
-                raise LLMCapacityError() from e
+            if APIStatusError is not None and isinstance(e, APIStatusError):
+                if e.status_code == 529 or _is_anthropic_overloaded(e):
+                    raise LLMCapacityError() from e
             logger.error(f"Claude API error: {str(e)}")
             # Re-raise LLMRetryableError as-is (will be caught by retry wrapper)
             # Wrap other errors in RuntimeError
@@ -1201,12 +1216,9 @@ class ClaudeLLM(BaseLLM):
             # Already logged where the deadline expired.
             raise
         except Exception as e:
-            if (
-                APIStatusError is not None
-                and isinstance(e, APIStatusError)
-                and e.status_code == 529
-            ):
-                raise LLMCapacityError() from e
+            if APIStatusError is not None and isinstance(e, APIStatusError):
+                if e.status_code == 529 or _is_anthropic_overloaded(e):
+                    raise LLMCapacityError() from e
             logger.error(f"Claude streaming API error: {str(e)}")
             # Re-raise LLMRetryableError for retry
             if isinstance(e, LLMRetryableError):

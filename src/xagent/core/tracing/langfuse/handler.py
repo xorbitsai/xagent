@@ -474,15 +474,22 @@ class LangfuseTraceHandler(TraceHandler):
         return data
 
     def _action_key(self, event: TraceEvent, data: Any) -> str:
-        category = event.event_type.category.value
+        category = event.event_type.category
+        # Capacity refusals use `LLM_CAPACITY` as their category, but they
+        # are the terminal counterpart of an `LLM` start and must pair with
+        # it.  Canonicalise to `LLM` so the open generation observation is
+        # found and closed with the error status.
+        if category == TraceCategory.LLM_CAPACITY:
+            category = TraceCategory.LLM
+        category_value = category.value
         # Invocation identity remains unique when providers reuse protocol ids.
         # Older and external events keep their provider-id fallback.
         if isinstance(data, dict) and data.get("invocation_id"):
-            return f"{event.step_id}:{category}:{data['invocation_id']}"
+            return f"{event.step_id}:{category_value}:{data['invocation_id']}"
         if isinstance(data, dict) and data.get("tool_call_id"):
-            return f"{event.step_id}:{category}:{data['tool_call_id']}"
+            return f"{event.step_id}:{category_value}:{data['tool_call_id']}"
         tool_name = data.get("tool_name") if isinstance(data, dict) else None
-        return f"{event.step_id}:{category}:{tool_name or ''}"
+        return f"{event.step_id}:{category_value}:{tool_name or ''}"
 
     def _error_message(self, data: Any) -> Optional[str]:
         if isinstance(data, dict):

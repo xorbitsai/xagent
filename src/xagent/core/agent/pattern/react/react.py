@@ -79,7 +79,8 @@ from ....file_ref import (
 )
 from ....guardrails.output import ProtectedInteractionError
 from ....model.chat.basic.base import compatible_tool_choice_for_llm
-from ....model.chat.exceptions import LLMToolProtocolError
+from ....model.chat.basic.call_boundary import PROVIDER_CAPACITY, ProviderCallError
+from ....model.chat.exceptions import LLMCapacityError, LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
 from ....tools.adapters.vibe.base import ToolCategory
 from ....tools.adapters.vibe.interaction_types import (
@@ -1558,6 +1559,17 @@ class ReActPattern(AgentPattern):
             except Exception as exc:
                 if answer_streamer is not None:
                     await answer_streamer.fail(str(exc))
+                # Capacity errors that exhaust retries must emit the
+                # `llm_capacity_refusal` trace event on the principal ReAct
+                # path, not only on the single-call path.
+                if isinstance(exc, (LLMCapacityError,)) or (
+                    isinstance(exc, ProviderCallError) and exc.code == PROVIDER_CAPACITY
+                ):
+                    await runtime.on_llm_error(
+                        context=context,
+                        error=exc,
+                        metadata=llm_metadata,
+                    )
                 raise
             self.repeated_tool_decision = None
             self.last_response = response

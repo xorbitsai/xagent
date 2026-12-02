@@ -8,6 +8,8 @@ import pytest
 
 from tests.utils.mock_helpers import create_langfuse_mock
 from xagent.core.agent.trace import (
+    ACTION_LLM_CAPACITY_REFUSAL,
+    ACTION_START_LLM,
     TraceCategory,
     Tracer,
     trace_action_end,
@@ -253,3 +255,60 @@ def test_langfuse_handler_logs_warning_when_close_fails(mocker, caplog):
     assert "Failed to close Langfuse action observation: close failed" in caplog.text
     assert "Failed to close Langfuse task LLM observation: close failed" in caplog.text
     assert "Failed to close Langfuse step observation: close failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_langfuse_handler_pairs_capacity_error_with_llm_start(
+    mocker, monkeypatch, langfuse_client_reset
+):
+    """A capacity refusal (category `LLM_CAPACITY`) must pair with the
+    open `LLM` generation observation so it is closed with an error status
+    instead of being recorded as an orphan event.
+
+    Regression for the reviewer finding that `_action_key` used the raw
+    category value, so `llm_capacity` never matched the `llm` key under
+    which the START observation was stored.
+    """
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "test-public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "test-secret")
+
+    _, mock_langfuse = create_langfuse_mock(mocker)
+    root = _make_observation(mocker, "trace-cap", "root-cap")
+    llm_observation = _make_observation(mocker, "trace-cap", "llm-1")
+    mock_langfuse.start_observation.return_value = root
+    root.start_observation.side_effect = [llm_observation]
+
+    handler = create_langfuse_trace_handler(task_id="task-cap")
+    assert handler is not None
+
+    tracer = Tracer()
+    tracer.add_handler(handler)
+
+    # Emit LLM START (creates the generation observation)
+    await tracer.trace_event(
+        ACTION_START_LLM,
+        task_id="task-cap",
+        step_id="step-1",
+        data={"model_name": "claude-sonnet-4", "invocation_id": "inv-1"},
+    )
+
+    # Emit LLM_CAPACITY ERROR (should pair with the START and close it)
+    await tracer.trace_event(
+        ACTION_LLM_CAPACITY_REFUSAL,
+        task_id="task-cap",
+        step_id="step-1",
+        data={
+            "model_name": "claude-sonnet-4",
+            "invocation_id": "inv-1",
+            "success": False,
+            "error": "capacity",
+            "error_message": "overloaded",
+        },
+    )
+
+    # The LLM observation must have been updated with ERROR level and ended.
+    llm_observation.update.assert_called()
+    update_kwargs = llm_observation.update.call_args.kwargs
+    assert update_kwargs["level"] == "ERROR"
+    assert update_kwargs["status_message"] == "overloaded"
+    llm_observation.end.assert_called_once()

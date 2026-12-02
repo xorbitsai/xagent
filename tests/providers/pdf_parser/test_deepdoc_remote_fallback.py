@@ -513,7 +513,10 @@ class TestRemoteFailureFallsBackToLocal:
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc request failed: boom")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: boom",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -553,8 +556,11 @@ class TestRemoteFailureFallsBackToLocal:
         assert fake_parser.calls[0]["file_path"] == str(pdf_file)
         assert fake_parser.calls[0]["zoomin"] == 3
 
-        # And the failure was logged rather than swallowed.
+        # And the failure was logged rather than swallowed. The client's own
+        # message has to be in the log: without ``reason=`` the fake would
+        # raise a TypeError instead, which the fallback would also swallow.
         assert "Remote DeepDoc parse failed" in captured.text
+        assert "Remote DeepDoc request failed: boom" in captured.text
         assert "falling back to local" in captured.text
 
     @pytest.mark.asyncio
@@ -575,7 +581,10 @@ class TestRemoteFailureFallsBackToLocal:
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc request failed: boom")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: boom",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -606,6 +615,9 @@ class TestRemoteFailureFallsBackToLocal:
         assert "Progress callback failed while reporting the DeepDoc fallback" in (
             captured.text
         )
+        # The fallback was driven by the client's error, not by a TypeError
+        # raised while constructing it.
+        assert "Remote DeepDoc request failed: boom" in captured.text
 
     @pytest.mark.asyncio
     async def test_remote_error_falls_back_for_an_in_memory_pdf(
@@ -616,7 +628,10 @@ class TestRemoteFailureFallsBackToLocal:
         """A BytesIO PDF falls back too, and the buffer is still readable locally."""
 
         def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
-            raise DeepDocRemoteError("Remote DeepDoc returned an unusable response")
+            raise DeepDocRemoteError(
+                "Remote DeepDoc returned an unusable response",
+                reason=deepdoc_remote.REASON_UNUSABLE,
+            )
 
         monkeypatch.setattr(
             deepdoc_remote, "parse_document_remote", failing_parse_document_remote
@@ -631,17 +646,21 @@ class TestRemoteFailureFallsBackToLocal:
 
         stream = BytesIO(b"%PDF-1.4 not really a pdf")
         parser = DeepDocParser()
-        result = await parser._parse_impl(
-            stream,
-            file_ext=".pdf",
-            doc_id="fallback_bytesio_pdf_doc",
-        )
+        with capture_deepdoc_warnings() as captured:
+            result = await parser._parse_impl(
+                stream,
+                file_ext=".pdf",
+                doc_id="fallback_bytesio_pdf_doc",
+            )
 
         assert [segment.text for segment in result.text_segments] == [
             "Local in-memory paragraph"
         ]
         assert result.metadata["deepdoc_backend"] == "local"
         assert fake_parser.calls[0]["file_path"] is stream
+        # The fallback was driven by the client's error, not by a TypeError
+        # raised while constructing it.
+        assert "Remote DeepDoc returned an unusable response" in captured.text
 
 
 # ==========================================

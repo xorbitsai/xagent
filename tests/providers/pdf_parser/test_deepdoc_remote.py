@@ -1584,6 +1584,25 @@ class TestFailureReasons:
 
         assert excinfo.value.reason == REASON_UNUSABLE
 
+    def test_a_non_json_success_body_reports_an_unusable_response(
+        self, tmp_path: Path
+    ) -> None:
+        """A 200 carrying HTML is a success status with nothing to parse."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=raw_transport(
+                    b"<html>upstream gateway</html>", content_type="text/html"
+                ),
+            )
+
+        assert excinfo.value.reason == REASON_UNUSABLE
+
 
 class TestErrorBodyIsKept:
     """Today's log said "Client error '400 Bad Request'" and nothing else."""

@@ -10,7 +10,6 @@ leaves the process.
 from __future__ import annotations
 
 import threading
-import time
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -1241,7 +1240,8 @@ def test_two_overlapping_first_gmail_connects_both_succeed(google, monkeypatch):
     """Two first Gmail callbacks for one actor, both in ``_store_grant`` at
     once and each pausing before its insert flushes: on SQLite, where the
     FOR UPDATE locks are ignored, both used to read no account, both chose
-    themselves as the default, and one failed with a 500."""
+    themselves as the default, and one failed with a 500. Each insert waits
+    until the other callback has reached the operation they compete on."""
     db, user, composio = _gmail_on(google, monkeypatch)
     identities: dict[str, str] = {}
     identity_lock = threading.Lock()
@@ -1274,35 +1274,75 @@ def test_two_overlapping_first_gmail_connects_both_succeed(google, monkeypatch):
 
     both_in = threading.Barrier(2, timeout=10)
     original_store = composio_auth._store_grant
+    which = threading.local()
+    # Set once a callback has reached the database operation the other one
+    # competes with: its write-lock attempt, or (without one) its read of the
+    # owner's accounts.
+    reached = [threading.Event(), threading.Event()]
 
     def store_together(*args: Any, **kwargs: Any) -> Any:
         both_in.wait()
-        return original_store(*args, **kwargs)
+        which.index = threading_index[threading.get_ident()]
+        try:
+            return original_store(*args, **kwargs)
+        finally:
+            which.index = None
 
+    def mark_lock_attempt(_conn, _cursor, statement, *_args: Any) -> None:
+        index = getattr(which, "index", None)
+        if index is not None and statement.strip().upper() == "BEGIN IMMEDIATE":
+            reached[index].set()
+
+    def mark_owner_read(_conn, _cursor, statement, *_args: Any) -> None:
+        index = getattr(which, "index", None)
+        normalized = statement.lstrip().upper()
+        if (
+            index is not None
+            and normalized.startswith("SELECT")
+            and ("FROM USER_OAUTH" in normalized)
+        ):
+            reached[index].set()
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", mark_lock_attempt)
+    event.listen(engine, "after_cursor_execute", mark_owner_read)
     monkeypatch.setattr(composio_auth, "_store_grant", store_together)
-    factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     statuses: list[int] = []
     errors: list[BaseException] = []
+    threading_index: dict[int, int] = {}
 
-    def pause_before_insert(session: Session, _context: Any, _instances: Any) -> None:
-        # Long enough for the other callback to read the account list too,
-        # unless a write lock keeps it waiting.
-        if any(isinstance(row, UserOAuth) for row in session.new):
-            time.sleep(0.3)
+    def hold_insert_until_the_other_competes(
+        session: Session, _context: Any, _instances: Any
+    ) -> None:
+        # This callback's insert (and so its commit) waits until the other has
+        # reached the operation it competes on; a write lock makes that the
+        # other's blocked BEGIN IMMEDIATE.
+        index = getattr(which, "index", None)
+        if index is not None and any(isinstance(r, UserOAuth) for r in session.new):
+            assert reached[1 - index].wait(timeout=10)
 
-    def callback(browser: Browser, url: str) -> None:
+    def callback(index: int, browser: Browser, url: str) -> None:
+        threading_index[threading.get_ident()] = index
         with factory() as session:
-            event.listen(session, "before_flush", pause_before_insert)
+            event.listen(session, "before_flush", hold_insert_until_the_other_competes)
             try:
                 statuses.append(browser.get(session, url).status_code)
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
-    threads = [threading.Thread(target=callback, args=pair) for pair in browsers]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
+    threads = [
+        threading.Thread(target=callback, args=(index, *pair))
+        for index, pair in enumerate(browsers)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+    finally:
+        event.remove(engine, "before_cursor_execute", mark_lock_attempt)
+        event.remove(engine, "after_cursor_execute", mark_owner_read)
 
     assert errors == []
     assert statuses == [200, 200]

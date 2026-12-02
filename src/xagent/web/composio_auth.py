@@ -1910,6 +1910,9 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             ),
         )
     except ComposioError as exc:
+        # Release the write lock _store_grant may hold before the provider
+        # call below: a stalled cleanup must not block every other writer.
+        db.rollback()
         _log_rejection(exc.reason, app_id, actor_flow=actor_flow)
         delete_account(config.api_key, account_id)
         if exc.reason == "identity_host_invalid":
@@ -1922,6 +1925,7 @@ def _handle_verify(request: Any, db: Session, callback: str) -> Response:
             response = _unavailable_page(app_id)
         return _clear_flow_cookies(response, callback, dead)
     except _Rejected as rejected:
+        db.rollback()
         _log_rejection(
             rejected.reason,
             app_id,

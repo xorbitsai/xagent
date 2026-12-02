@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import JSON, Boolean, Column, DateTime
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy import ForeignKey, Index, Integer, String, Text, false, text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
 
@@ -23,6 +23,23 @@ from .database import Base
 # this per-user index does not enforce - it only guarantees a single user
 # can't race a duplicate name past themselves, not across teammates.
 _NON_WORKFORCE_MANAGER_CLAUSE = text("origin != 'workforce_generated_manager'")
+
+
+class XinferenceWidgetBinding(Base):  # type: ignore[no-any-unimported]
+    """An administrator's signed visitor delegation for one owned Agent."""
+
+    __tablename__ = "xinference_widget_bindings"
+
+    agent_id: Mapped[int] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column()
+    connector_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="SET NULL")
+    )
+    mcp_url: Mapped[str] = mapped_column(String(500))
+    encrypted_secret: Mapped[str] = mapped_column(Text)
+
 
 # Shared with agent_management.py, which inspects a raised IntegrityError's
 # message for this name to distinguish this specific violation from any other

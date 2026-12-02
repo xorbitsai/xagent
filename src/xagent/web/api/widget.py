@@ -305,7 +305,7 @@ async def issue_widget_embed_ticket(
         assert owner.agent is not None
         policy_owner_type = EMBED_TICKET_OWNER_AGENT
         policy_owner_id = int(owner.agent.id)
-        if widget_requires_signed_visitor(policy_owner_id):
+        if widget_requires_signed_visitor(db, policy_owner_id):
             raise HTTPException(403, "Open this widget from its embedding application")
     require_domain_allowed(
         origin_domain,
@@ -409,7 +409,7 @@ def _owner_from_embed_ticket(db: Session, embed_ticket: str) -> ResolvedWidgetOw
         not isinstance(ticket_guest_id, str)
         or not ticket_guest_id.startswith(TICKET_GUEST_PREFIX)
         or len(ticket_guest_id) > 256
-        or not widget_requires_signed_visitor(ticket_agent_id)
+        or not widget_requires_signed_visitor(db, ticket_agent_id)
     ):
         raise HTTPException(403, "Invalid or expired embed ticket")
     # Re-check so tickets die immediately if a configured allowlist shrinks.
@@ -445,7 +445,7 @@ def issue_widget_ticket_for_guest(
     """Mint a visitor-bound ticket for an Agent Widget using signed identities."""
     if not guest_id.startswith(TICKET_GUEST_PREFIX) or len(guest_id) > 256:
         raise ValueError("Expected a server-assigned widget guest ID")
-    if not widget_requires_signed_visitor(agent_id):
+    if not widget_requires_signed_visitor(db, agent_id):
         raise HTTPException(403, "Widget does not accept signed visitor identities")
     agent = _get_live_widget_agent(db, agent_id)
     origin_domain = origin_to_domain(origin)
@@ -566,7 +566,7 @@ async def authenticate_widget(
     if (
         owner.agent is not None
         and owner.ticket_guest_id is None
-        and widget_requires_signed_visitor(int(owner.agent.id))
+        and widget_requires_signed_visitor(db, int(owner.agent.id))
     ):
         raise HTTPException(403, "Open this widget from its embedding application")
     guest_id = owner.ticket_guest_id or request.guest_id

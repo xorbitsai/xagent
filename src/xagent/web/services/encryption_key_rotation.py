@@ -43,6 +43,7 @@ ENCRYPTED_COLUMNS = {
     "agent_triggers": ("secret_encrypted",),
     "trigger_runs": ("payload_snapshot",),
     "global_memory_embedding_authority": ("api_key_encrypted",),
+    "xinference_widget_bindings": ("encrypted_secret",),
 }
 _REQUIRED_CIPHERTEXT = {
     ("models", "_api_key_encrypted"),

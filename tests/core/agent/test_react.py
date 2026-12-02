@@ -1147,7 +1147,8 @@ class StreamingRepeatedGuardFinalAnswerLLM:
                             "name": "react_decision",
                             "arguments": (
                                 '{"action":"final_answer",'
-                                '"reason":"已有搜索结果足够回答。"}'
+                                '"reason":"已有搜索结果足够回答。",'
+                                '"missing_verification":"None"}'
                             ),
                         },
                     }
@@ -4205,6 +4206,7 @@ async def test_react_pattern_streams_final_answer_after_repeated_guard() -> None
 
     assert result["success"] is True
     assert result["response"] == "Fallback answer."
+    assert _schema_names(llm.stream_calls[-1]) == ["final_answer"]
     assert [event["type"] for event in outbound.events] == [
         "final_answer_start",
         "final_answer_delta",

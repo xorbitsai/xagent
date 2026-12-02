@@ -6827,6 +6827,8 @@ class ReActPattern(AgentPattern):
             }:
                 return None
             missing_verification = str(args.get("missing_verification") or "")
+            if missing_verification.strip().casefold() == "none":
+                missing_verification = ""
             raw_findings = args.get("supported_findings")
             supported_findings: list[str] = []
             if isinstance(raw_findings, list):

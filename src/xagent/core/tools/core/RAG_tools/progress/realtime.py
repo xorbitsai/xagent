@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, Optional, Protocol, Set
+from typing import Any, Dict, Optional, Protocol
 
 from ..core.schemas import DocumentProcessingStatus, ProgressUpdateEvent, TaskProgress
 
@@ -24,23 +24,36 @@ class WebSocketConnection(Protocol):
 
 
 class ProgressBroadcaster:
-    """Broadcasts progress updates to connected clients in real-time."""
+    """Broadcasts progress updates to connected clients in real-time.
+
+    Task ids can be reused by different users, so each registration records the
+    owner it was made for and an event is delivered only to registrations whose
+    owner matches the event's owner.
+    """
 
     def __init__(self) -> None:
-        self._connections: Dict[str, Set[WebSocketConnection]] = {}
+        # task_id -> {connection: owner key fixed at connect time}
+        self._connections: Dict[str, Dict[WebSocketConnection, Optional[str]]] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, task_id: str, connection: WebSocketConnection) -> None:
+    async def connect(
+        self,
+        task_id: str,
+        connection: WebSocketConnection,
+        *,
+        owner_id: Optional[object] = None,
+    ) -> None:
         """Connect a WebSocket to receive progress updates for a task.
 
         Args:
             task_id: Task identifier to subscribe to
             connection: WebSocket connection
+            owner_id: Owner the registration is for; only events carrying the
+                same owner are delivered to it. ``None`` matches ownerless events.
         """
+        owner_key = None if owner_id is None else str(owner_id)
         async with self._lock:
-            if task_id not in self._connections:
-                self._connections[task_id] = set()
-            self._connections[task_id].add(connection)
+            self._connections.setdefault(task_id, {})[connection] = owner_key
 
             logger.info("WebSocket connected for task %s", task_id)
 
@@ -53,7 +66,7 @@ class ProgressBroadcaster:
         """
         async with self._lock:
             if task_id in self._connections:
-                self._connections[task_id].discard(connection)
+                self._connections[task_id].pop(connection, None)
                 if not self._connections[task_id]:
                     del self._connections[task_id]
 
@@ -81,10 +94,17 @@ class ProgressBroadcaster:
             },
         )
 
-        await self._broadcast_event(task_progress.task_id, event)
+        await self._broadcast_event(
+            task_progress.task_id, event, owner_id=task_progress.user_id
+        )
 
     async def broadcast_event(
-        self, task_id: str, event_type: str, data: Optional[Dict[str, Any]] = None
+        self,
+        task_id: str,
+        event_type: str,
+        data: Optional[Dict[str, Any]] = None,
+        *,
+        owner_id: Optional[object] = None,
     ) -> None:
         """Broadcast a custom event to task subscribers.
 
@@ -92,6 +112,7 @@ class ProgressBroadcaster:
             task_id: Task identifier
             event_type: Type of event
             data: Event data
+            owner_id: Owner of the event; only matching registrations receive it
         """
         import time
 
@@ -108,12 +129,23 @@ class ProgressBroadcaster:
             data=data or {},
         )
 
-        await self._broadcast_event(task_id, event)
+        await self._broadcast_event(task_id, event, owner_id=owner_id)
 
-    async def _broadcast_event(self, task_id: str, event: ProgressUpdateEvent) -> None:
-        """Internal method to broadcast event to task subscribers."""
+    async def _broadcast_event(
+        self,
+        task_id: str,
+        event: ProgressUpdateEvent,
+        *,
+        owner_id: Optional[object] = None,
+    ) -> None:
+        """Internal method to broadcast event to the owner's task subscribers."""
+        owner_key = None if owner_id is None else str(owner_id)
         async with self._lock:
-            connections = self._connections.get(task_id, set()).copy()
+            connections = [
+                conn
+                for conn, key in self._connections.get(task_id, {}).items()
+                if key == owner_key
+            ]
 
         if not connections:
             return
@@ -143,7 +175,7 @@ class ProgressBroadcaster:
                 task_connections = self._connections.get(task_id)
                 if task_connections:
                     for conn in disconnected:
-                        task_connections.discard(conn)
+                        task_connections.pop(conn, None)
                     if not task_connections:
                         del self._connections[task_id]
 
@@ -157,7 +189,7 @@ class ProgressBroadcaster:
             Number of active connections
         """
         async with self._lock:
-            return len(self._connections.get(task_id, set()))
+            return len(self._connections.get(task_id, {}))
 
     async def cleanup_task(self, task_id: str) -> None:
         """Clean up all connections for a completed task.

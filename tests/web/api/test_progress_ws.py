@@ -461,10 +461,11 @@ def test_get_progress_of_a_task_the_caller_does_not_own_is_not_found(
     manager.get_task_progress.return_value = task
     response = client.get(f"/api/progress/{TASK_ID}")
 
+    assert missing.status_code == 404
     assert response.status_code == 404
     # Byte-identical to a missing task, so the reply cannot tell whether the
     # id exists or whose it is.
-    assert response.json() == missing.json()
+    assert response.content == missing.content
     assert "a private question" not in response.text
 
 
@@ -546,29 +547,6 @@ async def test_websocket_for_the_callers_own_task_subscribes():
     websocket.accept.assert_called_once()
     broadcaster.connect.assert_called_once()
     assert broadcaster.connect.call_args.args[0] == TASK_ID
+    assert broadcaster.connect.call_args.kwargs["owner_id"] == CALLER_ID
     websocket.send_text.assert_awaited_once()  # the owned task's snapshot
     websocket.close.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_broadcast_is_delivered_only_while_the_id_names_the_callers_task():
-    """Collection names are shared across users, so one task id can later name
-    another user's task. The subscription stays registered; delivery must not."""
-    manager = _manager_returning(_task(CALLER_ID))
-    websocket, broadcaster = await _connect_progress_websocket(manager)
-    adapter = broadcaster.connect.call_args.args[1]
-    websocket.send_text.reset_mock()
-
-    with patch("xagent.web.api.progress_ws.get_progress_manager", return_value=manager):
-        manager.get_task_progress.side_effect = None
-        manager.get_task_progress.return_value = _task(OTHER_USER_ID)
-        await adapter.send_text('{"step": "theirs"}')
-        websocket.send_text.assert_not_called()
-
-        manager.get_task_progress.return_value = None
-        await adapter.send_text('{"step": "gone"}')
-        websocket.send_text.assert_not_called()
-
-        manager.get_task_progress.return_value = _task(CALLER_ID)
-        await adapter.send_text('{"step": "mine"}')
-        websocket.send_text.assert_awaited_once_with('{"step": "mine"}')

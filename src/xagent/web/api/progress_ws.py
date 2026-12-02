@@ -96,19 +96,12 @@ async def progress_websocket_endpoint(
             f"Progress WebSocket connected for task {task_id} (user: {user.id})"
         )
 
-        subscriber_id = user.id
-
         # Create a simple WebSocket connection adapter for the broadcaster
         class WebSocketAdapter:
             def __init__(self, ws: WebSocket):
                 self.ws = ws
 
             async def send_text(self, data: str) -> None:
-                # The registration outlives admission, and collection names are
-                # shared across users, so the id can later name someone else's
-                # task. Deliver only while it still names the subscriber's own.
-                if _owned_task_progress(task_id, subscriber_id) is None:
-                    return
                 await self.ws.send_text(data)
 
             def is_connected(self) -> bool:
@@ -119,7 +112,9 @@ async def progress_websocket_endpoint(
         try:
             # Own registration and the initial send too: revocation/cancellation
             # can arrive before the receive loop ever starts.
-            await progress_broadcaster.connect(task_id, adapter)
+            # Deliveries are filtered by the event's owner recorded here, not by
+            # who holds the id at delivery time.
+            await progress_broadcaster.connect(task_id, adapter, owner_id=user.id)
             # Re-read for the latest state, owner-checked again: the id could
             # have been taken over since admission.
             task_progress = _owned_task_progress(task_id, user.id)

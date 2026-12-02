@@ -6730,7 +6730,8 @@ class ReActPattern(AgentPattern):
             "Omit supported_findings when choosing tool_call. Every listed finding "
             "must be directly backed by the conversation or a tool result. Follow "
             "the shared grounding rule for what counts as supported. "
-            "Use an empty missing_verification only when no work remains. "
+            'Use an empty string ("") for missing_verification when no work remains. '
+            "Avoid placeholders such as 'None' or 'N/A'. "
             "Audit every explicit deliverable in the latest request against a "
             "successful tool result before choosing final_answer. Model-only or "
             "private observations are evidence for reasoning, not user-visible "
@@ -6785,8 +6786,9 @@ class ReActPattern(AgentPattern):
                             "description": (
                                 "When action is tool_call, the specific missing "
                                 "fact, source, verification, or work step that "
-                                "requires another tool call. Empty only when no work "
-                                "remains."
+                                "requires another tool call. Use an empty string "
+                                '("") when no work remains. Avoid placeholders such '
+                                "as 'None' or 'N/A'."
                             ),
                         },
                         "action": {
@@ -6827,6 +6829,9 @@ class ReActPattern(AgentPattern):
             }:
                 return None
             missing_verification = str(args.get("missing_verification") or "")
+            placeholder = missing_verification.strip().rstrip(".。").rstrip().casefold()
+            if placeholder in {"none", "n/a", "null", "nothing", "无"}:
+                missing_verification = ""
             raw_findings = args.get("supported_findings")
             supported_findings: list[str] = []
             if isinstance(raw_findings, list):

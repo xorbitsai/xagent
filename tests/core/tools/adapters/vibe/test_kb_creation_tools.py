@@ -763,7 +763,9 @@ async def test_create_kb_from_file_failed_ingest_records_operation_outcome(
 
     assert result["success"] is False
     assert result["collection_name"] == "agent_file_kb"
-    assert "embedding failed" in result["message"]
+    assert "notes.txt (failed at step write_vectors_to_db)" in result["message"]
+    # The step's own text stays server-side: it can carry the source path.
+    assert "embedding failed" not in result["message"]
     # An ingest that landed nothing must not publish the config: that is what
     # left failed agent imports visible and empty. It must not leave a metadata
     # row either, or the name stays 409-blocked while invisible to its owner.
@@ -1135,20 +1137,32 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
     """The agent path keeps a partial document, so it must publish it.
 
     `/ingest` and `/ingest-cloud` roll a partial back and publish nothing for it;
-    the difference is the rollback policy, not the predicate.
+    the difference is the rollback policy, not the predicate. A partial file is
+    reported as a failed file, but once another file succeeds the collection is
+    published and the partial document stays in it.
     """
-    source_file = tmp_path / "notes.txt"
-    source_file.write_text("hello", encoding="utf-8")
-    file_record = SimpleNamespace(
-        user_id=7,
-        filename="notes.txt",
-        storage_path=str(source_file),
-        file_id="file-1",
-    )
+    good_file = tmp_path / "notes.txt"
+    good_file.write_text("hello", encoding="utf-8")
+    partial_file = tmp_path / "partial.txt"
+    partial_file.write_text("hello again", encoding="utf-8")
+    file_records = [
+        SimpleNamespace(
+            user_id=7,
+            filename="notes.txt",
+            storage_path=str(good_file),
+            file_id="file-1",
+        ),
+        SimpleNamespace(
+            user_id=7,
+            filename="partial.txt",
+            storage_path=str(partial_file),
+            file_id="file-2",
+        ),
+    ]
 
     query = MagicMock()
     query.filter.return_value = query
-    query.all.return_value = [file_record]
+    query.all.return_value = file_records
     db = MagicMock()
     db.query.return_value = query
 
@@ -1157,17 +1171,22 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
 
     partial_result = IngestionResult(
         status="partial",
-        doc_id="doc-1",
-        parse_hash="parse-1",
+        doc_id="doc-2",
+        parse_hash="parse-2",
         chunk_count=2,
         embedding_count=0,
         vector_count=0,
-        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-2")],
         failed_step="compute_embeddings",
         message="embeddings incomplete",
         warnings=[],
-        file_id="file-1",
+        file_id="file-2",
     )
+
+    def fake_run_ingestion(*, file_id: str, **_: object) -> IngestionResult:
+        if file_id == "file-2":
+            return partial_result
+        return _successful_ingestion_result()
 
     service = MagicMock()
     service.prepare_collection = AsyncMock(return_value="agent_partial_kb")
@@ -1183,18 +1202,173 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
         ),
         patch(
             "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
-            new=Mock(return_value=partial_result),
+            new=Mock(side_effect=fake_run_ingestion),
         ),
     ):
         tool = CreateKnowledgeBaseFromFileTool(
             user_id=71, is_admin=False, embedding_model_id=None
         )
         result = await tool.run_json_async(
-            {"file_ids": ["file-1"], "collection_name": "agent_partial_kb"}
+            {"file_ids": ["file-1", "file-2"], "collection_name": "agent_partial_kb"}
         )
 
     assert result["success"] is True
+    assert result["files_ingested"] == 1
+    assert "partial.txt (failed at step compute_embeddings)" in result["message"]
     service.publish_collection.assert_awaited_once()
+    service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_path):
+    """A failed parse still registers the document, so ``produced_documents`` is 1.
+
+    Keying success on that alone reported "Successfully created knowledge base"
+    -- which is what a deployment that switched the local DeepDoc models off
+    gets when the remote service is unavailable. The document is in the
+    collection and the agent path does not roll it back, so the collection is
+    published while the reply says the import failed and calls the leftover
+    document out.
+    """
+    source_file = tmp_path / "report.pdf"
+    source_file.write_bytes(b"%PDF-1.4 not really a pdf")
+    file_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [file_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    parse_failed = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        # The failing step's own text can carry the source path, which is why
+        # the tool must not interpolate it into what the model reads.
+        message="Document parsing failed with deepdoc: /srv/uploads/report.pdf",
+        warnings=[],
+        file_id="file-1",
+    )
+    assert parse_failed.produced_documents == 1
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_parse_failed_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock()
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(return_value=parse_failed),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_parse_failed_kb"}
+        )
+
+    assert result["success"] is False
+    assert result["files_ingested"] == 0
+    assert "report.pdf (failed at step parse_document)" in result["message"]
+    assert "/srv/uploads" not in result["message"]
+    # A published collection is visible to its owner; the reply must not read
+    # as a success, and must say what to do about the document it now holds.
+    assert "Successfully created" not in result["message"]
+    assert "agent_parse_failed_kb" in result["message"]
+    assert "a document with no content" in result["message"]
+    assert "delete those documents" in result["message"]
+    service.publish_collection.assert_awaited_once()
+    service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_publish_failure_reports_what_landed(tmp_path):
+    """Publishing a collection that only holds an empty document still says so."""
+    source_file = tmp_path / "report.pdf"
+    source_file.write_bytes(b"%PDF-1.4 not really a pdf")
+    file_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [file_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    parse_failed = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        message="parse failed",
+        warnings=[],
+        file_id="file-1",
+    )
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_unpublished_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock(
+        side_effect=AgentKnowledgeBaseError("config store down")
+    )
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(return_value=parse_failed),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_unpublished_kb"}
+        )
+
+    assert result["success"] is False
+    assert result["files_ingested"] == 0
+    assert "Ingested 0 of 1 file(s) into 'agent_unpublished_kb'" in result["message"]
+    assert "Do not re-import" in result["message"]
+    assert "Successfully created" not in result["message"]
     service.cleanup_failed_collection.assert_not_awaited()
 
 
@@ -1260,9 +1434,296 @@ async def test_create_kb_from_file_publish_failure_keeps_the_collection_name(tmp
 
     assert result["success"] is False
     assert result["collection_name"] == "agent_file_kb"
+    assert "Ingested 1 of 1 file(s) into 'agent_file_kb'" in result["message"]
     assert "Do not re-import" in result["message"]
     # The document is in the collection, so cleaning up would delete it.
     service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_names_only_the_documents_it_left_behind(tmp_path):
+    """A file that never got on disk leaves no document, so it is only an error."""
+    partial_source = tmp_path / "report.pdf"
+    partial_source.write_bytes(b"%PDF-1.4 not really a pdf")
+
+    partial_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(partial_source),
+        file_id="file-1",
+    )
+    missing_record = SimpleNamespace(
+        user_id=7,
+        filename="missing.pdf",
+        storage_path=str(tmp_path / "missing.pdf"),
+        file_id="file-2",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [partial_record, missing_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    parse_failed = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        message="parse failed",
+        warnings=[],
+        file_id="file-1",
+    )
+
+    async def fake_ensure_local(record: UploadedFileSnapshot):
+        return partial_source if record.file_id == "file-1" else None
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_partial_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock()
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.web.services.managed_file_ref.async_ensure_uploaded_file_local_path",
+            side_effect=fake_ensure_local,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(return_value=parse_failed),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1", "file-2"], "collection_name": "agent_partial_kb"}
+        )
+
+    message = result["message"]
+    errors_part, keeps_part = message.split("The knowledge base", 1)
+    assert result["success"] is False
+    assert result["files_ingested"] == 0
+    assert "report.pdf (failed at step parse_document)" in errors_part
+    assert "File not found on disk: missing.pdf" in errors_part
+    # Only the partial file has a document in the collection; the missing one
+    # was never registered, so the reply must not claim it left anything.
+    assert "content for report.pdf;" in keeps_part
+    assert "missing.pdf" not in keeps_part
+    service.publish_collection.assert_awaited_once()
+    service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_does_not_blame_a_file_that_registered_nothing(
+    tmp_path,
+):
+    """An error from the pipeline that left no document is not an empty document."""
+    partial_source = tmp_path / "report.pdf"
+    partial_source.write_bytes(b"%PDF-1.4 not really a pdf")
+    broken_source = tmp_path / "broken.pdf"
+    broken_source.write_bytes(b"%PDF-1.4 not really a pdf either")
+
+    partial_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(partial_source),
+        file_id="file-1",
+    )
+    broken_record = SimpleNamespace(
+        user_id=7,
+        filename="broken.pdf",
+        storage_path=str(broken_source),
+        file_id="file-2",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [partial_record, broken_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    partial_result = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        message="parse failed",
+        warnings=[],
+        file_id="file-1",
+    )
+    rejected_result = IngestionResult(
+        status="error",
+        doc_id="",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[],
+        failed_step="validate_document",
+        message="validation failed",
+        warnings=[],
+        file_id="file-2",
+    )
+
+    def fake_run_ingestion(*, file_id: str, **_: object) -> IngestionResult:
+        return partial_result if file_id == "file-1" else rejected_result
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_partial_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock()
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.web.services.managed_file_ref.async_ensure_uploaded_file_local_path",
+            new=AsyncMock(side_effect=lambda record: tmp_path / record.filename),
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(side_effect=fake_run_ingestion),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1", "file-2"], "collection_name": "agent_partial_kb"}
+        )
+
+    message = result["message"]
+    errors_part, keeps_part = message.split("The knowledge base", 1)
+    assert result["success"] is False
+    assert "broken.pdf (failed at step validate_document)" in errors_part
+    assert "content for report.pdf;" in keeps_part
+    assert "broken.pdf" not in keeps_part
+    service.publish_collection.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_publish_failure_counts_every_file(tmp_path):
+    """``M`` is the files this run handled, not the documents left behind."""
+    ok_source = tmp_path / "notes.txt"
+    ok_source.write_text("hello", encoding="utf-8")
+    partial_source = tmp_path / "report.pdf"
+    partial_source.write_bytes(b"%PDF-1.4 not really a pdf")
+
+    records = [
+        SimpleNamespace(
+            user_id=7,
+            filename="notes.txt",
+            storage_path=str(ok_source),
+            file_id="file-1",
+        ),
+        SimpleNamespace(
+            user_id=7,
+            filename="report.pdf",
+            storage_path=str(partial_source),
+            file_id="file-2",
+        ),
+        SimpleNamespace(
+            user_id=7,
+            filename="missing.pdf",
+            storage_path=str(tmp_path / "missing.pdf"),
+            file_id="file-3",
+        ),
+    ]
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = records
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    def fake_run_ingestion(*, file_id: str, **_: object) -> IngestionResult:
+        if file_id == "file-1":
+            return _successful_ingestion_result()
+        return IngestionResult(
+            status="partial",
+            doc_id="doc-2",
+            parse_hash=None,
+            chunk_count=0,
+            embedding_count=0,
+            vector_count=0,
+            completed_steps=[_ingestion_step("register_document", doc_id="doc-2")],
+            failed_step="parse_document",
+            message="parse failed",
+            warnings=[],
+            file_id=file_id,
+        )
+
+    async def fake_ensure_local(record: UploadedFileSnapshot):
+        sources = {"file-1": ok_source, "file-2": partial_source}
+        return sources.get(record.file_id)
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_mixed_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock(
+        side_effect=AgentKnowledgeBaseError("config store down")
+    )
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.web.services.managed_file_ref.async_ensure_uploaded_file_local_path",
+            side_effect=fake_ensure_local,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(side_effect=fake_run_ingestion),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {
+                "file_ids": ["file-1", "file-2", "file-3"],
+                "collection_name": "agent_mixed_kb",
+            }
+        )
+
+    assert result["success"] is False
+    assert result["files_ingested"] == 1
+    assert "Ingested 1 of 3 file(s) into 'agent_mixed_kb'" in result["message"]
+    # One success and one partial leave two documents, so counting documents
+    # would report "1 of 2" and understate the run.
+    assert "of 2 file(s)" not in result["message"]
 
 
 @pytest.mark.asyncio

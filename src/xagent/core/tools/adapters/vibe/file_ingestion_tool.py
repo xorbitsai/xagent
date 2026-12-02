@@ -225,6 +225,12 @@ async def _create_knowledge_base_from_file_impl(
         admission = await admitted_context_async(collection_name)
 
         ingested_count = 0
+        documents_left = 0
+        # Files that registered a document but did not import it whole: those
+        # are the ones that leave an empty document behind, so only they may be
+        # named as such. A file that failed before registering anything (not on
+        # disk, failed restore, raised) leaves no document to point at.
+        partial_filenames: list[str] = []
         errors = []
 
         for record in file_records:
@@ -303,8 +309,26 @@ async def _create_knowledge_base_from_file_impl(
                 )
                 continue
 
-            if not result.produced_documents:
-                errors.append(f"Failed to ingest {record.filename}: {result.message}")
+            # A run that registered the document but failed a later step leaves
+            # an empty document behind, and ``produced_documents`` alone counts
+            # that as success. So a status other than "success" fails the file
+            # too. ``result.message`` is deliberately not interpolated, for the
+            # same reason as the arms above: it carries whatever the failing
+            # step raised, which can embed the source path, and this string
+            # reaches the model. The step name is enough to act on.
+            #
+            # The two counts answer different questions. ``documents_left`` is
+            # what the collection now holds, and with no rollback on this path a
+            # partial document is in it, so it has to be published either way.
+            # ``ingested_count`` is the files that were imported whole.
+            documents_left += result.produced_documents
+            if result.status != "success" or not result.produced_documents:
+                errors.append(
+                    f"Failed to ingest {record.filename} "
+                    f"(failed at step {result.failed_step})"
+                )
+                if result.produced_documents:
+                    partial_filenames.append(record.filename)
             else:
                 ingested_count += 1
                 logger.info(
@@ -314,7 +338,7 @@ async def _create_knowledge_base_from_file_impl(
                 )
 
         verify_active_leases(collection_name)
-        if ingested_count == 0:
+        if not documents_left:
             if not collection_existed_before:
                 await kb_service.cleanup_failed_collection(collection_name)
             return CreateKnowledgeBaseFromFileResult(
@@ -324,12 +348,23 @@ async def _create_knowledge_base_from_file_impl(
                 files_ingested=0,
             ).model_dump()
 
-        message = (
-            f"Successfully created knowledge base '{collection_name}' "
-            f"with {ingested_count} file(s)."
-        )
-        if errors:
-            message += f" Warnings: {'; '.join(errors)}"
+        if ingested_count:
+            message = (
+                f"Successfully created knowledge base '{collection_name}' "
+                f"with {ingested_count} file(s)."
+            )
+            if errors:
+                message += f" Warnings: {'; '.join(errors)}"
+        else:
+            # Nothing was imported whole, yet the documents are in the
+            # collection, so it is published while the result still says the
+            # import failed: the caller has to know both.
+            message = (
+                f"Failed to ingest any files. Errors: {'; '.join(errors)}. "
+                f"The knowledge base '{collection_name}' keeps a document with no "
+                f"content for {', '.join(partial_filenames)}; delete those "
+                "documents, or fix the files and import them again."
+            )
 
         try:
             await kb_service.publish_collection(
@@ -345,14 +380,14 @@ async def _create_knowledge_base_from_file_impl(
                 success=False,
                 collection_name=collection_name,
                 message=(
-                    f"Ingested {ingested_count} file(s) into '{collection_name}' but "
-                    f"could not publish it, so it is not listed yet. Do not re-import; "
-                    f"retry publishing: {exc}"
+                    f"Ingested {ingested_count} of {len(file_records)} file(s) into "
+                    f"'{collection_name}' but could not publish it, so it is not "
+                    f"listed yet. Do not re-import; retry publishing: {exc}"
                 ),
                 files_ingested=ingested_count,
             ).model_dump()
         return CreateKnowledgeBaseFromFileResult(
-            success=True,
+            success=ingested_count > 0,
             collection_name=collection_name,
             message=message,
             files_ingested=ingested_count,

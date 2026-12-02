@@ -176,6 +176,10 @@ DEEPDOC_XINFERENCE_TIMEOUT_SECONDS = "XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS"
 DEEPDOC_XINFERENCE_MODEL_UID = "XAGENT_DEEPDOC_XINFERENCE_MODEL_UID"
 DEEPDOC_XINFERENCE_USERNAME = "XAGENT_DEEPDOC_XINFERENCE_USERNAME"
 DEEPDOC_XINFERENCE_PASSWORD = "XAGENT_DEEPDOC_XINFERENCE_PASSWORD"
+DEEPDOC_LOCAL_PDF_ENABLED = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
+READ_FILE_PDF_REMOTE_WAIT_SECONDS = "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
+READ_FILE_PDF_TEXT_MAX_PAGES = "XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES"
+READ_FILE_PDF_TEXT_TIMEOUT_SECONDS = "XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS"
 DATABASE_URL = "DATABASE_URL"
 DB_POOL_SIZE = "XAGENT_DB_POOL_SIZE"
 DB_MAX_OVERFLOW = "XAGENT_DB_MAX_OVERFLOW"
@@ -4339,6 +4343,59 @@ def get_deepdoc_xinference_username() -> str | None:
 def get_deepdoc_xinference_password() -> str | None:
     """Return the password for the remote DeepDoc JWT exchange, if configured."""
     return os.getenv(DEEPDOC_XINFERENCE_PASSWORD) or None
+
+
+def get_deepdoc_local_pdf_enabled() -> bool:
+    """Return whether DeepDoc may parse a PDF with the local models.
+
+    Local DeepDoc is one CPU-bound pass over the whole document, in whatever
+    process parses it, and takes minutes for a large PDF. Turning this off
+    leaves DeepDoc with the remote recognition service only: when that service
+    is unavailable, or when no remote URL is configured, the parse fails with
+    the reason instead of falling back to local inference.
+
+    The value is read per process, so a deployment can set it differently per
+    container. Everything that runs in the web process shares it, which covers
+    more than ``read_file``:
+
+    - ``read_file``, and any other tool reading a document through
+      :func:`~xagent.core.tools.core.workspace_file_tool.extract_text_from_document`
+      (in the SaaS build, reading files from Teams), answers from the PDF's own
+      text layer.
+    - The "create a knowledge base from a file" tool, the synchronous
+      ``POST /api/kb/ingest`` fallback and ``POST /api/kb/ingest-cloud`` ingest
+      in the web process too, and have no text-layer path: a busy service, a
+      timeout or a document over the page limit fails the file with the reason.
+      The tool leaves any document the failing step had already registered in
+      the collection, as an empty document.
+
+    There is no per-caller switch: every caller in that process obeys this
+    value.
+    """
+    return _get_bool_env(DEEPDOC_LOCAL_PDF_ENABLED, True)
+
+
+def get_read_file_pdf_remote_wait_seconds() -> int:
+    """Return the read and write timeout of ``read_file``'s one remote parse.
+
+    Only used when local DeepDoc is disabled, where this budget is the
+    alternative to failing over to the text layer rather than to minutes of
+    local inference. It bounds the parse request itself: the token exchange has
+    its own 30 s budget, and connecting and waiting for a pool slot are added
+    on top, so it is not a total deadline. The default stays well inside a
+    600 s gateway timeout.
+    """
+    return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
+
+
+def get_read_file_pdf_text_max_pages() -> int:
+    """Return how many pages ``read_file`` reads from a PDF's text layer."""
+    return _get_positive_int_env(READ_FILE_PDF_TEXT_MAX_PAGES, 500)
+
+
+def get_read_file_pdf_text_timeout_seconds() -> int:
+    """Return how long ``read_file`` may spend reading a PDF's text layer."""
+    return _get_positive_int_env(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, 10)
 
 
 def get_default_sqlite_db_path() -> str:

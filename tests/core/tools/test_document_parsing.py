@@ -5,16 +5,50 @@ This module tests the document parsing capabilities added to handle PDF, DOCX,
 Excel, CSV, and Markdown files with fallback mechanisms.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import logging
+import sys
+from itertools import chain, repeat
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
+from xagent.core.tools.core import pdf_text_layer
+from xagent.core.tools.core.document_parser import (
+    DocumentCapabilities,
+    DocumentParseArgs,
+    parse_document,
+)
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
+    _extract_with_python_docx,
+    extract_document,
     extract_text_from_document,
     is_document_file,
 )
 from xagent.core.workspace import TaskWorkspace
+from xagent.providers.pdf_parser import deepdoc_remote
+from xagent.providers.pdf_parser.deepdoc import DeepDocParser
+from xagent.providers.pdf_parser.deepdoc_remote import (
+    REASON_BUSY,
+    REASON_NO_TEXT,
+    DeepDocRemoteError,
+    DeepDocRemoteUnavailableError,
+)
+
+LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
+REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
+
+
+@pytest.fixture(autouse=True)
+def local_pdf_switch_unset(monkeypatch):
+    """Start every test from the shipped default: the local models may run.
+
+    ``tests/conftest.py`` loads a developer ``.env`` with ``override=True``, so
+    without this a local ``XAGENT_DEEPDOC_LOCAL_PDF_ENABLED=false`` would send
+    the tests that assert the default parser chain down the text-layer branch.
+    """
+    monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
 
 
 class TestIsDocumentFile:
@@ -181,27 +215,6 @@ class TestExtractTextFromDocument:
             assert "Sample document content" in result
             assert "Figure:" in result
             assert "Figure caption" in result
-
-    def test_extract_text_pdf_parser_fallback(self, mock_parse_result):
-        """Test that PDF parsing tries multiple parsers in order."""
-
-        # First two parsers fail, third succeeds
-        async def side_effect_func(*args, **kwargs):
-            # Create a new mock for each call
-            mock_result = MagicMock()
-            mock_segment = MagicMock()
-            mock_segment.text = "Success"
-            mock_result.text_segments = [mock_segment]
-            mock_result.tables = []
-            mock_result.figures = []
-            return mock_result
-
-        with patch(
-            "xagent.core.tools.core.workspace_file_tool.parse_document",
-            new=AsyncMock(side_effect=side_effect_func),
-        ):
-            result = extract_text_from_document("test.pdf")
-            assert result == "Success"
 
     def test_extract_text_docx_python_docx_fallback(self):
         """Test that DOCX falls back to python-docx when parsers fail."""
@@ -463,3 +476,564 @@ class TestDocumentParsingIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def write_pdf(path, page_texts):
+    """Write a PDF with one page per entry; None leaves the page blank."""
+    import pymupdf
+
+    with pymupdf.open() as document:
+        for text in page_texts:
+            page = document.new_page()
+            if text is not None:
+                page.insert_text((72, 72), text)
+        document.save(str(path))
+    return path
+
+
+def write_zero_page_pdf(path):
+    """Write a structurally valid PDF with no pages.
+
+    PyMuPDF refuses to save a zero-page document, so the smallest object graph
+    that opens as one is written by hand.
+    """
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [] /Count 0 >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_at}\n%%EOF\n"
+    ).encode()
+    path.write_bytes(bytes(out))
+    return path
+
+
+def failing_parse(reason):
+    """Return an async ``parse_document`` stand-in reporting remote unavailability."""
+
+    async def _parse(parse_args):
+        raise RuntimeError(
+            f"Document parsing failed with deepdoc: {reason}"
+        ) from DeepDocRemoteUnavailableError(reason)
+
+    return _parse
+
+
+def failing_run_parse(reason):
+    """Return a sync ``_run_parse`` stand-in reporting remote unavailability.
+
+    Used where the test also fakes ``time.monotonic``: running ``parse_document``
+    would create an event loop, and asyncio reads the same clock, consuming the
+    fake ticks before the text layer gets them.
+    """
+
+    def _run(parse_args):
+        raise RuntimeError(
+            f"Document parsing failed with deepdoc: {reason}"
+        ) from DeepDocRemoteUnavailableError(reason)
+
+    return _run
+
+
+class TestExtractDocumentWithoutLocalDeepdoc:
+    """read_file's PDF path once a deployment turns local DeepDoc off.
+
+    The switch exists because local DeepDoc is one CPU-bound pass in the web
+    process's thread pool, so the alternative to the remote service must be the
+    PDF's text layer -- never a local parse, and never the other text-only
+    parsers, which would just duplicate the text layer's job.
+    """
+
+    @pytest.fixture(autouse=True)
+    def local_deepdoc_disabled(self, monkeypatch):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+
+    @pytest.fixture
+    def pdf(self, tmp_path):
+        return write_pdf(tmp_path / "report.pdf", ["Extractable first page", None])
+
+    def test_a_remote_success_is_complete_and_tries_nothing_else(
+        self, monkeypatch, pdf
+    ):
+        parse_calls = []
+        result = MagicMock()
+        segment = MagicMock()
+        segment.text = "Recognised text"
+        result.text_segments = [segment]
+        result.tables = []
+        result.figures = []
+
+        async def fake_parse(parse_args):
+            parse_calls.append(parse_args)
+            return result
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Recognised text"
+        assert [call.parser_name for call in parse_calls] == ["deepdoc"]
+        assert parse_calls[0].parser_kwargs == {"remote_timeout_seconds": 90}
+
+    def test_an_unavailable_service_falls_back_to_the_text_layer(
+        self, monkeypatch, pdf, caplog
+    ):
+        parse_calls = []
+
+        async def fake_parse(parse_args):
+            parse_calls.append(parse_args.parser_name)
+            raise RuntimeError(
+                f"Document parsing failed with deepdoc: {REASON_BUSY}"
+            ) from DeepDocRemoteUnavailableError(REASON_BUSY)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with caplog.at_level(
+            logging.WARNING,
+            logger="xagent.core.tools.core.workspace_file_tool",
+        ):
+            document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"[Note: full recognition of this PDF was unavailable ({REASON_BUSY})."
+        )
+        assert "--- Page 1 ---\nExtractable first page" in document.text
+        assert "--- Page 2 ---\n[no readable text]" in document.text
+        # No other parser was tried: the text layer replaces them.
+        assert parse_calls == ["deepdoc"]
+        # The log says which file and why, and never leaks the workspace path.
+        assert "report.pdf" in caplog.text
+        assert REASON_BUSY in caplog.text
+        assert str(pdf.parent) not in caplog.text
+
+    def test_a_scanned_pdf_fails_with_a_clean_message(self, monkeypatch, tmp_path):
+        scanned = write_pdf(tmp_path / "scan.pdf", [None, None])
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(scanned))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read scan.pdf: {REASON_BUSY}, and the PDF has no readable "
+            "embedded text (it is probably scanned)."
+        )
+        assert str(tmp_path) not in message
+
+    def test_a_page_capped_read_does_not_call_the_pdf_scanned(
+        self, monkeypatch, tmp_path
+    ):
+        """The unread pages were never looked at, so "scanned" is unproven."""
+        pdf = write_pdf(tmp_path / "long.pdf", [None, None, None, None, None])
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "2")
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read long.pdf: {REASON_BUSY}, and the first 2 pages have "
+            "no readable embedded text. Pages 3-5 were not read (text extraction "
+            "stopped at 2 pages)."
+        )
+        assert "probably scanned" not in message
+        assert str(tmp_path) not in message
+
+    def test_a_time_capped_read_says_which_pages_were_read(self, monkeypatch, tmp_path):
+        pdf = write_pdf(tmp_path / "slow.pdf", [None, None, None])
+        ticks = chain([0.0, 11.0], repeat(11.0))
+        monkeypatch.setattr(pdf_text_layer.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool._run_parse",
+            failing_run_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read slow.pdf: {REASON_BUSY}, and the only page read has "
+            "no readable embedded text. Pages 2-3 were not read (text extraction "
+            "time limit reached)."
+        )
+        assert "probably scanned" not in message
+        assert str(tmp_path) not in message
+
+    def test_a_pdf_with_no_pages_says_so(self, monkeypatch, tmp_path):
+        """Zero pages is not a scan: there are no pages to recognize or read."""
+        empty = write_zero_page_pdf(tmp_path / "empty.pdf")
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(empty))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read empty.pdf: {REASON_BUSY}, and the PDF has no pages."
+        )
+        assert str(tmp_path) not in message
+
+    def test_a_remote_success_without_text_reads_the_text_layer(
+        self, monkeypatch, pdf, caplog
+    ):
+        """A 2xx carrying no text recognized nothing; the text layer may have more."""
+        result = MagicMock()
+        blank_segment = MagicMock()
+        blank_segment.text = "  \n\t "
+        result.text_segments = [blank_segment]
+        result.tables = []
+        result.figures = []
+
+        async def fake_parse(parse_args):
+            return result
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with caplog.at_level(
+            logging.WARNING,
+            logger="xagent.core.tools.core.workspace_file_tool",
+        ):
+            document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"[Note: full recognition of this PDF was unavailable ({REASON_NO_TEXT})."
+        )
+        assert "--- Page 1 ---\nExtractable first page" in document.text
+        assert "--- Page 2 ---\n[no readable text]" in document.text
+        assert REASON_NO_TEXT in caplog.text
+        assert "report.pdf" in caplog.text
+        assert str(pdf.parent) not in caplog.text
+
+    def test_an_unreadable_file_fails_with_a_clean_message(self, monkeypatch, tmp_path):
+        broken = tmp_path / "broken.pdf"
+        broken.write_bytes(b"not a pdf at all")
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(broken))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read broken.pdf: {REASON_BUSY}, and the PDF's embedded "
+            "text could not be extracted."
+        )
+        assert isinstance(excinfo.value.__cause__, Exception)
+
+    def test_a_missing_pymupdf_package_says_so(self, monkeypatch, pdf):
+        """A deployment without the optional extra never attempted the text layer."""
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+        # A None entry in sys.modules makes ``import fitz`` raise ImportError,
+        # which is what the text layer sees without the optional package.
+        monkeypatch.setitem(sys.modules, "fitz", None)
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read report.pdf: {REASON_BUSY}, and reading the PDF's "
+            "embedded text needs the optional PyMuPDF package, which is not "
+            "installed."
+        )
+        assert isinstance(excinfo.value.__cause__, ImportError)
+
+    def test_other_parse_failures_are_not_swallowed(self, monkeypatch, pdf):
+        async def fake_parse(parse_args):
+            raise RuntimeError("Document parsing failed with deepdoc: boom")
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            extract_document(str(pdf))
+
+    def test_read_file_returns_the_text_layer_text(self, monkeypatch, tmp_path):
+        workspace = TaskWorkspace("test_task", str(tmp_path))
+        ops = WorkspaceFileOperations(workspace)
+        pdf_path = write_pdf(
+            workspace.input_dir / "report.pdf", ["Extractable first page", None]
+        )
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        content = ops.read_file("report.pdf")
+
+        assert pdf_path.name == "report.pdf"
+        assert "[Note: full recognition of this PDF was unavailable" in content
+        assert "Extractable first page" in content
+
+
+class TestExtractDocumentWithLocalDeepdoc:
+    """With the default switch on, DeepDoc is the only parser a PDF reaches.
+
+    The text-only parsers cannot satisfy the figure capability the parse asks
+    for, so they are never candidates: a PDF DeepDoc cannot parse fails with
+    DeepDoc's error rather than being retried through parsers that would be
+    refused before reading anything.
+    """
+
+    def test_a_pdf_uses_only_deepdoc_and_reports_its_failure(
+        self, monkeypatch, tmp_path
+    ):
+        pdf = write_pdf(tmp_path / "report.pdf", ["Anything", None])
+        tried = []
+
+        async def fake_parse(parse_args):
+            tried.append(parse_args.parser_name)
+            raise RuntimeError("deepdoc could not read it")
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        assert tried == ["deepdoc"]
+        assert "Unable to parse document" in str(excinfo.value)
+        assert "deepdoc could not read it" in str(excinfo.value)
+
+
+class FakeLocalPdfParser:
+    """Stand-in for ``DeepDocPdfParser`` that returns canned bboxes."""
+
+    def __init__(self, bboxes):
+        self.bboxes = bboxes
+        self.calls = []
+
+    def parse_into_bboxes(self, file_path, **kwargs):
+        self.calls.append({"file_path": file_path, **kwargs})
+        return self.bboxes
+
+
+def kb_parse_args(pdf_path):
+    """The arguments a knowledge base import hands to ``parse_document``.
+
+    It passes ``doc_id`` and nothing else, so no PDF setting of any kind
+    reaches the parser from there -- the parser has to read the switch itself
+    for the deployment-wide value to apply.
+    """
+    return DocumentParseArgs(
+        file_path=str(pdf_path),
+        capabilities=DocumentCapabilities(),
+        parser_kwargs={"doc_id": "kb-doc"},
+    )
+
+
+class TestParseDocumentWithoutLocalDeepdoc:
+    """Every caller obeys the switch, not just read_file.
+
+    A knowledge base import goes through the same ``parse_document`` ->
+    ``DeepDocParser`` path with its own arguments, so with the local models off
+    it has to fail -- reporting the reason -- rather than quietly running a
+    multi-minute local parse or returning an empty document.
+    """
+
+    @pytest.fixture
+    def pdf(self, tmp_path):
+        return write_pdf(tmp_path / "kb.pdf", ["Knowledge base page"])
+
+    @pytest.fixture
+    def remote_failing(self, monkeypatch):
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        remote = Mock(
+            side_effect=DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429", reason=REASON_BUSY
+            )
+        )
+        monkeypatch.setattr(deepdoc_remote, "parse_document_remote", remote)
+        return remote
+
+    async def test_the_switch_off_fails_the_parse_and_skips_the_local_parser(
+        self, monkeypatch, pdf, remote_failing
+    ):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        local_parser = FakeLocalPdfParser(
+            [{"layout_type": "text", "text": "local parse"}]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        causes = []
+        cause = excinfo.value.__cause__
+        while cause is not None:
+            if isinstance(cause, DeepDocRemoteUnavailableError):
+                causes.append(cause.reason)
+            cause = cause.__cause__
+
+        assert causes == [REASON_BUSY]
+        assert local_parser.calls == []
+
+    async def test_the_switch_off_fails_when_no_remote_is_configured(
+        self, monkeypatch, pdf
+    ):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+        local_parser = FakeLocalPdfParser(
+            [{"layout_type": "text", "text": "local parse"}]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        assert isinstance(excinfo.value.__cause__, DeepDocRemoteUnavailableError)
+        assert (
+            excinfo.value.__cause__.reason == "document recognition is not configured"
+        )
+        assert local_parser.calls == []
+
+    async def test_the_switch_on_still_falls_back_to_the_local_models(
+        self, monkeypatch, pdf, remote_failing
+    ):
+        """The shipped default: remote first, local second, nothing reported."""
+        monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+        local_parser = FakeLocalPdfParser(
+            [
+                {
+                    "layout_type": "text",
+                    "text": "Locally recognised",
+                    "positions": [[1, 10, 20, 30, 40]],
+                }
+            ]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        result = await parse_document(kb_parse_args(pdf))
+
+        assert [segment.text for segment in result.text_segments] == [
+            "Locally recognised"
+        ]
+        assert result.metadata["deepdoc_backend"] == "local"
+        assert len(local_parser.calls) == 1
+
+
+class TestEndToEndRemoteRejection:
+    """The real parser chain, with only the HTTP transport faked."""
+
+    def test_the_remote_rejection_is_recognised_through_parse_document(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        pdf = write_pdf(tmp_path / "report.pdf", ["Recognisable first page", None])
+
+        def handler(request):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "620 pages, the limit is 50",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "too_many_ocr_pages",
+                    }
+                },
+                request=request,
+            )
+
+        real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+        def with_mock_transport(*args, **kwargs):
+            kwargs["_transport"] = httpx.MockTransport(handler)
+            return real_parse_document_remote(*args, **kwargs)
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", with_mock_transport
+        )
+
+        def tripwire(self, ext):
+            raise AssertionError("local DeepDoc must not be used for this PDF")
+
+        monkeypatch.setattr(DeepDocParser, "_get_parser_for_ext", tripwire)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert (
+            "the document has more pages than the recognition service accepts in "
+            "one request" in document.text
+        )
+        assert "--- Page 1 ---\nRecognisable first page" in document.text
+
+
+class TestPythonDocxFallback:
+    """The last-resort DOCX reader, kept for files no parser accepts."""
+
+    def test_paragraphs_and_tables_are_joined(self):
+        paragraph = MagicMock()
+        paragraph.text = "Body paragraph"
+        first_cell, second_cell = MagicMock(), MagicMock()
+        first_cell.text, second_cell.text = "One", "Two"
+        row = MagicMock()
+        row.cells = [first_cell, second_cell]
+        table = MagicMock()
+        table.rows = [row]
+        document = MagicMock()
+        document.paragraphs = [paragraph]
+        document.tables = [table]
+
+        with patch("docx.Document", return_value=document):
+            text = _extract_with_python_docx("report.docx")
+
+        assert text == "Body paragraph\n\nTable:\nOne | Two"
+
+    def test_a_document_with_nothing_in_it_returns_none(self):
+        document = MagicMock()
+        document.paragraphs = []
+        document.tables = []
+
+        with patch("docx.Document", return_value=document):
+            assert _extract_with_python_docx("empty.docx") is None
+
+    def test_a_file_python_docx_cannot_open_returns_none(self):
+        with patch("docx.Document", side_effect=Exception("not a docx")):
+            assert _extract_with_python_docx("broken.docx") is None

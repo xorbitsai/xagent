@@ -112,6 +112,12 @@ def test_published_master_key_rotation_preserves_raw_columns_and_json(database):
         Column("access_token", Text),
         Column("refresh_token", Text),
     )
+    binding = Table(
+        "xinference_widget_bindings",
+        meta,
+        Column("agent_id", Integer, primary_key=True),
+        Column("encrypted_secret", Text, nullable=False),
+    )
     meta.create_all(database)
 
     def encrypted(value):
@@ -137,10 +143,15 @@ def test_published_master_key_rotation_preserves_raw_columns_and_json(database):
                 refresh_token=encrypted("refresh"),
             )
         )
+        conn.execute(
+            binding.insert().values(
+                agent_id=7, encrypted_secret=encrypted("binding-secret")
+            )
+        )
     with pytest.raises(RuntimeError, match="models row 1 field _api_key_encrypted"):
         rotation.validate_stored_encryption_keys()
     with database.begin() as conn:
-        assert rotation.rotate_encryption_key(conn, old, new) == 4
+        assert rotation.rotate_encryption_key(conn, old, new) == 5
     rotation.validate_stored_encryption_keys()
     with database.begin() as conn:
         assert rotation.rotate_encryption_key(conn, old, new) == 0
@@ -157,6 +168,10 @@ def test_published_master_key_rotation_preserves_raw_columns_and_json(database):
         assert (
             new.decrypt(conn.scalar(select(oauth.c.refresh_token)).encode())
             == b"refresh"
+        )
+        assert (
+            new.decrypt(conn.scalar(select(binding.c.encrypted_secret)).encode())
+            == b"binding-secret"
         )
 
 

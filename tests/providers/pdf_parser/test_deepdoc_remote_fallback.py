@@ -28,7 +28,10 @@ from xagent.providers.pdf_parser.deepdoc import (
     _translate_pdf_bboxes,
     _translate_remote_elements,
 )
-from xagent.providers.pdf_parser.deepdoc_remote import DeepDocRemoteError
+from xagent.providers.pdf_parser.deepdoc_remote import (
+    DeepDocRemoteError,
+    DeepDocRemoteUnavailableError,
+)
 
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
 
@@ -1441,3 +1444,158 @@ class TestUntrustedNumericMetadataIsCoerced:
                     }
                 ],
             )
+
+
+class TestRemoteOnlyPdfParsing:
+    """``local_pdf_fallback=False`` reports the failure instead of parsing locally.
+
+    This is what ``read_file`` asks for when a deployment has turned local
+    DeepDoc off: the remote service either answers, or the caller reads the
+    PDF's text layer instead. A local parse in between would be exactly the
+    minutes of CPU the setting exists to avoid.
+    """
+
+    @pytest.mark.asyncio
+    async def test_remote_failure_raises_the_client_reason(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "no_fallback.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429",
+                reason=deepdoc_remote.REASON_BUSY,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_BUSY
+        assert isinstance(excinfo.value.__cause__, DeepDocRemoteError)
+
+    @pytest.mark.asyncio
+    async def test_a_translation_failure_reports_an_unusable_response(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+        isolate_artifacts_dir: Path,
+    ) -> None:
+        """The translator's own errors are not the service's, but they are still it failing."""
+        pdf_file = tmp_path / "translation_failure.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        crop = isolate_artifacts_dir / "already_written.png"
+        crop.parent.mkdir(parents=True, exist_ok=True)
+        crop.write_bytes(b"fake png")
+
+        monkeypatch.setattr(
+            deepdoc_remote,
+            "parse_document_remote",
+            lambda *args, **kwargs: [
+                {
+                    "type": "table",
+                    "text": "<table></table>",
+                    "image": str(crop),
+                    "metadata": {"page_number": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "trips the translator",
+                    "image": None,
+                    "metadata": {"page_number": "not-a-number"},
+                },
+            ],
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_UNUSABLE
+        assert not crop.exists(), "crop from the discarded remote result was kept"
+
+    @pytest.mark.asyncio
+    async def test_an_unconfigured_remote_raises_before_the_local_parser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """No remote server and no local fallback means nothing to parse with."""
+        pdf_file = tmp_path / "unconfigured.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file), local_pdf_fallback=False)
+
+        assert excinfo.value.reason == "document recognition is not configured"
+
+    @pytest.mark.asyncio
+    async def test_the_remote_wait_is_forwarded_and_stays_out_of_the_metadata(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "wait.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        recorded: Dict[str, Any] = {}
+
+        def fake_parse_document_remote(
+            file_path: Any, **kwargs: Any
+        ) -> List[Dict[str, Any]]:
+            recorded.update(kwargs)
+            return [{"type": "text", "text": "remote page", "image": None}]
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", fake_parse_document_remote
+        )
+
+        parser = DeepDocParser()
+        result = await parser.parse(
+            str(pdf_file),
+            doc_id="wait_doc",
+            local_pdf_fallback=False,
+            remote_timeout_seconds=12.5,
+        )
+
+        assert recorded["timeout_seconds"] == 12.5
+        assert "local_pdf_fallback" not in result.metadata
+        assert "remote_timeout_seconds" not in result.metadata
+        assert [segment.text for segment in result.text_segments] == ["remote page"]
+
+        # Without the keyword the client keeps its configured timeout.
+        await parser.parse(str(pdf_file), doc_id="wait_doc")
+        assert recorded["timeout_seconds"] is None
+
+    @pytest.mark.asyncio
+    async def test_non_pdf_formats_ignore_the_pdf_switches(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """Only a PDF can go remote, so these knobs cannot apply to anything else."""
+        txt_file = tmp_path / "notes.txt"
+        txt_file.write_text("plain text", encoding="utf-8")
+        arm_remote_tripwire(monkeypatch)
+
+        result = await DeepDocParser().parse(
+            str(txt_file),
+            doc_id="notes",
+            local_pdf_fallback=False,
+            remote_timeout_seconds=1.0,
+        )
+
+        assert [segment.text for segment in result.text_segments] == ["plain text"]
+        assert result.metadata["deepdoc_backend"] == "local"
+        assert "local_pdf_fallback" not in result.metadata
+        assert "remote_timeout_seconds" not in result.metadata

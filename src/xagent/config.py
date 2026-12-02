@@ -4352,22 +4352,38 @@ def get_deepdoc_local_pdf_enabled() -> bool:
     process parses it, and takes minutes for a large PDF. Turning this off
     leaves DeepDoc with the remote recognition service only: when that service
     is unavailable, or when no remote URL is configured, the parse fails with
-    the reason instead of falling back to local inference. ``read_file`` answers
-    such a failure from the PDF's own text layer; every other caller, knowledge
-    base import included, fails.
+    the reason instead of falling back to local inference.
 
     The value is read per process, so a deployment can set it differently per
-    container.
+    container. Everything that runs in the web process shares it, which covers
+    more than ``read_file``:
+
+    - ``read_file``, and any other tool reading a document through
+      :func:`~xagent.core.tools.core.workspace_file_tool.extract_text_from_document`
+      (in the SaaS build, reading files from Teams), answers from the PDF's own
+      text layer.
+    - The "create a knowledge base from a file" tool, the synchronous
+      ``POST /api/kb/ingest`` fallback and ``POST /api/kb/ingest-cloud`` ingest
+      in the web process too, and have no text-layer path: a busy service, a
+      timeout or a document over the page limit fails the file with the reason.
+      The tool leaves any document the failing step had already registered in
+      the collection, as an empty document.
+
+    There is no per-caller switch: every caller in that process obeys this
+    value.
     """
     return _get_bool_env(DEEPDOC_LOCAL_PDF_ENABLED, True)
 
 
 def get_read_file_pdf_remote_wait_seconds() -> int:
-    """Return how long ``read_file`` waits for one remote PDF parse.
+    """Return the read and write timeout of ``read_file``'s one remote parse.
 
-    Only used when local DeepDoc is disabled, where waiting is the alternative
-    to failing over to the text layer rather than to minutes of local
-    inference. The default stays well inside a 600 s gateway timeout.
+    Only used when local DeepDoc is disabled, where this budget is the
+    alternative to failing over to the text layer rather than to minutes of
+    local inference. It bounds the parse request itself: the token exchange has
+    its own 30 s budget, and connecting and waiting for a pool slot are added
+    on top, so it is not a total deadline. The default stays well inside a
+    600 s gateway timeout.
     """
     return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
 

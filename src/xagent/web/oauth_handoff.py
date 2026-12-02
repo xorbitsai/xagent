@@ -80,6 +80,24 @@ def _trusted_entry_origins() -> set[str]:
     return {entry.origin for entry in get_public_entries()}
 
 
+def non_default_entry_origin(callback_uri: str) -> str | None:
+    """The trusted public entry other than the default authorization entry
+    that hosts ``callback_uri``, whatever ``XAGENT_OAUTH_ALIAS_ENTRY_ENABLED``
+    says; ``None`` when the callback is on the default entry, on no trusted
+    entry, or the deployment has no usable authorization entry."""
+    try:
+        parts = urlsplit(callback_uri)
+        origin = normalize_public_origin(f"{parts.scheme}://{parts.netloc}")
+        if (
+            origin not in _trusted_entry_origins()
+            or origin == get_oauth_authorization_entry_origin()
+        ):
+            return None
+    except ValueError:
+        return None
+    return origin
+
+
 def oauth_alias_entry_origin(callback_uri: str) -> str | None:
     """The non-default trusted entry hosting ``callback_uri``, if enabled.
 
@@ -89,17 +107,7 @@ def oauth_alias_entry_origin(callback_uri: str) -> str | None:
     """
     if not get_oauth_alias_entry_enabled():
         return None
-    try:
-        parts = urlsplit(callback_uri)
-        origin = normalize_public_origin(f"{parts.scheme}://{parts.netloc}")
-    except ValueError:
-        return None
-    if (
-        origin not in _trusted_entry_origins()
-        or origin == get_oauth_authorization_entry_origin()
-    ):
-        return None
-    return origin
+    return non_default_entry_origin(callback_uri)
 
 
 def handoff_context(
@@ -348,12 +356,20 @@ def redeem_handoff(
             reject()
         validate_builtin_resource(db, provider, options.app_id)
         via_composio = composio_app is not None
-        # Only a native builtin flow whose callback is still registered on
-        # this alias entry may start here; its state cookie must reach it.
+        # Only a flow whose callback (native, or Composio's shared one) is
+        # still on this alias entry may start here; its cookies must reach it.
         if served_origin != context.authorization_entry_origin and (
-            via_composio
-            or oauth_alias_entry_origin(
-                auth._resolve_oauth_redirect_uri(provider, db_provider)
+            (
+                composio_auth.alias_entry_origin(
+                    db,
+                    db_provider
+                    if provider.lower() == composio_auth.DEFAULT_CALLBACK_PROVIDER
+                    else None,
+                )
+                if via_composio
+                else oauth_alias_entry_origin(
+                    auth._resolve_oauth_redirect_uri(provider, db_provider)
+                )
             )
             != served_origin
         ):

@@ -6,11 +6,12 @@ export interface AgentWidgetConfigUpdates {
   allowed_domains?: string[]
 }
 
-export function buildWidgetSnippet(widgetKey: string, appOrigin: string): string {
+export function buildWidgetSnippet(widgetKey: string, appOrigin: string, showToolCalls = false): string {
   if (!widgetKey || !appOrigin) return ""
+  const toolCallsAttribute = showToolCalls ? '\n  data-show-tool-calls="true"' : ""
   return `<script
   src="${appOrigin}/widget.js"
-  data-widget-key="${widgetKey}"
+  data-widget-key="${widgetKey}"${toolCallsAttribute}
   data-button-size="60px"
   data-button-color="#000"
   data-icon-color="#fff"

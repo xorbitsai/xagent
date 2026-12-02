@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useEffect, useMemo, useState } from "react"
+import React, { useEffect, useId, useMemo, useState } from "react"
 import { DeploymentConfigErrorAlert } from "@/components/deployment/deployment-config-error-alert"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -83,6 +83,8 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
   const [isLoadingShareLink, setIsLoadingShareLink] = useState(false)
   const [shareLink, setShareLink] = useState<ShareLinkResponse | null>(null)
   const [widgetKey, setWidgetKey] = useState<string | null>(null)
+  const [showWidgetToolCalls, setShowWidgetToolCalls] = useState(false)
+  const showWidgetToolCallsId = useId()
   const [newDomain, setNewDomain] = useState("")
   const [appOrigin, setAppOrigin] = useState("")
   const [deploymentConfig, setDeploymentConfig] =
@@ -96,6 +98,7 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
     appOrigin,
   )
   const widgetOrigin = resolveDeploymentOrigin(deploymentConfig, appOrigin)
+  const widgetSnippet = buildWidgetSnippet(widgetKey ?? "", widgetOrigin, showWidgetToolCalls)
 
   const agentId = deployAgent?.id ?? 0
   const [apiSnippetTarget, setApiSnippetTarget] = useState<ApiSnippetTarget>({
@@ -153,6 +156,7 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
     setShareLink(null)
     setCopiedShareLink(false)
     setWidgetKey(null)
+    setShowWidgetToolCalls(false)
   }, [deployAgent?.id])
 
   useEffect(() => {
@@ -302,10 +306,8 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
   }
 
   const handleCopySnippet = async () => {
-    if (!deployAgent) return
-    const snippet = buildWidgetSnippet(widgetKey ?? "", widgetOrigin)
-    if (!snippet) return
-    if (await copyToClipboard(snippet)) {
+    if (!deployAgent || !widgetSnippet) return
+    if (await copyToClipboard(widgetSnippet)) {
       setCopiedSnippet(true)
       toast.success(t("deploy_agent.messages.copied") || "Copied to clipboard")
       setTimeout(() => setCopiedSnippet(false), 2000)
@@ -682,11 +684,19 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
                       {t("widget_voice_setting.opt_out_note")}
                     </div>
                   )}
+                  <div className="flex items-center justify-between gap-3">
+                    <Label htmlFor={showWidgetToolCallsId}>
+                      {t("deploy_agent.embed_snippet.show_tool_calls")}
+                    </Label>
+                    <Switch
+                      id={showWidgetToolCallsId}
+                      checked={showWidgetToolCalls}
+                      onCheckedChange={setShowWidgetToolCalls}
+                    />
+                  </div>
                   <div className="bg-muted p-4 rounded-md text-xs font-mono relative overflow-hidden group mt-4">
                     <pre className="whitespace-pre-wrap break-all text-muted-foreground">
-                      {widgetKey && widgetOrigin
-                        ? buildWidgetSnippet(widgetKey, widgetOrigin)
-                        : "…"}
+                      {widgetSnippet || "…"}
                     </pre>
                     <Button
                       variant="secondary"

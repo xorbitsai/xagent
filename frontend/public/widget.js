@@ -369,6 +369,7 @@
   // Read by use-websocket.ts off the iframe URL, where it outranks the browser
   // zone. Optional: absent means the iframe URL is unchanged.
   var embedTimezone = (scriptTag.getAttribute('data-timezone') || '').trim();
+  var embedShowToolCalls = scriptTag.getAttribute('data-show-tool-calls') === 'true';
 
   // Appends name=value with the right separator. The value must already be
   // encoded by the caller.
@@ -1502,6 +1503,9 @@
         }
         if (ticket) {
           url += '&embed_ticket=' + encodeURIComponent(ticket);
+        }
+        if (embedShowToolCalls) {
+          url = appendParam(url, 'process_view', 'tools');
         }
         iframe.src = withTimezone(withVoice(url));
       }

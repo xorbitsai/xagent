@@ -42,12 +42,15 @@ check that runs before taking it, so one reader cannot delete an entry another
 reader has just written for the same key.
 
 A write prunes the scope directory by modification time rather than decoding
-every sibling entry, so writing costs the same whether the directory holds ten
-entries or ten thousand. The trade-off is that an incomplete result or a
-failure, which is kept only briefly, may stay on disk until the longer of the
-two lifetimes has passed; the read that asks for it still rejects and deletes
-it at once, because that is where its own short lifetime is checked. A damaged
-entry is dropped for the same reason: when it is read.
+every sibling entry, so the text of a sibling is never read. It still
+enumerates the directory and stats every entry and temporary file in it, so
+the metadata work a write does grows with the number of names in the directory,
+not with the amount of text they hold. The trade-off of the age check is that
+an incomplete result or a failure, which is kept only briefly, may stay on disk
+until the longer of the two lifetimes has passed; the read that asks for it
+still rejects and deletes it at once, because that is where its own short
+lifetime is checked. A damaged entry is dropped for the same reason: when it is
+read.
 """
 
 from __future__ import annotations
@@ -582,14 +585,14 @@ def _prune_expired(cache_dir: Path, *, now: float, longest_ttl: int) -> None:
     """Delete entries whose file is older than any valid entry may live.
 
     The check is the file's modification time, not the ``created_at`` inside
-    it, so pruning does not decode every sibling entry and writing costs the
-    same whether the directory holds ten entries or ten thousand. The age
-    bound is the longer of the two lifetimes, because the two are configured
-    independently: pruning by the complete lifetime alone would delete an
-    incomplete result or a failure that its own, longer lifetime still covers.
-    An entry can therefore outlive its own lifetime on disk; the read that
-    asks for it still rejects it at once. Temporary files from a killed write
-    are removed by their own, shorter age.
+    it, so a sibling entry is never opened: the directory is enumerated and
+    every name in it is stat'ed, which grows with the number of entries rather
+    than with the text they hold. The age bound is the longer of the two
+    lifetimes, because the two are configured independently: pruning by the
+    complete lifetime alone would delete an incomplete result or a failure that
+    its own, longer lifetime still covers. An entry can therefore outlive its
+    own lifetime on disk; the read that asks for it still rejects it at once.
+    Temporary files from a killed write are removed by their own, shorter age.
     """
     for candidate in cache_dir.iterdir():
         if candidate.suffix != ".json":

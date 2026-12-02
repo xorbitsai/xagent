@@ -3270,11 +3270,11 @@ def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_docum
 
 def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypatch):
     """A failed re-import clears its status; the document it found stays."""
+    from xagent.web.api.kb import list_documents
     from xagent.web.jobs.exceptions import (
         BackgroundJobDeferred,
         BackgroundJobHandlerError,
     )
-    from xagent.web.api.kb import list_documents
     from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
 
     _prepare_real_ingest(tmp_path, monkeypatch)

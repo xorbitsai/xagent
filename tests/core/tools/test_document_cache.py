@@ -96,6 +96,20 @@ def write_document(workspace: TaskWorkspace, name: str, payload: bytes):
     return path
 
 
+def assert_snapshot_calls(calls: list[str], source, times: int = 1) -> None:
+    """Assert ``extract`` ran ``times`` times on a snapshot of ``source``.
+
+    The snapshot keeps the file's name and suffix, lives outside the file's
+    own directory, and is gone by the time the read returns.
+    """
+    assert len(calls) == times
+    for call in calls:
+        snapshot = Path(call)
+        assert snapshot.name == Path(source).name
+        assert snapshot.parent != Path(source).parent
+        assert not snapshot.exists()
+
+
 def scope_digest(*, owner_user_id: int | None, scope_segments=(), base_dir=None) -> str:
     identity = (
         f"user:{owner_user_id}/" + "/".join(scope_segments)
@@ -170,7 +184,7 @@ class TestCacheKeyAndScope:
             == "cached text"
         )
 
-        assert extract.calls == [str(first)]
+        assert_snapshot_calls(extract.calls, first)
         entry_path = expected_entry(
             workspace, b"identical bytes", READ_FILE_CACHE_VARIANT
         )
@@ -233,7 +247,7 @@ class TestCacheKeyAndScope:
             == "parsed text"
         )
 
-        assert extract.calls == [str(upper)]
+        assert_snapshot_calls(extract.calls, upper)
         assert list(cache_dir_for_workspace(workspace).glob("*.json")) == [
             expected_entry(workspace, b"same bytes", READ_FILE_CACHE_VARIANT)
         ]
@@ -251,7 +265,7 @@ class TestCacheKeyAndScope:
             == "new text"
         )
 
-        assert extract.calls == [str(path), str(path)]
+        assert_snapshot_calls(extract.calls, path, times=2)
         assert len(list(cache_dir_for_workspace(workspace).glob("*.json"))) == 2
 
     def test_variant_is_part_of_the_key(self, tmp_path, cache_root):
@@ -970,7 +984,7 @@ class TestDamagedEntries:
         patch_extract(monkeypatch, fake_extract)
 
         assert ops.read_file("first.pdf") == "reparsed text"
-        assert calls == [str(source)]
+        assert_snapshot_calls(calls, source)
         rewritten = json.loads(entry.read_text(encoding="utf-8"))
         assert rewritten["text"] == "reparsed text"
         assert rewritten["created_at"] > time.time() - 60
@@ -1015,75 +1029,113 @@ class TestDamagedEntries:
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "reparsed text"
 
 
-class TestFileChangesDuringExtraction:
-    def test_a_file_rewritten_during_the_parse_is_not_cached(
+class TestSnapshot:
+    """The bytes that get hashed are the bytes that get parsed."""
+
+    def test_the_parse_reads_the_bytes_that_were_hashed(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"version one")
+        parsed: list[tuple[str, bytes]] = []
+
+        def extract(extract_path: str) -> str:
+            snapshot = Path(extract_path)
+            # A -> B -> A while the parse runs: the file is replaced and then
+            # swapped back, so checking the path after the parse would see the
+            # bytes it started with and store whatever the parser really read.
+            path.write_bytes(b"version two")
+            parsed.append((snapshot.name, snapshot.read_bytes()))
+            path.write_bytes(b"version one")
+            return f"text of {parsed[-1][1].decode()}"
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "text of version one"
+        )
+
+        assert parsed == [("report.pdf", b"version one")]
+        entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == (
+            "text of version one"
+        )
+        assert not expected_entry(
+            workspace, b"version two", READ_FILE_CACHE_VARIANT
+        ).exists()
+
+    def test_a_snapshot_outlives_the_file_it_was_copied_from(
         self, tmp_path, cache_root
     ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
-        calls: list[str] = []
+        snapshots: list[Path] = []
 
         def extract(extract_path: str) -> str:
-            calls.append(extract_path)
-            path.write_bytes(b"version two")
-            return "text of version two"
+            snapshots.append(Path(extract_path))
+            path.unlink()
+            return "text of version one"
 
         assert (
             cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
-            == "text of version two"
+            == "text of version one"
         )
-        assert calls == [str(path)]
-        assert not expected_entry(
-            workspace, b"version one", READ_FILE_CACHE_VARIANT
-        ).exists()
 
-        path.write_bytes(b"version one")
-        second = CountingExtract("fresh text of version one")
-        assert (
-            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
-            == "fresh text of version one"
-        )
-        assert second.calls == [str(path)]
+        assert [snapshot.name for snapshot in snapshots] == ["report.pdf"]
+        assert not snapshots[0].exists()
         entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == (
-            "fresh text of version one"
+            "text of version one"
         )
-
-    def test_a_file_deleted_during_the_parse_is_not_cached(self, tmp_path, cache_root):
-        workspace = make_workspace(tmp_path)
-        path = write_document(workspace, "report.pdf", b"bytes")
-
-        def extract(extract_path: str) -> str:
-            path.unlink()
-            return "text of the deleted file"
-
-        assert (
-            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
-            == "text of the deleted file"
-        )
-        assert not cache_dir_for_workspace(workspace).exists()
-
-    def test_a_failure_for_a_rewritten_file_is_not_cached(self, tmp_path, cache_root):
-        workspace = make_workspace(tmp_path)
-        path = write_document(workspace, "report.pdf", b"version one")
-
-        def failing_extract(extract_path: str) -> str:
-            path.write_bytes(b"version two")
-            raise ValueError(f"Unable to parse document {extract_path}")
-
-        with pytest.raises(ValueError, match="Unable to parse document"):
-            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, failing_extract)
-        assert not expected_entry(
-            workspace, b"version one", READ_FILE_CACHE_VARIANT
-        ).exists()
-
+        # The same bytes reappearing under the same name hit that entry.
         path.write_bytes(b"version one")
-        second = CountingExtract("recovered")
+        second = CountingExtract("unused")
         assert (
             cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
-            == "recovered"
+            == "text of version one"
         )
-        assert len(second.calls) == 1
+        assert second.calls == []
+
+    def test_a_failure_names_the_file_that_was_read_not_the_snapshot(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"version one")
+        asked: list[str] = []
+
+        def extract(extract_path: str) -> str:
+            asked.append(extract_path)
+            raise ValueError(f"Unable to parse document {extract_path}.")
+
+        with pytest.raises(ValueError) as raised:
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+
+        assert str(raised.value) == f"Unable to parse document {path}."
+        assert str(asked[0]) not in str(raised.value)
+        entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["error"] == (
+            "Unable to parse document <file>."
+        )
+
+        with pytest.raises(ValueError) as cached:
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+        assert str(cached.value) == "Unable to parse document report.pdf."
+        assert len(asked) == 1
+
+    def test_another_error_that_names_the_snapshot_names_the_file_instead(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"version one")
+        asked: list[str] = []
+
+        def extract(extract_path: str) -> str:
+            asked.append(extract_path)
+            raise RuntimeError(f"Document parsing failed: {extract_path} is unreadable")
+
+        with pytest.raises(RuntimeError) as raised:
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+
+        assert str(raised.value) == f"Document parsing failed: {path} is unreadable"
+        assert str(asked[0]) not in str(raised.value)
+        assert not cache_dir_for_workspace(workspace).exists()
 
 
 class TestCacheConcurrency:
@@ -1122,7 +1174,7 @@ class TestCacheConcurrency:
         second.join(timeout=5)
 
         assert results == {"first": "parsed once", "second": "parsed once"}
-        assert calls == [str(path)]
+        assert_snapshot_calls(calls, path)
         assert document_cache._locks == {}
 
     def test_lock_table_is_empty_after_use(self, tmp_path, cache_root):
@@ -1164,7 +1216,7 @@ class TestReadFileIntegration:
 
         assert ops.read_file("first.pdf") == "page one\npage two\npage three"
         assert ops.read_file("first.pdf") == "page one\npage two\npage three"
-        assert calls == [str(source)]
+        assert_snapshot_calls(calls, source)
 
     def test_line_range_read_hits_the_full_cache(
         self, tmp_path, cache_root, monkeypatch
@@ -1245,7 +1297,7 @@ class TestReadFileIntegration:
 
         assert ops.read_file("first.pdf") == "text layer only"
         assert ops.read_file("first.pdf") == "text layer only"
-        assert calls == [str(source)]
+        assert_snapshot_calls(calls, source)
 
         entry = expected_entry(
             ops.workspace, b"%PDF-1.4 text layer", READ_FILE_CACHE_VARIANT
@@ -1313,6 +1365,6 @@ class TestReadFileIntegration:
         ):
             assert ops.read_file("first.pdf") == "page one\npage two"
 
-        assert calls == [str(source)]
+        assert_snapshot_calls(calls, source)
         assert ops.read_file("first.pdf") == "page one\npage two"
         assert len(calls) == 2

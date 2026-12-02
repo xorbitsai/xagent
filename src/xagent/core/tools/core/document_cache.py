@@ -23,6 +23,11 @@ entry and kept only briefly: read_file answers from a PDF's text layer when
 recognition is unavailable, and that answer is worth reusing for a moment but
 should be retried rather than served for days.
 
+A read copies the file to a temporary snapshot that keeps its name, then hashes
+and parses that snapshot, so the text an entry holds always comes from the
+exact bytes its key names -- even when the file is replaced or removed while a
+long parse is running.
+
 The cache is an accelerator, not the source of truth: an entry is written
 atomically next to its final name, so a reader sees either the previous entry
 or the complete new one, never a half-written file. A file that no longer reads
@@ -46,6 +51,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -159,6 +165,12 @@ def cached_extraction(
 ) -> str:
     """Return the text of ``path``, reusing a cached extraction if it is fresh.
 
+    The file is copied to a temporary snapshot that keeps its name, and the
+    snapshot is what gets hashed and parsed: a file replaced while the parser
+    runs cannot get its text stored under the hash of the bytes that were
+    read. A message from the parser that names the snapshot is rewritten to
+    name ``path``.
+
     Args:
         workspace: The workspace the read runs for; it defines the cache
             scope. Distinct owners never share entries, and neither do
@@ -168,7 +180,7 @@ def cached_extraction(
             decide the cache key.
         variant: Output-format discriminator; change it when the text this
             caller produces changes.
-        extract: Called with the file path on a cache miss.
+        extract: Called with the snapshot's path on a cache miss.
 
     Returns:
         The extracted text (complete or, for a fresh partial entry, partial).
@@ -183,22 +195,19 @@ def cached_extraction(
 
     partial_ttl = get_read_file_document_cache_partial_ttl_seconds()
     source = Path(path)
-    sha256 = _content_sha256(source)
-    # Parsing dispatches on the suffix, so the same bytes in two formats are
-    # two different inputs.
-    input_format = source.suffix.lower().lstrip(".")
-    cache_dir = cache_dir_for_workspace(workspace)
-    cache_path = cache_dir / f"{sha256}-{variant}-{input_format}.json"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        # A copy that keeps the original name (and so the suffix) is what gets
+        # hashed and parsed, so the bytes of one file can never be stored
+        # under the key of another's.
+        snapshot = Path(temp_dir) / source.name
+        shutil.copyfile(source, snapshot)
+        sha256 = _content_sha256(snapshot)
+        # Parsing dispatches on the suffix, so the same bytes in two formats
+        # are two different inputs.
+        input_format = source.suffix.lower().lstrip(".")
+        cache_dir = cache_dir_for_workspace(workspace)
+        cache_path = cache_dir / f"{sha256}-{variant}-{input_format}.json"
 
-    now = time.time()
-    entry = _fresh_entry(
-        cache_path, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
-    )
-    if entry is not None:
-        return _hit(source, sha256, entry, now=now)
-
-    with _extraction_lock(str(cache_path)):
-        # Another reader may have parsed while this one waited for the lock.
         now = time.time()
         entry = _fresh_entry(
             cache_path, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
@@ -206,42 +215,55 @@ def cached_extraction(
         if entry is not None:
             return _hit(source, sha256, entry, now=now)
 
-        try:
-            result = extract(str(path))
-        except ValueError as exc:
-            if _content_still_matches(source, sha256):
-                entry = _ErrorEntry(
-                    error=_redact_paths(str(exc), source), created_at=time.time()
-                )
-                _write_entry(
-                    cache_dir,
-                    cache_path,
-                    entry,
-                    variant=variant,
-                    sha256=sha256,
-                    complete_ttl=complete_ttl,
-                    partial_ttl=partial_ttl,
-                )
-            raise
+        with _extraction_lock(str(cache_path)):
+            # Another reader may have parsed while this one waited for the lock.
+            now = time.time()
+            entry = _fresh_entry(
+                cache_path,
+                now=now,
+                complete_ttl=complete_ttl,
+                partial_ttl=partial_ttl,
+            )
+            if entry is not None:
+                return _hit(source, sha256, entry, now=now)
 
-        text, complete = _normalize(result)
-        if not _content_still_matches(source, sha256):
-            logger.info(
-                "Document %s changed while it was parsed; not caching the result",
-                source.name,
+            try:
+                result = extract(str(snapshot))
+            except Exception as exc:
+                # The parser names the file it was handed; the reader is given
+                # the file it asked for. A stored failure carries neither name,
+                # because the entry is shared with other files of those bytes.
+                message = str(exc).replace(str(snapshot), str(source))
+                if isinstance(exc, ValueError):
+                    entry = _ErrorEntry(
+                        error=_redact_paths(message, source),
+                        created_at=time.time(),
+                    )
+                    _write_entry(
+                        cache_dir,
+                        cache_path,
+                        entry,
+                        variant=variant,
+                        sha256=sha256,
+                        complete_ttl=complete_ttl,
+                        partial_ttl=partial_ttl,
+                    )
+                if message != str(exc):
+                    exc.args = (message,)
+                raise
+
+            text, complete = _normalize(result)
+            entry = _TextEntry(text=text, complete=complete, created_at=time.time())
+            _write_entry(
+                cache_dir,
+                cache_path,
+                entry,
+                variant=variant,
+                sha256=sha256,
+                complete_ttl=complete_ttl,
+                partial_ttl=partial_ttl,
             )
             return text
-        entry = _TextEntry(text=text, complete=complete, created_at=time.time())
-        _write_entry(
-            cache_dir,
-            cache_path,
-            entry,
-            variant=variant,
-            sha256=sha256,
-            complete_ttl=complete_ttl,
-            partial_ttl=partial_ttl,
-        )
-        return text
 
 
 def _content_sha256(path: Path) -> str:
@@ -251,19 +273,6 @@ def _content_sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _content_still_matches(source: Path, sha256: str) -> bool:
-    """Return whether the file still holds the bytes that were extracted.
-
-    A file replaced or removed while it was being parsed must not be stored
-    under the key of the bytes that are gone: every later read of those bytes
-    would be handed text parsed out of the replacement.
-    """
-    try:
-        return _content_sha256(source) == sha256
-    except OSError:
-        return False
 
 
 def _normalize(result: str | ExtractedText) -> tuple[str, bool]:

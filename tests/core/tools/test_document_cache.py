@@ -275,6 +275,115 @@ class TestCacheKeyAndScope:
             second_workspace
         )
 
+    def test_toby_tasks_of_one_end_user_share_a_scope(self, tmp_path, cache_root):
+        end_user_scope = ("clients", "9", "end_users", "1")
+        first_workspace = make_workspace(
+            tmp_path,
+            "first",
+            owner_user_id=303,
+            scope_segments=(*end_user_scope, "tasks", "11"),
+        )
+        second_workspace = make_workspace(
+            tmp_path,
+            "second",
+            owner_user_id=303,
+            scope_segments=(*end_user_scope, "tasks", "12"),
+        )
+        first = write_document(first_workspace, "report.pdf", b"shared bytes")
+        second = write_document(second_workspace, "handout.pdf", b"shared bytes")
+        clock = FakeClock()
+        extract = CountingExtract("text")
+
+        cached_extraction(
+            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
+        )
+        assert (
+            cached_extraction(
+                second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
+            )
+            == "text"
+        )
+
+        assert len(extract.calls) == 1
+        assert cache_dir_for_workspace(first_workspace) == expected_scope_dir(
+            cache_root, owner_user_id=303, scope_segments=end_user_scope
+        )
+        assert cache_dir_for_workspace(first_workspace) == cache_dir_for_workspace(
+            second_workspace
+        )
+
+    def test_toby_tasks_of_another_end_user_do_not_share(self, tmp_path, cache_root):
+        first_workspace = make_workspace(
+            tmp_path,
+            "first",
+            owner_user_id=303,
+            scope_segments=("clients", "9", "end_users", "1", "tasks", "11"),
+        )
+        second_workspace = make_workspace(
+            tmp_path,
+            "second",
+            owner_user_id=303,
+            scope_segments=("clients", "9", "end_users", "2", "tasks", "12"),
+        )
+        first = write_document(first_workspace, "report.pdf", b"shared bytes")
+        second = write_document(second_workspace, "report.pdf", b"shared bytes")
+        clock = FakeClock()
+        extract = CountingExtract("text")
+
+        cached_extraction(
+            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
+        )
+        cached_extraction(
+            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
+        )
+
+        assert len(extract.calls) == 2
+        assert cache_dir_for_workspace(first_workspace) == expected_scope_dir(
+            cache_root,
+            owner_user_id=303,
+            scope_segments=("clients", "9", "end_users", "1"),
+        )
+        assert cache_dir_for_workspace(second_workspace) == expected_scope_dir(
+            cache_root,
+            owner_user_id=303,
+            scope_segments=("clients", "9", "end_users", "2"),
+        )
+
+    def test_a_tasks_segment_away_from_the_end_is_kept(self, tmp_path, cache_root):
+        first_workspace = make_workspace(
+            tmp_path,
+            "first",
+            owner_user_id=303,
+            scope_segments=("tasks", "11", "clients", "9", "end_users", "1"),
+        )
+        second_workspace = make_workspace(
+            tmp_path,
+            "second",
+            owner_user_id=303,
+            scope_segments=("tasks", "12", "clients", "9", "end_users", "1"),
+        )
+        first = write_document(first_workspace, "report.pdf", b"shared bytes")
+        second = write_document(second_workspace, "report.pdf", b"shared bytes")
+        clock = FakeClock()
+        extract = CountingExtract("text")
+
+        cached_extraction(
+            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
+        )
+        cached_extraction(
+            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
+        )
+
+        assert len(extract.calls) == 2
+        assert cache_dir_for_workspace(first_workspace) == expected_scope_dir(
+            cache_root,
+            owner_user_id=303,
+            scope_segments=("tasks", "11", "clients", "9", "end_users", "1"),
+        )
+        assert cache_dir_for_workspace(first_workspace) != cache_dir_for_workspace(
+            second_workspace
+        )
+
     def test_cache_path_contains_no_user_identifier(self, tmp_path, cache_root):
         workspace = make_workspace(
             tmp_path,

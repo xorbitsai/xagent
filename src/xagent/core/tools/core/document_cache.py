@@ -8,6 +8,14 @@ execution-scope segments) and per output variant, and live under the storage
 root instead of a workspace so they never show up in user file lists or
 sandbox mounts.
 
+The scope drops a trailing per-task segment on purpose. A task that asks for
+its own isolation carries ``("tasks", <task id>)`` at the end of its execution
+scope, so keeping that segment would make every one of its tasks parse the
+same file again. Sharing across them leaks nothing: an entry is addressed by
+the sha256 of the file's bytes and holds only the text parsed out of exactly
+those bytes, so a hit means the reader already had the same bytes in hand and
+can only be handed text for content it already has.
+
 A result that does not cover the whole document is stored as an incomplete
 entry and kept only briefly: read_file answers from a PDF's text layer when
 recognition is unavailable, and that answer is worth reusing for a moment but
@@ -103,12 +111,19 @@ def cache_dir_for_workspace(workspace: TaskWorkspace) -> Path:
     """
     if workspace.owner_user_id is not None:
         identity = f"user:{workspace.owner_user_id}/" + "/".join(
-            workspace.scope_segments
+            _shared_scope_segments(workspace.scope_segments)
         )
     else:
         identity = f"dir:{workspace.base_dir}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
     return get_storage_root() / "cache" / _CACHE_DIR_NAME / digest
+
+
+def _shared_scope_segments(scope_segments: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop a trailing per-task segment from the scope a cache entry lives in."""
+    if len(scope_segments) >= 2 and scope_segments[-2] == "tasks":
+        return scope_segments[:-2]
+    return scope_segments
 
 
 def cached_extraction(
@@ -123,8 +138,9 @@ def cached_extraction(
 
     Args:
         workspace: The workspace the read runs for; it defines the cache
-            scope. Distinct owners (or distinct scope segments of one owner)
-            never share entries.
+            scope. Distinct owners never share entries, and neither do
+            distinct scope segments of one owner apart from the trailing
+            per-task segment the module docstring describes.
         path: File to read. Only its content decides the cache key.
         variant: Output-format discriminator; change it when the text this
             caller produces changes.

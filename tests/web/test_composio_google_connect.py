@@ -73,6 +73,11 @@ SWITCHES = {
     ),
 }
 GOOGLE_APPS = tuple(AUTH_CONFIGS)
+# What Composio's Google auth configs are granted when the member allows
+# everything: Gmail's full access among the identity scopes.
+GRANTED_SCOPE = (
+    "openid https://www.googleapis.com/auth/userinfo.email https://mail.google.com/"
+)
 
 
 class GoogleComposio(FakeComposio):
@@ -83,6 +88,12 @@ class GoogleComposio(FakeComposio):
         self.google_identity: Any = {"sub": GOOGLE_SUBJECT, "email": "a@example.com"}
         # Google's own status, as the proxy relays it.
         self.google_status = 200
+        # What an account lookup reports in ``state.val`` (seen live): the
+        # scopes Google granted and the account's address. ``display_names``
+        # overrides the address per connected account id.
+        self.granted_scope = GRANTED_SCOPE
+        self.display_name: str | None = "a@example.com"
+        self.display_names: dict[str, str | None] = {}
 
     def request(self, *, method, url, headers, json, timeout):  # noqa: A002
         path = url[len(composio_auth.COMPOSIO_API_BASE_URL) :]
@@ -99,10 +110,20 @@ class GoogleComposio(FakeComposio):
             method=method, url=url, headers=headers, json=json, timeout=timeout
         )
         if method == "GET" and path.startswith("/connected_accounts/"):
-            config = self.auth_configs.get(path.rsplit("/", 1)[1])
+            account_id = path.rsplit("/", 1)[1]
+            config = self.auth_configs.get(account_id)
             for app_id, google_config in AUTH_CONFIGS.items():
                 if config == google_config:
                     response._payload["toolkit"] = {"slug": TOOLKITS[app_id]}
+                    response._payload["state"] = {
+                        "authScheme": "OAUTH2",
+                        "val": {
+                            "scope": self.granted_scope,
+                            "displayName": self.display_names.get(
+                                account_id, self.display_name
+                            ),
+                        },
+                    }
         return response
 
 
@@ -1065,3 +1086,311 @@ def test_an_unknown_auth_backend_is_a_programming_error(
 
     assert db.query(ActorOAuthFlowState).count() == flows_before
     assert _grants(db) == []
+
+
+# --- Granted scope, address, and several Gmail accounts per actor --------------------
+
+SECOND_SUBJECT = "220248495921238986420"
+
+
+def _gmail_on(google, monkeypatch) -> tuple[Session, User, GoogleComposio]:
+    db, user, composio = google
+    _switch_on(monkeypatch, "gmail")
+    _install(db, user, "gmail")
+    return db, user, composio
+
+
+def _connect_gmail_as(
+    db: Session,
+    user: User,
+    composio: GoogleComposio,
+    subject: str,
+    address: str | None,
+) -> Any:
+    """Connect Gmail with the Google account ``subject`` whose address is ``address``."""
+    composio.google_identity = {"sub": subject}
+    composio.display_name = address
+    return _connect(db, user, composio, "gmail")
+
+
+def _gmail_rows(db: Session) -> list[UserOAuth]:
+    return [row for row in _grants(db) if row.provider == "gmail"]
+
+
+@pytest.mark.parametrize(
+    "granted",
+    ["openid https://www.googleapis.com/auth/userinfo.email", "", None],
+    ids=["gmail-unticked", "empty", "missing"],
+)
+def test_a_gmail_account_without_full_gmail_access_is_refused(
+    google, monkeypatch, granted
+):
+    """Google lets the member untick the Gmail permission; the account is
+    ACTIVE anyway (seen live) but every Gmail call 403s, so it is refused and
+    the activated account is deleted."""
+    db, user, composio = _gmail_on(google, monkeypatch)
+    composio.granted_scope = granted
+
+    response = _connect(db, user, composio, "gmail")
+
+    assert response.status_code == 400
+    page = response.body.decode()
+    assert "Gmail wasn't connected" in page
+    assert "allows access to Gmail is ticked" in page
+    assert _grants(db) == []
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[0]}"]
+    # Refused before the identity read: the account is unusable anyway.
+    assert "/tools/execute/proxy" not in composio.paths("POST")
+
+
+def test_drive_has_no_required_scope(google, monkeypatch):
+    db, user, composio = google
+    _switch_on(monkeypatch, "google-drive")
+    _install(db, user, "google-drive")
+    composio.granted_scope = "openid"
+
+    assert _connect(db, user, composio, "google-drive").status_code == 200
+
+
+@pytest.mark.parametrize("app_id", GOOGLE_APPS)
+def test_the_accounts_address_is_stored(google, monkeypatch, app_id):
+    db, user, composio = google
+    _switch_on(monkeypatch, app_id)
+    _install(db, user, app_id)
+    composio.display_name = "ada@example.com"
+
+    assert _connect(db, user, composio, app_id).status_code == 200
+
+    (grant,) = _grants(db)
+    assert grant.email == "ada@example.com"
+
+
+@pytest.mark.parametrize("display_name", ["Ada Lovelace", None, "a@b"])
+def test_a_display_name_that_is_not_an_address_stores_none(
+    google, monkeypatch, display_name
+):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    composio.display_name = display_name
+
+    assert _connect(db, user, composio, "gmail").status_code == 200
+
+    (grant,) = _grants(db)
+    assert grant.email is None
+
+
+def test_a_second_gmail_account_is_added_beside_the_default_first(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    assert (
+        _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+    ).status_code == 200
+    assert (
+        _connect_gmail_as(db, user, composio, SECOND_SUBJECT, "b@example.com")
+    ).status_code == 200
+
+    first, second = _gmail_rows(db)
+    assert (first.provider_user_id, first.email, first.is_default) == (
+        GOOGLE_SUBJECT,
+        "a@example.com",
+        True,
+    )
+    assert (second.provider_user_id, second.email, second.is_default) == (
+        SECOND_SUBJECT,
+        "b@example.com",
+        False,
+    )
+    assert [first.access_token, second.access_token] == composio.created
+    # Nothing was replaced, so nothing is deleted at Composio.
+    assert composio.paths("DELETE") == []
+
+
+def test_adding_an_account_fills_the_address_an_older_account_lacks(
+    google, monkeypatch
+):
+    """A grant stored before addresses were read has none; adding another
+    account reads it from its connected account."""
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, None)
+    (old,) = _gmail_rows(db)
+    assert old.email is None
+    composio.display_names[str(old.access_token)] = "a@example.com"
+
+    _connect_gmail_as(db, user, composio, SECOND_SUBJECT, "b@example.com")
+
+    assert [row.email for row in _gmail_rows(db)] == [
+        "a@example.com",
+        "b@example.com",
+    ]
+
+
+def test_an_unreadable_older_account_leaves_its_address_empty(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, None)
+    (old,) = _gmail_rows(db)
+    composio.account_lookup[str(old.access_token)] = (500, {"error": {}})
+
+    response = _connect_gmail_as(db, user, composio, SECOND_SUBJECT, "b@example.com")
+
+    assert response.status_code == 200
+    assert [row.email for row in _gmail_rows(db)] == [None, "b@example.com"]
+
+
+def test_reconnecting_the_same_gmail_account_refreshes_it_in_place(google, monkeypatch):
+    """Composio activates a new connected account per sign-in and keeps the
+    old one ACTIVE (seen live): the row keeps its id, creation time, label and
+    default mark, takes the new account, and the old one is deleted."""
+    from xagent.web.services.user_oauth import set_actor_account_label
+
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+    _connect_gmail_as(db, user, composio, SECOND_SUBJECT, "b@example.com")
+    first, _second = _gmail_rows(db)
+    set_actor_account_label(
+        db,
+        user_id=int(user.id),
+        resource_owner_key=OWNER,
+        account_id=int(first.id),
+        label="Work",
+    )
+    db.commit()
+    kept = (first.id, first.created_at, first.label, first.is_default)
+    old_account = first.access_token
+
+    # The address Composio now reports replaces the stored one.
+    response = _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "ada@example.com")
+
+    assert response.status_code == 200, response.body
+    refreshed, second = _gmail_rows(db)
+    assert (
+        refreshed.id,
+        refreshed.created_at,
+        refreshed.label,
+        refreshed.is_default,
+    ) == kept
+    assert refreshed.access_token == composio.created[-1] != old_account
+    assert refreshed.email == "ada@example.com"
+    assert second.provider_user_id == SECOND_SUBJECT
+    assert composio.paths("DELETE") == [f"/connected_accounts/{old_account}"]
+
+
+def test_a_refresh_keeps_the_stored_address_when_none_is_reported(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+
+    _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, None)
+
+    (row,) = _gmail_rows(db)
+    assert row.email == "a@example.com"
+
+
+def _store_gmail_accounts(db: Session, user: User, count: int) -> None:
+    for index in range(count):
+        db.add(
+            UserOAuth(
+                user_id=int(user.id),
+                provider="gmail",
+                resource_owner_key=OWNER,
+                provider_user_id=f"9{index:020d}",
+                access_token=f"ca_stored_{index}",
+                token_type="composio",
+                instance_url="xagent-actor",
+                email=f"stored{index}@example.com",
+                is_default=index == 0,
+            )
+        )
+    db.commit()
+
+
+def test_a_gmail_account_past_the_limit_is_refused(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _store_gmail_accounts(db, user, composio_auth.MULTI_ACCOUNT_LIMIT)
+
+    response = _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+
+    assert response.status_code == 400
+    page = response.body.decode()
+    assert f"already have {composio_auth.MULTI_ACCOUNT_LIMIT} Gmail accounts" in page
+    rows = _gmail_rows(db)
+    assert len(rows) == composio_auth.MULTI_ACCOUNT_LIMIT
+    assert GOOGLE_SUBJECT not in {row.provider_user_id for row in rows}
+    # The account the refused connect activated is deleted, no stored one.
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[0]}"]
+    # At the limit no older account's address is looked up either.
+    assert [
+        path
+        for path in composio.paths("GET")
+        if path.startswith("/connected_accounts/ca_stored")
+    ] == []
+
+
+def test_an_account_already_connected_refreshes_at_the_limit(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _store_gmail_accounts(db, user, composio_auth.MULTI_ACCOUNT_LIMIT)
+    stored_subject = f"9{0:020d}"
+
+    response = _connect_gmail_as(db, user, composio, stored_subject, "x@example.com")
+
+    assert response.status_code == 200, response.body
+    rows = _gmail_rows(db)
+    assert len(rows) == composio_auth.MULTI_ACCOUNT_LIMIT
+    assert rows[0].access_token == composio.created[0]
+    assert composio.paths("DELETE") == ["/connected_accounts/ca_stored_0"]
+
+
+def test_another_actors_gmail_accounts_do_not_count(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    _store_gmail_accounts(db, user, composio_auth.MULTI_ACCOUNT_LIMIT)
+    for row in _gmail_rows(db):
+        row.resource_owner_key = facebook_connect.OTHER_OWNER
+    db.commit()
+
+    response = _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+
+    assert response.status_code == 200, response.body
+    (mine,) = [row for row in _gmail_rows(db) if row.resource_owner_key == OWNER]
+    assert mine.is_default is True
+
+
+def test_a_composio_gmail_connect_replaces_a_native_actor_grant(google, monkeypatch):
+    db, user, composio = _gmail_on(google, monkeypatch)
+    db.add(
+        UserOAuth(
+            user_id=int(user.id),
+            provider="gmail",
+            resource_owner_key=OWNER,
+            provider_user_id=GOOGLE_SUBJECT,
+            access_token="native-gmail-token",
+            token_type="Bearer",
+        )
+    )
+    db.commit()
+
+    response = _connect_gmail_as(db, user, composio, GOOGLE_SUBJECT, "a@example.com")
+
+    assert response.status_code == 200, response.body
+    (row,) = _gmail_rows(db)
+    assert (row.token_type, row.access_token, row.is_default) == (
+        "composio",
+        composio.created[0],
+        True,
+    )
+
+
+def test_reconnecting_drive_still_replaces_its_grant(google, monkeypatch):
+    """Drive is not a multi-account app: another Google account replaces the
+    actor's grant and deletes the replaced account, as before."""
+    db, user, composio = google
+    _switch_on(monkeypatch, "google-drive")
+    _install(db, user, "google-drive")
+    composio.google_identity = {"sub": GOOGLE_SUBJECT}
+    assert _connect(db, user, composio, "google-drive").status_code == 200
+    composio.google_identity = {"sub": SECOND_SUBJECT}
+
+    assert _connect(db, user, composio, "google-drive").status_code == 200
+
+    (row,) = _grants(db)
+    assert (row.provider_user_id, row.access_token) == (
+        SECOND_SUBJECT,
+        composio.created[1],
+    )
+    assert row.is_default is False
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[0]}"]

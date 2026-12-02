@@ -14,7 +14,7 @@ import os
 import random
 import re
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -80,6 +80,7 @@ from ...core.tools.adapters.vibe.signed_upload import (
 )
 from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
+from ..composio_apps import is_multi_account_app
 from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
     ActorMCPStdioSessionIdentity,
@@ -107,8 +108,17 @@ from ..services.tool_credentials import (
     resolve_tool_credential,
     unresolved_tool_policy_allowlist,
 )
-from ..services.user_oauth import is_ordinary_gmail, scoped_user_oauth_query
+from ..services.user_oauth import (
+    is_ordinary_gmail,
+    order_actor_accounts,
+    scoped_user_oauth_query,
+)
 from ..shopify_oauth import is_shopify_provider
+from .mcp.composio_proxy import (
+    COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+    ConnectedAccount,
+    encode_connected_accounts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +276,9 @@ class _LegacyOAuthTokenResolution:
     # The grant's UserOAuth.token_type. "composio" marks a grant held by
     # Composio, which launches with Composio values instead of a token.
     token_type: str | None = None
+    # An actor's usable Composio accounts of a multi-account app, the default
+    # (the one ``access_token`` names) first; empty for every other grant.
+    composio_accounts: tuple[ConnectedAccount, ...] = ()
 
 
 TokenResolverResult = ResolvedToken | Awaitable[ResolvedToken | None] | None
@@ -456,10 +469,20 @@ def _native_gmail_grant_gated(*, app_id: object, token_type: object) -> bool:
 
 
 def _composio_grant_env(
-    *, app_id: str, connected_account_id: str, composio_user_id: str | None
+    *,
+    app_id: str,
+    connected_account_id: str,
+    composio_user_id: str | None,
+    connected_accounts: tuple[ConnectedAccount, ...] = (),
 ) -> dict[str, str]:
     """Env for a Composio-backed grant, which replaces the launch config's
     env_mapping: the grant holds Composio ids, not a provider token.
+
+    ``connected_accounts`` are an actor's accounts of a multi-account app,
+    the default first, which ``connected_account_id`` names; they go to the
+    subprocess as ``COMPOSIO_CONNECTED_ACCOUNTS`` so each tool call can run
+    on the account it names. Every other grant passes none and launches
+    exactly as before.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -487,11 +510,16 @@ def _composio_grant_env(
         raise _OAuthInstanceUrlRequired(env_key=COMPOSIO_API_KEY_ENV)
     if not composio_user_id:
         raise _OAuthInstanceUrlRequired(env_key=COMPOSIO_USER_ID_ENV)
-    return {
+    env = {
         COMPOSIO_API_KEY_ENV: api_key,
         COMPOSIO_CONNECTED_ACCOUNT_ID_ENV: connected_account_id,
         COMPOSIO_USER_ID_ENV: composio_user_id,
     }
+    if connected_accounts:
+        env[COMPOSIO_CONNECTED_ACCOUNTS_ENV] = encode_connected_accounts(
+            connected_accounts
+        )
+    return env
 
 
 @dataclass(frozen=True)
@@ -4502,6 +4530,7 @@ class WebToolConfig(BaseToolConfig):
         access_token: str,
         instance_url: str | None = None,
         grant_token_type: str | None = None,
+        composio_accounts: tuple[ConnectedAccount, ...] = (),
     ) -> Dict[str, Any]:
         from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -4521,6 +4550,7 @@ class WebToolConfig(BaseToolConfig):
                         app_id=str(app_info.get("id") or "").strip().lower(),
                         connected_account_id=access_token,
                         composio_user_id=instance_url,
+                        connected_accounts=composio_accounts,
                     )
                 )
                 # The subprocess runs on Composio's grant, so its tool calls are
@@ -5117,6 +5147,90 @@ class WebToolConfig(BaseToolConfig):
         """Lock the actor namespace for this app and return its newest grant."""
         from ...web.models.user_oauth import UserOAuth
 
+        actor_query = WebToolConfig._locked_actor_oauth_query(
+            oauth_db,
+            actor_query,
+            user_id=user_id,
+            resource_owner_key=resource_owner_key,
+            app_id=app_id,
+        )
+        # See the ordinary-flow branches in _resolve_legacy_oauth_access_
+        # token for why this is ordered rather than left arbitrary: the
+        # lock above prevents a *new* duplicate from forming during this
+        # resolution, but doesn't retroactively fix a namespace that
+        # already has more than one row from before locking existed (or
+        # from a provider whose identity backfill can't always derive a
+        # non-NULL provider_user_id).
+        return actor_query.order_by(UserOAuth.id.desc()).first()
+
+    @staticmethod
+    def _lock_actor_oauth_accounts(
+        oauth_db: Any,
+        actor_query: Any,
+        *,
+        user_id: int,
+        resource_owner_key: str,
+        app_id: str,
+    ) -> tuple[Any, tuple[ConnectedAccount, ...]]:
+        """Lock a multi-account app's actor namespace; return the grant to
+        resolve and every usable Composio account, the default first.
+
+        An actor may hold several grants for such an app, one per provider
+        account. Usable accounts are its Composio grants with a connected
+        account (a tombstoned one has none). The default is the effective
+        default among them (``order_actor_accounts``): a marked default that
+        is unusable leaves the earliest usable account as the default, as if
+        it were disconnected. The grant to resolve is that default; with no
+        usable Composio grant it is the namespace's first row in the same
+        order (a native grant, or a tombstoned account), which then resolves
+        as a single grant does today. With one grant this picks the same row
+        the newest-first single-grant path picks.
+
+        The accounts are read here, while the rows are locked and loaded:
+        resolving the grant may commit and expire them.
+        """
+        from ...web.models.user_oauth import COMPOSIO_TOKEN_TYPE
+
+        rows = order_actor_accounts(
+            WebToolConfig._locked_actor_oauth_query(
+                oauth_db,
+                actor_query,
+                user_id=user_id,
+                resource_owner_key=resource_owner_key,
+                app_id=app_id,
+            ).all()
+        )
+        usable = [
+            row
+            for row in rows
+            if row.token_type == COMPOSIO_TOKEN_TYPE and row.access_token
+        ]
+        accounts = tuple(
+            ConnectedAccount(
+                id=str(row.access_token),
+                ref=cast(int, row.id),
+                email=cast(str | None, row.email),
+                label=cast(str | None, row.label),
+                default=index == 0,
+            )
+            for index, row in enumerate(usable)
+        )
+        return next(iter(usable or rows), None), accounts
+
+    @staticmethod
+    def _locked_actor_oauth_query(
+        oauth_db: Any,
+        actor_query: Any,
+        *,
+        user_id: int,
+        resource_owner_key: str,
+        app_id: str,
+    ) -> Any:
+        """Lock the actor namespace for this app; return the query to read it.
+
+        SQLite has no row locks, so its no-op write takes the database write
+        lock now; PostgreSQL locks the rows the returned query reads.
+        """
         if oauth_db.get_bind().dialect.name == "sqlite":
             oauth_db.execute(
                 text(
@@ -5131,16 +5245,8 @@ class WebToolConfig(BaseToolConfig):
                     "provider": app_id,
                 },
             )
-        else:
-            actor_query = actor_query.with_for_update()
-        # See the ordinary-flow branches in _resolve_legacy_oauth_access_
-        # token for why this is ordered rather than left arbitrary: the
-        # lock above prevents a *new* duplicate from forming during this
-        # resolution, but doesn't retroactively fix a namespace that
-        # already has more than one row from before locking existed (or
-        # from a provider whose identity backfill can't always derive a
-        # non-NULL provider_user_id).
-        return actor_query.order_by(UserOAuth.id.desc()).first()
+            return actor_query
+        return actor_query.with_for_update()
 
     async def _resolve_actor_oauth_access_token_in_worker(
         self,
@@ -5182,6 +5288,25 @@ class WebToolConfig(BaseToolConfig):
                 user_id=user_id,
                 resource_owner_key=resource_owner_key,
             ).filter(UserOAuth.provider == app_id)
+            if is_multi_account_app(app_id):
+                oauth_account, composio_accounts = self._lock_actor_oauth_accounts(
+                    oauth_db,
+                    actor_query,
+                    user_id=user_id,
+                    resource_owner_key=resource_owner_key,
+                    app_id=app_id,
+                )
+                resolution = await self._finish_legacy_oauth_access_token_resolution(
+                    oauth_db=oauth_db,
+                    oauth_account=oauth_account,
+                    provider_name=provider_name,
+                    user_id=user_id,
+                    resource_owner_key=resource_owner_key,
+                    actor_app_id=app_id,
+                )
+                if resolution.access_token is None or not composio_accounts:
+                    return resolution
+                return replace(resolution, composio_accounts=composio_accounts)
             shopify = isinstance(provider_name, str) and is_shopify_provider(
                 provider_name
             )
@@ -5785,6 +5910,7 @@ class WebToolConfig(BaseToolConfig):
                         access_token=access_token,
                         instance_url=legacy_token.instance_url,
                         grant_token_type=legacy_token.token_type,
+                        composio_accounts=legacy_token.composio_accounts,
                     )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[

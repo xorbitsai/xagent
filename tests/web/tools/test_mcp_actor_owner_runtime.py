@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import FrozenInstanceError, fields
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from sqlalchemy import create_engine
@@ -1148,6 +1150,8 @@ async def test_actor_composio_facebook_grant_launches_with_composio_env(
     assert env["COMPOSIO_API_KEY"] == "composio-key"
     assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_123"
     assert env["COMPOSIO_USER_ID"] == "actor-hmac"
+    # Facebook is a single-account app: no account list.
+    assert "COMPOSIO_CONNECTED_ACCOUNTS" not in env
 
 
 @pytest.mark.asyncio
@@ -2289,3 +2293,181 @@ async def test_a_shared_native_actor_gmail_grant_is_held_back_too(
         assert configs[0]["transport"] == "unavailable"
         assert configs[0]["config"]["reason"] == "oauth_token_required"
         assert refreshed == []
+
+
+@pytest.fixture
+def gmail_composio(monkeypatch) -> None:
+    """Gmail through Composio, with the restricted-scope gate closed."""
+    monkeypatch.delenv("XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED", raising=False)
+    monkeypatch.setenv("XAGENT_GMAIL_AUTH_BACKEND", "composio")
+    monkeypatch.setenv("COMPOSIO_API_KEY", "composio-key")
+
+
+def _add_composio_gmail_accounts(
+    db: Session, user: User, *accounts: dict[str, Any]
+) -> None:
+    """Toby's Gmail connector with the actor's Composio Gmail accounts, each
+    given as the UserOAuth fields that differ, in connect order."""
+    _add_gmail_server_and_native_grant(db, user)
+    db.query(UserOAuth).filter_by(provider="gmail").delete()
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    for index, overrides in enumerate(accounts):
+        db.add(
+            UserOAuth(
+                **{
+                    "user_id": user.id,
+                    "provider": "gmail",
+                    "resource_owner_key": OWNER_A,
+                    "provider_user_id": f"subject-{index}",
+                    "token_type": "composio",
+                    "instance_url": "actor-hmac",
+                    "created_at": start + timedelta(minutes=index),
+                    **overrides,
+                }
+            )
+        )
+    db.commit()
+
+
+def _grant_ids(db: Session) -> dict[str, int]:
+    """Each Gmail grant's row id by its Composio connected account id."""
+    return {
+        str(row.access_token): int(row.id)
+        for row in db.query(UserOAuth).filter_by(provider="gmail")
+    }
+
+
+async def _gmail_env(db_session) -> dict[str, str]:
+    configs = await _config(db_session, policy=_policy()).get_mcp_server_configs()
+    assert len(configs) == 1
+    return configs[0]["config"]["env"]
+
+
+@pytest.mark.asyncio
+async def test_every_usable_gmail_account_is_launched_default_first(
+    db_session, gmail_composio
+) -> None:
+    _add_composio_gmail_accounts(
+        db_session.db,
+        db_session.user,
+        {"access_token": "ca_first", "email": "a@example.com"},
+        {"access_token": "ca_second", "email": "b@example.com", "label": "Work"},
+        # Tombstoned: Composio no longer has its account.
+        {"access_token": "", "email": "gone@example.com"},
+        {
+            "access_token": "ca_marked",
+            "email": "c@example.com",
+            "label": "Support",
+            "is_default": True,
+        },
+    )
+
+    env = await _gmail_env(db_session)
+
+    refs = _grant_ids(db_session.db)
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_marked"
+    assert json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"]) == [
+        {
+            "id": "ca_marked",
+            "ref": refs["ca_marked"],
+            "email": "c@example.com",
+            "label": "Support",
+            "default": True,
+        },
+        {
+            "id": "ca_first",
+            "ref": refs["ca_first"],
+            "email": "a@example.com",
+            "label": None,
+            "default": False,
+        },
+        {
+            "id": "ca_second",
+            "ref": refs["ca_second"],
+            "email": "b@example.com",
+            "label": "Work",
+            "default": False,
+        },
+    ]
+    assert env["COMPOSIO_USER_ID"] == "actor-hmac"
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_default_leaves_the_earliest_usable_account_default(
+    db_session, gmail_composio
+) -> None:
+    """A tombstoned default is treated as disconnected."""
+    _add_composio_gmail_accounts(
+        db_session.db,
+        db_session.user,
+        {"access_token": "", "is_default": True},
+        {"access_token": "ca_second"},
+        {"access_token": "ca_third"},
+    )
+
+    env = await _gmail_env(db_session)
+
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_second"
+    assert [
+        (account["id"], account["default"])
+        for account in json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"])
+    ] == [("ca_second", True), ("ca_third", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_single_gmail_account_launches_as_before_with_its_list(
+    db_session, gmail_composio
+) -> None:
+    """An actor connected before accounts were marked has one unmarked row:
+    it is the default and launches exactly as before, plus its one-entry list."""
+    _add_composio_gmail_accounts(
+        db_session.db, db_session.user, {"access_token": "ca_only", "email": None}
+    )
+
+    env = await _gmail_env(db_session)
+
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_only"
+    assert json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"]) == [
+        {
+            "id": "ca_only",
+            "ref": _grant_ids(db_session.db)["ca_only"],
+            "email": None,
+            "label": None,
+            "default": True,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_only_tombstoned_gmail_accounts_need_a_connection(
+    db_session, gmail_composio
+) -> None:
+    _add_composio_gmail_accounts(
+        db_session.db,
+        db_session.user,
+        {"access_token": ""},
+        {"access_token": ""},
+    )
+
+    configs = await _config(db_session, policy=_policy()).get_mcp_server_configs()
+
+    assert configs[0]["transport"] == "unavailable"
+    assert configs[0]["config"]["reason"] == "oauth_token_required"
+
+
+@pytest.mark.asyncio
+async def test_another_actors_gmail_accounts_are_not_launched(
+    db_session, gmail_composio
+) -> None:
+    _add_composio_gmail_accounts(
+        db_session.db,
+        db_session.user,
+        {"access_token": "ca_mine"},
+        {"access_token": "ca_theirs", "resource_owner_key": OWNER_B},
+    )
+
+    env = await _gmail_env(db_session)
+
+    assert [
+        account["id"] for account in json.loads(env["COMPOSIO_CONNECTED_ACCOUNTS"])
+    ] == ["ca_mine"]

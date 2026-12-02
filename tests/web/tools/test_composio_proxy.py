@@ -1573,3 +1573,197 @@ def test_a_request_outside_a_batch_is_not_cut_off_at_its_timeout(monkeypatch, pr
     assert (response.status, response.data) == (200, {"ok": True})
     assert accepted == 1
     assert elapsed >= 0.5, "the call must not be cut off at its timeout"
+
+
+# --- Several connected accounts --------------------------------------------------
+
+SECOND_ACCOUNT_ID = "ca_proxy_account_2"
+_ACCOUNTS = [
+    composio_proxy.ConnectedAccount(
+        id=ACCOUNT_ID, ref=1, email="a@example.com", label="Personal", default=True
+    ),
+    composio_proxy.ConnectedAccount(
+        id=SECOND_ACCOUNT_ID,
+        ref=2,
+        email="b@example.com",
+        label="Work",
+        default=False,
+    ),
+]
+
+
+@pytest.fixture
+def two_accounts(proxy, monkeypatch) -> FakeProxy:
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts(_ACCOUNTS),
+    )
+    return proxy
+
+
+def test_the_account_list_round_trips_through_its_launch_variable(two_accounts):
+    assert composio_proxy.connected_accounts() == tuple(_ACCOUNTS)
+
+
+def test_without_an_account_list_any_name_serves_the_launched_account(proxy):
+    assert composio_proxy.connected_accounts() == ()
+    assert composio_proxy.select_connected_account("b@example.com") is None
+    assert composio_proxy.select_connected_account(None) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        (None, ACCOUNT_ID),
+        ("", ACCOUNT_ID),
+        ("  ", ACCOUNT_ID),
+        ("b@example.com", SECOND_ACCOUNT_ID),
+        (" B@Example.COM ", SECOND_ACCOUNT_ID),
+        ("work", SECOND_ACCOUNT_ID),
+        ("PERSONAL", ACCOUNT_ID),
+    ],
+)
+def test_an_account_is_named_by_address_or_label_ignoring_case(
+    two_accounts, name, expected
+):
+    selected = composio_proxy.select_connected_account(name)
+
+    assert selected is not None and selected.id == expected
+
+
+def test_an_unknown_account_lists_the_accounts_without_their_ids(two_accounts):
+    with pytest.raises(ValueError) as raised:
+        composio_proxy.select_connected_account("c@example.com")
+
+    message = str(raised.value)
+    assert "'c@example.com' matches no account" in message
+    assert "a@example.com (Personal), b@example.com (Work)" in message
+    assert ACCOUNT_ID not in message and SECOND_ACCOUNT_ID not in message
+
+
+def test_a_label_two_accounts_share_is_ambiguous(two_accounts, monkeypatch):
+    """Labels are unique per actor and app, but a shared one (a legacy row,
+    say) is refused rather than guessed."""
+    accounts = [
+        composio_proxy.ConnectedAccount(
+            id=account.id,
+            ref=account.ref,
+            email=account.email,
+            label="Shared",
+            default=account.default,
+        )
+        for account in _ACCOUNTS
+    ]
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts(accounts),
+    )
+
+    with pytest.raises(ValueError, match="matches more than one account"):
+        composio_proxy.select_connected_account("shared")
+
+
+@pytest.mark.parametrize("default_index", [0, 1, 2])
+def test_every_reported_name_selects_its_account_despite_colliding_labels(
+    proxy, monkeypatch, default_index
+):
+    """A label may equal another account's address or ``account-<ref>``
+    name; the name a result reports still selects its own account, whichever
+    account is the default."""
+    specs = [
+        ("ca_a", 1, "a@example.com", None),
+        ("ca_b", 2, "b@example.com", "a@example.com"),
+        ("ca_c", 3, None, "account-1"),
+    ]
+    accounts = [
+        composio_proxy.ConnectedAccount(
+            id=id_, ref=ref, email=email, label=label, default=index == default_index
+        )
+        for index, (id_, ref, email, label) in enumerate(specs)
+    ]
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts(accounts),
+    )
+
+    assert [account.name for account in accounts] == [
+        "a@example.com",
+        "b@example.com",
+        "account-3",
+    ]
+    for account in accounts:
+        assert composio_proxy.select_connected_account(account.name) == account
+    # A label still selects its account when no name claims it.
+    labelled = composio_proxy.select_connected_account("Account-1 ")
+    assert labelled is not None and labelled.id == "ca_a"
+
+
+def test_an_account_is_named_by_address_else_its_ref():
+    def account(email: str | None, label: str | None):
+        return composio_proxy.ConnectedAccount(
+            id="ca_x", ref=7, email=email, label=label, default=True
+        )
+
+    assert account("a@example.com", "Work").name == "a@example.com"
+    assert account("a@example.com", "Work").describe() == "a@example.com (Work)"
+    assert account(None, "Old").name == "account-7"
+    assert account(None, "Old").describe() == "account-7 (Old)"
+    assert account(None, None).describe() == "account-7"
+
+
+def test_an_account_without_address_or_label_is_selected_by_its_name(
+    proxy, monkeypatch
+):
+    """A grant whose address was never read and that has no label is
+    reported as ``account-<ref>``; passing that back selects it, also when
+    it is not the default."""
+    bare = composio_proxy.ConnectedAccount(
+        id=SECOND_ACCOUNT_ID, ref=9, email=None, label=None, default=False
+    )
+    monkeypatch.setenv(
+        composio_proxy.COMPOSIO_CONNECTED_ACCOUNTS_ENV,
+        composio_proxy.encode_connected_accounts([_ACCOUNTS[0], bare]),
+    )
+
+    assert composio_proxy.select_connected_account(" Account-9 ") == bare
+    with pytest.raises(ValueError) as raised:
+        composio_proxy.select_connected_account("account-8")
+    assert "a@example.com (Personal), account-9" in str(raised.value)
+
+
+def test_a_request_inside_an_account_scope_is_sent_as_that_account(two_accounts):
+    second = composio_proxy.select_connected_account("work")
+
+    with composio_proxy.using_connected_account(second):
+        composio_proxy.proxy_request(
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            allowed_hosts=GMAIL_HOSTS,
+        )
+    composio_proxy.proxy_request(
+        "GET",
+        "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+        allowed_hosts=GMAIL_HOSTS,
+    )
+
+    assert [call["json"]["connected_account_id"] for call in two_accounts.calls] == [
+        SECOND_ACCOUNT_ID,
+        ACCOUNT_ID,
+    ]
+
+
+def test_no_scope_keeps_the_launched_account(two_accounts):
+    with composio_proxy.using_connected_account(None):
+        composio_proxy.proxy_request(
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            allowed_hosts=GMAIL_HOSTS,
+        )
+
+    assert two_accounts.calls[0]["json"]["connected_account_id"] == ACCOUNT_ID
+
+
+def test_every_listed_account_id_is_redacted(two_accounts):
+    text = f"failed for {ACCOUNT_ID} and {SECOND_ACCOUNT_ID}"
+
+    assert composio_proxy.redact(text) == "failed for [redacted] and [redacted]"

@@ -94,7 +94,28 @@ class ComposioApp(NamedTuple):
     # Whether ordinary (web) connects also go through Composio; an actor
     # start follows the app's switch alone.
     web_start: bool = False
+    # Whether one actor may hold several grants for this app, one per
+    # provider account, up to ``MULTI_ACCOUNT_LIMIT``: an actor connect then
+    # adds an account (or refreshes the same one in place) instead of
+    # replacing every grant the actor holds for the app. Ordinary (web)
+    # connects always replace. The app's runtime must pick an account per
+    # call (``COMPOSIO_CONNECTED_ACCOUNTS``), so only apps whose tools do are
+    # marked.
+    multi_account: bool = False
+    # A scope the connected account must have been granted for the app's
+    # tools to work, checked against the account's ``state.val.scope``
+    # before the grant is stored. Google lets the member untick a permission
+    # on its consent screen; the account is still ACTIVE then, but every
+    # call 403s. None for an app whose provider grants all or nothing.
+    required_scope: str | None = None
 
+
+# The most grants one actor may hold for one ``multi_account`` app; a connect
+# of another provider account past it is refused.
+MULTI_ACCOUNT_LIMIT = 5
+# Full Gmail access, the scope Gmail's tools need (Composio's Gmail auth
+# config requests it among others).
+GMAIL_FULL_ACCESS_SCOPE = "https://mail.google.com/"
 
 # Graph ids, Facebook user ids and Instagram professional account ids alike.
 _GRAPH_ID_RE = re.compile(r"[0-9]{1,32}")
@@ -240,6 +261,8 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         identity_field="sub",
         identity_params=(),
         identity_id_pattern=_GOOGLE_SUBJECT_RE,
+        multi_account=True,
+        required_scope=GMAIL_FULL_ACCESS_SCOPE,
     ),
     GOOGLE_DRIVE_APP_ID: ComposioApp(
         app_id=GOOGLE_DRIVE_APP_ID,
@@ -309,6 +332,16 @@ def composio_app(provider: str, app_id: str | None) -> ComposioApp | None:
     if app is None or app.provider != provider.lower() or not _uses_composio(app):
         return None
     return app
+
+
+def is_multi_account_app(app_id: str) -> bool:
+    """Whether an actor may hold several grants for this app.
+
+    Independent of the app's switch: grants made while the switch was on
+    stay several after it is turned off.
+    """
+    app = COMPOSIO_APPS.get(app_id)
+    return app is not None and app.multi_account
 
 
 def composio_web_app(provider: str, app_id: str | None) -> ComposioApp | None:

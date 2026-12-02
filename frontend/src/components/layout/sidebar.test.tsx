@@ -213,7 +213,7 @@ describe("Sidebar review regressions", () => {
     expect(await screen.findByRole("switch", { name: "Toggle Morning report" })).toBeChecked()
   })
 
-  it("renders Chinese workspace, picker and routine labels", async () => {
+  it("renders Chinese workspace and start-menu labels", async () => {
     localeState.locale = "zh"
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/api/chat/tasks") ? { tasks: [] } : [])))
     render(<Sidebar />)
@@ -221,9 +221,7 @@ describe("Sidebar review regressions", () => {
     expect(screen.getByRole("heading", { name: "我的团队" })).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "开始新工作" }))
     fireEvent.click(screen.getByRole("button", { name: "添加员工" }))
-    expect(screen.getByRole("dialog", { name: "添加员工" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "创建" })).toBeInTheDocument()
-    expect(screen.getByText("创建自己的员工")).toBeInTheDocument()
+    expect(routerPush).toHaveBeenCalledWith("/templates")
   })
 })
 
@@ -384,7 +382,7 @@ describe("Sidebar workspace menu", () => {
     cleanup()
   })
 
-  it("shows common links above a single collapsible Builder and closes after navigation", () => {
+  it("keeps common links in the account menu and closes it after navigation", () => {
     render(<Sidebar />)
     const trigger = screen.getByRole("button", { name: /alice@example\.com/i })
     expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
@@ -395,16 +393,78 @@ describe("Sidebar workspace menu", () => {
     ])
     expect(menu.getByRole("link", { name: "nav.tools" })).toHaveAttribute("href", "/tools")
     expect(screen.getByRole("button", { name: "nav.toolsAndApps" })).toBeInTheDocument()
-    const builder = menu.getByRole("button", { name: "nav.builder" })
-    expect(menu.getByText("nav.builderDescription")).toHaveClass("truncate")
-    expect(builder).toHaveAttribute("aria-expanded", "false")
-    fireEvent.click(builder)
-    expect(menu.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
-    expect(menu.queryByText("nav.sections.resources")).not.toBeInTheDocument()
-    expect(menu.queryByText("nav.sections.agentDevelopment")).not.toBeInTheDocument()
-    fireEvent.click(menu.getByRole("link", { name: "nav.models" }))
+    // Builder lives in the sidebar itself, not behind the account menu.
+    expect(menu.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    fireEvent.click(menu.getByRole("link", { name: "nav.files" }))
     expect(trigger).toHaveAttribute("aria-expanded", "false")
     expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
+  })
+
+  it("shows a single collapsible Builder in the sidebar footer", () => {
+    render(<Sidebar />)
+    const builder = screen.getByRole("button", { name: "nav.builder" })
+    expect(builder).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByText("nav.builderDescription")).not.toBeInTheDocument()
+    const recurringJobs = screen.getByRole("button", { name: resolveTranslation("en", "workspace.recurringJobs") })
+    expect(recurringJobs.compareDocumentPosition(builder) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(builder)
+    expect(builder).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
+    expect(screen.getByRole("link", { name: "nav.models" })).toHaveAttribute("href", "/models")
+    expect(screen.queryByText("nav.sections.resources")).not.toBeInTheDocument()
+    expect(screen.queryByText("nav.sections.agentDevelopment")).not.toBeInTheDocument()
+    fireEvent.click(builder)
+    expect(screen.queryByRole("link", { name: "nav.teammates" })).not.toBeInTheDocument()
+  })
+
+  it("re-opens Builder for a Builder route after it was collapsed on another page", () => {
+    const { rerender } = render(<Sidebar />)
+    const builder = () => screen.getByRole("button", { name: "nav.builder" })
+    fireEvent.click(builder())
+    fireEvent.click(builder())
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+    rerender(<Sidebar />)
+    // A manual collapse holds while the route stays the same.
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+
+    routeState.pathname = "/workforces"
+    rerender(<Sidebar />)
+    expect(builder()).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("aria-current", "page")
+  })
+
+  it("keeps Builder in the phone home's account menu, which has no footer", async () => {
+    render(<Sidebar variant="mobile-home" />)
+    expect(screen.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.accountMenu") }))
+    const menu = within(screen.getByTestId("workspace-menu"))
+    fireEvent.click(menu.getByRole("button", { name: "nav.builder" }))
+    expect(menu.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("href", "/workforces?view=teammates")
+  })
+
+  it("opens the full sidebar from the collapsed rail's Builder button", () => {
+    routeState.pathname = "/models"
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.closeNavigation") }))
+    expect(screen.queryByRole("link", { name: "nav.models" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "nav.builder" }))
+    expect(screen.getByRole("button", { name: "nav.builder" })).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.models" })).toHaveAttribute("aria-current", "page")
+  })
+
+  it("leaves the Builder rail button off agent builder pages, where the rail cannot expand", () => {
+    routeState.pathname = "/agent/new"
+    render(<Sidebar />)
+    expect(screen.getByRole("button", { name: resolveTranslation("en", "workspace.openNavigation") })).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+  })
+
+  it("sends Add a teammate to the templates page instead of a picker dialog", () => {
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.startNew") }))
+    fireEvent.click(screen.getByRole("button", { name: resolveTranslation("en", "workspace.addTeammate") }))
+    expect(routerPush).toHaveBeenCalledWith("/templates")
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 
   it("opens Settings in a dialog instead of navigating", () => {
@@ -433,11 +493,8 @@ describe("Sidebar workspace menu", () => {
   it("opens Builder and highlights its active child, including nested routes", () => {
     routeState.pathname = "/kb/42"
     render(<Sidebar />)
-    fireEvent.click(screen.getByRole("button", { name: /alice@example\.com/i }))
     expect(screen.getByRole("button", { name: "nav.builder" })).toHaveAttribute("aria-expanded", "true")
     expect(screen.getByRole("link", { name: "nav.knowledge" })).toHaveAttribute("aria-current", "page")
-    fireEvent.keyDown(document, { key: "Escape" })
-    expect(screen.queryByTestId("workspace-menu")).not.toBeInTheDocument()
   })
 
   it("preserves nested extension menus instead of flattening them", () => {
@@ -471,20 +528,21 @@ describe("Sidebar workspace menu", () => {
     routeState.pathname = "/billing"
     render(<Sidebar />)
     fireEvent.click(screen.getByRole("button", { name: /alice@example\.com/i }))
-    const menu = within(screen.getByTestId("workspace-menu"))
+    const menuElement = screen.getByTestId("workspace-menu")
+    const menu = within(menuElement)
     expect(menu.getByRole("button", { name: "Team" })).toHaveAttribute("aria-expanded", "true")
     expect(menu.getByRole("link", { name: "Billing" })).toHaveAttribute("aria-current", "page")
-    const builder = menu.getByRole("button", { name: "nav.builder" })
     const team = menu.getByRole("button", { name: "Team" })
     const settings = menu.getByRole("button", { name: "nav.settings" })
-    expect(builder.compareDocumentPosition(team) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(team.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(team.parentElement?.parentElement).toBe(builder.parentElement?.parentElement)
+    expect(menu.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()
+    const builder = screen.getByRole("button", { name: "nav.builder" })
+    expect(menuElement.contains(builder)).toBe(false)
     expect(builder).toHaveAttribute("aria-expanded", "false")
-    expect(menu.queryByRole("button", { name: "Create with AI" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Create with AI" })).not.toBeInTheDocument()
     fireEvent.click(builder)
-    expect(menu.getByRole("link", { name: "AI Slides" })).toHaveAttribute("href", "/create-with-ai/slides")
-    expect(menu.getAllByRole("link", { name: "Billing" })).toHaveLength(1)
+    expect(screen.getByRole("link", { name: "AI Slides" })).toHaveAttribute("href", "/create-with-ai/slides")
+    expect(screen.getAllByRole("link", { name: "Billing" })).toHaveLength(1)
   })
 })
 

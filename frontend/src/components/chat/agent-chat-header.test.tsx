@@ -1,5 +1,5 @@
 import React from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/locales/en"
 import zh from "@/i18n/locales/zh"
@@ -274,7 +274,7 @@ describe("Agent profile editing", () => {
     await openProfile()
     expect(screen.queryByLabelText("Title")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /remembers|memory/i })).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /Builder settings/ })).toBeInTheDocument()
+    expect(within(screen.getByRole("dialog")).getByRole("button", { name: /Builder settings/ })).toBeInTheDocument()
     const field = screen.getByLabelText("Description")
     expect(field.tagName).toBe("TEXTAREA")
     const description = "Triages support requests.\nDrafts replies for review."
@@ -328,6 +328,16 @@ describe("Agent profile editing", () => {
       render(<AgentChatHeader agentId={7} name="Ben" />)
       fireEvent.click(await screen.findByText("channel-action Ben published"))
       expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "channel")
+    })
+
+    it("shows Builder settings in the header instead of the more-options menu", async () => {
+      render(<AgentChatHeader agentId={7} name="Ben" />)
+      fireEvent.click(screen.getByRole("button", { name: "Builder settings" }))
+      expect(mocks.push).toHaveBeenCalledWith("/build/7")
+      fireEvent.click(screen.getByRole("button", { name: /More options for/ }))
+      expect(await screen.findByRole("button", { name: "Deploy" })).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "Profile" })).toBeInTheDocument()
+      expect(screen.getAllByRole("button", { name: "Builder settings" })).toHaveLength(1)
     })
 
     it("resets to the options view when Deploy is chosen from the menu after the channel view", async () => {

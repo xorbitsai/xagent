@@ -8,7 +8,6 @@ import {
   Code2,
   MoreHorizontal,
   Rocket,
-  Settings2,
   User,
 } from "lucide-react"
 
@@ -154,13 +153,21 @@ function AgentChatHeaderContent({
           />
         )}
         {rightSlot}
+        <button
+          type="button"
+          onClick={() => router.push(`/build/${agent.id}`)}
+          aria-label={t("workspace.builderSettings")}
+          title={t("workspace.builderSettings")}
+          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border px-2.5 text-[11.5px] font-medium hover:bg-muted sm:px-3"
+        >
+          <Code2 className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{t("nav.builder")}</span>
+        </button>
         <Popover open={menuOpen} onOpenChange={setMenuOpen}>
           <PopoverTrigger asChild>
             <button aria-label={t("workspace.moreOptions", { name: agent.name })} className="grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"><MoreHorizontal className="h-4 w-4" /></button>
           </PopoverTrigger>
           <PopoverContent align="end" sideOffset={7} className="w-56 rounded-xl p-1.5 shadow-xl">
             <button onClick={() => openAction(() => setProfileOpen(true))} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><User className="h-4 w-4 text-muted-foreground" /> {t("workspace.profile")}</button>
-            <button onClick={() => openAction(() => router.push(`/build/${agent.id}`))} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><Settings2 className="h-4 w-4 text-muted-foreground" /> {t("workspace.builderSettings")}</button>
             <button onClick={() => openAction(() => { setDeployView("options"); setDeployOpen(true) })} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><Rocket className="h-4 w-4 text-muted-foreground" /> {t("workspace.deploy")}</button>
           </PopoverContent>
         </Popover>

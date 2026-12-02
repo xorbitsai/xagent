@@ -176,6 +176,10 @@ DEEPDOC_XINFERENCE_TIMEOUT_SECONDS = "XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS"
 DEEPDOC_XINFERENCE_MODEL_UID = "XAGENT_DEEPDOC_XINFERENCE_MODEL_UID"
 DEEPDOC_XINFERENCE_USERNAME = "XAGENT_DEEPDOC_XINFERENCE_USERNAME"
 DEEPDOC_XINFERENCE_PASSWORD = "XAGENT_DEEPDOC_XINFERENCE_PASSWORD"
+READ_FILE_LOCAL_DEEPDOC = "XAGENT_READ_FILE_LOCAL_DEEPDOC"
+READ_FILE_PDF_REMOTE_WAIT_SECONDS = "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
+READ_FILE_PDF_TEXT_MAX_PAGES = "XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES"
+READ_FILE_PDF_TEXT_TIMEOUT_SECONDS = "XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS"
 DATABASE_URL = "DATABASE_URL"
 DB_POOL_SIZE = "XAGENT_DB_POOL_SIZE"
 DB_MAX_OVERFLOW = "XAGENT_DB_MAX_OVERFLOW"
@@ -4339,6 +4343,39 @@ def get_deepdoc_xinference_username() -> str | None:
 def get_deepdoc_xinference_password() -> str | None:
     """Return the password for the remote DeepDoc JWT exchange, if configured."""
     return os.getenv(DEEPDOC_XINFERENCE_PASSWORD) or None
+
+
+def get_read_file_local_deepdoc_enabled() -> bool:
+    """Return whether ``read_file`` may run local DeepDoc on a PDF.
+
+    Local DeepDoc is one CPU-bound pass over the whole document in the web
+    process's thread pool, which takes minutes for a large PDF and leaves that
+    process unresponsive meanwhile. Deployments that cannot afford it turn this
+    off: ``read_file`` then uses the remote recognition service only, and reads
+    the PDF's own text layer when the service is unavailable. Knowledge base
+    import is not affected either way.
+    """
+    return _get_bool_env(READ_FILE_LOCAL_DEEPDOC, True)
+
+
+def get_read_file_pdf_remote_wait_seconds() -> int:
+    """Return how long ``read_file`` waits for one remote PDF parse.
+
+    Only used when local DeepDoc is disabled, where waiting is the alternative
+    to failing over to the text layer rather than to minutes of local
+    inference. The default stays well inside a 600 s gateway timeout.
+    """
+    return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
+
+
+def get_read_file_pdf_text_max_pages() -> int:
+    """Return how many pages ``read_file`` reads from a PDF's text layer."""
+    return _get_positive_int_env(READ_FILE_PDF_TEXT_MAX_PAGES, 500)
+
+
+def get_read_file_pdf_text_timeout_seconds() -> int:
+    """Return how long ``read_file`` may spend reading a PDF's text layer."""
+    return _get_positive_int_env(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, 10)
 
 
 def get_default_sqlite_db_path() -> str:

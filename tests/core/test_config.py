@@ -80,6 +80,10 @@ from xagent.config import (
     PASSWORD_RESET_EXPIRE_MINUTES,
     PREVIEW_TMP_DIR,
     PUBLIC_API_BASE_URL,
+    READ_FILE_LOCAL_DEEPDOC,
+    READ_FILE_PDF_REMOTE_WAIT_SECONDS,
+    READ_FILE_PDF_TEXT_MAX_PAGES,
+    READ_FILE_PDF_TEXT_TIMEOUT_SECONDS,
     REDIS_URL,
     S2S_API_BASE_URL,
     SANDBOX_CPUS,
@@ -205,6 +209,10 @@ from xagent.config import (
     get_password_reset_expire_minutes,
     get_preview_tmp_dir,
     get_public_api_base_url,
+    get_read_file_local_deepdoc_enabled,
+    get_read_file_pdf_remote_wait_seconds,
+    get_read_file_pdf_text_max_pages,
+    get_read_file_pdf_text_timeout_seconds,
     get_redis_url,
     get_s2s_api_base_url,
     get_sandbox_cpus,
@@ -1991,6 +1999,77 @@ class TestDeepDocRemoteParsingConfig:
         """Whitespace can be significant in a secret, so it is not stripped."""
         monkeypatch.setenv(DEEPDOC_XINFERENCE_PASSWORD, "  pa ss  ")
         assert get_deepdoc_xinference_password() == "  pa ss  "
+
+
+class TestReadFilePdfConfig:
+    """Test the settings that govern how read_file reads a PDF."""
+
+    def test_env_var_constants(self):
+        assert READ_FILE_LOCAL_DEEPDOC == "XAGENT_READ_FILE_LOCAL_DEEPDOC"
+        assert (
+            READ_FILE_PDF_REMOTE_WAIT_SECONDS
+            == "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
+        )
+        assert READ_FILE_PDF_TEXT_MAX_PAGES == "XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES"
+        assert (
+            READ_FILE_PDF_TEXT_TIMEOUT_SECONDS
+            == "XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS"
+        )
+
+    def test_local_deepdoc_defaults_to_enabled(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_LOCAL_DEEPDOC, raising=False)
+        assert get_read_file_local_deepdoc_enabled() is True
+
+    @pytest.mark.parametrize("value", ["1", "true", " TRUE ", "yes", "on"])
+    def test_local_deepdoc_truthy_spellings_enable_it(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_LOCAL_DEEPDOC, value)
+        assert get_read_file_local_deepdoc_enabled() is True
+
+    @pytest.mark.parametrize("value", ["0", "false", "off", "no", "nonsense", ""])
+    def test_local_deepdoc_anything_else_disables_it(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_LOCAL_DEEPDOC, value)
+        assert get_read_file_local_deepdoc_enabled() is False
+
+    def test_remote_wait_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, raising=False)
+        assert get_read_file_pdf_remote_wait_seconds() == 90
+
+    def test_remote_wait_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, "30")
+        assert get_read_file_pdf_remote_wait_seconds() == 30
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_remote_wait_invalid_or_non_positive_falls_back(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_PDF_REMOTE_WAIT_SECONDS, value)
+        assert get_read_file_pdf_remote_wait_seconds() == 90
+
+    def test_text_max_pages_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_TEXT_MAX_PAGES, raising=False)
+        assert get_read_file_pdf_text_max_pages() == 500
+
+    def test_text_max_pages_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_MAX_PAGES, "20")
+        assert get_read_file_pdf_text_max_pages() == 20
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_text_max_pages_invalid_or_non_positive_falls_back(
+        self, monkeypatch, value
+    ):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_MAX_PAGES, value)
+        assert get_read_file_pdf_text_max_pages() == 500
+
+    def test_text_timeout_default(self, monkeypatch):
+        monkeypatch.delenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, raising=False)
+        assert get_read_file_pdf_text_timeout_seconds() == 10
+
+    def test_text_timeout_env_override(self, monkeypatch):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, "3")
+        assert get_read_file_pdf_text_timeout_seconds() == 3
+
+    @pytest.mark.parametrize("value", ["not-a-number", "", "0", "-1"])
+    def test_text_timeout_invalid_or_non_positive_falls_back(self, monkeypatch, value):
+        monkeypatch.setenv(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, value)
+        assert get_read_file_pdf_text_timeout_seconds() == 10
 
 
 class TestGetDefaultSqliteDbPath:

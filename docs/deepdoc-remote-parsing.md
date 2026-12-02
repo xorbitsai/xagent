@@ -104,9 +104,23 @@ without authentication needs neither. A failed token exchange is a remote
 failure like any other — it falls back locally, and it happens before the upload
 so a rejected credential never costs a PDF's worth of bandwidth.
 
-There is deliberately **no fallback toggle**: fallback is always on, which is what
-makes the switch transparent. A malformed URL degrades to local mode with a
-warning rather than failing every parse.
+There is deliberately **no fallback toggle on the ingest path**: fallback is
+always on there, which is what makes the switch transparent. A malformed URL
+degrades to local mode with a warning rather than failing every parse.
+
+`read_file` is the one exception, because it is the one caller that cannot
+afford a local parse. Local DeepDoc runs in the web process's thread pool, so
+one large PDF leaves that process unresponsive for minutes.
+`XAGENT_READ_FILE_LOCAL_DEEPDOC=false` keeps `read_file` on the remote service
+only: it waits `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` seconds (default 90),
+and when the service is unavailable — or not configured — it reads the PDF's
+own text layer instead (at most `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages,
+default 500, within `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds,
+default 10). The text handed to the model says why full recognition was
+unavailable, which pages have no readable text (scanned pages, typically), and
+which pages were not read at all. The default is `true`, so open-source
+behaviour is unchanged, and knowledge base import never uses this setting: it
+keeps falling back locally.
 
 ## 6. Server API contract
 

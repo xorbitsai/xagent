@@ -351,6 +351,7 @@ module = [
   "pypdf.*",
   "unstructured.*",
   "fitz",
+  "pymupdf",
   "pandas",
   "matplotlib",
   "matplotlib.pyplot",

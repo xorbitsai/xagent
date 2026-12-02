@@ -127,7 +127,11 @@ def test_seed_row_matches_registry():
     registry_row = next(
         r for r in get_builtin_public_mcp_app_rows() if r["app_id"] == "magento"
     )
-    assert migration.ROW == registry_row
+    # The migration is a frozen snapshot; connect_card display data comes from
+    # the code-owned registry overlay and needs no migration.
+    launch_config = dict(registry_row["launch_config"])
+    launch_config.pop("connect_card", None)
+    assert migration.ROW == {**registry_row, "launch_config": launch_config}
 
 
 def test_downgrade_removes_magento(tmp_path):

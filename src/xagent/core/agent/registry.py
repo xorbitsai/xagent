@@ -333,9 +333,15 @@ class ExecutionRegistry:
 
         handle.task = None
         handle.updated_at = _utcnow()
-        if task.cancelled():
+        # ``cancel()`` marks the handle before cancelling a live task. The
+        # runtime turns that cancellation into a cooperative interruption so
+        # the pattern can checkpoint, and the run settles with an ordinary
+        # ``interrupted`` result. The explicit cancel intent still wins: the
+        # execution is cancelled once and is never left resumable.
+        if task.cancelled() or handle.status is ExecutionLifecycleStatus.CANCELLED:
+            if handle.status is not ExecutionLifecycleStatus.CANCELLED:
+                handle.last_error = "Execution task was cancelled."
             handle.status = ExecutionLifecycleStatus.CANCELLED
-            handle.last_error = "Execution task was cancelled."
             self._emit_event("execution.cancelled", handle)
             self.unregister(execution_id)
             return

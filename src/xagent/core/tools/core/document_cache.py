@@ -30,6 +30,9 @@ long parse is running. Making that snapshot is cache work, so a snapshot that
 cannot be made -- no temporary directory, a copy that fails, a temporary
 filesystem that cannot be read back -- does not fail the read: it is logged,
 the cache is skipped for this read, and the parser is handed the file itself.
+Removing the snapshot is cache work for the same reason: a removal that fails
+is logged, and the text or the parser's error it would have replaced is what
+the read returns or raises.
 
 The cache is an accelerator, not the source of truth: an entry is written
 atomically next to its final name, so a reader sees either the previous entry
@@ -183,7 +186,8 @@ def cached_extraction(
     runs cannot get its text stored under the hash of the bytes that were
     read. A message from the parser that names the snapshot is rewritten to
     name ``path``. A snapshot that cannot be made skips the cache for this
-    read instead of failing it.
+    read instead of failing it, and a snapshot that cannot be removed does not
+    replace the text this call returns or the error it raises.
 
     Args:
         workspace: The workspace the read runs for; it defines the cache
@@ -279,7 +283,7 @@ def cached_extraction(
             )
             return text
     finally:
-        temp_dir.cleanup()
+        _discard_snapshot(temp_dir)
 
 
 def _prepared_snapshot(
@@ -311,8 +315,27 @@ def _prepared_snapshot(
             type(exc).__name__,
         )
         if temp_dir is not None:
-            temp_dir.cleanup()
+            _discard_snapshot(temp_dir)
         return None
+
+
+def _discard_snapshot(temp_dir: tempfile.TemporaryDirectory) -> None:
+    """Remove a parse snapshot without letting the removal replace the result.
+
+    Removing the snapshot is cache work, like making it: the text this read
+    produced is already in hand, or the parser's exception is already on its
+    way out, and neither may be replaced by a directory that cannot be
+    removed. The failure is logged and the directory is left for the
+    temporary filesystem's own cleanup.
+    """
+    try:
+        temp_dir.cleanup()
+    except OSError as exc:
+        logger.warning(
+            "Could not remove parse snapshot %s (%s)",
+            Path(temp_dir.name).name,
+            type(exc).__name__,
+        )
 
 
 def _content_sha256(path: Path) -> str:

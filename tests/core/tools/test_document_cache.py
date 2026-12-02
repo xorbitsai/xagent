@@ -8,7 +8,9 @@ results.
 
 import hashlib
 import json
+import logging
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -175,6 +177,21 @@ def raising(exc: BaseException):
         raise exc
 
     return fail
+
+
+@pytest.fixture
+def snapshot_removal_failures(monkeypatch):
+    """Make removing a parse snapshot raise after removing what it could."""
+    original_cleanup = tempfile.TemporaryDirectory.cleanup
+    attempts: list[str] = []
+
+    def cleanup(temp_dir):
+        original_cleanup(temp_dir)
+        attempts.append(temp_dir.name)
+        raise OSError("cannot remove the snapshot directory")
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+    return attempts
 
 
 class TestCacheKeyAndScope:
@@ -1281,6 +1298,81 @@ class TestSnapshot:
         assert str(raised.value) == f"Document parsing failed: {path} is unreadable"
         assert str(asked[0]) not in str(raised.value)
         assert not cache_dir_for_workspace(workspace).exists()
+
+
+class TestSnapshotRemoval:
+    """Removing a parse snapshot never replaces the read's result."""
+
+    def test_a_cache_hit_is_returned_when_the_snapshot_cannot_be_removed(
+        self, tmp_path, cache_root, clock, snapshot_removal_failures
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        write_payload(entry, entry_payload(text="cached text", created_at=clock.now))
+        extract = CountingExtract("parsed text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "cached text"
+        )
+
+        assert extract.calls == []
+        assert len(snapshot_removal_failures) == 1
+
+    def test_a_parsed_document_is_returned_when_the_snapshot_cannot_be_removed(
+        self, tmp_path, cache_root, snapshot_removal_failures, caplog
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract("parsed text")
+
+        with caplog.at_level(logging.WARNING):
+            assert (
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+                == "parsed text"
+            )
+
+        assert len(snapshot_removal_failures) == 1
+        assert "Could not remove parse snapshot" in caplog.text
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "parsed text"
+
+    def test_the_fallback_parses_the_file_when_the_snapshot_cannot_be_removed(
+        self, tmp_path, cache_root, snapshot_removal_failures, monkeypatch
+    ):
+        monkeypatch.setattr(
+            document_cache.shutil, "copyfile", raising(OSError("no space left"))
+        )
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract("parsed text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "parsed text"
+        )
+
+        # The snapshot that could not be copied is removed as best it can be,
+        # and the file itself is what gets parsed.
+        assert extract.calls == [str(path)]
+        assert len(snapshot_removal_failures) == 1
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_parser_failure_is_raised_when_the_snapshot_cannot_be_removed(
+        self, tmp_path, cache_root, snapshot_removal_failures
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        failure = ValueError("parser exploded")
+
+        with pytest.raises(ValueError) as raised:
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, raising(failure)
+            )
+
+        assert raised.value is failure
+        assert len(snapshot_removal_failures) == 1
 
 
 class TestUnavailableSnapshot:

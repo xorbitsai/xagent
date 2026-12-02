@@ -637,6 +637,53 @@ class TestCacheExpiry:
         assert not expired.exists()
         assert fresh.exists()
 
+    def test_pruning_keeps_entries_the_longer_lifetime_still_covers(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "60")
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "600")
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        partial = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(partial, entry_payload(complete=False, created_at=clock.now))
+        failure = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(
+            failure,
+            entry_payload(
+                complete=False,
+                text=None,
+                error="Unable to parse document <file>.",
+                created_at=clock.now,
+            ),
+        )
+        for entry in (partial, failure):
+            os.utime(entry, (clock.now - 300,) * 2)
+        path = write_document(workspace, "report.pdf", b"new bytes")
+
+        cached_extraction(
+            workspace,
+            path,
+            READ_FILE_CACHE_VARIANT,
+            CountingExtract("new"),
+        )
+
+        # Five minutes in a complete result has expired, but an incomplete
+        # result and a failure are still valid, so the write keeps them.
+        assert partial.exists()
+        assert failure.exists()
+
+        for entry in (partial, failure):
+            os.utime(entry, (clock.now - 600,) * 2)
+        other = write_document(workspace, "other.pdf", b"other bytes")
+        cached_extraction(
+            workspace, other, READ_FILE_CACHE_VARIANT, CountingExtract("other")
+        )
+
+        # Past the longer of the two lifetimes they go, like any other entry.
+        assert not partial.exists()
+        assert not failure.exists()
+        assert expected_entry(workspace, b"new bytes", READ_FILE_CACHE_VARIANT).exists()
+
     def test_an_expired_partial_entry_stays_until_it_is_read(
         self, tmp_path, cache_root, clock
     ):

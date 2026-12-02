@@ -1,8 +1,9 @@
 """
 Tests for the parsed-document cache behind read_file.
 
-The cache is keyed by file content, scoped per workspace owner and execution
-scope, and stores both complete and partial results.
+The cache is keyed by file content, input format and output variant, scoped
+per workspace owner and execution scope, and stores both complete and partial
+results.
 """
 
 import hashlib
@@ -10,6 +11,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -118,10 +120,19 @@ def expected_scope_dir(
     )
 
 
-def expected_entry(workspace: TaskWorkspace, payload: bytes, variant: str):
-    return cache_dir_for_workspace(workspace) / (
-        f"{hashlib.sha256(payload).hexdigest()}-{variant}.json"
-    )
+def entry_name(
+    payload: bytes,
+    variant: str = READ_FILE_CACHE_VARIANT,
+    suffix: str = ".pdf",
+) -> str:
+    sha256 = hashlib.sha256(payload).hexdigest()
+    return f"{sha256}-{variant}-{suffix.lower().lstrip('.')}.json"
+
+
+def expected_entry(
+    workspace: TaskWorkspace, payload: bytes, variant: str, suffix: str = ".pdf"
+):
+    return cache_dir_for_workspace(workspace) / entry_name(payload, variant, suffix)
 
 
 def entry_payload(
@@ -173,6 +184,60 @@ class TestCacheKeyAndScope:
             "created_at": clock.now,
         }
 
+    def test_the_input_format_is_part_of_the_key(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        markdown = write_document(workspace, "report.md", b"same bytes")
+        table = write_document(workspace, "report.csv", b"same bytes")
+        texts = {".md": "markdown text", ".csv": "csv text"}
+        calls: list[str] = []
+
+        def extract(path: str) -> str:
+            calls.append(path)
+            return texts[Path(path).suffix]
+
+        assert (
+            cached_extraction(workspace, markdown, READ_FILE_CACHE_VARIANT, extract)
+            == "markdown text"
+        )
+        assert (
+            cached_extraction(workspace, table, READ_FILE_CACHE_VARIANT, extract)
+            == "csv text"
+        )
+        assert (
+            cached_extraction(workspace, markdown, READ_FILE_CACHE_VARIANT, extract)
+            == "markdown text"
+        )
+
+        assert len(calls) == 2
+        assert sorted(
+            item.name for item in cache_dir_for_workspace(workspace).glob("*.json")
+        ) == sorted(
+            [
+                entry_name(b"same bytes", READ_FILE_CACHE_VARIANT, ".md"),
+                entry_name(b"same bytes", READ_FILE_CACHE_VARIANT, ".csv"),
+            ]
+        )
+
+    def test_the_suffix_case_does_not_split_the_key(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        upper = write_document(workspace, "report.PDF", b"same bytes")
+        lower = write_document(workspace, "handout.pdf", b"same bytes")
+        extract = CountingExtract("parsed text")
+
+        assert (
+            cached_extraction(workspace, upper, READ_FILE_CACHE_VARIANT, extract)
+            == "parsed text"
+        )
+        assert (
+            cached_extraction(workspace, lower, READ_FILE_CACHE_VARIANT, extract)
+            == "parsed text"
+        )
+
+        assert extract.calls == [str(upper)]
+        assert list(cache_dir_for_workspace(workspace).glob("*.json")) == [
+            expected_entry(workspace, b"same bytes", READ_FILE_CACHE_VARIANT)
+        ]
+
     def test_one_byte_change_misses(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
@@ -198,10 +263,12 @@ class TestCacheKeyAndScope:
         cached_extraction(workspace, path, "read_file-v2", extract)
 
         assert len(extract.calls) == 2
-        sha = hashlib.sha256(b"same bytes").hexdigest()
         assert sorted(
             item.name for item in cache_dir_for_workspace(workspace).glob("*.json")
-        ) == [f"{sha}-read_file-v1.json", f"{sha}-read_file-v2.json"]
+        ) == [
+            entry_name(b"same bytes", "read_file-v1"),
+            entry_name(b"same bytes", "read_file-v2"),
+        ]
 
     def test_different_owners_do_not_share(self, tmp_path, cache_root):
         first_workspace = make_workspace(tmp_path, "first", owner_user_id=101)
@@ -422,7 +489,7 @@ class TestCacheExpiry:
     def test_stale_entry_is_deleted_even_before_parsing(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         entry = cache_dir_for_workspace(workspace) / (
-            f"{'a' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+            f"{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         )
         write_payload(entry, entry_payload(created_at=100.0))
 
@@ -480,13 +547,13 @@ class TestCacheExpiry:
     def test_expired_entries_are_pruned_when_writing(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
         scope_dir = cache_dir_for_workspace(workspace)
-        expired = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        expired = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
-        fresh = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        fresh = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(fresh, entry_payload(created_at=clock.now - 7 * DAY_SECONDS + 1))
         stray = scope_dir / "leftover.tmp"
         stray.write_text("not a cache entry", encoding="utf-8")
-        future_version = scope_dir / f"{'d' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        future_version = scope_dir / f"{'d' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(future_version, {**entry_payload(), "version": 99})
         path = write_document(workspace, "report.pdf", b"new bytes")
 
@@ -522,14 +589,18 @@ class TestCacheExpiry:
     ):
         workspace = make_workspace(tmp_path)
         scope_dir = cache_dir_for_workspace(workspace)
-        abandoned = scope_dir / f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}.json.dead.tmp"
+        abandoned = scope_dir / (
+            f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json.dead.tmp"
+        )
         abandoned.parent.mkdir(parents=True, exist_ok=True)
         abandoned.write_text("whole document text", encoding="utf-8")
         os.utime(
             abandoned,
             (clock.now - document_cache._STALE_TEMP_SECONDS - 1,) * 2,
         )
-        running = scope_dir / f".{'b' * 64}-{READ_FILE_CACHE_VARIANT}.json.live.tmp"
+        running = scope_dir / (
+            f".{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json.live.tmp"
+        )
         running.write_text("half of the text", encoding="utf-8")
         os.utime(running, (clock.now - 60,) * 2)
         unrelated = scope_dir / "leftover.tmp"
@@ -679,7 +750,7 @@ class TestCacheFailures:
         path = write_document(workspace, "report.pdf", b"bytes")
         extract = CountingExtract("text")
         scope_dir = cache_dir_for_workspace(workspace)
-        expired = scope_dir / f"{'f' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        expired = scope_dir / f"{'f' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
         scope_dir.chmod(0o500)
         try:
@@ -837,7 +908,7 @@ class TestDamagedEntries:
         payload = b"%PDF-1.4 bytes"
         (ops.workspace.input_dir / "first.pdf").write_bytes(payload)
         scope_dir = cache_dir_for_workspace(ops.workspace)
-        broken = scope_dir / f"{'e' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        broken = scope_dir / f"{'e' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         broken.parent.mkdir(parents=True, exist_ok=True)
         broken.write_text('{"version": 1, "text": "trunc', encoding="utf-8")
         patch_extract(monkeypatch, lambda path: "parsed text")

@@ -1,12 +1,14 @@
 """
 Content-addressed cache for the document text read_file extracts.
 
-Entries are keyed by the file's bytes rather than its path, so the same
-document read under another name, from another task, or through a line range
-is parsed once. They are isolated per workspace owner (plus the workspace's
-execution-scope segments) and per output variant, and live under the storage
-root instead of a workspace so they never show up in user file lists or
-sandbox mounts.
+Entries are keyed by the file's bytes, the format its lowercased suffix names,
+and the output variant, rather than by its path, so the same document read
+under another name, from another task, or through a line range is parsed once.
+A ``.md`` and a ``.csv`` holding the same bytes are different inputs -- the
+parser dispatches on the suffix -- and get separate entries. Entries are
+isolated per workspace owner (plus the workspace's execution-scope segments)
+and live under the storage root instead of a workspace so they never show up
+in user file lists or sandbox mounts.
 
 The scope drops a trailing per-task segment on purpose. A task that asks for
 its own isolation carries ``("tasks", <task id>)`` at the end of its execution
@@ -154,7 +156,8 @@ def cached_extraction(
             scope. Distinct owners never share entries, and neither do
             distinct scope segments of one owner apart from the trailing
             per-task segment the module docstring describes.
-        path: File to read. Only its content decides the cache key.
+        path: File to read. Its content, its lowercased suffix and ``variant``
+            decide the cache key.
         variant: Output-format discriminator; change it when the text this
             caller produces changes.
         extract: Called with the file path on a cache miss.
@@ -173,8 +176,11 @@ def cached_extraction(
     partial_ttl = get_read_file_document_cache_partial_ttl_seconds()
     source = Path(path)
     sha256 = _content_sha256(source)
+    # Parsing dispatches on the suffix, so the same bytes in two formats are
+    # two different inputs.
+    input_format = source.suffix.lower().lstrip(".")
     cache_dir = cache_dir_for_workspace(workspace)
-    cache_path = cache_dir / f"{sha256}-{variant}.json"
+    cache_path = cache_dir / f"{sha256}-{variant}-{input_format}.json"
 
     now = time.time()
     entry = _fresh_entry(

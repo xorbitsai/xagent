@@ -157,19 +157,79 @@ def _deepdoc_remote_delay_seconds(attempt: int, retry_after: float | None) -> in
     return min(get_kb_deepdoc_retry_max_delay_seconds(), delay)
 
 
-def _defer_deepdoc_remote_unavailable(
-    db: Session, job: BackgroundJob, result: IngestionResult
-) -> BackgroundJobDeferred | None:
-    """Return the deferral that holds this job for a service that may come back.
+def _deepdoc_remote_wait_number(
+    job: BackgroundJob, result: IngestionResult
+) -> int | None:
+    """Return the retry this run would be, or None when it must report instead.
 
     None means the service will refuse the same document again or this job has
-    spent its deferrals, in which case the caller reports the failure instead.
+    spent its waits, in which case the caller reports the failure.
     """
-    attempt = _deepdoc_remote_attempt(job) + 1
-    max_attempts = get_kb_deepdoc_retry_max_attempts()
-    if not result.retryable or attempt > max_attempts:
+    if not result.retryable:
         return None
+    attempt = _deepdoc_remote_attempt(job) + 1
+    if attempt > get_kb_deepdoc_retry_max_attempts():
+        return None
+    return attempt
 
+
+def _withdraw_staged_document_for_deferral(
+    db: Session, payload: dict[str, Any], result: IngestionResult
+) -> bool:
+    """Undo the document this run registered, before the job waits.
+
+    The row must not outlive the run that made it: the next upload of the same
+    path gets the same deterministic document id back and would inherit this
+    job's empty row instead of registering its own, and a wait that ends in the
+    collection-migration give-up deletes only the staged file, which would
+    leave a failed document whose source was never published. Only a document
+    this run created is withdrawn -- the rule the terminal rollback follows --
+    while the staged file, the target reservation and the wait count belong to
+    the next run and stay.
+
+    Returns whether the job may wait: False when the row could not be withdrawn
+    (the caller reports the failure rather than waiting on state it could not
+    clean up) or when a newer upload took the target meanwhile.
+    """
+    from ..api.kb import _ingested_document_identity, _rollback_ingested_document
+
+    register_created, _doc_id = _ingested_document_identity(result)
+    if not register_created:
+        return True
+    try:
+        _rollback_ingested_document(
+            collection_name=str(payload["collection"]),
+            result=result,
+            user_id=int(payload["user_id"]),
+            is_admin=bool(payload.get("is_admin", False)),
+            label="recognition wait",
+        )
+        # A collection this upload created is empty again, so its metadata goes
+        # under the same rule the terminal rollback uses: new and empty only.
+        return _cleanup_failed_staged_job_collection_metadata_if_current(
+            db,
+            payload,
+            context="background staged document recognition wait",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not withdraw the document of the KB ingest job for "
+            "%s/user_%s before waiting for recognition: %s",
+            payload.get("collection"),
+            payload.get("user_id"),
+            exc,
+        )
+        return False
+
+
+def _defer_deepdoc_remote_unavailable(
+    db: Session,
+    job: BackgroundJob,
+    result: IngestionResult,
+    *,
+    attempt: int,
+) -> BackgroundJobDeferred:
+    """Return the deferral that holds this job for a service that may come back."""
     payload = dict(job.payload or {})
     payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt
     setattr(job, "payload", payload)
@@ -182,7 +242,8 @@ def _defer_deepdoc_remote_unavailable(
     return BackgroundJobDeferred(
         "Document recognition is busy or unavailable "
         f"({deepdoc_remote_unavailable_reason(result)}); "
-        f"retrying in {delay} s (retry {attempt} of {max_attempts}).",
+        f"retrying in {delay} s (retry {attempt} of "
+        f"{get_kb_deepdoc_retry_max_attempts()}).",
         delay_seconds=delay,
     )
 
@@ -200,35 +261,6 @@ def _deepdoc_remote_failure_message(result: IngestionResult) -> str:
     return (
         "Document recognition was still unavailable after "
         f"{get_kb_deepdoc_retry_max_attempts()} retries: {reason}"
-    )
-
-
-def _rollback_result_with_first_run_creation(
-    payload: dict[str, Any], job: BackgroundJob, result: IngestionResult
-) -> IngestionResult:
-    """Return the result the rollback should read for the document it undoes.
-
-    ``register_document`` creates the document row on the first run; every run
-    after a wait finds it and reports ``created=False``. Rolling a terminal
-    failure back with that last result keeps a document this upload added and
-    the collection it made look occupied, so once the job has waited the
-    creation fact comes from the submit-time ``document_existed_before`` stamp —
-    the same fact ``_rollback_raised_staged_document_ingestion`` rolls back with.
-    """
-    if _deepdoc_remote_attempt(job) <= 0:
-        return result
-    created = not bool(payload.get("document_existed_before", True))
-    return result.model_copy(
-        update={
-            "completed_steps": [
-                step.model_copy(
-                    update={"metadata": {**step.metadata, "created": created}}
-                )
-                if step.name == "register_document"
-                else step
-                for step in result.completed_steps
-            ]
-        }
     )
 
 
@@ -495,16 +527,24 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             return _superseded_staged_document_result(payload)
         if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
             # Ahead of the rollback: recognition being down says nothing about
-            # this document, so the upload keeps its staged file, its reference
-            # placeholder and its collection while the job waits to try again.
-            deferred = _defer_deepdoc_remote_unavailable(db, job, result)
-            if deferred is not None:
-                raise deferred
-            result_payload["message"] = _deepdoc_remote_failure_message(result)
+            # this document, so the upload keeps its staged file and its target
+            # reservation while the job waits to try again. The document row
+            # does not wait, so a newer upload of the same path cannot inherit
+            # it; the run that finally fails rolls back its own row.
+            attempt = _deepdoc_remote_wait_number(job, result)
+            if attempt is None:
+                result_payload["message"] = _deepdoc_remote_failure_message(result)
+            elif _withdraw_staged_document_for_deferral(db, payload, result):
+                raise _defer_deepdoc_remote_unavailable(
+                    db,
+                    job,
+                    result,
+                    attempt=attempt,
+                )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
-            _rollback_result_with_first_run_creation(payload, job, result),
+            result,
             api_result=api_result,
         )
         if rollback_api_result is False:
@@ -547,7 +587,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
-            _rollback_result_with_first_run_creation(payload, job, result),
+            result,
             api_result=api_result,
         )
         if rollback_api_result is False:

@@ -2753,11 +2753,12 @@ def _staged_document_job(
     collection_existed_before: bool = True,
     document_existed_before: bool | None = None,
     generation_id: str | None = None,
+    staged_dir: str = "stage",
 ):
     """Create a KB ingest job over a staged file, with a user to own it."""
     if user is None:
         user = _create_user(db, username=username)
-    staged_file = tmp_path / user.username / "stage" / filename
+    staged_file = tmp_path / user.username / staged_dir / filename
     target_file = tmp_path / user.username / "canonical" / filename
     staged_file.parent.mkdir(parents=True)
     staged_file.write_bytes(contents)
@@ -3016,12 +3017,16 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
 def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
     tmp_path, monkeypatch
 ):
-    """The terminal rollback undoes the document the first run registered.
+    """The terminal rollback undoes the document the failing run registered.
 
-    Every run after a wait reports ``created=False`` for the row the first run
-    made, so the real rollback needs that first run's creation fact to remove
-    the document and the brand-new collection it made look occupied.
+    Every run registers the document itself -- the run before it gave the row
+    back before waiting -- so the last run's result is the creation fact the
+    rollback needs, and the brand-new collection it made look occupied goes
+    with it.
     """
+    from xagent.core.tools.core.RAG_tools.utils.string_utils import (
+        generate_deterministic_doc_id,
+    )
     from xagent.web.jobs.exceptions import (
         BackgroundJobDeferred,
         BackgroundJobHandlerError,
@@ -3050,12 +3055,13 @@ def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
         with pytest.raises(BackgroundJobDeferred) as first:
             handle_kb_ingest_document(db, job)
         assert "(retry 1 of 2)" in str(first.value)
-        # The first run registered the document; the wait keeps it.
-        registered = _listed_document_ids("exhausted_kb", int(user.id))
-        assert len(registered) == 1
+        # The run gave its document back before the wait: the next run
+        # registers it again instead of finding it.
+        assert _listed_document_ids("exhausted_kb", int(user.id)) == []
         with pytest.raises(BackgroundJobDeferred) as second:
             handle_kb_ingest_document(db, job)
         assert "(retry 2 of 2)" in str(second.value)
+        assert _listed_document_ids("exhausted_kb", int(user.id)) == []
 
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
@@ -3066,9 +3072,11 @@ def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
             f"{RECOGNITION_REASON}"
         )
         assert raised.value.result["error_code"] == "deepdoc_remote_unavailable"
-        # The rollback removed the document the first run registered, so the
+        # The rollback removed the document the last run registered, so the
         # new collection is empty and its metadata -- the name -- is reusable.
-        assert raised.value.result["doc_id"] == registered[0]
+        assert raised.value.result["doc_id"] == generate_deterministic_doc_id(
+            "exhausted_kb", "99999999-9999-4999-8999-999999999999"
+        )
         assert _listed_document_ids("exhausted_kb", int(user.id)) == []
         assert _collection_metadata("exhausted_kb") is None
         assert "exhausted_kb" not in _listed_collection_names(int(user.id))
@@ -3083,11 +3091,11 @@ def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
 def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait(
     tmp_path, monkeypatch
 ):
-    """A publish failure rolls back the document the first run registered.
+    """A publish failure rolls back the document its own run registered.
 
-    The run that parses and fails to publish reports ``created=False`` because
-    the first run registered the row, so the rollback has to read that fact
-    from the submit-time stamp instead.
+    The run that parses and fails to publish registered the row itself, because
+    the run before it gave one back before waiting, so the rollback removes it
+    along with the new collection it made look occupied.
     """
     from xagent.web.jobs.exceptions import (
         BackgroundJobDeferred,
@@ -3119,7 +3127,8 @@ def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait
         )
         with pytest.raises(BackgroundJobDeferred):
             handle_kb_ingest_document(db, job)
-        assert len(_listed_document_ids("publish_failed_kb", int(user.id))) == 1
+        assert _listed_document_ids("publish_failed_kb", int(user.id)) == []
+        assert _collection_metadata("publish_failed_kb") is None
 
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
@@ -3252,6 +3261,12 @@ def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_docum
         )
         with pytest.raises(BackgroundJobDeferred):
             handle_kb_ingest_document(db, job)
+        # The wait gives back only the document this upload added; the
+        # collection and the document its earlier successful ingest left stay.
+        assert _listed_document_ids("existing_kb", int(user.id)) == [
+            seed_result["doc_id"]
+        ]
+        assert _collection_metadata("existing_kb") is not None
         with pytest.raises(BackgroundJobHandlerError):
             handle_kb_ingest_document(db, job)
 
@@ -3318,6 +3333,15 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypa
         )
         with pytest.raises(BackgroundJobDeferred):
             handle_kb_ingest_document(db, job)
+        # This run found the document instead of registering it, so the wait
+        # leaves it alone: it is the original, with its content.
+        waiting = list_documents(
+            collection="reimport_kb", user_id=int(user.id), is_admin=False
+        )
+        assert [document.doc_id for document in waiting.documents] == [
+            seed_result["doc_id"]
+        ]
+        assert waiting.documents[0].chunk_count == seed_result["chunk_count"]
         with pytest.raises(BackgroundJobHandlerError):
             handle_kb_ingest_document(db, job)
 
@@ -3464,85 +3488,461 @@ def test_kb_document_job_drops_a_deferral_when_a_newer_upload_arrives(
         db.close()
 
 
-def test_kb_document_job_keeps_a_new_collections_metadata_while_deferred(
-    tmp_path, monkeypatch
-):
-    """The real pipeline: a deferred import leaves its new collection in place.
+def _existence_stamps_at_submit(collection: str, file_id: str) -> tuple[bool, bool]:
+    """Return the two existence flags the submit path stamps into a payload.
 
-    Rolling the run back or deleting the collection here would cost the user the
-    name this job is about to fill, so the deferral leaves both alone.
+    They are read when the upload is submitted, so they see whatever the jobs
+    that ran before left behind.
     """
     import asyncio
 
-    from xagent.core.model.model import EmbeddingModelConfig
-    from xagent.core.storage.manager import initialize_storage_manager
-    from xagent.core.tools.core.RAG_tools.core.exceptions import DocumentValidationError
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
-    from xagent.core.tools.core.RAG_tools.storage.factory import get_metadata_store
-    from xagent.providers.pdf_parser import deepdoc_remote
+    from xagent.web.api.kb import (
+        _document_existed_before_ingest_for_file_id,
+        get_collection_sync,
+    )
+
+    try:
+        get_collection_sync(collection)
+        collection_existed_before = True
+    except ValueError:
+        collection_existed_before = False
+    document_existed_before = asyncio.run(
+        _document_existed_before_ingest_for_file_id(collection, file_id)
+    )
+    return collection_existed_before, document_existed_before
+
+
+def test_kb_document_job_withdraws_what_it_created_before_it_waits(
+    tmp_path, monkeypatch
+):
+    """The real pipeline: the wait keeps the upload, not a half-built document.
+
+    A document registered by the failed run would be inherited by the next
+    upload of the same path, which finds the row by its deterministic document
+    id, and would outlive a wait that later gives up on a collection migration.
+    The staged file, the target reservation and the wait count are the next
+    run's, so those stay; the next run rebuilds the collection, registers the
+    document again and publishes it.
+    """
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
         handle_kb_ingest_document,
     )
-
-    monkeypatch.setenv(CELERY_ENABLED, "false")
-    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
-    monkeypatch.setenv("LANCEDB_DIR", str((tmp_path / "lancedb").resolve()))
-    storage_root = tmp_path / "storage"
-    uploads_dir = storage_root / "uploads"
-    uploads_dir.mkdir(parents=True)
-    initialize_storage_manager(str(storage_root), str(uploads_dir))
-
-    stub_config = EmbeddingModelConfig(
-        id="embedding-default", model_name="stub", model_provider="stub", dimension=2
-    )
-    monkeypatch.setattr(
-        document_ingestion,
-        "_resolve_embedding_adapter",
-        lambda _cfg: (stub_config, _StubEmbeddingAdapter()),
-    )
-    monkeypatch.setattr(
-        "xagent.core.tools.core.RAG_tools.management.collection_manager.resolve_embedding_adapter",
-        lambda *args, **kwargs: (stub_config, _StubEmbeddingAdapter()),
+    from xagent.web.services.kb_ingest_targets import (
+        admit_kb_ingest_target,
+        is_latest_kb_ingest_generation,
     )
 
-    def failing_parse_document(**_kwargs):
-        """Fail the way the real chain does when recognition is unavailable."""
-        try:
-            try:
-                raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                    deepdoc_remote.REASON_BUSY
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Document parsing failed with deepdoc: {exc}"
-                ) from exc
-        except RuntimeError as wrapped:
-            raise DocumentValidationError(f"Parsing failed: {wrapped}") from wrapped
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    generation_id = "66666666-6666-4666-8666-666666666666"
+    contents = b"deferred content"
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON), None])
 
-    monkeypatch.setattr(document_ingestion, "parse_document", failing_parse_document)
-
-    SessionLocal = _init_test_db(tmp_path / "kb-recognition-new-collection.db")
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdraw.db")
     db = SessionLocal()
     try:
-        _, job, staged_file, target_file = _staged_document_job(
+        user, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
-            username="kb-recognition-new-collection",
+            username="kb-recognition-withdraw",
             collection="deferred_meta_kb",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=contents,
             collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=generation_id,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="deferred_meta_kb",
+            target_path=str(target_file),
+            file_id="99999999-9999-4999-8999-999999999999",
+            generation_id=generation_id,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
         )
 
         with pytest.raises(BackgroundJobDeferred) as raised:
             handle_kb_ingest_document(db, job)
 
-        assert f"({deepdoc_remote.REASON_BUSY})" in str(raised.value)
-        # The collection row this job created is still there for it to fill.
-        assert asyncio.run(get_metadata_store().get_collection("deferred_meta_kb"))
-        assert staged_file.exists()
+        assert f"({RECOGNITION_REASON})" in str(raised.value)
+        # Nothing this run registered survives the wait...
+        assert _listed_document_ids("deferred_meta_kb", int(user.id)) == []
+        assert _collection_metadata("deferred_meta_kb") is None
+        assert "deferred_meta_kb" not in _listed_collection_names(int(user.id))
+        # ...while everything the next run needs does.
+        assert staged_file.read_bytes() == contents
         assert not target_file.exists()
         db.refresh(job)
         assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection="deferred_meta_kb",
+            target_path=str(target_file),
+            generation_id=generation_id,
+        )
+
+        result = handle_kb_ingest_document(db, job)
+
+        assert result["status"] == "success"
+        assert result["chunk_count"] > 0
+        assert _listed_document_ids("deferred_meta_kb", int(user.id)) == [
+            result["doc_id"]
+        ]
+        assert _collection_metadata("deferred_meta_kb") is not None
+        assert target_file.read_bytes() == contents
+        assert not staged_file.exists()
+    finally:
+        db.close()
+
+
+def test_kb_document_job_fails_instead_of_waiting_when_it_cannot_withdraw(
+    tmp_path, monkeypatch
+):
+    """A document that cannot be given back ends the run instead of waiting.
+
+    Waiting would leave the row behind for the next upload of the same path to
+    inherit, so the run reports the failure and the ordinary terminal rollback
+    cleans the upload up -- and says what the rollback could not undo.
+    """
+    from xagent.web.jobs.exceptions import BackgroundJobHandlerError
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        handle_kb_ingest_document,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+
+    def refuse_to_delete(*_args, **_kwargs):
+        raise RuntimeError("vector store is unreachable")
+
+    monkeypatch.setattr("xagent.web.api.kb.delete_document", refuse_to_delete)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdraw-failed.db")
+    db = SessionLocal()
+    try:
+        _user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-withdraw-failed",
+            collection="withdraw_failed_kb",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"withdrawn content",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert "Failed to fully roll back cloud ingest" in str(raised.value)
+        assert "Original ingestion error: Document recognition is unavailable" in str(
+            raised.value
+        )
+        # The wait was not taken: the job reports instead of holding a row it
+        # could not give back.
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+        assert not staged_file.exists()
+        assert not target_file.exists()
+    finally:
+        db.close()
+
+
+def test_kb_document_job_ends_when_a_newer_upload_takes_the_target_while_it_parses(
+    tmp_path, monkeypatch
+):
+    """A run that lost the target does not wait and does not undo the newer one.
+
+    The newer upload arrived while this run parsed, so no commit gate saw it.
+    The run gives back the document it registered, leaves the collection it
+    shares for the newer upload to fill, and reports instead of waiting.
+    """
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        handle_kb_ingest_document,
+    )
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    first_generation = "12121212-1212-4121-8121-121212121212"
+    second_generation = "13131313-1313-4131-8131-131313131313"
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+    failing_parse = document_ingestion.parse_document
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-overtaken.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-overtaken",
+            collection="overtaken_kb",
+            file_id="14141414-1414-4141-8141-141414141414",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"overtaken content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=first_generation,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="overtaken_kb",
+            target_path=str(target_file),
+            file_id="14141414-1414-4141-8141-141414141414",
+            generation_id=first_generation,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
+        )
+        _, newer_job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="overtaken_kb",
+            file_id="14141414-1414-4141-8141-141414141414",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"newer content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=second_generation,
+            staged_dir="stage-newer",
+        )
+
+        def parse_document_with_a_newer_upload(*args, **kwargs):
+            admit_kb_ingest_target(
+                db,
+                user_id=int(user.id),
+                collection="overtaken_kb",
+                target_path=str(target_file),
+                file_id="14141414-1414-4141-8141-141414141414",
+                generation_id=second_generation,
+                job_id=str(newer_job.id),
+                file_sha256="1" * 64,
+            )
+            return failing_parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            document_ingestion, "parse_document", parse_document_with_a_newer_upload
+        )
+
+        result = handle_kb_ingest_document(db, job)
+
+        assert result["status"] == "superseded"
+        # The row this run registered is gone, and no wait was queued.
+        assert _listed_document_ids("overtaken_kb", int(user.id)) == []
+        # The collection is the newer upload's to fill, so this run leaves it.
+        assert _collection_metadata("overtaken_kb") is not None
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+        assert not staged_file.exists()
+        assert not target_file.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "replacement_fails",
+    [
+        pytest.param(False, id="replacement-publishes"),
+        pytest.param(True, id="replacement-fails"),
+    ],
+)
+def test_kb_document_job_hands_no_document_to_the_upload_that_replaces_it(
+    tmp_path, monkeypatch, replacement_fails: bool
+):
+    """A newer upload of the same path creates its own document, not the old one.
+
+    The waiting job gave its document back, so the submit-time check finds none
+    and the replacement registers its own row. Its rollback may then delete that
+    row along with a collection it created; a replacement that publishes keeps
+    both. Reading the row the waiting job left would keep the placeholder and
+    leave a document whose source file was never published.
+    """
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    file_id = "77777777-7777-4777-8777-777777777777"
+    first_generation = "88888888-8888-4888-8888-888888888888"
+    second_generation = "99999999-9999-4999-8999-999999999999"
+    replacement_verdict = (False, TOO_MANY_PAGES_REASON) if replacement_fails else None
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON), replacement_verdict])
+
+    SessionLocal = _init_test_db(
+        tmp_path / f"kb-recognition-replaced-{replacement_fails}.db"
+    )
+    db = SessionLocal()
+    try:
+        user, first_job, first_staged, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username=f"kb-recognition-replaced-{replacement_fails}",
+            collection="replaced_kb",
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"first content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=first_generation,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="replaced_kb",
+            target_path=str(target_file),
+            file_id=file_id,
+            generation_id=first_generation,
+            job_id=str(first_job.id),
+            file_sha256="0" * 64,
+        )
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, first_job)
+
+        # The user uploads new content to the same path while the job waits.
+        collection_existed_before, document_existed_before = (
+            _existence_stamps_at_submit("replaced_kb", file_id)
+        )
+        _, replacement_job, replacement_staged, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="replaced_kb",
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"second content",
+            collection_existed_before=collection_existed_before,
+            document_existed_before=document_existed_before,
+            generation_id=second_generation,
+            staged_dir="stage-replacement",
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="replaced_kb",
+            target_path=str(target_file),
+            file_id=file_id,
+            generation_id=second_generation,
+            job_id=str(replacement_job.id),
+            file_sha256="1" * 64,
+        )
+
+        superseded = handle_kb_ingest_document(db, first_job)
+
+        assert superseded["status"] == "superseded"
+        assert not first_staged.exists()
+
+        if replacement_fails:
+            with pytest.raises(BackgroundJobHandlerError) as raised:
+                handle_kb_ingest_document(db, replacement_job)
+
+            assert raised.value.retryable is False
+            # The replacement rolled its own document back, so the collection
+            # it created is empty and gone with it.
+            assert _listed_document_ids("replaced_kb", int(user.id)) == []
+            assert _collection_metadata("replaced_kb") is None
+            assert "replaced_kb" not in _listed_collection_names(int(user.id))
+            assert not replacement_staged.exists()
+            assert not target_file.exists()
+        else:
+            replacement = handle_kb_ingest_document(db, replacement_job)
+
+            assert replacement["status"] == "success"
+            assert _listed_document_ids("replaced_kb", int(user.id)) == [
+                replacement["doc_id"]
+            ]
+            assert _collection_metadata("replaced_kb") is not None
+            assert target_file.read_bytes() == b"second content"
+            assert not replacement_staged.exists()
+            # A further upload of the path now finds both, and keeps them.
+            assert _existence_stamps_at_submit("replaced_kb", file_id) == (True, True)
+        # The stamp behind both outcomes: the waiting job left no document for
+        # the replacement to inherit.
+        assert document_existed_before is False
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_nothing_when_the_migration_wait_runs_out(
+    tmp_path, monkeypatch
+):
+    """A deferred import that gives up on a frozen collection leaves no document.
+
+    The give-up branch deletes the staged file and reports without rolling the
+    run back, so a document registered before the wait would survive as a row
+    whose source was never published -- and a brand-new collection's metadata
+    with it.
+    """
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import (
+        _MIGRATION_DEFERRED_AT_KEY,
+        _MIGRATION_GIVE_UP_MESSAGE,
+        handle_kb_ingest_document,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-then-migration.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-then-migration",
+            collection="frozen_kb",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"frozen content",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        assert _listed_document_ids("frozen_kb", int(user.id)) == []
+        assert _collection_metadata("frozen_kb") is None
+
+        # The upgrade starts while the job waits, outlasting its wait budget.
+        _freeze_collection(monkeypatch)
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        payload = dict(job.payload or {})
+        payload[_MIGRATION_DEFERRED_AT_KEY] = (
+            datetime.now(timezone.utc) - timedelta(minutes=11)
+        ).isoformat()
+        setattr(job, "payload", payload)
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert str(raised.value) == _MIGRATION_GIVE_UP_MESSAGE
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        assert _listed_document_ids("frozen_kb", int(user.id)) == []
+        assert _collection_metadata("frozen_kb") is None
+        assert "frozen_kb" not in _listed_collection_names(int(user.id))
     finally:
         db.close()

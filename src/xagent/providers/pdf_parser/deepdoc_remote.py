@@ -3,7 +3,10 @@
 Set ``XAGENT_DEEPDOC_XINFERENCE_URL`` to route PDF parsing to a GPU host
 instead of running local ONNX inference. Any failure raises
 :class:`DeepDocRemoteError`, which the caller treats as "fall back to local
-parsing" -- fallback is always on, which is what makes the switch transparent.
+parsing" -- fallback is on by default, and a caller that disabled it (see
+:func:`xagent.config.get_read_file_local_deepdoc_enabled`) turns the failure
+into :class:`DeepDocRemoteUnavailableError` instead. Each error carries a short
+``reason`` for the model, alongside the detail that stays in the log.
 
 This module deliberately depends on nothing but ``httpx`` and
 ``xagent.config``. In particular it must not import ``deepdoc.py``: the
@@ -124,6 +127,28 @@ _POOL_TIMEOUT_SECONDS = 10.0
 # short budget instead of the whole-document read timeout.
 _TOKEN_TIMEOUT_SECONDS = 30.0
 
+# Model-facing reasons. A caller with no local parser to fall back on has to
+# tell the model *why* recognition is unavailable, and the HTTP detail it would
+# otherwise pass on is not something a model can act on.
+REASON_BUSY = "the document recognition service is busy"
+REASON_TOO_MANY_PAGES = (
+    "the document has more pages than the recognition service accepts in one request"
+)
+REASON_TIMEOUT = "the document recognition service did not respond in time"
+REASON_UNREACHABLE = "the document recognition service is unreachable"
+REASON_UNUSABLE = "the document recognition service returned an unusable response"
+# There is nothing to call at all: no remote URL is configured, and local
+# parsing was disabled by the caller.
+REASON_NOT_CONFIGURED = "document recognition is not configured"
+
+# The gateway's own code for "too many pages for one request". The 400 that
+# carries it deserves a reason of its own rather than the generic rejection.
+TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
+
+# How much of the gateway's error message reaches the log line and the
+# exception: enough to identify the failure, not a whole HTML error page.
+ERROR_MESSAGE_MAX_CHARS = 300
+
 ProgressCallback = Callable[[float, str], None]
 SaveImage = Callable[[bytes], str]
 
@@ -134,7 +159,37 @@ class DeepDocRemoteError(Exception):
     Every failure mode -- unreachable host, timeout, 4xx/5xx, unparsable or
     malformed body, undecodable image, failed image write -- is reported as
     this single type so callers need only one ``except`` clause.
+
+    ``reason`` is the one-line description meant for the model. The exception
+    message keeps the detail that is useful in a log, which is not.
     """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self._reason = reason
+
+    @property
+    def reason(self) -> str:
+        """Return the model-facing reason, e.g. ``the ... service is busy``."""
+        return self._reason
+
+
+class DeepDocRemoteUnavailableError(Exception):
+    """Recognition is unavailable and the caller disabled the local fallback.
+
+    Raised by :class:`~xagent.providers.pdf_parser.deepdoc.DeepDocParser`
+    instead of parsing locally, so the caller can read the PDF's own text layer
+    and tell the model why it had to.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self._reason = reason
+
+    @property
+    def reason(self) -> str:
+        """Return the model-facing reason the client reported."""
+        return self._reason
 
 
 def is_remote_configured() -> bool:
@@ -229,12 +284,68 @@ def _build_headers(
     return {}
 
 
+def _short_text(value: Any) -> Optional[str]:
+    """Render one field of a gateway error body as text, capped at the log budget."""
+    if value is None:
+        return None
+    return str(value)[:ERROR_MESSAGE_MAX_CHARS]
+
+
+def _error_details(response: httpx.Response) -> tuple[Optional[str], Optional[str]]:
+    """Return the gateway's ``(code, message)`` from a failed response body.
+
+    A managed gateway reports ``{"error": {"message", "type", "param",
+    "code"}}``, while some OCR validation failures answer with a bare
+    ``{"detail": ...}``. Anything else -- a non-JSON body, a top-level list, an
+    HTML error page -- carries nothing worth quoting, which is why both come
+    back None rather than the status being lost with them.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return _short_text(error.get("code")), _short_text(error.get("message"))
+    return None, _short_text(payload.get("detail"))
+
+
+def _reason_for_status(status: int, code: Optional[str]) -> str:
+    """Return the model-facing reason for a non-2xx parse response."""
+    if status == httpx.codes.TOO_MANY_REQUESTS:
+        return REASON_BUSY
+    if status == httpx.codes.BAD_REQUEST and code == TOO_MANY_PAGES_CODE:
+        return REASON_TOO_MANY_PAGES
+    if status >= 500:
+        return f"the document recognition service failed (HTTP {status})"
+    return f"the document recognition service rejected the document (HTTP {status})"
+
+
+def _report_http_error(response: httpx.Response) -> tuple[str, str]:
+    """Log why the service refused the request; return ``(reason, detail)``.
+
+    Raises nothing: the caller turns this into a :class:`DeepDocRemoteError`
+    so the whole client keeps one failure type.
+    """
+    code, message = _error_details(response)
+    detail = f"HTTP {response.status_code}"
+    if code is not None:
+        detail += f", code {code}"
+    if message is not None:
+        detail += f": {message}"
+    logger.warning("Remote DeepDoc request failed: %s", detail)
+    return _reason_for_status(response.status_code, code), detail
+
+
 def _post_pdf(
     file_path: str | BytesIO,
     *,
     ext: str,
     zoomin: int,
     transport: Optional[httpx.BaseTransport],
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     """Upload the PDF for ``task="parse"`` and return the decoded JSON body.
 
@@ -245,6 +356,8 @@ def _post_pdf(
         zoomin: PDF render scale forwarded to the server.
         transport: Optional transport override. This is the seam tests use to
             install an ``httpx.MockTransport`` instead of reaching the network.
+        timeout_seconds: Read and write budget for this one request. None keeps
+            the configured ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``.
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.
@@ -274,7 +387,8 @@ def _post_pdf(
             f"got {zoomin!r}"
         )
 
-    timeout_seconds = float(get_deepdoc_xinference_timeout_seconds())
+    if timeout_seconds is None:
+        timeout_seconds = float(get_deepdoc_xinference_timeout_seconds())
     timeout = httpx.Timeout(
         connect=_CONNECT_TIMEOUT_SECONDS,
         read=timeout_seconds,
@@ -464,6 +578,7 @@ def parse_document_remote(
     save_image: SaveImage,
     callback: Optional[ProgressCallback] = None,
     zoomin: int = 3,
+    timeout_seconds: Optional[float] = None,
     _transport: Optional[httpx.BaseTransport] = None,
 ) -> list[dict[str, Any]]:
     """Parse a PDF on the remote DeepDoc server in a single ``task=parse`` call.
@@ -479,41 +594,70 @@ def parse_document_remote(
             local DeepDoc emits, so the existing progress adapter strips the
             timing suffix and dedupes statuses without any change.
         zoomin: PDF render scale forwarded to the server.
+        timeout_seconds: Read and write budget for this request. None keeps
+            ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``; a caller that cannot
+            wait that long (a reader-facing request, rather than an ingest)
+            passes its own.
         _transport: Test-only transport override.
 
     Returns:
         The parsed elements, each with an ``image`` path string or ``None``.
 
     Raises:
-        DeepDocRemoteError: On any failure. Callers fall back to local parsing.
+        DeepDocRemoteError: On any failure. Callers fall back to local parsing,
+            or report ``reason`` when they have no local fallback.
     """
     started = time.monotonic()
     _report(callback, 0.05, "Uploading document to remote DeepDoc server")
 
     try:
-        payload = _post_pdf(file_path, ext=ext, zoomin=zoomin, transport=_transport)
+        payload = _post_pdf(
+            file_path,
+            ext=ext,
+            zoomin=zoomin,
+            transport=_transport,
+            timeout_seconds=timeout_seconds,
+        )
         elements = _normalize_elements(payload, save_image)
+    except httpx.HTTPStatusError as exc:
+        reason, detail = _report_http_error(exc.response)
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc request failed: {detail}", reason=reason
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc request failed: {exc}", reason=REASON_TIMEOUT
+        ) from exc
     except httpx.HTTPError as exc:
-        raise DeepDocRemoteError(f"Remote DeepDoc request failed: {exc}") from exc
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc request failed: {exc}", reason=REASON_UNREACHABLE
+        ) from exc
     except json.JSONDecodeError as exc:
         raise DeepDocRemoteError(
-            f"Remote DeepDoc returned a non-JSON response: {exc}"
+            f"Remote DeepDoc returned a non-JSON response: {exc}",
+            reason=REASON_UNUSABLE,
         ) from exc
     except binascii.Error as exc:
         raise DeepDocRemoteError(
-            f"Remote DeepDoc returned an undecodable image: {exc}"
+            f"Remote DeepDoc returned an undecodable image: {exc}",
+            reason=REASON_UNUSABLE,
         ) from exc
     except ValueError as exc:
         raise DeepDocRemoteError(
-            f"Remote DeepDoc returned an unusable response: {exc}"
+            f"Remote DeepDoc returned an unusable response: {exc}",
+            reason=REASON_UNUSABLE,
         ) from exc
     except OSError as exc:
         # Covers both an unreadable source file and a failed image write.
-        raise DeepDocRemoteError(f"Remote DeepDoc parse failed: {exc}") from exc
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
+        ) from exc
     except Exception as exc:
         # save_image is caller-supplied, so it may fail in ways this module
         # cannot enumerate. Fallback must still be the outcome.
-        raise DeepDocRemoteError(f"Remote DeepDoc parse failed: {exc}") from exc
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
+        ) from exc
 
     elapsed = time.monotonic() - started
     _report(callback, 1.0, f"Remote DeepDoc parse finished ({elapsed:.2f}s)")

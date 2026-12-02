@@ -21,6 +21,7 @@ the whole task configuration travels as one JSON ``kwargs`` form field, and
 import base64
 import binascii
 import json
+import logging
 import re
 from io import BytesIO
 from pathlib import Path
@@ -30,9 +31,15 @@ import httpx
 import pytest
 
 from xagent.providers.pdf_parser.deepdoc_remote import (
+    ERROR_MESSAGE_MAX_CHARS,
     IMAGE_SCOPE,
     MAX_ZOOMIN,
     PARSE_ENDPOINT,
+    REASON_BUSY,
+    REASON_TIMEOUT,
+    REASON_TOO_MANY_PAGES,
+    REASON_UNREACHABLE,
+    REASON_UNUSABLE,
     TOKEN_ENDPOINT,
     DeepDocRemoteError,
     _build_headers,
@@ -1434,3 +1441,264 @@ class TestEnvelopeCodeCheckedFirst:
                 save_image=RecordingSaveImage(),
                 _transport=json_transport({"code": "ERR_QUOTA", "data": None}),
             )
+
+
+class TestFailureReasons:
+    """Every failure carries a one-line reason a model can act on.
+
+    A caller with no local fallback has nothing but this reason to tell the
+    model, and "Client error '400 Bad Request'" tells it nothing about whether
+    waiting will help. The mapping therefore has to be pinned per status.
+    """
+
+    @pytest.mark.parametrize(
+        ("status", "payload", "expected"),
+        [
+            pytest.param(
+                429,
+                {"error": {"message": "busy", "code": "rate_limited"}},
+                REASON_BUSY,
+                id="busy",
+            ),
+            pytest.param(
+                400,
+                {
+                    "error": {
+                        "message": "620 pages > 50",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "too_many_ocr_pages",
+                    }
+                },
+                REASON_TOO_MANY_PAGES,
+                id="too-many-pages",
+            ),
+            pytest.param(
+                400,
+                {"error": {"message": "not a pdf", "code": "invalid_upload"}},
+                "the document recognition service rejected the document (HTTP 400)",
+                id="other-400",
+            ),
+            pytest.param(
+                404,
+                {"detail": "Not Found"},
+                "the document recognition service rejected the document (HTTP 404)",
+                id="detail-only-404",
+            ),
+            pytest.param(
+                504,
+                {"error": {"message": "gateway timeout"}},
+                "the document recognition service failed (HTTP 504)",
+                id="gateway-timeout",
+            ),
+        ],
+    )
+    def test_http_failures_map_to_reasons(
+        self,
+        tmp_path: Path,
+        status: int,
+        payload: Any,
+        expected: str,
+    ) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(payload, status_code=status),
+            )
+
+        assert excinfo.value.reason == expected
+
+    def test_a_non_json_error_body_still_maps_the_status(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=raw_transport(
+                    b"<html>502 Bad Gateway</html>",
+                    status_code=502,
+                    content_type="text/html",
+                ),
+            )
+
+        assert (
+            excinfo.value.reason == "the document recognition service failed (HTTP 502)"
+        )
+
+    def test_a_timeout_reports_that_it_did_not_answer(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=error_transport(httpx.ReadTimeout("read timed out")),
+            )
+
+        assert excinfo.value.reason == REASON_TIMEOUT
+
+    def test_a_transport_failure_reports_unreachable(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=error_transport(httpx.ConnectError("connection refused")),
+            )
+
+        assert excinfo.value.reason == REASON_UNREACHABLE
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"task": "parse"}, id="elements-missing"),
+            pytest.param({"code": 40301, "message": "quota", "data": None}, id="code"),
+        ],
+    )
+    def test_an_unusable_response_reports_itself(
+        self, tmp_path: Path, payload: Any
+    ) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(payload),
+            )
+
+        assert excinfo.value.reason == REASON_UNUSABLE
+
+
+class TestErrorBodyIsKept:
+    """Today's log said "Client error '400 Bad Request'" and nothing else."""
+
+    def test_gateway_code_and_message_reach_the_log_and_the_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        payload = {
+            "error": {
+                "message": "620 pages, the limit is 50 per request",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "too_many_ocr_pages",
+            }
+        }
+
+        with caplog.at_level(
+            logging.WARNING, logger="xagent.providers.pdf_parser.deepdoc_remote"
+        ):
+            with pytest.raises(DeepDocRemoteError) as excinfo:
+                parse_document_remote(
+                    str(source),
+                    ext=".pdf",
+                    save_image=RecordingSaveImage(),
+                    _transport=json_transport(payload, status_code=400),
+                )
+
+        assert "HTTP 400" in caplog.text
+        assert "too_many_ocr_pages" in caplog.text
+        assert "620 pages, the limit is 50 per request" in caplog.text
+        assert "HTTP 400" in str(excinfo.value)
+        assert "too_many_ocr_pages" in str(excinfo.value)
+        assert "620 pages, the limit is 50 per request" in str(excinfo.value)
+
+    def test_a_very_long_gateway_message_is_truncated(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        long_message = "x" * 500
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(
+                    {"error": {"message": long_message, "code": "boom"}},
+                    status_code=400,
+                ),
+            )
+
+        assert "x" * ERROR_MESSAGE_MAX_CHARS in str(excinfo.value)
+        assert "x" * (ERROR_MESSAGE_MAX_CHARS + 1) not in str(excinfo.value)
+
+    def test_a_detail_only_body_is_reported_without_crashing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """FastAPI validation failures answer with ``{"detail": ...}`` only."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        with caplog.at_level(
+            logging.WARNING, logger="xagent.providers.pdf_parser.deepdoc_remote"
+        ):
+            with pytest.raises(DeepDocRemoteError) as excinfo:
+                parse_document_remote(
+                    str(source),
+                    ext=".pdf",
+                    save_image=RecordingSaveImage(),
+                    _transport=json_transport(
+                        {"detail": [{"loc": ["body", "image"], "msg": "invalid"}]},
+                        status_code=422,
+                    ),
+                )
+
+        assert "invalid" in caplog.text
+        assert excinfo.value.reason == (
+            "the document recognition service rejected the document (HTTP 422)"
+        )
+
+
+class TestPerCallTimeout:
+    """``timeout_seconds`` lets a reader-facing caller wait less than an ingest."""
+
+    def test_the_given_timeout_reaches_the_request(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        requests: list[httpx.Request] = []
+
+        parse_document_remote(
+            str(source),
+            ext=".pdf",
+            save_image=RecordingSaveImage(),
+            timeout_seconds=30.0,
+            _transport=json_transport(sample_payload(), sink=requests),
+        )
+
+        timeout = requests[0].extensions["timeout"]
+        assert timeout["read"] == 30.0
+        assert timeout["write"] == 30.0
+        # Connecting and queuing keep their own short budgets.
+        assert timeout["connect"] == 10.0
+        assert timeout["pool"] == 10.0
+
+    def test_the_configured_timeout_applies_without_one(self, tmp_path: Path) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        requests: list[httpx.Request] = []
+
+        parse_document_remote(
+            str(source),
+            ext=".pdf",
+            save_image=RecordingSaveImage(),
+            _transport=json_transport(sample_payload(), sink=requests),
+        )
+
+        assert requests[0].extensions["timeout"]["read"] == 1800.0

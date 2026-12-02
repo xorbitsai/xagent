@@ -1046,6 +1046,33 @@ class TestDamagedEntries:
 
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "reparsed text"
 
+    def test_an_entry_of_another_cache_version_is_a_miss(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(payload)
+        entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps({**entry_payload(text="future text"), "version": 99}),
+            encoding="utf-8",
+        )
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            return "parsed text"
+
+        patch_extract(monkeypatch, fake_extract)
+
+        assert ops.read_file("first.pdf") == "parsed text"
+        assert_snapshot_calls(calls, source)
+        rewritten = json.loads(entry.read_text(encoding="utf-8"))
+        assert rewritten["version"] == 1
+        assert rewritten["text"] == "parsed text"
+
     @pytest.mark.parametrize(
         ("value", "usable"),
         [

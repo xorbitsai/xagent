@@ -26,7 +26,10 @@ should be retried rather than served for days.
 A read copies the file to a temporary snapshot that keeps its name, then hashes
 and parses that snapshot, so the text an entry holds always comes from the
 exact bytes its key names -- even when the file is replaced or removed while a
-long parse is running.
+long parse is running. Making that snapshot is cache work, so a snapshot that
+cannot be made -- no temporary directory, a copy that fails, a temporary
+filesystem that cannot be read back -- does not fail the read: it is logged,
+the cache is skipped for this read, and the parser is handed the file itself.
 
 The cache is an accelerator, not the source of truth: an entry is written
 atomically next to its final name, so a reader sees either the previous entry
@@ -174,7 +177,8 @@ def cached_extraction(
     snapshot is what gets hashed and parsed: a file replaced while the parser
     runs cannot get its text stored under the hash of the bytes that were
     read. A message from the parser that names the snapshot is rewritten to
-    name ``path``.
+    name ``path``. A snapshot that cannot be made skips the cache for this
+    read instead of failing it.
 
     Args:
         workspace: The workspace the read runs for; it defines the cache
@@ -185,7 +189,8 @@ def cached_extraction(
             decide the cache key.
         variant: Output-format discriminator; change it when the text this
             caller produces changes.
-        extract: Called with the snapshot's path on a cache miss.
+        extract: Called with the snapshot's path on a cache miss, or with
+            ``path`` when no snapshot could be prepared.
 
     Returns:
         The extracted text (complete or, for a fresh partial entry, partial).
@@ -200,13 +205,12 @@ def cached_extraction(
 
     partial_ttl = get_read_file_document_cache_partial_ttl_seconds()
     source = Path(path)
-    with tempfile.TemporaryDirectory() as temp_dir:
-        # A copy that keeps the original name (and so the suffix) is what gets
-        # hashed and parsed, so the bytes of one file can never be stored
-        # under the key of another's.
-        snapshot = Path(temp_dir) / source.name
-        shutil.copyfile(source, snapshot)
-        sha256 = _content_sha256(snapshot)
+    prepared = _prepared_snapshot(source)
+    if prepared is None:
+        return _normalize(extract(str(path)))[0]
+
+    temp_dir, snapshot, sha256 = prepared
+    try:
         # Parsing dispatches on the suffix, so the same bytes in two formats
         # are two different inputs.
         input_format = source.suffix.lower().lstrip(".")
@@ -269,6 +273,41 @@ def cached_extraction(
                 partial_ttl=partial_ttl,
             )
             return text
+    finally:
+        temp_dir.cleanup()
+
+
+def _prepared_snapshot(
+    source: Path,
+) -> tuple[tempfile.TemporaryDirectory, Path, str] | None:
+    """Copy ``source`` to a temporary snapshot and hash the copy.
+
+    The snapshot keeps the file's name (and so its suffix) and lives outside
+    the source's directory, so hashing and parsing it cannot read another
+    file's bytes. This is cache work: a snapshot that cannot be prepared -- no
+    temporary directory, a copy that fails, a temporary filesystem that cannot
+    be read back -- is reported and then skipped, so the caller carries on
+    without the cache.
+
+    Returns:
+        The temporary directory to remove once the parse is done, the snapshot
+        and the sha256 of its bytes; None when no snapshot could be made.
+    """
+    temp_dir: tempfile.TemporaryDirectory | None = None
+    try:
+        temp_dir = tempfile.TemporaryDirectory()
+        snapshot = Path(temp_dir.name) / source.name
+        shutil.copyfile(source, snapshot)
+        return temp_dir, snapshot, _content_sha256(snapshot)
+    except OSError as exc:
+        logger.warning(
+            "Reading %s without the document cache (%s)",
+            source.name,
+            type(exc).__name__,
+        )
+        if temp_dir is not None:
+            temp_dir.cleanup()
+        return None
 
 
 def _content_sha256(path: Path) -> str:

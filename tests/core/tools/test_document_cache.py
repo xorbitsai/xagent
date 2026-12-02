@@ -168,6 +168,15 @@ def write_payload(path, payload: dict) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def raising(exc: BaseException):
+    """Return a callable that raises ``exc`` when it is called."""
+
+    def fail(*args, **kwargs):
+        raise exc
+
+    return fail
+
+
 class TestCacheKeyAndScope:
     def test_same_content_under_another_name_hits(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
@@ -1200,6 +1209,70 @@ class TestSnapshot:
 
         assert str(raised.value) == f"Document parsing failed: {path} is unreadable"
         assert str(asked[0]) not in str(raised.value)
+        assert not cache_dir_for_workspace(workspace).exists()
+
+
+class TestUnavailableSnapshot:
+    """A readable document is read even when no snapshot can be prepared."""
+
+    @pytest.mark.parametrize(
+        ("module", "attribute"),
+        [
+            pytest.param("tempfile", "TemporaryDirectory", id="temporary-directory"),
+            pytest.param("shutil", "copyfile", id="copy"),
+            pytest.param(None, "_content_sha256", id="hash"),
+        ],
+    )
+    def test_the_read_parses_the_original_path_when_no_snapshot_can_be_made(
+        self, tmp_path, cache_root, clock, monkeypatch, module, attribute
+    ):
+        owner = document_cache if module is None else getattr(document_cache, module)
+        monkeypatch.setattr(
+            owner, attribute, raising(OSError("no space left on device"))
+        )
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        # A valid entry is already there: skipping the cache means neither
+        # reading it nor writing to it.
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        write_payload(entry, entry_payload(text="cached text", created_at=clock.now))
+        calls: list[str] = []
+
+        def extract(extract_path: str) -> str:
+            calls.append(extract_path)
+            return "parsed text"
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "parsed text"
+        )
+
+        assert calls == [str(path)]
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "cached text"
+        assert list(cache_dir_for_workspace(workspace).glob("*.json")) == [entry]
+
+    def test_a_parser_failure_is_raised_unchanged_when_no_snapshot_could_be_made(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        monkeypatch.setattr(
+            document_cache.shutil, "copyfile", raising(OSError("no space left"))
+        )
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        calls: list[str] = []
+        failure = ValueError("parser exploded")
+
+        def extract(extract_path: str) -> str:
+            calls.append(extract_path)
+            raise failure
+
+        with pytest.raises(ValueError) as raised:
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+
+        # The parser's own failure is the read's failure: it is not swallowed
+        # by the fallback and not stored.
+        assert raised.value is failure
+        assert calls == [str(path)]
         assert not cache_dir_for_workspace(workspace).exists()
 
 

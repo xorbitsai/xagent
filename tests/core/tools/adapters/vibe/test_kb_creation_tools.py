@@ -1224,9 +1224,11 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     """A failed parse still registers the document, so ``produced_documents`` is 1.
 
     Keying success on that alone reported "Successfully created knowledge base"
-    and left an empty document behind -- which is what a deployment that
-    switched the local DeepDoc models off gets when the remote service is
-    unavailable.
+    -- which is what a deployment that switched the local DeepDoc models off
+    gets when the remote service is unavailable. The document is in the
+    collection and the agent path does not roll it back, so the collection is
+    published while the reply says the import failed and calls the leftover
+    document out.
     """
     source_file = tmp_path / "report.pdf"
     source_file.write_bytes(b"%PDF-1.4 not really a pdf")
@@ -1291,8 +1293,83 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     assert result["files_ingested"] == 0
     assert "report.pdf (failed at step parse_document)" in result["message"]
     assert "/srv/uploads" not in result["message"]
-    service.cleanup_failed_collection.assert_awaited_once_with("agent_parse_failed_kb")
-    service.publish_collection.assert_not_awaited()
+    # A published collection is visible to its owner; the reply must not read
+    # as a success, and must say what to do about the document it now holds.
+    assert "Successfully created" not in result["message"]
+    assert "agent_parse_failed_kb" in result["message"]
+    assert "a document with no content" in result["message"]
+    assert "delete those documents" in result["message"]
+    service.publish_collection.assert_awaited_once()
+    service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_kb_from_file_publish_failure_reports_what_landed(tmp_path):
+    """Publishing a collection that only holds an empty document still says so."""
+    source_file = tmp_path / "report.pdf"
+    source_file.write_bytes(b"%PDF-1.4 not really a pdf")
+    file_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [file_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    parse_failed = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        parse_hash=None,
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        message="parse failed",
+        warnings=[],
+        file_id="file-1",
+    )
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_unpublished_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock(
+        side_effect=AgentKnowledgeBaseError("config store down")
+    )
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(return_value=parse_failed),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_unpublished_kb"}
+        )
+
+    assert result["success"] is False
+    assert result["files_ingested"] == 0
+    assert "Ingested 0 of 1 file(s) into 'agent_unpublished_kb'" in result["message"]
+    assert "Do not re-import" in result["message"]
+    assert "Successfully created" not in result["message"]
+    service.cleanup_failed_collection.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1357,6 +1434,7 @@ async def test_create_kb_from_file_publish_failure_keeps_the_collection_name(tmp
 
     assert result["success"] is False
     assert result["collection_name"] == "agent_file_kb"
+    assert "Ingested 1 of 1 file(s) into 'agent_file_kb'" in result["message"]
     assert "Do not re-import" in result["message"]
     # The document is in the collection, so cleaning up would delete it.
     service.cleanup_failed_collection.assert_not_awaited()

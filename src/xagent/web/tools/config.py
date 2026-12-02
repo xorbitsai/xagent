@@ -2146,6 +2146,28 @@ def _load_tool_runtime_policy_snapshot(
 _APP_LOCALE_TO_BROWSER_LOCALE = {"en": "en-US", "zh": "zh-CN"}
 
 
+def _explicit_vision_is_authoritative(model: Any) -> bool:
+    """Whether an explicit vision model should suppress the selectable catalog.
+
+    Only a model that can actually read images (``model_reads_images``: a
+    ``vision`` ability, or an Auto whose candidates read images) or the
+    deliberate ``UnavailableVisionModel`` stand-in counts as an explicit
+    vision selection.  ``None``, or a model that cannot read images, is an
+    automatic fallback from task resolution (``resolve_llms_from_names``
+    supplies the general model when no visual default is configured); the
+    selectable catalog should still be populated so the caller can pick a
+    vision-capable alternative.
+    """
+    if model is None:
+        return False
+    from ...core.model.chat.basic.call_boundary import UnavailableVisionModel
+    from ...core.tools.core.vision_tool import model_reads_images
+
+    if isinstance(model, UnavailableVisionModel):
+        return True
+    return model_reads_images(model)
+
+
 def _media_model_permitted(
     model_id: Any,
     excluded_model_ids: frozenset[str],
@@ -2648,7 +2670,7 @@ class WebToolConfig(BaseToolConfig):
 
     def get_vision_models(self) -> Dict[str, Any]:
         """Return the task's permitted selectable vision models."""
-        if self._explicit_vision_model is not None:
+        if _explicit_vision_is_authoritative(self._explicit_vision_model):
             return {}
         return self._get_factory_model_mapping(
             load_flag="load_vision",
@@ -3529,7 +3551,8 @@ class WebToolConfig(BaseToolConfig):
                 else bool(includes_custom_api())
             ),
             load_vision=(
-                wants_category("vision") and self._explicit_vision_model is None
+                wants_category("vision")
+                and not _explicit_vision_is_authoritative(self._explicit_vision_model)
             ),
             load_image=wants_category("image"),
             load_video=wants_category("video"),

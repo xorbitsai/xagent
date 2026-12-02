@@ -222,6 +222,32 @@ class DetectObjectsResult(BaseModel):
     error: Optional[str] = None
 
 
+def model_reads_images(model: Any) -> bool:
+    """Whether ``model`` can take an image in a vision tool call.
+
+    A model advertises ``vision`` through ``has_ability``. A configured Auto
+    never does (the model that answers is chosen per call), but one whose
+    reachable candidates read images takes an image whichever it picks; that is
+    what its ``accepts_image_input`` reports. Lightweight test doubles without
+    ``has_ability`` are judged by their ``abilities`` sequence.
+
+    ``None`` never reads images. This is the single predicate the vision tool
+    uses to decide whether a model may serve as the default, and the web tool
+    configuration uses to decide whether an explicit model is a genuine vision
+    selection rather than the general-model fallback of task resolution.
+    """
+    if model is None:
+        return False
+    has_ability = getattr(model, "has_ability", None)
+    if callable(has_ability):
+        return bool(has_ability("vision")) or (
+            getattr(model, "accepts_image_input", False) is True
+        )
+    if "vision" in getattr(model, "abilities", ()):
+        return True
+    return getattr(model, "accepts_image_input", False) is True
+
+
 class VisionCore:
     """
     Core vision functionality using vision-enabled LLM models.
@@ -255,15 +281,8 @@ class VisionCore:
         )
 
     def _vision_model_reads_images(self) -> bool:
-        """Whether the model can take an image.
-
-        A configured Auto never advertises ``vision`` (the model that answers
-        is chosen per call), but one whose candidates all read images can take
-        an image whichever it picks.
-        """
-        if self.vision_model.has_ability("vision"):
-            return True
-        return getattr(self.vision_model, "accepts_image_input", False) is True
+        """Whether the model can take an image."""
+        return model_reads_images(self.vision_model)
 
     def add_allowed_local_media_root(self, root: str | Path) -> None:
         """Authorize a private staging root created after initialization."""

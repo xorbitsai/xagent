@@ -21,6 +21,7 @@ from ...core.vision_tool import (
     UnderstandImagesResult,
     UnderstandMediaResult,
     VisionCore,
+    model_reads_images,
 )
 from .base import ToolCategory
 from .function import FunctionTool
@@ -58,10 +59,16 @@ class VisionTool:
         self.vision_model = vision_model
         self.workspace = workspace
         self._vision_models = dict(vision_models or {})
-        self._default_id = getattr(vision_model, "model_id", None)
-        self.core = (
-            self._create_core(vision_model) if vision_model is not None else None
+        # A model in the default slot that cannot read images (typically the
+        # general model ``resolve_llms_from_names`` falls back to when no
+        # visual model is configured) is not a usable default: no core, no
+        # default id, so the tool asks for ``model_id`` instead of promising a
+        # default that would only refuse.
+        _has_vision = model_reads_images(vision_model)
+        self._default_id = (
+            getattr(vision_model, "model_id", None) if _has_vision else None
         )
+        self.core = self._create_core(vision_model) if _has_vision else None
 
     def _create_core(self, model: BaseLLM) -> VisionCore:
         workspace = self.workspace
@@ -81,7 +88,11 @@ class VisionTool:
         if model_id is None or (model_id and model_id == self._default_id):
             if self.core is not None:
                 return self.core
-            raise ValueError("No default vision model is configured. Specify model_id.")
+            if self._vision_models:
+                raise ValueError(
+                    "No default vision model is configured. Specify model_id."
+                )
+            raise ValueError("No vision model is available for this task.")
         model = self._vision_models.get(model_id)
         if model is None:
             raise ValueError("The requested vision model is unavailable for this task.")
@@ -91,11 +102,12 @@ class VisionTool:
         model_ids = set(self._vision_models)
         if isinstance(self._default_id, str) and self._default_id:
             model_ids.add(self._default_id)
-        requirement = (
-            "Omit model_id to use the configured default vision model."
-            if self.core is not None
-            else "No default vision model is configured. Supply model_id."
-        )
+        if self.core is not None:
+            requirement = "Omit model_id to use the configured default vision model."
+        elif self._vision_models:
+            requirement = "No default vision model is configured. Supply model_id."
+        else:
+            requirement = "No vision model is available for this task."
         if model_ids:
             requirement += (
                 " Selectable model IDs are " + json.dumps(sorted(model_ids)) + "."
@@ -710,7 +722,8 @@ def get_vision_tool(
     if vision_model is None and not vision_models:
         vision_model = get_default_vision_model()
 
-    if vision_model is None and not vision_models:
+    if not model_reads_images(vision_model) and not vision_models:
+        # Nothing can serve a call: no readable default and nothing to select.
         logger.warning("No vision model available for vision tool")
         return []
 

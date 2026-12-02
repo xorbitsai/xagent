@@ -220,12 +220,16 @@ def composio(monkeypatch) -> FakeComposio:
     return fake
 
 
-@pytest.fixture
-def db_session(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'composio.db'}")
+def real_sqlite_transactions(engine: Any) -> None:
+    """Make SAVEPOINT and ROLLBACK real on a test SQLite engine.
 
-    # pysqlite does not emit BEGIN itself, so SAVEPOINT and ROLLBACK would not
-    # undo anything; SQLAlchemy's documented recipe makes them real.
+    pysqlite does not emit BEGIN itself, so they would not undo anything;
+    SQLAlchemy's documented recipe makes them real by emitting BEGIN when a
+    transaction begins. Production's pysqlite has issued no BEGIN when code
+    takes the write lock with BEGIN IMMEDIATE as a transaction's first
+    statement, so that recipe's still-empty BEGIN gives way to it here.
+    """
+
     @event.listens_for(engine, "connect")
     def _no_driver_transactions(dbapi_connection, _record):
         dbapi_connection.isolation_level = None
@@ -234,6 +238,21 @@ def db_session(tmp_path):
     def _emit_begin(connection):
         connection.exec_driver_sql("BEGIN")
 
+    @event.listens_for(engine, "before_cursor_execute")
+    def _immediate_replaces_begin(
+        connection, cursor, statement, _parameters, _context, _executemany
+    ):
+        if (
+            statement.strip().upper() == "BEGIN IMMEDIATE"
+            and connection.connection.driver_connection.in_transaction
+        ):
+            cursor.execute("ROLLBACK")
+
+
+@pytest.fixture
+def db_session(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'composio.db'}")
+    real_sqlite_transactions(engine)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     with factory() as db:

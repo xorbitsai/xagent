@@ -9,6 +9,7 @@ leaves the process.
 
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,8 @@ from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from sqlalchemy.orm import Session
+from sqlalchemy import event
+from sqlalchemy.orm import Session, sessionmaker
 
 from xagent.core.utils.encryption import encrypt_value
 from xagent.web import composio_auth, mcp_apps
@@ -1232,6 +1234,125 @@ def test_an_unreadable_older_account_leaves_its_address_empty(google, monkeypatc
 
     assert response.status_code == 200
     assert [row.email for row in _gmail_rows(db)] == [None, "b@example.com"]
+
+
+def test_two_overlapping_first_gmail_connects_both_succeed(google, monkeypatch):
+    """Two first Gmail callbacks for one actor, both in ``_store_grant`` at
+    once and each pausing before its insert flushes: on SQLite, where the
+    FOR UPDATE locks are ignored, both used to read no account, both chose
+    themselves as the default, and one failed with a 500. Each insert waits
+    until the other callback has reached the operation they compete on."""
+    db, user, composio = _gmail_on(google, monkeypatch)
+    identities: dict[str, str] = {}
+    identity_lock = threading.Lock()
+    original_request = composio.request
+
+    def request(*, method, url, headers, json, timeout):  # noqa: A002
+        # The two callbacks share this fake; each sees its own Google account.
+        with identity_lock:
+            account = (json or {}).get("connected_account_id")
+            if account in identities:
+                composio.google_identity = {"sub": identities[account]}
+            return original_request(
+                method=method, url=url, headers=headers, json=json, timeout=timeout
+            )
+
+    monkeypatch.setattr(composio_auth.requests, "request", request)
+    browsers = []
+    for subject, address in (
+        (GOOGLE_SUBJECT, "a@example.com"),
+        (SECOND_SUBJECT, "b@example.com"),
+    ):
+        browser = Browser()
+        start = _start_google(db, user, browser, "gmail")
+        assert start.status_code in (302, 307), start.body
+        assert browser.get(db, start.headers["location"]).status_code == 302
+        account = composio.created[-1]
+        identities[account] = subject
+        composio.display_names[account] = address
+        browsers.append((browser, _verify_url(composio, account)))
+
+    both_in = threading.Barrier(2, timeout=10)
+    original_store = composio_auth._store_grant
+    which = threading.local()
+    # Set once a callback has reached the database operation the other one
+    # competes with: its write-lock attempt, or (without one) its read of the
+    # owner's accounts.
+    reached = [threading.Event(), threading.Event()]
+
+    def store_together(*args: Any, **kwargs: Any) -> Any:
+        both_in.wait()
+        which.index = threading_index[threading.get_ident()]
+        try:
+            return original_store(*args, **kwargs)
+        finally:
+            which.index = None
+
+    def mark_lock_attempt(_conn, _cursor, statement, *_args: Any) -> None:
+        index = getattr(which, "index", None)
+        if index is not None and statement.strip().upper() == "BEGIN IMMEDIATE":
+            reached[index].set()
+
+    def mark_owner_read(_conn, _cursor, statement, *_args: Any) -> None:
+        index = getattr(which, "index", None)
+        normalized = statement.lstrip().upper()
+        if (
+            index is not None
+            and normalized.startswith("SELECT")
+            and ("FROM USER_OAUTH" in normalized)
+        ):
+            reached[index].set()
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", mark_lock_attempt)
+    event.listen(engine, "after_cursor_execute", mark_owner_read)
+    monkeypatch.setattr(composio_auth, "_store_grant", store_together)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    statuses: list[int] = []
+    errors: list[BaseException] = []
+    threading_index: dict[int, int] = {}
+
+    def hold_insert_until_the_other_competes(
+        session: Session, _context: Any, _instances: Any
+    ) -> None:
+        # This callback's insert (and so its commit) waits until the other has
+        # reached the operation it competes on; a write lock makes that the
+        # other's blocked BEGIN IMMEDIATE.
+        index = getattr(which, "index", None)
+        if index is not None and any(isinstance(r, UserOAuth) for r in session.new):
+            assert reached[1 - index].wait(timeout=10)
+
+    def callback(index: int, browser: Browser, url: str) -> None:
+        threading_index[threading.get_ident()] = index
+        with factory() as session:
+            event.listen(session, "before_flush", hold_insert_until_the_other_competes)
+            try:
+                statuses.append(browser.get(session, url).status_code)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=callback, args=(index, *pair))
+        for index, pair in enumerate(browsers)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+    finally:
+        event.remove(engine, "before_cursor_execute", mark_lock_attempt)
+        event.remove(engine, "after_cursor_execute", mark_owner_read)
+
+    assert errors == []
+    assert statuses == [200, 200]
+    rows = _gmail_rows(db)
+    assert sorted(row.provider_user_id for row in rows) == sorted(
+        [GOOGLE_SUBJECT, SECOND_SUBJECT]
+    )
+    assert [row.is_default for row in rows].count(True) == 1
+    # Both accounts were bound, so neither was deleted at Composio.
+    assert composio.paths("DELETE") == []
 
 
 def test_reconnecting_the_same_gmail_account_refreshes_it_in_place(google, monkeypatch):

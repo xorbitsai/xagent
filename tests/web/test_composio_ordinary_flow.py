@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -299,6 +300,48 @@ def test_a_hidden_app_stores_nothing_and_its_account_is_deleted(ordinary):
     assert _ordinary_grants(db) == []
     assert db.query(UserMCPServer).count() == 0
     assert db.query(ActorOAuthFlowState).count() == 0
+    assert composio.paths("DELETE") == [f"/connected_accounts/{account}"]
+
+
+def test_a_rejected_grant_releases_the_write_lock_before_its_cleanup(
+    ordinary, monkeypatch
+):
+    """A grant refused after it took SQLite's write lock (here: the app was
+    hidden meanwhile) gives the lock up before the Composio cleanup call, so
+    a stalled cleanup does not keep every other writer waiting."""
+    db, user, composio = ordinary
+    db.query(PublicMCPApp).filter(PublicMCPApp.app_id == "facebook").update(
+        {PublicMCPApp.is_visible_in_connector: False}
+    )
+    db.commit()
+    browser = Browser()
+    state = _mint_ordinary_state(db, user, browser)
+    assert _begin(db, browser, state).status_code == 302
+    account = composio.created[-1]
+    path = db.get_bind().url.database
+    writes: list[str] = []
+    real_delete = composio_auth.delete_account
+
+    def stalled_cleanup(api_key: str, account_id: str) -> bool:
+        # An independent writer, refused at once if the lock is still held.
+        other = sqlite3.connect(path, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            writes.append("written")
+        except sqlite3.OperationalError as exc:
+            writes.append(str(exc))
+        finally:
+            other.close()
+        return real_delete(api_key, account_id)
+
+    monkeypatch.setattr(composio_auth, "delete_account", stalled_cleanup)
+
+    response = browser.get(db, _verify_url(composio, account))
+
+    assert response.status_code == 404
+    assert writes == ["written"]
+    assert _ordinary_grants(db) == []
     assert composio.paths("DELETE") == [f"/connected_accounts/{account}"]
 
 

@@ -23,7 +23,11 @@ from ....config import (
     get_read_file_pdf_text_max_pages,
     get_read_file_pdf_text_timeout_seconds,
 )
-from ....providers.pdf_parser import ParseResult
+from ....providers.pdf_parser.base import (
+    ParsedFigures,
+    ParsedTable,
+    ParseResult,
+)
 from ....providers.pdf_parser.deepdoc_remote import DeepDocRemoteUnavailableError
 from ...file_ref import (
     build_workspace_file_ref,
@@ -170,19 +174,20 @@ def _run_parse(parse_args: DocumentParseArgs) -> ParseResult:
 
 def _parse_result_text(result: ParseResult) -> str:
     """Join a parse result's segments, tables, and figure captions into text."""
-    text_parts = [segment.text for segment in result.text_segments or []]
+    text_parts = [segment.text for segment in result.text_segments]
+    text_parts.extend(_table_texts(result.tables))
+    text_parts.extend(_figure_texts(result.figures))
+    return "\n\n".join(text_parts)
 
-    # Add table content if available
-    for table in result.tables or []:
-        if table.html:
-            text_parts.append(f"Table:\n{table.html}")
 
-    # Add figure captions if available
-    for figure in result.figures or []:
-        if figure.text:
-            text_parts.append(f"Figure: {figure.text}")
+def _table_texts(tables: List[ParsedTable]) -> list[str]:
+    """Return the HTML of every parsed table that carries any."""
+    return [f"Table:\n{table.html}" for table in tables if table.html]
 
-    return "\n\n".join(text_parts) if text_parts else ""
+
+def _figure_texts(figures: List[ParsedFigures]) -> list[str]:
+    """Return the caption of every parsed figure that carries one."""
+    return [f"Figure: {figure.text}" for figure in figures if figure.text]
 
 
 def _extract_with_python_docx(file_path: str) -> str | None:

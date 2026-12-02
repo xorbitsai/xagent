@@ -13,6 +13,7 @@ import pytest
 
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
+    _extract_with_python_docx,
     _parsers_for_extension,
     extract_document,
     extract_text_from_document,
@@ -733,3 +734,37 @@ class TestEndToEndRemoteRejection:
             "one request" in document.text
         )
         assert "--- Page 1 ---\nRecognisable first page" in document.text
+
+
+class TestPythonDocxFallback:
+    """The last-resort DOCX reader, kept for files no parser accepts."""
+
+    def test_paragraphs_and_tables_are_joined(self):
+        paragraph = MagicMock()
+        paragraph.text = "Body paragraph"
+        first_cell, second_cell = MagicMock(), MagicMock()
+        first_cell.text, second_cell.text = "One", "Two"
+        row = MagicMock()
+        row.cells = [first_cell, second_cell]
+        table = MagicMock()
+        table.rows = [row]
+        document = MagicMock()
+        document.paragraphs = [paragraph]
+        document.tables = [table]
+
+        with patch("docx.Document", return_value=document):
+            text = _extract_with_python_docx("report.docx")
+
+        assert text == "Body paragraph\n\nTable:\nOne | Two"
+
+    def test_a_document_with_nothing_in_it_returns_none(self):
+        document = MagicMock()
+        document.paragraphs = []
+        document.tables = []
+
+        with patch("docx.Document", return_value=document):
+            assert _extract_with_python_docx("empty.docx") is None
+
+    def test_a_file_python_docx_cannot_open_returns_none(self):
+        with patch("docx.Document", side_effect=Exception("not a docx")):
+            assert _extract_with_python_docx("broken.docx") is None

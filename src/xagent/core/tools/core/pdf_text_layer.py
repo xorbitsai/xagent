@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 # A page whose non-whitespace characters are at least half unmappable is a page
 # the text layer failed to encode, not a page full of typos. Same threshold and
@@ -85,10 +85,7 @@ def read_pdf_text_layer(
         total_pages: int = document.page_count
         while len(pages) < min(total_pages, max_pages):
             page_number = len(pages) + 1
-            text = document[page_number - 1].get_text()
-            pages.append(
-                (page_number, text.strip() if _has_readable_text(text) else None)
-            )
+            pages.append((page_number, _page_text(document[page_number - 1])))
             if page_number < total_pages and clock() - started >= timeout_seconds:
                 stopped_by = "time_limit"
                 break
@@ -101,6 +98,12 @@ def read_pdf_text_layer(
         stopped_by=stopped_by,
         unread_from=None if stopped_by is None else len(pages) + 1,
     )
+
+
+def _page_text(page: Any) -> str | None:
+    """Return what one page's text layer says, or None when it says nothing."""
+    text: str = page.get_text()
+    return text.strip() if _has_readable_text(text) else None
 
 
 def _has_readable_text(text: str) -> bool:

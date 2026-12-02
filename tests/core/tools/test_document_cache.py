@@ -8,7 +8,7 @@ scope, and stores both complete and partial results.
 import hashlib
 import json
 import threading
-from dataclasses import dataclass
+import time
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +20,10 @@ from xagent.core.tools.core.document_cache import (
     cache_dir_for_workspace,
     cached_extraction,
 )
-from xagent.core.tools.core.workspace_file_tool import WorkspaceFileOperations
+from xagent.core.tools.core.workspace_file_tool import (
+    ExtractedDocument,
+    WorkspaceFileOperations,
+)
 from xagent.core.workspace import MockWorkspace, TaskWorkspace
 
 DAY_SECONDS = 24 * 60 * 60
@@ -46,12 +49,6 @@ class FakeClock:
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
-
-
-@dataclass
-class PartialExtraction:
-    text: str
-    complete: bool
 
 
 class CountingExtract:
@@ -371,7 +368,7 @@ class TestCacheExpiry:
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
         clock = FakeClock()
-        extract = CountingExtract(PartialExtraction("first pages", False))
+        extract = CountingExtract(ExtractedDocument(text="first pages", complete=False))
 
         assert (
             cached_extraction(
@@ -389,7 +386,7 @@ class TestCacheExpiry:
         assert len(extract.calls) == 1
 
         clock.advance(1)
-        extract.result = PartialExtraction("all pages", True)
+        extract.result = ExtractedDocument(text="all pages", complete=True)
         assert (
             cached_extraction(
                 workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
@@ -402,7 +399,7 @@ class TestCacheExpiry:
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
         clock = FakeClock()
-        extract = CountingExtract(PartialExtraction("all pages", True))
+        extract = CountingExtract(ExtractedDocument(text="all pages", complete=True))
 
         cached_extraction(
             workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
@@ -614,7 +611,7 @@ def make_read_ops(tmp_path) -> WorkspaceFileOperations:
 
 
 def patch_extract(monkeypatch, fake_extract) -> None:
-    monkeypatch.setattr(workspace_file_tool, "extract_text_from_document", fake_extract)
+    monkeypatch.setattr(workspace_file_tool, "extract_document", fake_extract)
 
 
 class TestReadFileIntegration:
@@ -698,6 +695,61 @@ class TestReadFileIntegration:
         assert ops.read_file("notes.txt") == "plain text"
         assert ops.read_file("notes.txt") == "plain text"
         assert not (cache_root / "cache").exists()
+
+    def test_incomplete_text_is_cached_briefly(self, tmp_path, cache_root, monkeypatch):
+        ops = make_read_ops(tmp_path)
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(b"%PDF-1.4 text layer")
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> ExtractedDocument:
+            calls.append(path)
+            return ExtractedDocument(text="text layer only", complete=False)
+
+        patch_extract(monkeypatch, fake_extract)
+
+        assert ops.read_file("first.pdf") == "text layer only"
+        assert ops.read_file("first.pdf") == "text layer only"
+        assert calls == [str(source)]
+
+        entry = expected_entry(
+            ops.workspace, b"%PDF-1.4 text layer", READ_FILE_CACHE_VARIANT
+        )
+        payload = json.loads(entry.read_text(encoding="utf-8"))
+        assert payload["complete"] is False
+        assert payload["text"] == "text layer only"
+        # Ten minutes on, the reader asks for recognition again.
+        payload["created_at"] = time.time() - 600
+        entry.write_text(json.dumps(payload), encoding="utf-8")
+
+        assert ops.read_file("first.pdf") == "text layer only"
+        assert len(calls) == 2
+
+    def test_complete_text_outlives_the_partial_window(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        ops = make_read_ops(tmp_path)
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(b"%PDF-1.4 bytes")
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> ExtractedDocument:
+            calls.append(path)
+            return ExtractedDocument(text="recognised text", complete=True)
+
+        patch_extract(monkeypatch, fake_extract)
+
+        assert ops.read_file("first.pdf") == "recognised text"
+        entry = expected_entry(
+            ops.workspace, b"%PDF-1.4 bytes", READ_FILE_CACHE_VARIANT
+        )
+        payload = json.loads(entry.read_text(encoding="utf-8"))
+        assert payload["complete"] is True
+        payload["created_at"] = time.time() - 600
+        entry.write_text(json.dumps(payload), encoding="utf-8")
+
+        assert ops.read_file("first.pdf") == "recognised text"
+        assert len(calls) == 1
 
     def test_mock_workspace_cannot_reach_the_cache(self, cache_root):
         ops = WorkspaceFileOperations(MockWorkspace())

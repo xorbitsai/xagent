@@ -467,7 +467,7 @@ class WorkspaceFileOperations:
                 self.workspace,
                 resolved_path,
                 READ_FILE_CACHE_VARIANT,
-                extract_text_from_document,
+                extract_document,
             )
             logger.debug(
                 "Successfully extracted %d characters from document %s",

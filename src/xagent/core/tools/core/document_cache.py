@@ -8,6 +8,11 @@ execution-scope segments) and per output variant, and live under the storage
 root instead of a workspace so they never show up in user file lists or
 sandbox mounts.
 
+A result that does not cover the whole document is stored as an incomplete
+entry and kept only briefly: read_file answers from a PDF's text layer when
+recognition is unavailable, and that answer is worth reusing for a moment but
+should be retried rather than served for days.
+
 The cache is an accelerator, not the source of truth: an entry is written
 atomically next to its final name, so a reader sees either the previous entry
 or the complete new one, never a half-written file.

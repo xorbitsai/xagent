@@ -9,7 +9,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from xagent.config import CELERY_BROKER_URL, CELERY_ENABLED
+from xagent.config import (
+    CELERY_BROKER_URL,
+    CELERY_ENABLED,
+    KB_DEEPDOC_RETRY_DELAY_SECONDS,
+    KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
+    KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
+)
 from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionConfig,
     IngestionResult,
@@ -2717,6 +2723,16 @@ TOO_MANY_PAGES_REASON = (
 )
 
 
+def _clear_recognition_retry_overrides(monkeypatch) -> None:
+    """Pin a test to the retry defaults, whatever the checkout's .env says."""
+    for name in (
+        KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
+        KB_DEEPDOC_RETRY_DELAY_SECONDS,
+        KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _recognition_outage_result(
     *,
     retryable: bool = True,
@@ -2896,6 +2912,7 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
 
     generation_id = "11111111-1111-4111-8111-111111111111"
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-defer.db")
@@ -2987,6 +3004,7 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
 
     SessionLocal = _init_test_db(tmp_path / f"kb-recognition-wait-{expected_delay}.db")
     db = SessionLocal()
@@ -3522,8 +3540,12 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
     id, and would outlive a wait that later gives up on a collection migration.
     The staged file, the target reservation and the wait count are the next
     run's, so those stay; the next run rebuilds the collection, registers the
-    document again and publishes it.
+    document again and publishes it. The withdrawal runs in the transaction
+    that holds the target's row lock, so a newer upload cannot be admitted
+    between the check that says this run still owns the document and the
+    deletion of it.
     """
+    from xagent.web.api import kb as kb_api
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
@@ -3564,11 +3586,22 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
             job_id=str(job.id),
             file_sha256="0" * 64,
         )
+        deletions_in_the_target_locks_transaction: list[bool] = []
+        real_delete_document = kb_api.delete_document
+
+        def delete_document_while_the_target_is_still_ours(*args, **kwargs):
+            deletions_in_the_target_locks_transaction.append(db.in_transaction())
+            return real_delete_document(*args, **kwargs)
+
+        monkeypatch.setattr(
+            kb_api, "delete_document", delete_document_while_the_target_is_still_ours
+        )
 
         with pytest.raises(BackgroundJobDeferred) as raised:
             handle_kb_ingest_document(db, job)
 
         assert f"({RECOGNITION_REASON})" in str(raised.value)
+        assert deletions_in_the_target_locks_transaction == [True]
         # Nothing this run registered survives the wait...
         assert _listed_document_ids("deferred_meta_kb", int(user.id)) == []
         assert _collection_metadata("deferred_meta_kb") is None
@@ -3662,10 +3695,15 @@ def test_kb_document_job_ends_when_a_newer_upload_takes_the_target_while_it_pars
     """A run that lost the target does not wait and does not undo the newer one.
 
     The newer upload arrived while this run parsed, so no commit gate saw it.
-    The run gives back the document it registered, leaves the collection it
-    shares for the newer upload to fill, and reports instead of waiting.
+    The document id is shared with that upload, which means the row this run
+    registered is the row the newer one now holds: the run reports instead of
+    waiting, leaves the collection for the newer upload to fill, and removes
+    nothing -- not even the row it registered itself.
     """
     from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.core.tools.core.RAG_tools.utils.string_utils import (
+        generate_deterministic_doc_id,
+    )
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
         handle_kb_ingest_document,
@@ -3739,14 +3777,160 @@ def test_kb_document_job_ends_when_a_newer_upload_takes_the_target_while_it_pars
         result = handle_kb_ingest_document(db, job)
 
         assert result["status"] == "superseded"
-        # The row this run registered is gone, and no wait was queued.
-        assert _listed_document_ids("overtaken_kb", int(user.id)) == []
+        # The shared row is the newer upload's now, so this run leaves it, and
+        # no wait was queued.
+        assert _listed_document_ids("overtaken_kb", int(user.id)) == [
+            generate_deterministic_doc_id(
+                "overtaken_kb", "14141414-1414-4141-8141-141414141414"
+            )
+        ]
         # The collection is the newer upload's to fill, so this run leaves it.
         assert _collection_metadata("overtaken_kb") is not None
         db.refresh(job)
         assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
         assert not staged_file.exists()
         assert not target_file.exists()
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_what_the_upload_that_took_the_target_published(
+    tmp_path, monkeypatch
+):
+    """The run that lost the target may not delete the newer upload's document.
+
+    The newer upload of the same path is admitted while this run waits on
+    recognition, stores its document under the same deterministic id, runs the
+    whole pipeline and publishes. The retryable recognition failure that ends
+    the older run then meets a document that is the newer upload's: the
+    withdrawal has to ask the target who owns it now before deleting anything,
+    so nothing of the published document -- not its parse, chunks or vectors, not
+    its canonical bytes, not its job result -- goes with the older run.
+    """
+    from xagent.core.tools.core.RAG_tools.management import get_document_stats
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.web.jobs import tasks as tasks_module
+    from xagent.web.jobs.kb_tasks import _DEEPDOC_REMOTE_ATTEMPTS_KEY
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    collection = "republished_kb"
+    file_id = "15151515-1515-4151-8151-151515151515"
+    first_generation = "16161616-1616-4161-8161-161616161616"
+    second_generation = "17171717-1717-4171-8171-171717171717"
+    published_contents = b"published by the upload that took the target"
+    # The newer upload's parse runs (and passes) inside the older run's pause,
+    # which spends the first verdict; the older run's own parse is the failure.
+    _fail_recognition_on(monkeypatch, [None, (True, RECOGNITION_REASON)])
+    failing_parse = document_ingestion.parse_document
+    newer_job_ids: list[str] = []
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-republished.db")
+    db = SessionLocal()
+    try:
+        user, job, older_staged, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-republished",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the run that loses the target",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=first_generation,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            file_id=file_id,
+            generation_id=first_generation,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
+        )
+
+        def parse_document_while_a_newer_upload_runs(*args, **kwargs):
+            if newer_job_ids:
+                # The newer upload's own parse, inside the older run's pause.
+                return failing_parse(*args, **kwargs)
+            # The user uploads new content to the same path; its submit path is
+            # the real one, and its worker runs to completion here.
+            collection_existed_before, document_existed_before = (
+                _existence_stamps_at_submit(collection, file_id)
+            )
+            _, newer_job, _, _ = _staged_document_job(
+                db,
+                tmp_path,
+                user=user,
+                collection=collection,
+                file_id=file_id,
+                filename="doc.txt",
+                mime_type="text/plain",
+                contents=published_contents,
+                collection_existed_before=collection_existed_before,
+                document_existed_before=document_existed_before,
+                generation_id=second_generation,
+                staged_dir="stage-newer",
+            )
+            newer_job_ids.append(str(newer_job.id))
+            admit_kb_ingest_target(
+                db,
+                user_id=int(user.id),
+                collection=collection,
+                target_path=str(target_file),
+                file_id=file_id,
+                generation_id=second_generation,
+                job_id=str(newer_job.id),
+                file_sha256="1" * 64,
+            )
+            tasks_module.execute_background_job.apply(
+                args=[str(newer_job.id)], throw=False
+            )
+            # Recognition gives up on the older run only after all that.
+            return failing_parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            document_ingestion,
+            "parse_document",
+            parse_document_while_a_newer_upload_runs,
+        )
+
+        outcome = tasks_module.execute_background_job.apply(
+            args=[str(job.id)], throw=False
+        )
+
+        assert outcome.result["status"] == "superseded"
+        assert outcome.result["published"] is False
+
+        db.expire_all()
+        published = (
+            db.query(BackgroundJob).filter(BackgroundJob.id == newer_job_ids[0]).first()
+        )
+        assert published is not None
+        assert published.status == BackgroundJobStatus.SUCCEEDED.value
+        published_result = dict(published.result)
+        assert published_result["status"] == "success"
+        assert published_result["chunk_count"] > 0
+        doc_id = published_result["doc_id"]
+
+        # The newer upload's document is still the collection's only one, with
+        # its parse, chunks and vectors untouched.
+        assert _listed_document_ids(collection, int(user.id)) == [doc_id]
+        stats = get_document_stats(collection, doc_id, user_id=int(user.id))
+        assert stats.data is not None
+        assert stats.data.parse_count > 0
+        assert stats.data.chunk_count == published_result["chunk_count"]
+        assert stats.data.embedding_count == published_result["embedding_count"]
+        # So is what it published to the canonical path.
+        assert target_file.read_bytes() == published_contents
+        # The failing run queued no wait and removed only its own staged file.
+        older = db.query(BackgroundJob).filter(BackgroundJob.id == str(job.id)).first()
+        assert older is not None
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in older.payload
+        assert not older_staged.exists()
     finally:
         db.close()
 

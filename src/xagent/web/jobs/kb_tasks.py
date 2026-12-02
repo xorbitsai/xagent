@@ -5,6 +5,8 @@ import hashlib
 import logging
 import math
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -53,7 +55,10 @@ from ..models.database import get_session_local, release_db_connection_if_clean
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..services.background_jobs import update_job_progress
-from ..services.kb_ingest_targets import is_latest_kb_ingest_generation
+from ..services.kb_ingest_targets import (
+    hold_kb_ingest_generation,
+    is_latest_kb_ingest_generation,
+)
 from ..services.kb_reference_protection import coordinate_ingest_job
 from ..services.quota_hooks import get_standalone_gate
 from ..tracking.standalone_usage import StandaloneUsageRefused, usage_scope
@@ -173,6 +178,32 @@ def _deepdoc_remote_wait_number(
     return attempt
 
 
+@contextmanager
+def _staged_document_generation_lock(
+    db: Session, payload: dict[str, Any]
+) -> Iterator[bool]:
+    """Answer whether this run owns the target, holding its row lock.
+
+    ``_is_staged_document_generation_latest`` answers the same question and
+    ends the transaction it read under, which is all a caller that only looks
+    needs. A caller that deletes by the answer needs the answer to keep holding
+    while it deletes: the deterministic document id is shared with every upload
+    of this path, so an admission that lands in between takes the same row and
+    hands this run's deletion to the newer upload's data.
+    """
+    if not _has_generation_gate(payload):
+        yield True
+        return
+    with hold_kb_ingest_generation(
+        db,
+        user_id=int(payload["user_id"]),
+        collection=str(payload["collection"]),
+        target_path=str(payload["target_path"]),
+        generation_id=str(payload["generation_id"]),
+    ) as current:
+        yield current
+
+
 def _withdraw_staged_document_for_deferral(
     db: Session, payload: dict[str, Any], result: IngestionResult
 ) -> bool:
@@ -187,9 +218,16 @@ def _withdraw_staged_document_for_deferral(
     while the staged file, the target reservation and the wait count belong to
     the next run and stay.
 
-    Returns whether the job may wait: False when the row could not be withdrawn
-    (the caller reports the failure rather than waiting on state it could not
-    clean up) or when a newer upload took the target meanwhile.
+    The row is not this run's private row, though: every upload of this path
+    stores its document under the same id. A newer upload admitted while this
+    run parsed owns whatever is stored there now, so the withdrawal asks what
+    the terminal rollback asks -- whether this run's generation still owns the
+    target -- and holds the target's row lock until the deletion is done, so no
+    admission can land between that answer and the deletion.
+
+    Returns whether the job may wait: False when a newer upload owns the target
+    (this run is superseded and must remove nothing) or when the row could not
+    be withdrawn.
     """
     from ..api.kb import _ingested_document_identity, _rollback_ingested_document
 
@@ -197,13 +235,16 @@ def _withdraw_staged_document_for_deferral(
     if not register_created:
         return True
     try:
-        _rollback_ingested_document(
-            collection_name=str(payload["collection"]),
-            result=result,
-            user_id=int(payload["user_id"]),
-            is_admin=bool(payload.get("is_admin", False)),
-            label="recognition wait",
-        )
+        with _staged_document_generation_lock(db, payload) as current:
+            if not current:
+                return False
+            _rollback_ingested_document(
+                collection_name=str(payload["collection"]),
+                result=result,
+                user_id=int(payload["user_id"]),
+                is_admin=bool(payload.get("is_admin", False)),
+                label="recognition wait",
+            )
         # A collection this upload created is empty again, so its metadata goes
         # under the same rule the terminal rollback uses: new and empty only.
         return _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -530,7 +571,10 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             # this document, so the upload keeps its staged file and its target
             # reservation while the job waits to try again. The document row
             # does not wait, so a newer upload of the same path cannot inherit
-            # it; the run that finally fails rolls back its own row.
+            # it; the run that finally fails rolls back its own row. A run that
+            # lost the target while it parsed withdrew nothing -- that is the
+            # newer upload's row now -- and a newer upload taking the target
+            # over while this run waits is handled by the generation check.
             attempt = _deepdoc_remote_wait_number(job, result)
             if attempt is None:
                 result_payload["message"] = _deepdoc_remote_failure_message(result)

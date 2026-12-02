@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -108,7 +110,7 @@ def admit_kb_ingest_target(
         return target
 
 
-def is_latest_kb_ingest_generation(
+def _generation_owns_target(
     db: Session,
     *,
     user_id: int,
@@ -116,6 +118,7 @@ def is_latest_kb_ingest_generation(
     target_path: str,
     generation_id: str | None,
 ) -> bool:
+    """Whether ``generation_id`` still owns the target, read under its lock."""
     if not generation_id:
         return False
 
@@ -133,6 +136,57 @@ def is_latest_kb_ingest_generation(
         and target.deleted_at is None
         and str(target.latest_generation_id) == generation_id
     )
+
+
+def is_latest_kb_ingest_generation(
+    db: Session,
+    *,
+    user_id: int,
+    collection: str,
+    target_path: str,
+    generation_id: str | None,
+) -> bool:
+    return _generation_owns_target(
+        db,
+        user_id=user_id,
+        collection=collection,
+        target_path=target_path,
+        generation_id=generation_id,
+    )
+
+
+@contextmanager
+def hold_kb_ingest_generation(
+    db: Session,
+    *,
+    user_id: int,
+    collection: str,
+    target_path: str,
+    generation_id: str | None,
+) -> Iterator[bool]:
+    """Answer whether this generation owns the target, holding its row lock.
+
+    ``is_latest_kb_ingest_generation`` is enough for a caller that only reads
+    the answer. A caller that *acts* on it -- removing what the generation
+    stored -- cannot use it: an admission takes the same row lock, so an answer
+    that stops being true before the caller's write lands removes what the
+    newer upload now holds. Keeping the lock until the block exits makes the
+    check and that write one step with respect to admission.
+
+    The transaction ends on the way out, so the caller enters with a clean one
+    and must not leave pending ORM changes in the block.
+    """
+    owned = _generation_owns_target(
+        db,
+        user_id=user_id,
+        collection=collection,
+        target_path=target_path,
+        generation_id=generation_id,
+    )
+    try:
+        yield owned
+    finally:
+        db.rollback()
 
 
 def release_kb_ingest_target_generation(

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from xagent.config import KB_DEEPDOC_RETRY_DELAY_SECONDS
 from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionResult,
     deepdoc_remote_unavailable_message,
@@ -172,8 +173,10 @@ async def _post_ingest(tmp_path, result: IngestionResult):
     ],
 )
 async def test_ingest_answers_503_with_a_wait_for_unavailable_recognition(
-    tmp_path, result_kwargs, expected_retry_after
+    tmp_path, monkeypatch, result_kwargs, expected_retry_after
 ) -> None:
+    # The fallback this test pins is the default, not whatever .env sets.
+    monkeypatch.delenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, raising=False)
     response = await _post_ingest(tmp_path, _outage_result(**result_kwargs))
 
     assert response.status_code == 503

@@ -179,6 +179,36 @@ def raising(exc: BaseException):
     return fail
 
 
+class WaitingLock:
+    """Per-key lock that reports when a thread has to wait for it.
+
+    Stands in for ``threading.Lock`` in a slot the test prepares, so a reader
+    blocked on an extraction lock can be told apart from one that has not
+    arrived yet.
+    """
+
+    def __init__(self, waiting: threading.Event):
+        self._waiting = waiting
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not blocking:
+            return self._lock.acquire(blocking=False)
+        if self._lock.acquire(blocking=False):
+            return True
+        self._waiting.set()
+        return self._lock.acquire(blocking=True, timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
 @pytest.fixture
 def snapshot_removal_failures(monkeypatch):
     """Make removing a parse snapshot raise after removing what it could."""
@@ -1535,7 +1565,9 @@ class TestCacheConcurrency:
     def test_two_threads_extract_once(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
         entered = threading.Event()
+        waiting = threading.Event()
         release = threading.Event()
         calls: list[str] = []
         results: dict[str, object] = {}
@@ -1557,15 +1589,27 @@ class TestCacheConcurrency:
             except BaseException as exc:  # surfaced by the assertions below
                 results[name] = exc
 
+        # The key's lock reports the moment a thread has to wait for it, so
+        # the first reader is released only once the second one is there.
+        with document_cache._locks_guard:
+            document_cache._locks[str(entry)] = document_cache._LockSlot(
+                lock=WaitingLock(waiting), users=0
+            )
         first = threading.Thread(target=worker, args=("first",))
         first.start()
         assert entered.wait(timeout=5)
+
         second = threading.Thread(target=worker, args=("second",))
         second.start()
+        assert waiting.wait(timeout=5)
+        assert len(calls) == 1
+
         release.set()
         first.join(timeout=5)
         second.join(timeout=5)
 
+        assert not first.is_alive()
+        assert not second.is_alive()
         assert results == {"first": "parsed once", "second": "parsed once"}
         assert_snapshot_calls(calls, path)
         assert document_cache._locks == {}

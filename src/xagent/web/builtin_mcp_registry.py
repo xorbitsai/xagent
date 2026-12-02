@@ -332,7 +332,11 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
             # Left blank so ZOHO_DESK_CLIENT_ID/ZOHO_DESK_CLIENT_SECRET/
             # ZOHO_DESK_REDIRECT_URI are read at request time, as for
             # Zendesk. One API Console client with multi-DC enabled serves
-            # every data center.
+            # every data center. Zoho gives each enabled data center its own
+            # client secret by default; this sends one secret everywhere, so
+            # the client must have "Use the same OAuth credentials for all
+            # data centers" selected and ZOHO_DESK_CLIENT_SECRET holds that
+            # shared (default) secret.
             "client_id": "",
             "client_secret": "",
             # Authorization always starts on accounts.zoho.com; Zoho then

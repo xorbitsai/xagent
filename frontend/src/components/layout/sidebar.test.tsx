@@ -417,6 +417,22 @@ describe("Sidebar workspace menu", () => {
     expect(screen.queryByRole("link", { name: "nav.teammates" })).not.toBeInTheDocument()
   })
 
+  it("re-opens Builder for a Builder route after it was collapsed on another page", () => {
+    const { rerender } = render(<Sidebar />)
+    const builder = () => screen.getByRole("button", { name: "nav.builder" })
+    fireEvent.click(builder())
+    fireEvent.click(builder())
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+    rerender(<Sidebar />)
+    // A manual collapse holds while the route stays the same.
+    expect(builder()).toHaveAttribute("aria-expanded", "false")
+
+    routeState.pathname = "/workforces"
+    rerender(<Sidebar />)
+    expect(builder()).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByRole("link", { name: "nav.teammates" })).toHaveAttribute("aria-current", "page")
+  })
+
   it("keeps Builder in the phone home's account menu, which has no footer", async () => {
     render(<Sidebar variant="mobile-home" />)
     expect(screen.queryByRole("button", { name: "nav.builder" })).not.toBeInTheDocument()

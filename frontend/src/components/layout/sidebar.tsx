@@ -985,7 +985,8 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
             <Wrench className="h-4 w-4" /> {t("nav.toolsAndApps")}
           </button>
           <button onClick={() => setRoutinesOpen(true)} className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-white hover:text-foreground"><RotateCcw className="h-4 w-4" /> {t("workspace.recurringJobs")}</button>
-          {builderNavigationGroups.map((group) => <SectionMenu key={group.id ?? group.title} group={group} pathname={pathname} t={t} tone="sidebar" />)}
+          {/* Keyed by route so a manual collapse holds on this page but never hides the active Builder item after navigating. */}
+          {builderNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} tone="sidebar" />)}
         </div>
 
         <div ref={userMenuRef} className="relative border-t border-[#ececf1] p-2.5">

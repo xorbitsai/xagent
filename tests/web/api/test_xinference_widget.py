@@ -1,18 +1,20 @@
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, Response
+from pydantic import SecretStr
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
-from xagent.web import jwt_codec
+from xagent.web import jwt_codec, xinference_integration
 from xagent.web.api import widget as widget_api
 from xagent.web.api.widget import WidgetAuthRequest, authenticate_widget
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
-from xagent.web.models.agent import Agent
+from xagent.web.models.agent import Agent, AgentStatus, XinferenceWidgetBinding
 from xagent.web.models.database import Base
 from xagent.web.models.mcp import MCPServer, UserMCPServer
 from xagent.web.models.task import Task
@@ -29,6 +31,105 @@ from xagent.web.xinference_integration import (
 _SESSION = "widget-session:" + "a" * 43
 _SECRET = b"x" * 32
 _URL = "https://xinference.example/v1/assistant/mcp"
+
+
+def test_admin_can_pair_an_owned_widget_without_environment_settings(monkeypatch):
+    monkeypatch.setattr(XinferenceWidget, "configured", lambda: None)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        user = User(username="owner", password_hash="unused", is_admin=True)
+        other = User(username="other", password_hash="unused", is_admin=True)
+        db.add_all([user, other])
+        db.flush()
+        agent = Agent(
+            user_id=user.id,
+            name="Assistant",
+            status=AgentStatus.PUBLISHED,
+            widget_enabled=True,
+            widget_key="test-widget-key",
+        )
+        connector = MCPServer(
+            name="Xinference", url=_URL, transport="streamable_http", managed="external"
+        )
+        db.add_all([agent, connector])
+        db.flush()
+        db.add(UserMCPServer(user_id=user.id, mcpserver_id=connector.id, is_owner=True))
+        db.commit()
+
+        monkeypatch.setattr(
+            xinference_integration,
+            "get_optional_session_local",
+            lambda: lambda: nullcontext(db),
+        )
+        request = xinference_integration.BindingRequest(
+            connector_id=connector.id, shared_secret=SecretStr("s" * 43)
+        )
+        with pytest.raises(HTTPException) as denied:
+            xinference_integration._require_admin(SimpleNamespace(is_admin=False))
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as not_owner:
+            xinference_integration.bind_widget(agent.id, request, other, db)
+        assert not_owner.value.status_code == 404
+        missing_connector = request.model_copy(
+            update={"connector_id": connector.id + 1}
+        )
+        with pytest.raises(HTTPException) as invalid_connector:
+            xinference_integration.bind_widget(agent.id, missing_connector, user, db)
+        assert invalid_connector.value.status_code == 404
+
+        for _ in range(2):
+            assert xinference_integration.bind_widget(agent.id, request, user, db) == {
+                "agent_id": agent.id
+            }
+        binding = db.get(XinferenceWidgetBinding, agent.id)
+        assert binding is not None
+        assert binding.encrypted_secret != "s" * 43
+        assert xinference_integration._requires_ticket(agent.id)
+
+        grant = jwt_codec.encode(
+            {
+                "sub": _SESSION,
+                "aud": "xagent:xinference-widget",
+                "agent_id": agent.id,
+                "exp": int(time.time()) + 60,
+                "origin": "https://console.example",
+            },
+            "s" * 43,
+            algorithm="HS256",
+        )
+        with pytest.raises(HTTPException) as wrong_agent:
+            exchange_widget_ticket(
+                TicketRequest(grant=grant, agent_id=agent.id + 1), Response(), db
+            )
+        assert wrong_agent.value.status_code == 403
+        ticket = exchange_widget_ticket(
+            TicketRequest(grant=grant, agent_id=agent.id), Response(), db
+        )
+        claims = jwt_codec.decode(
+            ticket["ticket"], JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM]
+        )
+        assert claims["guest_id"] == _SESSION
+        task = Task(
+            user_id=user.id,
+            agent_id=agent.id,
+            title="List models",
+            source="widget",
+            agent_config={
+                "widget_agent_id": agent.id,
+                "widget_signed_visitor": True,
+                "guest_id": _SESSION,
+            },
+        )
+        db.add(task)
+        db.commit()
+        headers = xinference_integration._resolve_mcp_task_headers(
+            db, url=_URL, task_id=task.id, user_id=user.id
+        )
+        assert headers["x-xinference-session"] == _SESSION
+        assert not xinference_integration._resolve_mcp_task_headers(
+            db, url=f"{_URL}/other", task_id=task.id, user_id=user.id
+        )
 
 
 @pytest.mark.parametrize(

@@ -303,8 +303,18 @@ async def _create_knowledge_base_from_file_impl(
                 )
                 continue
 
-            if not result.produced_documents:
-                errors.append(f"Failed to ingest {record.filename}: {result.message}")
+            # A run that registered the document but failed a later step leaves
+            # an empty document behind, and ``produced_documents`` alone counts
+            # that as success. So a status other than "success" fails the file
+            # too. ``result.message`` is deliberately not interpolated, for the
+            # same reason as the arms above: it carries whatever the failing
+            # step raised, which can embed the source path, and this string
+            # reaches the model. The step name is enough to act on.
+            if result.status != "success" or not result.produced_documents:
+                errors.append(
+                    f"Failed to ingest {record.filename} "
+                    f"(failed at step {result.failed_step})"
+                )
             else:
                 ingested_count += 1
                 logger.info(

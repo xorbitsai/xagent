@@ -28,8 +28,12 @@ vi.mock("./TraceEventRenderer", async () => {
   )
   return {
     ...actual,
-    TraceEventRenderer: ({ collapseSteps }: { collapseSteps?: boolean }) => (
-      <div data-testid="trace-renderer" data-collapse-steps={String(!!collapseSteps)} />
+    TraceEventRenderer: ({ collapseSteps, events }: { collapseSteps?: boolean; events?: unknown[] }) => (
+      <div
+        data-testid="trace-renderer"
+        data-collapse-steps={String(!!collapseSteps)}
+        data-events={JSON.stringify(events)}
+      />
     ),
   }
 })
@@ -72,6 +76,38 @@ afterEach(() => {
 })
 
 describe("ChatMessage process view", () => {
+  it("shows tool activity without reasoning, arguments or raw results", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content="Here is the answer"
+        showProcessView={false}
+        toolCallsOnly
+        traceEvents={[
+          { event_type: "llm_call_start", data: { description: "private reasoning" } },
+          {
+            event_type: "tool_execution_start",
+            data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "secret" } },
+          },
+          {
+            event_type: "tool_execution_end",
+            data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "private result" },
+          },
+          {
+            event_type: "tool_execution_failed",
+            data: { tool_name: "remote_lookup", tool_call_id: "failed-call", error: RAW_ERROR },
+          },
+        ]}
+      />,
+    )
+
+    expect(JSON.parse(screen.getByTestId("trace-renderer").dataset.events!)).toEqual([
+      { event_type: "tool_execution_start", data: { tool_name: "web_search", tool_call_id: "call" } },
+      { event_type: "tool_execution_end", data: { tool_name: "web_search", tool_call_id: "call", success: true } },
+      { event_type: "tool_execution_failed", data: { tool_name: "remote_lookup", tool_call_id: "failed-call" } },
+    ])
+  })
+
   it("renders the trace for internal pages", () => {
     render(
       <ChatMessage

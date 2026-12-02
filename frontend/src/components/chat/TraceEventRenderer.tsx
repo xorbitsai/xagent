@@ -217,6 +217,7 @@ interface TraceEventRendererProps {
   onOpenExecutionPlan?: () => void;
   onAgentExecutionClick?: (execution: AgentExecutionSummary) => void;
   defaultExpandSteps?: boolean;
+  toolCallsOnly?: boolean;
   // Steps that would open on mount (running, failed, paused, interrupted) start
   // folded instead. `defaultExpandSteps` still wins for a caller that sets both.
   collapseSteps?: boolean;
@@ -351,6 +352,7 @@ export function processTraceEvents(
   t: Translate,
   taskStatus?: string,
   tDynamic?: TranslateDynamic,
+  toolCallsOnly = false,
 ): ProcessedStep[] {
     const stepsMap = new Map<string, ProcessedStep>();
     // Steps that ever had more than one tool in flight at once. Their step-level
@@ -516,6 +518,11 @@ export function processTraceEvents(
 
       const step = stepsMap.get(stepId)!;
       const eventId = event.event_id || `event-${index}`;
+
+      if (toolCallsOnly && !step.stepName) {
+        step.stepName = t('traceEventRenderer.toolCallsLabel');
+        step.status = 'running';
+      }
 
       if ((isWorkforceDelegation || isDelegatedChildEvent) && workerTaskId) {
         const previousExecution = step.agentExecution;
@@ -1061,11 +1068,11 @@ export function processTraceEvents(
     return steps;
 }
 
-function useProcessedSteps(events: TraceEvent[], taskStatus?: string): ProcessedStep[] {
+function useProcessedSteps(events: TraceEvent[], taskStatus: string | undefined, toolCallsOnly: boolean): ProcessedStep[] {
   const { t, tDynamic } = useI18n();
   return useMemo(
-    () => processTraceEvents(events, t, taskStatus, tDynamic),
-    [events, taskStatus, t, tDynamic],
+    () => processTraceEvents(events, t, taskStatus, tDynamic, toolCallsOnly),
+    [events, taskStatus, t, tDynamic, toolCallsOnly],
   );
 }
 
@@ -1457,6 +1464,7 @@ const ToolDetailsRenderer = ({ action, filesDisabled, onOpenTerminal, isRunning,
 interface StepActionItemProps {
   action: StepAction;
   filesDisabled: boolean;
+  showToolStatus: boolean;
   onViewDetail: (action: StepAction) => void;
   onOpenTerminal: (code: string, output: string, toolName: string, filePath?: string) => void;
   onFileClick?: (filePath: string, fileName: string) => void;
@@ -1466,6 +1474,7 @@ interface StepActionItemProps {
 function StepActionItem({
   action,
   filesDisabled,
+  showToolStatus,
   onViewDetail,
   onOpenTerminal,
   onFileClick,
@@ -1725,6 +1734,11 @@ function StepActionItem({
           </div>
         </div>
         <div className="flex items-center gap-2 flex-shrink-0">
+          {showToolStatus && displayAction.type === 'tool' && (
+            <span className={cn("whitespace-nowrap", isFailed ? "text-destructive" : "text-muted-foreground")}>
+              {t(`agent.layout.status.${displayAction.status}`)}
+            </span>
+          )}
           <span className="text-[10px] opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground/50">
             {new Date(displayAction.timestamp).toLocaleString([], {
               month: 'numeric',
@@ -1798,6 +1812,7 @@ interface StepItemProps {
   step: ProcessedStep;
   index: number;
   filesDisabled: boolean;
+  showToolStatus: boolean;
   onOpenTerminal: (code: string, output: string, toolName: string, filePath?: string) => void;
   onViewDetail: (action: StepAction) => void;
   onFileClick?: (filePath: string, fileName: string) => void;
@@ -1811,6 +1826,7 @@ function StepItem({
   step,
   index,
   filesDisabled,
+  showToolStatus,
   onOpenTerminal,
   onViewDetail,
   onFileClick,
@@ -1964,6 +1980,7 @@ function StepItem({
                   key={action.id}
                   action={action}
                   filesDisabled={filesDisabled}
+                  showToolStatus={showToolStatus}
                   onViewDetail={onViewDetail}
                   onOpenTerminal={onOpenTerminal}
                   onFileClick={onFileClick}
@@ -1979,7 +1996,7 @@ function StepItem({
 }
 
 // Main TraceEventRenderer Component
-export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false }: TraceEventRendererProps) {
+export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false, toolCallsOnly = false }: TraceEventRendererProps) {
   const { t } = useI18n();
   const { filesDisabled, openFilePreview, dispatch } = useApp();
   const sanitizedEvents = useMemo(() => sanitizeTraceEvents(events), [events]);
@@ -1987,7 +2004,7 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
     taskStatus,
     traceEvents: sanitizedEvents,
   });
-  const steps = useProcessedSteps(sanitizedEvents, processStatus);
+  const steps = useProcessedSteps(sanitizedEvents, processStatus, toolCallsOnly);
   const router = useRouter();
 
 
@@ -2139,12 +2156,13 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
               step={step}
               index={index}
               filesDisabled={filesDisabled}
+              showToolStatus={toolCallsOnly}
               onOpenTerminal={handleOpenTerminal}
               onViewDetail={handleViewActionDetail}
               onFileClick={filesDisabled ? undefined : openFilePreview}
               onAgentClick={handleAgentClick}
               onAgentExecutionClick={onAgentExecutionClick}
-              defaultExpanded={defaultExpandSteps}
+              defaultExpanded={defaultExpandSteps || toolCallsOnly}
               startCollapsed={collapseSteps}
             />
           ))}

@@ -28,6 +28,7 @@ function LegacyWidgetChat({ routeToken }: { routeToken: string }) {
       searchAgentId={searchParams.get("agent_id") ? parseInt(searchParams.get("agent_id") as string, 10) : null}
       embedTicket={fragmentTicket || searchParams.get("embed_ticket")}
       widgetKey={searchParams.get("widget_key")}
+      showToolProcess={searchParams.get("process_view") === "tools"}
     />
   )
 }

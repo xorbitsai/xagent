@@ -90,6 +90,22 @@ describe("widget bootstrap", () => {
       .toBe("clipboard-write; microphone")
   })
 
+  it.each([
+    [{}, null],
+    [{ "data-show-tool-calls": "false" }, null],
+    [{ "data-show-tool-calls": "true" }, "tools"],
+  ] as const)("opts a widget-key embed into tool calls with %j", async (attrs, expected) => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ticket: "ticket/one", agent_id: 17 }), {
+      headers: { "Content-Type": "application/json" },
+    }))
+    runWidget({ "data-widget-key": "widget-secret", ...attrs })
+    openWidget()
+
+    const iframe = document.querySelector<HTMLIFrameElement>(".xagent-widget-iframe")
+    await vi.waitFor(() => expect(iframe?.src).toContain("embed_ticket="))
+    expect(new URL(iframe!.src).searchParams.get("process_view")).toBe(expected)
+  })
+
   describe("data-voice microphone delegation", () => {
     const GRANT = "eyJhbGciOiJIUzI1NiJ9.grant-one.sig"
     const cases: Array<[string, string | undefined, boolean, boolean]> = [

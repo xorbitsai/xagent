@@ -35,6 +35,7 @@ interface PublicAgentChatPageProps {
   searchAgentId?: number | null
   embedTicket?: string | null
   widgetKey?: string | null
+  showToolProcess?: boolean
 }
 
 type PublicAuthResult = {
@@ -80,6 +81,7 @@ interface PublicConversationContentProps {
   suggestedPrompts: string[]
   onAuthInvalidated?: () => void
   voiceCallOffered?: boolean
+  showToolProcess?: boolean
 }
 
 // WS-close reasons that mean "this session isn't usable as-is" rather than a
@@ -164,6 +166,7 @@ type PublicMessageConfig = Record<string, unknown>
 
 function PublicConversationContent({
   authMode,
+  showToolProcess = false,
   routeToken,
   normalizedGuestId,
   accessToken,
@@ -619,10 +622,9 @@ function PublicConversationContent({
             showTokenUsage={false}
             showDagPreview={false}
             showTaskFiles={false}
-            // A visitor on a customer's site gets the answer, not the run: no
-            // reasoning, no tool arguments, no raw tool output. Share links
-            // keep the trace — #1041 scopes the hiding to the widget only.
+            // Widgets can opt into tool activity. Share links keep their full trace.
             showProcessView={authMode === "share"}
+            toolCallsOnly={showToolProcess}
             hideFileUpload={false}
             hideConfig={true}
             compactInput={true}
@@ -644,6 +646,7 @@ export function PublicAgentChatPage({
   searchAgentId = null,
   embedTicket = null,
   widgetKey = null,
+  showToolProcess = false,
 }: PublicAgentChatPageProps) {
   const { t } = useI18n()
   const normalizedGuestId = authMode === "widget" ? (guestId || "anonymous") : null
@@ -826,6 +829,7 @@ export function PublicAgentChatPage({
     <AppProvider token={publicAccessToken} transport={transport}>
       <PublicConversationContent
         authMode={authMode}
+        showToolProcess={authMode === "widget" && showToolProcess}
         routeToken={routeToken}
         normalizedGuestId={guestIdFromToken(resolvedAuthResult.access_token, normalizedGuestId ?? "anonymous")}
         accessToken={resolvedAuthResult.access_token}

@@ -73,6 +73,37 @@ vi.mock("@/components/file/pptx-preview-renderer", () => ({
 import { TraceEventRenderer } from "./TraceEventRenderer"
 
 describe("TraceEventRenderer", () => {
+  it("shows each Widget tool's terminal status even when the task recovers and completes", () => {
+    const events = [
+      {
+        event_type: "tool_execution_start",
+        data: { tool_name: "remote_lookup", tool_call_id: "remote" },
+      },
+      {
+        event_type: "tool_execution_failed",
+        data: { tool_name: "remote_lookup", tool_call_id: "remote" },
+      },
+      {
+        event_type: "tool_execution_start",
+        data: { tool_name: "local_lookup", tool_call_id: "local" },
+      },
+      {
+        event_type: "tool_execution_end",
+        data: { tool_name: "local_lookup", tool_call_id: "local", success: true },
+      },
+    ]
+    const { rerender } = render(
+      <TraceEventRenderer events={events.slice(0, 1)} taskStatus="running" toolCallsOnly />,
+    )
+    expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.running/ })).toBeInTheDocument()
+
+    rerender(<TraceEventRenderer events={events} taskStatus="completed" toolCallsOnly />)
+
+    expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.failed/ })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /Local Lookup.*agent.layout.status.completed/ })).toBeInTheDocument()
+    expect(screen.queryByText("agent.layout.status.running")).not.toBeInTheDocument()
+  })
+
   it("renders a failed DAG end correctly both live and after replay", () => {
     const events = [
       {

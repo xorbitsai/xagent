@@ -57,6 +57,7 @@ interface TaskConversationPanelProps {
   // each answer. Off for the embedded widget, where a visitor should see the
   // answer and a status line, not the run; share links keep it on.
   showProcessView?: boolean
+  toolCallsOnly?: boolean
   // Starts the execution trace's steps folded, so the visitor opens one only on
   // request. Only the initial state of a step changes; with `showProcessView`
   // off there is no trace to fold.
@@ -304,6 +305,7 @@ export function TaskConversationPanel({
   showDagPreview = mode === "page",
   showTaskFiles = mode === "page",
   showProcessView = true,
+  toolCallsOnly = false,
   collapseProcessSteps = false,
   hideFileUpload = false,
   hideConfig = mode === "embedded-preview",
@@ -1112,6 +1114,7 @@ export function TaskConversationPanel({
                         rawContent={item.rawContent}
                         traceEvents={item.traceEvents as any || []}
                         showProcessView={showProcessView}
+                        toolCallsOnly={toolCallsOnly}
                         collapseProcessSteps={collapseProcessSteps}
                         showInterruptedStatus={item.showInterruptedStatus}
                         processStatus={item.status === "interrupted" ? "interrupted" : item.processStatus}
@@ -1153,6 +1156,7 @@ export function TaskConversationPanel({
                       content={state.currentTask?.status === "waiting_for_user" ? waitingPrompt : null}
                       traceEvents={currentTurnTraceEvents as any || []}
                       showProcessView={showProcessView}
+                      toolCallsOnly={toolCallsOnly}
                       collapseProcessSteps={collapseProcessSteps}
                       isVirtual
                       processStatus={isLatestTurnVisitorStopped ? "interrupted" : state.currentTask?.status}

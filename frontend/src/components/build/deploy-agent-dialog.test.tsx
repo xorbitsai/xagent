@@ -272,6 +272,29 @@ describe("DeployAgentDialog regional targets", () => {
     })
   })
 
+  it("includes tool calls in the copied snippet only when enabled", async () => {
+    render(<DeployAgentDialog deployAgent={AGENT} onClose={vi.fn()} onUpdate={vi.fn()} initialView="embed" />)
+    const toggle = screen.getByRole("switch", { name: "deploy_agent.embed_snippet.show_tool_calls" })
+    const copyButton = screen.getByTitle("deploy_agent.embed_snippet.copy_btn")
+    await waitFor(() => expect(copyButton).toBeEnabled())
+
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(copyButton)
+    await waitFor(() => expect(copyToClipboardMock).toHaveBeenCalledTimes(1))
+    expect(copyToClipboardMock.mock.calls[0][0]).not.toContain("data-show-tool-calls")
+
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+    expect(screen.getByText(/data-show-tool-calls="true"/)).toBeInTheDocument()
+    fireEvent.click(copyButton)
+    await waitFor(() => expect(copyToClipboardMock).toHaveBeenLastCalledWith(
+      expect.stringContaining('data-show-tool-calls="true"'),
+    ))
+
+    fireEvent.click(toggle)
+    expect(screen.queryByText(/data-show-tool-calls="true"/)).not.toBeInTheDocument()
+  })
+
   it("hands the embed snippet to the deploy extension slot", async () => {
     render(
       <DeployAgentDialog

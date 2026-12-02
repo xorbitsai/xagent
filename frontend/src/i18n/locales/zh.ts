@@ -4362,6 +4362,7 @@ const zh = {
     embed_snippet: {
       title: "引入代码",
       desc: "复制此 script 标签并将其粘贴到网站的 <body> 标签中。",
+      show_tool_calls: "显示工具调用",
       timezone_hint: "可选：在 script 标签上添加 data-timezone=\"Australia/Perth\"（任意 IANA 时区名）来指定聊天使用的时区。优先级：data-timezone → 访客浏览器时区 → UTC。留空或不填时使用浏览器时区，无法识别的值回退到 UTC。",
       copy_btn: "复制代码",
       rotate_key_btn: "轮换 Key",

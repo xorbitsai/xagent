@@ -78,7 +78,17 @@ describe("WidgetChatPage", () => {
       searchAgentId: 42,
       embedTicket: "embed-ticket",
       widgetKey: "widget-key",
+      showToolProcess: false,
     })
+  })
+
+  it("opts into tool activity when requested by the embedder", () => {
+    navigation.params = { token: "42" }
+    navigation.searchParamsGet.mockImplementation((key: string) => key === "process_view" ? "tools" : null)
+
+    render(<WidgetChatPage />)
+
+    expect(pages.publicProps?.showToolProcess).toBe(true)
   })
 
   it("preserves the fragment ticket after Strict Mode replays URL cleanup", () => {

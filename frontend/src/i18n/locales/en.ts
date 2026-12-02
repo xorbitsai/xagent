@@ -4369,6 +4369,7 @@ Build when you need.`,
     embed_snippet: {
       title: "Embed Snippet",
       desc: "Copy and paste this script tag into the <body> of your website.",
+      show_tool_calls: "Show tool calls",
       timezone_hint: "Optional: add data-timezone=\"Australia/Perth\" (any IANA name) to the script tag to set the chat's time zone. Precedence: data-timezone → the visitor's browser time zone → UTC. If omitted or empty, the browser time zone is used; an unrecognized value falls back to UTC.",
       copy_btn: "Copy Snippet",
       rotate_key_btn: "Rotate Key",

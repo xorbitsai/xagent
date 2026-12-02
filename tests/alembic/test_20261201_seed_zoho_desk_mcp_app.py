@@ -166,7 +166,7 @@ def test_upgrade_refuses_an_exact_app_id_row_without_provenance(tmp_path):
             _run(migration, connection, "upgrade")
 
 
-def test_downgrade_removes_only_seeded_rows(tmp_path):
+def test_downgrade_removes_the_seeded_app_and_keeps_the_provider(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
     migration = _load_migration_module()
     with engine.begin() as connection:
@@ -174,19 +174,53 @@ def test_downgrade_removes_only_seeded_rows(tmp_path):
         _run(migration, connection, "upgrade")
         _run(migration, connection, "downgrade")
         assert _app(connection) is None
-        assert _provider(connection) is None
+        # Nothing durable says this migration created the provider row, so it
+        # is never deleted; without the app row nothing uses it.
+        assert _provider(connection)["client_id"] == ""
 
-        # A provider an operator filled in survives a downgrade.
+        # Upgrading again brings the app back next to the kept row.
         _run(migration, connection, "upgrade")
+        assert _app(connection) is not None
+        count = connection.execute(
+            text("SELECT COUNT(*) FROM oauth_providers WHERE provider_name='zoho-desk'")
+        ).scalar()
+        assert count == 1
+
+
+def test_downgrade_keeps_an_operator_provider_with_blank_credentials(tmp_path):
+    # An operator-created row that keeps its client in the environment looks
+    # blank in the table, like the seeded one, but carries its own settings.
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    migration = _load_migration_module()
+    with engine.begin() as connection:
+        _create_tables(connection)
         connection.execute(
             text(
-                "UPDATE oauth_providers SET client_id='operator-id' "
-                "WHERE provider_name='zoho-desk'"
+                "INSERT INTO oauth_providers (provider_name, client_id, "
+                "client_secret, redirect_uri, default_scopes) VALUES "
+                "('zoho-desk', '', '', "
+                "'https://xagent.acme.example/api/auth/zoho-desk/callback', "
+                '\'["Desk.tickets.READ", "Desk.tasks.READ"]\')'
             )
         )
+        _run(migration, connection, "upgrade")
         _run(migration, connection, "downgrade")
-        assert _app(connection) is None
-        assert _provider(connection)["client_id"] == "operator-id"
+        row = (
+            connection.execute(
+                text(
+                    "SELECT client_id, client_secret, redirect_uri, default_scopes "
+                    "FROM oauth_providers WHERE provider_name='zoho-desk'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert row["client_id"] == ""
+    assert row["client_secret"] == ""
+    assert row["redirect_uri"] == (
+        "https://xagent.acme.example/api/auth/zoho-desk/callback"
+    )
+    assert json.loads(row["default_scopes"]) == ["Desk.tickets.READ", "Desk.tasks.READ"]
 
 
 def test_upgrade_and_downgrade_no_op_without_tables(tmp_path):

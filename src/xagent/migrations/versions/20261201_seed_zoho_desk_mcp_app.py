@@ -236,19 +236,8 @@ def downgrade() -> None:
                 )
             )
 
-    provider_columns = _columns(bind, "oauth_providers")
-    if provider_columns is None or not {
-        "provider_name",
-        "client_id",
-        "client_secret",
-    }.issubset(provider_columns):
-        return
-    # The provider row is removed only while it still has blank credentials,
-    # as seeded; one an operator filled in is kept.
-    bind.execute(
-        sa.delete(OAUTH_PROVIDERS_TABLE).where(
-            OAUTH_PROVIDERS_TABLE.c.provider_name == APP_ID,
-            sa.func.coalesce(OAUTH_PROVIDERS_TABLE.c.client_id, "") == "",
-            sa.func.coalesce(OAUTH_PROVIDERS_TABLE.c.client_secret, "") == "",
-        )
-    )
+    # The provider row is never removed. Nothing durable records that this
+    # migration created it: an operator's row that keeps its client in the
+    # environment is blank in the table too, and may carry its own callback
+    # or scopes. Without the app row nothing uses it, and a later upgrade
+    # keeps it as it is.

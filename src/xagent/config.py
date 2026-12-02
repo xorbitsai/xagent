@@ -4124,8 +4124,9 @@ def get_read_file_document_cache_partial_ttl_seconds() -> int:
         2. Default ``600`` seconds (10 minutes)
 
     During this window the same content is served (or fails) from the cache
-    instead of being parsed again. ``0`` keeps nothing and retries on every
-    read. Invalid values and negative numbers fall back to the default.
+    instead of being parsed again. ``0`` stores neither a partial result nor a
+    failure, so every read parses again. Invalid values and negative numbers
+    fall back to the default.
 
     Returns:
         Partial-result lifetime in seconds (>= 0).

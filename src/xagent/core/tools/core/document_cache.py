@@ -23,7 +23,11 @@ should be retried rather than served for days.
 
 The cache is an accelerator, not the source of truth: an entry is written
 atomically next to its final name, so a reader sees either the previous entry
-or the complete new one, never a half-written file.
+or the complete new one, never a half-written file. A file that no longer reads
+back as an entry is dropped instead of raising, a scope directory that cannot
+be written only costs the next read a parse, and a temporary file an
+interrupted write left behind is removed when that directory is written next;
+none of that fails the read.
 """
 
 from __future__ import annotations
@@ -59,6 +63,13 @@ READ_FILE_CACHE_VARIANT = "read_file-v1"
 _CACHE_VERSION = 1
 _CACHE_DIR_NAME = "read_file_documents"
 _HASH_CHUNK_BYTES = 1024 * 1024
+
+# Temporary files older than this were left behind by a write that was killed.
+_STALE_TEMP_SECONDS = 60 * 60
+
+# Stands in for the file being read inside a stored failure message, so an
+# entry shared with another name or task does not name the file it came from.
+_FILE_PLACEHOLDER = "<file>"
 
 
 class ExtractedText(Protocol):
@@ -187,19 +198,28 @@ def cached_extraction(
         try:
             result = extract(str(path))
         except ValueError as exc:
-            entry = _ErrorEntry(error=str(exc), created_at=clock())
-            _write_entry(
-                cache_dir,
-                cache_path,
-                entry,
-                variant=variant,
-                sha256=sha256,
-                complete_ttl=complete_ttl,
-                partial_ttl=partial_ttl,
-            )
+            if _content_still_matches(source, sha256):
+                entry = _ErrorEntry(
+                    error=_redact_paths(str(exc), source), created_at=clock()
+                )
+                _write_entry(
+                    cache_dir,
+                    cache_path,
+                    entry,
+                    variant=variant,
+                    sha256=sha256,
+                    complete_ttl=complete_ttl,
+                    partial_ttl=partial_ttl,
+                )
             raise
 
         text, complete = _normalize(result)
+        if not _content_still_matches(source, sha256):
+            logger.info(
+                "Document %s changed while it was parsed; not caching the result",
+                source.name,
+            )
+            return text
         entry = _TextEntry(text=text, complete=complete, created_at=clock())
         _write_entry(
             cache_dir,
@@ -222,6 +242,19 @@ def _content_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _content_still_matches(source: Path, sha256: str) -> bool:
+    """Return whether the file still holds the bytes that were extracted.
+
+    A file replaced or removed while it was being parsed must not be stored
+    under the key of the bytes that are gone: every later read of those bytes
+    would be handed text parsed out of the replacement.
+    """
+    try:
+        return _content_sha256(source) == sha256
+    except OSError:
+        return False
+
+
 def _normalize(result: str | ExtractedText) -> tuple[str, bool]:
     if isinstance(result, str):
         return result, True
@@ -241,27 +274,92 @@ def _fresh_entry(
     entry = _load_entry(cache_path)
     if entry is None:
         return None
-    if now - entry.created_at >= _ttl_for(
+    age = now - entry.created_at
+    if age < 0 or age >= _ttl_for(
         entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
     ):
-        cache_path.unlink(missing_ok=True)
+        _discard(cache_path)
         return None
     return entry
 
 
 def _load_entry(cache_path: Path) -> _Entry | None:
+    """Return the entry stored at ``cache_path``, or None when there is none.
+
+    A file that cannot be read, does not hold JSON, or holds an object whose
+    fields are missing or of the wrong type is a miss rather than an error:
+    it is logged and deleted, because it will never be readable again and
+    leaving it would keep failing every later read and write in this scope
+    directory. An entry another cache version wrote is left in place.
+    """
     try:
         raw = cache_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    data = json.loads(raw)
+    except OSError as exc:
+        logger.warning(
+            "Ignoring unreadable document cache entry %s (%s)",
+            cache_path.name,
+            type(exc).__name__,
+        )
+        _discard(cache_path)
+        return None
+    try:
+        entry = _entry_from_payload(json.loads(raw))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        logger.warning(
+            "Ignoring malformed document cache entry %s (%s)",
+            cache_path.name,
+            type(exc).__name__,
+        )
+        _discard(cache_path)
+        return None
+    return entry
+
+
+def _entry_from_payload(data: object) -> _Entry | None:
+    """Return the entry a stored payload describes, or None for another version.
+
+    Raises:
+        TypeError: when the payload is not a JSON object of this cache's
+            shape. The caller treats it as a damaged entry.
+        KeyError: when a field is missing.
+    """
+    if not isinstance(data, dict):
+        raise TypeError("a cache entry must be a JSON object")
     if data.get("version") != _CACHE_VERSION:
         return None
     created_at = data["created_at"]
-    if data["error"] is not None:
-        return _ErrorEntry(error=data["error"], created_at=created_at)
-    return _TextEntry(
-        text=data["text"], complete=data["complete"], created_at=created_at
+    error = data["error"]
+    text = data["text"]
+    complete = data["complete"]
+    if not _is_timestamp(created_at):
+        raise TypeError("created_at is not a number")
+    if error is not None:
+        if not isinstance(error, str):
+            raise TypeError("error is not a string")
+        return _ErrorEntry(error=error, created_at=created_at)
+    if not isinstance(text, str):
+        raise TypeError("text is not a string")
+    if not isinstance(complete, bool):
+        raise TypeError("complete is not a bool")
+    return _TextEntry(text=text, complete=complete, created_at=created_at)
+
+
+def _is_timestamp(value: object) -> bool:
+    """Return whether a stored timestamp is a real number rather than a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _redact_paths(message: str, source: Path) -> str:
+    """Replace this read's path and file name in a failure message.
+
+    A failure entry is shared with another name or task of the same end user
+    holding the same bytes, so it must not point at the file it was first
+    raised for.
+    """
+    return message.replace(str(source), _FILE_PLACEHOLDER).replace(
+        source.name, _FILE_PLACEHOLDER
     )
 
 
@@ -274,7 +372,7 @@ def _hit(source: Path, sha256: str, entry: _Entry, *, now: float) -> str:
         int(now - entry.created_at),
     )
     if isinstance(entry, _ErrorEntry):
-        raise ValueError(entry.error)
+        raise ValueError(entry.error.replace(_FILE_PLACEHOLDER, source.name))
     return entry.text
 
 
@@ -288,6 +386,44 @@ def _write_entry(
     complete_ttl: int,
     partial_ttl: int,
 ) -> None:
+    """Store the entry unless its lifetime is zero or the cache cannot be written.
+
+    An entry that would expire immediately is not stored at all. A write that
+    fails -- a read-only directory, a full disk, a replace that raises -- is
+    logged and dropped: the text this call produced is already in hand, so a
+    cache that cannot be written costs the next read a parse, not this one.
+    """
+    if _ttl_for(entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl) <= 0:
+        return
+    try:
+        _store_entry(
+            cache_dir,
+            cache_path,
+            entry,
+            variant=variant,
+            sha256=sha256,
+            complete_ttl=complete_ttl,
+            partial_ttl=partial_ttl,
+        )
+    except OSError as exc:
+        logger.warning(
+            "Could not write document cache entry %s (%s)",
+            cache_path.name,
+            type(exc).__name__,
+        )
+
+
+def _store_entry(
+    cache_dir: Path,
+    cache_path: Path,
+    entry: _Entry,
+    *,
+    variant: str,
+    sha256: str,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> None:
+    """Write one entry through a temporary file and ``os.replace``."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     _prune_expired(
         cache_dir,
@@ -331,7 +467,23 @@ def _prune_expired(
         if now - entry.created_at >= _ttl_for(
             entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
         ):
-            candidate.unlink(missing_ok=True)
+            _discard(candidate)
+    _remove_abandoned_temp_files(cache_dir, now=now)
+
+
+def _remove_abandoned_temp_files(cache_dir: Path, *, now: float) -> None:
+    """Delete temporary files a write that was killed left behind."""
+    for candidate in cache_dir.glob(".*.tmp"):
+        if now - candidate.stat().st_mtime > _STALE_TEMP_SECONDS:
+            _discard(candidate)
+
+
+def _discard(cache_path: Path) -> None:
+    """Delete a cache file, ignoring a directory that cannot be written."""
+    try:
+        cache_path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Could not remove %s (%s)", cache_path.name, type(exc).__name__)
 
 
 @contextmanager

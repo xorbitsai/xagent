@@ -7,6 +7,7 @@ scope, and stores both complete and partial results.
 
 import hashlib
 import json
+import os
 import threading
 import time
 from unittest.mock import patch
@@ -570,6 +571,95 @@ class TestCacheExpiry:
         assert len(extract.calls) == 2
         assert not (cache_root / "cache").exists()
 
+    def test_stale_temporary_files_are_removed_when_writing(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        clock = FakeClock()
+        abandoned = scope_dir / f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}.json.dead.tmp"
+        abandoned.parent.mkdir(parents=True, exist_ok=True)
+        abandoned.write_text("whole document text", encoding="utf-8")
+        os.utime(
+            abandoned,
+            (clock.now - document_cache._STALE_TEMP_SECONDS - 1,) * 2,
+        )
+        running = scope_dir / f".{'b' * 64}-{READ_FILE_CACHE_VARIANT}.json.live.tmp"
+        running.write_text("half of the text", encoding="utf-8")
+        os.utime(running, (clock.now - 60,) * 2)
+        unrelated = scope_dir / "leftover.tmp"
+        unrelated.write_text("not ours", encoding="utf-8")
+        os.utime(
+            unrelated,
+            (clock.now - 2 * document_cache._STALE_TEMP_SECONDS,) * 2,
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+
+        cached_extraction(
+            workspace,
+            path,
+            READ_FILE_CACHE_VARIANT,
+            CountingExtract("text"),
+            clock=clock,
+        )
+
+        assert not abandoned.exists()
+        assert running.exists()
+        assert unrelated.exists()
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            pytest.param(
+                ExtractedDocument(text="first pages", complete=False), id="partial"
+            ),
+            pytest.param(ValueError("parser exploded"), id="failure"),
+        ],
+    )
+    def test_zero_partial_ttl_stores_nothing(
+        self, tmp_path, cache_root, monkeypatch, result
+    ):
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        clock = FakeClock()
+        extract = CountingExtract(result)
+
+        for _ in range(2):
+            if isinstance(result, ValueError):
+                with pytest.raises(ValueError, match="parser exploded"):
+                    cached_extraction(
+                        workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+                    )
+            else:
+                assert (
+                    cached_extraction(
+                        workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+                    )
+                    == "first pages"
+                )
+
+        assert len(extract.calls) == 2
+        assert not (cache_root / "cache").exists()
+
+    def test_zero_partial_ttl_still_caches_a_complete_result(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        clock = FakeClock()
+        extract = CountingExtract("text")
+
+        for _ in range(2):
+            assert (
+                cached_extraction(
+                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+                )
+                == "text"
+            )
+
+        assert len(extract.calls) == 1
+        assert expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT).exists()
+
 
 class TestCacheFailures:
     def test_value_error_is_cached_and_reraised(self, tmp_path, cache_root):
@@ -629,7 +719,7 @@ class TestCacheFailures:
         assert len(extract.calls) == 2
         assert not (cache_root / "cache").exists()
 
-    def test_write_failure_leaves_no_partial_file(self, tmp_path, cache_root):
+    def test_write_failure_still_returns_the_extraction(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
         clock = FakeClock()
@@ -638,10 +728,12 @@ class TestCacheFailures:
         with patch.object(
             document_cache.os, "replace", side_effect=OSError("disk full")
         ):
-            with pytest.raises(OSError, match="disk full"):
+            assert (
                 cached_extraction(
                     workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
                 )
+                == "text"
+            )
 
         scope_dir = cache_dir_for_workspace(workspace)
         assert scope_dir.exists()
@@ -653,9 +745,295 @@ class TestCacheFailures:
             )
             == "text"
         )
+        assert len(extract.calls) == 2
         assert list(scope_dir.iterdir()) == [
             expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
         ]
+
+    def test_a_read_only_cache_directory_still_returns_the_extraction(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        clock = FakeClock()
+        extract = CountingExtract("text")
+        scope_dir = cache_dir_for_workspace(workspace)
+        expired = scope_dir / f"{'f' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
+        scope_dir.chmod(0o500)
+        try:
+            assert (
+                cached_extraction(
+                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+                )
+                == "text"
+            )
+        finally:
+            scope_dir.chmod(0o700)
+
+        assert len(extract.calls) == 1
+        assert expired.exists()
+
+    def test_a_cached_failure_names_the_file_that_is_being_read(
+        self, tmp_path, cache_root
+    ):
+        end_user = ("clients", "9", "end_users", "1")
+        first_workspace = make_workspace(
+            tmp_path,
+            "first",
+            owner_user_id=303,
+            scope_segments=(*end_user, "tasks", "11"),
+        )
+        second_workspace = make_workspace(
+            tmp_path,
+            "second",
+            owner_user_id=303,
+            scope_segments=(*end_user, "tasks", "12"),
+        )
+        first = write_document(first_workspace, "task-eleven.pdf", b"same bytes")
+        second = write_document(second_workspace, "task-twelve.pdf", b"same bytes")
+        clock = FakeClock()
+        message = f"Unable to parse document {first} with any available parser."
+        extract = CountingExtract(ValueError(message))
+
+        with pytest.raises(ValueError) as raised:
+            cached_extraction(
+                first_workspace,
+                first,
+                READ_FILE_CACHE_VARIANT,
+                extract,
+                clock=clock,
+            )
+        assert str(raised.value) == message
+
+        with pytest.raises(ValueError) as cached:
+            cached_extraction(
+                second_workspace,
+                second,
+                READ_FILE_CACHE_VARIANT,
+                extract,
+                clock=clock,
+            )
+
+        assert str(cached.value) == (
+            "Unable to parse document task-twelve.pdf with any available parser."
+        )
+        assert str(first) not in str(cached.value)
+        assert first.name not in str(cached.value)
+        assert len(extract.calls) == 1
+        entry = expected_entry(first_workspace, b"same bytes", READ_FILE_CACHE_VARIANT)
+        stored = json.loads(entry.read_text(encoding="utf-8"))["error"]
+        assert stored == "Unable to parse document <file> with any available parser."
+
+
+class TestDamagedEntries:
+    """A cache file that cannot be read back is a miss, not a failed read."""
+
+    @pytest.mark.parametrize(
+        "raw_entry",
+        [
+            pytest.param(
+                '{"version": 1, "created_at": 1.0, "text"', id="truncated-json"
+            ),
+            pytest.param("not a cache entry", id="not-json"),
+            pytest.param("null", id="null"),
+            pytest.param("[]", id="list"),
+            pytest.param(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "variant": READ_FILE_CACHE_VARIANT,
+                        "sha256": "a" * 64,
+                        "complete": True,
+                        "text": "stale text",
+                        "error": None,
+                    }
+                ),
+                id="missing-created-at",
+            ),
+            pytest.param(
+                json.dumps(
+                    entry_payload(
+                        complete="false",
+                        text="stale text",
+                        created_at=time.time() - 60,
+                    )
+                ),
+                id="complete-is-a-string",
+            ),
+            pytest.param(
+                json.dumps(entry_payload(text=5, created_at=time.time() - 60)),
+                id="text-is-a-number",
+            ),
+            pytest.param(
+                json.dumps(
+                    entry_payload(error=5, text=None, created_at=time.time() - 60)
+                ),
+                id="error-is-a-number",
+            ),
+            pytest.param(
+                json.dumps(entry_payload(created_at=str(time.time()))),
+                id="created-at-is-a-string",
+            ),
+            pytest.param(
+                json.dumps(entry_payload(created_at=True)),
+                id="created-at-is-a-bool",
+            ),
+            pytest.param(
+                json.dumps(
+                    entry_payload(
+                        text="stale text",
+                        created_at=time.time() + 365 * DAY_SECONDS,
+                    )
+                ),
+                id="created-in-the-future",
+            ),
+        ],
+    )
+    def test_a_damaged_entry_is_reparsed_and_replaced(
+        self, tmp_path, cache_root, monkeypatch, raw_entry
+    ):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(payload)
+        entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(raw_entry, encoding="utf-8")
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            return "reparsed text"
+
+        patch_extract(monkeypatch, fake_extract)
+
+        assert ops.read_file("first.pdf") == "reparsed text"
+        assert calls == [str(source)]
+        rewritten = json.loads(entry.read_text(encoding="utf-8"))
+        assert rewritten["text"] == "reparsed text"
+        assert rewritten["created_at"] > time.time() - 60
+
+    def test_a_damaged_sibling_entry_does_not_affect_another_document(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        (ops.workspace.input_dir / "first.pdf").write_bytes(payload)
+        scope_dir = cache_dir_for_workspace(ops.workspace)
+        broken = scope_dir / f"{'e' * 64}-{READ_FILE_CACHE_VARIANT}.json"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text('{"version": 1, "text": "trunc', encoding="utf-8")
+        patch_extract(monkeypatch, lambda path: "parsed text")
+
+        assert ops.read_file("first.pdf") == "parsed text"
+
+        assert not broken.exists()
+        assert expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT).exists()
+
+    def test_an_unreadable_entry_is_a_miss(self, tmp_path, cache_root, monkeypatch):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        (ops.workspace.input_dir / "first.pdf").write_bytes(payload)
+        entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps(entry_payload(text="stale text", created_at=time.time())),
+            encoding="utf-8",
+        )
+        entry.chmod(0o000)
+        patch_extract(monkeypatch, lambda path: "reparsed text")
+        try:
+            assert ops.read_file("first.pdf") == "reparsed text"
+        finally:
+            if entry.exists():
+                entry.chmod(0o600)
+
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "reparsed text"
+
+
+class TestFileChangesDuringExtraction:
+    def test_a_file_rewritten_during_the_parse_is_not_cached(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"version one")
+        clock = FakeClock()
+        calls: list[str] = []
+
+        def extract(extract_path: str) -> str:
+            calls.append(extract_path)
+            path.write_bytes(b"version two")
+            return "text of version two"
+
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+            )
+            == "text of version two"
+        )
+        assert calls == [str(path)]
+        assert not expected_entry(
+            workspace, b"version one", READ_FILE_CACHE_VARIANT
+        ).exists()
+
+        path.write_bytes(b"version one")
+        second = CountingExtract("fresh text of version one")
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, second, clock=clock
+            )
+            == "fresh text of version one"
+        )
+        assert second.calls == [str(path)]
+        entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == (
+            "fresh text of version one"
+        )
+
+    def test_a_file_deleted_during_the_parse_is_not_cached(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        clock = FakeClock()
+
+        def extract(extract_path: str) -> str:
+            path.unlink()
+            return "text of the deleted file"
+
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
+            )
+            == "text of the deleted file"
+        )
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_failure_for_a_rewritten_file_is_not_cached(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"version one")
+        clock = FakeClock()
+
+        def failing_extract(extract_path: str) -> str:
+            path.write_bytes(b"version two")
+            raise ValueError(f"Unable to parse document {extract_path}")
+
+        with pytest.raises(ValueError, match="Unable to parse document"):
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, failing_extract, clock=clock
+            )
+        assert not expected_entry(
+            workspace, b"version one", READ_FILE_CACHE_VARIANT
+        ).exists()
+
+        path.write_bytes(b"version one")
+        second = CountingExtract("recovered")
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, second, clock=clock
+            )
+            == "recovered"
+        )
+        assert len(second.calls) == 1
 
 
 class TestCacheConcurrency:
@@ -867,3 +1245,26 @@ class TestReadFileIntegration:
             ops.read_file("report.pdf")
 
         assert not (cache_root / "cache").exists()
+
+    def test_read_file_returns_the_text_when_the_cache_cannot_be_written(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        ops = make_read_ops(tmp_path)
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(b"%PDF-1.4 bytes")
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            return "page one\npage two"
+
+        patch_extract(monkeypatch, fake_extract)
+
+        with patch.object(
+            document_cache.os, "replace", side_effect=OSError("disk full")
+        ):
+            assert ops.read_file("first.pdf") == "page one\npage two"
+
+        assert calls == [str(source)]
+        assert ops.read_file("first.pdf") == "page one\npage two"
+        assert len(calls) == 2

@@ -146,8 +146,6 @@ def cached_extraction(
     path: str | Path,
     variant: str,
     extract: Extract,
-    *,
-    clock: Callable[[], float] = time.time,
 ) -> str:
     """Return the text of ``path``, reusing a cached extraction if it is fresh.
 
@@ -160,7 +158,6 @@ def cached_extraction(
         variant: Output-format discriminator; change it when the text this
             caller produces changes.
         extract: Called with the file path on a cache miss.
-        clock: Time source for entry timestamps and expiry checks.
 
     Returns:
         The extracted text (complete or, for a fresh partial entry, partial).
@@ -179,7 +176,7 @@ def cached_extraction(
     cache_dir = cache_dir_for_workspace(workspace)
     cache_path = cache_dir / f"{sha256}-{variant}.json"
 
-    now = clock()
+    now = time.time()
     entry = _fresh_entry(
         cache_path, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
     )
@@ -188,7 +185,7 @@ def cached_extraction(
 
     with _extraction_lock(str(cache_path)):
         # Another reader may have parsed while this one waited for the lock.
-        now = clock()
+        now = time.time()
         entry = _fresh_entry(
             cache_path, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
         )
@@ -200,7 +197,7 @@ def cached_extraction(
         except ValueError as exc:
             if _content_still_matches(source, sha256):
                 entry = _ErrorEntry(
-                    error=_redact_paths(str(exc), source), created_at=clock()
+                    error=_redact_paths(str(exc), source), created_at=time.time()
                 )
                 _write_entry(
                     cache_dir,
@@ -220,7 +217,7 @@ def cached_extraction(
                 source.name,
             )
             return text
-        entry = _TextEntry(text=text, complete=complete, created_at=clock())
+        entry = _TextEntry(text=text, complete=complete, created_at=time.time())
         _write_entry(
             cache_dir,
             cache_path,

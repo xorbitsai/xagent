@@ -42,14 +42,24 @@ def cache_root(tmp_path, monkeypatch):
 
 
 class FakeClock:
+    """Stand-in for the module clock of ``cached_extraction``."""
+
     def __init__(self, now: float = 1_700_000_000.0):
         self.now = now
 
-    def __call__(self) -> float:
+    def time(self) -> float:
         return self.now
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Freeze the cache module's clock without touching the real time module."""
+    fake = FakeClock()
+    monkeypatch.setattr(document_cache, "time", fake)
+    return fake
 
 
 class CountingExtract:
@@ -134,23 +144,18 @@ def write_payload(path, payload: dict) -> None:
 
 
 class TestCacheKeyAndScope:
-    def test_same_content_under_another_name_hits(self, tmp_path, cache_root):
+    def test_same_content_under_another_name_hits(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
         first = write_document(workspace, "first.pdf", b"identical bytes")
         second = write_document(workspace, "second.pdf", b"identical bytes")
-        clock = FakeClock()
         extract = CountingExtract("cached text")
 
         assert (
-            cached_extraction(
-                workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, first, READ_FILE_CACHE_VARIANT, extract)
             == "cached text"
         )
         assert (
-            cached_extraction(
-                workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, second, READ_FILE_CACHE_VARIANT, extract)
             == "cached text"
         )
 
@@ -171,18 +176,13 @@ class TestCacheKeyAndScope:
     def test_one_byte_change_misses(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
-        clock = FakeClock()
         extract = CountingExtract("old text")
 
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
         path.write_bytes(b"version two")
         extract.result = "new text"
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "new text"
         )
 
@@ -192,11 +192,10 @@ class TestCacheKeyAndScope:
     def test_variant_is_part_of_the_key(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"same bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(workspace, path, "read_file-v1", extract, clock=clock)
-        cached_extraction(workspace, path, "read_file-v2", extract, clock=clock)
+        cached_extraction(workspace, path, "read_file-v1", extract)
+        cached_extraction(workspace, path, "read_file-v2", extract)
 
         assert len(extract.calls) == 2
         sha = hashlib.sha256(b"same bytes").hexdigest()
@@ -209,15 +208,10 @@ class TestCacheKeyAndScope:
         second_workspace = make_workspace(tmp_path, "second", owner_user_id=202)
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "report.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(second_workspace, second, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert expected_scope_dir(cache_root, owner_user_id=101) != expected_scope_dir(
@@ -241,15 +235,10 @@ class TestCacheKeyAndScope:
         )
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "report.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(second_workspace, second, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert cache_dir_for_workspace(first_workspace) != cache_dir_for_workspace(
@@ -261,15 +250,10 @@ class TestCacheKeyAndScope:
         second_workspace = make_workspace(tmp_path, "second")
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "report.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(second_workspace, second, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert cache_dir_for_workspace(first_workspace) != cache_dir_for_workspace(
@@ -292,15 +276,12 @@ class TestCacheKeyAndScope:
         )
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "handout.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
         assert (
             cached_extraction(
-                second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
+                second_workspace, second, READ_FILE_CACHE_VARIANT, extract
             )
             == "text"
         )
@@ -328,15 +309,10 @@ class TestCacheKeyAndScope:
         )
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "report.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(second_workspace, second, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert cache_dir_for_workspace(first_workspace) == expected_scope_dir(
@@ -365,15 +341,10 @@ class TestCacheKeyAndScope:
         )
         first = write_document(first_workspace, "report.pdf", b"shared bytes")
         second = write_document(second_workspace, "report.pdf", b"shared bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            first_workspace, first, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            second_workspace, second, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(first_workspace, first, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(second_workspace, second, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert cache_dir_for_workspace(first_workspace) == expected_scope_dir(
@@ -406,20 +377,17 @@ class TestCacheKeyAndScope:
 
 
 class TestCacheExpiry:
-    def test_complete_entry_is_fresh_within_seven_days(self, tmp_path, cache_root):
+    def test_complete_entry_is_fresh_within_seven_days(
+        self, tmp_path, cache_root, clock
+    ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
         clock.advance(7 * DAY_SECONDS - 1)
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "text"
         )
 
@@ -430,22 +398,17 @@ class TestCacheExpiry:
         )
 
     def test_expired_complete_entry_is_deleted_and_parsed_again(
-        self, tmp_path, cache_root
+        self, tmp_path, cache_root, clock
     ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("old text")
 
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
         clock.advance(7 * DAY_SECONDS)
         extract.result = "new text"
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "new text"
         )
 
@@ -474,23 +437,18 @@ class TestCacheExpiry:
         )
         assert not entry.exists()
 
-    def test_partial_entry_uses_the_partial_ttl(self, tmp_path, cache_root):
+    def test_partial_entry_uses_the_partial_ttl(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(ExtractedDocument(text="first pages", complete=False))
 
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "first pages"
         )
         clock.advance(599)
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "first pages"
         )
         assert len(extract.calls) == 1
@@ -498,36 +456,30 @@ class TestCacheExpiry:
         clock.advance(1)
         extract.result = ExtractedDocument(text="all pages", complete=True)
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "all pages"
         )
         assert len(extract.calls) == 2
 
-    def test_complete_object_result_uses_the_complete_ttl(self, tmp_path, cache_root):
+    def test_complete_object_result_uses_the_complete_ttl(
+        self, tmp_path, cache_root, clock
+    ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(ExtractedDocument(text="all pages", complete=True))
 
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
         clock.advance(600)
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "all pages"
         )
 
         assert len(extract.calls) == 1
 
-    def test_expired_entries_are_pruned_when_writing(self, tmp_path, cache_root):
+    def test_expired_entries_are_pruned_when_writing(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
         scope_dir = cache_dir_for_workspace(workspace)
-        clock = FakeClock()
         expired = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}.json"
         write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
         fresh = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}.json"
@@ -543,7 +495,6 @@ class TestCacheExpiry:
             path,
             READ_FILE_CACHE_VARIANT,
             CountingExtract("new"),
-            clock=clock,
         )
 
         assert not expired.exists()
@@ -558,23 +509,19 @@ class TestCacheExpiry:
         monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
-        cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-        )
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert not (cache_root / "cache").exists()
 
-    def test_stale_temporary_files_are_removed_when_writing(self, tmp_path, cache_root):
+    def test_stale_temporary_files_are_removed_when_writing(
+        self, tmp_path, cache_root, clock
+    ):
         workspace = make_workspace(tmp_path)
         scope_dir = cache_dir_for_workspace(workspace)
-        clock = FakeClock()
         abandoned = scope_dir / f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}.json.dead.tmp"
         abandoned.parent.mkdir(parents=True, exist_ok=True)
         abandoned.write_text("whole document text", encoding="utf-8")
@@ -598,7 +545,6 @@ class TestCacheExpiry:
             path,
             READ_FILE_CACHE_VARIANT,
             CountingExtract("text"),
-            clock=clock,
         )
 
         assert not abandoned.exists()
@@ -620,20 +566,15 @@ class TestCacheExpiry:
         monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(result)
 
         for _ in range(2):
             if isinstance(result, ValueError):
                 with pytest.raises(ValueError, match="parser exploded"):
-                    cached_extraction(
-                        workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                    )
+                    cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             else:
                 assert (
-                    cached_extraction(
-                        workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                    )
+                    cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
                     == "first pages"
                 )
 
@@ -646,14 +587,11 @@ class TestCacheExpiry:
         monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
         for _ in range(2):
             assert (
-                cached_extraction(
-                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                )
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
                 == "text"
             )
 
@@ -665,14 +603,11 @@ class TestCacheFailures:
     def test_value_error_is_cached_and_reraised(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(ValueError("parser exploded"))
 
         for _ in range(2):
             with pytest.raises(ValueError, match="parser exploded"):
-                cached_extraction(
-                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                )
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 1
         entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
@@ -683,22 +618,17 @@ class TestCacheFailures:
             "parser exploded",
         )
 
-    def test_expired_failure_is_retried(self, tmp_path, cache_root):
+    def test_expired_failure_is_retried(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(ValueError("parser exploded"))
 
         with pytest.raises(ValueError, match="parser exploded"):
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
         clock.advance(600)
         extract.result = "recovered"
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "recovered"
         )
 
@@ -707,14 +637,11 @@ class TestCacheFailures:
     def test_other_exceptions_are_not_cached(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract(RuntimeError("boom"))
 
         for _ in range(2):
             with pytest.raises(RuntimeError, match="boom"):
-                cached_extraction(
-                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                )
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
 
         assert len(extract.calls) == 2
         assert not (cache_root / "cache").exists()
@@ -722,16 +649,13 @@ class TestCacheFailures:
     def test_write_failure_still_returns_the_extraction(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
 
         with patch.object(
             document_cache.os, "replace", side_effect=OSError("disk full")
         ):
             assert (
-                cached_extraction(
-                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                )
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
                 == "text"
             )
 
@@ -740,9 +664,7 @@ class TestCacheFailures:
         assert list(scope_dir.iterdir()) == []
 
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "text"
         )
         assert len(extract.calls) == 2
@@ -751,11 +673,10 @@ class TestCacheFailures:
         ]
 
     def test_a_read_only_cache_directory_still_returns_the_extraction(
-        self, tmp_path, cache_root
+        self, tmp_path, cache_root, clock
     ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
         extract = CountingExtract("text")
         scope_dir = cache_dir_for_workspace(workspace)
         expired = scope_dir / f"{'f' * 64}-{READ_FILE_CACHE_VARIANT}.json"
@@ -763,9 +684,7 @@ class TestCacheFailures:
         scope_dir.chmod(0o500)
         try:
             assert (
-                cached_extraction(
-                    workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-                )
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
                 == "text"
             )
         finally:
@@ -792,7 +711,6 @@ class TestCacheFailures:
         )
         first = write_document(first_workspace, "task-eleven.pdf", b"same bytes")
         second = write_document(second_workspace, "task-twelve.pdf", b"same bytes")
-        clock = FakeClock()
         message = f"Unable to parse document {first} with any available parser."
         extract = CountingExtract(ValueError(message))
 
@@ -802,7 +720,6 @@ class TestCacheFailures:
                 first,
                 READ_FILE_CACHE_VARIANT,
                 extract,
-                clock=clock,
             )
         assert str(raised.value) == message
 
@@ -812,7 +729,6 @@ class TestCacheFailures:
                 second,
                 READ_FILE_CACHE_VARIANT,
                 extract,
-                clock=clock,
             )
 
         assert str(cached.value) == (
@@ -958,7 +874,6 @@ class TestFileChangesDuringExtraction:
     ):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
-        clock = FakeClock()
         calls: list[str] = []
 
         def extract(extract_path: str) -> str:
@@ -967,9 +882,7 @@ class TestFileChangesDuringExtraction:
             return "text of version two"
 
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "text of version two"
         )
         assert calls == [str(path)]
@@ -980,9 +893,7 @@ class TestFileChangesDuringExtraction:
         path.write_bytes(b"version one")
         second = CountingExtract("fresh text of version one")
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, second, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
             == "fresh text of version one"
         )
         assert second.calls == [str(path)]
@@ -994,16 +905,13 @@ class TestFileChangesDuringExtraction:
     def test_a_file_deleted_during_the_parse_is_not_cached(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
-        clock = FakeClock()
 
         def extract(extract_path: str) -> str:
             path.unlink()
             return "text of the deleted file"
 
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
             == "text of the deleted file"
         )
         assert not cache_dir_for_workspace(workspace).exists()
@@ -1011,16 +919,13 @@ class TestFileChangesDuringExtraction:
     def test_a_failure_for_a_rewritten_file_is_not_cached(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
-        clock = FakeClock()
 
         def failing_extract(extract_path: str) -> str:
             path.write_bytes(b"version two")
             raise ValueError(f"Unable to parse document {extract_path}")
 
         with pytest.raises(ValueError, match="Unable to parse document"):
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, failing_extract, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, failing_extract)
         assert not expected_entry(
             workspace, b"version one", READ_FILE_CACHE_VARIANT
         ).exists()
@@ -1028,9 +933,7 @@ class TestFileChangesDuringExtraction:
         path.write_bytes(b"version one")
         second = CountingExtract("recovered")
         assert (
-            cached_extraction(
-                workspace, path, READ_FILE_CACHE_VARIANT, second, clock=clock
-            )
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
             == "recovered"
         )
         assert len(second.calls) == 1
@@ -1058,7 +961,6 @@ class TestCacheConcurrency:
                     path,
                     READ_FILE_CACHE_VARIANT,
                     extract,
-                    clock=lambda: 5_000.0,
                 )
             except BaseException as exc:  # surfaced by the assertions below
                 results[name] = exc
@@ -1085,7 +987,6 @@ class TestCacheConcurrency:
             path,
             READ_FILE_CACHE_VARIANT,
             CountingExtract("text"),
-            clock=FakeClock(),
         )
 
         assert document_cache._locks == {}

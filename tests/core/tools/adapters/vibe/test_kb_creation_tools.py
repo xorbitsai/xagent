@@ -1373,6 +1373,90 @@ async def test_create_kb_from_file_publish_failure_reports_what_landed(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_create_kb_from_file_names_the_outage_that_stopped_the_parse(tmp_path):
+    """An unavailable service is the one reason the model can act on.
+
+    It is appended as the reason alone -- the parser's own text, which embeds the
+    source path, still never reaches the model. The registered document stays in
+    the collection, so it is published while the reply reports the failure.
+    """
+    from xagent.core.tools.core.RAG_tools.core.schemas import (
+        deepdoc_remote_unavailable_message,
+    )
+
+    reason = "the document recognition service is busy"
+    source_file = tmp_path / "report.pdf"
+    source_file.write_bytes(b"%PDF-1.4 not really a pdf")
+    file_record = SimpleNamespace(
+        user_id=7,
+        filename="report.pdf",
+        storage_path=str(source_file),
+        file_id="file-1",
+    )
+
+    query = MagicMock()
+    query.filter.return_value = query
+    query.all.return_value = [file_record]
+    db = MagicMock()
+    db.query.return_value = query
+
+    def fake_get_db():
+        yield from _fake_db_generator(db)
+
+    recognition_unavailable = IngestionResult(
+        status="partial",
+        doc_id="doc-1",
+        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
+        failed_step="parse_document",
+        message=deepdoc_remote_unavailable_message(reason),
+        error_code="deepdoc_remote_unavailable",
+        retryable=True,
+        retry_after_seconds=30.0,
+        warnings=[],
+        file_id="file-1",
+    )
+
+    service = MagicMock()
+    service.prepare_collection = AsyncMock(return_value="agent_outage_kb")
+    service.collection_exists = AsyncMock(return_value=False)
+    service.cleanup_failed_collection = AsyncMock()
+    service.publish_collection = AsyncMock()
+
+    with (
+        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
+            return_value=service,
+        ),
+        patch(
+            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
+            new=Mock(return_value=recognition_unavailable),
+        ),
+    ):
+        tool = CreateKnowledgeBaseFromFileTool(
+            user_id=71, is_admin=False, embedding_model_id=None
+        )
+        result = await tool.run_json_async(
+            {"file_ids": ["file-1"], "collection_name": "agent_outage_kb"}
+        )
+
+    assert result["success"] is False
+    assert result["files_ingested"] == 0
+    assert result["message"] == (
+        "Failed to ingest any files. Errors: Failed to ingest report.pdf "
+        f"(failed at step parse_document): {reason}. "
+        "The knowledge base 'agent_outage_kb' keeps a document with no content "
+        "for each of these files; delete those documents, or fix the files and "
+        "import them again."
+    )
+    assert str(tmp_path) not in result["message"]
+    # The document is in the collection, so it is published even though the
+    # import failed; cleaning up would delete it.
+    service.publish_collection.assert_awaited_once()
+    service.cleanup_failed_collection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_create_kb_from_file_publish_failure_keeps_the_collection_name(tmp_path):
     """The files landed; retrying would duplicate them, so the caller needs the name."""
     source_file = tmp_path / "notes.txt"

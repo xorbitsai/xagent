@@ -1108,6 +1108,111 @@ class TestParseDocumentRemoteFailures:
         assert stream.tell() == 7
 
 
+def _parse_failure(source: Path, transport: httpx.MockTransport) -> DeepDocRemoteError:
+    """Return the error one failing parse produces, for its retry verdict."""
+    with pytest.raises(DeepDocRemoteError) as excinfo:
+        parse_document_remote(
+            str(source),
+            ext=".pdf",
+            save_image=RecordingSaveImage(),
+            _transport=transport,
+        )
+    return excinfo.value
+
+
+def status_transport(
+    status_code: int,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    payload: Any = None,
+) -> httpx.MockTransport:
+    """Return a transport answering every request with ``status_code``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code,
+            json={"detail": "refused"} if payload is None else payload,
+            headers=headers,
+            request=request,
+        )
+
+    return httpx.MockTransport(handler)
+
+
+class TestRetryHint:
+    """Whether a caller with no local fallback may try the document again.
+
+    A busy, failing or unreachable service will likely parse the same document
+    later; a refused request will not. The distinction is the only thing that
+    lets the knowledge base import wait instead of failing the upload.
+    """
+
+    @pytest.mark.parametrize(
+        ("transport_factory", "retryable"),
+        [
+            pytest.param(lambda: status_transport(429), True, id="busy-429"),
+            pytest.param(lambda: status_transport(503), True, id="failing-503"),
+            pytest.param(
+                lambda: error_transport(httpx.ReadTimeout("read timed out")),
+                True,
+                id="timeout",
+            ),
+            pytest.param(
+                lambda: error_transport(httpx.ConnectError("connection refused")),
+                True,
+                id="unreachable",
+            ),
+            pytest.param(
+                lambda: raw_transport(b"<html>502 Bad Gateway</html>"),
+                True,
+                id="unusable-body",
+            ),
+            pytest.param(
+                lambda: status_transport(
+                    400, payload={"error": {"code": "too_many_ocr_pages"}}
+                ),
+                False,
+                id="too-many-pages",
+            ),
+            pytest.param(lambda: status_transport(401), False, id="unauthorized"),
+        ],
+    )
+    def test_retryability_follows_the_failure_mode(
+        self,
+        tmp_path: Path,
+        transport_factory: Callable[[], httpx.MockTransport],
+        retryable: bool,
+    ) -> None:
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        exc = _parse_failure(source, transport_factory())
+
+        assert exc.retryable is retryable
+
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            pytest.param({"Retry-After": "7"}, 7.0, id="delta-seconds"),
+            pytest.param(
+                {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, None, id="http-date"
+            ),
+            pytest.param({}, None, id="no-header"),
+        ],
+    )
+    def test_only_a_delta_seconds_retry_after_is_a_wait_this_client_can_size(
+        self, tmp_path: Path, headers: dict[str, str], expected: Optional[float]
+    ) -> None:
+        """Anything else leaves the wait to the caller's own interval."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        exc = _parse_failure(source, status_transport(429, headers=headers))
+
+        assert exc.retryable is True
+        assert exc.retry_after_seconds == expected
+
+
 class TestNormalizeElements:
     """Direct coverage of the translator, where wrapping is not in the way."""
 

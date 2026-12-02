@@ -61,6 +61,9 @@ from xagent.config import (
     HOT_PATH_CACHE_TTL_SECONDS,
     HOT_PATH_TASK_CACHE_TTL_SECONDS,
     KB_COLLECTIONS_TIMEOUT_SECONDS,
+    KB_DEEPDOC_RETRY_DELAY_SECONDS,
+    KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
+    KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
     KB_MIGRATION_DEFER_BUDGET_SECONDS,
     KB_MIGRATION_DEFER_DELAY_SECONDS,
     KB_MILVUS_CLEANUP_ENABLED,
@@ -190,6 +193,9 @@ from xagent.config import (
     get_hot_path_cache_ttl_seconds,
     get_hot_path_task_cache_ttl_seconds,
     get_kb_collections_timeout_seconds,
+    get_kb_deepdoc_retry_delay_seconds,
+    get_kb_deepdoc_retry_max_attempts,
+    get_kb_deepdoc_retry_max_delay_seconds,
     get_kb_migration_defer_budget_seconds,
     get_kb_migration_defer_delay_seconds,
     get_kb_milvus_cleanup_enabled,
@@ -1011,6 +1017,34 @@ class TestCeleryBackgroundJobConfig:
         monkeypatch.setenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, "1200")
         assert get_kb_migration_defer_delay_seconds() == 20
         assert get_kb_migration_defer_budget_seconds() == 1200
+
+    def test_kb_deepdoc_retry_defaults(self, monkeypatch):
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, raising=False)
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, raising=False)
+        monkeypatch.delenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, raising=False)
+        assert get_kb_deepdoc_retry_max_attempts() == 5
+        assert get_kb_deepdoc_retry_delay_seconds() == 60
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 600
+
+    def test_kb_deepdoc_retry_env_overrides(self, monkeypatch):
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, "3")
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, "30")
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, "120")
+        assert get_kb_deepdoc_retry_max_attempts() == 3
+        assert get_kb_deepdoc_retry_delay_seconds() == 30
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 120
+
+    @pytest.mark.parametrize("value", ["0", "-5", "soon"])
+    def test_kb_deepdoc_retry_rejects_a_value_it_cannot_use(
+        self, monkeypatch, value: str
+    ):
+        """A wait of zero (or nonsense) would spin the job, so it falls back."""
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, value)
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_DELAY_SECONDS, value)
+        monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, value)
+        assert get_kb_deepdoc_retry_max_attempts() == 5
+        assert get_kb_deepdoc_retry_delay_seconds() == 60
+        assert get_kb_deepdoc_retry_max_delay_seconds() == 600
 
     def test_kb_milvus_cleanup_interval_default(self, monkeypatch):
         monkeypatch.delenv(KB_MILVUS_CLEANUP_INTERVAL_SECONDS, raising=False)

@@ -7,6 +7,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import mimetypes
 import re
 import shutil
@@ -50,6 +51,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ...config import (
     get_google_drive_download_timeout_seconds,
     get_kb_collections_timeout_seconds,
+    get_kb_deepdoc_retry_delay_seconds,
 )
 from ...core.file_storage.keys import build_upload_storage_key
 from ...core.tools.core.RAG_tools.core.config import DEFAULT_VECTOR_STORE_SCAN_LIMIT
@@ -62,6 +64,7 @@ from ...core.tools.core.RAG_tools.core.parser_registry import (
     validate_parser_compatibility,
 )
 from ...core.tools.core.RAG_tools.core.schemas import (
+    DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE,
     ChunkStrategy,
     CollectionDocumentMetadata,
     CollectionInfo,
@@ -1210,6 +1213,35 @@ def _with_user_actionable_ingestion_message(
     if updated_message == result.message:
         return result
     return result.model_copy(update={"message": updated_message})
+
+
+def _failed_ingest_response(result: IngestionResult) -> JSONResponse:
+    """Report a failed synchronous ingest.
+
+    A 503 marks the failure the client can act on by simply trying again: the
+    document was not rejected, recognition was unavailable. The body keeps its
+    shape so the frontend reads the same ``message`` as for any other failure.
+    """
+    if result.error_code != DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
+        return JSONResponse(
+            status_code=500,
+            content={**result.model_dump(), "status": "error"},
+        )
+    headers = None
+    if result.retryable:
+        wait = result.retry_after_seconds
+        headers = {
+            "Retry-After": str(
+                math.ceil(wait)
+                if wait is not None
+                else get_kb_deepdoc_retry_delay_seconds()
+            )
+        }
+    return JSONResponse(
+        status_code=503,
+        headers=headers,
+        content={**result.model_dump(), "status": "error"},
+    )
 
 
 async def _cleanup_failed_new_collection_metadata(
@@ -3748,10 +3780,7 @@ async def ingest(
                 raise rollback_execution.error
 
         if result.status == "error":
-            return JSONResponse(
-                status_code=500,
-                content={**result.model_dump(), "status": "error"},
-            )
+            return _failed_ingest_response(result)
         if result.status == "partial":
             logger.warning(
                 "KB ingest partially completed (collection=%s, filename=%s, user_id=%s): %s",
@@ -3760,10 +3789,7 @@ async def ingest(
                 _user.id,
                 result.message,
             )
-            return JSONResponse(
-                status_code=500,
-                content={**result.model_dump(), "status": "error"},
-            )
+            return _failed_ingest_response(result)
 
         # The ingest is committed; the backup has nothing left to restore.
         if file_backup_path is not None and file_backup_path.exists():

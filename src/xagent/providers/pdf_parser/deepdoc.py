@@ -3,7 +3,7 @@ import logging
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from zipfile import BadZipFile
 
 from deepdoc import ExcelParser as DeepDocExcelParser
@@ -250,16 +250,19 @@ def _discard_remote_crops(elements: List[Dict[str, Any]]) -> None:
             logger.warning("Could not remove orphaned crop %s: %s", path, exc)
 
 
-def _remote_failure_reason(exc: Exception) -> str:
-    """Return the reason to report for a failed remote parse.
+def _remote_failure_report(
+    exc: Exception,
+) -> Tuple[str, bool, Optional[float]]:
+    """Return ``(reason, retryable, retry_after_seconds)`` for a failed remote parse.
 
-    Only the client's own errors know why the service failed; an exception from
-    translating its response did not come from the service itself, and an
-    unusable response is what that looks like from here.
+    Only the client's own errors know why the service failed and whether it
+    could answer later; an exception from translating its response did not come
+    from the service itself, and an unusable response is what that looks like
+    from here -- a shape another attempt may well not produce.
     """
     if isinstance(exc, deepdoc_remote.DeepDocRemoteError):
-        return exc.reason
-    return deepdoc_remote.REASON_UNUSABLE
+        return exc.reason, exc.retryable, exc.retry_after_seconds
+    return deepdoc_remote.REASON_UNUSABLE, True, None
 
 
 def _element_metadata_dict(element: Dict[str, Any]) -> Dict[str, Any]:
@@ -809,7 +812,7 @@ class DeepDocParser(
                     # reported inside a 200 it carries the code and message,
                     # and for a malformed element the position of the element.
                     if not local_models_enabled:
-                        reason = _remote_failure_reason(exc)
+                        reason, retryable, retry_after = _remote_failure_report(exc)
                         logger.warning(
                             "Remote DeepDoc parse failed (%s): %s; local DeepDoc "
                             "is disabled, so the document cannot be parsed",
@@ -817,7 +820,9 @@ class DeepDocParser(
                             exc,
                         )
                         raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                            reason
+                            reason,
+                            retryable=retryable,
+                            retry_after_seconds=retry_after,
                         ) from exc
                     logger.warning(
                         "Remote DeepDoc parse failed (%s); falling back to local", exc
@@ -838,9 +843,11 @@ class DeepDocParser(
                 # Nothing to recognize this PDF with: the local models are
                 # disabled and no remote server is configured. Raised here
                 # rather than after a local parse attempt, which is exactly the
-                # work the deployment turned off.
+                # work the deployment turned off. No retry can configure a
+                # server, so this one is permanent.
                 raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                    deepdoc_remote.REASON_NOT_CONFIGURED
+                    deepdoc_remote.REASON_NOT_CONFIGURED,
+                    retryable=False,
                 )
 
             metadata["deepdoc_backend"] = "local"

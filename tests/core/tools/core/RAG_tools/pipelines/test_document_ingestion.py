@@ -1856,3 +1856,94 @@ def test_batch_embedding_failed_batch_still_merges_billed_usage(
 
     assert error is not None or (result is not None and result.status != "success")
     assert sorted(row["quantity"] for row in rows) == [2.0, 2.0, 2.0]
+
+
+def _total_failure(exc: Exception) -> IngestionResult:
+    """Report ``exc`` the way the pipeline does when no step had completed."""
+    return document_ingestion._handle_ingestion_error(
+        exc=exc,
+        collection="demo",
+        doc_id="doc-1",
+        parse_hash=None,
+        current_step="parse_document",
+        completed_steps=[],
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        warnings=[],
+    )
+
+
+def _recognition_outage_chain(
+    cause: BaseException,
+) -> DocumentValidationError:
+    """Return the chain a knowledge-base parse really produces for a PDF.
+
+    The parser wraps the outage in a ``RuntimeError`` and the parse step wraps
+    that in a ``DocumentValidationError``, so the error the pipeline catches knows
+    nothing about recognition unless its chain is followed.
+    """
+    try:
+        try:
+            raise cause
+        except Exception as parser_exc:
+            raise RuntimeError(
+                f"Document parsing failed with deepdoc: {parser_exc}"
+            ) from parser_exc
+    except RuntimeError as wrapped:
+        try:
+            raise DocumentValidationError(f"Parsing failed: {wrapped}") from wrapped
+        except DocumentValidationError as exc:
+            return exc
+
+
+def test_a_recognition_outage_is_reported_from_the_wrapped_cause() -> None:
+    from xagent.providers.pdf_parser.deepdoc_remote import (
+        REASON_BUSY,
+        DeepDocRemoteUnavailableError,
+    )
+
+    result = _total_failure(
+        _recognition_outage_chain(
+            DeepDocRemoteUnavailableError(REASON_BUSY, retry_after_seconds=7.0)
+        )
+    )
+
+    assert result.status == "error"
+    assert result.error_code == "deepdoc_remote_unavailable"
+    assert result.retryable is True
+    assert result.retry_after_seconds == 7.0
+    # One clean sentence: neither the wrapping steps' text nor the file path the
+    # parser reports inside them reach whoever reads this.
+    assert result.message == f"Document recognition is unavailable: {REASON_BUSY}"
+    assert result.failed_step == "parse_document"
+
+
+def test_a_recognition_outage_reached_through_context_only_is_reported() -> None:
+    """A wrapper that re-raises without ``from`` still chains it as context."""
+    from xagent.providers.pdf_parser.deepdoc_remote import (
+        REASON_UNREACHABLE,
+        DeepDocRemoteUnavailableError,
+    )
+
+    try:
+        try:
+            raise DeepDocRemoteUnavailableError(REASON_UNREACHABLE)
+        except Exception:
+            raise RuntimeError("Document parsing failed with deepdoc")
+    except RuntimeError as exc:
+        result = _total_failure(exc)
+
+    assert result.error_code == "deepdoc_remote_unavailable"
+    assert (
+        result.message == f"Document recognition is unavailable: {REASON_UNREACHABLE}"
+    )
+
+
+def test_an_unrelated_failure_keeps_its_own_message() -> None:
+    result = _total_failure(RuntimeError("adapter missing"))
+
+    assert result.error_code is None
+    assert result.retryable is None
+    assert result.retry_after_seconds is None
+    assert result.message == "adapter missing"

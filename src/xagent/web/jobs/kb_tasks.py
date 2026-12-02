@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,14 +12,19 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from ...config import (
+    get_kb_deepdoc_retry_delay_seconds,
+    get_kb_deepdoc_retry_max_attempts,
+    get_kb_deepdoc_retry_max_delay_seconds,
     get_kb_migration_defer_budget_seconds,
     get_kb_migration_defer_delay_seconds,
 )
 from ...core.tools.core.RAG_tools.core.exceptions import CollectionMigratingError
 from ...core.tools.core.RAG_tools.core.schemas import (
+    DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE,
     IngestionConfig,
     IngestionResult,
     WebCrawlConfig,
+    deepdoc_remote_unavailable_reason,
 )
 from ...core.tools.core.RAG_tools.kb import (
     KBApiCompatibilityFacade,
@@ -64,6 +70,11 @@ _MIGRATION_DEFERRED_AT_KEY = "_migration_deferred_at"
 _MIGRATION_GIVE_UP_MESSAGE = (
     "Gave up waiting for the knowledge base upgrade; please re-submit."
 )
+
+# How many times this job has already waited for a busy or unreachable DeepDoc
+# service. Kept in the payload like the migration anchor: it measures this job's
+# deferrals, not its attempts, which the deferral deliberately does not spend.
+_DEEPDOC_REMOTE_ATTEMPTS_KEY = "_deepdoc_remote_attempts"
 
 
 class StagedDocumentIngestSuperseded(RuntimeError):
@@ -114,6 +125,81 @@ def _clear_migration_deferral(db: Session, job: BackgroundJob) -> None:
     setattr(job, "payload", payload)
     db.add(job)
     db.commit()
+
+
+def _deepdoc_remote_attempt(job: BackgroundJob) -> int:
+    """Return how many times this job has already waited for recognition."""
+    return int(dict(job.payload or {}).get(_DEEPDOC_REMOTE_ATTEMPTS_KEY) or 0)
+
+
+def _clear_deepdoc_remote_attempts(db: Session, job: BackgroundJob) -> None:
+    payload = dict(job.payload or {})
+    if _DEEPDOC_REMOTE_ATTEMPTS_KEY not in payload:
+        return
+    payload.pop(_DEEPDOC_REMOTE_ATTEMPTS_KEY)
+    setattr(job, "payload", payload)
+    db.add(job)
+    db.commit()
+
+
+def _deepdoc_remote_delay_seconds(attempt: int, retry_after: float | None) -> int:
+    """Return how long to wait before trying a busy recognition service again.
+
+    Exponential from the configured base so a short outage is absorbed in one
+    or two waits, capped so the job comes back long before the broker gives up
+    on this delivery and hands the same job to a second worker.
+    """
+    delay = math.ceil(get_kb_deepdoc_retry_delay_seconds() * 2.0 ** (attempt - 1))
+    if retry_after is not None:
+        # The service named its own wait; it is a floor, not a ceiling, because
+        # the cap exists to keep the job inside one visibility window.
+        delay = max(delay, math.ceil(retry_after))
+    return min(get_kb_deepdoc_retry_max_delay_seconds(), delay)
+
+
+def _defer_deepdoc_remote_unavailable(
+    db: Session, job: BackgroundJob, result: IngestionResult
+) -> BackgroundJobDeferred | None:
+    """Return the deferral that holds this job for a service that may come back.
+
+    None means the service will refuse the same document again or this job has
+    spent its deferrals, in which case the caller reports the failure instead.
+    """
+    attempt = _deepdoc_remote_attempt(job) + 1
+    max_attempts = get_kb_deepdoc_retry_max_attempts()
+    if not result.retryable or attempt > max_attempts:
+        return None
+
+    payload = dict(job.payload or {})
+    payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt
+    setattr(job, "payload", payload)
+    db.add(job)
+    # Committed before the run unwinds: the next attempt reads this count, and
+    # the deferral itself gives the spent attempt back.
+    db.commit()
+
+    delay = _deepdoc_remote_delay_seconds(attempt, result.retry_after_seconds)
+    return BackgroundJobDeferred(
+        "Document recognition is busy or unavailable "
+        f"({deepdoc_remote_unavailable_reason(result)}); "
+        f"retrying in {delay} s (attempt {attempt} of {max_attempts}).",
+        delay_seconds=delay,
+    )
+
+
+def _deepdoc_remote_failure_message(job: BackgroundJob, result: IngestionResult) -> str:
+    """Return the reason this job is not trying recognition again.
+
+    Written into ``result.message``, which the UI reads before the job's generic
+    error text.
+    """
+    reason = deepdoc_remote_unavailable_reason(result)
+    if not result.retryable:
+        return f"Document recognition rejected this document: {reason}"
+    return (
+        f"Document recognition was unavailable after "
+        f"{_deepdoc_remote_attempt(job) + 1} attempts: {reason}"
+    )
 
 
 def _collection_existed_before(payload: dict[str, Any]) -> bool:
@@ -377,6 +463,14 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background staged document superseded result",
             )
             return _superseded_staged_document_result(payload)
+        if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
+            # Ahead of the rollback: recognition being down says nothing about
+            # this document, so the upload keeps its staged file, its reference
+            # placeholder and its collection while the job waits to try again.
+            deferred = _defer_deepdoc_remote_unavailable(db, job, result)
+            if deferred is not None:
+                raise deferred
+            result_payload["message"] = _deepdoc_remote_failure_message(job, result)
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
@@ -398,7 +492,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             context="background staged document ingest",
         )
         raise BackgroundJobHandlerError(
-            result.message,
+            result_payload["message"],
             result=result_payload,
             retryable=False,
         )
@@ -455,6 +549,9 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         documents_created=result.produced_documents,
         result_payload=result_payload,
     )
+    # The service answered, so a later outage starts its own wait budget rather
+    # than inheriting the deferrals this document needed earlier.
+    _clear_deepdoc_remote_attempts(db, job)
     return result_payload
 
 

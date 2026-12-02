@@ -18,7 +18,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app
@@ -48,15 +48,7 @@ OTHER_REGION_OWNER = "toby:workspace-9:member-alice"
 def _region(path: Path) -> tuple[Session, User]:
     """One region's database, with the Facebook connector installed."""
     engine = create_engine(f"sqlite:///{path}")
-
-    @event.listens_for(engine, "connect")
-    def _no_driver_transactions(dbapi_connection, _record):
-        dbapi_connection.isolation_level = None
-
-    @event.listens_for(engine, "begin")
-    def _emit_begin(connection):
-        connection.exec_driver_sql("BEGIN")
-
+    facebook_connect.real_sqlite_transactions(engine)
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     user = User(username="workspace-account", password_hash="hash")

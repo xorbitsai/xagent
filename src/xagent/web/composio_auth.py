@@ -2141,11 +2141,16 @@ def _store_grant(
     known. ``sibling_emails`` are ``_sibling_emails``' addresses, used only
     when an actor adds another account of a ``multi_account`` app.
     """
+    from ..db.sqlite import begin_sqlite_write_transaction
     from .api.auth import _lock_actor_link, _oauth_success_response
     from .models.user import User
     from .models.user_oauth import UserOAuth
     from .services.user_oauth import delete_scoped_user_oauth_accounts
 
+    # First, before any read: SQLite ignores the FOR UPDATE locks below, so
+    # without this two overlapping callbacks for the same owner could both
+    # read no Gmail account and both store theirs as the default.
+    begin_sqlite_write_transaction(db)
     app_info = None if flow.actor_flow else _ordinary_catalog_app(db, flow.app_id)
     if flow.actor_flow:
         try:

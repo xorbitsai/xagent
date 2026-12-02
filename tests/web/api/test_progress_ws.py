@@ -8,7 +8,10 @@ import pytest
 from fastapi import WebSocket
 from fastapi.testclient import TestClient
 
-from xagent.core.tools.core.RAG_tools.core.schemas import DocumentProcessingStatus
+from xagent.core.tools.core.RAG_tools.core.schemas import (
+    DocumentProcessingStatus,
+    TaskProgress,
+)
 from xagent.core.tools.core.RAG_tools.progress import ProgressManager
 from xagent.web.api.progress_ws import progress_ws_router
 from xagent.web.models.user import User
@@ -399,3 +402,173 @@ class TestProgressWebSocketAPI:
         error_data = response.json()
         assert "detail" in error_data
         assert "internal server error" in error_data["detail"].lower()
+
+
+# --- Per-task routes admit only the task's owner (#4098) ---------------------
+
+CALLER_ID = 1
+OTHER_USER_ID = 2
+TASK_ID = "search_docs_0042"
+
+
+def _task(user_id: int | None) -> TaskProgress:
+    return TaskProgress(
+        task_id=TASK_ID,
+        user_id=user_id,
+        task_type="search",
+        status=DocumentProcessingStatus.RUNNING,
+        metadata={"collection": "docs", "query": "a private question"},
+    )
+
+
+# Every case a non-owner can hit: the task does not exist (yet), it carries no
+# owner, or it belongs to someone else.
+NOT_OWNED = [
+    pytest.param(None, id="missing"),
+    pytest.param(_task(None), id="no-owner"),
+    pytest.param(_task(OTHER_USER_ID), id="other-user"),
+]
+
+
+def _caller() -> User:
+    user = MagicMock(spec=User)
+    user.id = CALLER_ID
+    return user
+
+
+@pytest.fixture
+def ownership_client():
+    from fastapi import FastAPI
+
+    from xagent.web.auth_dependencies import get_current_user
+
+    app = FastAPI()
+    app.include_router(progress_ws_router)
+    app.dependency_overrides[get_current_user] = _caller
+    manager = MagicMock(spec=ProgressManager)
+    with patch("xagent.web.api.progress_ws.get_progress_manager", return_value=manager):
+        yield TestClient(app), manager
+
+
+@pytest.mark.parametrize("task", NOT_OWNED)
+def test_get_progress_of_a_task_the_caller_does_not_own_is_not_found(
+    ownership_client, task
+):
+    client, manager = ownership_client
+    manager.get_task_progress.return_value = None
+    missing = client.get(f"/api/progress/{TASK_ID}")
+
+    manager.get_task_progress.return_value = task
+    response = client.get(f"/api/progress/{TASK_ID}")
+
+    assert response.status_code == 404
+    # Byte-identical to a missing task, so the reply cannot tell whether the
+    # id exists or whose it is.
+    assert response.json() == missing.json()
+    assert "a private question" not in response.text
+
+
+def test_get_progress_of_the_callers_own_task_succeeds(ownership_client):
+    client, manager = ownership_client
+    manager.get_task_progress.return_value = _task(CALLER_ID)
+
+    response = client.get(f"/api/progress/{TASK_ID}")
+
+    assert response.status_code == 200
+    assert response.json()["metadata"]["query"] == "a private question"
+
+
+def _manager_returning(*tasks: TaskProgress | None) -> MagicMock:
+    """A progress manager that returns ``tasks`` in turn, then repeats the last."""
+    remaining = list(tasks)
+    manager = MagicMock(spec=ProgressManager)
+    manager.get_task_progress.side_effect = lambda _task_id: (
+        remaining.pop(0) if len(remaining) > 1 else remaining[0]
+    )
+    return manager
+
+
+async def _connect_progress_websocket(manager: MagicMock):
+    """Run the WebSocket handler for TASK_ID as CALLER_ID; return the mocks."""
+    from fastapi import WebSocketDisconnect
+
+    from xagent.web.api.progress_ws import progress_websocket_endpoint
+
+    websocket = AsyncMock(spec=WebSocket)
+    websocket.receive_text.side_effect = WebSocketDisconnect()
+    with (
+        patch("xagent.web.api.progress_ws.get_progress_manager", return_value=manager),
+        patch(
+            "xagent.web.api.progress_ws.progress_broadcaster", spec=True
+        ) as broadcaster,
+        patch(
+            "xagent.web.api.progress_ws.get_authenticated_user",
+            new=AsyncMock(return_value=_caller()),
+        ),
+    ):
+        await progress_websocket_endpoint(websocket, TASK_ID, None)
+    return websocket, broadcaster
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task", NOT_OWNED)
+async def test_websocket_for_a_task_the_caller_does_not_own_is_refused_before_subscribing(
+    task,
+):
+    websocket, broadcaster = await _connect_progress_websocket(_manager_returning(task))
+
+    websocket.accept.assert_not_called()
+    websocket.close.assert_awaited_once_with(code=1008)
+    # Never registered, so no later broadcast for this id -- including one for
+    # a task someone else creates afterwards -- can reach this socket.
+    broadcaster.connect.assert_not_called()
+    websocket.send_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_websocket_snapshot_is_not_sent_if_the_task_changed_owner_meanwhile():
+    """The snapshot read after subscribing is owner-checked again."""
+    # Owned at admission, replaced by another user's task under the same id
+    # before the snapshot is read.
+    websocket, _ = await _connect_progress_websocket(
+        _manager_returning(_task(CALLER_ID), _task(OTHER_USER_ID))
+    )
+
+    websocket.send_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_websocket_for_the_callers_own_task_subscribes():
+    websocket, broadcaster = await _connect_progress_websocket(
+        _manager_returning(_task(CALLER_ID))
+    )
+
+    websocket.accept.assert_called_once()
+    broadcaster.connect.assert_called_once()
+    assert broadcaster.connect.call_args.args[0] == TASK_ID
+    websocket.send_text.assert_awaited_once()  # the owned task's snapshot
+    websocket.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_broadcast_is_delivered_only_while_the_id_names_the_callers_task():
+    """Collection names are shared across users, so one task id can later name
+    another user's task. The subscription stays registered; delivery must not."""
+    manager = _manager_returning(_task(CALLER_ID))
+    websocket, broadcaster = await _connect_progress_websocket(manager)
+    adapter = broadcaster.connect.call_args.args[1]
+    websocket.send_text.reset_mock()
+
+    with patch("xagent.web.api.progress_ws.get_progress_manager", return_value=manager):
+        manager.get_task_progress.side_effect = None
+        manager.get_task_progress.return_value = _task(OTHER_USER_ID)
+        await adapter.send_text('{"step": "theirs"}')
+        websocket.send_text.assert_not_called()
+
+        manager.get_task_progress.return_value = None
+        await adapter.send_text('{"step": "gone"}')
+        websocket.send_text.assert_not_called()
+
+        manager.get_task_progress.return_value = _task(CALLER_ID)
+        await adapter.send_text('{"step": "mine"}')
+        websocket.send_text.assert_awaited_once_with('{"step": "mine"}')

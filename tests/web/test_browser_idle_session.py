@@ -23,6 +23,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from tests.web import test_auth_api as auth_tests
 from tests.web.test_auth_api import test_db as test_db
+from xagent.core.tools.core.RAG_tools.core.schemas import TaskProgress
 from xagent.web import browser_idle
 from xagent.web import jwt_codec as jwt
 from xagent.web.api import auth, files, oidc_google, progress_ws
@@ -1308,7 +1309,10 @@ def test_connected_websocket_closes_with_the_idle_code(monkeypatch, enforced):
     tokens = _login()
     monkeypatch.setattr(websocket_auth, "_SESSION_RECHECK_SECONDS", 0.01)
     progress_manager = MagicMock()
-    progress_manager.get_task_progress.return_value = None
+    # The progress route admits only the task's owner (#4098).
+    progress_manager.get_task_progress.return_value = TaskProgress(
+        task_id="task", user_id=_user().id, task_type="ingestion"
+    )
     monkeypatch.setattr(progress_ws, "get_progress_manager", lambda: progress_manager)
     broadcaster = MagicMock()
     broadcaster.connect = AsyncMock()
@@ -1325,6 +1329,11 @@ def test_connected_websocket_closes_with_the_idle_code(monkeypatch, enforced):
                 f"xagent-auth-token.{tokens['access_token']}",
             ],
         ) as socket:
+            # The owned task's snapshot is sent right after accept.
+            snapshot = socket.portal.call(
+                asyncio.wait_for, socket._send_rx.receive(), 5
+            )
+            assert snapshot["type"] == "websocket.send"
             _idle_for(tokens, 31)
             message = socket.portal.call(asyncio.wait_for, socket._send_rx.receive(), 5)
             assert message["type"] == "websocket.close"

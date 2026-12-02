@@ -911,6 +911,7 @@ class TestDamagedEntries:
                 '{"version": 1, "created_at": 1.0, "text"', id="truncated-json"
             ),
             pytest.param("not a cache entry", id="not-json"),
+            pytest.param(b'{"version": 1, "text": "\xff\xfe"}', id="not-utf8"),
             pytest.param("null", id="null"),
             pytest.param("[]", id="list"),
             pytest.param(
@@ -974,7 +975,8 @@ class TestDamagedEntries:
         source.write_bytes(payload)
         entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
         entry.parent.mkdir(parents=True, exist_ok=True)
-        entry.write_text(raw_entry, encoding="utf-8")
+        raw_bytes = raw_entry if isinstance(raw_entry, bytes) else raw_entry.encode()
+        entry.write_bytes(raw_bytes)
         calls: list[str] = []
 
         def fake_extract(path: str) -> str:
@@ -989,8 +991,15 @@ class TestDamagedEntries:
         assert rewritten["text"] == "reparsed text"
         assert rewritten["created_at"] > time.time() - 60
 
+    @pytest.mark.parametrize(
+        "raw_entry",
+        [
+            pytest.param('{"version": 1, "text": "trunc', id="truncated-json"),
+            pytest.param(b'{"version": 1, "text": "\xff\xfe"}', id="not-utf8"),
+        ],
+    )
     def test_a_damaged_sibling_entry_does_not_affect_another_document(
-        self, tmp_path, cache_root, monkeypatch
+        self, tmp_path, cache_root, monkeypatch, raw_entry
     ):
         ops = make_read_ops(tmp_path)
         payload = b"%PDF-1.4 bytes"
@@ -998,14 +1007,15 @@ class TestDamagedEntries:
         scope_dir = cache_dir_for_workspace(ops.workspace)
         broken = scope_dir / f"{'e' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         broken.parent.mkdir(parents=True, exist_ok=True)
-        broken.write_text('{"version": 1, "text": "trunc', encoding="utf-8")
+        raw_bytes = raw_entry if isinstance(raw_entry, bytes) else raw_entry.encode()
+        broken.write_bytes(raw_bytes)
         patch_extract(monkeypatch, lambda path: "parsed text")
 
         assert ops.read_file("first.pdf") == "parsed text"
 
         # It is not decoded by the write, so it is left for the read that asks
         # for it; it neither fails that write nor gets in its way.
-        assert broken.exists()
+        assert broken.read_bytes() == raw_bytes
         assert expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT).exists()
 
     def test_an_unreadable_entry_is_a_miss(self, tmp_path, cache_root, monkeypatch):

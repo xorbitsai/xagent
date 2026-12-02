@@ -306,14 +306,17 @@ def _fresh_entry(
 def _load_entry(cache_path: Path) -> _Entry | None:
     """Return the entry stored at ``cache_path``, or None when there is none.
 
-    A file that cannot be read, does not hold JSON, or holds an object whose
-    fields are missing or of the wrong type is a miss rather than an error:
-    it is logged and deleted, because it will never be readable again and
-    leaving it would keep failing every later read and write in this scope
-    directory. An entry another cache version wrote is left in place.
+    A file that cannot be read, does not decode as UTF-8, does not hold JSON,
+    or holds an object whose fields are missing or of the wrong type is a miss
+    rather than an error: it is logged and deleted, because it will never be
+    readable again and leaving it would keep failing every later read in this
+    scope directory. Bytes that are not UTF-8 are as unusable as text that is
+    not JSON, so decoding is checked alongside the payload. An entry another
+    cache version wrote is left in place.
     """
     try:
         raw = cache_path.read_text(encoding="utf-8")
+        entry = _entry_from_payload(json.loads(raw))
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -324,8 +327,6 @@ def _load_entry(cache_path: Path) -> _Entry | None:
         )
         _discard(cache_path)
         return None
-    try:
-        entry = _entry_from_payload(json.loads(raw))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         logger.warning(
             "Ignoring malformed document cache entry %s (%s)",

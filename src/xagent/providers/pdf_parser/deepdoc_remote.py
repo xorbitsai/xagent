@@ -137,8 +137,12 @@ REASON_TOO_MANY_PAGES = (
 REASON_TIMEOUT = "the document recognition service did not respond in time"
 REASON_UNREACHABLE = "the document recognition service is unreachable"
 REASON_UNUSABLE = "the document recognition service returned an unusable response"
+# A successful response that yielded no text at all: the service answered, but
+# with nothing to read, which is as unavailable as a failure for a caller that
+# asked it to recognize the document.
+REASON_NO_TEXT = "the document recognition service returned no text"
 # There is nothing to call at all: no remote URL is configured, and local
-# parsing was disabled by the caller.
+# parsing was disabled by the deployment.
 REASON_NOT_CONFIGURED = "document recognition is not configured"
 
 # The gateway's own code for "too many pages for one request". The 400 that
@@ -195,16 +199,14 @@ class DeepDocRemoteUnavailableError(Exception):
 def is_remote_configured() -> bool:
     """Return whether remote DeepDoc parsing is configured.
 
-    A malformed URL makes the config getter raise. Degrading to local parsing
-    with a warning is the right response: a typo in one environment variable
-    must not break every document parse.
+    A malformed URL makes the config getter raise. Ignoring it with a warning is
+    the right response: a typo in one environment variable must not raise out of
+    a routing check that every document parse goes through.
     """
     try:
         return get_deepdoc_xinference_url() is not None
     except ValueError as exc:
-        logger.warning(
-            "Ignoring remote DeepDoc configuration and parsing locally: %s", exc
-        )
+        logger.warning("Ignoring a malformed remote DeepDoc URL: %s", exc)
         return False
 
 
@@ -320,6 +322,13 @@ def _reason_for_status(status: int, code: Optional[str]) -> str:
         return REASON_TOO_MANY_PAGES
     if status >= 500:
         return f"the document recognition service failed (HTTP {status})"
+    if status in (httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN):
+        # A credential problem, not a document one: the same codes come back
+        # from the token exchange before the document is ever uploaded.
+        return (
+            "the document recognition service rejected this deployment's "
+            f"credentials (HTTP {status})"
+        )
     return f"the document recognition service rejected the document (HTTP {status})"
 
 

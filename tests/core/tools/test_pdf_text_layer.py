@@ -228,6 +228,30 @@ class TestFormatPdfTextLayer:
 
         assert "Pages 3-620 were not read (text extraction stopped at 2 pages)." in text
 
+    def test_a_lone_unread_page_is_named_in_the_singular(self) -> None:
+        """One page left over is "Page 2 was not read", not "Pages 2-2"."""
+        stopped_by_page = PdfTextLayer(
+            total_pages=2,
+            pages=[(1, "one")],
+            stopped_by="page_limit",
+            unread_from=2,
+        )
+        stopped_by_time = PdfTextLayer(
+            total_pages=2,
+            pages=[(1, "one")],
+            stopped_by="time_limit",
+            unread_from=2,
+        )
+
+        assert (
+            "Page 2 was not read (text extraction stopped at 1 page)."
+            in format_pdf_text_layer(stopped_by_page, reason="busy")
+        )
+        assert (
+            "Page 2 was not read (text extraction time limit reached)."
+            in format_pdf_text_layer(stopped_by_time, reason="busy")
+        )
+
     def test_the_time_limit_says_why_reading_stopped(self) -> None:
         layer = PdfTextLayer(
             total_pages=620,

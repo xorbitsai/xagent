@@ -161,10 +161,15 @@ def format_pdf_text_layer(layer: PdfTextLayer, *, reason: str) -> str:
 
 def _unread_pages_note(layer: PdfTextLayer) -> str:
     """Return the note line for the pages a cap left unread."""
-    unread = f"Pages {layer.unread_from}-{layer.total_pages} were not read"
+    if layer.unread_from == layer.total_pages:
+        unread = f"Page {layer.unread_from} was not read"
+    else:
+        unread = f"Pages {layer.unread_from}-{layer.total_pages} were not read"
     if layer.stopped_by == "time_limit":
         return f"{unread} (text extraction time limit reached)."
-    return f"{unread} (text extraction stopped at {layer.pages[-1][0]} pages)."
+    read = layer.pages[-1][0]
+    pages = "page" if read == 1 else "pages"
+    return f"{unread} (text extraction stopped at {read} {pages})."
 
 
 def _format_page_ranges(page_numbers: list[int]) -> str:

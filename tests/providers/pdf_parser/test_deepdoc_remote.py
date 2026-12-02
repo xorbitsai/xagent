@@ -772,7 +772,7 @@ class TestParseDocumentRemoteFailures:
         monkeypatch.setenv(PASSWORD_ENV, "wrong")
         requests: list[httpx.Request] = []
 
-        with pytest.raises(DeepDocRemoteError):
+        with pytest.raises(DeepDocRemoteError) as excinfo:
             parse_document_remote(
                 str(source),
                 ext=".pdf",
@@ -782,6 +782,12 @@ class TestParseDocumentRemoteFailures:
                 ),
             )
 
+        # The token exchange answers with the same statuses as the parse
+        # endpoint, so a rejected credential must be reported as one.
+        assert excinfo.value.reason == (
+            "the document recognition service rejected this deployment's "
+            "credentials (HTTP 401)"
+        )
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
 
     @pytest.mark.parametrize(
@@ -1181,7 +1187,10 @@ class TestIsRemoteConfigured:
         with caplog.at_level("WARNING"):
             assert is_remote_configured() is False
 
-        assert "parsing locally" in caplog.text
+        assert "Ignoring a malformed remote DeepDoc URL" in caplog.text
+        # With the local models switched off there is no local parsing left to
+        # fall back to, so the warning must not promise it.
+        assert "parsing locally" not in caplog.text
 
     @pytest.mark.parametrize(
         "value",
@@ -1484,6 +1493,20 @@ class TestFailureReasons:
                 {"detail": "Not Found"},
                 "the document recognition service rejected the document (HTTP 404)",
                 id="detail-only-404",
+            ),
+            pytest.param(
+                401,
+                {"detail": "Unauthorized"},
+                "the document recognition service rejected this deployment's "
+                "credentials (HTTP 401)",
+                id="unauthorized",
+            ),
+            pytest.param(
+                403,
+                {"detail": "Forbidden"},
+                "the document recognition service rejected this deployment's "
+                "credentials (HTTP 403)",
+                id="forbidden",
             ),
             pytest.param(
                 504,

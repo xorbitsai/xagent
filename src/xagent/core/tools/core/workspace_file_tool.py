@@ -28,7 +28,10 @@ from ....providers.pdf_parser.base import (
     ParsedTable,
     ParseResult,
 )
-from ....providers.pdf_parser.deepdoc_remote import DeepDocRemoteUnavailableError
+from ....providers.pdf_parser.deepdoc_remote import (
+    REASON_NO_TEXT,
+    DeepDocRemoteUnavailableError,
+)
 from ...file_ref import (
     build_workspace_file_ref,
     parse_file_id_ref,
@@ -131,8 +134,9 @@ def _extract_with_parser_fallbacks(file_path: str) -> str:
 def _parsers_for_extension(file_ext: str) -> list[str]:
     """Return the parsers to try for a document extension, most preferred first.
 
-    Only DeepDoc handles anything but a PDF; a PDF gets the text-only
-    extractors after it because they need no models and no network.
+    Only DeepDoc meets the figure capability the parse asks for, so a PDF it
+    cannot parse fails rather than being rescued by the text-only parsers that
+    follow it.
     """
     if file_ext == ".pdf":
         return ["deepdoc", "unstructured", "pypdf", "pdfplumber", "pymupdf"]
@@ -219,9 +223,10 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
     """Extract a PDF's text without ever running local DeepDoc.
 
     The remote recognition service gets one bounded attempt. When it is
-    unavailable -- or not configured at all -- the PDF's own text layer is read
-    instead: seconds, no OCR, and every page it cannot read reported as such,
-    which beats minutes of local inference that stall the whole web process.
+    unavailable -- or not configured at all, or answers without any text -- the
+    PDF's own text layer is read instead: seconds, no OCR, and every page it
+    cannot read reported as such, which beats minutes of local inference that
+    stall the whole web process.
     """
     name = Path(file_path).name
     try:
@@ -245,13 +250,20 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
         reason = _remote_unavailable_reason(exc)
         if reason is None:
             raise
-        logger.warning(
-            "Recognition unavailable for %s (%s); reading the embedded text layer",
-            name,
-            reason,
-        )
     else:
-        return ExtractedDocument(text=_parse_result_text(result), complete=True)
+        text = _parse_result_text(result)
+        if text.strip():
+            return ExtractedDocument(text=text, complete=True)
+        # A successful response that carries no text is the same dead end as a
+        # failure: there is nothing to hand the model, and the text layer may
+        # still hold what recognition could not read.
+        reason = REASON_NO_TEXT
+
+    logger.warning(
+        "Recognition unavailable for %s (%s); reading the embedded text layer",
+        name,
+        reason,
+    )
 
     try:
         layer = read_pdf_text_layer(
@@ -265,6 +277,8 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
             "and the PDF's embedded text could not be extracted."
         ) from exc
 
+    if layer.total_pages == 0:
+        raise ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
     if not any(text is not None for _, text in layer.pages):
         raise ValueError(
             f"Could not read {name}: {reason}, and the PDF has no readable "

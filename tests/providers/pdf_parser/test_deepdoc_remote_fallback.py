@@ -706,7 +706,7 @@ class TestEnvUnsetStaysLocal:
             "Local despite a bad URL"
         ]
         assert result.metadata["deepdoc_backend"] == "local"
-        assert "parsing locally" in captured.text
+        assert "Ignoring a malformed remote DeepDoc URL" in captured.text
 
 
 # ==========================================
@@ -1567,6 +1567,10 @@ class TestRemoteOnlyPdfParsing:
                 await DeepDocParser().parse(str(pdf_file))
 
         assert deepdoc_remote.REASON_TIMEOUT in warnings.text
+        # The client's own detail goes into the log beside the reason: a 2xx that
+        # reported a failure in its body, or a malformed element, leaves nothing
+        # else behind on this path.
+        assert "Remote DeepDoc request failed: HTTP 504" in warnings.text
         assert str(tmp_path) not in warnings.text
 
     @pytest.mark.asyncio

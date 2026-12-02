@@ -803,16 +803,18 @@ class DeepDocParser(
                     # With the local models switched off, there is no parse left
                     # to fall back to and the caller has to say why: the
                     # client's own reason is the useful one, while anything
-                    # else came from translating the response. The line stays
-                    # path-free so it can be logged wherever this parser runs,
-                    # including the knowledge base import that has no reader to
-                    # report to.
+                    # else came from translating the response. Only the reason
+                    # is model-facing; the exception text follows it into the
+                    # log, where it is otherwise lost -- for a gateway failure
+                    # reported inside a 200 it carries the code and message,
+                    # and for a malformed element the position of the element.
                     if not local_models_enabled:
                         reason = _remote_failure_reason(exc)
                         logger.warning(
-                            "Remote DeepDoc parse failed (%s); local DeepDoc is "
-                            "disabled, so the document cannot be parsed",
+                            "Remote DeepDoc parse failed (%s): %s; local DeepDoc "
+                            "is disabled, so the document cannot be parsed",
                             reason,
+                            exc,
                         )
                         raise deepdoc_remote.DeepDocRemoteUnavailableError(
                             reason

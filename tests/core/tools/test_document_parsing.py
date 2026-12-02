@@ -29,12 +29,24 @@ from xagent.providers.pdf_parser import deepdoc_remote
 from xagent.providers.pdf_parser.deepdoc import DeepDocParser
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
+    REASON_NO_TEXT,
     DeepDocRemoteError,
     DeepDocRemoteUnavailableError,
 )
 
 LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
+
+
+@pytest.fixture(autouse=True)
+def local_pdf_switch_unset(monkeypatch):
+    """Start every test from the shipped default: the local models may run.
+
+    ``tests/conftest.py`` loads a developer ``.env`` with ``override=True``, so
+    without this a local ``XAGENT_DEEPDOC_LOCAL_PDF_ENABLED=false`` would send
+    the tests that assert the default parser chain down the text-layer branch.
+    """
+    monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
 
 
 class TestIsDocumentFile:
@@ -498,6 +510,33 @@ def write_pdf(path, page_texts):
     return path
 
 
+def write_zero_page_pdf(path):
+    """Write a structurally valid PDF with no pages.
+
+    PyMuPDF refuses to save a zero-page document, so the smallest object graph
+    that opens as one is written by hand.
+    """
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [] /Count 0 >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_at}\n%%EOF\n"
+    ).encode()
+    path.write_bytes(bytes(out))
+    return path
+
+
 def failing_parse(reason):
     """Return an async ``parse_document`` stand-in reporting remote unavailability."""
 
@@ -603,6 +642,57 @@ class TestExtractDocumentWithoutLocalDeepdoc:
             "embedded text (it is probably scanned). Try again later."
         )
         assert str(tmp_path) not in message
+
+    def test_a_pdf_with_no_pages_says_so(self, monkeypatch, tmp_path):
+        """Zero pages is not a scan: there are no pages to recognize or read."""
+        empty = write_zero_page_pdf(tmp_path / "empty.pdf")
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(empty))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read empty.pdf: {REASON_BUSY}, and the PDF has no pages."
+        )
+        assert str(tmp_path) not in message
+
+    def test_a_remote_success_without_text_reads_the_text_layer(
+        self, monkeypatch, pdf, caplog
+    ):
+        """A 2xx carrying no text recognized nothing; the text layer may have more."""
+        result = MagicMock()
+        blank_segment = MagicMock()
+        blank_segment.text = "  \n\t "
+        result.text_segments = [blank_segment]
+        result.tables = []
+        result.figures = []
+
+        async def fake_parse(parse_args):
+            return result
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with caplog.at_level(
+            logging.WARNING,
+            logger="xagent.core.tools.core.workspace_file_tool",
+        ):
+            document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"[Note: full recognition of this PDF was unavailable ({REASON_NO_TEXT})."
+        )
+        assert "--- Page 1 ---\nExtractable first page" in document.text
+        assert "--- Page 2 ---\n[no readable text]" in document.text
+        assert REASON_NO_TEXT in caplog.text
+        assert "report.pdf" in caplog.text
+        assert str(pdf.parent) not in caplog.text
 
     def test_an_unreadable_file_fails_with_a_clean_message(self, monkeypatch, tmp_path):
         broken = tmp_path / "broken.pdf"

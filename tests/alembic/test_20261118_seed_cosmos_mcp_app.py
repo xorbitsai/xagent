@@ -137,11 +137,7 @@ def test_seed_row_matches_registry():
     registry_row = next(
         r for r in get_builtin_public_mcp_app_rows() if r["app_id"] == "cosmos"
     )
-    # The migration is a frozen snapshot; connect_card display data is added
-    # by the code-owned registry overlay and needs no migration.
-    launch_config = dict(registry_row["launch_config"])
-    launch_config.pop("connect_card")
-    assert migration.ROW == {**registry_row, "launch_config": launch_config}
+    assert migration.ROW == registry_row
 
 
 def test_seed_row_classifies_api_key():

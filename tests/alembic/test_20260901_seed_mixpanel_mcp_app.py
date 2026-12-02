@@ -141,14 +141,8 @@ def test_seed_row_matches_registry():
 
     assert migration.ROW["description"] == update.PREVIOUS_DESCRIPTION
     assert registry_row["description"] == update.CURRENT_DESCRIPTION
-    # connect_card display data comes from the code-owned registry overlay and
-    # needs no migration, so the frozen snapshot does not carry it.
-    registry_launch = dict(registry_row["launch_config"])
-    registry_launch.pop("connect_card", None)
     assert {k: v for k, v in migration.ROW.items() if k != "description"} == {
-        k: v
-        for k, v in {**registry_row, "launch_config": registry_launch}.items()
-        if k != "description"
+        k: v for k, v in registry_row.items() if k != "description"
     }
 
 

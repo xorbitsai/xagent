@@ -1,7 +1,9 @@
 """Display data for connecting a key-based catalog app from a chat connect card.
 
-Each entry becomes ``launch_config["connect_card"]`` of the app's built-in
-registry row (see ``builtin_mcp_registry``). It carries display data only:
+Each entry is added as ``launch_config["connect_card"]`` to the app view built
+by ``mcp_apps._app_to_dict``, and only there: the canonical registry row, the
+persisted row and every execution or drift comparison never carry it. It is
+display data only:
 other names the app answers to, a short description, the how-to steps and the
 label/placeholder of every credential field. No credential lives here.
 
@@ -26,8 +28,9 @@ CONNECT_CARDS: dict[str, dict[str, Any]] = {
         "key_label": "a Google Maps Platform API key",
         "how": [
             "Open the Google Cloud console and pick a project that has billing enabled (Google Maps Platform requires it).",
+            "Open the Maps API Library (console.cloud.google.com/project/_/google/maps-apis/api-list) and enable the APIs the agent will call: Geocoding API, Places API (New) and Routes API. Elevation, Time Zone, Weather, Air Quality and Maps Static API are only needed for the matching tools. Creating a key does not enable any API.",
             "Go to Google Maps Platform > Keys & Credentials and click Create credentials > API key.",
-            "Under API restrictions, click Restrict key and select only the Maps APIs you want the agent to use, then click Save. An unrestricted key is billed to you if it leaks.",
+            "Under API restrictions, click Restrict key, select only the APIs you enabled, then click Save. An unrestricted key is billed to you if it leaks.",
             "Copy the key and paste it below.",
         ],
         "fields": {

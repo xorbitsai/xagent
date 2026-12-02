@@ -19,7 +19,6 @@ from ..config import (
     get_google_restricted_scopes,
     get_zoom_meeting_write_enabled,
 )
-from .connect_cards import CONNECT_CARDS
 
 logger = logging.getLogger(__name__)
 
@@ -1135,7 +1134,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "npx",
                 "args": ["-y", "@cablate/mcp-google-map", "--stdio"],
                 "required_env": ["GOOGLE_MAPS_API_KEY"],
-                "connect_card": CONNECT_CARDS["google-maps"],
             },
         },
         {
@@ -1397,7 +1395,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                     "AWS_SECRET_ACCESS_KEY",
                     "AWS_REGION",
                 ],
-                "connect_card": CONNECT_CARDS["aws"],
             },
         },
         {
@@ -1437,7 +1434,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.posthog"],
                 "required_env": ["POSTHOG_API_KEY", "POSTHOG_HOST"],
-                "connect_card": CONNECT_CARDS["posthog"],
             },
         },
         {
@@ -1474,7 +1470,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                     "MIXPANEL_PROJECT_ID",
                     "MIXPANEL_REGION",
                 ],
-                "connect_card": CONNECT_CARDS["mixpanel"],
             },
         },
         {
@@ -1853,7 +1848,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.stripe"],
                 "required_env": ["STRIPE_API_KEY"],
-                "connect_card": CONNECT_CARDS["stripe"],
             },
         },
         {
@@ -1948,7 +1942,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.cosmos"],
                 "required_env": ["COSMOS_ENDPOINT", "COSMOS_KEY", "COSMOS_DATABASE"],
-                "connect_card": CONNECT_CARDS["cosmos"],
                 # The server has no write tool; this allowlist is the second
                 # guard (see mcp_tool_allowlist.py).
                 "read_only_tools": [
@@ -2005,7 +1998,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.freshdesk"],
                 "required_env": ["FRESHDESK_SUBDOMAIN", "FRESHDESK_API_KEY"],
-                "connect_card": CONNECT_CARDS["freshdesk"],
             },
         },
         {
@@ -2032,7 +2024,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "command": "python",
                 "args": ["-m", "xagent.web.tools.mcp.chartmogul"],
                 "required_env": ["CHARTMOGUL_API_KEY"],
-                "connect_card": CONNECT_CARDS["chartmogul"],
             },
         },
         {
@@ -2221,7 +2212,6 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                     "MAGENTO_ACCESS_TOKEN",
                     "MAGENTO_STORE_CODE",
                 ],
-                "connect_card": CONNECT_CARDS["magento"],
             },
         },
     ]

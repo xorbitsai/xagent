@@ -24,6 +24,7 @@ from .builtin_mcp_registry import (
     get_builtin_execution_fields_and_optional_scopes,
 )
 from .composio_apps import normalize_oauth_grant_key
+from .connect_cards import CONNECT_CARDS
 from .models.public_mcp import PublicMCPApp
 from .oauth_account_hosts import get_oauth_account_host
 
@@ -348,6 +349,7 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
     ):
         execution_fields = None
         optional_oauth_scopes = []
+    is_builtin_definition = execution_fields is not None
     if execution_fields is None:
         execution_fields = {
             "name": app.name,
@@ -359,6 +361,14 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
 
     transport = execution_fields["transport"]
     launch_config = deepcopy(execution_fields["launch_config"])
+    # Display-only data for the chat connect card. It is added to this view
+    # only: the canonical execution definition (registry row, persisted row,
+    # actor fingerprint, drift checks) never carries it, so it cannot count as
+    # a definition change. An operator's own row under a built-in's id (no
+    # matching provenance) gets none.
+    card = CONNECT_CARDS.get(app.app_id) if is_builtin_definition else None
+    if card is not None:
+        launch_config.setdefault("connect_card", deepcopy(card))
     # A stale or admin-edited row cannot expose Gmail while the gate is closed,
     # unless Gmail goes through Composio's Google app, which holds Google's
     # restricted-scope approval (#3649).

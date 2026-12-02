@@ -30,6 +30,14 @@ back as an entry is dropped instead of raising, a scope directory that cannot
 be written only costs the next read a parse, and a temporary file an
 interrupted write left behind is removed when that directory is written next;
 none of that fails the read.
+
+A write prunes the scope directory by modification time rather than decoding
+every sibling entry, so writing costs the same whether the directory holds ten
+entries or ten thousand. The trade-off is that an incomplete result or a
+failure, which is kept only briefly, may stay on disk until the complete
+lifetime has passed; the read that asks for it still rejects and deletes it at
+once, because that is where its own short lifetime is checked. A damaged entry
+is dropped for the same reason: when it is read.
 """
 
 from __future__ import annotations
@@ -406,7 +414,6 @@ def _write_entry(
             variant=variant,
             sha256=sha256,
             complete_ttl=complete_ttl,
-            partial_ttl=partial_ttl,
         )
     except OSError as exc:
         logger.warning(
@@ -424,16 +431,10 @@ def _store_entry(
     variant: str,
     sha256: str,
     complete_ttl: int,
-    partial_ttl: int,
 ) -> None:
     """Write one entry through a temporary file and ``os.replace``."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    _prune_expired(
-        cache_dir,
-        now=entry.created_at,
-        complete_ttl=complete_ttl,
-        partial_ttl=partial_ttl,
-    )
+    _prune_expired(cache_dir, now=entry.created_at, complete_ttl=complete_ttl)
     text_entry = entry if isinstance(entry, _TextEntry) else None
     error_entry = entry if isinstance(entry, _ErrorEntry) else None
     payload = {
@@ -457,19 +458,21 @@ def _store_entry(
         raise
 
 
-def _prune_expired(
-    cache_dir: Path, *, now: float, complete_ttl: int, partial_ttl: int
-) -> None:
-    """Drop expired entries from this scope directory while writing."""
+def _prune_expired(cache_dir: Path, *, now: float, complete_ttl: int) -> None:
+    """Delete entries whose file is older than any valid entry may live.
+
+    The check is the file's modification time, not the ``created_at`` inside
+    it, so pruning does not decode every sibling entry and writing costs the
+    same whether the directory holds ten entries or ten thousand. An
+    incomplete result or a failure therefore outlives its own short lifetime
+    on disk until the complete lifetime passes; the read that asks for it
+    still rejects it at once. Temporary files from a killed write are removed
+    by their own, shorter age.
+    """
     for candidate in cache_dir.iterdir():
         if candidate.suffix != ".json":
             continue
-        entry = _load_entry(candidate)
-        if entry is None:
-            continue
-        if now - entry.created_at >= _ttl_for(
-            entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
-        ):
+        if now - candidate.stat().st_mtime >= complete_ttl:
             _discard(candidate)
     _remove_abandoned_temp_files(cache_dir, now=now)
 

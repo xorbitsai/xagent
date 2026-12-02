@@ -544,17 +544,25 @@ class TestCacheExpiry:
 
         assert len(extract.calls) == 1
 
-    def test_expired_entries_are_pruned_when_writing(self, tmp_path, cache_root, clock):
+    def test_expired_entries_are_pruned_by_file_age_when_writing(
+        self, tmp_path, cache_root, clock
+    ):
         workspace = make_workspace(tmp_path)
         scope_dir = cache_dir_for_workspace(workspace)
+        # The payload claims it is fresh; the file has been on disk a week.
         expired = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
-        write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
+        write_payload(expired, entry_payload(created_at=clock.now))
+        os.utime(expired, (clock.now - 7 * DAY_SECONDS,) * 2)
+        # The payload claims it expired long ago; the file was just written.
         fresh = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
-        write_payload(fresh, entry_payload(created_at=clock.now - 7 * DAY_SECONDS + 1))
+        write_payload(fresh, entry_payload(created_at=clock.now - 30 * DAY_SECONDS))
+        os.utime(fresh, (clock.now - 60,) * 2)
         stray = scope_dir / "leftover.tmp"
         stray.write_text("not a cache entry", encoding="utf-8")
+        os.utime(stray, (clock.now - 30 * DAY_SECONDS,) * 2)
         future_version = scope_dir / f"{'d' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(future_version, {**entry_payload(), "version": 99})
+        os.utime(future_version, (clock.now,) * 2)
         path = write_document(workspace, "report.pdf", b"new bytes")
 
         cached_extraction(
@@ -569,6 +577,71 @@ class TestCacheExpiry:
         assert stray.exists()
         assert future_version.exists()
         assert expected_entry(workspace, b"new bytes", READ_FILE_CACHE_VARIANT).exists()
+
+    def test_pruning_does_not_read_sibling_entry_contents(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        expired = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(expired, entry_payload(created_at=clock.now))
+        os.utime(expired, (clock.now - 7 * DAY_SECONDS,) * 2)
+        fresh = scope_dir / f"{'c' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(fresh, entry_payload(created_at=clock.now))
+        os.utime(fresh, (clock.now - 60,) * 2)
+        reads: list[str] = []
+        original_read_text = Path.read_text
+
+        def counting_read_text(path, *args, **kwargs):
+            reads.append(path.name)
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", counting_read_text)
+        path = write_document(workspace, "report.pdf", b"new bytes")
+        requested = expected_entry(workspace, b"new bytes", READ_FILE_CACHE_VARIANT)
+
+        cached_extraction(
+            workspace,
+            path,
+            READ_FILE_CACHE_VARIANT,
+            CountingExtract("new"),
+        )
+
+        # The only entry opened is the one this read asked for (before and
+        # after taking its lock); the siblings were pruned by their file age,
+        # without decoding them.
+        assert reads == [requested.name, requested.name]
+        assert not expired.exists()
+        assert fresh.exists()
+
+    def test_an_expired_partial_entry_stays_until_it_is_read(
+        self, tmp_path, cache_root, clock
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract(ExtractedDocument(text="first pages", complete=False))
+
+        cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        os.utime(entry, (clock.now - 600,) * 2)
+        other = write_document(workspace, "other.pdf", b"other bytes")
+        cached_extraction(
+            workspace, other, READ_FILE_CACHE_VARIANT, CountingExtract("other")
+        )
+
+        # A write does not decode the siblings, so the expired partial entry
+        # outlives its short lifetime on disk...
+        assert entry.exists()
+        clock.advance(600)
+        extract.result = ExtractedDocument(text="all pages", complete=True)
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "all pages"
+        )
+
+        # ... and is rejected and replaced as soon as it is read.
+        assert len(extract.calls) == 2
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "all pages"
 
     def test_zero_ttl_parses_every_time_and_writes_nothing(
         self, tmp_path, cache_root, monkeypatch
@@ -752,6 +825,7 @@ class TestCacheFailures:
         scope_dir = cache_dir_for_workspace(workspace)
         expired = scope_dir / f"{'f' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
         write_payload(expired, entry_payload(created_at=clock.now - 7 * DAY_SECONDS))
+        os.utime(expired, (clock.now - 7 * DAY_SECONDS,) * 2)
         scope_dir.chmod(0o500)
         try:
             assert (
@@ -915,7 +989,9 @@ class TestDamagedEntries:
 
         assert ops.read_file("first.pdf") == "parsed text"
 
-        assert not broken.exists()
+        # It is not decoded by the write, so it is left for the read that asks
+        # for it; it neither fails that write nor gets in its way.
+        assert broken.exists()
         assert expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT).exists()
 
     def test_an_unreadable_entry_is_a_miss(self, tmp_path, cache_root, monkeypatch):

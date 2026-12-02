@@ -48,11 +48,22 @@ ZOHO_DATA_CENTERS: dict[str, tuple[str, str]] = {
 
 _ORG_ID_PATTERN = re.compile(r"\A[0-9]{1,30}\Z")
 _TIMEOUT_SECONDS = 10.0
+# Each organization costs one /myinfo request (and Desk API credits) while
+# the connect waits, so an account in more than this many is refused.
+_MAX_ORGANIZATIONS = 10
+# What Desk answers when the orgId header names an organization the token
+# is not bound to.
+_ORG_MISMATCH = "OAUTH_ORG_MISMATCH"
 
 
 class ZohoDeskOAuthError(Exception):
     """A Zoho Desk connection that cannot be completed; the message is safe
     to show to the user."""
+
+    def __init__(self, message: str, error_code: Optional[str] = None):
+        super().__init__(message)
+        # Desk's ``errorCode`` when it answered with one.
+        self.error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -115,6 +126,15 @@ def parse_connection(instance_url: object) -> ZohoDeskConnection:
     return ZohoDeskConnection(data_center, org_id)
 
 
+def _error_code(response: Any) -> Optional[str]:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    code = body.get("errorCode") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else None
+
+
 def _get(url: str, access_token: str, org_id: Optional[str] = None) -> Any:
     headers = {
         "Accept": "application/json",
@@ -137,7 +157,8 @@ def _get(url: str, access_token: str, org_id: Optional[str] = None) -> Any:
         )
         raise ZohoDeskOAuthError(
             f"Zoho Desk answered HTTP {response.status_code}"
-            + (f": {detail}" if detail else "")
+            + (f": {detail}" if detail else ""),
+            error_code=_error_code(response),
         )
     try:
         return response.json()
@@ -146,17 +167,24 @@ def _get(url: str, access_token: str, org_id: Optional[str] = None) -> Any:
 
 
 def fetch_identity(access_token: str, data_center: str) -> ZohoDeskIdentity:
-    """The Desk organization the token was granted for, and the connected
-    agent.
+    """The Desk organization the token is bound to, and the connected agent.
 
-    The Desk API reference describes a token as bound to the one
-    organization picked on the consent screen, so exactly one accessible
-    organization is expected; any other count is refused rather than
-    guessed. That binding has not yet been checked against a live account
-    with several organizations (xorbitsai/xagent-saas#3706). The agent comes
-    from ``/myinfo`` on that organization, which also confirms the token
-    works there; its id identifies the connection, so a missing one is
-    refused too.
+    Zoho's Desk API reference requires the ``orgId`` header on every endpoint
+    except ``/organizations``, while its "Organization Binding" section says
+    a token is bound to the one organization picked on the consent screen
+    and that any other ``orgId`` fails with ``OAUTH_ORG_MISMATCH``. This
+    lookup works under both readings: ``/organizations`` (no ``orgId``)
+    lists the user's organizations, then ``/myinfo`` is asked on each with
+    its ``orgId``. Exactly one must answer, and every other must answer
+    ``OAUTH_ORG_MISMATCH``. Several answering (a token not bound to one),
+    none answering, or any other failure leaves the binding unknown, so the
+    connect is refused rather than guessed. Neither reading has been checked
+    against a live account yet (xorbitsai/xagent-saas#3706).
+
+    The cost is one ``/myinfo`` request per organization, each spending Desk
+    API credits, which is why accounts in more than ``_MAX_ORGANIZATIONS``
+    are refused. The agent's id identifies the connection, so a missing one
+    is refused too.
 
     Zoho keeps at most 20 refresh tokens per user and client and drops the
     oldest beyond that. A connect refused here has already been issued one
@@ -164,24 +192,46 @@ def fetch_identity(access_token: str, data_center: str) -> ZohoDeskIdentity:
     connection's token.
     """
     desk = f"https://{ZOHO_DATA_CENTERS[data_center][1]}/api/v1"
-    body = _get(f"{desk}/accessibleOrganizations", access_token)
+    body = _get(f"{desk}/organizations", access_token)
     organizations = body.get("data") if isinstance(body, dict) else None
     if not isinstance(organizations, list) or not organizations:
         raise ZohoDeskOAuthError(
             "This Zoho account has no Zoho Desk organization the connection can use."
         )
-    if len(organizations) > 1:
+    if len(organizations) > _MAX_ORGANIZATIONS:
         raise ZohoDeskOAuthError(
-            "Zoho returned more than one Desk organization for this "
-            "connection; connecting several is not supported yet."
+            "This Zoho account belongs to too many Zoho Desk organizations "
+            "to find the one this connection was granted for."
         )
-    organization = organizations[0]
-    raw_org_id = organization.get("id") if isinstance(organization, dict) else None
-    org_id = str(raw_org_id) if isinstance(raw_org_id, (str, int)) else ""
-    if isinstance(raw_org_id, bool) or not _ORG_ID_PATTERN.match(org_id):
-        raise ZohoDeskOAuthError("Zoho returned an invalid Desk organization id.")
+    org_ids = []
+    for organization in organizations:
+        raw_org_id = organization.get("id") if isinstance(organization, dict) else None
+        org_id = str(raw_org_id) if isinstance(raw_org_id, (str, int)) else ""
+        if isinstance(raw_org_id, bool) or not _ORG_ID_PATTERN.match(org_id):
+            raise ZohoDeskOAuthError("Zoho returned an invalid Desk organization id.")
+        if org_id not in org_ids:
+            org_ids.append(org_id)
 
-    me = _get(f"{desk}/myinfo", access_token, org_id)
+    answered: list[tuple[str, Any]] = []
+    for org_id in org_ids:
+        try:
+            me = _get(f"{desk}/myinfo", access_token, org_id)
+        except ZohoDeskOAuthError as exc:
+            if exc.error_code == _ORG_MISMATCH:
+                continue
+            raise
+        answered.append((org_id, me))
+    if not answered:
+        raise ZohoDeskOAuthError(
+            "Zoho Desk accepted this connection in none of the account's organizations."
+        )
+    if len(answered) > 1:
+        raise ZohoDeskOAuthError(
+            "This connection works in more than one Zoho Desk organization, "
+            "so the one meant cannot be told; connecting several is not "
+            "supported yet."
+        )
+    org_id, me = answered[0]
     if not isinstance(me, dict):
         raise ZohoDeskOAuthError("Zoho Desk returned an unexpected agent record.")
     raw_agent_id = me.get("id")

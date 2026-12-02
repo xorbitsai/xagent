@@ -126,7 +126,15 @@ def _install_get(monkeypatch: pytest.MonkeyPatch, *responses: Any) -> list[dict]
     return calls
 
 
-def test_identity_reads_the_one_organization_then_the_agent(
+def _mismatch() -> _Response:
+    return _Response(
+        status_code=401,
+        payload={"errorCode": "OAUTH_ORG_MISMATCH", "message": "mismatch"},
+        text='{"errorCode": "OAUTH_ORG_MISMATCH"}',
+    )
+
+
+def test_identity_lists_the_organizations_then_reads_the_agent(
     monkeypatch: pytest.MonkeyPatch,
 ):
     calls = _install_get(
@@ -139,12 +147,127 @@ def test_identity_reads_the_one_organization_then_the_agent(
         org_id="7001234", agent_id="900001", email="ann@acme.example"
     )
     orgs, me = calls
-    assert orgs["url"] == "https://desk.zoho.com.au/api/v1/accessibleOrganizations"
+    # /organizations is the one Desk endpoint documented without orgId.
+    assert orgs["url"] == "https://desk.zoho.com.au/api/v1/organizations"
     assert orgs["headers"]["Authorization"] == f"Zoho-oauthtoken {TOKEN}"
     assert "orgId" not in orgs["headers"]
     assert orgs["allow_redirects"] is False
     assert me["url"] == "https://desk.zoho.com.au/api/v1/myinfo"
     assert me["headers"]["orgId"] == "7001234"
+    assert me["allow_redirects"] is False
+
+
+def test_the_organization_the_token_is_bound_to_is_the_one_that_answers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A token is bound to the organization picked on the consent screen;
+    the others answer OAUTH_ORG_MISMATCH."""
+    calls = _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}),
+        _mismatch(),
+        _Response(payload={"id": "900001"}),
+        _mismatch(),
+    )
+    identity = zoho_desk_oauth.fetch_identity(TOKEN, "us")
+    assert identity.org_id == "2"
+    assert identity.agent_id == "900001"
+    assert [call["headers"].get("orgId") for call in calls[1:]] == ["1", "2", "3"]
+
+
+def test_a_token_that_works_in_several_organizations_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Which one was meant cannot be told, so nothing is guessed.
+    _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "1"}, {"id": "2"}]}),
+        _Response(payload={"id": "900001"}),
+        _Response(payload={"id": "900002"}),
+    )
+    with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match="more than one"):
+        zoho_desk_oauth.fetch_identity(TOKEN, "us")
+
+
+def test_a_token_no_organization_accepts_is_refused(monkeypatch: pytest.MonkeyPatch):
+    _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "1"}, {"id": "2"}]}),
+        _mismatch(),
+        _mismatch(),
+    )
+    with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match="none of"):
+        zoho_desk_oauth.fetch_identity(TOKEN, "us")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _Response(status_code=401, payload={"errorCode": "INVALID_OAUTH"}),
+        _Response(status_code=500, text="oops"),
+        zoho_desk_oauth.requests.RequestException("timed out"),
+    ],
+)
+def test_any_other_failure_while_checking_an_organization_is_refused(
+    monkeypatch: pytest.MonkeyPatch, failure: Any
+):
+    """Only OAUTH_ORG_MISMATCH rules an organization out. Any other failure
+    leaves the binding unknown, so the connect fails rather than settling on
+    whichever organization happened to answer."""
+    _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "1"}, {"id": "2"}]}),
+        failure,
+        _Response(payload={"id": "900002"}),
+    )
+    with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match="HTTP|reach"):
+        zoho_desk_oauth.fetch_identity(TOKEN, "us")
+
+
+def test_a_failure_after_an_organization_answered_is_still_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "1"}, {"id": "2"}]}),
+        _Response(payload={"id": "900001"}),
+        _Response(status_code=429, payload={"errorCode": "TOO_MANY_REQUESTS"}),
+    )
+    with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match="HTTP 429"):
+        zoho_desk_oauth.fetch_identity(TOKEN, "us")
+
+
+def test_ten_organizations_are_still_checked(monkeypatch: pytest.MonkeyPatch):
+    ten = {"data": [{"id": str(i)} for i in range(1, 11)]}
+    calls = _install_get(
+        monkeypatch,
+        _Response(payload=ten),
+        *[_mismatch() for _ in range(9)],
+        _Response(payload={"id": "900010"}),
+    )
+    identity = zoho_desk_oauth.fetch_identity(TOKEN, "us")
+    assert identity.org_id == "10"
+    assert len(calls) == 11
+
+
+def test_an_organization_listed_twice_is_checked_once(monkeypatch: pytest.MonkeyPatch):
+    calls = _install_get(
+        monkeypatch,
+        _Response(payload={"data": [{"id": "7"}, {"id": 7}]}),
+        _Response(payload={"id": "900001"}),
+    )
+    assert zoho_desk_oauth.fetch_identity(TOKEN, "us").org_id == "7"
+    assert len(calls) == 2
+
+
+def test_too_many_organizations_are_refused_without_checking_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    many = {"data": [{"id": str(i)} for i in range(1, 12)]}
+    calls = _install_get(monkeypatch, _Response(payload=many))
+    with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match="too many"):
+        zoho_desk_oauth.fetch_identity(TOKEN, "us")
+    assert len(calls) == 1
 
 
 def test_numeric_ids_are_kept_as_text(monkeypatch: pytest.MonkeyPatch):
@@ -177,17 +300,17 @@ def test_missing_agent_id_is_refused(monkeypatch: pytest.MonkeyPatch, me: Any):
     [
         ({"data": []}, "no Zoho Desk organization"),
         ({}, "no Zoho Desk organization"),
-        ({"data": [{"id": "1"}, {"id": "2"}]}, "more than one"),
         ({"data": [{"id": "../1"}]}, "invalid Desk organization id"),
-        ({"data": [{"id": True}]}, "invalid Desk organization id"),
+        ({"data": [{"id": "1"}, {"id": True}]}, "invalid Desk organization id"),
     ],
 )
-def test_organization_count_other_than_one_is_refused(
+def test_an_unusable_organization_list_is_refused(
     monkeypatch: pytest.MonkeyPatch, organizations: dict, message: str
 ):
-    _install_get(monkeypatch, _Response(payload=organizations))
+    calls = _install_get(monkeypatch, _Response(payload=organizations))
     with pytest.raises(zoho_desk_oauth.ZohoDeskOAuthError, match=message):
         zoho_desk_oauth.fetch_identity(TOKEN, "us")
+    assert len(calls) == 1
 
 
 def test_failed_lookup_never_echoes_the_token(monkeypatch: pytest.MonkeyPatch):

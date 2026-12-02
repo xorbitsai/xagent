@@ -171,7 +171,7 @@ def test_callback_exchanges_on_the_account_data_center_and_stores_it(
     assert post.call_args.args[0] == "https://accounts.zoho.com.au/oauth/v2/token"
     assert post.call_args.kwargs["allow_redirects"] is False
     assert get.call_args_list[0].args[0] == (
-        "https://desk.zoho.com.au/api/v1/accessibleOrganizations"
+        "https://desk.zoho.com.au/api/v1/organizations"
     )
     connection = _connection(db, user)
     assert connection is not None
@@ -274,6 +274,9 @@ def test_callback_refuses_a_token_with_no_single_organization(db_session, monkey
         monkeypatch,
         _token(),
         _Response({"data": [{"id": "1"}, {"id": "2"}]}),
+        # The token works in both, so which one was meant cannot be told.
+        _Response({"id": "900001"}),
+        _Response({"id": "900002"}),
     )
 
     response = generic_oauth_callback(

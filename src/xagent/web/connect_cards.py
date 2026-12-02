@@ -23,7 +23,7 @@ from typing import Any
 
 CONNECT_CARDS: dict[str, dict[str, Any]] = {
     "google-maps": {
-        "aliases": ["google maps", "maps", "google maps platform"],
+        "aliases": ["google maps", "google maps platform"],
         "what": "geocoding, directions and place search",
         "key_label": "a Google Maps Platform API key",
         "how": [
@@ -73,7 +73,7 @@ CONNECT_CARDS: dict[str, dict[str, Any]] = {
         "key_label": "a PostHog personal API key with read scopes",
         "how": [
             "In PostHog, open your account settings and go to Personal API keys, then click Create a personal API Key.",
-            "Give it a label and choose only read scopes, for example query:read, insight:read, feature_flag:read, dashboard:read, annotation:read and person:read.",
+            "Give it a label and choose these read scopes: user:read, organization:read and project:read (to find your projects), plus query:read, person:read, insight:read, feature_flag:read, dashboard:read and annotation:read. Add annotation:write only if the agent should create annotations.",
             "Copy the key right away; PostHog does not show it again after you leave the page.",
             "Enter your PostHog Cloud host: https://us.posthog.com for US Cloud or https://eu.posthog.com for EU Cloud. Self-hosted PostHog is not supported.",
         ],
@@ -151,7 +151,7 @@ CONNECT_CARDS: dict[str, dict[str, Any]] = {
         "logo": {"mark": "C", "bg": "#2D9CDB", "fg": "#fff"},
     },
     "freshdesk": {
-        "aliases": ["fresh desk", "freshworks"],
+        "aliases": ["fresh desk"],
         "what": "tickets, conversations, contacts and agents",
         "key_label": "your Freshdesk subdomain and API key",
         "how": [

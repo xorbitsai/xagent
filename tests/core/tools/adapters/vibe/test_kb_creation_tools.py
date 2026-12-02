@@ -1446,7 +1446,7 @@ async def test_create_kb_from_file_names_the_outage_that_stopped_the_parse(tmp_p
         "Failed to ingest any files. Errors: Failed to ingest report.pdf "
         f"(failed at step parse_document): {reason}. "
         "The knowledge base 'agent_outage_kb' keeps a document with no content "
-        "for each of these files; delete those documents, or fix the files and "
+        "for report.pdf; delete those documents, or fix the files and "
         "import them again."
     )
     assert str(tmp_path) not in result["message"]

@@ -37,7 +37,9 @@ or the complete new one, never a half-written file. A file that no longer reads
 back as an entry is dropped instead of raising, a scope directory that cannot
 be written only costs the next read a parse, and a temporary file an
 interrupted write left behind is removed when that directory is written next;
-none of that fails the read.
+none of that fails the read. Removal happens under the key's lock, never in a
+check that runs before taking it, so one reader cannot delete an entry another
+reader has just written for the same key.
 
 A write prunes the scope directory by modification time rather than decoding
 every sibling entry, so writing costs the same whether the directory holds ten
@@ -227,7 +229,7 @@ def cached_extraction(
         with _extraction_lock(str(cache_path)):
             # Another reader may have parsed while this one waited for the lock.
             now = time.time()
-            entry = _fresh_entry(
+            entry = _fresh_entry_locked(
                 cache_path,
                 now=now,
                 complete_ttl=complete_ttl,
@@ -331,17 +333,64 @@ def _ttl_for(entry: _Entry, *, complete_ttl: int, partial_ttl: int) -> int:
     return partial_ttl
 
 
+def _is_stale(
+    entry: _Entry, *, now: float, complete_ttl: int, partial_ttl: int
+) -> bool:
+    """Return whether the entry has outlived its lifetime.
+
+    An entry stamped after the clock is stale too: its age cannot be trusted.
+    """
+    age = now - entry.created_at
+    return age < 0 or age >= _ttl_for(
+        entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+    )
+
+
+def _peek_entry(cache_path: Path) -> _Entry | None:
+    """Return the entry stored at ``cache_path`` without changing the file.
+
+    Used before the key's lock is taken. A file that cannot be read, does not
+    decode, does not hold JSON, holds an object of the wrong shape or was
+    written by another cache version is a miss here; nothing is logged or
+    removed, because another reader may be replacing that file right now.
+    """
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        return _entry_from_payload(json.loads(raw))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def _fresh_entry(
     cache_path: Path, *, now: float, complete_ttl: int, partial_ttl: int
 ) -> _Entry | None:
-    """Return the entry if it is still valid, deleting it when it is not."""
+    """Return the entry if it is still valid, leaving a stale one alone.
+
+    The check runs before the key's lock is taken, so it deletes nothing: an
+    entry that looks stale here can be one another reader is replacing under
+    that lock, and removing it would throw the fresh entry away. The check
+    under the lock is where stale and unusable entries are removed.
+    """
+    entry = _peek_entry(cache_path)
+    if entry is None or _is_stale(
+        entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+    ):
+        return None
+    return entry
+
+
+def _fresh_entry_locked(
+    cache_path: Path, *, now: float, complete_ttl: int, partial_ttl: int
+) -> _Entry | None:
+    """Return the entry if it is still valid, deleting it when it is not.
+
+    The caller holds the key's lock, so no other reader can be writing the
+    file this removes.
+    """
     entry = _load_entry(cache_path)
     if entry is None:
         return None
-    age = now - entry.created_at
-    if age < 0 or age >= _ttl_for(
-        entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
-    ):
+    if _is_stale(entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl):
         _discard(cache_path)
         return None
     return entry
@@ -356,7 +405,8 @@ def _load_entry(cache_path: Path) -> _Entry | None:
     readable again and leaving it would keep failing every later read in this
     scope directory. Bytes that are not UTF-8 are as unusable as text that is
     not JSON, so decoding is checked alongside the payload. An entry another
-    cache version wrote is left in place.
+    cache version wrote is left in place. The caller holds the key's lock, so
+    deleting here cannot remove an entry another reader has just written.
     """
     try:
         raw = cache_path.read_text(encoding="utf-8")

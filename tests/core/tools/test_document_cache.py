@@ -509,7 +509,29 @@ class TestCacheExpiry:
         assert data["created_at"] == clock.now
         assert list(cache_dir_for_workspace(workspace).glob("*.json")) == [entry]
 
-    def test_stale_entry_is_deleted_even_before_parsing(self, tmp_path, cache_root):
+    def test_a_stale_entry_is_deleted_by_the_check_under_the_lock(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(tmp_path)
+        entry = cache_dir_for_workspace(workspace) / (
+            f"{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        )
+        write_payload(entry, entry_payload(created_at=100.0))
+
+        assert (
+            document_cache._fresh_entry_locked(
+                entry,
+                now=100.0 + 7 * DAY_SECONDS,
+                complete_ttl=7 * DAY_SECONDS,
+                partial_ttl=600,
+            )
+            is None
+        )
+        assert not entry.exists()
+
+    def test_the_check_before_the_lock_leaves_a_stale_entry_alone(
+        self, tmp_path, cache_root
+    ):
         workspace = make_workspace(tmp_path)
         entry = cache_dir_for_workspace(workspace) / (
             f"{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
@@ -525,7 +547,9 @@ class TestCacheExpiry:
             )
             is None
         )
-        assert not entry.exists()
+        # Another reader may be replacing that file under the key's lock, so
+        # the check that runs before taking it removes nothing.
+        assert entry.exists()
 
     def test_partial_entry_uses_the_partial_ttl(self, tmp_path, cache_root, clock):
         workspace = make_workspace(tmp_path)
@@ -1361,6 +1385,44 @@ class TestCacheConcurrency:
         assert results == {"first": "parsed once", "second": "parsed once"}
         assert_snapshot_calls(calls, path)
         assert document_cache._locks == {}
+
+    def test_a_stale_entry_is_not_removed_while_another_reader_refreshes_it(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        write_payload(
+            entry,
+            entry_payload(text="stale text", created_at=clock.now - 7 * DAY_SECONDS),
+        )
+        read_text = Path.read_text
+        replaced = False
+
+        def read_then_replace(read_path, *args, **kwargs):
+            nonlocal replaced
+            text = read_text(read_path, *args, **kwargs)
+            if read_path == entry and not replaced:
+                # Another reader takes the key's lock and finishes the same
+                # document between this reader's check and its next step.
+                replaced = True
+                write_payload(
+                    entry, entry_payload(text="fresh text", created_at=clock.now)
+                )
+            return text
+
+        monkeypatch.setattr(Path, "read_text", read_then_replace)
+        extract = CountingExtract("parsed text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "fresh text"
+        )
+
+        # The refreshed entry survived the check that ran before the lock and
+        # the re-read under the lock found it.
+        assert extract.calls == []
+        assert json.loads(read_text(entry, encoding="utf-8"))["text"] == "fresh text"
 
     def test_lock_table_is_empty_after_use(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)

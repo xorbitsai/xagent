@@ -13,7 +13,10 @@ from fastapi import (
 )
 from starlette.websockets import WebSocketState
 
-from ...core.tools.core.RAG_tools.core.schemas import ProgressUpdateEvent
+from ...core.tools.core.RAG_tools.core.schemas import (
+    ProgressUpdateEvent,
+    TaskProgress,
+)
 from ...core.tools.core.RAG_tools.progress import (
     get_progress_manager,
     progress_broadcaster,
@@ -35,6 +38,21 @@ progress_ws_router = APIRouter()
 # Global progress manager instance (via singleton accessor)
 # progress_manager = get_progress_manager()
 # broadcaster = progress_broadcaster
+
+
+def _owned_task_progress(task_id: str, user_id: object) -> Optional[TaskProgress]:
+    """Return the task only when it exists and belongs to ``user_id``.
+
+    Task ids are derived from collection names and paths, so they are
+    guessable; a task that does not exist yet, or that carries no owner, must
+    not be readable or subscribable either.
+    """
+    task_progress = get_progress_manager().get_task_progress(task_id)
+    if task_progress is None or task_progress.user_id is None:
+        return None
+    if str(task_progress.user_id) != str(user_id):
+        return None
+    return task_progress
 
 
 @progress_ws_router.websocket("/ws/progress/{task_id}")
@@ -60,15 +78,15 @@ async def progress_websocket_endpoint(
             await websocket.close(code=1008)  # Policy Violation
             return
 
-        # Check if task exists and belongs to the user
-        task_progress = get_progress_manager().get_task_progress(task_id)
-        if (
-            task_progress
-            and task_progress.user_id
-            and str(task_progress.user_id) != str(user.id)
-        ):
+        # Refuse before accepting or registering with the broadcaster: a
+        # registration outlives this check and would receive every later
+        # broadcast for the id, including one for a task created afterwards.
+        if _owned_task_progress(task_id, user.id) is None:
             logger.warning(
-                f"User {user.id} attempted to access task {task_id} owned by {task_progress.user_id}"
+                "Refused progress WebSocket for task %s (user %s): "
+                "task not found or not owned",
+                task_id,
+                user.id,
             )
             await websocket.close(code=1008)  # Policy Violation
             return
@@ -94,8 +112,12 @@ async def progress_websocket_endpoint(
         try:
             # Own registration and the initial send too: revocation/cancellation
             # can arrive before the receive loop ever starts.
-            await progress_broadcaster.connect(task_id, adapter)
-            task_progress = get_progress_manager().get_task_progress(task_id)
+            # Deliveries are filtered by the event's owner recorded here, not by
+            # who holds the id at delivery time.
+            await progress_broadcaster.connect(task_id, adapter, owner_id=user.id)
+            # Re-read for the latest state, owner-checked again: the id could
+            # have been taken over since admission.
+            task_progress = _owned_task_progress(task_id, user.id)
             if task_progress:
                 event = ProgressUpdateEvent(
                     task_id=task_progress.task_id,
@@ -149,16 +171,11 @@ async def get_task_progress(
 ) -> Dict[str, Any]:
     """Get current progress status for a task."""
     try:
-        task_progress = get_progress_manager().get_task_progress(task_id)
-
-        if not task_progress:
+        # One 404 for missing, ownerless and foreign tasks, so the reply does
+        # not reveal whether an id exists.
+        task_progress = _owned_task_progress(task_id, user.id)
+        if task_progress is None:
             raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        # Ownership check
-        if task_progress.user_id and str(task_progress.user_id) != str(user.id):
-            raise HTTPException(
-                status_code=403, detail="Not authorized to access this task"
-            )
 
         return {
             "task_id": task_progress.task_id,

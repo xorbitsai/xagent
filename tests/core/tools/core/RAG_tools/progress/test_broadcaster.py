@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from xagent.core.tools.core.RAG_tools.core.schemas import TaskProgress
 from xagent.core.tools.core.RAG_tools.progress.realtime import ProgressBroadcaster
 
 
@@ -201,3 +202,39 @@ class TestProgressBroadcaster:
         assert await broadcaster.get_connection_count(task1) == 2
         assert await broadcaster.get_connection_count(task2) == 1
         assert await broadcaster.get_connection_count("nonexistent") == 0
+
+    @pytest.mark.asyncio
+    async def test_progress_reaches_only_connections_registered_for_its_owner(self):
+        """Task ids collide across users; an event goes to its owner's sockets."""
+        broadcaster = ProgressBroadcaster()
+        mine = MockWebSocketConnection()
+        theirs = MockWebSocketConnection()
+        await broadcaster.connect("shared", mine, owner_id=1)
+        await broadcaster.connect("shared", theirs, owner_id=2)
+
+        await broadcaster.broadcast_progress(
+            TaskProgress(task_id="shared", user_id=1, task_type="search")
+        )
+
+        assert len(mine.sent_messages) == 1
+        assert theirs.sent_messages == []
+
+    @pytest.mark.asyncio
+    async def test_ownerless_event_does_not_reach_an_owned_connection(self):
+        broadcaster = ProgressBroadcaster()
+        owned = MockWebSocketConnection()
+        await broadcaster.connect("t", owned, owner_id=1)
+
+        await broadcaster.broadcast_event("t", "update")
+
+        assert owned.sent_messages == []
+
+    @pytest.mark.asyncio
+    async def test_ownerless_registration_receives_an_ownerless_event(self):
+        broadcaster = ProgressBroadcaster()
+        conn = MockWebSocketConnection()
+        await broadcaster.connect("t", conn)
+
+        await broadcaster.broadcast_event("t", "update")
+
+        assert len(conn.sent_messages) == 1

@@ -809,8 +809,8 @@ async def test_progress_cancellation_before_receive_loop_unsubscribes(
     broadcaster = ProgressBroadcaster()
     original_connect = broadcaster.connect
 
-    async def connect(task_id, connection):
-        await original_connect(task_id, connection)
+    async def connect(task_id, connection, **kwargs):
+        await original_connect(task_id, connection, **kwargs)
         if phase == "connect":
             started.set()
             await asyncio.Event().wait()

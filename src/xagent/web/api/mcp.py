@@ -83,7 +83,7 @@ from ..mcp_apps import (
     restrict_to_app_scoped_oauth_grant,
 )
 from ..models.custom_api import CustomApi, UserCustomApi
-from ..models.database import get_db
+from ..models.database import get_db, release_db_connection_if_clean
 from ..models.mcp import MCPServer, UserMCPServer
 from ..models.mcp_oauth import (
     MCPOAuthClient,
@@ -7095,6 +7095,15 @@ async def get_mcp_server_tools(
             ConnectorToolsOutcome,
             list_connector_tools,
         )
+
+        # ``get_current_user`` already read through this request's session,
+        # and the slot wait below can last up to five seconds. Release the
+        # clean authentication read before waiting: ``list_connector_tools``
+        # only releases after admission, so a queued caller would otherwise pin
+        # its pool connection for the whole wait and, with a one-connection
+        # pool, time out an unrelated request's checkout. The session stays
+        # usable and transparently re-acquires a connection on its next query.
+        release_db_connection_if_clean(db)
 
         # Cap concurrent tool loads on this route (issue #3265).
         gate = _mcp_server_tools_gate()

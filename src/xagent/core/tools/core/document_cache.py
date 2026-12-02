@@ -42,7 +42,10 @@ be written only costs the next read a parse, and a temporary file an
 interrupted write left behind is removed when that directory is written next;
 none of that fails the read. Removal happens under the key's lock, never in a
 check that runs before taking it, so one reader cannot delete an entry another
-reader has just written for the same key.
+reader has just written for the same key. Pruning follows that rule too: a
+write that finds an expired sibling takes that sibling's lock without waiting
+-- skipping it while a reader holds it -- and looks at its age again before
+removing it.
 
 A write prunes the scope directory by modification time rather than decoding
 every sibling entry, so the text of a sibling is never read. It still
@@ -615,14 +618,35 @@ def _prune_expired(cache_dir: Path, *, now: float, longest_ttl: int) -> None:
     complete lifetime alone would delete an incomplete result or a failure that
     its own, longer lifetime still covers. An entry can therefore outlive its
     own lifetime on disk; the read that asks for it still rejects it at once.
-    Temporary files from a killed write are removed by their own, shorter age.
+    A candidate is removed only under its own key's lock, taken without
+    waiting and followed by a second age check, so a write cannot remove an
+    entry another reader has just published for the same key. Temporary files
+    from a killed write are removed by their own, shorter age.
     """
     for candidate in cache_dir.iterdir():
         if candidate.suffix != ".json":
             continue
-        if now - candidate.stat().st_mtime >= longest_ttl:
-            _discard(candidate)
+        if not _older_than(candidate, now=now, longest_ttl=longest_ttl):
+            continue
+        with _try_extraction_lock(str(candidate)) as taken:
+            if not taken:
+                # Another reader holds this key's lock and is publishing it.
+                continue
+            if _older_than(candidate, now=now, longest_ttl=longest_ttl):
+                _discard(candidate)
     _remove_abandoned_temp_files(cache_dir, now=now)
+
+
+def _older_than(path: Path, *, now: float, longest_ttl: int) -> bool:
+    """Return whether ``path`` has been on disk longer than any entry may live.
+
+    A name that has gone between the listing and the check belongs to an entry
+    another reader (or writer) has just removed, so there is nothing to prune.
+    """
+    try:
+        return now - path.stat().st_mtime >= longest_ttl
+    except FileNotFoundError:
+        return False
 
 
 def _remove_abandoned_temp_files(cache_dir: Path, *, now: float) -> None:
@@ -641,13 +665,13 @@ def _discard(cache_path: Path) -> None:
 
 
 @contextmanager
-def _extraction_lock(key: str) -> Iterator[None]:
-    """Serialize extraction of one cache key inside this process.
+def _lock_slot(key: str) -> Iterator[_LockSlot]:
+    """Hold one key's slot for the duration of the block.
 
-    A thread registers before it acquires and leaves only after it releases,
-    so a slot is never removed while a holder or waiter still needs it. The
-    slot disappears with its last user, which bounds the table to the
-    documents being extracted right now rather than everything ever read.
+    A thread registers before it touches the lock and leaves only after it is
+    done with it, so a slot is never removed while a holder or waiter still
+    needs it. The slot disappears with its last user, which bounds the table to
+    the documents being worked on right now rather than everything ever read.
     """
     with _locks_guard:
         slot = _locks.get(key)
@@ -656,10 +680,34 @@ def _extraction_lock(key: str) -> Iterator[None]:
             _locks[key] = slot
         slot.users += 1
     try:
-        with slot.lock:
-            yield
+        yield slot
     finally:
         with _locks_guard:
             slot.users -= 1
             if slot.users == 0:
                 del _locks[key]
+
+
+@contextmanager
+def _extraction_lock(key: str) -> Iterator[None]:
+    """Serialize extraction of one cache key inside this process."""
+    with _lock_slot(key) as slot, slot.lock:
+        yield
+
+
+@contextmanager
+def _try_extraction_lock(key: str) -> Iterator[bool]:
+    """Take one key's lock only when no thread is using it right now.
+
+    Yields whether the lock was taken. A writer prunes siblings while holding
+    its own key's lock, so waiting here would nest one key's lock under
+    another and let two writers wait on each other; a busy key is skipped and
+    a later write looks at it again.
+    """
+    with _lock_slot(key) as slot:
+        taken = slot.lock.acquire(blocking=False)
+        try:
+            yield taken
+        finally:
+            if taken:
+                slot.lock.release()

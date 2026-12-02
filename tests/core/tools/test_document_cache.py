@@ -725,6 +725,98 @@ class TestCacheExpiry:
         assert not failure.exists()
         assert expected_entry(workspace, b"new bytes", READ_FILE_CACHE_VARIANT).exists()
 
+    def test_pruning_leaves_a_sibling_another_reader_is_publishing(
+        self, tmp_path, cache_root, clock
+    ):
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        sibling = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(sibling, entry_payload(text="old text", created_at=clock.now))
+        os.utime(sibling, (clock.now - 7 * DAY_SECONDS,) * 2)
+        path = write_document(workspace, "report.pdf", b"new bytes")
+        with document_cache._extraction_lock(str(sibling)):
+            # A reader holds this entry's key's lock while it publishes it.
+            cached_extraction(
+                workspace,
+                path,
+                READ_FILE_CACHE_VARIANT,
+                CountingExtract("new"),
+            )
+
+        # The prune skipped the entry rather than removing the file under the
+        # writer that was replacing it.
+        assert sibling.exists()
+        assert json.loads(sibling.read_text(encoding="utf-8"))["text"] == "old text"
+
+    def test_a_sibling_refreshed_between_the_age_check_and_the_removal_survives(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        sibling = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(sibling, entry_payload(text="stale text", created_at=clock.now))
+        os.utime(sibling, (clock.now - 7 * DAY_SECONDS,) * 2)
+        original_stat = Path.stat
+        refreshed = False
+
+        def stat_then_refresh(stat_path, *args, **kwargs):
+            nonlocal refreshed
+            result = original_stat(stat_path, *args, **kwargs)
+            if stat_path == sibling and not refreshed:
+                # Another reader takes this entry's key's lock and finishes
+                # publishing it between the age check and the removal.
+                refreshed = True
+                with document_cache._extraction_lock(str(sibling)):
+                    write_payload(
+                        sibling,
+                        entry_payload(text="fresh text", created_at=clock.now),
+                    )
+            return result
+
+        monkeypatch.setattr(Path, "stat", stat_then_refresh)
+        path = write_document(workspace, "report.pdf", b"new bytes")
+
+        cached_extraction(
+            workspace,
+            path,
+            READ_FILE_CACHE_VARIANT,
+            CountingExtract("new"),
+        )
+
+        # The second age check, under the entry's own lock, sees the entry the
+        # other reader wrote and leaves it alone.
+        assert refreshed
+        assert json.loads(sibling.read_text(encoding="utf-8"))["text"] == "fresh text"
+
+    def test_a_sibling_removed_while_pruning_does_not_fail_the_write(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        scope_dir = cache_dir_for_workspace(workspace)
+        sibling = scope_dir / f"{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json"
+        write_payload(sibling, entry_payload(created_at=clock.now))
+        os.utime(sibling, (clock.now - 7 * DAY_SECONDS,) * 2)
+        original_stat = Path.stat
+
+        def stat_after_removal(stat_path, *args, **kwargs):
+            if stat_path == sibling:
+                # Another writer pruned the same entry a moment ago.
+                sibling.unlink()
+            return original_stat(stat_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat_after_removal)
+        path = write_document(workspace, "report.pdf", b"new bytes")
+
+        cached_extraction(
+            workspace,
+            path,
+            READ_FILE_CACHE_VARIANT,
+            CountingExtract("new"),
+        )
+
+        assert not sibling.exists()
+        assert expected_entry(workspace, b"new bytes", READ_FILE_CACHE_VARIANT).exists()
+
     def test_an_expired_partial_entry_stays_until_it_is_read(
         self, tmp_path, cache_root, clock
     ):

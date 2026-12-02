@@ -93,6 +93,10 @@ describe("ChatMessage process view", () => {
             event_type: "tool_execution_end",
             data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "private result" },
           },
+          {
+            event_type: "tool_execution_failed",
+            data: { tool_name: "remote_lookup", tool_call_id: "failed-call", error: RAW_ERROR },
+          },
         ]}
       />,
     )
@@ -100,6 +104,7 @@ describe("ChatMessage process view", () => {
     expect(JSON.parse(screen.getByTestId("trace-renderer").dataset.events!)).toEqual([
       { event_type: "tool_execution_start", data: { tool_name: "web_search", tool_call_id: "call" } },
       { event_type: "tool_execution_end", data: { tool_name: "web_search", tool_call_id: "call", success: true } },
+      { event_type: "tool_execution_failed", data: { tool_name: "remote_lookup", tool_call_id: "failed-call" } },
     ])
   })
 

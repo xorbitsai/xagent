@@ -66,11 +66,15 @@ class ExtractedText(Protocol):
 
     ``extract`` may return a plain ``str`` (always a complete result) or an
     object with ``text`` and ``complete``; the latter is the shape a parser
-    uses when it can return a partial document.
+    uses when it can return a partial document. They are read-only so a frozen
+    result type satisfies the protocol.
     """
 
-    text: str
-    complete: bool
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def complete(self) -> bool: ...
 
 
 Extract = Callable[[str], str | ExtractedText]

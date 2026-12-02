@@ -6,11 +6,14 @@ Excel, CSV, and Markdown files with fallback mechanisms.
 """
 
 import logging
+import sys
+from itertools import chain, repeat
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
 
+from xagent.core.tools.core import pdf_text_layer
 from xagent.core.tools.core.document_parser import (
     DocumentCapabilities,
     DocumentParseArgs,
@@ -19,7 +22,6 @@ from xagent.core.tools.core.document_parser import (
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
     _extract_with_python_docx,
-    _parsers_for_extension,
     extract_document,
     extract_text_from_document,
     is_document_file,
@@ -213,27 +215,6 @@ class TestExtractTextFromDocument:
             assert "Sample document content" in result
             assert "Figure:" in result
             assert "Figure caption" in result
-
-    def test_extract_text_pdf_parser_fallback(self, mock_parse_result):
-        """Test that PDF parsing tries multiple parsers in order."""
-
-        # First two parsers fail, third succeeds
-        async def side_effect_func(*args, **kwargs):
-            # Create a new mock for each call
-            mock_result = MagicMock()
-            mock_segment = MagicMock()
-            mock_segment.text = "Success"
-            mock_result.text_segments = [mock_segment]
-            mock_result.tables = []
-            mock_result.figures = []
-            return mock_result
-
-        with patch(
-            "xagent.core.tools.core.workspace_file_tool.parse_document",
-            new=AsyncMock(side_effect=side_effect_func),
-        ):
-            result = extract_text_from_document("test.pdf")
-            assert result == "Success"
 
     def test_extract_text_docx_python_docx_fallback(self):
         """Test that DOCX falls back to python-docx when parsers fail."""
@@ -548,6 +529,22 @@ def failing_parse(reason):
     return _parse
 
 
+def failing_run_parse(reason):
+    """Return a sync ``_run_parse`` stand-in reporting remote unavailability.
+
+    Used where the test also fakes ``time.monotonic``: running ``parse_document``
+    would create an event loop, and asyncio reads the same clock, consuming the
+    fake ticks before the text layer gets them.
+    """
+
+    def _run(parse_args):
+        raise RuntimeError(
+            f"Document parsing failed with deepdoc: {reason}"
+        ) from DeepDocRemoteUnavailableError(reason)
+
+    return _run
+
+
 class TestExtractDocumentWithoutLocalDeepdoc:
     """read_file's PDF path once a deployment turns local DeepDoc off.
 
@@ -639,8 +636,52 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         message = str(excinfo.value)
         assert message == (
             f"Could not read scan.pdf: {REASON_BUSY}, and the PDF has no readable "
-            "embedded text (it is probably scanned). Try again later."
+            "embedded text (it is probably scanned)."
         )
+        assert str(tmp_path) not in message
+
+    def test_a_page_capped_read_does_not_call_the_pdf_scanned(
+        self, monkeypatch, tmp_path
+    ):
+        """The unread pages were never looked at, so "scanned" is unproven."""
+        pdf = write_pdf(tmp_path / "long.pdf", [None, None, None, None, None])
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "2")
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read long.pdf: {REASON_BUSY}, and the first 2 pages have "
+            "no readable embedded text. Pages 3-5 were not read (text extraction "
+            "stopped at 2 pages)."
+        )
+        assert "probably scanned" not in message
+        assert str(tmp_path) not in message
+
+    def test_a_time_capped_read_says_which_pages_were_read(self, monkeypatch, tmp_path):
+        pdf = write_pdf(tmp_path / "slow.pdf", [None, None, None])
+        ticks = chain([0.0, 11.0], repeat(11.0))
+        monkeypatch.setattr(pdf_text_layer.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool._run_parse",
+            failing_run_parse(REASON_BUSY),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read slow.pdf: {REASON_BUSY}, and the only page read has "
+            "no readable embedded text. Pages 2-3 were not read (text extraction "
+            "time limit reached)."
+        )
+        assert "probably scanned" not in message
         assert str(tmp_path) not in message
 
     def test_a_pdf_with_no_pages_says_so(self, monkeypatch, tmp_path):
@@ -712,6 +753,27 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         )
         assert isinstance(excinfo.value.__cause__, Exception)
 
+    def test_a_missing_pymupdf_package_says_so(self, monkeypatch, pdf):
+        """A deployment without the optional extra never attempted the text layer."""
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document",
+            failing_parse(REASON_BUSY),
+        )
+        # A None entry in sys.modules makes ``import fitz`` raise ImportError,
+        # which is what the text layer sees without the optional package.
+        monkeypatch.setitem(sys.modules, "fitz", None)
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message == (
+            f"Could not read report.pdf: {REASON_BUSY}, and reading the PDF's "
+            "embedded text needs the optional PyMuPDF package, which is not "
+            "installed."
+        )
+        assert isinstance(excinfo.value.__cause__, ImportError)
+
     def test_other_parse_failures_are_not_swallowed(self, monkeypatch, pdf):
         async def fake_parse(parse_args):
             raise RuntimeError("Document parsing failed with deepdoc: boom")
@@ -742,45 +804,34 @@ class TestExtractDocumentWithoutLocalDeepdoc:
 
 
 class TestExtractDocumentWithLocalDeepdoc:
-    """The default stays byte-identical to the parser chain that came before."""
+    """With the default switch on, DeepDoc is the only parser a PDF reaches.
 
-    def test_the_switch_on_keeps_the_parser_chain(self, monkeypatch, tmp_path):
-        monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+    The text-only parsers cannot satisfy the figure capability the parse asks
+    for, so they are never candidates: a PDF DeepDoc cannot parse fails with
+    DeepDoc's error rather than being retried through parsers that would be
+    refused before reading anything.
+    """
+
+    def test_a_pdf_uses_only_deepdoc_and_reports_its_failure(
+        self, monkeypatch, tmp_path
+    ):
         pdf = write_pdf(tmp_path / "report.pdf", ["Anything", None])
         tried = []
 
         async def fake_parse(parse_args):
             tried.append(parse_args.parser_name)
-            if parse_args.parser_name != "unstructured":
-                raise RuntimeError("this parser cannot read it")
-            result = MagicMock()
-            segment = MagicMock()
-            segment.text = "Fallback text"
-            result.text_segments = [segment]
-            result.tables = []
-            result.figures = []
-            return result
+            raise RuntimeError("deepdoc could not read it")
 
         monkeypatch.setattr(
             "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
         )
 
-        document = extract_document(str(pdf))
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
 
-        assert document.complete is True
-        assert document.text == "Fallback text"
-        assert tried == ["deepdoc", "unstructured"]
-
-    def test_only_pdfs_get_the_text_only_parsers(self):
-        assert _parsers_for_extension(".pdf") == [
-            "deepdoc",
-            "unstructured",
-            "pypdf",
-            "pdfplumber",
-            "pymupdf",
-        ]
-        assert _parsers_for_extension(".docx") == ["deepdoc"]
-        assert _parsers_for_extension(".xlsx") == ["deepdoc"]
+        assert tried == ["deepdoc"]
+        assert "Unable to parse document" in str(excinfo.value)
+        assert "deepdoc could not read it" in str(excinfo.value)
 
 
 class FakeLocalPdfParser:

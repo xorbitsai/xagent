@@ -56,7 +56,12 @@ from .file_tool import (
     _slice_lines,
     get_image_metadata,
 )
-from .pdf_text_layer import format_pdf_text_layer, read_pdf_text_layer
+from .pdf_text_layer import (
+    PdfTextLayer,
+    format_pdf_text_layer,
+    read_pdf_text_layer,
+    unread_pages_note,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,11 +106,15 @@ def extract_document(file_path: str) -> ExtractedDocument:
 
 
 def _extract_with_parser_fallbacks(file_path: str) -> str:
-    """Return the first parser's non-empty text, raising if none produced any."""
+    """Return DeepDoc's non-empty text, raising if it produced none.
+
+    DeepDoc is the only parser that meets the figure capability the parse asks
+    for, so there is no second parser to fall through to.
+    """
     file_ext = Path(file_path).suffix.lower()
     last_error: Exception | None = None
 
-    for parser_name in _parsers_for_extension(file_ext):
+    for parser_name in ["deepdoc"]:
         try:
             text_content = _parse_with_parser(file_path, parser_name)
         except Exception as e:
@@ -129,18 +138,6 @@ def _extract_with_parser_fallbacks(file_path: str) -> str:
     raise ValueError(
         f"Unable to parse document {file_path} with any available parser. Last error: {last_error}"
     )
-
-
-def _parsers_for_extension(file_ext: str) -> list[str]:
-    """Return the parsers to try for a document extension, most preferred first.
-
-    Only DeepDoc meets the figure capability the parse asks for, so a PDF it
-    cannot parse fails rather than being rescued by the text-only parsers that
-    follow it.
-    """
-    if file_ext == ".pdf":
-        return ["deepdoc", "unstructured", "pypdf", "pdfplumber", "pymupdf"]
-    return ["deepdoc"]
 
 
 def _parse_with_parser(file_path: str, parser_name: str) -> str:
@@ -272,20 +269,55 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
             timeout_seconds=get_read_file_pdf_text_timeout_seconds(),
         )
     except Exception as exc:
-        raise ValueError(
-            f"Could not read {name}: {reason}, "
-            "and the PDF's embedded text could not be extracted."
-        ) from exc
+        raise _text_layer_error(name, reason, exc) from exc
 
     if layer.total_pages == 0:
         raise ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
     if not any(text is not None for _, text in layer.pages):
-        raise ValueError(
-            f"Could not read {name}: {reason}, and the PDF has no readable "
-            "embedded text (it is probably scanned). Try again later."
-        )
+        raise _no_readable_text_error(name, reason, layer)
     return ExtractedDocument(
         text=format_pdf_text_layer(layer, reason=reason), complete=False
+    )
+
+
+def _text_layer_error(name: str, reason: str, exc: Exception) -> ValueError:
+    """Return the error for a text layer that could not be read at all.
+
+    A missing PyMuPDF deserves its own answer: it is an optional package, so
+    the reader has to know the text layer itself was never attempted rather
+    than that this PDF's text could not be extracted.
+    """
+    if isinstance(exc, ImportError):
+        return ValueError(
+            f"Could not read {name}: {reason}, and reading the PDF's embedded "
+            "text needs the optional PyMuPDF package, which is not installed."
+        )
+    return ValueError(
+        f"Could not read {name}: {reason}, "
+        "and the PDF's embedded text could not be extracted."
+    )
+
+
+def _no_readable_text_error(name: str, reason: str, layer: PdfTextLayer) -> ValueError:
+    """Return the error for a text layer in which nothing was readable.
+
+    When a cap ended reading early, only the pages that were read are known to
+    be blank: the rest were never looked at, so calling the whole document
+    scanned would be a conclusion the text layer cannot support.
+    """
+    if layer.stopped_by is None:
+        return ValueError(
+            f"Could not read {name}: {reason}, and the PDF has no readable "
+            "embedded text (it is probably scanned)."
+        )
+    read = len(layer.pages)
+    read_pages = (
+        "the only page read has no readable embedded text"
+        if read == 1
+        else f"the first {read} pages have no readable embedded text"
+    )
+    return ValueError(
+        f"Could not read {name}: {reason}, and {read_pages}. {unread_pages_note(layer)}"
     )
 
 

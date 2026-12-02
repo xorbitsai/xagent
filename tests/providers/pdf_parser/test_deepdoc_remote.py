@@ -789,21 +789,25 @@ class TestParseDocumentRemoteFailures:
             "the document recognition service rejected this deployment's "
             "credentials (HTTP 401)"
         )
+        # A rejected credential fails the same way on every later attempt.
+        assert excinfo.value.retryable is False
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
 
     @pytest.mark.parametrize(
-        ("status", "token_payload", "expected_detail"),
+        ("status", "token_payload", "expected_detail", "retryable"),
         [
             pytest.param(
                 404,
                 {"error": {"code": "not_found", "message": "no such route"}},
                 "HTTP 404, code not_found: no such route",
+                False,
                 id="missing-endpoint",
             ),
             pytest.param(
                 500,
                 {"error": {"message": "database down"}},
                 "HTTP 500: database down",
+                True,
                 id="server-error",
             ),
         ],
@@ -816,6 +820,7 @@ class TestParseDocumentRemoteFailures:
         status: int,
         token_payload: Any,
         expected_detail: str,
+        retryable: bool,
     ) -> None:
         """No document is on the wire yet, so this is not a rejected document."""
         source = tmp_path / "report.pdf"
@@ -844,6 +849,9 @@ class TestParseDocumentRemoteFailures:
             "the document recognition service could not authenticate this "
             f"deployment (HTTP {status})"
         )
+        # Only a failing service is worth asking again; a misrouted exchange
+        # fails identically next time.
+        assert excinfo.value.retryable is retryable
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
         assert f"Remote DeepDoc token exchange failed: {expected_detail}" in (
             caplog.text

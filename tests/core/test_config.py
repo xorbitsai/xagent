@@ -1781,6 +1781,58 @@ class TestGetStorageRoot:
         assert result == tmp_path / "custom-root"
 
 
+class TestReadFileDocumentCacheConfig:
+    """Config for the parsed-document cache used by read_file."""
+
+    def test_complete_ttl_default_is_seven_days(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_complete_ttl_env_override_and_zero_disables(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "60")
+        assert get_read_file_document_cache_ttl_seconds() == 60
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_ttl_seconds() == 0
+
+    def test_complete_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "nope")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_partial_ttl_default_is_ten_minutes(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.delenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+    def test_partial_ttl_env_override_and_zero_allowed(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "30")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 30
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 0
+
+    def test_partial_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "nope"
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+
 class TestGetSandboxImage:
     """Test get_sandbox_image() function."""
 

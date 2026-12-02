@@ -2711,6 +2711,10 @@ def test_kb_web_job_gives_up_with_a_terminal_message(tmp_path, monkeypatch):
 
 # The reason the remote client reports for a busy service.
 RECOGNITION_REASON = "the document recognition service is busy"
+# The reason it reports for a request it will never accept, however often tried.
+TOO_MANY_PAGES_REASON = (
+    "the document has more pages than the recognition service accepts in one request"
+)
 
 
 def _recognition_outage_result(
@@ -2734,35 +2738,44 @@ def _recognition_outage_result(
     )
 
 
-def _staged_pdf_job(
+def _staged_document_job(
     db,
     tmp_path,
     *,
-    username: str,
+    username: str = "background-job-test",
+    user: User | None = None,
     collection: str,
+    file_id: str = "99999999-9999-4999-8999-999999999999",
+    filename: str = "doc.pdf",
+    mime_type: str = "application/pdf",
+    contents: bytes = b"%PDF-1.4 staged content",
     attempts: int | None = None,
     collection_existed_before: bool = True,
+    document_existed_before: bool | None = None,
     generation_id: str | None = None,
 ):
-    """Create a KB ingest job over a staged PDF, with a user to own it."""
-    user = _create_user(db, username=username)
-    staged_file = tmp_path / username / "stage" / "doc.pdf"
-    target_file = tmp_path / username / "canonical" / "doc.pdf"
+    """Create a KB ingest job over a staged file, with a user to own it."""
+    if user is None:
+        user = _create_user(db, username=username)
+    staged_file = tmp_path / user.username / "stage" / filename
+    target_file = tmp_path / user.username / "canonical" / filename
     staged_file.parent.mkdir(parents=True)
-    staged_file.write_bytes(b"%PDF-1.4 staged content")
+    staged_file.write_bytes(contents)
     payload = {
         "collection": collection,
         "source_path": str(staged_file),
         "target_path": str(target_file),
-        "file_id": "99999999-9999-4999-8999-999999999999",
-        "filename": "doc.pdf",
-        "mime_type": "application/pdf",
+        "file_id": file_id,
+        "filename": filename,
+        "mime_type": mime_type,
         "file_size": staged_file.stat().st_size,
         "user_id": int(user.id),
         "is_admin": False,
         "ingestion_config": IngestionConfig().model_dump(mode="json"),
         "collection_existed_before": collection_existed_before,
     }
+    if document_existed_before is not None:
+        payload["document_existed_before"] = document_existed_before
     if attempts is not None:
         payload["_deepdoc_remote_attempts"] = attempts
     if generation_id is not None:
@@ -2776,6 +2789,98 @@ def _staged_pdf_job(
     return user, job, staged_file, target_file
 
 
+def _prepare_real_ingest(tmp_path, monkeypatch) -> None:
+    """Run the real ingestion pipeline against a stub embedder and tmp storage."""
+    from xagent.core.model.model import EmbeddingModelConfig
+    from xagent.core.storage.manager import initialize_storage_manager
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    storage_root = tmp_path / "storage"
+    uploads_dir = storage_root / "uploads"
+    uploads_dir.mkdir(parents=True)
+    initialize_storage_manager(str(storage_root), str(uploads_dir))
+    stub_config = EmbeddingModelConfig(
+        id="embedding-default", model_name="stub", model_provider="stub", dimension=2
+    )
+    monkeypatch.setattr(
+        document_ingestion,
+        "_resolve_embedding_adapter",
+        lambda _cfg: (stub_config, _StubEmbeddingAdapter()),
+    )
+    monkeypatch.setattr(
+        "xagent.core.tools.core.RAG_tools.management.collection_manager.resolve_embedding_adapter",
+        lambda *args, **kwargs: (stub_config, _StubEmbeddingAdapter()),
+    )
+
+
+def _fail_recognition_on(monkeypatch, verdicts: list[tuple[bool, str] | None]) -> None:
+    """Fail the next pipeline runs' parse the way an unavailable service does.
+
+    Each run consumes the next ``(retryable, reason)`` verdict; a ``None``
+    verdict runs the real parser instead. The exception layers are the ones
+    ``document_parser`` and ``parse_document`` really wrap the provider error in.
+    """
+    from xagent.core.tools.core.RAG_tools.core.exceptions import (
+        DocumentValidationError,
+    )
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.providers.pdf_parser import deepdoc_remote
+
+    real_parse_document = document_ingestion.parse_document
+    remaining = list(verdicts)
+
+    def parse_document(*args, **kwargs):
+        verdict = remaining.pop(0)
+        if verdict is None:
+            return real_parse_document(*args, **kwargs)
+        retryable, reason = verdict
+        try:
+            try:
+                raise deepdoc_remote.DeepDocRemoteUnavailableError(
+                    reason, retryable=retryable
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Document parsing failed with deepdoc: {exc}"
+                ) from exc
+        except RuntimeError as wrapped:
+            raise DocumentValidationError(f"Parsing failed: {wrapped}") from wrapped
+
+    monkeypatch.setattr(document_ingestion, "parse_document", parse_document)
+
+
+def _listed_document_ids(collection: str, user_id: int) -> list[str]:
+    """Return the documents the collection lists for its owner."""
+    from xagent.web.api.kb import list_documents
+
+    listing = list_documents(collection=collection, user_id=user_id, is_admin=False)
+    return [document.doc_id for document in listing.documents]
+
+
+def _collection_metadata(collection: str):
+    """Return the collection's metadata row, or None when the row is gone."""
+    import asyncio
+
+    from xagent.core.tools.core.RAG_tools.storage.factory import get_metadata_store
+
+    try:
+        return asyncio.run(get_metadata_store().get_collection(collection))
+    except ValueError:
+        return None
+
+
+def _listed_collection_names(user_id: int) -> list[str]:
+    """Return the collection names the owner's list shows."""
+    import asyncio
+
+    from xagent.web.api.kb import list_collections
+
+    result = asyncio.run(list_collections(user_id=user_id, is_admin=False))
+    return [collection.name for collection in result.collections]
+
+
 def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkeypatch):
     """A busy service is worth waiting for; the upload is not undone meanwhile."""
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
@@ -2783,15 +2888,34 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
         handle_kb_ingest_document,
     )
+    from xagent.web.services.kb_ingest_targets import (
+        admit_kb_ingest_target,
+        is_latest_kb_ingest_generation,
+    )
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
 
+    generation_id = "11111111-1111-4111-8111-111111111111"
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-defer.db")
     db = SessionLocal()
     try:
-        _, job, staged_file, target_file = _staged_pdf_job(
-            db, tmp_path, username="kb-recognition-defer", collection="deferred_kb"
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-defer",
+            collection="deferred_kb",
+            generation_id=generation_id,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="deferred_kb",
+            target_path=str(target_file),
+            file_id="99999999-9999-4999-8999-999999999999",
+            generation_id=generation_id,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
         )
         monkeypatch.setattr(
             "xagent.web.jobs.kb_tasks.run_document_ingestion",
@@ -2814,7 +2938,7 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
         assert raised.value.delay_seconds == 60
         assert str(raised.value) == (
             "Document recognition is busy or unavailable "
-            f"({RECOGNITION_REASON}); retrying in 60 s (attempt 1 of 5)."
+            f"({RECOGNITION_REASON}); retrying in 60 s (retry 1 of 5)."
         )
         # Held, not failed: the staged input, the canonical target and the
         # rollback all stay as they are.
@@ -2824,8 +2948,15 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
         assert not rollbacks
         db.refresh(job)
         assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
-        # A wait is not an attempt: the job's own retry budget survives it.
-        assert job.attempts == 0
+        # The reference reservation is held too: releasing it now would let
+        # another upload take the target this job is coming back to fill.
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection="deferred_kb",
+            target_path=str(target_file),
+            generation_id=generation_id,
+        )
     finally:
         db.close()
 
@@ -2859,7 +2990,7 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
     SessionLocal = _init_test_db(tmp_path / f"kb-recognition-wait-{expected_delay}.db")
     db = SessionLocal()
     try:
-        _, job, _, _ = _staged_pdf_job(
+        _, job, _, _ = _staged_document_job(
             db,
             tmp_path,
             username=f"kb-recognition-wait-{expected_delay}",
@@ -2882,75 +3013,327 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
         db.close()
 
 
-@pytest.mark.parametrize(
-    ("attempts", "retryable", "expected"),
-    [
-        pytest.param(
-            5,
-            True,
-            f"Document recognition was unavailable after 6 attempts: "
-            f"{RECOGNITION_REASON}",
-            id="retries-spent",
-        ),
-        pytest.param(
-            None,
-            False,
-            f"Document recognition rejected this document: {RECOGNITION_REASON}",
-            id="rejected-document",
-        ),
-    ],
-)
-def test_kb_document_job_fails_clearly_instead_of_waiting_again(
-    tmp_path, monkeypatch, attempts, retryable: bool, expected: str
+def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
+    tmp_path, monkeypatch
 ):
-    """No further wait is possible: say what happened and why, then fail."""
-    from xagent.web.jobs.exceptions import BackgroundJobHandlerError
+    """The terminal rollback undoes the document the first run registered.
+
+    Every run after a wait reports ``created=False`` for the row the first run
+    made, so the real rollback needs that first run's creation fact to remove
+    the document and the brand-new collection it made look occupied.
+    """
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
         handle_kb_ingest_document,
     )
 
-    monkeypatch.setenv(CELERY_ENABLED, "false")
-    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "2")
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)] * 3)
 
-    SessionLocal = _init_test_db(tmp_path / f"kb-recognition-fail-{retryable}.db")
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-exhausted.db")
     db = SessionLocal()
     try:
-        _, job, _, _ = _staged_pdf_job(
+        user, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
-            username=f"kb-recognition-fail-{retryable}",
-            collection="failing_kb",
-            attempts=attempts,
+            username="kb-recognition-exhausted",
+            collection="exhausted_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
         )
-        monkeypatch.setattr(
-            "xagent.web.jobs.kb_tasks.run_document_ingestion",
-            lambda **_: _recognition_outage_result(retryable=retryable),
-        )
-        rollbacks: list[dict] = []
-        monkeypatch.setattr(
-            "xagent.web.jobs.kb_tasks._rollback_failed_staged_document_ingestion",
-            lambda *args, **kwargs: rollbacks.append(kwargs) or kwargs["api_result"],
-        )
-        monkeypatch.setattr(
-            "xagent.web.jobs.kb_tasks"
-            "._cleanup_failed_job_collection_metadata_after_api_ingest",
-            lambda *args, **kwargs: None,
-        )
+
+        with pytest.raises(BackgroundJobDeferred) as first:
+            handle_kb_ingest_document(db, job)
+        assert "(retry 1 of 2)" in str(first.value)
+        # The first run registered the document; the wait keeps it.
+        registered = _listed_document_ids("exhausted_kb", int(user.id))
+        assert len(registered) == 1
+        with pytest.raises(BackgroundJobDeferred) as second:
+            handle_kb_ingest_document(db, job)
+        assert "(retry 2 of 2)" in str(second.value)
 
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
         assert raised.value.retryable is False
-        assert str(raised.value) == expected
-        # The job's result carries the same sentence: the UI reads it before the
-        # generic error text.
-        assert raised.value.result["message"] == expected
+        assert raised.value.result["message"] == (
+            "Document recognition was still unavailable after 2 retries: "
+            f"{RECOGNITION_REASON}"
+        )
         assert raised.value.result["error_code"] == "deepdoc_remote_unavailable"
-        # The ordinary failure path ran, and nothing was counted for a wait.
-        assert rollbacks
+        # The rollback removed the document the first run registered, so the
+        # new collection is empty and its metadata -- the name -- is reusable.
+        assert raised.value.result["doc_id"] == registered[0]
+        assert _listed_document_ids("exhausted_kb", int(user.id)) == []
+        assert _collection_metadata("exhausted_kb") is None
+        assert "exhausted_kb" not in _listed_collection_names(int(user.id))
+        assert not staged_file.exists()
+        assert not target_file.exists()
         db.refresh(job)
-        assert job.payload.get(_DEEPDOC_REMOTE_ATTEMPTS_KEY) == attempts
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 2
+    finally:
+        db.close()
+
+
+def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait(
+    tmp_path, monkeypatch
+):
+    """A publish failure rolls back the document the first run registered.
+
+    The run that parses and fails to publish reports ``created=False`` because
+    the first run registered the row, so the rollback has to read that fact
+    from the submit-time stamp instead.
+    """
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "2")
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON), None])
+    monkeypatch.setattr(
+        "xagent.web.jobs.kb_tasks._publish_staged_document_ingestion",
+        MagicMock(side_effect=RuntimeError("canonical file was replaced")),
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-publish.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-publish",
+            collection="publish_failed_kb",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"publishable content",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        assert len(_listed_document_ids("publish_failed_kb", int(user.id))) == 1
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert "publishing uploaded file failed" in str(raised.value)
+        assert _listed_document_ids("publish_failed_kb", int(user.id)) == []
+        assert _collection_metadata("publish_failed_kb") is None
+        assert "publish_failed_kb" not in _listed_collection_names(int(user.id))
+        assert not staged_file.exists()
+        assert not target_file.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "waits"),
+    [
+        pytest.param(
+            [(False, TOO_MANY_PAGES_REASON)],
+            0,
+            id="refused-on-the-first-run",
+        ),
+        pytest.param(
+            [(True, RECOGNITION_REASON), (False, TOO_MANY_PAGES_REASON)],
+            1,
+            id="refused-after-a-wait",
+        ),
+    ],
+)
+def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
+    tmp_path, monkeypatch, verdicts: list[tuple[bool, str] | None], waits: int
+):
+    """A document the service will never parse fails at once and cleans up.
+
+    Refused before or after a wait, the terminal rollback has to remove the
+    document the first run registered and the new collection it made.
+    """
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        handle_kb_ingest_document,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    if waits:
+        monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
+    _fail_recognition_on(monkeypatch, verdicts)
+
+    SessionLocal = _init_test_db(tmp_path / f"kb-recognition-refused-{waits}.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username=f"kb-recognition-refused-{waits}",
+            collection="refused_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        for _ in range(waits):
+            with pytest.raises(BackgroundJobDeferred):
+                handle_kb_ingest_document(db, job)
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert raised.value.result["message"] == (
+            f"Document recognition failed for this document: {TOO_MANY_PAGES_REASON}"
+        )
+        assert _listed_document_ids("refused_kb", int(user.id)) == []
+        assert _collection_metadata("refused_kb") is None
+        assert "refused_kb" not in _listed_collection_names(int(user.id))
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        if waits:
+            assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == waits
+        else:
+            assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_document(
+    tmp_path, monkeypatch
+):
+    """Failing must not take a collection this upload did not create."""
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-existing.db")
+    db = SessionLocal()
+    try:
+        user = _create_user(db, username="kb-recognition-existing")
+        _, seed_job, _, seed_target = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="existing_kb",
+            file_id="11111111-1111-4111-8111-111111111111",
+            filename="seed.txt",
+            mime_type="text/plain",
+            contents=b"seeded content",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        seed_result = handle_kb_ingest_document(db, seed_job)
+        assert seed_result["status"] == "success"
+
+        _fail_recognition_on(
+            monkeypatch, [(True, RECOGNITION_REASON), (True, RECOGNITION_REASON)]
+        )
+        _, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="existing_kb",
+            file_id="22222222-2222-4222-8222-222222222222",
+            collection_existed_before=True,
+            document_existed_before=False,
+        )
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        with pytest.raises(BackgroundJobHandlerError):
+            handle_kb_ingest_document(db, job)
+
+        # Only the document this upload added is gone; the collection and the
+        # document its earlier successful ingest left stay.
+        assert _listed_document_ids("existing_kb", int(user.id)) == [
+            seed_result["doc_id"]
+        ]
+        assert _collection_metadata("existing_kb") is not None
+        assert seed_target.read_text(encoding="utf-8") == "seeded content"
+        assert not staged_file.exists()
+        assert not target_file.exists()
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypatch):
+    """A failed re-import clears its status; the document it found stays."""
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
+    from xagent.web.api.kb import list_documents
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-reimport.db")
+    db = SessionLocal()
+    try:
+        user = _create_user(db, username="kb-recognition-reimport")
+        reimported_file_id = "33333333-3333-4333-8333-333333333333"
+        _, seed_job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="reimport_kb",
+            file_id=reimported_file_id,
+            filename="seed.txt",
+            mime_type="text/plain",
+            contents=b"seeded content",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        seed_result = handle_kb_ingest_document(db, seed_job)
+        assert seed_result["status"] == "success"
+        assert seed_result["chunk_count"] > 0
+
+        _fail_recognition_on(
+            monkeypatch, [(True, RECOGNITION_REASON), (True, RECOGNITION_REASON)]
+        )
+        _, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection="reimport_kb",
+            file_id=reimported_file_id,
+            filename="seed.txt",
+            mime_type="text/plain",
+            contents=b"re-imported content",
+            collection_existed_before=True,
+            document_existed_before=True,
+        )
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        with pytest.raises(BackgroundJobHandlerError):
+            handle_kb_ingest_document(db, job)
+
+        # The document this re-import found is the original one, with its
+        # content: a failed upload must not take it away.
+        listed = list_documents(
+            collection="reimport_kb", user_id=int(user.id), is_admin=False
+        )
+        assert [document.doc_id for document in listed.documents] == [
+            seed_result["doc_id"]
+        ]
+        assert listed.documents[0].chunk_count == seed_result["chunk_count"]
+        assert _collection_metadata("reimport_kb") is not None
+        # Publishing never ran, so the file on disk is still the seeded one.
+        assert target_file.read_text(encoding="utf-8") == "seeded content"
+        assert not staged_file.exists()
     finally:
         db.close()
 
@@ -2971,7 +3354,7 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-cleared.db")
     db = SessionLocal()
     try:
-        _, job, _, _ = _staged_pdf_job(
+        _, job, _, _ = _staged_document_job(
             db,
             tmp_path,
             username="kb-recognition-cleared",
@@ -3022,7 +3405,7 @@ def test_kb_document_job_drops_a_deferral_when_a_newer_upload_arrives(
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-superseded.db")
     db = SessionLocal()
     try:
-        user, job, staged_file, target_file = _staged_pdf_job(
+        user, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
             username="kb-recognition-superseded",
@@ -3143,7 +3526,7 @@ def test_kb_document_job_keeps_a_new_collections_metadata_while_deferred(
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-new-collection.db")
     db = SessionLocal()
     try:
-        _, job, staged_file, target_file = _staged_pdf_job(
+        _, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
             username="kb-recognition-new-collection",

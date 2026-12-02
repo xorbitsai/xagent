@@ -182,23 +182,53 @@ def _defer_deepdoc_remote_unavailable(
     return BackgroundJobDeferred(
         "Document recognition is busy or unavailable "
         f"({deepdoc_remote_unavailable_reason(result)}); "
-        f"retrying in {delay} s (attempt {attempt} of {max_attempts}).",
+        f"retrying in {delay} s (retry {attempt} of {max_attempts}).",
         delay_seconds=delay,
     )
 
 
-def _deepdoc_remote_failure_message(job: BackgroundJob, result: IngestionResult) -> str:
+def _deepdoc_remote_failure_message(result: IngestionResult) -> str:
     """Return the reason this job is not trying recognition again.
 
     Written into ``result.message``, which the UI reads before the job's generic
-    error text.
+    error text. The count is the retry budget, not the number of runs: the run
+    that reports the failure is the one after the last wait.
     """
     reason = deepdoc_remote_unavailable_reason(result)
     if not result.retryable:
-        return f"Document recognition rejected this document: {reason}"
+        return f"Document recognition failed for this document: {reason}"
     return (
-        f"Document recognition was unavailable after "
-        f"{_deepdoc_remote_attempt(job) + 1} attempts: {reason}"
+        "Document recognition was still unavailable after "
+        f"{get_kb_deepdoc_retry_max_attempts()} retries: {reason}"
+    )
+
+
+def _rollback_result_with_first_run_creation(
+    payload: dict[str, Any], job: BackgroundJob, result: IngestionResult
+) -> IngestionResult:
+    """Return the result the rollback should read for the document it undoes.
+
+    ``register_document`` creates the document row on the first run; every run
+    after a wait finds it and reports ``created=False``. Rolling a terminal
+    failure back with that last result keeps a document this upload added and
+    the collection it made look occupied, so once the job has waited the
+    creation fact comes from the submit-time ``document_existed_before`` stamp —
+    the same fact ``_rollback_raised_staged_document_ingestion`` rolls back with.
+    """
+    if _deepdoc_remote_attempt(job) <= 0:
+        return result
+    created = not bool(payload.get("document_existed_before", True))
+    return result.model_copy(
+        update={
+            "completed_steps": [
+                step.model_copy(
+                    update={"metadata": {**step.metadata, "created": created}}
+                )
+                if step.name == "register_document"
+                else step
+                for step in result.completed_steps
+            ]
+        }
     )
 
 
@@ -470,11 +500,11 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             deferred = _defer_deepdoc_remote_unavailable(db, job, result)
             if deferred is not None:
                 raise deferred
-            result_payload["message"] = _deepdoc_remote_failure_message(job, result)
+            result_payload["message"] = _deepdoc_remote_failure_message(result)
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
-            result,
+            _rollback_result_with_first_run_creation(payload, job, result),
             api_result=api_result,
         )
         if rollback_api_result is False:
@@ -517,7 +547,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
-            result,
+            _rollback_result_with_first_run_creation(payload, job, result),
             api_result=api_result,
         )
         if rollback_api_result is False:

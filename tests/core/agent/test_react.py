@@ -6945,6 +6945,41 @@ def test_react_decision_schema_assesses_work_before_choosing_action() -> None:
     assert parameters["additionalProperties"] is False
 
 
+@pytest.mark.parametrize("action", ["final_answer", "tool_call"])
+@pytest.mark.parametrize(
+    "placeholder", ["None", " NONE ", "None.", "N/A", "null", "nothing", "无。"]
+)
+def test_react_decision_treats_missing_verification_placeholders_as_empty(
+    action: str, placeholder: str
+) -> None:
+    response = {
+        "tool_calls": [
+            {
+                "id": "decision_placeholder",
+                "function": {
+                    "name": "react_decision",
+                    "arguments": json.dumps(
+                        {
+                            "reason": "No verification is pending.",
+                            "missing_verification": placeholder,
+                            "action": action,
+                        }
+                    ),
+                },
+            }
+        ]
+    }
+
+    decision = ReActPattern()._parse_react_decision(response)
+
+    assert decision == {
+        "action": action,
+        "reason": "No verification is pending.",
+        "supported_findings": [],
+        "missing_verification": "",
+    }
+
+
 def test_react_decision_does_not_finalize_with_missing_work() -> None:
     response = {
         "tool_calls": [

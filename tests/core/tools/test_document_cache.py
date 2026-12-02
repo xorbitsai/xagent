@@ -964,6 +964,10 @@ class TestDamagedEntries:
                 ),
                 id="created-in-the-future",
             ),
+            pytest.param(
+                json.dumps(entry_payload(created_at=10**400)),
+                id="timestamp-too-large",
+            ),
         ],
     )
     def test_a_damaged_entry_is_reparsed_and_replaced(
@@ -996,6 +1000,10 @@ class TestDamagedEntries:
         [
             pytest.param('{"version": 1, "text": "trunc', id="truncated-json"),
             pytest.param(b'{"version": 1, "text": "\xff\xfe"}', id="not-utf8"),
+            pytest.param(
+                json.dumps(entry_payload(created_at=10**400)),
+                id="timestamp-too-large",
+            ),
         ],
     )
     def test_a_damaged_sibling_entry_does_not_affect_another_document(
@@ -1037,6 +1045,26 @@ class TestDamagedEntries:
                 entry.chmod(0o600)
 
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "reparsed text"
+
+    @pytest.mark.parametrize(
+        ("value", "usable"),
+        [
+            pytest.param(0, True, id="zero"),
+            pytest.param(0.0, True, id="zero-float"),
+            pytest.param(2**53 - 1, True, id="largest-exact-int"),
+            pytest.param(1_700_000_000.5, True, id="fractional"),
+            pytest.param(2**53, False, id="past-exact-int"),
+            pytest.param(10**400, False, id="huge-integer"),
+            pytest.param(float("inf"), False, id="infinity"),
+            pytest.param(float("nan"), False, id="not-a-number"),
+            pytest.param(-1, False, id="negative"),
+            pytest.param(True, False, id="bool"),
+            pytest.param("1700000000", False, id="string"),
+            pytest.param(None, False, id="none"),
+        ],
+    )
+    def test_only_timestamps_that_can_be_subtracted_are_usable(self, value, usable):
+        assert document_cache._is_timestamp(value) is usable
 
 
 class TestSnapshot:

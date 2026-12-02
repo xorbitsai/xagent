@@ -80,6 +80,11 @@ _CACHE_VERSION = 1
 _CACHE_DIR_NAME = "read_file_documents"
 _HASH_CHUNK_BYTES = 1024 * 1024
 
+# Last integer a float holds exactly. A stored timestamp is compared against
+# it before anything converts it to a float, so `now - created_at` cannot
+# overflow on a timestamp read out of a cache entry.
+_MAX_TIMESTAMP = 2**53
+
 # Temporary files older than this were left behind by a write that was killed.
 _STALE_TEMP_SECONDS = 60 * 60
 
@@ -343,7 +348,8 @@ def _entry_from_payload(data: object) -> _Entry | None:
 
     Raises:
         TypeError: when the payload is not a JSON object of this cache's
-            shape. The caller treats it as a damaged entry.
+            shape, or a field holds a value that cannot be used. The caller
+            treats it as a damaged entry.
         KeyError: when a field is missing.
     """
     if not isinstance(data, dict):
@@ -355,7 +361,7 @@ def _entry_from_payload(data: object) -> _Entry | None:
     text = data["text"]
     complete = data["complete"]
     if not _is_timestamp(created_at):
-        raise TypeError("created_at is not a number")
+        raise TypeError("created_at is not a timestamp")
     if error is not None:
         if not isinstance(error, str):
             raise TypeError("error is not a string")
@@ -368,8 +374,17 @@ def _entry_from_payload(data: object) -> _Entry | None:
 
 
 def _is_timestamp(value: object) -> bool:
-    """Return whether a stored timestamp is a real number rather than a bool."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """Return whether a stored timestamp can be subtracted from the clock.
+
+    A JSON document may hold an integer of any size, and ``now - created_at``
+    raises ``OverflowError`` once converting such an integer to a float
+    overflows. The value is therefore compared, still as an integer, against
+    the range a float holds exactly; anything outside it is a damaged entry.
+    A bool is an integer too, and never a timestamp.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return 0 <= value < _MAX_TIMESTAMP
 
 
 def _redact_paths(message: str, source: Path) -> str:

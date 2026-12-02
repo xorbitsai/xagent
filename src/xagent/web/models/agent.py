@@ -34,6 +34,9 @@ class XinferenceWidgetBinding(Base):  # type: ignore[no-any-unimported]
         ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True
     )
     user_id: Mapped[int] = mapped_column()
+    connector_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="SET NULL")
+    )
     mcp_url: Mapped[str] = mapped_column(String(500))
     encrypted_secret: Mapped[str] = mapped_column(Text)
 

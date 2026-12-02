@@ -21,7 +21,11 @@ TABLE = "xinference_widget_bindings"
 def upgrade() -> None:
     inspector = sa.inspect(op.get_bind())
     # Fresh installations can create agents and their bindings via ORM metadata.
-    if not inspector.has_table("agents") or inspector.has_table(TABLE):
+    if (
+        inspector.has_table(TABLE)
+        or not inspector.has_table("agents")
+        or not inspector.has_table("mcp_servers")
+    ):
         return
     op.create_table(
         TABLE,
@@ -32,6 +36,12 @@ def upgrade() -> None:
             primary_key=True,
         ),
         sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column(
+            "connector_id",
+            sa.Integer(),
+            sa.ForeignKey("mcp_servers.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
         sa.Column("mcp_url", sa.String(500), nullable=False),
         sa.Column("encrypted_secret", sa.Text(), nullable=False),
     )

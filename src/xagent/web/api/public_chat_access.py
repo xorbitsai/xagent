@@ -96,16 +96,18 @@ MAX_TASKLESS_SHARE_UPLOAD_FILES = 10
 # the widget/share guest must not see connector key names. Kept as one
 # named constant so the four call sites cannot drift apart.
 _NO_CONNECTOR_RUNTIME_REQUIREMENTS: ConnectorRuntimeRequirementsModel | None = None
-_widget_ticket_requirements: list[Callable[[int], bool]] = []
+_widget_ticket_requirements: list[Callable[[Session, int], bool]] = []
 
 
-def register_widget_ticket_requirement(requirement: Callable[[int], bool]) -> None:
+def register_widget_ticket_requirement(
+    requirement: Callable[[Session, int], bool],
+) -> None:
     """Require a signed visitor identity for an explicitly selected Agent Widget."""
     _widget_ticket_requirements.append(requirement)
 
 
-def widget_requires_signed_visitor(agent_id: int) -> bool:
-    return any(requirement(agent_id) for requirement in _widget_ticket_requirements)
+def widget_requires_signed_visitor(db: Session, agent_id: int) -> bool:
+    return any(requirement(db, agent_id) for requirement in _widget_ticket_requirements)
 
 
 class PublicChatAuthResponse(BaseModel):
@@ -522,7 +524,7 @@ def get_public_chat_user(
         if selected_agent_id is None:
             raise _PublicTokenRejected(_PublicTokenRejectionReason.INVALID_ENTITY)
         signed_visitor = payload.get("widget_signed_visitor") is True
-        if widget_requires_signed_visitor(selected_agent_id) != signed_visitor:
+        if widget_requires_signed_visitor(db, selected_agent_id) != signed_visitor:
             raise HTTPException(
                 status_code=403,
                 detail="Open this widget from its embedding application",

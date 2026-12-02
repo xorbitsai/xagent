@@ -3,31 +3,37 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi import Path as PathParam
+from fastapi import Response
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.utils.encryption import decrypt_value, encrypt_value
 from . import jwt_codec
+from .api.admin_memory_embedding_authority import require_admin
 from .api.public_chat_access import register_widget_ticket_requirement
 from .api.widget import (
     TICKET_GUEST_PREFIX,
     issue_widget_ticket_for_guest,
 )
-from .auth_dependencies import get_current_user, is_admin_user
 from .models.agent import Agent, XinferenceWidgetBinding
-from .models.database import get_db, get_optional_session_local
+from .models.database import get_db
 from .models.mcp import MCPServer, UserMCPServer
 from .models.task import Task
 from .models.user import User
 from .services.mcp_runtime import register_mcp_task_headers_provider
+
+logger = logging.getLogger(__name__)
 
 XINFERENCE_WIDGET_AGENT_ID = "XAGENT_XINFERENCE_WIDGET_AGENT_ID"
 XINFERENCE_WIDGET_BINDING_FILE = "XAGENT_XINFERENCE_WIDGET_BINDING_FILE"
@@ -131,36 +137,71 @@ class XinferenceWidget:
 
 
 router = APIRouter(prefix="/api/integrations/xinference", include_in_schema=False)
+BindingAgentId = Annotated[int, PathParam(gt=0, lt=2**31)]
 
 
-def _bound_widget(db: Session, agent_id: int) -> XinferenceWidget | None:
-    row = (
-        db.query(XinferenceWidgetBinding)
-        .join(Agent, Agent.id == XinferenceWidgetBinding.agent_id)
+def _assistant_mcp_url(url: str) -> bool:
+    try:
+        return urlsplit(url).path.endswith("/v1/assistant/mcp")
+    except ValueError:
+        return False
+
+
+def _owned_connector_url(db: Session, connector_id: int, user_id: int) -> str | None:
+    url = (
+        db.query(MCPServer.url)
+        .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
         .filter(
-            XinferenceWidgetBinding.agent_id == agent_id,
-            XinferenceWidgetBinding.user_id == Agent.user_id,
+            MCPServer.id == connector_id,
+            MCPServer.transport == "streamable_http",
+            UserMCPServer.user_id == user_id,
+            UserMCPServer.is_owner.is_(True),
+            UserMCPServer.is_active.is_(True),
         )
-        .one_or_none()
+        .scalar()
     )
-    if row is None:
+    return url if isinstance(url, str) else None
+
+
+def _widget_binding(
+    db: Session, agent_id: int, deployment: XinferenceWidget | None
+) -> XinferenceWidget | XinferenceWidgetBinding | None:
+    if deployment is not None and deployment.agent_id == agent_id:
+        return deployment
+    return db.get(XinferenceWidgetBinding, agent_id)
+
+
+def _bound_widget(
+    db: Session, agent_id: int, deployment: XinferenceWidget | None
+) -> XinferenceWidget | None:
+    row = _widget_binding(db, agent_id, deployment)
+    if isinstance(row, XinferenceWidget):
+        return row
+    if row is None or row.connector_id is None:
         return None
-    encrypted = row.encrypted_secret
-    secret = decrypt_value(encrypted)
-    if secret == encrypted:
+    owner = (
+        db.query(User.id)
+        .join(Agent, Agent.user_id == User.id)
+        .filter(Agent.id == agent_id, User.id == row.user_id, User.is_admin.is_(True))
+        .scalar()
+    )
+    if owner is None or (
+        _owned_connector_url(db, row.connector_id, row.user_id) != row.mcp_url
+    ):
+        return None
+    secret = decrypt_value(row.encrypted_secret)
+    if secret == row.encrypted_secret:
+        logger.warning(
+            "Cannot decrypt Xinference Widget binding for Agent %s", agent_id
+        )
         return None
     return XinferenceWidget(agent_id, row.mcp_url, secret.encode())
 
 
-def _requires_ticket(agent_id: int) -> bool:
-    integration = XinferenceWidget.configured()
-    if integration is not None and integration.agent_id == agent_id:
-        return True
-    session_factory = get_optional_session_local()
-    if session_factory is None:
-        return False
-    with session_factory() as db:
-        return db.get(XinferenceWidgetBinding, agent_id) is not None
+def _requires_ticket(db: Session, agent_id: int) -> bool:
+    # An unusable binding still requires a ticket. Only an explicit unpair
+    # enables unsigned visitors again.
+    return _widget_binding(db, agent_id, XinferenceWidget.configured()) is not None
 
 
 register_widget_ticket_requirement(_requires_ticket)
@@ -169,11 +210,11 @@ register_widget_ticket_requirement(_requires_ticket)
 def _resolve_mcp_task_headers(
     db: Session, *, url: str, task_id: int, user_id: int
 ) -> dict[str, str]:
-    integration = XinferenceWidget.configured()
-    if integration is not None and url == integration.mcp_url:
-        headers = integration.task_headers(db, task_id, user_id)
-        if headers:
-            return headers
+    deployment = XinferenceWidget.configured()
+    if (deployment is None or url != deployment.mcp_url) and not _assistant_mcp_url(
+        url
+    ):
+        return {}
     agent_id = (
         db.query(Task.agent_id)
         .filter(Task.id == task_id, Task.user_id == user_id, Task.source == "widget")
@@ -181,7 +222,7 @@ def _resolve_mcp_task_headers(
     )
     if not isinstance(agent_id, int):
         return {}
-    integration = _bound_widget(db, agent_id)
+    integration = _bound_widget(db, agent_id, deployment)
     if integration is not None and url == integration.mcp_url:
         return integration.task_headers(db, task_id, user_id)
     return {}
@@ -201,10 +242,15 @@ class BindingRequest(BaseModel):
     shared_secret: SecretStr
 
 
-def _require_admin(user: User = Depends(get_current_user)) -> User:
-    if not is_admin_user(user):
-        raise HTTPException(403, "Xagent administrator access is required")
-    return user
+def _lock_owned_agent(db: Session, agent_id: int, user_id: int) -> None:
+    agent_id_found = (
+        db.query(Agent.id)
+        .filter(Agent.id == agent_id, Agent.user_id == user_id)
+        .with_for_update()
+        .scalar()
+    )
+    if agent_id_found is None:
+        raise HTTPException(404, "Agent not found")
 
 
 @router.get("/capabilities")
@@ -214,52 +260,36 @@ def integration_capabilities() -> dict[str, bool]:
 
 @router.put("/agents/{agent_id}/binding")
 def bind_widget(
-    agent_id: int,
+    agent_id: BindingAgentId,
     request: BindingRequest,
-    user: User = Depends(_require_admin),
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
-    agent = (
-        db.query(Agent)
-        .filter(Agent.id == agent_id, Agent.user_id == user.id)
-        .with_for_update()
-        .one_or_none()
-    )
-    if agent is None:
-        raise HTTPException(404, "Agent not found")
+    user_id = int(user.id)
+    _lock_owned_agent(db, agent_id, user_id)
     legacy = XinferenceWidget.configured()
     if legacy is not None and legacy.agent_id == agent_id:
         raise HTTPException(409, "This Agent has a deployment-managed Widget binding")
-    url = (
-        db.query(MCPServer.url)
-        .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(
-            MCPServer.id == request.connector_id,
-            MCPServer.transport == "streamable_http",
-            UserMCPServer.user_id == user.id,
-            UserMCPServer.is_owner.is_(True),
-            UserMCPServer.is_active.is_(True),
-        )
-        .scalar()
-    )
-    if not isinstance(url, str):
+    url = _owned_connector_url(db, request.connector_id, user_id)
+    if url is None:
         raise HTTPException(404, "Connector not found")
-    path = urlsplit(url).path
-    if not path.endswith("/v1/assistant/mcp"):
+    if not _assistant_mcp_url(url):
         raise HTTPException(
             422, "The connector must target the Xinference Assistant MCP endpoint"
         )
     shared_secret = request.shared_secret.get_secret_value()
     if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", shared_secret):
         raise HTTPException(422, "A URL-safe shared secret is required")
-    binding = db.get(XinferenceWidgetBinding, agent_id)
-    if binding is None:
-        binding = XinferenceWidgetBinding(agent_id=agent_id)
-        db.add(binding)
-    binding.user_id = int(user.id)
-    binding.mcp_url = url
-    binding.encrypted_secret = encrypt_value(shared_secret)
     try:
+        db.merge(
+            XinferenceWidgetBinding(
+                agent_id=agent_id,
+                user_id=user_id,
+                connector_id=request.connector_id,
+                mcp_url=url,
+                encrypted_secret=encrypt_value(shared_secret),
+            )
+        )
         db.commit()
     except IntegrityError as error:
         db.rollback()
@@ -269,15 +299,27 @@ def bind_widget(
     return {"agent_id": agent_id}
 
 
+@router.delete("/agents/{agent_id}/binding", status_code=204)
+def unbind_widget(
+    agent_id: BindingAgentId,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    _lock_owned_agent(db, agent_id, int(user.id))
+    binding = db.get(XinferenceWidgetBinding, agent_id)
+    if binding is not None:
+        db.delete(binding)
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/widget-ticket")
 def exchange_widget_ticket(
     request: TicketRequest, response: Response, db: Session = Depends(get_db)
 ) -> dict[str, str]:
     integration = XinferenceWidget.configured()
-    if request.agent_id is not None and (
-        integration is None or integration.agent_id != request.agent_id
-    ):
-        integration = _bound_widget(db, request.agent_id)
+    if request.agent_id is not None:
+        integration = _bound_widget(db, request.agent_id, integration)
     visitor = integration.verify_grant(request.grant) if integration else None
     if integration is None or visitor is None:
         raise HTTPException(403, "Invalid or expired integration grant")

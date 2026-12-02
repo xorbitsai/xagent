@@ -74,7 +74,7 @@ def token_claims(token):
 async def test_ordinary_widgets_keep_existing_visitor_ids(credential, visitor_widget):
     agent, db, request = visitor_widget
     public_chat_access.register_widget_ticket_requirement(
-        lambda agent_id: agent_id == 1234
+        lambda _db, agent_id: agent_id == 1234
     )
     fields = (
         {"embed_ticket": ordinary_embed_ticket(agent)}
@@ -112,7 +112,7 @@ async def test_opt_in_requires_a_signed_visitor(allowed_domains, visitor_widget)
         )
     enabled = True
     public_chat_access.register_widget_ticket_requirement(
-        lambda agent_id: enabled and agent_id == agent.id
+        lambda _db, agent_id: enabled and agent_id == agent.id
     )
     for fields in (
         {"widget_key": agent.widget_key},

@@ -142,6 +142,20 @@ class _ErrorEntry:
 _Entry = _TextEntry | _ErrorEntry
 
 
+@dataclass(frozen=True)
+class _StoredFailure:
+    """A cached failure, already named for the read that found it.
+
+    Building it -- which rewrites the stored message to name this read's file
+    -- is part of the guarded cache read like everything else that comes out
+    of an entry. Raising it is not: the caller does that after the guard, so
+    the guard that turns every other failure into a miss cannot swallow a
+    failure the cache is supposed to serve.
+    """
+
+    message: str
+
+
 @dataclass
 class _LockSlot:
     lock: threading.Lock
@@ -230,23 +244,30 @@ def cached_extraction(
         cache_path = cache_dir / f"{sha256}-{variant}-{input_format}.json"
 
         now = time.time()
-        entry = _fresh_entry(
-            cache_path, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+        hit = _fresh_entry(
+            cache_path,
+            source,
+            sha256,
+            now=now,
+            complete_ttl=complete_ttl,
+            partial_ttl=partial_ttl,
         )
-        if entry is not None:
-            return _hit(source, sha256, entry, now=now)
+        if hit is not None:
+            return _answer(hit)
 
         with _extraction_lock(str(cache_path)):
             # Another reader may have parsed while this one waited for the lock.
             now = time.time()
-            entry = _fresh_entry_locked(
+            hit = _fresh_entry_locked(
                 cache_path,
+                source,
+                sha256,
                 now=now,
                 complete_ttl=complete_ttl,
                 partial_ttl=partial_ttl,
             )
-            if entry is not None:
-                return _hit(source, sha256, entry, now=now)
+            if hit is not None:
+                return _answer(hit)
 
             try:
                 result = extract(str(snapshot))
@@ -256,14 +277,14 @@ def cached_extraction(
                 # because the entry is shared with other files of those bytes.
                 message = str(exc).replace(str(snapshot), str(source))
                 if isinstance(exc, ValueError):
-                    entry = _ErrorEntry(
+                    failure = _ErrorEntry(
                         error=_redact_paths(message, source),
                         created_at=time.time(),
                     )
                     _write_entry(
                         cache_dir,
                         cache_path,
-                        entry,
+                        failure,
                         variant=variant,
                         sha256=sha256,
                         complete_ttl=complete_ttl,
@@ -375,90 +396,90 @@ def _is_stale(
     )
 
 
-def _peek_entry(cache_path: Path) -> _Entry | None:
-    """Return the entry stored at ``cache_path`` without changing the file.
+def _read_entry(cache_path: Path) -> _Entry | None:
+    """Return the entry stored at ``cache_path``, or None for another version.
 
-    Used before the key's lock is taken. A file that cannot be read, does not
-    decode, does not hold JSON, holds an object of the wrong shape or was
-    written by another cache version is a miss here; nothing is logged or
-    removed, because another reader may be replacing that file right now.
+    Reading, decoding, parsing and validating all happen here, and any of them
+    may raise: a name that is not on disk any more, bytes that are not UTF-8,
+    text that is not JSON, JSON nested deeper than the decoder will follow,
+    fields that are missing or of the wrong type, a timestamp that cannot be
+    subtracted from the clock. The caller decides what a failed read means,
+    because only the caller knows whether the file may still be another
+    reader's in-flight write.
     """
-    try:
-        raw = cache_path.read_text(encoding="utf-8")
-        return _entry_from_payload(json.loads(raw))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
+    return _entry_from_payload(json.loads(cache_path.read_text(encoding="utf-8")))
 
 
 def _fresh_entry(
-    cache_path: Path, *, now: float, complete_ttl: int, partial_ttl: int
-) -> _Entry | None:
-    """Return the entry if it is still valid, leaving a stale one alone.
+    cache_path: Path,
+    source: Path,
+    sha256: str,
+    *,
+    now: float,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> str | _StoredFailure | None:
+    """Return what a valid entry answers, leaving an unusable one alone.
 
-    The check runs before the key's lock is taken, so it deletes nothing: an
-    entry that looks stale here can be one another reader is replacing under
-    that lock, and removing it would throw the fresh entry away. The check
-    under the lock is where stale and unusable entries are removed.
+    The check runs before the key's lock is taken, so nothing here changes the
+    disk: an entry that looks stale, unreadable or malformed at this point can
+    be one another reader is replacing under that lock, and removing or
+    reporting it would judge a file that is not this read's to judge. That is
+    also why any failure to read, decode, validate or answer from the entry is
+    simply a miss here -- it is reported and removed by the check under the
+    lock, where the file cannot be someone else's write.
     """
-    entry = _peek_entry(cache_path)
-    if entry is None or _is_stale(
-        entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
-    ):
+    try:
+        entry = _read_entry(cache_path)
+        if entry is None or _is_stale(
+            entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+        ):
+            return None
+        return _hit(source, sha256, entry, now=now)
+    except Exception:
+        # A cache entry is never the reason a read fails.
         return None
-    return entry
 
 
 def _fresh_entry_locked(
-    cache_path: Path, *, now: float, complete_ttl: int, partial_ttl: int
-) -> _Entry | None:
-    """Return the entry if it is still valid, deleting it when it is not.
+    cache_path: Path,
+    source: Path,
+    sha256: str,
+    *,
+    now: float,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> str | _StoredFailure | None:
+    """Return what a valid entry answers, deleting it when it is not one.
 
     The caller holds the key's lock, so no other reader can be writing the
-    file this removes.
-    """
-    entry = _load_entry(cache_path)
-    if entry is None:
-        return None
-    if _is_stale(entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl):
-        _discard(cache_path)
-        return None
-    return entry
-
-
-def _load_entry(cache_path: Path) -> _Entry | None:
-    """Return the entry stored at ``cache_path``, or None when there is none.
-
-    A file that cannot be read, does not decode as UTF-8, does not hold JSON,
-    or holds an object whose fields are missing or of the wrong type is a miss
-    rather than an error: it is logged and deleted, because it will never be
-    readable again and leaving it would keep failing every later read in this
-    scope directory. Bytes that are not UTF-8 are as unusable as text that is
-    not JSON, so decoding is checked alongside the payload. An entry another
-    cache version wrote is left in place. The caller holds the key's lock, so
-    deleting here cannot remove an entry another reader has just written.
+    file this removes. A stale entry is dropped without a word; one that raises
+    while it is read, decoded, validated or turned into an answer is reported
+    once and dropped, because it will never be readable again and leaving it
+    would keep failing every later read in this scope directory. The report
+    names the entry file and the exception's type, never the contents it holds.
     """
     try:
-        raw = cache_path.read_text(encoding="utf-8")
-        entry = _entry_from_payload(json.loads(raw))
+        entry = _read_entry(cache_path)
+        if entry is None:
+            return None
+        if _is_stale(
+            entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+        ):
+            _discard(cache_path)
+            return None
+        return _hit(source, sha256, entry, now=now)
     except FileNotFoundError:
+        # The name is gone: there is nothing to report and nothing to remove.
         return None
-    except OSError as exc:
+    except Exception as exc:
         logger.warning(
-            "Ignoring unreadable document cache entry %s (%s)",
+            "Ignoring unusable document cache entry %s (%s)",
             cache_path.name,
             type(exc).__name__,
         )
         _discard(cache_path)
         return None
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        logger.warning(
-            "Ignoring malformed document cache entry %s (%s)",
-            cache_path.name,
-            type(exc).__name__,
-        )
-        _discard(cache_path)
-        return None
-    return entry
 
 
 def _entry_from_payload(data: object) -> _Entry | None:
@@ -517,7 +538,16 @@ def _redact_paths(message: str, source: Path) -> str:
     )
 
 
-def _hit(source: Path, sha256: str, entry: _Entry, *, now: float) -> str:
+def _hit(
+    source: Path, sha256: str, entry: _Entry, *, now: float
+) -> str | _StoredFailure:
+    """Return what a fresh entry answers: its text, or its stored failure.
+
+    The failure is named for this read here rather than in the caller, so that
+    every step that turns an entry into an answer -- including rewriting the
+    message with this read's file name -- sits inside the same guard as reading
+    the entry. Raising it is left to the caller.
+    """
     logger.info(
         "Document cache hit for %s (sha256 %s, complete %s, age %ds)",
         source.name,
@@ -526,8 +556,15 @@ def _hit(source: Path, sha256: str, entry: _Entry, *, now: float) -> str:
         int(now - entry.created_at),
     )
     if isinstance(entry, _ErrorEntry):
-        raise ValueError(entry.error.replace(_FILE_PLACEHOLDER, source.name))
+        return _StoredFailure(entry.error.replace(_FILE_PLACEHOLDER, source.name))
     return entry.text
+
+
+def _answer(hit: str | _StoredFailure) -> str:
+    """Return a hit's text, or raise the failure the entry was stored with."""
+    if isinstance(hit, _StoredFailure):
+        raise ValueError(hit.message)
+    return hit
 
 
 def _write_entry(
@@ -657,10 +694,15 @@ def _remove_abandoned_temp_files(cache_dir: Path, *, now: float) -> None:
 
 
 def _discard(cache_path: Path) -> None:
-    """Delete a cache file, ignoring a directory that cannot be written."""
+    """Delete a cache file, giving up on anything the removal raises.
+
+    Removing an entry is best effort and never the reason a read or a write
+    fails, so a file that cannot be deleted -- a read-only directory, a name
+    that is already gone -- is left where it is.
+    """
     try:
         cache_path.unlink(missing_ok=True)
-    except OSError as exc:
+    except Exception as exc:
         logger.debug("Could not remove %s (%s)", cache_path.name, type(exc).__name__)
 
 

@@ -106,6 +106,8 @@ def test_install_and_daily_heartbeat_use_one_deployment_id(deployment, monkeypat
     engine, sessions, clock = deployment
     schedule = create_celery_app().conf.beat_schedule["report-community-telemetry"]
     assert schedule["task"] == COMMUNITY_TELEMETRY_TASK
+    assert schedule["schedule"] == 30 * 60
+    assert schedule["options"]["expires"] == schedule["schedule"]
     assert schedule["options"]["queue"] == "default"
     assert COMMUNITY_TELEMETRY_TASK in celery_app.tasks
 
@@ -176,7 +178,7 @@ def test_heartbeat_retry_preserves_payload_across_restart_and_utc_midnight(
         telemetry, "get_optional_session_local", lambda: restarted_sessions
     )
     monkeypatch.setattr(telemetry, "version", lambda _: "1.2.4")
-    clock.current += timedelta(minutes=5)
+    clock.current += timedelta(seconds=config.COMMUNITY_TELEMETRY_INTERVAL_SECONDS)
     report_from_celery()
     assert len(requests) == 4
     assert requests[2] == requests[1]

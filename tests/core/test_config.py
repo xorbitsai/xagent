@@ -5567,6 +5567,14 @@ def test_host_trigger_run_timeout_default_override_and_invalid(monkeypatch):
             config.get_host_trigger_run_timeout_seconds()
 
 
+def test_validate_activation_timeouts_covers_the_host_trigger_run_timeout(
+    monkeypatch,
+):
+    monkeypatch.setenv("XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS", "30m")
+    with pytest.raises(ValueError, match="XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"):
+        config.validate_activation_timeouts()
+
+
 def test_validate_activation_timeouts_accepts_defaults(monkeypatch):
     for env, _, _ in _ACTIVATION_TIMEOUTS:
         monkeypatch.delenv(env, raising=False)

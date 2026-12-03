@@ -872,41 +872,45 @@ def test_hung_host_run_is_cancelled_and_failed_at_the_deadline() -> None:
 
 
 def test_host_that_ignores_cancellation_cannot_overwrite_the_timed_out_run() -> None:
+    from xagent.web.services.release_hold import release_hold
+
     finished: dict[str, bool] = {}
 
-    async def stubborn(_run: HostTriggerRun) -> None:
-        # Swallows the deadline cancellation, then "completes" afterwards.
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            pass
-        await asyncio.sleep(0.4)
-        finished["late"] = True
-
     async def go() -> int:
+        let_finish = asyncio.Event()
+
+        async def stubborn(_run: HostTriggerRun) -> None:
+            # Swallows the deadline cancellation, then "completes" afterwards.
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                pass
+            await let_finish.wait()
+            finished["late"] = True
+
         register_trigger_executor("hostx", stubborn)
         trigger_id = _make_trigger(executor="hostx")
-        db = _direct_db_session()
-        try:
-            trigger = db.query(AgentTrigger).filter(AgentTrigger.id == trigger_id).one()
-            fired, _ = await fire_trigger(
-                db,
-                trigger=trigger,
-                event_payload={"a": 1},
-                source_event_id="evt-late",
-                wait_for_completion=True,
-            )
-        finally:
-            db.close()
-        # Timed out and settled while the host coroutine is still alive.
-        assert _run_row(int(fired.id)).status == TriggerRunStatus.FAILED.value
+        before = _unsettled_total()
+        run_id = await asyncio.wait_for(
+            _fire_host_run_async(trigger_id, "evt-late"), timeout=5.0
+        )
+        # Timed out and settled while the host coroutine is still alive, and
+        # the abandoned coroutine is visible to a planned release.
+        assert _run_row(run_id).status == TriggerRunStatus.FAILED.value
         assert "late" not in finished
-        await asyncio.sleep(0.8)
+        assert _unsettled_total() == before + 1
+        entry = release_hold.snapshot()["unsettled"][-1]
+        assert entry["identity"] == f"run:{run_id}"
+        let_finish.set()
+        for _ in range(200):
+            if finished.get("late"):
+                break
+            await asyncio.sleep(0.01)
         assert finished["late"] is True
         # A late success write (what a host finishing after the deadline would
         # produce) must not turn the timed-out run back into COMPLETED.
-        triggers._finish_host_trigger_run(int(fired.id), None)
-        return int(fired.id)
+        triggers._finish_host_trigger_run(run_id, None)
+        return run_id
 
     with (
         patch.object(triggers, "get_host_trigger_run_timeout_seconds", lambda: 0.2),

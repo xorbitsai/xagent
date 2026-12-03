@@ -1619,14 +1619,16 @@ def get_task_event_bridge_start_timeout_seconds() -> float:
 
 
 def validate_activation_timeouts() -> None:
-    """Fail at boot on a malformed activation timeout.
+    """Fail at boot on a malformed activation or host-run timeout.
 
-    The three getters are strict and otherwise read only at activation time, by
-    which point the host may already have retired the serving generation.
+    The getters are strict and otherwise read only later (activation time, by
+    which point the host may already have retired the serving generation; or
+    when a host trigger run starts, where a typo would fail every run).
     """
     get_standby_step_timeout_seconds()
     get_sandbox_startup_cleanup_timeout_seconds()
     get_task_event_bridge_start_timeout_seconds()
+    get_host_trigger_run_timeout_seconds()
 
 
 def get_standby_enabled() -> bool:

@@ -2318,18 +2318,41 @@ async def _settle_host_trigger_run(run_id: int, error_message: str | None) -> No
 _HOST_EXECUTOR_CANCEL_GRACE_SECONDS = 10.0
 
 
-def _abandon_host_executor(task: asyncio.Future[None], run_id: int) -> None:
-    """Let a host coroutine that ignores cancellation finish unobserved."""
+def _consume_host_executor_result(task: asyncio.Future[None], run_id: int) -> None:
+    """Retrieve a finished host task's outcome so it is never left unretrieved."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning(
+            "Host executor for trigger run %s ended with an error after cancellation",
+            run_id,
+            exc_info=task.exception(),
+        )
 
-    def _consume(done: asyncio.Future[None]) -> None:
-        if not done.cancelled() and done.exception() is not None:
-            logger.warning(
-                "Abandoned host executor for trigger run %s ended with an error",
-                run_id,
-                exc_info=done.exception(),
+
+async def _cancel_with_grace(task: asyncio.Future[None], run_id: int) -> None:
+    """Cancel a host executor and give it a bounded grace to unwind.
+
+    One that ignores cancellation is abandoned: it keeps running with nobody
+    owning it, so the run is recorded as unsettled in the release ledger (the
+    lifecycle's own slot is freed when this returns). The task's outcome is
+    always consumed, immediately when it already finished.
+    """
+    from .release_hold import release_hold
+
+    task.cancel()
+    try:
+        await asyncio.wait({task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS)
+    finally:
+        if task.done():
+            _consume_host_executor_result(task, run_id)
+        else:
+            release_hold.record_unsettled(
+                "host_trigger_run",
+                f"run:{run_id}",
+                "host executor ignored cancellation and was abandoned",
             )
-
-    task.add_done_callback(_consume)
+            task.add_done_callback(
+                lambda done: _consume_host_executor_result(done, run_id)
+            )
 
 
 async def _await_host_executor(
@@ -2348,27 +2371,25 @@ async def _await_host_executor(
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)
     except asyncio.CancelledError:
-        task.cancel()
-        _, pending = await asyncio.wait(
-            {task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS
-        )
-        if pending:
-            _abandon_host_executor(task, host_run.run_id)
+        await _cancel_with_grace(task, host_run.run_id)
         raise
     if done:
         task.result()
         return None
-    task.cancel()
-    _, pending = await asyncio.wait({task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS)
-    if pending:
-        _abandon_host_executor(task, host_run.run_id)
-    elif not task.cancelled():
-        task.exception()  # mark retrieved; the run is failed as timed out
     logger.error(
         "Host executor for trigger run %s exceeded its %gs deadline",
         host_run.run_id,
         timeout,
     )
+    try:
+        await _cancel_with_grace(task, host_run.run_id)
+    except asyncio.CancelledError:
+        # Shutdown arrived during the grace: still report the deadline.
+        await _settle_host_trigger_run(
+            host_run.run_id,
+            f"TimeoutError: host executor exceeded the {timeout:g}s run deadline",
+        )
+        raise
     return f"TimeoutError: host executor exceeded the {timeout:g}s run deadline"
 
 

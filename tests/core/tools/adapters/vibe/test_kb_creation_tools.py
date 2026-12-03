@@ -174,6 +174,43 @@ def _successful_ingestion_result(doc_id: str = "doc-ok") -> IngestionResult:
     )
 
 
+def _failed_ingestion_result(
+    shape: str, *, doc_id: str, file_id: str
+) -> IngestionResult:
+    """A run that registered its document and then failed in the named shape.
+
+    ``empty`` stopped at parsing, so it added no chunk; ``partial`` stopped in
+    ``compute_embeddings`` after writing its chunks but before their vectors.
+    """
+    if shape == "empty":
+        return IngestionResult(
+            status="partial",
+            doc_id=doc_id,
+            parse_hash=None,
+            chunk_count=0,
+            embedding_count=0,
+            vector_count=0,
+            completed_steps=[_ingestion_step("register_document", doc_id=doc_id)],
+            failed_step="parse_document",
+            message="parse failed",
+            warnings=[],
+            file_id=file_id,
+        )
+    return IngestionResult(
+        status="partial",
+        doc_id=doc_id,
+        parse_hash=f"parse-{doc_id}",
+        chunk_count=2,
+        embedding_count=0,
+        vector_count=0,
+        completed_steps=[_ingestion_step("register_document", doc_id=doc_id)],
+        failed_step="compute_embeddings",
+        message="embeddings incomplete",
+        warnings=[],
+        file_id=file_id,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _collections_not_frozen(monkeypatch):
     from xagent.core.tools.core.RAG_tools.management import (
@@ -1133,32 +1170,61 @@ async def test_create_kb_from_url_publish_failure_keeps_the_collection_name():
 
 
 @pytest.mark.asyncio
-async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_path):
-    """The agent path keeps a partial document, so it must publish it.
+@pytest.mark.parametrize(
+    ("failed_shapes", "kept"),
+    [
+        (
+            ("partial",),
+            "an incomplete import of partial.txt (stopped at step compute_embeddings "
+            "after writing 2 chunk(s), before all of their vectors were saved, so "
+            "searching it may find nothing or only part of it)",
+        ),
+        (("empty",), "a document with no new content for empty.txt"),
+        (
+            ("empty", "partial"),
+            "a document with no new content for empty.txt; an incomplete import of "
+            "partial.txt (stopped at step compute_embeddings after writing 2 "
+            "chunk(s), before all of their vectors were saved",
+        ),
+    ],
+)
+async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
+    tmp_path, failed_shapes, kept
+):
+    """The agent path keeps what a failed run left, so it must publish it.
 
     `/ingest` and `/ingest-cloud` roll a partial back and publish nothing for it;
-    the difference is the rollback policy, not the predicate. A partial file is
+    the difference is the rollback policy, not the predicate. A failed file is
     reported as a failed file, but once another file succeeds the collection is
-    published and the partial document stays in it.
+    published and the reply has to name what the failed runs left in it: a
+    document one of them added no content to, an incomplete import, or both.
     """
     good_file = tmp_path / "notes.txt"
     good_file.write_text("hello", encoding="utf-8")
-    partial_file = tmp_path / "partial.txt"
-    partial_file.write_text("hello again", encoding="utf-8")
     file_records = [
         SimpleNamespace(
             user_id=7,
             filename="notes.txt",
             storage_path=str(good_file),
             file_id="file-1",
-        ),
-        SimpleNamespace(
-            user_id=7,
-            filename="partial.txt",
-            storage_path=str(partial_file),
-            file_id="file-2",
-        ),
+        )
     ]
+    failed_results: dict[str, IngestionResult] = {}
+    for index, shape in enumerate(failed_shapes, start=2):
+        failed_file = tmp_path / f"{shape}.txt"
+        failed_file.write_text("hello again", encoding="utf-8")
+        file_id = f"file-{index}"
+        file_records.append(
+            SimpleNamespace(
+                user_id=7,
+                filename=f"{shape}.txt",
+                storage_path=str(failed_file),
+                file_id=file_id,
+            )
+        )
+        failed_results[file_id] = _failed_ingestion_result(
+            shape, doc_id=f"doc-{index}", file_id=file_id
+        )
 
     query = MagicMock()
     query.filter.return_value = query
@@ -1169,24 +1235,8 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
     def fake_get_db():
         yield from _fake_db_generator(db)
 
-    partial_result = IngestionResult(
-        status="partial",
-        doc_id="doc-2",
-        parse_hash="parse-2",
-        chunk_count=2,
-        embedding_count=0,
-        vector_count=0,
-        completed_steps=[_ingestion_step("register_document", doc_id="doc-2")],
-        failed_step="compute_embeddings",
-        message="embeddings incomplete",
-        warnings=[],
-        file_id="file-2",
-    )
-
     def fake_run_ingestion(*, file_id: str, **_: object) -> IngestionResult:
-        if file_id == "file-2":
-            return partial_result
-        return _successful_ingestion_result()
+        return failed_results.get(file_id) or _successful_ingestion_result()
 
     service = MagicMock()
     service.prepare_collection = AsyncMock(return_value="agent_partial_kb")
@@ -1209,19 +1259,72 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
             user_id=71, is_admin=False, embedding_model_id=None
         )
         result = await tool.run_json_async(
-            {"file_ids": ["file-1", "file-2"], "collection_name": "agent_partial_kb"}
+            {
+                "file_ids": [record.file_id for record in file_records],
+                "collection_name": "agent_partial_kb",
+            }
         )
 
     assert result["success"] is True
     assert result["files_ingested"] == 1
-    assert "partial.txt (failed at step compute_embeddings)" in result["message"]
+    # The warning names the failed files but says nothing about the documents
+    # they left in the published collection, which is the part the model has to
+    # act on.
+    assert "Warnings:" in result["message"]
+    for shape in failed_shapes:
+        assert f"{shape}.txt (failed at step" in result["message"]
+    assert kept in result["message"]
+    assert "delete those documents" in result["message"]
+    # No vector count: it stays 0 until every batch is written, so it cannot
+    # describe a run that stopped before that.
+    assert "vector(s)" not in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_path):
-    """A failed parse still registers the document, so ``produced_documents`` is 1.
+@pytest.mark.parametrize(
+    ("failed_step", "chunk_count", "vector_count", "pending_zero", "kept"),
+    [
+        (
+            "parse_document",
+            0,
+            0,
+            False,
+            "a document with no new content for report.pdf",
+        ),
+        (
+            "compute_embeddings",
+            2,
+            0,
+            False,
+            "an incomplete import of report.pdf (stopped at step compute_embeddings",
+        ),
+        (
+            "write_vectors_to_db",
+            2,
+            2,
+            False,
+            "an incomplete import of report.pdf (all 2 chunk(s) and their vectors "
+            "were written, but the final commit (step write_vectors_to_db)",
+        ),
+        (
+            # A re-import whose chunks all have their vectors already: the read
+            # step reports nothing pending, so the run skips the writes and fails
+            # in the commit with ``vector_count`` still at 0.
+            "write_vectors_to_db",
+            2,
+            0,
+            True,
+            "an incomplete import of report.pdf (all 2 chunk(s) and their vectors "
+            "were written, but the final commit (step write_vectors_to_db)",
+        ),
+    ],
+)
+async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
+    tmp_path, failed_step, chunk_count, vector_count, pending_zero, kept
+):
+    """A failed run still registers the document, so ``produced_documents`` is 1.
 
     Keying success on that alone reported "Successfully created knowledge base"
     -- which is what a deployment that switched the local DeepDoc models off
@@ -1229,6 +1332,14 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     collection and the agent path does not roll it back, so the collection is
     published while the reply says the import failed and calls the leftover
     document out.
+
+    What it calls that document has to be what the run left: a parse failure
+    leaves nothing to read, an embedding failure leaves the chunks it had
+    already written, and a failure in the commit that runs after every batch
+    landed -- or after a re-import found every chunk embedded already -- leaves
+    the whole document in the store. Telling the model either of the first two
+    is a false lead, and so is saying the text of the last one may not be
+    searchable at all.
     """
     source_file = tmp_path / "report.pdf"
     source_file.write_bytes(b"%PDF-1.4 not really a pdf")
@@ -1248,18 +1359,23 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     def fake_get_db():
         yield from _fake_db_generator(db)
 
+    completed_steps = [_ingestion_step("register_document", doc_id="doc-1")]
+    if pending_zero:
+        completed_steps.append(
+            _ingestion_step("read_chunks_for_embedding", total_count=2, pending_count=0)
+        )
     parse_failed = IngestionResult(
         status="partial",
         doc_id="doc-1",
         parse_hash=None,
-        chunk_count=0,
+        chunk_count=chunk_count,
         embedding_count=0,
-        vector_count=0,
-        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
-        failed_step="parse_document",
+        vector_count=vector_count,
+        completed_steps=completed_steps,
+        failed_step=failed_step,
         # The failing step's own text can carry the source path, which is why
         # the tool must not interpolate it into what the model reads.
-        message="Document parsing failed with deepdoc: /srv/uploads/report.pdf",
+        message=f"{failed_step} failed with deepdoc: /srv/uploads/report.pdf",
         warnings=[],
         file_id="file-1",
     )
@@ -1291,14 +1407,37 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
 
     assert result["success"] is False
     assert result["files_ingested"] == 0
-    assert "report.pdf (failed at step parse_document)" in result["message"]
+    assert f"report.pdf (failed at step {failed_step})" in result["message"]
     assert "/srv/uploads" not in result["message"]
     # A published collection is visible to its owner; the reply must not read
     # as a success, and must say what to do about the document it now holds.
     assert "Successfully created" not in result["message"]
     assert "agent_parse_failed_kb" in result["message"]
-    assert "a document with no content" in result["message"]
+    assert kept in result["message"]
     assert "delete those documents" in result["message"]
+    if chunk_count:
+        # Never a vector count: it stays 0 until every batch has been written,
+        # so quoting it misreports a run that stopped part way through them.
+        assert "vector(s)" not in result["message"]
+        if vector_count or pending_zero:
+            # Every chunk has its vector in the store; only the commit that ends
+            # the write step is missing, so the text is in the collection and a
+            # search may not reach it yet.
+            assert "may not show up in search yet" in result["message"]
+            assert "return the content it was replacing" in result["message"]
+            assert (
+                f"the final commit (step {failed_step}) did not finish"
+                in result["message"]
+            )
+        else:
+            assert "no content" not in result["message"]
+            assert (
+                f"stopped at step {failed_step} after writing 2 chunk(s), before "
+                "all of their vectors were saved" in result["message"]
+            )
+            assert (
+                "searching it may find nothing or only part of it" in result["message"]
+            )
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 

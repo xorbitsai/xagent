@@ -180,10 +180,19 @@ def _process_figure_element(
     figure_metadata["type"] = "figure"
     # positions and col_id are already in base_metadata from _build_element_metadata
 
+    # A remote element's own metadata is merged into base_metadata as the server
+    # sent it, so a flag that came with the response must not outlive the caption
+    # it was sent with: only a stand-in written here is marked as one.
+    figure_metadata.pop("caption_placeholder", None)
+
     # Ensure figure has text for proper processing
     figure_text = bbox.get("text", "").strip()
     if not figure_text:
+        # Chunking needs a non-empty text, but this one is ours rather than the
+        # parser's finding, so readers that show captions to a model can tell it
+        # from a caption that really is the word "Figure".
         figure_text = "Figure"
+        figure_metadata["caption_placeholder"] = True
 
     logger.debug(
         f"Processed figure: text='{bbox.get('text', '')[:50]}...', image_path={image_path}"

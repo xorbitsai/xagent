@@ -69,9 +69,14 @@ deployment on every use, so disabling or rotating the link revokes it. One
 exception: a ticket minted from a legacy widget token that carries no
 `widget_key` has no key digest to compare, so rotating the widget key does not
 revoke it before it expires; disabling or unpublishing the widget still does,
-as does key rotation for share-link and keyed widget tickets. A ticket is not accepted as
-a Bearer guest token, and a guest token or private stream ticket is not
-accepted as `?ticket=`. Server access and handshake logs redact credential-like
+as does key rotation for share-link and keyed widget tickets. A guest file ticket is not accepted as
+a Bearer guest token, and a guest token is not accepted as `?ticket=`. A
+signed-in file stream ticket (`GET /api/files/stream-tickets/{file_id}`) is
+also accepted as `?ticket=` on these routes: it is checked for its file
+binding and active session, and the file must belong to the ticket's user or an
+administrator. A login Bearer token is accepted with the same owner-or-admin
+check. Ordinary files requested with no credential at all are still served for
+now. Server access and handshake logs redact credential-like
 query values (`token`, `ticket`, `*_key`, ...), and the per-header lines the
 WebSocket stack logs at debug level (`--debug`) mask the
 `xagent-auth-token.` subprotocol item, `Authorization`/`Proxy-Authorization`

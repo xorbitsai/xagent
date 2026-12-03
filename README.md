@@ -141,7 +141,9 @@ Forgot the administrator password? See [how to reset it from the Docker host](do
 
 ### Community deployment reporting
 
-Community deployments send an installation event after setup and one heartbeat per UTC day to `cloud.tobybot.ai`. Each report includes a random deployment ID, the Xagent version, and event timestamps. To disable reporting, set `XAGENT_COMMUNITY_TELEMETRY_ENABLED=false` before starting `xagent` or in the Compose `.env` before recreating the worker and scheduler services.
+Community deployments send an installation event after setup and one heartbeat per UTC day to `cloud.tobybot.ai`. Each report includes a random deployment ID, the Xagent version, and event timestamps.
+
+To disable reporting, set `XAGENT_COMMUNITY_TELEMETRY_ENABLED=false` before starting `xagent`. For Docker Compose, set it in `.env` and recreate the `worker` and `scheduler` services when Celery is enabled. With Celery disabled, recreate the `backend` service.
 
 ### Try TobyBot Cloud
 

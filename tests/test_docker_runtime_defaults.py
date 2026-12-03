@@ -35,6 +35,18 @@ def test_compose_shares_private_key_volume_across_xagent_services():
         )
 
 
+def test_compose_propagates_deployment_edition_to_all_reporting_services():
+    compose = yaml.safe_load(
+        (REPOSITORY_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    )
+
+    for service_name in ("backend", "worker", "scheduler"):
+        assert (
+            "XAGENT_DEPLOYMENT_EDITION=${XAGENT_DEPLOYMENT_EDITION-community}"
+            in compose["services"][service_name]["environment"]
+        )
+
+
 def _entrypoint_environment(install_root: Path) -> dict[str, str]:
     environment = os.environ.copy()
     environment.update(

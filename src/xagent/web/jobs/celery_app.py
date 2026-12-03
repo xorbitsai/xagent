@@ -20,13 +20,18 @@ from ...config import (
     get_background_job_sweep_interval_seconds,
     get_background_job_visibility_timeout_seconds,
     get_celery_broker_url,
+    get_celery_enabled,
     get_celery_result_backend,
+    get_community_telemetry_enabled,
     get_kb_milvus_cleanup_interval_seconds,
     validate_encryption_config,
 )
 from ..logging_config import install_log_redaction
 
 logger = logging.getLogger(__name__)
+
+COMMUNITY_TELEMETRY_TASK = "xagent.web.jobs.community_telemetry.report"
+COMMUNITY_TELEMETRY_INTERVAL_SECONDS = 300
 
 
 def create_celery_app() -> Any:
@@ -77,6 +82,15 @@ def create_celery_app() -> Any:
         timezone="UTC",
         worker_prefetch_multiplier=1,
     )
+    if get_celery_enabled() and get_community_telemetry_enabled():
+        app.conf.beat_schedule["report-community-telemetry"] = {
+            "task": COMMUNITY_TELEMETRY_TASK,
+            "schedule": COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
+            "options": {
+                "queue": "default",
+                "expires": COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
+            },
+        }
     return app
 
 
@@ -197,6 +211,7 @@ def register_celery_tasks() -> None:
     """Import task modules so fresh worker imports register every task."""
     for module_name in (
         "xagent.web.jobs.tasks",
+        "xagent.web.jobs.community_telemetry",
         "xagent.web.jobs.trigger_tasks",
     ):
         import_module(module_name)

@@ -29,6 +29,7 @@ import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
@@ -194,6 +195,10 @@ SQL_WORKER_MAX_RESULT_BYTES = "XAGENT_SQL_WORKER_MAX_RESULT_BYTES"
 SQL_WORKER_MAX_QUERY_BYTES = "XAGENT_SQL_WORKER_MAX_QUERY_BYTES"
 SQL_WORKER_MAX_CONCURRENCY = "XAGENT_SQL_WORKER_MAX_CONCURRENCY"
 RUNTIME_TELEMETRY_ENABLED = "XAGENT_RUNTIME_TELEMETRY_ENABLED"
+COMMUNITY_TELEMETRY_ENABLED = "XAGENT_COMMUNITY_TELEMETRY_ENABLED"
+COMMUNITY_TELEMETRY_ENDPOINT = "XAGENT_COMMUNITY_TELEMETRY_ENDPOINT"
+DEPLOYMENT_EDITION = "XAGENT_DEPLOYMENT_EDITION"
+_DEFAULT_COMMUNITY_TELEMETRY_ENDPOINT = "https://cloud.tobybot.ai/v1/telemetry/events"
 OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 OTEL_EXPORT_INTERVAL_MILLISECONDS = "XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS"
 OTEL_SERVICE_NAME = "XAGENT_OTEL_SERVICE_NAME"
@@ -972,6 +977,26 @@ def get_runtime_telemetry_enabled() -> bool:
     if os.getenv(RUNTIME_TELEMETRY_ENABLED) is not None:
         return _get_bool_env(RUNTIME_TELEMETRY_ENABLED, False)
     return get_otel_metrics_endpoint() is not None
+
+
+def get_community_telemetry_enabled() -> bool:
+    """Allow product reports only in a community deployment that opted in."""
+    return (
+        os.getenv(DEPLOYMENT_EDITION, "").strip().lower() == "community"
+        and _get_bool_env(COMMUNITY_TELEMETRY_ENABLED, False)
+        and find_spec("xagent_saas") is None
+    )
+
+
+def get_community_telemetry_endpoint() -> str:
+    """Return the full event receiver URL for opted-in community deployments."""
+    return (
+        _reject_url_userinfo(
+            COMMUNITY_TELEMETRY_ENDPOINT,
+            _normalized_http_env_url(COMMUNITY_TELEMETRY_ENDPOINT),
+        )
+        or _DEFAULT_COMMUNITY_TELEMETRY_ENDPOINT
+    )
 
 
 def get_otel_export_interval_milliseconds() -> int:

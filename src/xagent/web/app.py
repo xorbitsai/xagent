@@ -2292,6 +2292,7 @@ def _file_storage_sync_should_gate(app_instance: FastAPI) -> bool:
 async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     # Reopen process-local task admission before any trigger, command, or
     # channel ingress can create background execution work for this lifespan.
+    from .services.community_telemetry import start_community_telemetry_task
     from .services.task_execution import background_task_manager
     from .services.triggers import accept_host_trigger_runs
 
@@ -2316,6 +2317,7 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     start_retention_purge_task(app_instance)
     start_browser_session_sweep_task(app_instance)
     start_task_cleanup_retry_task(app_instance)
+    start_community_telemetry_task(app_instance)
 
 
 async def _initialize_database_and_admit_runtime(app_instance: FastAPI) -> None:
@@ -2951,6 +2953,8 @@ async def _stop_runtime_loops(*, keep_command_dispatcher: bool = False) -> None:
     command dispatcher (``keep_command_dispatcher``): it applies the commands of
     tasks this process still owns.
     """
+    from .services.community_telemetry import stop_community_telemetry_task
+
     global \
         _file_storage_startup_sync_task, \
         _migration_task, \
@@ -2973,6 +2977,7 @@ async def _stop_runtime_loops(*, keep_command_dispatcher: bool = False) -> None:
         await stop_task_command_dispatcher()
         _task_command_dispatcher_task = None
 
+    await stop_community_telemetry_task(app)
     await stop_orphan_upload_gc_task(app)
     await stop_composio_reconcile_task(app)
     await stop_composio_missing_account_task(app)
@@ -3288,9 +3293,9 @@ async def retire_writers(
     **Stopped (tasks cancelled and awaited):** command dispatcher and its
     detached prompt dispatches, orphan-upload GC, Composio reconcile and
     missing-account, retention purge, task-cleanup retry, uploaded-file
-    recovery and reconcile, auto-resume, lease recovery, sandbox idle sweep,
-    startup file-storage sync, LanceDB migration, trigger dispatcher, chat
-    channels.
+    recovery and reconcile, auto-resume, lease recovery, community telemetry,
+    sandbox idle sweep, startup file-storage sync, LanceDB migration, trigger
+    dispatcher, chat channels.
 
     **Fenced:** socket-owned writes. After the fence no WebSocket handler
     starts a write (message/start commands, builder turns, ASR sessions,
@@ -3307,9 +3312,9 @@ async def retire_writers(
     trigger scan, preview-run reaper, trigger run start and pending-run scan
     (``services/triggers``), the LanceDB user-id, documents and
     uploaded-file-link backfills, the retention-purge batch, task-cleanup
-    retry (workspace removal, live-id check, claim, settle), the Composio
-    reconcile and missing-account passes, the socket command enqueue, the
-    channel input acceptance/claim/staging threads (Feishu, Slack, Telegram,
+    retry (workspace removal, live-id check, claim, settle), community telemetry
+    reports, the Composio reconcile and missing-account passes, socket command
+    enqueue, channel input acceptance/claim/staging threads (Feishu, Slack, Telegram,
     shared channel execution) and the blocking calls a builder chat turn makes
     through ``xagent.core.utils.blocking.run_blocking`` (knowledge-base
     ingestion and the knowledge-base coordinator, LanceDB metadata-table

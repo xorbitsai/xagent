@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -1002,49 +1003,44 @@ def test_a_cancelled_acquire_releases_the_row_it_inserted(
 ) -> None:
     from xagent.core.tools.core.RAG_tools.management import migration_state
 
-    real = migration_state.acquire_lease_async
-
-    async def _slow(name: str, operation: str, **kwargs: Any) -> str:
-        await asyncio.sleep(0.2)
-        return await real(name, operation, **kwargs)
-
-    monkeypatch.setattr(migration_state, "acquire_lease_async", _slow)
+    acquire_lease_async = migration_state.acquire_lease_async
+    release_leases_async = migration_state.release_leases_async
 
     async def _run() -> None:
+        acquire_started = asyncio.Event()
+        allow_acquire = asyncio.Event()
+        release_completed = asyncio.Event()
+
+        async def _acquire(name: str, operation: str, **kwargs: Any) -> str:
+            acquire_started.set()
+            await allow_acquire.wait()
+            return await acquire_lease_async(name, operation, **kwargs)
+
+        async def _release(ids: Iterable[str], **kwargs: Any) -> None:
+            ids = list(ids)
+            await release_leases_async(ids, **kwargs)
+            # Scope exit can release an empty batch before the acquire finishes.
+            if ids:
+                release_completed.set()
+
         async def _hold() -> None:
             async with migration_state.holding_leases("kb", operation="test"):
                 pytest.fail("cancelled before admission")  # pragma: no cover
 
+        monkeypatch.setattr(migration_state, "acquire_lease_async", _acquire)
+        monkeypatch.setattr(migration_state, "release_leases_async", _release)
+
         task = asyncio.create_task(_hold())
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(acquire_started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-            if live_leases("kb") == [] and len(_inserted) > 0:
-                break
+        allow_acquire.set()
+        await asyncio.wait_for(release_completed.wait(), timeout=5)
 
-    _inserted: list = []
-    monkeypatch.setattr(
-        migration_state,
-        "release_leases_async",
-        _tracking_release(migration_state.release_leases_async, _inserted),
-    )
     asyncio.run(_run())
 
-    assert _inserted
     assert live_leases("kb") == []
-
-
-def _tracking_release(real: Any, seen: list) -> Any:
-    async def _release(ids: Any, **kwargs: Any) -> Any:
-        ids = list(ids)
-        seen.extend(ids)
-        return await real(ids, **kwargs)
-
-    return _release
 
 
 def test_a_lost_handler_lease_stops_a_nested_holding_leases_scope() -> None:

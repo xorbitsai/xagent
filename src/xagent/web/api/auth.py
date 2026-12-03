@@ -105,7 +105,7 @@ from ..models.database import (
     get_session_local,
     release_db_connection_if_clean,
 )
-from ..models.system_setting import SystemSetting
+from ..models.system_setting import SETUP_COMPLETED_SETTING_KEY, SystemSetting
 from ..models.user import User, email_confirmation_clear_values
 from ..models.user_oauth import COMPOSIO_TOKEN_TYPE, UserOAuth
 from ..oauth_account_hosts import (
@@ -174,7 +174,6 @@ logger = logging.getLogger(__name__)
 auth_router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 REGISTRATION_ENABLED_SETTING_KEY = "registration_enabled"
-SETUP_COMPLETED_SETTING_KEY = "setup_completed"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _MAX_USER_ID = 2_147_483_647
 _ACTOR_OAUTH_FLOW_TTL = timedelta(minutes=10)

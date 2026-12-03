@@ -4046,6 +4046,58 @@ def test_standard_otel_fallbacks_and_xagent_precedence(
     assert config.get_otel_service_name() == "xagent-override"
 
 
+@pytest.mark.parametrize(
+    ("edition", "enabled", "saas_installed", "expected"),
+    [
+        (None, None, False, True),
+        ("community", None, False, True),
+        (None, "false", False, False),
+        ("community", "false", False, False),
+        (" COMMUNITY ", "true", False, True),
+        (None, None, True, False),
+        ("community", "true", True, False),
+        ("enterprise", None, False, False),
+        ("enterprise", "true", False, False),
+        ("", "true", False, False),
+        ("unknown", "true", False, False),
+    ],
+)
+def test_community_telemetry_default_and_overrides(
+    monkeypatch, edition, enabled, saas_installed, expected
+):
+    for env_var, value in (
+        (config.DEPLOYMENT_EDITION, edition),
+        (config.COMMUNITY_TELEMETRY_ENABLED, enabled),
+    ):
+        if value is None:
+            monkeypatch.delenv(env_var, raising=False)
+        else:
+            monkeypatch.setenv(env_var, value)
+    monkeypatch.setattr(
+        config, "find_spec", lambda _: object() if saas_installed else None
+    )
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, "https://collector/events")
+
+    assert config.get_community_telemetry_enabled() is expected
+
+
+def test_community_telemetry_endpoint(monkeypatch):
+    monkeypatch.delenv(config.COMMUNITY_TELEMETRY_ENDPOINT, raising=False)
+    assert (
+        config.get_community_telemetry_endpoint()
+        == "https://cloud.tobybot.ai/v1/telemetry/events"
+    )
+
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, " http://collector/events ")
+    assert config.get_community_telemetry_endpoint() == "http://collector/events"
+
+    monkeypatch.setenv(
+        config.COMMUNITY_TELEMETRY_ENDPOINT, "https://user:secret@collector/events"
+    )
+    with pytest.raises(ValueError, match="credentials embedded"):
+        config.get_community_telemetry_endpoint()
+
+
 def test_toby_personal_stdio_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv(config.TOBY_PERSONAL_STDIO_ENABLED, raising=False)
 

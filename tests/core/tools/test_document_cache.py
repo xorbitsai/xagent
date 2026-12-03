@@ -13,6 +13,8 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1246,6 +1248,77 @@ class TestDamagedEntries:
         ]
 
     @pytest.mark.parametrize(
+        ("raw_entry", "error_type"),
+        [
+            pytest.param(
+                '{"version": 1, "text": "trunc', "JSONDecodeError", id="truncated-json"
+            ),
+            pytest.param(
+                b'{"version": 1, "text": "\xff\xfe"}',
+                "UnicodeDecodeError",
+                id="not-utf8",
+            ),
+            pytest.param(
+                "[" * 100000 + "]" * 100000, "RecursionError", id="nested-too-deep"
+            ),
+        ],
+    )
+    def test_the_damaged_entry_is_left_before_the_lock_and_removed_under_it(
+        self, tmp_path, cache_root, caplog, raw_entry, error_type
+    ):
+        payload = b"%PDF-1.4 bytes"
+        workspace = make_workspace(tmp_path)
+        source = write_document(workspace, "first.pdf", payload)
+        entry = expected_entry(workspace, payload, READ_FILE_CACHE_VARIANT)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        raw_bytes = raw_entry if isinstance(raw_entry, bytes) else raw_entry.encode()
+        entry.write_bytes(raw_bytes)
+        sha256 = hashlib.sha256(payload).hexdigest()
+        now = time.time()
+
+        with caplog.at_level(logging.WARNING):
+            assert (
+                document_cache._fresh_entry(
+                    entry,
+                    source,
+                    sha256,
+                    now=now,
+                    complete_ttl=7 * DAY_SECONDS,
+                    partial_ttl=600,
+                )
+                is None
+            )
+
+        # Another reader may be replacing that file under the key's lock, so
+        # the check that runs before taking it says nothing and removes nothing.
+        assert entry.read_bytes() == raw_bytes
+        assert [
+            rec for rec in caplog.records if rec.name == document_cache.__name__
+        ] == []
+
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING):
+            assert (
+                document_cache._fresh_entry_locked(
+                    entry,
+                    source,
+                    sha256,
+                    now=now,
+                    complete_ttl=7 * DAY_SECONDS,
+                    partial_ttl=600,
+                )
+                is None
+            )
+
+        assert not entry.exists()
+        assert [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.name == document_cache.__name__
+        ] == [f"Ignoring unusable document cache entry {entry.name} ({error_type})"]
+
+    @pytest.mark.parametrize(
         "raw_entry",
         [
             pytest.param('{"version": 1, "text": "trunc', id="truncated-json"),
@@ -1784,6 +1857,54 @@ def patch_extract(monkeypatch, fake_extract) -> None:
     monkeypatch.setattr(workspace_file_tool, "extract_document", fake_extract)
 
 
+@dataclass(frozen=True)
+class CacheFault:
+    """One cache failure a read has to survive, and how to put it in place.
+
+    ``arrange`` is called with the test's ``monkeypatch`` and the path of the
+    entry the read will ask for, so a fault can be an unusable entry already
+    on disk or one step of the cache made to raise. ``replaces_entry`` marks
+    the faults that leave an entry behind for the read to replace.
+    """
+
+    arrange: Callable[[pytest.MonkeyPatch, Path], None]
+    replaces_entry: bool = False
+
+
+def an_unusable_entry(raw: str | bytes) -> CacheFault:
+    """A bad entry already stored at the key the next read looks for."""
+
+    def arrange(monkeypatch: pytest.MonkeyPatch, entry: Path) -> None:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
+
+    return CacheFault(arrange, replaces_entry=True)
+
+
+def a_step_that_raises(owner: object, attribute: str, exc: Exception) -> CacheFault:
+    """One step of the cache made to raise ``exc``."""
+
+    def arrange(monkeypatch: pytest.MonkeyPatch, _entry: Path) -> None:
+        monkeypatch.setattr(owner, attribute, raising(exc))
+
+    return CacheFault(arrange)
+
+
+def a_removal_that_raises(exc: Exception) -> CacheFault:
+    """A snapshot removal that raises ``exc`` after removing what it could."""
+
+    def arrange(monkeypatch: pytest.MonkeyPatch, _entry: Path) -> None:
+        original = tempfile.TemporaryDirectory.cleanup
+
+        def cleanup(temp_dir: tempfile.TemporaryDirectory) -> None:
+            original(temp_dir)
+            raise exc
+
+        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+
+    return CacheFault(arrange)
+
+
 class TestReadFileIntegration:
     def test_repeated_reads_parse_once(self, tmp_path, cache_root, monkeypatch):
         ops = make_read_ops(tmp_path)
@@ -1951,3 +2072,138 @@ class TestReadFileIntegration:
         assert_snapshot_calls(calls, source)
         assert ops.read_file("first.pdf") == "page one\npage two"
         assert len(calls) == 2
+
+    @pytest.mark.parametrize(
+        "fault",
+        [
+            pytest.param(
+                an_unusable_entry('{"version": 1, "created_at": 1.0, "text"'),
+                id="damaged-truncated-json",
+            ),
+            pytest.param(
+                an_unusable_entry(b'{"version": 1, "text": "\xff\xfe"}'),
+                id="damaged-not-utf8",
+            ),
+            pytest.param(
+                an_unusable_entry("[" * 100000 + "]" * 100000),
+                id="damaged-nested-too-deep",
+            ),
+            pytest.param(
+                an_unusable_entry(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "variant": READ_FILE_CACHE_VARIANT,
+                            "sha256": "a" * 64,
+                            "complete": True,
+                            "text": "stale text",
+                            "error": None,
+                        }
+                    )
+                ),
+                id="damaged-missing-created-at",
+            ),
+            pytest.param(
+                an_unusable_entry(json.dumps(entry_payload(created_at=10**400))),
+                id="damaged-timestamp-too-large",
+            ),
+            pytest.param(
+                a_step_that_raises(
+                    document_cache.shutil, "copyfile", OSError("no space left")
+                ),
+                id="snapshot-copy-oserror",
+            ),
+            pytest.param(
+                a_step_that_raises(
+                    document_cache.shutil,
+                    "copyfile",
+                    RuntimeError("copy backend failed"),
+                ),
+                id="snapshot-copy-runtimeerror",
+            ),
+            pytest.param(
+                a_removal_that_raises(OSError("cannot remove the snapshot")),
+                id="snapshot-removal-oserror",
+            ),
+            pytest.param(
+                a_removal_that_raises(RuntimeError("cannot remove the snapshot")),
+                id="snapshot-removal-runtimeerror",
+            ),
+            pytest.param(
+                a_step_that_raises(document_cache.os, "replace", OSError("disk full")),
+                id="write-replace-oserror",
+            ),
+            pytest.param(
+                a_step_that_raises(
+                    document_cache.json, "dump", TypeError("no encoder")
+                ),
+                id="write-dump-typeerror",
+            ),
+        ],
+    )
+    def test_a_read_survives_a_failing_cache_step(
+        self, tmp_path, cache_root, monkeypatch, fault
+    ):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(payload)
+        entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
+        fault.arrange(monkeypatch, entry)
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            return "text whatever the cache did"
+
+        patch_extract(monkeypatch, fake_extract)
+
+        assert ops.read_file("first.pdf") == "text whatever the cache did"
+        assert len(calls) == 1
+        if fault.replaces_entry:
+            stored = json.loads(entry.read_text(encoding="utf-8"))
+            assert stored["version"] == 1
+            assert stored["error"] is None
+            assert stored["complete"] is True
+            assert stored["text"] == "text whatever the cache did"
+            assert stored["created_at"] > time.time() - 60
+
+    @pytest.mark.parametrize(
+        ("error_type", "cached"),
+        [
+            pytest.param(ValueError, True, id="value-error-cached"),
+            pytest.param(RuntimeError, False, id="runtime-error-retried"),
+        ],
+    )
+    def test_a_parser_failure_reaches_the_caller_unchanged(
+        self, tmp_path, cache_root, monkeypatch, error_type, cached
+    ):
+        ops = make_read_ops(tmp_path)
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(b"%PDF-1.4 bytes")
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            raise error_type(f"cannot parse {path}")
+
+        patch_extract(monkeypatch, fake_extract)
+
+        with pytest.raises(error_type) as raised:
+            ops.read_file("first.pdf")
+
+        # The parser named the snapshot it was handed; the caller is told
+        # about the file it asked for.
+        assert str(raised.value) == f"cannot parse {source}"
+        assert calls[0] != str(source)
+        assert calls[0] not in str(raised.value)
+
+        with pytest.raises(error_type) as again:
+            ops.read_file("first.pdf")
+
+        if cached:
+            assert str(again.value) == "cannot parse first.pdf"
+            assert len(calls) == 1
+        else:
+            assert str(again.value) == f"cannot parse {source}"
+            assert len(calls) == 2

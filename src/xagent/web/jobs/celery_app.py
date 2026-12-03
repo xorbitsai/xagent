@@ -17,6 +17,7 @@ from celery.signals import (
 )
 
 from ...config import (
+    COMMUNITY_TELEMETRY_INTERVAL_SECONDS,
     get_background_job_sweep_interval_seconds,
     get_background_job_visibility_timeout_seconds,
     get_celery_broker_url,
@@ -31,7 +32,6 @@ from ..logging_config import install_log_redaction
 logger = logging.getLogger(__name__)
 
 COMMUNITY_TELEMETRY_TASK = "xagent.web.jobs.community_telemetry.report"
-COMMUNITY_TELEMETRY_INTERVAL_SECONDS = 300
 
 
 def create_celery_app() -> Any:

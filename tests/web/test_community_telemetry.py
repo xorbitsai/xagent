@@ -1,19 +1,26 @@
-"""Test the Celery sender's opt-in, persistence, and retry behavior."""
+"""Test community reporting through the web process and Celery."""
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import xagent.config as config
-from xagent.web.jobs import community_telemetry as telemetry
-from xagent.web.jobs.celery_app import COMMUNITY_TELEMETRY_TASK, create_celery_app
+from xagent.web.jobs.celery_app import (
+    COMMUNITY_TELEMETRY_TASK,
+    celery_app,
+    create_celery_app,
+)
+from xagent.web.jobs.community_telemetry import report as report_from_celery
 from xagent.web.models.system_setting import SETUP_COMPLETED_SETTING_KEY, SystemSetting
 from xagent.web.models.user import User
+from xagent.web.services import community_telemetry as telemetry
 
 
 @pytest.fixture
@@ -92,7 +99,7 @@ def test_disabled_telemetry_skips_beat_and_already_queued_jobs(
     monkeypatch.setattr(
         telemetry, "get_optional_session_local", unexpected_database_access
     )
-    telemetry.report()
+    report_from_celery()
 
 
 def test_install_and_daily_heartbeat_use_one_deployment_id(deployment, monkeypatch):
@@ -100,36 +107,36 @@ def test_install_and_daily_heartbeat_use_one_deployment_id(deployment, monkeypat
     schedule = create_celery_app().conf.beat_schedule["report-community-telemetry"]
     assert schedule["task"] == COMMUNITY_TELEMETRY_TASK
     assert schedule["options"]["queue"] == "default"
-    assert COMMUNITY_TELEMETRY_TASK in telemetry.celery_app.tasks
+    assert COMMUNITY_TELEMETRY_TASK in celery_app.tasks
 
     def respond():
         # An overlapping job sees the committed claim while HTTP is in flight.
-        telemetry.report()
+        report_from_celery()
         return httpx.Response(204)
 
     requests = _capture_reports(monkeypatch, respond)
-    telemetry.report()
+    report_from_celery()
     assert requests == []
     with sessions() as db:
         assert db.query(SystemSetting).count() == 0
 
     installed_at = clock.current - timedelta(days=1)
     _finish_setup(sessions, installed_at=installed_at)
-    telemetry.report()
+    report_from_celery()
 
     restarted_sessions = sessionmaker(bind=engine)
     monkeypatch.setattr(
         telemetry, "get_optional_session_local", lambda: restarted_sessions
     )
-    telemetry.report()
+    report_from_celery()
     assert [event["event"] for event in requests] == ["install", "heartbeat"]
     assert datetime.fromisoformat(requests[0]["installed_at"]) == installed_at
 
     instance_id = requests[0]["instance_id"]
     assert UUID(instance_id).version == 4
     clock.current += timedelta(days=1)
-    telemetry.report()
-    telemetry.report()
+    report_from_celery()
+    report_from_celery()
     assert [event["event"] for event in requests] == [
         "install",
         "heartbeat",
@@ -159,9 +166,9 @@ def test_heartbeat_retry_preserves_payload_across_restart_and_utc_midnight(
         return httpx.Response(result)
 
     requests = _capture_reports(monkeypatch, respond)
-    telemetry.report()
+    report_from_celery()
     assert [event["event"] for event in requests] == ["install", "heartbeat"]
-    telemetry.report()
+    report_from_celery()
     assert len(requests) == 2
 
     restarted_sessions = sessionmaker(bind=engine)
@@ -170,7 +177,7 @@ def test_heartbeat_retry_preserves_payload_across_restart_and_utc_midnight(
     )
     monkeypatch.setattr(telemetry, "version", lambda _: "1.2.4")
     clock.current += timedelta(minutes=5)
-    telemetry.report()
+    report_from_celery()
     assert len(requests) == 4
     assert requests[2] == requests[1]
     assert requests[3]["event"] == "heartbeat"
@@ -184,7 +191,7 @@ def test_legacy_install_reports_without_an_account_timestamp(deployment, monkeyp
     with sessions.begin() as db:
         db.add(User(username="existing-admin", password_hash="unused"))
     requests = _capture_reports(monkeypatch, lambda: httpx.Response(204))
-    telemetry.report()
+    report_from_celery()
 
     assert [event["event"] for event in requests] == ["install", "heartbeat"]
     assert all("installed_at" not in event for event in requests)
@@ -193,3 +200,74 @@ def test_legacy_install_reports_without_an_account_timestamp(deployment, monkeyp
 def test_nightly_version_is_accepted_by_receiver_schema(monkeypatch):
     monkeypatch.setattr(telemetry, "version", lambda _: "0.0.dev20261203")
     assert telemetry._release_version() == "0.0.0.dev20261203"
+
+
+@pytest.mark.parametrize(
+    ("edition", "opt_in", "saas_installed", "celery_enabled"),
+    [
+        ("enterprise", "true", False, "false"),
+        ("community", "true", True, "false"),
+        ("community", "false", False, "false"),
+        ("community", "true", False, "true"),
+    ],
+)
+def test_local_reporter_stays_off(
+    deployment, monkeypatch, edition, opt_in, saas_installed, celery_enabled
+):
+    monkeypatch.setenv(config.DEPLOYMENT_EDITION, edition)
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENABLED, opt_in)
+    monkeypatch.setenv(config.CELERY_ENABLED, celery_enabled)
+    monkeypatch.setattr(
+        config, "find_spec", lambda _: object() if saas_installed else None
+    )
+    assert telemetry.start_community_telemetry_task(FastAPI()) is None
+
+
+@pytest.mark.asyncio
+async def test_local_reporter_runs_without_celery_and_shares_state_with_worker(
+    deployment, monkeypatch
+):
+    _, sessions, clock = deployment
+    monkeypatch.setenv(config.CELERY_ENABLED, "false")
+    monkeypatch.setattr(telemetry, "COMMUNITY_TELEMETRY_INTERVAL_SECONDS", 0)
+    requests = _capture_reports(monkeypatch, lambda: httpx.Response(204))
+    app = FastAPI()
+    next_tick = asyncio.Semaphore(0)
+    tick_finished = asyncio.Event()
+    run_tracked = telemetry.run_tracked
+
+    async def control_tick(report):
+        await next_tick.acquire()
+        await run_tracked(report)
+        tick_finished.set()
+
+    async def run_tick():
+        tick_finished.clear()
+        next_tick.release()
+        await asyncio.wait_for(tick_finished.wait(), timeout=3)
+
+    monkeypatch.setattr(telemetry, "run_tracked", control_tick)
+    task = telemetry.start_community_telemetry_task(app)
+    try:
+        assert task is not None
+        assert telemetry.start_community_telemetry_task(app) is task
+        await run_tick()
+        assert requests == []
+        _finish_setup(sessions, installed_at=clock.current)
+        await run_tick()
+        assert [event["event"] for event in requests] == ["install", "heartbeat"]
+    finally:
+        await telemetry.stop_community_telemetry_task(app)
+    assert task.cancelled()
+
+    monkeypatch.setenv(config.CELERY_ENABLED, "true")
+    report_from_celery()
+    assert [event["event"] for event in requests] == ["install", "heartbeat"]
+    clock.current += timedelta(days=1)
+    report_from_celery()
+    assert [event["event"] for event in requests] == [
+        "install",
+        "heartbeat",
+        "heartbeat",
+    ]
+    assert requests[-1]["instance_id"] == requests[0]["instance_id"]

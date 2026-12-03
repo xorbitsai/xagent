@@ -1061,7 +1061,7 @@ def _superseded_staged_document_result(payload: dict[str, Any]) -> dict[str, Any
 def _staged_document_found_is_a_placeholder(
     db: Session,
     payload: dict[str, Any],
-    result: IngestionResult,
+    doc_id: str,
 ) -> bool:
     """Whether the document this run found is a row no upload ever published.
 
@@ -1077,9 +1077,7 @@ def _staged_document_found_is_a_placeholder(
     a publish left alone.
     """
     from ...core.tools.core.RAG_tools.management import get_document_stats
-    from ..api.kb import _ingested_document_identity
 
-    doc_id = _ingested_document_identity(result)[1]
     if (
         db.query(UploadedFile)
         .filter(UploadedFile.storage_path == str(payload["target_path"]))
@@ -1184,7 +1182,7 @@ def _rollback_failed_staged_document_ingestion_if_current(
                     result,
                     api_result=api_result,
                     delete_found_document=_staged_document_found_is_a_placeholder(
-                        db, payload, result
+                        db, payload, doc_id
                     ),
                 )
     elif _is_staged_document_generation_latest(db, payload):

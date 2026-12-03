@@ -938,6 +938,13 @@ def test_bad_configuration_is_a_usage_error(
         json.dumps({"not-an-origin": BASE}),
         json.dumps({CALLBACK_ALIAS: "/relative"}),
         json.dumps({CALLBACK_ALIAS: None}),
+        # The deployment rejects these entries rather than taking their origin.
+        json.dumps({f"{CALLBACK_ALIAS}/api/auth/google/callback": BASE}),
+        json.dumps({f"{CALLBACK_ALIAS}/?mode=test": BASE}),
+        json.dumps({f"{CALLBACK_ALIAS}/#top": BASE}),
+        json.dumps({CALLBACK_ALIAS: f"{BASE}/api"}),
+        json.dumps({CALLBACK_ALIAS: f"{BASE}?mode=test"}),
+        json.dumps({CALLBACK_ALIAS: f"{BASE}#top"}),
     ],
 )
 def test_an_unusable_callback_origin_map_is_a_usage_error(value: str) -> None:

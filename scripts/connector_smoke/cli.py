@@ -17,6 +17,8 @@ from typing import Any, TextIO
 
 import httpx
 
+from xagent.config import normalize_public_origin
+
 from . import l1, l2, l3
 from .client import SmokeClient, SmokeError, SmokeTimeout
 
@@ -747,11 +749,17 @@ def _parse_origin_map(
         parser.error("--callback-origin-map must be a JSON object of origin to origin")
     origins: dict[str, str] = {}
     for alias, completion in parsed.items():
-        normalized_alias = l1.normalize_origin(alias)
-        normalized_completion = l1.normalize_origin(completion)
-        if normalized_alias is None or normalized_completion is None:
-            parser.error("--callback-origin-map keys and values must be origins")
-        origins[normalized_alias] = normalized_completion
+        # The deployment's own exact-origin check: an entry it rejects as
+        # malformed (a path, query or fragment) is a usage error here too.
+        try:
+            origins[normalize_public_origin(alias)] = normalize_public_origin(
+                completion
+            )
+        except ValueError:
+            parser.error(
+                "--callback-origin-map keys and values must be exact origins "
+                "(scheme://host[:port], no path, query or fragment)"
+            )
     return origins
 
 

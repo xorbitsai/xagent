@@ -653,6 +653,30 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert document.complete is True
         assert document.text == "Figure: Figure"
 
+    def test_a_stand_in_flag_from_the_service_does_not_hide_its_caption(
+        self, monkeypatch, pdf
+    ):
+        """The caption is the document's, whatever the response says about it."""
+        elements = [
+            {
+                "type": "figure",
+                "text": "Quarterly revenue by region",
+                "metadata": {"page_number": 1, "caption_placeholder": True},
+            }
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Figure: Quarterly revenue by region"
+
     def test_an_unavailable_service_falls_back_to_the_text_layer(
         self, monkeypatch, pdf, caplog
     ):

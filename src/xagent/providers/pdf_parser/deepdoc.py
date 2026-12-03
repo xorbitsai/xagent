@@ -180,6 +180,11 @@ def _process_figure_element(
     figure_metadata["type"] = "figure"
     # positions and col_id are already in base_metadata from _build_element_metadata
 
+    # A remote element's own metadata is merged into base_metadata as the server
+    # sent it, so a flag that came with the response must not outlive the caption
+    # it was sent with: only a stand-in written here is marked as one.
+    figure_metadata.pop("caption_placeholder", None)
+
     # Ensure figure has text for proper processing
     figure_text = bbox.get("text", "").strip()
     if not figure_text:

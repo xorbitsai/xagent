@@ -175,7 +175,7 @@ async def get_task_progress(
         raise
     except Exception as e:
         logger.error(f"Error getting task progress for {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @progress_ws_router.get("/api/progress")
@@ -214,4 +214,4 @@ async def list_active_tasks(
 
     except Exception as e:
         logger.error(f"Error listing active tasks: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")

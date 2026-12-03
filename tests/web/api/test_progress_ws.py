@@ -100,6 +100,8 @@ class TestProgressWebSocketAPI:
         assert response.status_code == 500
         data = response.json()
         assert "internal server error" in data["detail"].lower()
+        # Security: exception text must not be leaked to the client (#4099)
+        assert "Database error" not in data["detail"]
 
     def test_list_active_tasks_success(self, client, mock_progress_manager):
         """Test listing active tasks successfully."""
@@ -150,6 +152,8 @@ class TestProgressWebSocketAPI:
         assert response.status_code == 500
         data = response.json()
         assert "internal server error" in data["detail"].lower()
+        # Security: exception text must not be leaked to the client (#4099)
+        assert "Database error" not in data["detail"]
 
     @pytest.mark.asyncio
     async def test_websocket_connection_and_initial_status(self):
@@ -399,3 +403,5 @@ class TestProgressWebSocketAPI:
         error_data = response.json()
         assert "detail" in error_data
         assert "internal server error" in error_data["detail"].lower()
+        # Security: exception text must not be leaked to the client (#4099)
+        assert "Test error" not in error_data["detail"]

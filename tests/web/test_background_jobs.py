@@ -3087,6 +3087,8 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
         pytest.param(0, 90.0, 90, id="service-asks-for-longer"),
         pytest.param(2, 5.0, 240, id="service-asks-for-less"),
         pytest.param(0, 900.0, 600, id="service-asks-beyond-the-cap"),
+        pytest.param(4, 1.0, 600, id="small-hint-on-a-late-attempt"),
+        pytest.param(2000, None, 600, id="past-any-exponent-a-float-holds"),
     ],
 )
 def test_kb_document_job_waits_longer_each_time_within_the_cap(
@@ -3097,11 +3099,16 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
     expected_delay: int,
 ):
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.jobs.kb_tasks import (
+        _deepdoc_remote_not_before,
+        handle_kb_ingest_document,
+    )
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
     _clear_recognition_retry_overrides(monkeypatch)
+    # The budget has to admit the attempt the ladder row asks for.
+    monkeypatch.setenv(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, str(max(5, attempts + 1)))
 
     SessionLocal = _init_test_db(tmp_path / f"kb-recognition-wait-{expected_delay}.db")
     db = SessionLocal()
@@ -3125,6 +3132,13 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
 
         assert raised.value.delay_seconds == expected_delay
         assert f"retrying in {expected_delay} s" in str(raised.value)
+        if retry_after_seconds is not None:
+            # The wait kept beside the countdown is the whole wait, so a hint on
+            # a late attempt neither lengthens it nor is cut short by the cap.
+            waited = _deepdoc_remote_not_before(job) - datetime.now(timezone.utc)
+            assert waited.total_seconds() == pytest.approx(
+                max(expected_delay, retry_after_seconds), abs=5
+            )
     finally:
         db.close()
 

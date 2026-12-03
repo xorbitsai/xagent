@@ -177,13 +177,21 @@ def _deepdoc_remote_wait_seconds(attempt: int, retry_after: float | None) -> int
     """Return how long to leave a busy recognition service alone.
 
     Exponential from the configured base so a short outage is absorbed in one
-    or two waits. The service's own hint is a floor, not a ceiling: calling it
-    before the wait it named only earns another refusal.
+    or two waits, capped first and only then raised to the service's own hint:
+    the hint is a floor, not a ceiling, and calling it before the wait it named
+    only earns another refusal. The doubling stops once it reaches the cap, so
+    an attempt count large enough to overflow a float never builds one.
     """
-    delay = math.ceil(get_kb_deepdoc_retry_delay_seconds() * 2.0 ** (attempt - 1))
+    wait = get_kb_deepdoc_retry_delay_seconds()
+    cap = get_kb_deepdoc_retry_max_delay_seconds()
+    for _ in range(attempt - 1):
+        if wait >= cap:
+            break
+        wait *= 2
+    wait = min(wait, cap)
     if retry_after is not None:
-        delay = max(delay, math.ceil(retry_after))
-    return delay
+        wait = max(wait, math.ceil(retry_after))
+    return wait
 
 
 def _deepdoc_remote_countdown_seconds(wait: int) -> int:

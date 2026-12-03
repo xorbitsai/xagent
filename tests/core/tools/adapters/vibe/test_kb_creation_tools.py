@@ -1215,13 +1215,29 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
     assert result["success"] is True
     assert result["files_ingested"] == 1
     assert "partial.txt (failed at step compute_embeddings)" in result["message"]
+    # The warning names the failed file but says nothing about the document it
+    # left in the published collection, which is the part the model has to act
+    # on: two chunks are in there, without vectors to search them.
+    assert "Warnings:" in result["message"]
+    assert "an incomplete import of partial.txt" in result["message"]
+    assert "2 chunk(s) and 0 vector(s)" in result["message"]
+    assert "searching it may find nothing or only part of it" in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_path):
-    """A failed parse still registers the document, so ``produced_documents`` is 1.
+@pytest.mark.parametrize(
+    ("failed_step", "chunk_count", "kept"),
+    [
+        ("parse_document", 0, "a document with no content for report.pdf"),
+        ("compute_embeddings", 2, "an incomplete import of report.pdf"),
+    ],
+)
+async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
+    tmp_path, failed_step, chunk_count, kept
+):
+    """A failed run still registers the document, so ``produced_documents`` is 1.
 
     Keying success on that alone reported "Successfully created knowledge base"
     -- which is what a deployment that switched the local DeepDoc models off
@@ -1229,6 +1245,11 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     collection and the agent path does not roll it back, so the collection is
     published while the reply says the import failed and calls the leftover
     document out.
+
+    What it calls that document has to be what the run left: a parse failure
+    leaves nothing to read, while an embedding failure leaves the chunks it had
+    already written, and telling the model that a file with two chunks has no
+    content is a false lead.
     """
     source_file = tmp_path / "report.pdf"
     source_file.write_bytes(b"%PDF-1.4 not really a pdf")
@@ -1252,14 +1273,14 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
         status="partial",
         doc_id="doc-1",
         parse_hash=None,
-        chunk_count=0,
+        chunk_count=chunk_count,
         embedding_count=0,
         vector_count=0,
         completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
-        failed_step="parse_document",
+        failed_step=failed_step,
         # The failing step's own text can carry the source path, which is why
         # the tool must not interpolate it into what the model reads.
-        message="Document parsing failed with deepdoc: /srv/uploads/report.pdf",
+        message=f"{failed_step} failed with deepdoc: /srv/uploads/report.pdf",
         warnings=[],
         file_id="file-1",
     )
@@ -1291,14 +1312,18 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
 
     assert result["success"] is False
     assert result["files_ingested"] == 0
-    assert "report.pdf (failed at step parse_document)" in result["message"]
+    assert f"report.pdf (failed at step {failed_step})" in result["message"]
     assert "/srv/uploads" not in result["message"]
     # A published collection is visible to its owner; the reply must not read
     # as a success, and must say what to do about the document it now holds.
     assert "Successfully created" not in result["message"]
     assert "agent_parse_failed_kb" in result["message"]
-    assert "a document with no content" in result["message"]
+    assert kept in result["message"]
     assert "delete those documents" in result["message"]
+    if chunk_count:
+        assert "no content" not in result["message"]
+        assert "2 chunk(s) and 0 vector(s)" in result["message"]
+        assert "searching it may find nothing or only part of it" in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 

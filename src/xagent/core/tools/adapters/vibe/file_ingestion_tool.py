@@ -132,6 +132,30 @@ def _snapshot_uploaded_file_record(record: Any) -> UploadedFileSnapshot:
     )
 
 
+def _documents_kept(
+    collection_name: str,
+    empty_filenames: list[str],
+    incomplete_imports: list[str],
+) -> str:
+    """Return the sentence describing what failed runs left in the collection.
+
+    It has to match what is actually there, because it tells the caller what to
+    do next: a document whose run never got to chunking holds nothing, while one
+    that wrote chunks holds text a search can still return, and only deleting
+    the first is a fix. Filenames only -- no source path, no ``result.message``.
+    """
+    kept = []
+    if empty_filenames:
+        kept.append(f"a document with no content for {', '.join(empty_filenames)}")
+    kept.extend(incomplete_imports)
+    if not kept:
+        return ""
+    return (
+        f"The knowledge base '{collection_name}' keeps {', '.join(kept)}; "
+        "delete those documents, or fix the files and import them again."
+    )
+
+
 async def _create_knowledge_base_from_file_impl(
     args: Mapping[str, Any],
     *,
@@ -227,10 +251,17 @@ async def _create_knowledge_base_from_file_impl(
         ingested_count = 0
         documents_left = 0
         # Files that registered a document but did not import it whole: those
-        # are the ones that leave an empty document behind, so only they may be
-        # named as such. A file that failed before registering anything (not on
-        # disk, failed restore, raised) leaves no document to point at.
-        partial_filenames: list[str] = []
+        # are the ones that leave something behind, so only they may be named. A
+        # file that failed before registering anything (not on disk, failed
+        # restore, raised) leaves no document to point at.
+        #
+        # What they leave differs, though, so the two are tracked apart: a run
+        # that failed before chunking left a document with no content, while one
+        # that had already written chunks left text a search can still return,
+        # and calling that empty sends the model after a problem it cannot fix
+        # by deleting an empty file.
+        empty_filenames: list[str] = []
+        incomplete_imports: list[str] = []
         errors = []
 
         for record in file_records:
@@ -310,12 +341,12 @@ async def _create_knowledge_base_from_file_impl(
                 continue
 
             # A run that registered the document but failed a later step leaves
-            # an empty document behind, and ``produced_documents`` alone counts
-            # that as success. So a status other than "success" fails the file
-            # too. ``result.message`` is deliberately not interpolated, for the
-            # same reason as the arms above: it carries whatever the failing
-            # step raised, which can embed the source path, and this string
-            # reaches the model. The step name is enough to act on.
+            # something behind, and ``produced_documents`` alone counts that as
+            # success. So a status other than "success" fails the file too.
+            # ``result.message`` is deliberately not interpolated, for the same
+            # reason as the arms above: it carries whatever the failing step
+            # raised, which can embed the source path, and this string reaches
+            # the model. The step name is enough to act on.
             #
             # The two counts answer different questions. ``documents_left`` is
             # what the collection now holds, and with no rollback on this path a
@@ -328,7 +359,16 @@ async def _create_knowledge_base_from_file_impl(
                     f"(failed at step {result.failed_step})"
                 )
                 if result.produced_documents:
-                    partial_filenames.append(record.filename)
+                    if result.chunk_count:
+                        incomplete_imports.append(
+                            f"an incomplete import of {record.filename} (stopped at "
+                            f"step {result.failed_step} after writing "
+                            f"{result.chunk_count} chunk(s) and "
+                            f"{result.vector_count} vector(s), so searching it may "
+                            "find nothing or only part of it)"
+                        )
+                    else:
+                        empty_filenames.append(record.filename)
             else:
                 ingested_count += 1
                 logger.info(
@@ -348,6 +388,7 @@ async def _create_knowledge_base_from_file_impl(
                 files_ingested=0,
             ).model_dump()
 
+        kept = _documents_kept(collection_name, empty_filenames, incomplete_imports)
         if ingested_count:
             message = (
                 f"Successfully created knowledge base '{collection_name}' "
@@ -355,16 +396,17 @@ async def _create_knowledge_base_from_file_impl(
             )
             if errors:
                 message += f" Warnings: {'; '.join(errors)}"
+            if kept:
+                # The warnings name the files that failed; without this the
+                # model hears a success and never learns that the collection
+                # also holds what those files left behind.
+                message += " " + kept
         else:
             # Nothing was imported whole, yet the documents are in the
             # collection, so it is published while the result still says the
-            # import failed: the caller has to know both.
-            message = (
-                f"Failed to ingest any files. Errors: {'; '.join(errors)}. "
-                f"The knowledge base '{collection_name}' keeps a document with no "
-                f"content for {', '.join(partial_filenames)}; delete those "
-                "documents, or fix the files and import them again."
-            )
+            # import failed: the caller has to know both. Every file that
+            # produced a document here failed, so ``kept`` is never empty.
+            message = f"Failed to ingest any files. Errors: {'; '.join(errors)}. {kept}"
 
         try:
             await kb_service.publish_collection(

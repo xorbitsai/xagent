@@ -129,6 +129,10 @@ TEMP_FILE_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS = (
     "XAGENT_TEMP_FILE_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS"
 )
 STORAGE_ROOT = "XAGENT_STORAGE_ROOT"
+READ_FILE_DOCUMENT_CACHE_TTL_SECONDS = "XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS"
+READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS = (
+    "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS"
+)
 NATIVE_BROWSER_ENABLED = "XAGENT_NATIVE_BROWSER_ENABLED"
 NATIVE_BROWSER_APP_NAME = "XAGENT_NATIVE_BROWSER_APP_NAME"
 BROWSER_TOOL_DEFAULT_LOCALE = "XAGENT_BROWSER_TOOL_DEFAULT_LOCALE"
@@ -4090,6 +4094,46 @@ def get_storage_root() -> Path:
 
     # Default: ~/.xagent
     return Path.home() / ".xagent"
+
+
+def get_read_file_document_cache_ttl_seconds() -> int:
+    """How long a complete parsed-document result is served from cache.
+
+    Priority:
+        1. XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS environment variable
+        2. Default ``604800`` seconds (7 days)
+
+    ``0`` disables the cache entirely: ``read_file`` parses the document on
+    every call and writes nothing. Invalid values and negative numbers fall
+    back to the default.
+
+    Returns:
+        Complete-result lifetime in seconds (>= 0).
+    """
+    return _get_positive_int_env(
+        READ_FILE_DOCUMENT_CACHE_TTL_SECONDS, 604_800, minimum=0
+    )
+
+
+def get_read_file_document_cache_partial_ttl_seconds() -> int:
+    """How long an incomplete result or a parse failure suppresses retries.
+
+    Priority:
+        1. XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS environment
+           variable
+        2. Default ``600`` seconds (10 minutes)
+
+    During this window the same content is served (or fails) from the cache
+    instead of being parsed again. ``0`` stores neither a partial result nor a
+    failure, so every read parses again. Invalid values and negative numbers
+    fall back to the default.
+
+    Returns:
+        Partial-result lifetime in seconds (>= 0).
+    """
+    return _get_positive_int_env(
+        READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS, 600, minimum=0
+    )
 
 
 def get_sandbox_image() -> str:

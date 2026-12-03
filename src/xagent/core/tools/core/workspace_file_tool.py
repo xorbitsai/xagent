@@ -48,6 +48,7 @@ from ..tool_result_spill import (
     spill_dir_for_workspace,
     spill_read_unavailable,
 )
+from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction
 from .document_parser import DocumentCapabilities, DocumentParseArgs, parse_document
 from .file_tool import (
     EditOperation,
@@ -462,7 +463,12 @@ class WorkspaceFileOperations:
         # Check if this is a document file that requires special parsing
         if is_document_file(str(resolved_path)):
             logger.debug("Detected document file, using document parser")
-            content = extract_document(str(resolved_path)).text
+            content = cached_extraction(
+                self.workspace,
+                resolved_path,
+                READ_FILE_CACHE_VARIANT,
+                extract_document,
+            )
             logger.debug(
                 "Successfully extracted %d characters from document %s",
                 len(content),

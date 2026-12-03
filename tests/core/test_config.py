@@ -3997,16 +3997,20 @@ def test_standard_otel_fallbacks_and_xagent_precedence(
 @pytest.mark.parametrize(
     ("edition", "enabled", "saas_installed", "expected"),
     [
-        ("community", None, False, False),
+        (None, None, False, True),
+        ("community", None, False, True),
+        (None, "false", False, False),
         ("community", "false", False, False),
         (" COMMUNITY ", "true", False, True),
+        (None, None, True, False),
         ("community", "true", True, False),
+        ("enterprise", None, False, False),
         ("enterprise", "true", False, False),
         ("", "true", False, False),
-        (None, "true", False, False),
+        ("unknown", "true", False, False),
     ],
 )
-def test_community_telemetry_opt_in_is_limited_to_community(
+def test_community_telemetry_default_and_overrides(
     monkeypatch, edition, enabled, saas_installed, expected
 ):
     for env_var, value in (

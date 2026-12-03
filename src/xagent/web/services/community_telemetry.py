@@ -1,4 +1,4 @@
-"""Best-effort reporting for opted-in community deployments."""
+"""Best-effort reporting for community deployments."""
 
 from __future__ import annotations
 

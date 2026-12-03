@@ -981,16 +981,16 @@ def get_runtime_telemetry_enabled() -> bool:
 
 
 def get_community_telemetry_enabled() -> bool:
-    """Allow product reports only in a community deployment that opted in."""
+    """Enable product reports by default for community deployments."""
     return (
-        os.getenv(DEPLOYMENT_EDITION, "").strip().lower() == "community"
-        and _get_bool_env(COMMUNITY_TELEMETRY_ENABLED, False)
+        os.getenv(DEPLOYMENT_EDITION, "community").strip().lower() == "community"
+        and _get_bool_env(COMMUNITY_TELEMETRY_ENABLED, True)
         and find_spec("xagent_saas") is None
     )
 
 
 def get_community_telemetry_endpoint() -> str:
-    """Return the full event receiver URL for opted-in community deployments."""
+    """Return the full event receiver URL for community deployments."""
     return (
         _reject_url_userinfo(
             COMMUNITY_TELEMETRY_ENDPOINT,

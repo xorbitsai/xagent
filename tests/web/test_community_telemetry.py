@@ -25,8 +25,8 @@ from xagent.web.services import community_telemetry as telemetry
 
 @pytest.fixture
 def deployment(monkeypatch, tmp_path):
-    monkeypatch.setenv(config.DEPLOYMENT_EDITION, "community")
-    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENABLED, "true")
+    monkeypatch.delenv(config.DEPLOYMENT_EDITION, raising=False)
+    monkeypatch.delenv(config.COMMUNITY_TELEMETRY_ENABLED, raising=False)
     monkeypatch.setenv(config.CELERY_ENABLED, "true")
     monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, "http://collector/events")
     monkeypatch.setattr(config, "find_spec", lambda _: None)

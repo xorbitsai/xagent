@@ -2849,11 +2849,14 @@ def _prepare_real_ingest(tmp_path, monkeypatch) -> None:
     )
 
 
-def _fail_recognition_on(monkeypatch, verdicts: list[tuple[bool, str] | None]) -> None:
+def _fail_recognition_on(
+    monkeypatch, verdicts: list[tuple[bool, str] | tuple[bool, str, float] | None]
+) -> None:
     """Fail the next pipeline runs' parse the way an unavailable service does.
 
-    Each run consumes the next ``(retryable, reason)`` verdict; a ``None``
-    verdict runs the real parser instead. The exception layers are the ones
+    Each run consumes the next ``(retryable, reason)`` verdict -- a third
+    element names the wait the service asked for -- and a ``None`` verdict runs
+    the real parser instead. The exception layers are the ones
     ``document_parser`` and ``parse_document`` really wrap the provider error in.
     """
     from xagent.core.tools.core.RAG_tools.core.exceptions import (
@@ -2869,11 +2872,13 @@ def _fail_recognition_on(monkeypatch, verdicts: list[tuple[bool, str] | None]) -
         verdict = remaining.pop(0)
         if verdict is None:
             return real_parse_document(*args, **kwargs)
-        retryable, reason = verdict
+        retryable, reason, *hinted_wait = verdict
         try:
             try:
                 raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                    reason, retryable=retryable
+                    reason,
+                    retryable=retryable,
+                    retry_after_seconds=hinted_wait[0] if hinted_wait else None,
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -3197,22 +3202,30 @@ def test_kb_document_job_stops_waiting_for_a_service_a_newer_upload_replaced(
 
     A run that was waiting out a long ``Retry-After`` is woken up by the broker
     long before the moment arrives; the upload that took the target over in the
-    meantime ends it, and it neither asks recognition nor keeps the staged file
-    its generation no longer owns.
+    meantime publishes its own document, and the woken run ends without asking
+    recognition, keeping the staged file its generation no longer owns or
+    touching what was published.
     """
+    from xagent.web.api.kb import list_documents
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+        handle_kb_ingest_document,
+    )
+    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
     from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
-    requests = _refuse_recognition_at_http(
-        monkeypatch, [(429, {"Retry-After": "3600"})]
-    )
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON, 3600.0), None])
     start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
     clock = _freeze_kb_task_clock(monkeypatch, start)
     first_generation = "12121212-1212-4212-8212-121212121212"
     second_generation = "13131313-1313-4313-8313-131313131313"
+    collection = "long_wait_replaced_kb"
+    file_id = "99999999-9999-4999-8999-999999999999"
+    published_contents = b"published while the first run waited"
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-long-wait-replaced.db")
     db = SessionLocal()
@@ -3221,7 +3234,11 @@ def test_kb_document_job_stops_waiting_for_a_service_a_newer_upload_replaced(
             db,
             tmp_path,
             username="kb-recognition-long-wait-replaced",
-            collection="long_wait_replaced_kb",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the run that waits",
             collection_existed_before=False,
             document_existed_before=False,
             generation_id=first_generation,
@@ -3229,48 +3246,78 @@ def test_kb_document_job_stops_waiting_for_a_service_a_newer_upload_replaced(
         admit_kb_ingest_target(
             db,
             user_id=int(user.id),
-            collection="long_wait_replaced_kb",
+            collection=collection,
             target_path=str(target_file),
-            file_id="99999999-9999-4999-8999-999999999999",
+            file_id=file_id,
             generation_id=first_generation,
             job_id=str(job.id),
             file_sha256="0" * 64,
         )
 
-        with pytest.raises(BackgroundJobDeferred):
+        # One countdown, the cap, with the service's moment kept beside it.
+        with pytest.raises(BackgroundJobDeferred) as waiting:
             handle_kb_ingest_document(db, job)
-        assert len(requests) == 1
 
-        # A row for the newer upload's job: the admission only records whose
-        # target it is, so this job carries no work of its own.
-        replacement = create_background_job(
+        assert waiting.value.delay_seconds == 600
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+        assert datetime.fromisoformat(
+            job.payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY]
+        ) == start + timedelta(seconds=3600)
+
+        # The user uploads the path again while the first run waits, and the
+        # newer upload runs to completion and publishes.
+        collection_existed_before, document_existed_before = (
+            _existence_stamps_at_submit(collection, file_id)
+        )
+        _, replacement, replacement_staged, _ = _staged_document_job(
             db,
-            user_id=int(user.id),
-            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
-            payload={
-                "collection": "long_wait_replaced_kb",
-                "target_path": str(target_file),
-                "user_id": int(user.id),
-            },
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=published_contents,
+            collection_existed_before=collection_existed_before,
+            document_existed_before=document_existed_before,
+            generation_id=second_generation,
+            staged_dir="stage-newer",
         )
         admit_kb_ingest_target(
             db,
             user_id=int(user.id),
-            collection="long_wait_replaced_kb",
+            collection=collection,
             target_path=str(target_file),
-            file_id="88888888-8888-4888-8888-888888888888",
+            file_id=file_id,
             generation_id=second_generation,
             job_id=str(replacement.id),
             file_sha256="1" * 64,
         )
+        published = handle_kb_ingest_document(db, replacement)
+        assert published["status"] == "success"
+        assert published["chunk_count"] > 0
 
         # The broker's next countdown lands well before the service's moment.
         clock.instant = start + timedelta(seconds=600)
         result = handle_kb_ingest_document(db, job)
 
         assert result["status"] == "superseded"
-        assert len(requests) == 1
         assert not staged_file.exists()
+        assert not replacement_staged.exists()
+        # What the newer upload published is what the lists still show: its
+        # document, its chunks and the success the file list reads for them.
+        listed = list_documents(
+            collection=collection, user_id=int(user.id), is_admin=False
+        )
+        assert [document.doc_id for document in listed.documents] == [
+            published["doc_id"]
+        ]
+        assert listed.documents[0].chunk_count == published["chunk_count"]
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[file_id], user_id=int(user.id), is_admin=False, use_cache=False
+        ) == {file_id: "SUCCESS"}
+        assert target_file.read_bytes() == published_contents
     finally:
         db.close()
 
@@ -4636,13 +4683,13 @@ def test_kb_document_job_does_not_wait_when_a_re_import_lost_the_target(
         ]
         assert listed.documents[0].chunk_count == seed_result["chunk_count"]
         assert target_file.read_text(encoding="utf-8") == "indexed content"
-        # Nothing of this run is removed, its own failure status included: the
-        # newer upload owns that row and writes its own status when it runs, so
-        # a cleanup here would be wiping someone else's.
+        # No failure status of this run either: the row is the newer upload's,
+        # so the status it last wrote while it still owned the target stands
+        # until that upload writes its own -- and this run removes nothing.
         status_rows = get_kb_coordinator().api_compatibility.load_ingestion_status_rows(
             [(collection, seed_result["doc_id"])]
         )
-        assert [row["status"] for row in status_rows] == ["failed"]
+        assert [row["status"] for row in status_rows] == ["running"]
     finally:
         db.close()
 
@@ -4664,6 +4711,7 @@ def test_kb_document_job_keeps_what_the_upload_that_took_the_target_published(
     from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
     from xagent.web.jobs import tasks as tasks_module
     from xagent.web.jobs.kb_tasks import _DEEPDOC_REMOTE_ATTEMPTS_KEY
+    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
     from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
 
     _prepare_real_ingest(tmp_path, monkeypatch)
@@ -4777,6 +4825,12 @@ def test_kb_document_job_keeps_what_the_upload_that_took_the_target_published(
         assert stats.data.parse_count > 0
         assert stats.data.chunk_count == published_result["chunk_count"]
         assert stats.data.embedding_count == published_result["embedding_count"]
+        # The file list reads a document's status from the status row its runs
+        # write, which is the newer upload's row too: the run that lost the
+        # target may not leave its own failure there.
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[file_id], user_id=int(user.id), is_admin=False, use_cache=False
+        ) == {file_id: "SUCCESS"}
         # So is what it published to the canonical path.
         assert target_file.read_bytes() == published_contents
         # The failing run queued no wait and removed only its own staged file.

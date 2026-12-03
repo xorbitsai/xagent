@@ -1107,6 +1107,7 @@ def _handle_ingestion_error(
     vector_count: int,
     warnings: List[str],
     user_id: Optional[int] = None,
+    commit_gate: Optional[Callable[[], None]] = None,
 ) -> IngestionResult:
     """Unify error handling for the ingestion pipeline."""
     logger.exception(
@@ -1114,6 +1115,12 @@ def _handle_ingestion_error(
     )
 
     status = "partial" if completed_steps else "error"
+    if commit_gate is not None:
+        # The document id is shared by every upload of the path, so a run that
+        # lost the target would write its failure onto the newer upload's
+        # document. Ask the same gate every write asks and let it refuse: a
+        # caller without one has no generation to check and writes as before.
+        commit_gate()
     _record_ingestion_status(
         collection,
         doc_id,
@@ -1797,6 +1804,7 @@ def _process_document_impl(
             vector_count=vector_count,
             warnings=warnings,
             user_id=user_id,
+            commit_gate=commit_gate,
         )
 
     finally:

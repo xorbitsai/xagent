@@ -4288,8 +4288,8 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         if terminal:
             with pytest.raises(BackgroundJobHandlerError):
                 handle_kb_ingest_document(db, job)
-            # Nothing the newer upload stored in the gap went with the
-            # placeholder the rollback removed.
+            # Nothing the newer upload stored in the gap went with what the
+            # rollback removed.
             assert _listed_document_ids(collection, int(user.id)) == stored_in_the_gap
         else:
             with pytest.raises(BackgroundJobDeferred):

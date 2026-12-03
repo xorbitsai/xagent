@@ -451,6 +451,20 @@ describe("ConnectorConnectCard native route", () => {
     expect(api.completeConnector).not.toHaveBeenCalled()
   })
 
+  it("a popup that fails after the card stopped being pending does not reopen the account step", async () => {
+    let fail!: (v: { success: boolean }) => void
+    popup.openBuiltinOAuthPopup.mockReturnValue(new Promise((r) => { fail = r }))
+    const view = render(<ConnectorConnectCard {...props({ connector: zendeskConnector })} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Zendesk" })) })
+    fireEvent.change(await screen.findByLabelText("Zendesk subdomain"), { target: { value: "acme" } })
+    await act(async () => { fireEvent.submit(screen.getByLabelText("Zendesk subdomain").closest("form")!) })
+    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledTimes(1)
+    view.rerender(<ConnectorConnectCard {...props({ connector: zendeskConnector, pending: false })} />)
+    await act(async () => { fail({ success: false }) })
+    expect(screen.queryByLabelText("Zendesk subdomain")).toBeNull()
+    expect(screen.getByText("No longer needed")).toBeInTheDocument()
+  })
+
   it("is read-only when the task is not waiting on it", async () => {
     render(<ConnectorConnectCard {...props({ pending: false })} />)
     expect(screen.getByText("No longer needed")).toBeInTheDocument()

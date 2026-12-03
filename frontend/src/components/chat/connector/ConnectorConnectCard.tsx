@@ -161,7 +161,8 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
       if (!popup.success) {
         setNativeError(popup.popupBlocked ? "connector.connect.nativePopupBlocked" : "connector.connect.nativeSignInFailed")
         setState("failed")
-        if (!popup.popupBlocked) askAccount(true)
+        // Only while the card can still act: a late failure must not open a dialog over "No longer needed".
+        if (!popup.popupBlocked && liveRef.current.pending) askAccount(true)
         return
       }
       const res = await completeConnector(connector.interaction_id)

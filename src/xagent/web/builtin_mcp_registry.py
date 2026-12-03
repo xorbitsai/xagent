@@ -327,6 +327,37 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
             "default_scopes": ["read"],
         },
         {
+            "provider_name": "zoho-desk",
+            "name": "Zoho Desk",
+            # Left blank so ZOHO_DESK_CLIENT_ID/ZOHO_DESK_CLIENT_SECRET/
+            # ZOHO_DESK_REDIRECT_URI are read at request time, as for
+            # Zendesk. One API Console client with multi-DC enabled serves
+            # every data center. Zoho gives each enabled data center its own
+            # client secret by default; this sends one secret everywhere, so
+            # the client must have "Use the same OAuth credentials for all
+            # data centers" selected and ZOHO_DESK_CLIENT_SECRET holds that
+            # shared (default) secret.
+            "client_id": "",
+            "client_secret": "",
+            # Authorization always starts on accounts.zoho.com; Zoho then
+            # reports the account's data center. The token request and every
+            # refresh go to that data center's accounts server, taken from
+            # zoho_desk_oauth.ZOHO_DATA_CENTERS, so token_url is never used
+            # for a request; it holds the US server so the row reads as
+            # configured.
+            "auth_url": "https://accounts.zoho.com/oauth/v2/auth",
+            "token_url": "https://accounts.zoho.com/oauth/v2/token",
+            "redirect_uri": "",
+            # The connected agent and Desk organization come from a
+            # dedicated lookup in the callback (zoho_desk_oauth.
+            # fetch_identity), not from a flat userinfo endpoint.
+            "userinfo_url": "",
+            "user_id_path": "",
+            "email_path": "",
+            # Every scope is app-specific, on the catalog row below.
+            "default_scopes": [],
+        },
+        {
             "provider_name": "shopify",
             "name": "Shopify",
             # Left blank so SHOPIFY_CLIENT_ID/SHOPIFY_CLIENT_SECRET/
@@ -1678,6 +1709,48 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "builtin_provenance": {
                     "registry": "xagent",
                     "app_id": "zendesk",
+                    "version": 1,
+                },
+            },
+        },
+        {
+            "app_id": "zoho-desk",
+            "name": "Zoho Desk",
+            "description": "Connect to Zoho Desk to search and read tickets, conversations and contacts, create and update tickets, reply to customers and add comments.",
+            "icon": "https://www.google.com/s2/favicons?domain=zoho.com&sz=128",
+            "transport": "oauth",
+            "provider_name": "zoho-desk",
+            "category": "Support",
+            # One scope per resource and action the tools use:
+            # tickets read/create/update (update covers replies and
+            # comments), contacts read, search, and basic plus organization
+            # read for departments, /myinfo and the connected organization.
+            "oauth_scopes": [
+                "Desk.tickets.READ",
+                "Desk.tickets.CREATE",
+                "Desk.tickets.UPDATE",
+                "Desk.contacts.READ",
+                "Desk.search.READ",
+                "Desk.basic.READ",
+                "Desk.organization.READ",
+            ],
+            # Hidden until verified against a live organization
+            # (xorbitsai/xagent-saas#3706), the rollout zendesk and
+            # chargebee followed; flipped by a follow-up migration.
+            "is_visible_in_connector": False,
+            # The connection stores <data center>:<org id> as instance_url
+            # (zoho_desk_oauth); the two token types below split it.
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.zoho_desk"],
+                "env_mapping": {
+                    "ZOHO_DESK_ACCESS_TOKEN": "access_token",
+                    "ZOHO_DESK_DATA_CENTER": "zoho_desk_data_center",
+                    "ZOHO_DESK_ORG_ID": "zoho_desk_org_id",
+                },
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "zoho-desk",
                     "version": 1,
                 },
             },

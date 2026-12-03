@@ -10,6 +10,7 @@ MIGRATED_MODULES = [
     "xagent.web.api.auth",
     "xagent.skills.registries.base",
     "xagent.skills.registries.clawhub",
+    "xagent.web.zoho_desk_oauth",
     *[
         f"xagent.web.tools.mcp.{name}"
         for name in (

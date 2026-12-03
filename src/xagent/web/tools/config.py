@@ -80,6 +80,7 @@ from ...core.tools.adapters.vibe.signed_upload import (
 )
 from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
+from .. import zoho_desk_oauth
 from ..composio_apps import is_multi_account_app
 from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
@@ -978,7 +979,17 @@ _PROVIDER_DEAD_REFRESH_TOKEN_ERROR_CODES: dict[str, frozenset[str]] = {
     # reconnected. The refresh token just rotated away is still accepted for
     # a while, so a lost rotation race does not answer invalid_grant either.
     "shopify": frozenset({"invalid_grant"}),
+    # Zoho Accounts documents invalid_code for a refresh token that is
+    # invalid or already revoked, and invalid_client / invalid_client_secret
+    # for a client problem, so a client change does not tombstone every
+    # connection. Not yet checked against a live account
+    # (xorbitsai/xagent-saas#3706).
+    "zoho-desk": frozenset({"invalid_code"}),
 }
+
+
+# env_mapping token types read from a Zoho Desk connection's stored value.
+_ZOHO_DESK_ENV_TOKEN_TYPES = frozenset({"zoho_desk_data_center", "zoho_desk_org_id"})
 
 
 class _OAuthRefreshClientRejected(Exception):
@@ -1305,6 +1316,24 @@ async def build_oauth_refresh_request(
             )
             raise _OAuthRefreshPermanentlyInvalid()
         refresh_token_url = f"{stored_instance_url}/oauth/access_token"
+    zoho_desk_refresh = normalized_provider == zoho_desk_oauth.PROVIDER_NAME
+    if zoho_desk_refresh:
+        # A Zoho token is refreshed on its own data center's accounts server
+        # (stored with the connection, see zoho_desk_oauth), not on the
+        # provider row's token_url. A missing or malformed stored value never
+        # heals on retry, so it is permanent.
+        try:
+            connection = zoho_desk_oauth.parse_connection(instance_url)
+        except ValueError:
+            logger.warning(
+                "Cannot refresh %s token for user %s: no valid data center "
+                "stored on this connection.",
+                provider_name,
+                user_id,
+            )
+            raise _OAuthRefreshPermanentlyInvalid() from None
+        refresh_token_url = zoho_desk_oauth.token_url(connection.data_center)
+        post_kwargs["follow_redirects"] = False
 
     headers = {}
     if normalized_provider == "linkedin":
@@ -1358,7 +1387,7 @@ async def build_oauth_refresh_request(
         "POST",
         refresh_token_url,
         {"headers": headers, **body_kwarg, **post_kwargs},
-        account_hosted=account_host is not None,
+        account_hosted=account_host is not None or zoho_desk_refresh,
     )
 
 
@@ -4567,6 +4596,20 @@ class WebToolConfig(BaseToolConfig):
                         if not instance_url:
                             raise _OAuthInstanceUrlRequired(env_key=env_key)
                         env[env_key] = instance_url
+                    elif token_type in _ZOHO_DESK_ENV_TOKEN_TYPES:
+                        # The <data center>:<org id> value a Zoho Desk
+                        # connection stores (zoho_desk_oauth), split for the
+                        # connector. Unparsable means the connection was
+                        # never completed; reconnecting is the only fix.
+                        try:
+                            connection = zoho_desk_oauth.parse_connection(instance_url)
+                        except ValueError:
+                            raise _OAuthInstanceUrlRequired(env_key=env_key) from None
+                        env[env_key] = (
+                            connection.data_center
+                            if token_type == "zoho_desk_data_center"
+                            else connection.org_id
+                        )
                     else:
                         # A typo'd env_mapping value (e.g. "acess_token") would
                         # otherwise silently emit neither an env var nor an

@@ -394,24 +394,37 @@ def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
     return seconds
 
 
-def _report_http_error(
+def _report_failure(
     response: httpx.Response,
+    reason_for: Callable[[int, Optional[str]], str],
+    step: str,
 ) -> tuple[str, str, bool, Optional[float]]:
-    """Log why the service refused the request.
+    """Log a refused request, and what the caller may do about it.
 
-    Returns ``(reason, detail, retryable, retry_after_seconds)``. Raises
-    nothing: the caller turns this into a :class:`DeepDocRemoteError` so the
-    whole client keeps one failure type.
+    ``reason_for`` is the only part the two refusals do not share: a refused
+    credential exchange names a misrouted deployment where a refused parse names
+    the document. The rest is the same for both -- only a busy (429) or failing
+    (5xx) service is worth asking again, and the wait it named is what the
+    caller's own wait should match instead of guessing. Raises nothing: the
+    caller turns this into a :class:`DeepDocRemoteError` so the whole client
+    keeps one failure type.
     """
     code, message = _error_details(response)
     detail = _http_error_detail(response.status_code, code, message)
-    logger.warning("Remote DeepDoc request failed: %s", detail)
+    logger.warning("Remote DeepDoc %s failed: %s", step, detail)
     return (
-        _reason_for_status(response.status_code, code),
+        reason_for(response.status_code, code),
         detail,
         _is_retryable_status(response.status_code),
         _retry_after_seconds(response),
     )
+
+
+def _report_http_error(
+    response: httpx.Response,
+) -> tuple[str, str, bool, Optional[float]]:
+    """Log why the service refused the request."""
+    return _report_failure(response, _reason_for_status, "request")
 
 
 def _http_error_detail(status: int, code: Optional[str], message: Optional[str]) -> str:
@@ -442,22 +455,11 @@ def _reason_for_token_status(status: int) -> str:
 def _report_token_error(
     response: httpx.Response,
 ) -> tuple[str, str, bool, Optional[float]]:
-    """Log why the credential exchange failed.
-
-    Returns ``(reason, detail, retryable, retry_after_seconds)``: only a busy or
-    failing service is worth asking again; a refused or misrouted exchange
-    fails the same way. A busy one may still say how long it needs, exactly as
-    it can for the parse request, so the caller's wait can match it instead of
-    guessing. Raises nothing, for the same reason as :func:`_report_http_error`.
-    """
-    code, message = _error_details(response)
-    detail = _http_error_detail(response.status_code, code, message)
-    logger.warning("Remote DeepDoc token exchange failed: %s", detail)
-    return (
-        _reason_for_token_status(response.status_code),
-        detail,
-        _is_retryable_status(response.status_code),
-        _retry_after_seconds(response),
+    """Log why the credential exchange failed."""
+    return _report_failure(
+        response,
+        lambda status, _code: _reason_for_token_status(status),
+        "token exchange",
     )
 
 

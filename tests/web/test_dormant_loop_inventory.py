@@ -43,7 +43,10 @@ def test_shutdown_loop_inventory_is_classified() -> None:
         "stop_task_auto_resume_task",
         "stop_task_lease_recovery_task",
     }
-    per_process = {"stop_browser_session_sweep_task"}
+    per_process = {
+        "stop_browser_session_sweep_task",
+        "stop_community_telemetry_task",  # Reports are coordinated in the database.
+    }
     actual = {
         name for name in _calls(app._stop_runtime_loops) if name.startswith("stop_")
     }

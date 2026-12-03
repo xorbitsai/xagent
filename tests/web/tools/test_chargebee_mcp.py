@@ -3,7 +3,9 @@
 Scope note: these are mocked against the REST API v2 contract published at
 apidocs.chargebee.com. They pin the request this module builds and how it
 translates a response; they cannot show that the documented shape matches a
-live site, which is still outstanding (xorbitsai/xagent-saas#2466).
+live site. That was checked separately against a live AU-hosted test site
+(xorbitsai/xagent-saas#2467), which is where the array-shaped next_offset
+covered below came from.
 """
 
 import asyncio
@@ -494,6 +496,63 @@ def test_list_tools_report_the_last_page(
     assert result["next_offset"] is None
     assert result["has_more"] is False
     assert recorder.call["params"] == {"limit": 1}
+
+
+@pytest.mark.parametrize("tool, path, resource, field", _LIST_TOOLS)
+def test_list_tools_turn_an_array_next_offset_into_a_string(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_env: None,
+    tool: Any,
+    path: str,
+    resource: str,
+    field: str,
+):
+    """A live test site returned customers' next_offset as a JSON array of
+    two strings rather than a string (2026-12-03). Dropping it ended paging
+    after the first page; sending it back as compact JSON returns page two."""
+    _install(
+        monkeypatch,
+        _ok(
+            {
+                "list": [{resource: {"id": "a"}}],
+                "next_offset": ["1700000000000", "42"],
+            }
+        ),
+    )
+    result = _payload(tool())
+    assert result["next_offset"] == '["1700000000000","42"]'
+    assert result["has_more"] is True
+
+
+@pytest.mark.parametrize("tool, path, resource, field", _LIST_TOOLS)
+def test_list_tools_send_a_converted_array_offset_back_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_env: None,
+    tool: Any,
+    path: str,
+    resource: str,
+    field: str,
+):
+    recorder = _install(
+        monkeypatch,
+        _ok({"list": [], "next_offset": ["1700000000000", "42"]}),
+        _ok({"list": []}),
+    )
+    first = _payload(tool())
+    tool(offset=first["next_offset"])
+    assert recorder.calls[1]["params"]["offset"] == '["1700000000000","42"]'
+
+
+@pytest.mark.parametrize(
+    "next_offset", [[], "", None, ["1700000000000", 42], {"a": "b"}, 7]
+)
+def test_list_treats_an_empty_or_unexpected_next_offset_as_the_last_page(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None, next_offset: Any
+):
+    _install(monkeypatch, _ok({"list": [], "next_offset": next_offset}))
+    result = _payload(chargebee.chargebee_list_customers())
+    assert result["next_offset"] is None
+    assert result["has_more"] is False
 
 
 @pytest.mark.parametrize("tool, path, resource, field", _LIST_TOOLS)

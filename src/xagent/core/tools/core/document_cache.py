@@ -1,0 +1,801 @@
+"""
+Content-addressed cache for the document text read_file extracts.
+
+Entries are keyed by the file's bytes, the format its lowercased suffix names,
+and the output variant, rather than by its path, so the same document read
+under another name, from another task, or through a line range is parsed once.
+A ``.md`` and a ``.csv`` holding the same bytes are different inputs -- the
+parser dispatches on the suffix -- and get separate entries. Entries are
+isolated per workspace owner (plus the workspace's execution-scope segments)
+and live under the storage root instead of a workspace so they never show up
+in user file lists or sandbox mounts.
+
+The scope drops a trailing per-task segment on purpose. A task that asks for
+its own isolation carries ``("tasks", <task id>)`` at the end of its execution
+scope, so keeping that segment would make every one of its tasks parse the
+same file again. Sharing across them leaks nothing: an entry is addressed by
+the sha256 of the file's bytes and holds only the text parsed out of exactly
+those bytes, so a hit means the reader already had the same bytes in hand and
+can only be handed text for content it already has.
+
+A result that does not cover the whole document is stored as an incomplete
+entry and kept only briefly: read_file answers from a PDF's text layer when
+recognition is unavailable, and that answer is worth reusing for a moment but
+should be retried rather than served for days.
+
+A read copies the file to a temporary snapshot that keeps its name, then hashes
+and parses that snapshot, so the text an entry holds always comes from the
+exact bytes its key names -- even when the file is replaced or removed while a
+long parse is running. Making that snapshot is cache work, so a snapshot that
+cannot be made for any reason -- no temporary directory, a copy that fails, a
+temporary filesystem that cannot be read back, a failure nothing above names
+-- does not fail the read: it is logged, the cache is skipped for this read,
+and the parser is handed the file itself. Removing the snapshot is cache work
+for the same reason: a removal that fails for any reason is logged, and the
+text or the parser's error it would have replaced is what the read returns or
+raises. Neither step catches anything but ``Exception``, so an interrupt still
+propagates.
+
+The cache is an accelerator, not the source of truth, and it is never the
+reason a read fails. Reading, decoding or validating an entry that fails in
+any way -- bytes that are not UTF-8, text that is not JSON, JSON nested deeper
+than the decoder will follow, fields that are missing or of the wrong type, a
+timestamp outside the range a float holds exactly, an answer that cannot be
+built out of the fields -- is a miss, and the document is parsed as if no entry
+had been there. Only ``Exception`` is caught, so an interrupt keeps its own way
+out. The check that runs before the key's lock reports a miss and leaves such
+a file alone: another reader may be replacing it at that moment. The check
+under that lock logs one line -- the entry's name and the exception's type,
+never its contents -- and removes the file, best effort, before the read parses
+the document and replaces it. Removal happens only under the key's lock, never
+in the check that runs before taking it, so one reader cannot delete an entry
+another reader has just written for the same key. Pruning follows that rule
+too: a write that finds an expired sibling takes that sibling's lock without
+waiting -- skipping it while a reader holds it -- and looks at its age again
+before removing it.
+
+Writing is best effort in the same way. An entry is written atomically next to
+its final name, so a reader sees either the previous entry or the complete new
+one, never a half-written file, and a write that fails for any reason -- a
+read-only directory, a full disk, a replace that raises, a payload that cannot
+be serialized, a prune that fails -- is logged, dropped, and leaves the text
+this read produced as its answer. A temporary file from a write that was
+interrupted is removed when that directory is written next; a name a finished
+write has already renamed away by then is skipped, just as a vanished entry is.
+
+A write prunes the scope directory by modification time rather than decoding
+every sibling entry, so the text of a sibling is never read. It still
+enumerates the directory and stats every entry and temporary file in it, so
+the metadata work a write does grows with the number of names in the directory,
+not with the amount of text they hold. The trade-off of the age check is that
+an incomplete result or a failure, which is kept only briefly, may stay on disk
+until the longer of the two lifetimes has passed; the read that asks for it
+still rejects and deletes it at once, because that is where its own short
+lifetime is checked.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+from ....config import (
+    get_read_file_document_cache_partial_ttl_seconds,
+    get_read_file_document_cache_ttl_seconds,
+    get_storage_root,
+)
+
+if TYPE_CHECKING:
+    from ...workspace import TaskWorkspace
+
+logger = logging.getLogger(__name__)
+
+# Bump when the text read_file returns for a document changes shape, so old
+# entries are not served to a reader that expects the new format.
+READ_FILE_CACHE_VARIANT = "read_file-v1"
+
+_CACHE_VERSION = 1
+_CACHE_DIR_NAME = "read_file_documents"
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+# Last integer a float holds exactly. A stored timestamp is compared against
+# it before anything converts it to a float, so `now - created_at` cannot
+# overflow on a timestamp read out of a cache entry.
+_MAX_TIMESTAMP = 2**53
+
+# Temporary files older than this were left behind by a write that was killed.
+_STALE_TEMP_SECONDS = 60 * 60
+
+# Stands in for the file being read inside a stored failure message, so an
+# entry shared with another name or task does not name the file it came from.
+_FILE_PLACEHOLDER = "<file>"
+
+
+class ExtractedText(Protocol):
+    """Extraction result that reports whether it covers the whole document.
+
+    ``extract`` may return a plain ``str`` (always a complete result) or an
+    object with ``text`` and ``complete``; the latter is the shape a parser
+    uses when it can return a partial document. They are read-only so a frozen
+    result type satisfies the protocol.
+    """
+
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def complete(self) -> bool: ...
+
+
+Extract = Callable[[str], str | ExtractedText]
+
+
+@dataclass(frozen=True)
+class _TextEntry:
+    text: str
+    complete: bool
+    created_at: float
+
+
+@dataclass(frozen=True)
+class _ErrorEntry:
+    error: str
+    created_at: float
+
+
+_Entry = _TextEntry | _ErrorEntry
+
+
+@dataclass(frozen=True)
+class _StoredFailure:
+    """A cached failure, already named for the read that found it.
+
+    Building it -- which rewrites the stored message to name this read's file
+    -- is part of the guarded cache read like everything else that comes out
+    of an entry. Raising it is not: the caller does that after the guard, so
+    the guard that turns every other failure into a miss cannot swallow a
+    failure the cache is supposed to serve.
+    """
+
+    message: str
+
+
+@dataclass
+class _LockSlot:
+    lock: threading.Lock
+    users: int
+
+
+_locks_guard = threading.Lock()
+_locks: dict[str, _LockSlot] = {}
+
+
+def cache_dir_for_workspace(workspace: TaskWorkspace) -> Path:
+    """Return the cache directory for one workspace's owner and scope.
+
+    The owner id and the scope segments are hashed into a single directory
+    name, so no user identifier appears in the path. Without an owner the
+    resolved base directory identifies the workspace instead.
+    """
+    if workspace.owner_user_id is not None:
+        identity = f"user:{workspace.owner_user_id}/" + "/".join(
+            _shared_scope_segments(workspace.scope_segments)
+        )
+    else:
+        identity = f"dir:{workspace.base_dir}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    return get_storage_root() / "cache" / _CACHE_DIR_NAME / digest
+
+
+def _shared_scope_segments(scope_segments: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop a trailing per-task segment from the scope a cache entry lives in."""
+    if len(scope_segments) >= 2 and scope_segments[-2] == "tasks":
+        return scope_segments[:-2]
+    return scope_segments
+
+
+def cached_extraction(
+    workspace: TaskWorkspace,
+    path: str | Path,
+    variant: str,
+    extract: Extract,
+) -> str:
+    """Return the text of ``path``, reusing a cached extraction if it is fresh.
+
+    The file is copied to a temporary snapshot that keeps its name, and the
+    snapshot is what gets hashed and parsed: a file replaced while the parser
+    runs cannot get its text stored under the hash of the bytes that were
+    read. A message from the parser that names the snapshot is rewritten to
+    name ``path``. A snapshot that cannot be made skips the cache for this
+    read instead of failing it, and a snapshot that cannot be removed does not
+    replace the text this call returns or the error it raises.
+
+    No failure of the cache changes what this returns or raises. Reading,
+    decoding or validating an entry that fails in any way is a miss, so the
+    snapshot is parsed and the entry replaced; a write that fails in any way is
+    logged and dropped, leaving the text this call produced as the answer. Only
+    ``Exception`` is caught, so an interrupt still propagates.
+
+    Args:
+        workspace: The workspace the read runs for; it defines the cache
+            scope. Distinct owners never share entries, and neither do
+            distinct scope segments of one owner apart from the trailing
+            per-task segment the module docstring describes.
+        path: File to read. Its content, its lowercased suffix and ``variant``
+            decide the cache key.
+        variant: Output-format discriminator; change it when the text this
+            caller produces changes.
+        extract: Called with the snapshot's path on a cache miss, or with
+            ``path`` when no snapshot could be prepared.
+
+    Returns:
+        The extracted text (complete or, for a fresh partial entry, partial).
+
+    Raises:
+        ValueError: from ``extract``, re-raised from the cache while a stored
+            failure is fresh. Other exceptions are not cached.
+    """
+    complete_ttl = get_read_file_document_cache_ttl_seconds()
+    if complete_ttl <= 0:
+        return _normalize(extract(str(path)))[0]
+
+    partial_ttl = get_read_file_document_cache_partial_ttl_seconds()
+    source = Path(path)
+    prepared = _prepared_snapshot(source)
+    if prepared is None:
+        return _normalize(extract(str(path)))[0]
+
+    temp_dir, snapshot, sha256 = prepared
+    try:
+        # Parsing dispatches on the suffix, so the same bytes in two formats
+        # are two different inputs.
+        input_format = source.suffix.lower().lstrip(".")
+        cache_dir = cache_dir_for_workspace(workspace)
+        cache_path = cache_dir / f"{sha256}-{variant}-{input_format}.json"
+
+        now = time.time()
+        hit = _fresh_entry(
+            cache_path,
+            source,
+            sha256,
+            now=now,
+            complete_ttl=complete_ttl,
+            partial_ttl=partial_ttl,
+        )
+        if hit is not None:
+            return _answer(hit)
+
+        with _extraction_lock(str(cache_path)):
+            # Another reader may have parsed while this one waited for the lock.
+            now = time.time()
+            hit = _fresh_entry_locked(
+                cache_path,
+                source,
+                sha256,
+                now=now,
+                complete_ttl=complete_ttl,
+                partial_ttl=partial_ttl,
+            )
+            if hit is not None:
+                return _answer(hit)
+
+            try:
+                result = extract(str(snapshot))
+            except Exception as exc:
+                # The parser names the file it was handed; the reader is given
+                # the file it asked for. A stored failure carries neither name,
+                # because the entry is shared with other files of those bytes.
+                message = str(exc).replace(str(snapshot), str(source))
+                if isinstance(exc, ValueError):
+                    failure = _ErrorEntry(
+                        error=_redact_paths(message, source),
+                        created_at=time.time(),
+                    )
+                    _write_entry(
+                        cache_dir,
+                        cache_path,
+                        failure,
+                        variant=variant,
+                        sha256=sha256,
+                        complete_ttl=complete_ttl,
+                        partial_ttl=partial_ttl,
+                    )
+                if message != str(exc):
+                    exc.args = (message,)
+                raise
+
+            text, complete = _normalize(result)
+            entry = _TextEntry(text=text, complete=complete, created_at=time.time())
+            _write_entry(
+                cache_dir,
+                cache_path,
+                entry,
+                variant=variant,
+                sha256=sha256,
+                complete_ttl=complete_ttl,
+                partial_ttl=partial_ttl,
+            )
+            return text
+    finally:
+        _discard_snapshot(temp_dir)
+
+
+def _prepared_snapshot(
+    source: Path,
+) -> tuple[tempfile.TemporaryDirectory, Path, str] | None:
+    """Copy ``source`` to a temporary snapshot and hash the copy.
+
+    The snapshot keeps the file's name (and so its suffix) and lives outside
+    the source's directory, so hashing and parsing it cannot read another
+    file's bytes. This is cache work: a snapshot that cannot be prepared for
+    any reason -- no temporary directory, a copy that fails, a temporary
+    filesystem that cannot be read back, a failure nothing above names -- is
+    reported and then skipped, so the caller carries on without the cache.
+    Only ``Exception`` is caught, so an interrupt still propagates.
+
+    Returns:
+        The temporary directory to remove once the parse is done, the snapshot
+        and the sha256 of its bytes; None when no snapshot could be made.
+    """
+    temp_dir: tempfile.TemporaryDirectory | None = None
+    try:
+        temp_dir = tempfile.TemporaryDirectory()
+        snapshot = Path(temp_dir.name) / source.name
+        shutil.copyfile(source, snapshot)
+        return temp_dir, snapshot, _content_sha256(snapshot)
+    except Exception as exc:
+        logger.warning(
+            "Reading %s without the document cache (%s)",
+            source.name,
+            type(exc).__name__,
+        )
+        if temp_dir is not None:
+            _discard_snapshot(temp_dir)
+        return None
+
+
+def _discard_snapshot(temp_dir: tempfile.TemporaryDirectory) -> None:
+    """Remove a parse snapshot without letting the removal replace the result.
+
+    Removing the snapshot is cache work, like making it: the text this read
+    produced is already in hand, or the parser's exception is already on its
+    way out, and neither may be replaced by a directory that cannot be
+    removed. Any failure to remove it is logged -- not only the OS errors a
+    removal usually raises -- and the directory is left for the temporary
+    filesystem's own cleanup. Only ``Exception`` is caught, so an interrupt
+    still propagates.
+    """
+    try:
+        temp_dir.cleanup()
+    except Exception as exc:
+        logger.warning(
+            "Could not remove parse snapshot %s (%s)",
+            Path(temp_dir.name).name,
+            type(exc).__name__,
+        )
+
+
+def _content_sha256(path: Path) -> str:
+    """Return the hex sha256 of a file's bytes, read in bounded chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalize(result: str | ExtractedText) -> tuple[str, bool]:
+    if isinstance(result, str):
+        return result, True
+    return result.text, result.complete
+
+
+def _ttl_for(entry: _Entry, *, complete_ttl: int, partial_ttl: int) -> int:
+    if isinstance(entry, _TextEntry) and entry.complete:
+        return complete_ttl
+    return partial_ttl
+
+
+def _is_stale(
+    entry: _Entry, *, now: float, complete_ttl: int, partial_ttl: int
+) -> bool:
+    """Return whether the entry has outlived its lifetime.
+
+    An entry stamped after the clock is stale too: its age cannot be trusted.
+    """
+    age = now - entry.created_at
+    return age < 0 or age >= _ttl_for(
+        entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+    )
+
+
+def _read_entry(cache_path: Path) -> _Entry | None:
+    """Return the entry stored at ``cache_path``, or None for another version.
+
+    Reading, decoding, parsing and validating all happen here, and any of them
+    may raise: a name that is not on disk any more, bytes that are not UTF-8,
+    text that is not JSON, JSON nested deeper than the decoder will follow,
+    fields that are missing or of the wrong type, a timestamp that cannot be
+    subtracted from the clock. The caller decides what a failed read means,
+    because only the caller knows whether the file may still be another
+    reader's in-flight write.
+    """
+    return _entry_from_payload(json.loads(cache_path.read_text(encoding="utf-8")))
+
+
+def _fresh_entry(
+    cache_path: Path,
+    source: Path,
+    sha256: str,
+    *,
+    now: float,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> str | _StoredFailure | None:
+    """Return what a valid entry answers, leaving an unusable one alone.
+
+    The check runs before the key's lock is taken, so nothing here changes the
+    disk: an entry that looks stale, unreadable or malformed at this point can
+    be one another reader is replacing under that lock, and removing or
+    reporting it would judge a file that is not this read's to judge. That is
+    also why any failure to read, decode, validate or answer from the entry is
+    simply a miss here -- it is reported and removed by the check under the
+    lock, where the file cannot be someone else's write.
+    """
+    try:
+        entry = _read_entry(cache_path)
+        if entry is None or _is_stale(
+            entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+        ):
+            return None
+        return _hit(source, sha256, entry, now=now)
+    except Exception:
+        # A cache entry is never the reason a read fails.
+        return None
+
+
+def _fresh_entry_locked(
+    cache_path: Path,
+    source: Path,
+    sha256: str,
+    *,
+    now: float,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> str | _StoredFailure | None:
+    """Return what a valid entry answers, deleting it when it is not one.
+
+    The caller holds the key's lock, so no other reader can be writing the
+    file this removes. A stale entry is dropped without a word; one that raises
+    while it is read, decoded, validated or turned into an answer is reported
+    once and dropped, because it will never be readable again and leaving it
+    would keep failing every later read in this scope directory. The report
+    names the entry file and the exception's type, never the contents it holds.
+    """
+    try:
+        entry = _read_entry(cache_path)
+        if entry is None:
+            return None
+        if _is_stale(
+            entry, now=now, complete_ttl=complete_ttl, partial_ttl=partial_ttl
+        ):
+            _discard(cache_path)
+            return None
+        return _hit(source, sha256, entry, now=now)
+    except FileNotFoundError:
+        # The name is gone: there is nothing to report and nothing to remove.
+        return None
+    except Exception as exc:
+        logger.warning(
+            "Ignoring unusable document cache entry %s (%s)",
+            cache_path.name,
+            type(exc).__name__,
+        )
+        _discard(cache_path)
+        return None
+
+
+def _entry_from_payload(data: object) -> _Entry | None:
+    """Return the entry a stored payload describes, or None for another version.
+
+    Raises:
+        TypeError: when the payload is not a JSON object of this cache's
+            shape, or a field holds a value that cannot be used. The caller
+            treats it as a damaged entry.
+        KeyError: when a field is missing.
+    """
+    if not isinstance(data, dict):
+        raise TypeError("a cache entry must be a JSON object")
+    if data.get("version") != _CACHE_VERSION:
+        return None
+    created_at = data["created_at"]
+    error = data["error"]
+    text = data["text"]
+    complete = data["complete"]
+    if not _is_timestamp(created_at):
+        raise TypeError("created_at is not a timestamp")
+    if error is not None:
+        if not isinstance(error, str):
+            raise TypeError("error is not a string")
+        return _ErrorEntry(error=error, created_at=created_at)
+    if not isinstance(text, str):
+        raise TypeError("text is not a string")
+    if not isinstance(complete, bool):
+        raise TypeError("complete is not a bool")
+    return _TextEntry(text=text, complete=complete, created_at=created_at)
+
+
+def _is_timestamp(value: object) -> bool:
+    """Return whether a stored timestamp can be subtracted from the clock.
+
+    A JSON document may hold an integer of any size, and ``now - created_at``
+    raises ``OverflowError`` once converting such an integer to a float
+    overflows. The value is therefore compared, still as an integer, against
+    the range a float holds exactly; anything outside it is a damaged entry.
+    A bool is an integer too, and never a timestamp.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return 0 <= value < _MAX_TIMESTAMP
+
+
+def _redact_paths(message: str, source: Path) -> str:
+    """Replace this read's path and file name in a failure message.
+
+    A failure entry is shared with another name or task of the same end user
+    holding the same bytes, so it must not point at the file it was first
+    raised for.
+    """
+    return message.replace(str(source), _FILE_PLACEHOLDER).replace(
+        source.name, _FILE_PLACEHOLDER
+    )
+
+
+def _hit(
+    source: Path, sha256: str, entry: _Entry, *, now: float
+) -> str | _StoredFailure:
+    """Return what a fresh entry answers: its text, or its stored failure.
+
+    The failure is named for this read here rather than in the caller, so that
+    every step that turns an entry into an answer -- including rewriting the
+    message with this read's file name -- sits inside the same guard as reading
+    the entry. Raising it is left to the caller.
+    """
+    logger.info(
+        "Document cache hit for %s (sha256 %s, complete %s, age %ds)",
+        source.name,
+        sha256[:12],
+        isinstance(entry, _TextEntry) and entry.complete,
+        int(now - entry.created_at),
+    )
+    if isinstance(entry, _ErrorEntry):
+        return _StoredFailure(entry.error.replace(_FILE_PLACEHOLDER, source.name))
+    return entry.text
+
+
+def _answer(hit: str | _StoredFailure) -> str:
+    """Return a hit's text, or raise the failure the entry was stored with."""
+    if isinstance(hit, _StoredFailure):
+        raise ValueError(hit.message)
+    return hit
+
+
+def _write_entry(
+    cache_dir: Path,
+    cache_path: Path,
+    entry: _Entry,
+    *,
+    variant: str,
+    sha256: str,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> None:
+    """Store the entry unless its lifetime is zero or the cache cannot be written.
+
+    An entry that would expire immediately is not stored at all. A write that
+    fails for any reason -- a read-only directory, a full disk, a replace that
+    raises, a payload that cannot be serialized, a prune that fails -- is
+    logged and dropped: the text this call produced is already in hand, so a
+    cache that cannot be written costs the next read a parse, not this one.
+    """
+    if _ttl_for(entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl) <= 0:
+        return
+    try:
+        _store_entry(
+            cache_dir,
+            cache_path,
+            entry,
+            variant=variant,
+            sha256=sha256,
+            complete_ttl=complete_ttl,
+            partial_ttl=partial_ttl,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not write document cache entry %s (%s)",
+            cache_path.name,
+            type(exc).__name__,
+        )
+
+
+def _store_entry(
+    cache_dir: Path,
+    cache_path: Path,
+    entry: _Entry,
+    *,
+    variant: str,
+    sha256: str,
+    complete_ttl: int,
+    partial_ttl: int,
+) -> None:
+    """Write one entry through a temporary file and ``os.replace``."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _prune_expired(
+        cache_dir,
+        now=entry.created_at,
+        longest_ttl=max(complete_ttl, partial_ttl),
+    )
+    text_entry = entry if isinstance(entry, _TextEntry) else None
+    error_entry = entry if isinstance(entry, _ErrorEntry) else None
+    payload = {
+        "version": _CACHE_VERSION,
+        "variant": variant,
+        "sha256": sha256,
+        "complete": text_entry.complete if text_entry is not None else False,
+        "text": text_entry.text if text_entry is not None else None,
+        "error": error_entry.error if error_entry is not None else None,
+        "created_at": entry.created_at,
+    }
+    fd, temp_name = tempfile.mkstemp(
+        dir=cache_dir, prefix=f".{cache_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(temp_name, cache_path)
+    except BaseException:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+
+
+def _prune_expired(cache_dir: Path, *, now: float, longest_ttl: int) -> None:
+    """Delete entries whose file is older than any valid entry may live.
+
+    The check is the file's modification time, not the ``created_at`` inside
+    it, so a sibling entry is never opened: the directory is enumerated and
+    every name in it is stat'ed, which grows with the number of entries rather
+    than with the text they hold. The age bound is the longer of the two
+    lifetimes, because the two are configured independently: pruning by the
+    complete lifetime alone would delete an incomplete result or a failure that
+    its own, longer lifetime still covers. An entry can therefore outlive its
+    own lifetime on disk; the read that asks for it still rejects it at once.
+    A candidate is removed only under its own key's lock, taken without
+    waiting and followed by a second age check, so a write cannot remove an
+    entry another reader has just published for the same key. Temporary files
+    from a killed write are removed by their own, shorter age; a temporary file
+    whose write has finished in the meantime is gone from its listed name, so
+    it is skipped like a vanished entry.
+    """
+    for candidate in cache_dir.iterdir():
+        if candidate.suffix != ".json":
+            continue
+        if not _older_than(candidate, now=now, longest_ttl=longest_ttl):
+            continue
+        with _try_extraction_lock(str(candidate)) as taken:
+            if not taken:
+                # Another reader holds this key's lock and is publishing it.
+                continue
+            if _older_than(candidate, now=now, longest_ttl=longest_ttl):
+                _discard(candidate)
+    _remove_abandoned_temp_files(cache_dir, now=now)
+
+
+def _older_than(path: Path, *, now: float, longest_ttl: int) -> bool:
+    """Return whether ``path`` has been on disk longer than any entry may live.
+
+    A name that has gone between the listing and the check has nothing left to
+    prune, so it is not older than anything.
+    """
+    age = _age_seconds(path, now=now)
+    return age is not None and age >= longest_ttl
+
+
+def _age_seconds(path: Path, *, now: float) -> float | None:
+    """Return how many seconds ``path`` has been on disk, or None if it is gone.
+
+    A name is listed and then looked at, and a neighbouring writer can finish
+    between the two: it renames its temporary file onto the entry's final name,
+    or removes an entry it published, and the listed name no longer exists.
+    A gone name is reported rather than raised, so the caller skips it and the
+    other names in the directory are still checked.
+    """
+    try:
+        return now - path.stat().st_mtime
+    except FileNotFoundError:
+        return None
+
+
+def _remove_abandoned_temp_files(cache_dir: Path, *, now: float) -> None:
+    """Delete temporary files a write that was killed left behind.
+
+    Like an entry, a temporary file whose write finished between the listing
+    and this check has already been renamed to its final name; that name is
+    skipped and the other candidates are still pruned by their own age.
+    """
+    for candidate in cache_dir.glob(".*.tmp"):
+        age = _age_seconds(candidate, now=now)
+        if age is not None and age > _STALE_TEMP_SECONDS:
+            _discard(candidate)
+
+
+def _discard(cache_path: Path) -> None:
+    """Delete a cache file, giving up on anything the removal raises.
+
+    Removing an entry is best effort and never the reason a read or a write
+    fails, so a file that cannot be deleted -- a read-only directory, a name
+    that is already gone -- is left where it is.
+    """
+    try:
+        cache_path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("Could not remove %s (%s)", cache_path.name, type(exc).__name__)
+
+
+@contextmanager
+def _lock_slot(key: str) -> Iterator[_LockSlot]:
+    """Hold one key's slot for the duration of the block.
+
+    A thread registers before it touches the lock and leaves only after it is
+    done with it, so a slot is never removed while a holder or waiter still
+    needs it. The slot disappears with its last user, which bounds the table to
+    the documents being worked on right now rather than everything ever read.
+    """
+    with _locks_guard:
+        slot = _locks.get(key)
+        if slot is None:
+            slot = _LockSlot(lock=threading.Lock(), users=0)
+            _locks[key] = slot
+        slot.users += 1
+    try:
+        yield slot
+    finally:
+        with _locks_guard:
+            slot.users -= 1
+            if slot.users == 0:
+                del _locks[key]
+
+
+@contextmanager
+def _extraction_lock(key: str) -> Iterator[None]:
+    """Serialize extraction of one cache key inside this process."""
+    with _lock_slot(key) as slot, slot.lock:
+        yield
+
+
+@contextmanager
+def _try_extraction_lock(key: str) -> Iterator[bool]:
+    """Take one key's lock only when no thread is using it right now.
+
+    Yields whether the lock was taken. A writer prunes siblings while holding
+    its own key's lock, so waiting here would nest one key's lock under
+    another and let two writers wait on each other; a busy key is skipped and
+    a later write looks at it again.
+    """
+    with _lock_slot(key) as slot:
+        taken = slot.lock.acquire(blocking=False)
+        try:
+            yield taken
+        finally:
+            if taken:
+                slot.lock.release()

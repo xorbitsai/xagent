@@ -29,6 +29,7 @@ import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
@@ -129,6 +130,10 @@ TEMP_FILE_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS = (
     "XAGENT_TEMP_FILE_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS"
 )
 STORAGE_ROOT = "XAGENT_STORAGE_ROOT"
+READ_FILE_DOCUMENT_CACHE_TTL_SECONDS = "XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS"
+READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS = (
+    "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS"
+)
 NATIVE_BROWSER_ENABLED = "XAGENT_NATIVE_BROWSER_ENABLED"
 NATIVE_BROWSER_APP_NAME = "XAGENT_NATIVE_BROWSER_APP_NAME"
 BROWSER_TOOL_DEFAULT_LOCALE = "XAGENT_BROWSER_TOOL_DEFAULT_LOCALE"
@@ -194,6 +199,11 @@ SQL_WORKER_MAX_RESULT_BYTES = "XAGENT_SQL_WORKER_MAX_RESULT_BYTES"
 SQL_WORKER_MAX_QUERY_BYTES = "XAGENT_SQL_WORKER_MAX_QUERY_BYTES"
 SQL_WORKER_MAX_CONCURRENCY = "XAGENT_SQL_WORKER_MAX_CONCURRENCY"
 RUNTIME_TELEMETRY_ENABLED = "XAGENT_RUNTIME_TELEMETRY_ENABLED"
+COMMUNITY_TELEMETRY_ENABLED = "XAGENT_COMMUNITY_TELEMETRY_ENABLED"
+COMMUNITY_TELEMETRY_ENDPOINT = "XAGENT_COMMUNITY_TELEMETRY_ENDPOINT"
+DEPLOYMENT_EDITION = "XAGENT_DEPLOYMENT_EDITION"
+COMMUNITY_TELEMETRY_INTERVAL_SECONDS = 30 * 60
+_DEFAULT_COMMUNITY_TELEMETRY_ENDPOINT = "https://cloud.tobybot.ai/v1/telemetry/events"
 OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "XAGENT_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 OTEL_EXPORT_INTERVAL_MILLISECONDS = "XAGENT_OTEL_EXPORT_INTERVAL_MILLISECONDS"
 OTEL_SERVICE_NAME = "XAGENT_OTEL_SERVICE_NAME"
@@ -290,6 +300,7 @@ TRIGGER_DISPATCHER_BATCH_SIZE = "XAGENT_TRIGGER_DISPATCHER_BATCH_SIZE"
 TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS = (
     "XAGENT_TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS"
 )
+HOST_TRIGGER_RUN_TIMEOUT_SECONDS = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
 TRIGGER_CALLBACK_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_RATE_LIMIT"
 TRIGGER_CALLBACK_IP_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_IP_RATE_LIMIT"
 TRIGGER_CRUD_RATE_LIMIT = "XAGENT_TRIGGER_CRUD_RATE_LIMIT"
@@ -977,6 +988,26 @@ def get_runtime_telemetry_enabled() -> bool:
     return get_otel_metrics_endpoint() is not None
 
 
+def get_community_telemetry_enabled() -> bool:
+    """Enable product reports by default for community deployments."""
+    return (
+        os.getenv(DEPLOYMENT_EDITION, "community").strip().lower() == "community"
+        and _get_bool_env(COMMUNITY_TELEMETRY_ENABLED, True)
+        and find_spec("xagent_saas") is None
+    )
+
+
+def get_community_telemetry_endpoint() -> str:
+    """Return the full event receiver URL for community deployments."""
+    return (
+        _reject_url_userinfo(
+            COMMUNITY_TELEMETRY_ENDPOINT,
+            _normalized_http_env_url(COMMUNITY_TELEMETRY_ENDPOINT),
+        )
+        or _DEFAULT_COMMUNITY_TELEMETRY_ENDPOINT
+    )
+
+
 def get_otel_export_interval_milliseconds() -> int:
     """Return the periodic OTLP metrics export interval."""
 
@@ -1597,6 +1628,15 @@ def get_standby_step_timeout_seconds() -> float:
     return _positive_seconds_env(STANDBY_STEP_TIMEOUT_SECONDS, 60.0)
 
 
+def get_host_trigger_run_timeout_seconds() -> float:
+    """Deadline for one host-executed trigger run (``XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS``).
+
+    Default 1800 s, matching the host's scheduled-run deadline. On expiry the
+    executor is cancelled and the run is recorded FAILED with a timeout reason.
+    """
+    return _positive_seconds_env(HOST_TRIGGER_RUN_TIMEOUT_SECONDS, 1800.0)
+
+
 def get_sandbox_startup_cleanup_timeout_seconds() -> float:
     """Budget after which the startup quiesce issues no further stops.
 
@@ -1612,14 +1652,16 @@ def get_task_event_bridge_start_timeout_seconds() -> float:
 
 
 def validate_activation_timeouts() -> None:
-    """Fail at boot on a malformed activation timeout.
+    """Fail at boot on a malformed activation or host-run timeout.
 
-    The three getters are strict and otherwise read only at activation time, by
-    which point the host may already have retired the serving generation.
+    The getters are strict and otherwise read only later (activation time, by
+    which point the host may already have retired the serving generation; or
+    when a host trigger run starts, where a typo would fail every run).
     """
     get_standby_step_timeout_seconds()
     get_sandbox_startup_cleanup_timeout_seconds()
     get_task_event_bridge_start_timeout_seconds()
+    get_host_trigger_run_timeout_seconds()
 
 
 def get_standby_enabled() -> bool:
@@ -4122,6 +4164,46 @@ def get_storage_root() -> Path:
 
     # Default: ~/.xagent
     return Path.home() / ".xagent"
+
+
+def get_read_file_document_cache_ttl_seconds() -> int:
+    """How long a complete parsed-document result is served from cache.
+
+    Priority:
+        1. XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS environment variable
+        2. Default ``604800`` seconds (7 days)
+
+    ``0`` disables the cache entirely: ``read_file`` parses the document on
+    every call and writes nothing. Invalid values and negative numbers fall
+    back to the default.
+
+    Returns:
+        Complete-result lifetime in seconds (>= 0).
+    """
+    return _get_positive_int_env(
+        READ_FILE_DOCUMENT_CACHE_TTL_SECONDS, 604_800, minimum=0
+    )
+
+
+def get_read_file_document_cache_partial_ttl_seconds() -> int:
+    """How long an incomplete result or a parse failure suppresses retries.
+
+    Priority:
+        1. XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS environment
+           variable
+        2. Default ``600`` seconds (10 minutes)
+
+    During this window the same content is served (or fails) from the cache
+    instead of being parsed again. ``0`` stores neither a partial result nor a
+    failure, so every read parses again. Invalid values and negative numbers
+    fall back to the default.
+
+    Returns:
+        Partial-result lifetime in seconds (>= 0).
+    """
+    return _get_positive_int_env(
+        READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS, 600, minimum=0
+    )
 
 
 def get_sandbox_image() -> str:

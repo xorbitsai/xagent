@@ -132,7 +132,8 @@ def test_seed_row_matches_registry():
     registry_row = next(
         r for r in get_builtin_public_mcp_app_rows() if r["app_id"] == "chargebee"
     )
-    assert migration.ROW == registry_row
+    # Seeded hidden; 20261203_enable_chargebee flips the row visible.
+    assert migration.ROW == {**registry_row, "is_visible_in_connector": False}
 
 
 def test_seed_row_classifies_api_key():
@@ -305,11 +306,13 @@ def test_upgrade_and_downgrade_no_op_without_table(tmp_path):
     assert "public_mcp_apps" not in tables
 
 
-def test_registry_row_matches_the_seeded_visibility() -> None:
+def test_seed_ships_hidden_while_the_registry_shows_the_row() -> None:
+    """The seed snapshot stays hidden; 20261203_enable_chargebee flips existing
+    rows and a fresh install seeds visible from the registry."""
     from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
 
     (row,) = [
         row for row in get_builtin_public_mcp_app_rows() if row["app_id"] == "chargebee"
     ]
-    assert row["is_visible_in_connector"] is False
+    assert row["is_visible_in_connector"] is True
     assert _load_migration_module().ROW["is_visible_in_connector"] is False

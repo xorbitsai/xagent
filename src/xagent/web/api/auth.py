@@ -70,6 +70,7 @@ from ...core.utils.api_key import verify_dummy
 from ...core.utils.security import host_matches_suffix
 from .. import browser_idle
 from .. import jwt_codec as jwt
+from .. import zoho_desk_oauth
 from ..auth_config import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     JWT_ALGORITHM,
@@ -104,7 +105,7 @@ from ..models.database import (
     get_session_local,
     release_db_connection_if_clean,
 )
-from ..models.system_setting import SystemSetting
+from ..models.system_setting import SETUP_COMPLETED_SETTING_KEY, SystemSetting
 from ..models.user import User, email_confirmation_clear_values
 from ..models.user_oauth import COMPOSIO_TOKEN_TYPE, UserOAuth
 from ..oauth_account_hosts import (
@@ -173,7 +174,6 @@ logger = logging.getLogger(__name__)
 auth_router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 REGISTRATION_ENABLED_SETTING_KEY = "registration_enabled"
-SETUP_COMPLETED_SETTING_KEY = "setup_completed"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _MAX_USER_ID = 2_147_483_647
 _ACTOR_OAUTH_FLOW_TTL = timedelta(minutes=10)
@@ -683,7 +683,12 @@ def _oauth_scope_separator(provider: str) -> str:
     # Linear's authorize endpoint documents scope as "a comma separated list
     # of scopes" -- unlike most providers here, which accept a space-joined
     # list.
-    if provider.lower() in ("meta", "linear") or is_shopify_provider(provider):
+    # Zoho's authorize endpoint takes a comma-separated scope list too.
+    if provider.lower() in (
+        "meta",
+        "linear",
+        zoho_desk_oauth.PROVIDER_NAME,
+    ) or is_shopify_provider(provider):
         return ","
     return " "
 
@@ -4921,6 +4926,12 @@ def _generic_oauth_login(
         # consent screen. Without this, the callback's businessId guard
         # (see _normalize_myob_business_id) would reject every connection.
         params["prompt"] = "consent"
+    if provider.lower() == zoho_desk_oauth.PROVIDER_NAME:
+        # Zoho issues a refresh token only for access_type=offline, and only
+        # on a consent screen; without prompt=consent a reconnect would get
+        # an access token that dies within the hour.
+        params["access_type"] = "offline"
+        params["prompt"] = "consent"
     meta_config_id = _meta_login_config_id(app_id) if provider.lower() == "meta" else ""
     if meta_config_id:
         params["config_id"] = meta_config_id
@@ -5260,6 +5271,7 @@ def _generic_oauth_callback(
     # the same string five separate times across the function.
     is_deputy = provider.lower() == "deputy"
     is_myob = provider.lower() == "myob"
+    is_zoho_desk = provider.lower() == zoho_desk_oauth.PROVIDER_NAME
     if db is None:
         raise RuntimeError("db session is required")
     from .. import composio_auth
@@ -5297,6 +5309,19 @@ def _generic_oauth_callback(
         if is_myob
         else None
     )
+    # Zoho reports the account's data center on the redirect itself. Both
+    # values are untrusted query input: the code must be in the table and the
+    # accounts server must be that code's host (zoho_desk_oauth).
+    zoho_desk_data_center: Optional[str] = None
+    zoho_desk_data_center_error = ""
+    if is_zoho_desk:
+        try:
+            zoho_desk_data_center = zoho_desk_oauth.data_center_from_callback(
+                request.query_params.get("location"),
+                request.query_params.get("accounts-server"),
+            )
+        except zoho_desk_oauth.ZohoDeskOAuthError as exc:
+            zoho_desk_data_center_error = str(exc)
     provider_error = _oauth_callback_provider_error(
         provider, error, request.query_params.get("error_description")
     )
@@ -5713,8 +5738,27 @@ def _generic_oauth_callback(
             status_code=400,
         )
 
+    if is_zoho_desk and zoho_desk_data_center is None:
+        # Like MYOB's businessId: decided by the redirect alone, so refused
+        # before the single-use code is spent and before any prior grant is
+        # touched.
+        _log_oauth_callback_rejection(
+            provider, "data_center_invalid", app_id=app_id, actor_flow=is_actor_flow
+        )
+        return HTMLResponse(
+            content=(
+                "<h1>Error exchanging token</h1>"
+                f"<p>{html.escape(zoho_desk_data_center_error)}</p>"
+            ),
+            status_code=400,
+        )
+
     token_url = db_provider.token_url
     userinfo_url = db_provider.userinfo_url
+    if zoho_desk_data_center is not None:
+        # The code is exchanged on the account's own data center, never on
+        # the provider row's URL.
+        token_url = zoho_desk_oauth.token_url(zoho_desk_data_center)
 
     # The account bound at login comes only from the signed state, never
     # from this callback's query string, and is re-resolved here since DNS
@@ -5936,7 +5980,7 @@ def _generic_oauth_callback(
             # only (no provider needs both quirks at once yet).
             headers["Content-Type"] = "application/json"
             post_kwargs = {"json": data}
-        if bound_account is not None:
+        if bound_account is not None or zoho_desk_data_center is not None:
             # The client secret and code go only to the bound account host.
             post_kwargs["allow_redirects"] = False
 
@@ -6160,6 +6204,7 @@ def _generic_oauth_callback(
 
         provider_user_id = None
         email = None
+        zoho_desk_instance_url: Optional[str] = None
 
         if provider.lower() == "linear":
             # Checked before the generic userinfo_url branch below (not
@@ -6241,6 +6286,34 @@ def _generic_oauth_callback(
                     "provider_user_id for this grant",
                     type(raw_provider_user_id).__name__,
                 )
+        elif is_zoho_desk:
+            # The Desk organization the token was granted for, and the
+            # connected agent (zoho_desk_oauth.fetch_identity). Refusing here,
+            # before persistence, keeps a prior working grant intact.
+            assert zoho_desk_data_center is not None
+            try:
+                zoho_desk_identity = zoho_desk_oauth.fetch_identity(
+                    access_token, zoho_desk_data_center
+                )
+            except zoho_desk_oauth.ZohoDeskOAuthError as e:
+                _log_oauth_callback_rejection(
+                    provider,
+                    "identity_unverified",
+                    app_id=app_id,
+                    actor_flow=is_actor_flow,
+                )
+                return HTMLResponse(
+                    content=(
+                        "<h1>Error verifying the connected account</h1>"
+                        f"<p>{html.escape(str(e))}</p>"
+                    ),
+                    status_code=400,
+                )
+            provider_user_id = zoho_desk_identity.agent_id
+            email = zoho_desk_identity.email
+            zoho_desk_instance_url = zoho_desk_oauth.ZohoDeskConnection(
+                zoho_desk_data_center, zoho_desk_identity.org_id
+            ).instance_url()
         elif is_deputy:
             # Deputy's userinfo_url is deliberately left empty (see the
             # registry row's comment) -- the host itself is per-account, so
@@ -6905,6 +6978,9 @@ def _generic_oauth_callback(
                 # myob_business_id is the already-guarded value from above
                 # (MYOB can't reach this branch without it).
                 resolved_instance_url = myob_business_id
+            elif is_zoho_desk:
+                # <data center>:<org id>, set by the identity lookup above.
+                resolved_instance_url = zoho_desk_instance_url
             elif bound_account is not None:
                 # The account bound at login, never a token-response value.
                 resolved_instance_url = bound_account

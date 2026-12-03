@@ -921,6 +921,59 @@ def test_trusted_launch_fingerprint_drift_fails_closed_before_secret_read(
     assert adapter.secret_calls == []
 
 
+def test_pre_card_row_of_a_connect_card_app_still_resolves(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chat connect-card data is display-only: a persisted row written before
+    cards existed (no ``connect_card`` key) is not definition drift."""
+    monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
+    app = _seed_app(db, app_id="posthog")
+    assert "connect_card" not in app.launch_config
+    adapter = _FakeAdapter(_identity(app), _credentials_for("posthog"))
+
+    result = resolve_actor_mcp_stdio_configs(
+        db,
+        user_id=USER_ID,
+        policy=_policy(),
+        adapter=adapter,
+        visible_servers=(),
+    )
+
+    assert result.blocked_server_ids == frozenset()
+    assert len(result.configs) == 1
+    assert len(adapter.secret_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("field_name", "drifted_value"),
+    [("command", "attacker"), ("args", ["-m", "attacker.module"])],
+)
+def test_execution_change_on_a_connect_card_app_still_fails_closed(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    drifted_value: object,
+) -> None:
+    monkeypatch.setenv("XAGENT_TOBY_PERSONAL_STDIO_ENABLED", "true")
+    app = _seed_app(db, app_id="posthog")
+    launch = deepcopy(app.launch_config)
+    launch[field_name] = drifted_value
+    app.launch_config = launch
+    db.flush()
+    adapter = _FakeAdapter(_identity(app), _credentials_for("posthog"))
+
+    result = resolve_actor_mcp_stdio_configs(
+        db,
+        user_id=USER_ID,
+        policy=_policy(),
+        adapter=adapter,
+        visible_servers=(),
+    )
+
+    assert result.configs == ()
+    assert adapter.secret_calls == []
+
+
 def test_builtin_execution_reads_return_independent_mutable_objects() -> None:
     first = _cached_builtin_stdio_execution(APP_ID)
     second = _cached_builtin_stdio_execution(APP_ID)

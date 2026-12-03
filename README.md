@@ -139,6 +139,12 @@ Open [localhost](http://localhost/) and complete setup. Review the deployment se
 
 Forgot the administrator password? See [how to reset it from the Docker host](docker/README.md#reset-the-administrator-password).
 
+### Community deployment reporting
+
+Community deployments send an installation event after setup and one heartbeat per UTC day to `cloud.tobybot.ai`. Each report includes a random deployment ID, the Xagent version, and event timestamps.
+
+To disable reporting, set `XAGENT_COMMUNITY_TELEMETRY_ENABLED=false` before starting `xagent`. For Docker Compose, set it in `.env` and recreate the `worker` and `scheduler` services when Celery is enabled. With Celery disabled, recreate the `backend` service.
+
 ### Try TobyBot Cloud
 
 [Sign in to TobyBot Cloud](https://cloud.tobybot.ai/login) and give it your first task or add a teammate for a recurring job.

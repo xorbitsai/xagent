@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from xagent.core.tools.core import pdf_text_layer
+from xagent.core.tools.core.document_cache import cache_dir_for_workspace
 from xagent.core.tools.core.document_parser import (
     DocumentCapabilities,
     DocumentParseArgs,
@@ -28,7 +29,10 @@ from xagent.core.tools.core.workspace_file_tool import (
 )
 from xagent.core.workspace import TaskWorkspace
 from xagent.providers.pdf_parser import deepdoc_remote
-from xagent.providers.pdf_parser.deepdoc import DeepDocParser
+from xagent.providers.pdf_parser.deepdoc import (
+    DeepDocParser,
+    _translate_remote_elements,
+)
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
     REASON_NO_TEXT,
@@ -49,6 +53,27 @@ def local_pdf_switch_unset(monkeypatch):
     the tests that assert the default parser chain down the text-layer branch.
     """
     monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+
+
+@pytest.fixture
+def document_cache_root(tmp_path, monkeypatch):
+    """Point the document cache at ``tmp_path`` for a test that reads a document.
+
+    ``read_file`` stores the text it parsed for a document under the storage
+    root, whose shipped default is the user's home directory, so a test that
+    reads a document without this fixture leaves an entry outside ``tmp_path``.
+    The default itself is covered by the config tests, which do not use it.
+    """
+    root = tmp_path / "storage"
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(root))
+    return root
+
+
+def assert_document_cached_under(root, workspace):
+    """Assert this document read cached its text under the test's storage root."""
+    scope_dir = cache_dir_for_workspace(workspace)
+    assert scope_dir.is_relative_to(root)
+    assert list(scope_dir.glob("*.json"))
 
 
 class TestIsDocumentFile:
@@ -135,6 +160,9 @@ class TestExtractTextFromDocument:
 
         mock_figure = MagicMock()
         mock_figure.text = "Figure caption"
+        # A real ParsedFigures carries a dict here, and the caption reader asks
+        # it whether this text is the parser's own.
+        mock_figure.metadata = {}
 
         mock_result.text_segments = [mock_segment]
         mock_result.tables = []
@@ -263,7 +291,7 @@ class TestExtractTextFromDocument:
 class TestWorkspaceFileOperationsDocumentParsing:
     """Test document parsing in WorkspaceFileOperations."""
 
-    def test_read_pdf_file(self, tmp_path):
+    def test_read_pdf_file(self, tmp_path, document_cache_root):
         """Test reading a PDF file through workspace operations."""
         # Create workspace
         workspace = TaskWorkspace("test_task", str(tmp_path))
@@ -287,8 +315,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.pdf")
             assert content == "Extracted PDF content"
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_docx_file(self, tmp_path):
+    def test_read_docx_file(self, tmp_path, document_cache_root):
         """Test reading a DOCX file through workspace operations."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -311,8 +340,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.docx")
             assert content == "Extracted DOCX content"
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_csv_as_document(self, tmp_path):
+    def test_read_csv_as_document(self, tmp_path, document_cache_root):
         """Test reading a CSV file as a document."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -335,8 +365,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.csv")
             assert "name,age" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_markdown_as_document(self, tmp_path):
+    def test_read_markdown_as_document(self, tmp_path, document_cache_root):
         """Test reading a Markdown file as a document."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -359,6 +390,7 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.md")
             assert "Test Document" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
     def test_read_regular_text_file_not_affected(self, tmp_path):
         """Test that regular text files are read normally without document parsing."""
@@ -402,7 +434,7 @@ class TestWorkspaceFileOperationsDocumentParsing:
         assert isinstance(content, str)
         assert len(content) == 4  # Each byte becomes a character
 
-    def test_read_file_from_output_directory(self, tmp_path):
+    def test_read_file_from_output_directory(self, tmp_path, document_cache_root):
         """Test reading document file from output directory."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -425,12 +457,15 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("output.pdf")
             assert content == "Output PDF content"
+        assert_document_cached_under(document_cache_root, workspace)
 
 
 class TestDocumentParsingIntegration:
     """Integration tests for document parsing with real file handling."""
 
-    def test_document_file_detection_and_parsing_flow(self, tmp_path):
+    def test_document_file_detection_and_parsing_flow(
+        self, tmp_path, document_cache_root
+    ):
         """Test the complete flow from file detection to parsing."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -456,6 +491,7 @@ class TestDocumentParsingIntegration:
         ):
             content = ops.read_file("integration.pdf")
             assert "Integration test content" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
     def test_non_document_file_normal_read_flow(self, tmp_path):
         """Test that non-document files use normal read flow."""
@@ -588,6 +624,88 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert document.text == "Recognised text"
         assert [call.parser_name for call in parse_calls] == ["deepdoc"]
         assert parse_calls[0].parser_kwargs == {"remote_timeout_seconds": 90}
+
+    def test_a_figure_without_a_caption_is_not_a_document_body(self, monkeypatch, pdf):
+        """A stand-in caption is ours, not the document's, so it is not text."""
+        elements = [{"type": "figure", "text": "", "metadata": {"page_number": 1}}]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"[Note: full recognition of this PDF was unavailable ({REASON_NO_TEXT})."
+        )
+        assert "--- Page 1 ---\nExtractable first page" in document.text
+        assert "Figure: Figure" not in document.text
+
+    def test_a_figure_without_a_caption_leaves_recognised_text_alone(
+        self, monkeypatch, pdf
+    ):
+        elements = [
+            {"type": "text", "text": "Recognised text", "metadata": {"page_number": 1}},
+            {"type": "figure", "text": "", "metadata": {"page_number": 2}},
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Recognised text"
+
+    def test_a_caption_the_service_sent_is_shown_as_written(self, monkeypatch, pdf):
+        """The word "Figure" is a real caption here, not a stand-in."""
+        elements = [
+            {"type": "figure", "text": "Figure", "metadata": {"page_number": 1}}
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Figure: Figure"
+
+    def test_a_stand_in_flag_from_the_service_does_not_hide_its_caption(
+        self, monkeypatch, pdf
+    ):
+        """The caption is the document's, whatever the response says about it."""
+        elements = [
+            {
+                "type": "figure",
+                "text": "Quarterly revenue by region",
+                "metadata": {"page_number": 1, "caption_placeholder": True},
+            }
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Figure: Quarterly revenue by region"
 
     def test_an_unavailable_service_falls_back_to_the_text_layer(
         self, monkeypatch, pdf, caplog
@@ -785,7 +903,9 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         with pytest.raises(RuntimeError, match="boom"):
             extract_document(str(pdf))
 
-    def test_read_file_returns_the_text_layer_text(self, monkeypatch, tmp_path):
+    def test_read_file_returns_the_text_layer_text(
+        self, monkeypatch, tmp_path, document_cache_root
+    ):
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
         pdf_path = write_pdf(
@@ -801,6 +921,7 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert pdf_path.name == "report.pdf"
         assert "[Note: full recognition of this PDF was unavailable" in content
         assert "Extractable first page" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
 
 class TestExtractDocumentWithLocalDeepdoc:
@@ -832,6 +953,33 @@ class TestExtractDocumentWithLocalDeepdoc:
         assert tried == ["deepdoc"]
         assert "Unable to parse document" in str(excinfo.value)
         assert "deepdoc could not read it" in str(excinfo.value)
+
+    def test_a_parse_that_found_only_a_caption_stand_in_has_no_text(
+        self, monkeypatch, tmp_path
+    ):
+        """The local path reads the caption too, so it must skip the stand-in.
+
+        With nothing else in the result there is no text to hand the model, and
+        that is what any other empty parse already reports -- a stand-in caption
+        is not a special case that deserves its own message.
+        """
+        pdf = write_pdf(tmp_path / "report.pdf", ["Anything", None])
+        elements = [{"type": "figure", "text": "", "metadata": {"page_number": 1}}]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert "Unable to parse document" in message
+        assert "Parser deepdoc returned empty content" in message
+        assert "Figure: Figure" not in message
 
 
 class FakeLocalPdfParser:

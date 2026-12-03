@@ -24,6 +24,7 @@ from openai.types.chat.chat_completion_message_tool_call import (
     Function as ToolCallFunction,
 )
 
+from xagent.config import COMMUNITY_TELEMETRY_ENABLED
 from xagent.core.execution_scope import (
     set_execution_scope_resolver,
     set_execution_scope_snapshot_loader,
@@ -72,6 +73,9 @@ elif example_env_file.exists():
     load_dotenv(example_env_file, override=False)
 else:
     print("Warning: Neither .env nor example.env file found")
+
+# Test deployments do not report to the production collector.
+os.environ[COMMUNITY_TELEMETRY_ENABLED] = "false"
 
 
 @pytest.fixture(autouse=True)

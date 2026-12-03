@@ -1815,6 +1815,58 @@ class TestGetStorageRoot:
         assert result == tmp_path / "custom-root"
 
 
+class TestReadFileDocumentCacheConfig:
+    """Config for the parsed-document cache used by read_file."""
+
+    def test_complete_ttl_default_is_seven_days(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_complete_ttl_env_override_and_zero_disables(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "60")
+        assert get_read_file_document_cache_ttl_seconds() == 60
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_ttl_seconds() == 0
+
+    def test_complete_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "nope")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_ttl_seconds() == 604800
+
+    def test_partial_ttl_default_is_ten_minutes(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.delenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+    def test_partial_ttl_env_override_and_zero_allowed(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "30")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 30
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 0
+
+    def test_partial_ttl_invalid_falls_back_to_default(self, monkeypatch):
+        from xagent.config import get_read_file_document_cache_partial_ttl_seconds
+
+        monkeypatch.setenv(
+            "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "nope"
+        )
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "-1")
+        assert get_read_file_document_cache_partial_ttl_seconds() == 600
+
+
 class TestGetSandboxImage:
     """Test get_sandbox_image() function."""
 
@@ -4028,6 +4080,58 @@ def test_standard_otel_fallbacks_and_xagent_precedence(
     assert config.get_otel_service_name() == "xagent-override"
 
 
+@pytest.mark.parametrize(
+    ("edition", "enabled", "saas_installed", "expected"),
+    [
+        (None, None, False, True),
+        ("community", None, False, True),
+        (None, "false", False, False),
+        ("community", "false", False, False),
+        (" COMMUNITY ", "true", False, True),
+        (None, None, True, False),
+        ("community", "true", True, False),
+        ("enterprise", None, False, False),
+        ("enterprise", "true", False, False),
+        ("", "true", False, False),
+        ("unknown", "true", False, False),
+    ],
+)
+def test_community_telemetry_default_and_overrides(
+    monkeypatch, edition, enabled, saas_installed, expected
+):
+    for env_var, value in (
+        (config.DEPLOYMENT_EDITION, edition),
+        (config.COMMUNITY_TELEMETRY_ENABLED, enabled),
+    ):
+        if value is None:
+            monkeypatch.delenv(env_var, raising=False)
+        else:
+            monkeypatch.setenv(env_var, value)
+    monkeypatch.setattr(
+        config, "find_spec", lambda _: object() if saas_installed else None
+    )
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, "https://collector/events")
+
+    assert config.get_community_telemetry_enabled() is expected
+
+
+def test_community_telemetry_endpoint(monkeypatch):
+    monkeypatch.delenv(config.COMMUNITY_TELEMETRY_ENDPOINT, raising=False)
+    assert (
+        config.get_community_telemetry_endpoint()
+        == "https://cloud.tobybot.ai/v1/telemetry/events"
+    )
+
+    monkeypatch.setenv(config.COMMUNITY_TELEMETRY_ENDPOINT, " http://collector/events ")
+    assert config.get_community_telemetry_endpoint() == "http://collector/events"
+
+    monkeypatch.setenv(
+        config.COMMUNITY_TELEMETRY_ENDPOINT, "https://user:secret@collector/events"
+    )
+    with pytest.raises(ValueError, match="credentials embedded"):
+        config.get_community_telemetry_endpoint()
+
+
 def test_toby_personal_stdio_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv(config.TOBY_PERSONAL_STDIO_ENABLED, raising=False)
 
@@ -5584,6 +5688,28 @@ def test_activation_timeouts_reject_invalid_values(
     with pytest.raises(ValueError, match=env):
         getattr(config, getter)()
     with pytest.raises(ValueError, match=env):
+        config.validate_activation_timeouts()
+
+
+def test_host_trigger_run_timeout_default_override_and_invalid(monkeypatch):
+    env = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
+    monkeypatch.delenv(env, raising=False)
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "  ")
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "90")
+    assert config.get_host_trigger_run_timeout_seconds() == 90.0
+    for bad in ("0", "-1", "nan", "garbage"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError, match=env):
+            config.get_host_trigger_run_timeout_seconds()
+
+
+def test_validate_activation_timeouts_covers_the_host_trigger_run_timeout(
+    monkeypatch,
+):
+    monkeypatch.setenv("XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS", "30m")
+    with pytest.raises(ValueError, match="XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"):
         config.validate_activation_timeouts()
 
 

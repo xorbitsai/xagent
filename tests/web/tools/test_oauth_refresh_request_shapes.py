@@ -43,6 +43,8 @@ INSTANCE_URLS = {
     "zendesk": "acme",
     "shopify": "acme",
     "deputy": "https://acme.as.deputy.com",
+    # Zoho Desk keeps "<data center>:<orgId>"; the refresh goes to that data center.
+    "zoho-desk": "au:7001234",
 }
 
 
@@ -376,6 +378,19 @@ EXPECTED_SHAPES: dict[str, dict] = {
             "refresh_token": REFRESH_TOKEN,
         },
         "body": {
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+        },
+        "content_type": "application/x-www-form-urlencoded",
+        "accept": None,
+    },
+    "zoho-desk": {
+        "method": "POST",
+        "url": "https://accounts.zoho.com.au/oauth/v2/token",
+        "query": {},
+        "body": {
+            "grant_type": "refresh_token",
+            "refresh_token": REFRESH_TOKEN,
             "client_id": CLIENT_ID,
             "client_secret": CLIENT_SECRET,
         },

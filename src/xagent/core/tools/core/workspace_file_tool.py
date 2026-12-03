@@ -48,6 +48,7 @@ from ..tool_result_spill import (
     spill_dir_for_workspace,
     spill_read_unavailable,
 )
+from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction
 from .document_parser import DocumentCapabilities, DocumentParseArgs, parse_document
 from .file_tool import (
     EditOperation,
@@ -184,8 +185,17 @@ def _table_texts(tables: List[ParsedTable]) -> list[str]:
 
 
 def _figure_texts(figures: List[ParsedFigures]) -> list[str]:
-    """Return the caption of every parsed figure that carries one."""
-    return [f"Figure: {figure.text}" for figure in figures if figure.text]
+    """Return the caption of every parsed figure that carries a real one.
+
+    A figure the parser found no caption for goes on to chunking with a stand-in
+    text, which is not something the document says, so it is left out of what
+    the model reads.
+    """
+    return [
+        f"Figure: {figure.text}"
+        for figure in figures
+        if figure.text and not figure.metadata.get("caption_placeholder")
+    ]
 
 
 def _extract_with_python_docx(file_path: str) -> str | None:
@@ -462,7 +472,12 @@ class WorkspaceFileOperations:
         # Check if this is a document file that requires special parsing
         if is_document_file(str(resolved_path)):
             logger.debug("Detected document file, using document parser")
-            content = extract_document(str(resolved_path)).text
+            content = cached_extraction(
+                self.workspace,
+                resolved_path,
+                READ_FILE_CACHE_VARIANT,
+                extract_document,
+            )
             logger.debug(
                 "Successfully extracted %d characters from document %s",
                 len(content),

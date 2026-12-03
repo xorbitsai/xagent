@@ -1894,11 +1894,11 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             "provider_name": None,
             "category": "Payments",
             "oauth_scopes": None,
-            # Hidden until verified against a live Chargebee site -- the tests
-            # stub the HTTP layer -- the rollout freshdesk and jira-ticket
-            # followed. Production rollout and the visibility flip are tracked
-            # in xorbitsai/xagent-saas#2467.
-            "is_visible_in_connector": False,
+            # First shipped hidden pending a check against a live Chargebee
+            # site, since the tests stub the HTTP layer
+            # (xorbitsai/xagent-saas#2467). The seed migration still inserts
+            # the row hidden; 20261203_enable_chargebee then flips it.
+            "is_visible_in_connector": True,
             # Key-based (non-oauth), like stripe/freshdesk: the site and API
             # key are per-user values on the existing encrypted per-user env
             # path. The site is user-supplied, so the connector accepts only

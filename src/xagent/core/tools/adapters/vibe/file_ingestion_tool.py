@@ -133,27 +133,46 @@ def _snapshot_uploaded_file_record(record: Any) -> UploadedFileSnapshot:
     )
 
 
+def _all_vectors_written(result: "IngestionResult") -> bool:
+    """Whether every chunk of the run has its vector in the store.
+
+    ``vector_count`` is the direct answer, but it is set only once every batch
+    has been written (see ``EmbeddingStageResult``), so it stays 0 for a
+    re-import that has nothing pending: the read step finds a vector for every
+    chunk, skips the writes and goes straight to the commit. The read step's
+    ``pending_count`` is the only trace of that, and it is what separates the
+    case from a run that stopped between batches -- both report the same
+    ``failed_step`` and the same count.
+    """
+    if result.vector_count:
+        return True
+    return any(
+        step.name == "read_chunks_for_embedding"
+        and step.metadata.get("pending_count") == 0
+        for step in result.completed_steps
+    )
+
+
 def _incomplete_import(filename: str, result: "IngestionResult") -> str:
     """Describe one file's partial document as the collection now holds it.
 
     Where the run stopped decides what a search can reach, so the wording has to
-    follow it. ``vector_count`` is set only once every batch has been written
-    (see ``EmbeddingStageResult``), and the pipeline's final step -- which retires
-    the content this import replaced and, on Milvus, makes the new rows visible --
-    comes after that, as does everything else left in the pipeline. A non-zero
-    count therefore means all the chunks and their vectors are in the store and
-    only that commit is missing; zero means the run never got that far.
+    follow it. When every vector is in the store the run had reached the
+    pipeline's final step -- which retires the content this import replaced and,
+    on Milvus, makes the new rows visible -- or stopped after it, so only the
+    commit is missing. Otherwise the writes themselves did not finish, and a
+    search reaches at most part of the text.
 
     No vector count is reported either way: it stays 0 for a run that did write
     some batches, so quoting it would describe the collection wrongly, and the
     caller acts the same on deleting the document or fixing the file.
     """
-    if result.vector_count:
+    if _all_vectors_written(result):
         return (
             f"an incomplete import of {filename} (all {result.chunk_count} chunk(s) "
-            f"and their vectors were written, but step {result.failed_step} did not "
-            "finish, so it may not show up in search yet, or search may still "
-            "return the content it was replacing)"
+            f"and their vectors were written, but the final commit (step "
+            f"{result.failed_step}) did not finish, so it may not show up in search "
+            "yet, or search may still return the content it was replacing)"
         )
     return (
         f"an incomplete import of {filename} (stopped at step {result.failed_step} "
@@ -170,18 +189,21 @@ def _documents_kept(
     """Return the sentence describing what failed runs left in the collection.
 
     It has to match what is actually there, because it tells the caller what to
-    do next: a document whose run never got to chunking holds nothing, while one
-    that wrote chunks holds text a search can still return, and only deleting
-    the first is a fix. Filenames only -- no source path, no ``result.message``.
+    do next: a run that wrote no chunk added no content, while one that wrote
+    chunks holds text a search can still return, and only deleting the first is
+    a fix. Filenames only -- no source path, no ``result.message``.
+
+    Items are separated by ``"; "`` because each already carries a clause with
+    commas in it.
     """
     kept = []
     if empty_filenames:
-        kept.append(f"a document with no content for {', '.join(empty_filenames)}")
+        kept.append(f"a document with no new content for {', '.join(empty_filenames)}")
     kept.extend(incomplete_imports)
     if not kept:
         return ""
     return (
-        f"The knowledge base '{collection_name}' keeps {', '.join(kept)}; "
+        f"The knowledge base '{collection_name}' keeps {'; '.join(kept)}; "
         "delete those documents, or fix the files and import them again."
     )
 
@@ -286,10 +308,11 @@ async def _create_knowledge_base_from_file_impl(
         # restore, raised) leaves no document to point at.
         #
         # What they leave differs, though, so the two are tracked apart: a run
-        # that failed before chunking left a document with no content, while one
-        # that had already written chunks left text a search can still return,
-        # and calling that empty sends the model after a problem it cannot fix
-        # by deleting an empty file.
+        # that failed before chunking added no content -- a re-import still holds
+        # the content of the run it is replacing, which is retired only at commit
+        # -- while one that had already written chunks left text a search can
+        # still return, and calling that empty sends the model after a problem it
+        # cannot fix by deleting an empty file.
         empty_filenames: list[str] = []
         incomplete_imports: list[str] = []
         errors = []

@@ -781,20 +781,29 @@ def _current_deployment_secret(db: Session, guest: dict[str, Any]) -> str | None
 
 
 def _guest_claims_from_ticket(
-    ticket_claims: dict[str, Any], db: Session, task_guest_id: object
+    ticket_claims: dict[str, Any],
+    db: Session,
+    task_guest_id: object,
+    *,
+    bind_guest: bool = True,
 ) -> dict[str, Any]:
     """Restore the guest claims a verified ticket stands for.
 
     ``task_guest_id`` is the guest the requested file's task belongs to. The
     ticket only carries a keyed binding of its guest, so it is honoured only
     when that binding matches this task's guest; the id is then restored from
-    the task (the ticket never reveals it). A rotated or removed deployment
+    the task (the ticket never reveals it). ``bind_guest=False`` is for task-less
+    draft uploads, which record no guest: the file-bound ticket stands on its
+    own and only the live deployment is rechecked. A rotated or removed deployment
     secret no longer matches the digest, which revokes the ticket exactly as
     it revokes the guest token it came from.
     """
     guest = dict(ticket_claims["guest"])
     binding = guest.pop(_GUEST_BINDING_CLAIM, None)
-    if (
+    if not bind_guest:
+        # Resolvers require a non-empty guest id; nothing reads this one.
+        task_guest_id = "taskless-draft"
+    elif (
         not isinstance(binding, str)
         or not isinstance(task_guest_id, str)
         or not task_guest_id
@@ -848,6 +857,29 @@ def resolve_public_file_guest(
     else:
         raise HTTPException(status_code=403, detail="Public file access token required")
     return resolver("", db, verified_claims=claims), claims
+
+
+def resolve_taskless_draft_guest(
+    credential: PublicFileCredential, db: Session
+) -> tuple[int, dict[str, Any]]:
+    """Resolve the guest behind a request for a task-less draft upload.
+
+    Draft uploads (``TASKLESS_SHARE_UPLOAD_SOURCE``) have no task, so the
+    credential's own share or widget deployment is the only scope. Returns the
+    owner that deployment runs as, which the caller compares with the file's
+    owner, and the validated guest claims.
+    """
+    if credential.ticket_claims is not None:
+        claims = _guest_claims_from_ticket(
+            credential.ticket_claims, db, None, bind_guest=False
+        )
+    elif credential.token:
+        claims = decode_public_guest_token(credential.token)
+    else:
+        raise HTTPException(status_code=403, detail="Public file access token required")
+    if claims.get("auth_mode") == "share":
+        return int(get_share_chat_user("", db, verified_claims=claims).user.id), claims
+    return int(get_public_chat_user("", db, verified_claims=claims).user.id), claims
 
 
 security = HTTPBearer()

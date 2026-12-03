@@ -55,6 +55,10 @@ revalidation are unchanged, and the server negotiates only `xagent-auth-v1`.
 
 Public file routes (`/api/files/public/preview|download/{file_id}`) likewise
 read the guest token only from the Authorization header and ignore `?token=`.
+They never serve a request without a credential: a signed-in login Bearer or
+file stream ticket must belong to the file's owner or an administrator, and a
+guest credential opens only a guest task's files and that deployment owner's
+task-less draft uploads, never an ordinary file.
 URLs the browser loads itself (media elements, "Open" links, HTML-preview
 assets) cannot send that header, so the frontend exchanges it for a
 short-lived ticket bound to one file: `POST /api/files/public/tickets/{file_id}`

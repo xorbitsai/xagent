@@ -1,4 +1,3 @@
-import logging
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -502,6 +501,7 @@ class TestAdminFileAccess:
         response = client.get(
             f"/api/files/public/preview/{uploaded_file.file_id}",
             params={"relative_path": "assets/pic.txt"},
+            headers=create_auth_headers(regular_user),
         )
 
         assert response.status_code == 200
@@ -569,6 +569,7 @@ class TestAdminFileAccess:
         response = client.get(
             f"/api/files/public/preview/{uploaded_file.file_id}",
             params={"relative_path": "assets/app.js"},
+            headers=create_auth_headers(regular_user),
         )
 
         assert response.status_code == 200
@@ -650,7 +651,10 @@ class TestAdminFileAccess:
         )
 
         client = TestClient(test_app)
-        response = client.get(f"/api/files/public/preview/{uploaded_file.file_id}")
+        response = client.get(
+            f"/api/files/public/preview/{uploaded_file.file_id}",
+            headers=create_auth_headers(regular_user),
+        )
 
         assert response.status_code == 200
         assert response.headers["cache-control"] == "private, no-store"
@@ -691,7 +695,10 @@ class TestAdminFileAccess:
         )
 
         client = TestClient(test_app)
-        response = client.get(f"/api/files/public/preview/{uploaded_file.file_id}")
+        response = client.get(
+            f"/api/files/public/preview/{uploaded_file.file_id}",
+            headers=create_auth_headers(regular_user),
+        )
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "image/png"
@@ -1959,30 +1966,25 @@ def test_expired_login_bearer_is_rejected(test_db, temp_uploads_dir):
 
 
 @pytest.mark.parametrize("route", ROUTES)
-def test_no_credential_still_served_and_logged(
-    test_db, temp_uploads_dir, route, caplog
-):
+def test_no_credential_is_refused_for_ordinary_files(test_db, temp_uploads_dir, route):
     _a, _o, _x, client, _s, file = _setup(test_db, temp_uploads_dir)
-    with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
-        response = client.get(f"/api/files/public/{route}/{file.file_id}")
-    assert response.status_code == 200
-    messages = [r.getMessage() for r in caplog.records]
-    assert (
-        f"public_file_anonymous_access route=public_{route} file_id={file.file_id}"
-        in messages
-    )
+    url = f"/api/files/public/{route}/{file.file_id}"
+    response = client.get(url)
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Public file access token required"
+    if route == "preview":
+        asset = client.get(url, params={"relative_path": "x.png"})
+        assert asset.status_code == 403
 
 
-def test_authenticated_requests_are_not_logged_as_anonymous(
-    test_db, temp_uploads_dir, caplog
-):
+def test_public_download_is_not_cached(test_db, temp_uploads_dir):
     _a, owner, _o, client, _s, file = _setup(test_db, temp_uploads_dir)
-    with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
-        client.get(
-            f"/api/files/public/preview/{file.file_id}",
-            headers=create_auth_headers(owner),
-        )
-    assert not [r for r in caplog.records if "anonymous" in r.getMessage()]
+    response = client.get(
+        f"/api/files/public/download/{file.file_id}",
+        headers=create_auth_headers(owner),
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
 
 
 def test_guest_file_needs_guest_credential_but_owner_login_is_accepted(

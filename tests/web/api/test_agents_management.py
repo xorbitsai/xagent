@@ -4519,3 +4519,106 @@ class TestVoiceFromRuntimeUser:
             pass
 
         assert _agent_prompt_services.voice_from_runtime_user(_NotAUser()) is None
+
+
+def _create_loose_file(
+    *, owner_id: int, with_task: bool, upload_source: str | None = None
+) -> str:
+    """A registered file that is not a guest task file.
+
+    ``with_task=False`` is a task-less row, which with ``upload_source`` set to
+    the share-draft marker is a guest draft upload.
+    """
+    path = get_uploads_dir() / f"user_{owner_id}" / f"loose-{secrets.token_hex(4)}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"loose bytes")
+    db = _direct_db_session()
+    try:
+        task_id = None
+        if with_task:
+            task = Task(user_id=owner_id, title="t", description="d")
+            db.add(task)
+            db.commit()
+            task_id = int(task.id)
+        row = UploadedFile(
+            user_id=owner_id,
+            task_id=task_id,
+            filename=path.name,
+            storage_path=str(path),
+            mime_type="text/plain",
+            file_size=11,
+            upload_source=upload_source,
+        )
+        db.add(row)
+        db.commit()
+        return str(row.file_id)
+    finally:
+        db.close()
+
+
+def _published_share_guest(owner_id: int, share_token: str) -> dict[str, str]:
+    _create_agent_row(
+        user_id=owner_id,
+        name=f"Agent {share_token}",
+        status=AgentStatus.PUBLISHED,
+        share_enabled=True,
+        share_token=share_token,
+    )
+    return _authenticate_share_guest(share_token)
+
+
+@pytest.mark.parametrize("with_task", [True, False])
+def test_public_file_routes_refuse_anonymous_and_guest_for_ordinary_files(
+    with_task: bool,
+) -> None:
+    owner_headers = _admin_headers()
+    owner_id = _user_id("admin")
+    file_id = _create_loose_file(owner_id=owner_id, with_task=with_task)
+    guest_headers = _published_share_guest(owner_id, f"refuse-{with_task}")
+    for route in ("preview", "download"):
+        url = f"/api/files/public/{route}/{file_id}"
+        for kwargs in ({}, {"headers": guest_headers}):
+            denied = client.get(url, **kwargs)
+            assert denied.status_code == 403, denied.text
+            assert denied.json()["detail"] == "Public file access token required"
+        assert client.get(url, headers=owner_headers).status_code == 200
+    asset = client.get(
+        f"/api/files/public/preview/{file_id}",
+        params={"relative_path": "x.png"},
+        headers=guest_headers,
+    )
+    assert asset.status_code == 403, asset.text
+    # No ticket is minted for an ordinary file, whoever asks.
+    assert _mint_public_file_ticket(file_id, guest_headers).status_code == 403
+
+
+def test_public_guest_draft_upload_is_scoped_to_its_deployment_owner() -> None:
+    from xagent.web.services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+
+    owner_headers = _admin_headers()
+    owner_id = _user_id("admin")
+    _register_second_user("draft-other")
+    other_id = _user_id("draft-other")
+    draft_id = _create_loose_file(
+        owner_id=owner_id, with_task=False, upload_source=TASKLESS_SHARE_UPLOAD_SOURCE
+    )
+    own_guest = _published_share_guest(owner_id, "draft-own-share")
+    other_guest = _published_share_guest(other_id, "draft-other-share")
+
+    for route in ("preview", "download"):
+        url = f"/api/files/public/{route}/{draft_id}"
+        assert client.get(url, headers=own_guest).status_code == 200
+        foreign = client.get(url, headers=other_guest)
+        assert foreign.status_code == 403, foreign.text
+        assert client.get(url).status_code == 403
+        assert client.get(url, headers=owner_headers).status_code == 200
+
+    # The owner's guest can mint a ticket and redeem it; the other's cannot.
+    minted = _mint_public_file_ticket(draft_id, own_guest)
+    assert minted.status_code == 200, minted.text
+    ticket = minted.json()["ticket"]
+    via_ticket = client.get(
+        f"/api/files/public/preview/{draft_id}", params={"ticket": ticket}
+    )
+    assert via_ticket.status_code == 200, via_ticket.text
+    assert _mint_public_file_ticket(draft_id, other_guest).status_code == 403

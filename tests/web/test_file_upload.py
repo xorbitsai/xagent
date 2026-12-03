@@ -274,8 +274,8 @@ class TestFileUpload:
         for endpoint, headers in [
             (f"/api/files/preview/{file_id}", auth_headers),
             (f"/api/files/download/{file_id}", auth_headers),
-            (f"/api/files/public/preview/{file_id}", {}),
-            (f"/api/files/public/download/{file_id}", {}),
+            (f"/api/files/public/preview/{file_id}", auth_headers),
+            (f"/api/files/public/download/{file_id}", auth_headers),
         ]:
             result = client.get(endpoint, headers=headers)
             assert result.status_code == 200
@@ -1021,7 +1021,9 @@ class TestFileUpload:
             object_root, temp_uploads_dir, "integrity-public.txt"
         )
 
-        preview = client.get(f"/api/files/public/preview/{file_id}")
+        preview = client.get(
+            f"/api/files/public/preview/{file_id}", headers=auth_headers
+        )
 
         assert preview.status_code == 409
         assert "re-upload" in preview.json()["detail"]
@@ -1044,7 +1046,9 @@ class TestFileUpload:
 
         # Deliberately omit ``headers=auth_headers``: the whole point of
         # the public route is that it works without a token.
-        download = client.get(f"/api/files/public/download/{file_id}")
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200
         assert download.content == b"source content"
@@ -1053,14 +1057,20 @@ class TestFileUpload:
         ("route", "expected_disposition"),
         [("preview", "inline"), ("download", "attachment")],
     )
-    def test_public_output_for_authenticated_task_with_selected_files_needs_no_token(
-        self, route, expected_disposition, client, test_db, temp_uploads_dir
+    def test_public_output_for_authenticated_task_with_selected_files_needs_owner_login(
+        self,
+        route,
+        expected_disposition,
+        client,
+        test_db,
+        temp_uploads_dir,
+        auth_headers,
     ):
         """An input attachment must not turn a signed-in task into a guest task.
 
         ``selected_file_ids`` makes ``agent_config`` a dict, but generated outputs
-        still use the normal file-id capability. Only share/widget tasks require
-        an additional public-access token.
+        are still ordinary files: the owner's login opens them, a guest token
+        does not, and no credential at all is refused.
         """
         from xagent.web.models.task import Task
 
@@ -1099,7 +1109,11 @@ class TestFileUpload:
         finally:
             db.close()
 
-        response = client.get(f"/api/files/public/{route}/{file_id}")
+        assert client.get(f"/api/files/public/{route}/{file_id}").status_code == 403
+
+        response = client.get(
+            f"/api/files/public/{route}/{file_id}", headers=auth_headers
+        )
 
         assert response.status_code == 200, response.text
         assert response.content == b"generated analysis"
@@ -1166,7 +1180,9 @@ class TestFileUpload:
         assert upload.status_code == 200
         file_id = upload.json()["file_id"]
 
-        download = client.get(f"/api/files/public/download/{file_id}")
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200
         disposition = download.headers.get("content-disposition", "")
@@ -1196,7 +1212,9 @@ class TestFileUpload:
         assert upload.status_code == 200, upload.json()
         file_id = upload.json()["file_id"]
 
-        download = client.get(f"/api/files/public/download/{file_id}")
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200, download.text
         disposition = download.headers.get("content-disposition", "")
@@ -2345,7 +2363,9 @@ class TestSvgPreviewSecurity:
     ):
         file_id = self._upload_svg(client, auth_headers)
 
-        preview = client.get(f"/api/files/public/preview/{file_id}")
+        preview = client.get(
+            f"/api/files/public/preview/{file_id}", headers=auth_headers
+        )
 
         assert preview.status_code == 200
         assert preview.headers["content-type"] == "image/png"

@@ -105,6 +105,7 @@ from ..services.managed_file_ref import (
     guess_media_type,
     log_durable_storage_fault,
 )
+from ..services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
 from ..services.uploaded_file_cleanup_publication import (
     FilePublicationUnavailable,
     async_managed_copy,
@@ -977,8 +978,6 @@ def _validate_public_task_file_access(
     db: Session,
     file_record: UploadedFile,
     credential: PublicFileCredential,
-    *,
-    route: str = "public_file",
 ) -> dict[str, Any] | None:
     """Apply per-file access rules for the public file routes.
 
@@ -988,13 +987,15 @@ def _validate_public_task_file_access(
     a guest credential -- the guest token in the Authorization header, or a
     file-bound ticket minted from it -- which must resolve to the same task.
 
-    A non-guest file requested with no credential at all is still served, for
-    now: the file ID is the only capability. Those requests are logged under a
-    stable key so the remaining anonymous traffic can be measured.
+    Every other file needs a guest credential, and only two kinds of file
+    accept one: a guest task's files, and a guest's task-less draft uploads
+    (``upload_source == TASKLESS_SHARE_UPLOAD_SOURCE``), which must belong to
+    the owner the credential's share or widget deployment runs as. Anything
+    else -- including a request with no credential -- is refused with the same
+    403 as a guest file without a credential.
 
-    Returns the guest claims that were validated for a guest-bound file (so a
-    ticket can be minted from them), or ``None`` when no guest credential was
-    consulted.
+    Returns the guest claims that were validated (so a ticket can be minted
+    from them), or ``None`` when a signed-in credential was accepted.
     """
     if (
         file_record.detached_reason is not None
@@ -1007,17 +1008,21 @@ def _validate_public_task_file_access(
         return None
 
     guest_claims = _guest_claims_for_public_file(db, file_record, credential)
+    if guest_claims is not None:
+        return guest_claims
+
     if (
-        guest_claims is None
-        and credential.token is None
-        and credential.ticket_claims is None
+        file_record.task_id is None
+        and file_record.upload_source == TASKLESS_SHARE_UPLOAD_SOURCE
     ):
-        logger.warning(
-            "public_file_anonymous_access route=%s file_id=%s",
-            route,
-            file_record.file_id,
-        )
-    return guest_claims
+        from .public_chat_access import resolve_taskless_draft_guest
+
+        owner_id, claims = resolve_taskless_draft_guest(credential, db)
+        if owner_id != _file_user_id_value(file_record):
+            raise HTTPException(status_code=403, detail="Access denied")
+        return claims
+
+    raise HTTPException(status_code=403, detail="Public file access token required")
 
 
 def _guest_claims_for_public_file(
@@ -1025,7 +1030,7 @@ def _guest_claims_for_public_file(
     file_record: UploadedFile,
     credential: PublicFileCredential,
 ) -> dict[str, Any] | None:
-    """Validate the guest credential for a guest-bound file, else ``None``."""
+    """Validate the guest credential for a guest task's file, else ``None``."""
     if not file_record.task_id:
         return None
 
@@ -2366,10 +2371,7 @@ async def issue_public_file_ticket(
     on every use. The long-lived guest token never appears in a URL. Its
     lifetime is ``XAGENT_FILE_STREAM_TICKET_TTL_SECONDS``.
     """
-    from .public_chat_access import (
-        create_public_file_ticket,
-        decode_public_guest_token,
-    )
+    from .public_chat_access import create_public_file_ticket
 
     if credentials is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -2384,12 +2386,9 @@ async def issue_public_file_ticket(
         db,
         file_record,
         PublicFileCredential(token=credentials.credentials),
-        route="public_ticket_mint",
     )
     if guest_claims is None:
-        # Not a guest-bound file: the file id alone already opens it, but the
-        # mint still requires a genuine guest token rather than none at all.
-        guest_claims = decode_public_guest_token(credentials.credentials)
+        raise HTTPException(status_code=403, detail="Access denied")
     ttl_seconds = get_file_stream_ticket_ttl_seconds()
     ticket = create_public_file_ticket(
         guest_claims, file_id=file_id, ttl_seconds=ttl_seconds
@@ -2418,10 +2417,9 @@ async def public_download_file(
 
     A login Bearer token or a signed-in file stream ticket
     (``GET /stream-tickets/{file_id}``) must belong to the file's owner or an
-    administrator. For now, an ordinary file requested with no credential at
-    all is still served by ``file_id`` alone (logged), matching the
-    ``public/preview`` contract. Files of share/widget guest
-    tasks otherwise need a guest credential: the guest token in the
+    administrator. Without one, only a guest credential opens a file, and only
+    a share/widget guest task's file or that deployment owner's guest draft
+    upload: the guest token in the
     ``Authorization`` header, or -- for plain browser navigations, which
     cannot send that header -- a short-lived ``?ticket=`` minted by
     ``POST /public/tickets/{file_id}``. The public frontend adds that ticket
@@ -2441,9 +2439,7 @@ async def public_download_file(
         )
 
     if file_record:
-        _validate_public_task_file_access(
-            db, file_record, credential, route="public_download"
-        )
+        _validate_public_task_file_access(db, file_record, credential)
         file_ref = ManagedFileRef(file_record)
         owner_user_id = _file_user_id_value(file_record)
         file_name = str(file_record.filename)
@@ -2488,6 +2484,7 @@ async def public_download_file(
         path=str(target_path),
         filename=file_name,
         media_type=guess_media_type(file_name),
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -2510,9 +2507,7 @@ async def public_preview_file(
         )
 
     if file_record:
-        _validate_public_task_file_access(
-            db, file_record, credential, route="public_preview"
-        )
+        _validate_public_task_file_access(db, file_record, credential)
         file_ref = ManagedFileRef(file_record)
         base_path = file_ref.local_path
         owner_user_id = _file_user_id_value(file_record)
@@ -2567,9 +2562,7 @@ async def public_preview_file(
             relative_path=relative_path,
         )
         if asset_record is not None:
-            _validate_public_task_file_access(
-                db, asset_record, credential, route="public_preview_asset"
-            )
+            _validate_public_task_file_access(db, asset_record, credential)
             asset_ref = ManagedFileRef(asset_record)
             try:
                 target_path = await async_managed_copy(asset_ref, restore_local=True)

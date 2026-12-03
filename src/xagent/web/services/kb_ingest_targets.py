@@ -214,7 +214,7 @@ def hold_kb_ingest_generation(
     The barrier is a row lock where the database has one and SQLite's write
     lock where it does not (``_hold_admission_barrier``). Without one the block
     yields False rather than the unread answer: a caller that could not fence
-    admissions off must act as if the target were someone else's.
+    admissions off must not act on an answer it would need the fence for.
 
     The transaction ends on the way out, so the caller enters with a clean one
     and must not leave pending ORM changes in the block.

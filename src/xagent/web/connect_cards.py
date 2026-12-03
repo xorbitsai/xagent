@@ -150,6 +150,26 @@ CONNECT_CARDS: dict[str, dict[str, Any]] = {
         },
         "logo": {"mark": "C", "bg": "#2D9CDB", "fg": "#fff"},
     },
+    "chargebee": {
+        "aliases": ["charge bee"],
+        "what": "customers, subscriptions, invoices and transactions",
+        "key_label": "your Chargebee site name and a read-only API key",
+        "how": [
+            "Log in to Chargebee and open the site you want to connect. Test and live sites have different keys.",
+            "Go to Settings > Configure Chargebee > API Keys and Events and click Add API Key.",
+            "Choose Read-Only Key, keep All selected, give the key a name and click Create Key, then copy it.",
+            "Enter your site name: the part of your Chargebee address before .chargebee.com (for example acme-test).",
+        ],
+        "fields": {
+            "CHARGEBEE_SITE": {
+                "label": "Chargebee site name",
+                "placeholder": "yourcompany",
+                "secret": False,
+            },
+            "CHARGEBEE_API_KEY": {"label": "Read-only API key"},
+        },
+        "logo": {"mark": "C", "bg": "#FF7846", "fg": "#fff"},
+    },
     "freshdesk": {
         "aliases": ["fresh desk"],
         "what": "tickets, conversations, contacts and agents",

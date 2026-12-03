@@ -1169,13 +1169,24 @@ def _rollback_failed_staged_document_ingestion_if_current(
     *,
     api_result: KBApiOperationResult[Any],
 ) -> KBApiOperationResult[Any] | Literal[False]:
-    # The verdict a row is a placeholder and the deletion it licenses are one
-    # step with admission, the way the wait's withdrawal is: the document id is
-    # shared with every upload of this path, so an admission landing between
-    # them hands the newer upload's row -- and the chunks and status it will
-    # publish under it -- to this run's deletion. ``_cleanup_staged_document_input``
-    # stays inside too, so a run that cannot fence admissions off deletes
-    # nothing at all.
+    from ..api.kb import _ingested_document_identity
+
+    created, doc_id = _ingested_document_identity(result)
+    if created or not doc_id:
+        # Only the row this run registered is this run's to delete.
+        if not _is_staged_document_generation_latest(db, payload):
+            _cleanup_staged_document_input(payload)
+            return False
+        return _rollback_failed_staged_document_ingestion(
+            db, payload, result, api_result=api_result
+        )
+    # A row this run found may be one a newer upload of the path holds now: the
+    # deterministic id is shared with every upload of it. The verdict that the
+    # row is a placeholder a superseded upload left and the deletion it licenses
+    # are then one step with admission, as in the wait's withdrawal -- an
+    # admission landing between the two would hand the newer upload's document
+    # row, and its status, to the deletion. A run that cannot fence admissions
+    # off deletes nothing.
     with _staged_document_generation_lock(db, payload) as current:
         if not current:
             _cleanup_staged_document_input(payload)
@@ -1185,8 +1196,6 @@ def _rollback_failed_staged_document_ingestion_if_current(
             payload,
             result,
             api_result=api_result,
-            # A pipeline result observed the document itself, so it can tell a
-            # row a superseded upload left from the one a publish left.
             delete_found_document=_staged_document_found_is_a_placeholder(
                 db, payload, result
             ),

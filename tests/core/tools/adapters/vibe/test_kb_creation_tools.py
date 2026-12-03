@@ -24,6 +24,7 @@ from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionResult,
     IngestionStepResult,
     WebIngestionResult,
+    deepdoc_remote_unavailable_message,
 )
 from xagent.core.tools.core.RAG_tools.kb import KBCoordinator
 from xagent.core.tools.core.RAG_tools.kb.operation_compatibility import (
@@ -1219,8 +1220,13 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
     service.cleanup_failed_collection.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "outage", [False, True], ids=["parse-failure", "recognition-outage"]
+)
 @pytest.mark.asyncio
-async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_path):
+async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
+    tmp_path, outage: bool
+):
     """A failed parse still registers the document, so ``produced_documents`` is 1.
 
     Keying success on that alone reported "Successfully created knowledge base"
@@ -1228,7 +1234,8 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     gets when the remote service is unavailable. The document is in the
     collection and the agent path does not roll it back, so the collection is
     published while the reply says the import failed and calls the leftover
-    document out.
+    document out. When the run names an unavailable recognition service, the
+    reply appends that reason alone, never the parser's own text.
     """
     source_file = tmp_path / "report.pdf"
     source_file.write_bytes(b"%PDF-1.4 not really a pdf")
@@ -1248,21 +1255,35 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
     def fake_get_db():
         yield from _fake_db_generator(db)
 
-    parse_failed = IngestionResult(
+    failed = dict(
         status="partial",
         doc_id="doc-1",
-        parse_hash=None,
-        chunk_count=0,
-        embedding_count=0,
-        vector_count=0,
         completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
         failed_step="parse_document",
-        # The failing step's own text can carry the source path, which is why
-        # the tool must not interpolate it into what the model reads.
-        message="Document parsing failed with deepdoc: /srv/uploads/report.pdf",
         warnings=[],
         file_id="file-1",
     )
+    if outage:
+        parse_failed = IngestionResult(
+            **failed,
+            message=deepdoc_remote_unavailable_message(
+                "the document recognition service is busy"
+            ),
+            error_code="deepdoc_remote_unavailable",
+            retryable=True,
+            retry_after_seconds=30.0,
+        )
+    else:
+        parse_failed = IngestionResult(
+            **failed,
+            parse_hash=None,
+            chunk_count=0,
+            embedding_count=0,
+            vector_count=0,
+            # The failing step's own text can carry the source path, which is
+            # why the tool must not interpolate it into what the model reads.
+            message="Document parsing failed with deepdoc: /srv/uploads/report.pdf",
+        )
     assert parse_failed.produced_documents == 1
 
     service = MagicMock()
@@ -1291,14 +1312,26 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(tmp_
 
     assert result["success"] is False
     assert result["files_ingested"] == 0
-    assert "report.pdf (failed at step parse_document)" in result["message"]
-    assert "/srv/uploads" not in result["message"]
-    # A published collection is visible to its owner; the reply must not read
-    # as a success, and must say what to do about the document it now holds.
-    assert "Successfully created" not in result["message"]
-    assert "agent_parse_failed_kb" in result["message"]
-    assert "a document with no content" in result["message"]
-    assert "delete those documents" in result["message"]
+    if outage:
+        assert result["message"] == (
+            "Failed to ingest any files. Errors: Failed to ingest report.pdf "
+            "(failed at step parse_document): "
+            "the document recognition service is busy. "
+            "The knowledge base 'agent_parse_failed_kb' keeps a document with "
+            "no content for report.pdf; delete those documents, or fix the "
+            "files and import them again."
+        )
+        assert str(tmp_path) not in result["message"]
+    else:
+        assert "report.pdf (failed at step parse_document)" in result["message"]
+        assert "/srv/uploads" not in result["message"]
+        # A published collection is visible to its owner; the reply must not
+        # read as a success, and must say what to do about the document it now
+        # holds.
+        assert "Successfully created" not in result["message"]
+        assert "agent_parse_failed_kb" in result["message"]
+        assert "a document with no content" in result["message"]
+        assert "delete those documents" in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 
@@ -1369,90 +1402,6 @@ async def test_create_kb_from_file_publish_failure_reports_what_landed(tmp_path)
     assert "Ingested 0 of 1 file(s) into 'agent_unpublished_kb'" in result["message"]
     assert "Do not re-import" in result["message"]
     assert "Successfully created" not in result["message"]
-    service.cleanup_failed_collection.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_create_kb_from_file_names_the_outage_that_stopped_the_parse(tmp_path):
-    """An unavailable service is the one reason the model can act on.
-
-    It is appended as the reason alone -- the parser's own text, which embeds the
-    source path, still never reaches the model. The registered document stays in
-    the collection, so it is published while the reply reports the failure.
-    """
-    from xagent.core.tools.core.RAG_tools.core.schemas import (
-        deepdoc_remote_unavailable_message,
-    )
-
-    reason = "the document recognition service is busy"
-    source_file = tmp_path / "report.pdf"
-    source_file.write_bytes(b"%PDF-1.4 not really a pdf")
-    file_record = SimpleNamespace(
-        user_id=7,
-        filename="report.pdf",
-        storage_path=str(source_file),
-        file_id="file-1",
-    )
-
-    query = MagicMock()
-    query.filter.return_value = query
-    query.all.return_value = [file_record]
-    db = MagicMock()
-    db.query.return_value = query
-
-    def fake_get_db():
-        yield from _fake_db_generator(db)
-
-    recognition_unavailable = IngestionResult(
-        status="partial",
-        doc_id="doc-1",
-        completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
-        failed_step="parse_document",
-        message=deepdoc_remote_unavailable_message(reason),
-        error_code="deepdoc_remote_unavailable",
-        retryable=True,
-        retry_after_seconds=30.0,
-        warnings=[],
-        file_id="file-1",
-    )
-
-    service = MagicMock()
-    service.prepare_collection = AsyncMock(return_value="agent_outage_kb")
-    service.collection_exists = AsyncMock(return_value=False)
-    service.cleanup_failed_collection = AsyncMock()
-    service.publish_collection = AsyncMock()
-
-    with (
-        patch("xagent.web.models.database.get_db", side_effect=fake_get_db),
-        patch(
-            "xagent.core.tools.adapters.vibe.agent_kb_service.AgentKnowledgeBaseService",
-            return_value=service,
-        ),
-        patch(
-            "xagent.core.tools.core.RAG_tools.pipelines.document_ingestion.run_document_ingestion",
-            new=Mock(return_value=recognition_unavailable),
-        ),
-    ):
-        tool = CreateKnowledgeBaseFromFileTool(
-            user_id=71, is_admin=False, embedding_model_id=None
-        )
-        result = await tool.run_json_async(
-            {"file_ids": ["file-1"], "collection_name": "agent_outage_kb"}
-        )
-
-    assert result["success"] is False
-    assert result["files_ingested"] == 0
-    assert result["message"] == (
-        "Failed to ingest any files. Errors: Failed to ingest report.pdf "
-        f"(failed at step parse_document): {reason}. "
-        "The knowledge base 'agent_outage_kb' keeps a document with no content "
-        "for report.pdf; delete those documents, or fix the files and "
-        "import them again."
-    )
-    assert str(tmp_path) not in result["message"]
-    # The document is in the collection, so it is published even though the
-    # import failed; cleaning up would delete it.
-    service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 
 

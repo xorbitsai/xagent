@@ -5657,6 +5657,28 @@ def test_activation_timeouts_reject_invalid_values(
         config.validate_activation_timeouts()
 
 
+def test_host_trigger_run_timeout_default_override_and_invalid(monkeypatch):
+    env = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
+    monkeypatch.delenv(env, raising=False)
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "  ")
+    assert config.get_host_trigger_run_timeout_seconds() == 1800.0
+    monkeypatch.setenv(env, "90")
+    assert config.get_host_trigger_run_timeout_seconds() == 90.0
+    for bad in ("0", "-1", "nan", "garbage"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError, match=env):
+            config.get_host_trigger_run_timeout_seconds()
+
+
+def test_validate_activation_timeouts_covers_the_host_trigger_run_timeout(
+    monkeypatch,
+):
+    monkeypatch.setenv("XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS", "30m")
+    with pytest.raises(ValueError, match="XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"):
+        config.validate_activation_timeouts()
+
+
 def test_validate_activation_timeouts_accepts_defaults(monkeypatch):
     for env, _, _ in _ACTIVATION_TIMEOUTS:
         monkeypatch.delenv(env, raising=False)

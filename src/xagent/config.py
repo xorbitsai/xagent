@@ -297,6 +297,7 @@ TRIGGER_DISPATCHER_BATCH_SIZE = "XAGENT_TRIGGER_DISPATCHER_BATCH_SIZE"
 TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS = (
     "XAGENT_TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS"
 )
+HOST_TRIGGER_RUN_TIMEOUT_SECONDS = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
 TRIGGER_CALLBACK_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_RATE_LIMIT"
 TRIGGER_CALLBACK_IP_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_IP_RATE_LIMIT"
 TRIGGER_CRUD_RATE_LIMIT = "XAGENT_TRIGGER_CRUD_RATE_LIMIT"
@@ -1624,6 +1625,15 @@ def get_standby_step_timeout_seconds() -> float:
     return _positive_seconds_env(STANDBY_STEP_TIMEOUT_SECONDS, 60.0)
 
 
+def get_host_trigger_run_timeout_seconds() -> float:
+    """Deadline for one host-executed trigger run (``XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS``).
+
+    Default 1800 s, matching the host's scheduled-run deadline. On expiry the
+    executor is cancelled and the run is recorded FAILED with a timeout reason.
+    """
+    return _positive_seconds_env(HOST_TRIGGER_RUN_TIMEOUT_SECONDS, 1800.0)
+
+
 def get_sandbox_startup_cleanup_timeout_seconds() -> float:
     """Budget after which the startup quiesce issues no further stops.
 
@@ -1639,14 +1649,16 @@ def get_task_event_bridge_start_timeout_seconds() -> float:
 
 
 def validate_activation_timeouts() -> None:
-    """Fail at boot on a malformed activation timeout.
+    """Fail at boot on a malformed activation or host-run timeout.
 
-    The three getters are strict and otherwise read only at activation time, by
-    which point the host may already have retired the serving generation.
+    The getters are strict and otherwise read only later (activation time, by
+    which point the host may already have retired the serving generation; or
+    when a host trigger run starts, where a typo would fail every run).
     """
     get_standby_step_timeout_seconds()
     get_sandbox_startup_cleanup_timeout_seconds()
     get_task_event_bridge_start_timeout_seconds()
+    get_host_trigger_run_timeout_seconds()
 
 
 def get_standby_enabled() -> bool:

@@ -568,6 +568,8 @@ class TestCacheExpiry:
         assert (
             document_cache._fresh_entry_locked(
                 entry,
+                workspace.input_dir / "report.pdf",
+                "a" * 64,
                 now=100.0 + 7 * DAY_SECONDS,
                 complete_ttl=7 * DAY_SECONDS,
                 partial_ttl=600,
@@ -588,6 +590,8 @@ class TestCacheExpiry:
         assert (
             document_cache._fresh_entry(
                 entry,
+                workspace.input_dir / "report.pdf",
+                "a" * 64,
                 now=100.0 + 7 * DAY_SECONDS,
                 complete_ttl=7 * DAY_SECONDS,
                 partial_ttl=600,
@@ -1130,6 +1134,7 @@ class TestDamagedEntries:
                 '{"version": 1, "created_at": 1.0, "text"', id="truncated-json"
             ),
             pytest.param("not a cache entry", id="not-json"),
+            pytest.param("[" * 100000 + "]" * 100000, id="nested-too-deep"),
             pytest.param(b'{"version": 1, "text": "\xff\xfe"}', id="not-utf8"),
             pytest.param("null", id="null"),
             pytest.param("[]", id="list"),
@@ -1213,6 +1218,32 @@ class TestDamagedEntries:
         rewritten = json.loads(entry.read_text(encoding="utf-8"))
         assert rewritten["text"] == "reparsed text"
         assert rewritten["created_at"] > time.time() - 60
+
+    def test_a_damaged_entry_is_reported_once_by_name_and_type(
+        self, tmp_path, cache_root, monkeypatch, caplog
+    ):
+        ops = make_read_ops(tmp_path)
+        (ops.workspace.input_dir / "first.pdf").write_bytes(b"%PDF-1.4 bytes")
+        entry = expected_entry(
+            ops.workspace, b"%PDF-1.4 bytes", READ_FILE_CACHE_VARIANT
+        )
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text('{"version": 1, "text": "unreadable', encoding="utf-8")
+        patch_extract(monkeypatch, lambda path: "parsed text")
+
+        with caplog.at_level(logging.WARNING):
+            assert ops.read_file("first.pdf") == "parsed text"
+
+        # The check that ran before the lock said nothing; the one under it
+        # reports the entry's name and the error's type, and nothing it held.
+        reported = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == document_cache.__name__
+        ]
+        assert reported == [
+            f"Ignoring unusable document cache entry {entry.name} (JSONDecodeError)"
+        ]
 
     @pytest.mark.parametrize(
         "raw_entry",
@@ -1311,6 +1342,83 @@ class TestDamagedEntries:
     )
     def test_only_timestamps_that_can_be_subtracted_are_usable(self, value, usable):
         assert document_cache._is_timestamp(value) is usable
+
+
+class TestUnforeseenFailures:
+    """A failure the cache did not name is a miss going in, and dropped coming out."""
+
+    def test_a_read_that_raises_another_error_is_a_miss(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        write_payload(entry, entry_payload(text="stale text", created_at=time.time()))
+        monkeypatch.setattr(
+            document_cache, "_entry_from_payload", raising(RuntimeError("decoder bug"))
+        )
+        extract = CountingExtract("parsed text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "parsed text"
+        )
+
+        assert_snapshot_calls(extract.calls, path)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "parsed text"
+
+    def test_a_write_that_raises_another_error_is_dropped(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        monkeypatch.setattr(
+            document_cache.json, "dump", raising(TypeError("no encoder"))
+        )
+        extract = CountingExtract("text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "text"
+        )
+
+        # Nothing was stored and the temporary file the write opened is gone.
+        assert list(cache_dir_for_workspace(workspace).iterdir()) == []
+        assert len(extract.calls) == 1
+
+    def test_a_prune_that_raises_does_not_lose_the_read(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        monkeypatch.setattr(
+            document_cache, "_prune_expired", raising(RuntimeError("scan bug"))
+        )
+        extract = CountingExtract("text")
+
+        assert (
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+            == "text"
+        )
+
+        assert list(cache_dir_for_workspace(workspace).iterdir()) == []
+        assert len(extract.calls) == 1
+
+    def test_an_interrupt_is_not_a_miss(self, tmp_path, cache_root, monkeypatch):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        write_payload(entry, entry_payload(text="stale text", created_at=time.time()))
+        monkeypatch.setattr(
+            document_cache, "_entry_from_payload", raising(KeyboardInterrupt())
+        )
+        extract = CountingExtract("parsed text")
+
+        with pytest.raises(KeyboardInterrupt):
+            cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+
+        assert extract.calls == []
+        assert entry.exists()
 
 
 class TestSnapshot:

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from ...db.sqlite import begin_sqlite_write_transaction
+from ..models.database import release_db_connection_if_clean
 from ..models.kb_ingest_target import KBIngestTarget
 from .kb_reference_protection import guard_ingest_admission
+
+logger = logging.getLogger(__name__)
 
 
 def _target_query(
@@ -155,6 +160,39 @@ def is_latest_kb_ingest_generation(
     )
 
 
+def _hold_admission_barrier(db: Session) -> bool:
+    """Take the barrier an admission of this target has to wait for.
+
+    A database with row locks provides it in ``_generation_owns_target``'s
+    ``SELECT ... FOR UPDATE``. SQLite ignores that clause, and pysqlite opens a
+    transaction only before a write, so there a read takes no lock and an
+    admission on another connection is not held off by it at all: the barrier
+    is the database's single write lock, taken with ``BEGIN IMMEDIATE`` before
+    the ownership answer is read.
+
+    That statement has to be the session's first one, so the session is ended
+    first -- which needs one that may not have written anything uncommitted.
+    Returns whether the barrier is held; a session that cannot give one, or a
+    write lock another connection holds past the connection's busy timeout,
+    answers False and leaves the ownership answer unread.
+    """
+    if db.get_bind().dialect.name != "sqlite":
+        return True
+    try:
+        if not release_db_connection_if_clean(db):
+            return False
+        begin_sqlite_write_transaction(db)
+    except (RuntimeError, SQLAlchemyError):
+        logger.warning(
+            "Could not take the write lock that fences admissions off the KB "
+            "ingest target; not reading whether this run still owns it",
+            exc_info=True,
+        )
+        db.rollback()
+        return False
+    return True
+
+
 @contextmanager
 def hold_kb_ingest_generation(
     db: Session,
@@ -164,7 +202,7 @@ def hold_kb_ingest_generation(
     target_path: str,
     generation_id: str | None,
 ) -> Iterator[bool]:
-    """Answer whether this generation owns the target, holding its row lock.
+    """Answer whether this generation owns the target, holding admission off.
 
     ``is_latest_kb_ingest_generation`` is enough for a caller that only reads
     the answer. A caller that *acts* on it -- removing what the generation
@@ -173,9 +211,17 @@ def hold_kb_ingest_generation(
     newer upload now holds. Keeping the lock until the block exits makes the
     check and that write one step with respect to admission.
 
+    The barrier is a row lock where the database has one and SQLite's write
+    lock where it does not (``_hold_admission_barrier``). Without one the block
+    yields False rather than the unread answer: a caller that could not fence
+    admissions off must act as if the target were someone else's.
+
     The transaction ends on the way out, so the caller enters with a clean one
     and must not leave pending ORM changes in the block.
     """
+    if not _hold_admission_barrier(db):
+        yield False
+        return
     owned = _generation_owns_target(
         db,
         user_id=user_id,

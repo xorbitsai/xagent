@@ -190,6 +190,9 @@ def _staged_document_generation_lock(
     while it deletes: the deterministic document id is shared with every upload
     of this path, so an admission that lands in between takes the same row and
     hands this run's deletion to the newer upload's data.
+    ``hold_kb_ingest_generation`` holds admissions off for the whole block --
+    the target's row lock where the database has one, SQLite's write lock where
+    it does not -- and answers False when it cannot.
     """
     if not _has_generation_gate(payload):
         yield True
@@ -207,33 +210,39 @@ def _staged_document_generation_lock(
 def _withdraw_staged_document_for_deferral(
     db: Session, payload: dict[str, Any], result: IngestionResult
 ) -> bool:
-    """Undo the document this run registered, before the job waits.
+    """Undo what this run stored, before the job waits.
 
-    The row must not outlive the run that made it: the next upload of the same
+    The row a run registered must not outlive it: the next upload of the same
     path gets the same deterministic document id back and would inherit this
     job's empty row instead of registering its own, and a wait that ends in the
     collection-migration give-up deletes only the staged file, which would
     leave a failed document whose source was never published. Only a document
-    this run created is withdrawn -- the rule the terminal rollback follows --
+    this run created is deleted -- the rule the terminal rollback follows --
     while the staged file, the target reservation and the wait count belong to
     the next run and stay.
 
-    The row is not this run's private row, though: every upload of this path
-    stores its document under the same id. A newer upload admitted while this
-    run parsed owns whatever is stored there now, so the withdrawal asks what
-    the terminal rollback asks -- whether this run's generation still owns the
-    target -- and holds the target's row lock until the deletion is done, so no
-    admission can land between that answer and the deletion.
+    A re-import found its document instead of registering one, so nothing is
+    deleted then; the failure status this run wrote for it goes instead. The
+    listing reads a document's status from that row before it looks at the
+    chunks, so a wait that kept it would report a working document as failed
+    for as long as the job waits -- and for good when the collection-migration
+    give-up ends the job after the staged file alone was removed. The terminal
+    rollback clears that status the same way.
+
+    Ownership comes first, for both: the row is not this run's private row, as
+    every upload of the path stores its document under the same id. A newer
+    upload admitted while this run parsed owns whatever is stored there now, so
+    the withdrawal asks what the terminal rollback asks -- whether this run's
+    generation still owns the target -- and holds the target's row lock, and on
+    SQLite the database's write lock, until the deletion and the status clear
+    are done, so no admission can land between that answer and them.
 
     Returns whether the job may wait: False when a newer upload owns the target
-    (this run is superseded and must remove nothing) or when the row could not
-    be withdrawn.
+    (this run is superseded and must remove nothing) or when the ownership
+    answer could not be fenced or acted on.
     """
-    from ..api.kb import _ingested_document_identity, _rollback_ingested_document
+    from ..api.kb import _rollback_ingested_document
 
-    register_created, _doc_id = _ingested_document_identity(result)
-    if not register_created:
-        return True
     try:
         with _staged_document_generation_lock(db, payload) as current:
             if not current:
@@ -569,11 +578,13 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
             # Ahead of the rollback: recognition being down says nothing about
             # this document, so the upload keeps its staged file and its target
-            # reservation while the job waits to try again. The document row
-            # does not wait, so a newer upload of the same path cannot inherit
-            # it; the run that finally fails rolls back its own row. A run that
-            # lost the target while it parsed withdrew nothing -- that is the
-            # newer upload's row now -- and a newer upload taking the target
+            # reservation while the job waits to try again. What the run stored
+            # does not wait: a row it registered would be inherited by a newer
+            # upload of the same path, and the failure status it recorded for a
+            # document a re-import found would hide that document's indexed
+            # content. The run that finally fails rolls back its own row. A run
+            # that lost the target while it parsed withdraws nothing -- that is
+            # the newer upload's now -- and a newer upload taking the target
             # over while this run waits is handled by the generation check.
             attempt = _deepdoc_remote_wait_number(job, result)
             if attempt is None:

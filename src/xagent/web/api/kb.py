@@ -1222,15 +1222,16 @@ def _with_user_actionable_ingestion_message(
 def _failed_ingest_response(result: IngestionResult) -> JSONResponse:
     """Report a failed synchronous ingest.
 
-    A 503 marks the failure the client can act on by simply trying again: the
-    document was not rejected, recognition was unavailable. The body keeps its
-    shape so the frontend reads the same ``message`` as for any other failure.
+    A failed recognition answers 503, whether or not recognition may come back,
+    and every other failure answers 500. Only a failure worth retrying carries
+    ``Retry-After``: the wait the service named, or
+    ``XAGENT_KB_DEEPDOC_RETRY_DELAY_SECONDS`` when it named none. The body keeps
+    its shape either way, so the frontend reads the same ``message`` as for any
+    other failure.
     """
+    content = {**result.model_dump(), "status": "error"}
     if result.error_code != DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
-        return JSONResponse(
-            status_code=500,
-            content={**result.model_dump(), "status": "error"},
-        )
+        return JSONResponse(status_code=500, content=content)
     headers = None
     if result.retryable:
         wait = result.retry_after_seconds
@@ -1241,11 +1242,7 @@ def _failed_ingest_response(result: IngestionResult) -> JSONResponse:
                 else get_kb_deepdoc_retry_delay_seconds()
             )
         }
-    return JSONResponse(
-        status_code=503,
-        headers=headers,
-        content={**result.model_dump(), "status": "error"},
-    )
+    return JSONResponse(status_code=503, headers=headers, content=content)
 
 
 async def _cleanup_failed_new_collection_metadata(

@@ -6,8 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 
+const authState = vi.hoisted(() => ({ sessionId: "session-a" as string | null }))
+
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
+}))
+
+vi.mock("@/lib/auth-cache", async (importActual) => ({
+  ...(await importActual<typeof import("@/lib/auth-cache")>()),
+  readAuthSessionSnapshot: () => ({ sessionId: authState.sessionId }),
 }))
 
 import {
@@ -592,6 +599,37 @@ describe("FileAccessProvider", () => {
       } finally {
         vi.useRealTimers()
       }
+    })
+
+    it("caps reuse of a ticket at two minutes however far its exp is", async () => {
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date("2030-01-01T00:00:00Z"))
+        apiRequestMock.mockResolvedValue(mintResponse("cap-a", jwt(Date.now() / 1000 + 3600)))
+        const url = "/api/files/public/preview/cap-a"
+        await authorize(url)
+        vi.setSystemTime(Date.now() + 80_000)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(1)
+        vi.setSystemTime(Date.now() + 20_000)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("mints again after the signed-in session changes", async () => {
+      apiRequestMock.mockResolvedValue(mintResponse("swap-a", jwt(Date.now() / 1000 + 600)))
+      const url = "/api/files/public/preview/swap-a"
+      authState.sessionId = "session-a"
+      await authorize(url)
+      await authorize(url)
+      expect(apiRequestMock).toHaveBeenCalledTimes(1)
+      authState.sessionId = "session-b"
+      await authorize(url)
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      authState.sessionId = "session-a"
     })
 
     it("does not reuse a ticket whose lifetime cannot be read", async () => {

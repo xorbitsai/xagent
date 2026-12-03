@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useMemo } from "react"
 
 import { apiRequest } from "@/lib/api-wrapper"
+import { readAuthSessionSnapshot } from "@/lib/auth-cache"
 import { getApiUrl } from "@/lib/utils"
 
 export type FileAccessRequest = (
@@ -73,6 +74,10 @@ const TICKET_SHAPE = /^[A-Za-z0-9._~-]{1,8192}$/
 // with a short XAGENT_FILE_STREAM_TICKET_TTL_SECONDS still caches a ticket
 // for a while instead of treating every fresh one as already stale.
 const TICKET_REFRESH_MARGIN_MS = 30_000
+// Upper bound on reusing a signed-in stream ticket. Its lifetime is derived
+// from the JWT `exp` (no `iat`), so a client clock running behind the server
+// would otherwise keep reusing an already-expired ticket; this caps the damage.
+const STREAM_TICKET_MAX_REUSE_MS = 120_000
 
 const resolveAgainstPage = (url: string): URL =>
   new URL(url, typeof window === "undefined" ? "http://localhost" : window.location.origin)
@@ -265,10 +270,19 @@ const readStreamTicket = async (fileId: string, signal: AbortSignal): Promise<Ti
   }
   // No lifetime in the response: without a readable JWT `exp` the ticket is
   // used once and not reused.
-  return ticketEntry(ticket, jwtLifetimeMs(ticket) ?? 0)
+  return ticketEntry(ticket, Math.min(jwtLifetimeMs(ticket) ?? 0, STREAM_TICKET_MAX_REUSE_MS))
 }
 
-const mintStreamTicket = createTicketCache(readStreamTicket)
+// Tickets belong to the signed-in session that minted them: a different login
+// in the same page gets a fresh cache, and the previous one is dropped.
+let streamTicketCache: { sessionId: string | null; mint: (fileId: string) => Promise<string> } | null = null
+const mintStreamTicket = (fileId: string): Promise<string> => {
+  const sessionId = readAuthSessionSnapshot().sessionId
+  if (!streamTicketCache || streamTicketCache.sessionId !== sessionId) {
+    streamTicketCache = { sessionId, mint: createTicketCache(readStreamTicket) }
+  }
+  return streamTicketCache.mint(fileId)
+}
 
 // Exported so tests unrelated to streaming-ticket mechanics can spread this
 // and override just `getStreamingUrl` (e.g. to undefined), rather than

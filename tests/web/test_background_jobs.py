@@ -3634,14 +3634,30 @@ def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_docum
         db.close()
 
 
-def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypatch):
-    """A failed re-import clears its status; the document it found stays."""
+@pytest.mark.parametrize(
+    "barrier_taken", [True, False], ids=["barrier-taken", "no-barrier"]
+)
+def test_kb_document_job_keeps_a_document_the_re_import_found(
+    tmp_path, monkeypatch, barrier_taken: bool
+):
+    """A failed re-import clears its status; the document it found stays.
+
+    A re-import that cannot fence admissions off gets no verdict on a row it
+    found either, so it reports its own failure and removes nothing: the
+    document an earlier publish left keeps its content, its chunks and the
+    success the file list reads for them.
+    """
+    from sqlalchemy.exc import OperationalError
+
     from xagent.web.api.kb import list_documents
     from xagent.web.jobs.exceptions import (
         BackgroundJobDeferred,
         BackgroundJobHandlerError,
     )
     from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.services.kb_file_service import (
+        aggregate_uploaded_file_statuses,
+    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
@@ -3668,8 +3684,22 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypa
         assert seed_result["chunk_count"] > 0
 
         _fail_recognition_on(
-            monkeypatch, [(True, RECOGNITION_REASON), (True, RECOGNITION_REASON)]
+            monkeypatch,
+            [(True, RECOGNITION_REASON)] * 2
+            if barrier_taken
+            else [(False, TOO_MANY_PAGES_REASON)],
         )
+        if not barrier_taken:
+
+            def another_writer_holds_the_lock(*_args, **_kwargs):
+                raise OperationalError(
+                    "BEGIN IMMEDIATE", {}, Exception("database is locked")
+                )
+
+            monkeypatch.setattr(
+                "xagent.web.services.kb_ingest_targets.begin_sqlite_write_transaction",
+                another_writer_holds_the_lock,
+            )
         _, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
@@ -3681,23 +3711,29 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypa
             contents=b"re-imported content",
             collection_existed_before=True,
             document_existed_before=True,
+            generation_id=(
+                "36363636-3636-4636-8636-363636363636" if not barrier_taken else None
+            ),
+            admit=not barrier_taken,
         )
-        with pytest.raises(BackgroundJobDeferred):
-            handle_kb_ingest_document(db, job)
-        # This run found the document instead of registering it, so the wait
-        # leaves it alone: it is the original, with its content.
-        waiting = list_documents(
-            collection="reimport_kb", user_id=int(user.id), is_admin=False
-        )
-        assert [document.doc_id for document in waiting.documents] == [
-            seed_result["doc_id"]
-        ]
-        assert waiting.documents[0].chunk_count == seed_result["chunk_count"]
+        if barrier_taken:
+            with pytest.raises(BackgroundJobDeferred):
+                handle_kb_ingest_document(db, job)
+            # This run found the document instead of registering it, so the wait
+            # leaves it alone: it is the original, with its content.
+            waiting = list_documents(
+                collection="reimport_kb", user_id=int(user.id), is_admin=False
+            )
+            assert [document.doc_id for document in waiting.documents] == [
+                seed_result["doc_id"]
+            ]
+            assert waiting.documents[0].chunk_count == seed_result["chunk_count"]
         with pytest.raises(BackgroundJobHandlerError):
             handle_kb_ingest_document(db, job)
 
         # The document this re-import found is the original one, with its
-        # content: a failed upload must not take it away.
+        # content: a failed upload must not take it away, and the file list
+        # keeps reading the success the publish recorded for it.
         listed = list_documents(
             collection="reimport_kb", user_id=int(user.id), is_admin=False
         )
@@ -3705,6 +3741,12 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(tmp_path, monkeypa
             seed_result["doc_id"]
         ]
         assert listed.documents[0].chunk_count == seed_result["chunk_count"]
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[reimported_file_id],
+            user_id=int(user.id),
+            is_admin=False,
+            use_cache=False,
+        ) == {reimported_file_id: "SUCCESS"}
         assert _collection_metadata("reimport_kb") is not None
         # Publishing never ran, so the file on disk is still the seeded one.
         assert target_file.read_text(encoding="utf-8") == "seeded content"

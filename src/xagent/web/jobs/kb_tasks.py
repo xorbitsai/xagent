@@ -1167,30 +1167,30 @@ def _rollback_failed_staged_document_ingestion_if_current(
     from ..api.kb import _ingested_document_identity
 
     created, doc_id = _ingested_document_identity(result)
-    if not created and doc_id:
-        # A row this run found may be one a newer upload of the path holds now:
-        # the deterministic id is shared with every upload of it. The verdict
-        # that the row is a placeholder a superseded upload left and the
-        # deletion it licenses are then one step with admission, as in the
-        # wait's withdrawal -- an admission landing between the two would hand
-        # the newer upload's document row, and its status, to the deletion.
-        with _staged_document_generation_lock(db, payload) as current:
-            if current:
-                return _rollback_failed_staged_document_ingestion(
-                    db,
-                    payload,
-                    result,
-                    api_result=api_result,
-                    delete_found_document=_staged_document_found_is_a_placeholder(
-                        db, payload, doc_id
-                    ),
-                )
-    elif _is_staged_document_generation_latest(db, payload):
-        # Only the row this run registered is this run's to delete.
+    # The deterministic id is shared with every upload of the path: the verdict
+    # that the row this run found is a placeholder and the deletion it licenses
+    # are one step with admission, as in the wait's withdrawal, and so is the
+    # row a run registered. An admission landing between either step would hand
+    # the newer upload's document row, and its status, to the deletion.
+    with _staged_document_generation_lock(db, payload) as current:
+        if current:
+            return _rollback_failed_staged_document_ingestion(
+                db,
+                payload,
+                result,
+                api_result=api_result,
+                delete_found_document=bool(
+                    not created
+                    and doc_id
+                    and _staged_document_found_is_a_placeholder(db, payload, doc_id)
+                ),
+            )
+    if _is_staged_document_generation_latest(db, payload):
+        # Still the owner: only the barrier was missing, so roll back as before
+        # and delete no row this run found.
         return _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=api_result
         )
-    # Nothing here is this run's to remove.
     _cleanup_staged_document_input(payload)
     return False
 

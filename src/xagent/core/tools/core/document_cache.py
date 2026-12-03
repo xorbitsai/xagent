@@ -60,7 +60,8 @@ one, never a half-written file, and a write that fails for any reason -- a
 read-only directory, a full disk, a replace that raises, a payload that cannot
 be serialized, a prune that fails -- is logged, dropped, and leaves the text
 this read produced as its answer. A temporary file from a write that was
-interrupted is removed when that directory is written next.
+interrupted is removed when that directory is written next; a name a finished
+write has already renamed away by then is skipped, just as a vanished entry is.
 
 A write prunes the scope directory by modification time rather than decoding
 every sibling entry, so the text of a sibling is never read. It still
@@ -682,7 +683,9 @@ def _prune_expired(cache_dir: Path, *, now: float, longest_ttl: int) -> None:
     A candidate is removed only under its own key's lock, taken without
     waiting and followed by a second age check, so a write cannot remove an
     entry another reader has just published for the same key. Temporary files
-    from a killed write are removed by their own, shorter age.
+    from a killed write are removed by their own, shorter age; a temporary file
+    whose write has finished in the meantime is gone from its listed name, so
+    it is skipped like a vanished entry.
     """
     for candidate in cache_dir.iterdir():
         if candidate.suffix != ".json":
@@ -701,19 +704,38 @@ def _prune_expired(cache_dir: Path, *, now: float, longest_ttl: int) -> None:
 def _older_than(path: Path, *, now: float, longest_ttl: int) -> bool:
     """Return whether ``path`` has been on disk longer than any entry may live.
 
-    A name that has gone between the listing and the check belongs to an entry
-    another reader (or writer) has just removed, so there is nothing to prune.
+    A name that has gone between the listing and the check has nothing left to
+    prune, so it is not older than anything.
+    """
+    age = _age_seconds(path, now=now)
+    return age is not None and age >= longest_ttl
+
+
+def _age_seconds(path: Path, *, now: float) -> float | None:
+    """Return how many seconds ``path`` has been on disk, or None if it is gone.
+
+    A name is listed and then looked at, and a neighbouring writer can finish
+    between the two: it renames its temporary file onto the entry's final name,
+    or removes an entry it published, and the listed name no longer exists.
+    A gone name is reported rather than raised, so the caller skips it and the
+    other names in the directory are still checked.
     """
     try:
-        return now - path.stat().st_mtime >= longest_ttl
+        return now - path.stat().st_mtime
     except FileNotFoundError:
-        return False
+        return None
 
 
 def _remove_abandoned_temp_files(cache_dir: Path, *, now: float) -> None:
-    """Delete temporary files a write that was killed left behind."""
+    """Delete temporary files a write that was killed left behind.
+
+    Like an entry, a temporary file whose write finished between the listing
+    and this check has already been renamed to its final name; that name is
+    skipped and the other candidates are still pruned by their own age.
+    """
     for candidate in cache_dir.glob(".*.tmp"):
-        if now - candidate.stat().st_mtime > _STALE_TEMP_SECONDS:
+        age = _age_seconds(candidate, now=now)
+        if age is not None and age > _STALE_TEMP_SECONDS:
             _discard(candidate)
 
 

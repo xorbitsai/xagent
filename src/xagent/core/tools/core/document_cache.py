@@ -34,18 +34,31 @@ Removing the snapshot is cache work for the same reason: a removal that fails
 is logged, and the text or the parser's error it would have replaced is what
 the read returns or raises.
 
-The cache is an accelerator, not the source of truth: an entry is written
-atomically next to its final name, so a reader sees either the previous entry
-or the complete new one, never a half-written file. A file that no longer reads
-back as an entry is dropped instead of raising, a scope directory that cannot
-be written only costs the next read a parse, and a temporary file an
-interrupted write left behind is removed when that directory is written next;
-none of that fails the read. Removal happens under the key's lock, never in a
-check that runs before taking it, so one reader cannot delete an entry another
-reader has just written for the same key. Pruning follows that rule too: a
-write that finds an expired sibling takes that sibling's lock without waiting
--- skipping it while a reader holds it -- and looks at its age again before
-removing it.
+The cache is an accelerator, not the source of truth, and it is never the
+reason a read fails. Reading, decoding or validating an entry that fails in
+any way -- bytes that are not UTF-8, text that is not JSON, JSON nested deeper
+than the decoder will follow, fields that are missing or of the wrong type, a
+timestamp outside the range a float holds exactly, an answer that cannot be
+built out of the fields -- is a miss, and the document is parsed as if no entry
+had been there. Only ``Exception`` is caught, so an interrupt keeps its own way
+out. The check that runs before the key's lock reports a miss and leaves such
+a file alone: another reader may be replacing it at that moment. The check
+under that lock logs one line -- the entry's name and the exception's type,
+never its contents -- and removes the file, best effort, before the read parses
+the document and replaces it. Removal happens only under the key's lock, never
+in the check that runs before taking it, so one reader cannot delete an entry
+another reader has just written for the same key. Pruning follows that rule
+too: a write that finds an expired sibling takes that sibling's lock without
+waiting -- skipping it while a reader holds it -- and looks at its age again
+before removing it.
+
+Writing is best effort in the same way. An entry is written atomically next to
+its final name, so a reader sees either the previous entry or the complete new
+one, never a half-written file, and a write that fails for any reason -- a
+read-only directory, a full disk, a replace that raises, a payload that cannot
+be serialized, a prune that fails -- is logged, dropped, and leaves the text
+this read produced as its answer. A temporary file from a write that was
+interrupted is removed when that directory is written next.
 
 A write prunes the scope directory by modification time rather than decoding
 every sibling entry, so the text of a sibling is never read. It still
@@ -55,8 +68,7 @@ not with the amount of text they hold. The trade-off of the age check is that
 an incomplete result or a failure, which is kept only briefly, may stay on disk
 until the longer of the two lifetimes has passed; the read that asks for it
 still rejects and deletes it at once, because that is where its own short
-lifetime is checked. A damaged entry is dropped for the same reason: when it is
-read.
+lifetime is checked.
 """
 
 from __future__ import annotations
@@ -205,6 +217,12 @@ def cached_extraction(
     name ``path``. A snapshot that cannot be made skips the cache for this
     read instead of failing it, and a snapshot that cannot be removed does not
     replace the text this call returns or the error it raises.
+
+    No failure of the cache changes what this returns or raises. Reading,
+    decoding or validating an entry that fails in any way is a miss, so the
+    snapshot is parsed and the entry replaced; a write that fails in any way is
+    logged and dropped, leaving the text this call produced as the answer. Only
+    ``Exception`` is caught, so an interrupt still propagates.
 
     Args:
         workspace: The workspace the read runs for; it defines the cache

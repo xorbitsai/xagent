@@ -345,6 +345,22 @@ def _success_with_capped_list(field: str, payload: dict[str, Any]) -> str:
     return response
 
 
+def _next_offset(value: Any) -> str | None:
+    """The cursor for the next page, as a string the caller can pass back.
+
+    Chargebee documents ``next_offset`` as a string, but a live test site
+    returned it for customers as a JSON array of two strings. Sending that
+    array back as compact JSON in ``offset`` returns the next page, so it is
+    converted rather than dropped (dropping it ended paging after one page).
+    Anything else (empty, or another shape) is treated as the last page.
+    """
+    if isinstance(value, str):
+        return value or None
+    if value and isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return json.dumps(value, separators=(",", ":"))
+    return None
+
+
 def _list(
     resource: str,
     *,
@@ -382,8 +398,7 @@ def _list(
                 f"Chargebee returned an unexpected list entry for {path}"
             )
         items.append(item)
-    next_offset = body.get("next_offset")
-    next_offset = next_offset if isinstance(next_offset, str) and next_offset else None
+    next_offset = _next_offset(body.get("next_offset"))
     return _success_with_capped_list(
         field,
         {field: items, "next_offset": next_offset, "has_more": next_offset is not None},

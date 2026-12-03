@@ -1079,10 +1079,14 @@ def _rollback_ingested_document(
     label: str,
     rag_snapshot: Optional["_RagDocumentSnapshot"] = None,
     file_id: Optional[str] = None,
+    delete_found_document: bool = False,
 ) -> None:
     """DOCUMENT compensation shared by the web, local and cloud rollbacks.
 
     Only the web path passes ``rag_snapshot`` and ``file_id``.
+    ``delete_found_document`` is the staged job's verdict on a document it found
+    but never owned: a row a superseded upload left where nothing was ever
+    published. Every caller without one removes only what it registered.
     """
     if result is None:
         if rag_snapshot is not None:
@@ -1117,7 +1121,7 @@ def _rollback_ingested_document(
             )
         return
 
-    if register_created:
+    if register_created or delete_found_document:
         document_delete_result = delete_document(
             collection_name,
             doc_id,
@@ -1546,6 +1550,7 @@ async def _rollback_failed_cloud_ingestion(
     file_backup_path: Optional[Path],
     had_existing_file: bool,
     embedding_model_id: Optional[str] = None,
+    delete_found_document: bool = False,
 ) -> None:
     user_id = int(user.id)
     file_record_id = str(file_record.file_id) if file_record is not None else None
@@ -1559,6 +1564,7 @@ async def _rollback_failed_cloud_ingestion(
             user_id=user_id,
             is_admin=bool(user.is_admin),
             label="cloud rollback",
+            delete_found_document=delete_found_document,
         )
 
     def _compensate_file() -> None:

@@ -4842,6 +4842,299 @@ def test_kb_document_job_keeps_what_the_upload_that_took_the_target_published(
         db.close()
 
 
+def test_kb_document_job_removes_the_placeholder_an_overtaken_upload_left(
+    tmp_path, monkeypatch
+):
+    """A run that replaces a placeholder removes it when it fails.
+
+    The older run registered the document and was still parsing when the newer
+    upload of the same path was admitted; the newer run therefore found the row
+    instead of registering one, hit a failure the service keeps answering, and
+    rolled back. Its rollback keeps a document it found, because that is usually
+    the user's published one -- but this row was never published: no canonical
+    file, no uploaded-file record and not a single chunk. The test after this
+    one is the other half. What is left here is a document nothing can open, so
+    it goes with the rollback, staged files and target reservation included.
+    """
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.web.jobs import tasks as tasks_module
+    from xagent.web.jobs.kb_tasks import _DEEPDOC_REMOTE_ATTEMPTS_KEY
+    from xagent.web.models.kb_ingest_target import KBIngestTarget
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    collection = "placeholder_kb"
+    file_id = "15151515-1515-4151-8151-151515151515"
+    first_generation = "16161616-1616-4161-8161-161616161616"
+    second_generation = "17171717-1717-4171-8171-171717171717"
+    # The newer run's parse is the one the service keeps refusing; the older
+    # run's own parse, after it, is the retryable failure.
+    _fail_recognition_on(
+        monkeypatch, [(False, TOO_MANY_PAGES_REASON), (True, RECOGNITION_REASON)]
+    )
+    failing_parse = document_ingestion.parse_document
+    newer_job_ids: list[str] = []
+    newer_staged_files: list[Path] = []
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-placeholder.db")
+    db = SessionLocal()
+    try:
+        user, job, older_staged, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-placeholder",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the run that loses the target",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=first_generation,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            file_id=file_id,
+            generation_id=first_generation,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
+        )
+
+        def parse_document_while_a_newer_upload_runs(*args, **kwargs):
+            if newer_job_ids:
+                # The newer upload's own parse, inside the older run's pause.
+                return failing_parse(*args, **kwargs)
+            # The user uploads the path again while the older run is still
+            # parsing: the newer job is admitted and runs to completion here.
+            collection_existed_before, document_existed_before = (
+                _existence_stamps_at_submit(collection, file_id)
+            )
+            _, newer_job, newer_staged, _ = _staged_document_job(
+                db,
+                tmp_path,
+                user=user,
+                collection=collection,
+                file_id=file_id,
+                filename="doc.txt",
+                mime_type="text/plain",
+                contents=b"content of the run that replaces it",
+                collection_existed_before=collection_existed_before,
+                document_existed_before=document_existed_before,
+                generation_id=second_generation,
+                staged_dir="stage-newer",
+            )
+            newer_job_ids.append(str(newer_job.id))
+            newer_staged_files.append(newer_staged)
+            admit_kb_ingest_target(
+                db,
+                user_id=int(user.id),
+                collection=collection,
+                target_path=str(target_file),
+                file_id=file_id,
+                generation_id=second_generation,
+                job_id=str(newer_job.id),
+                file_sha256="1" * 64,
+            )
+            tasks_module.execute_background_job.apply(
+                args=[str(newer_job.id)], throw=False
+            )
+            # Recognition gives up on the older run only after all that.
+            return failing_parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            document_ingestion,
+            "parse_document",
+            parse_document_while_a_newer_upload_runs,
+        )
+
+        outcome = tasks_module.execute_background_job.apply(
+            args=[str(job.id)], throw=False
+        )
+
+        assert outcome.result["status"] == "superseded"
+
+        db.expire_all()
+        failed = (
+            db.query(BackgroundJob).filter(BackgroundJob.id == newer_job_ids[0]).first()
+        )
+        assert failed is not None
+        assert failed.status == BackgroundJobStatus.FAILED.value
+        # The newer upload found the older run's row instead of registering its
+        # own, which is how the row became its rollback's to keep or remove.
+        assert failed.payload["document_existed_before"] is True
+        # Both runs are over and neither leaves a document behind: no
+        # placeholder row, no staged file, no target, no live reservation.
+        assert _listed_document_ids(collection, int(user.id)) == []
+        assert not older_staged.exists()
+        assert not newer_staged_files[0].exists()
+        assert not target_file.exists()
+        assert (
+            db.query(KBIngestTarget)
+            .filter(
+                KBIngestTarget.user_id == int(user.id),
+                KBIngestTarget.collection == collection,
+                KBIngestTarget.deleted_at.is_(None),
+            )
+            .count()
+            == 0
+        )
+        older = db.query(BackgroundJob).filter(BackgroundJob.id == str(job.id)).first()
+        assert older is not None
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in older.payload
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_a_published_document_when_the_upload_behind_it_fails(
+    tmp_path, monkeypatch
+):
+    """The row a published upload left is user content, not a placeholder.
+
+    The same two uploads as above, except that this path was published once
+    before them. Every run now finds the document that publish created, and the
+    newer run's failure has to keep it with its content: a re-import that fails
+    may not take away what the user already had.
+    """
+    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+    from xagent.web.api.kb import list_documents
+    from xagent.web.jobs import tasks as tasks_module
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    collection = "published_placeholder_kb"
+    file_id = "18181818-1818-4181-8181-181818181818"
+    first_generation = "19191919-1919-4191-8191-191919191919"
+    second_generation = "20202020-2020-4202-8202-202020202020"
+    published_contents = b"what this path published first"
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-published-then-failed.db")
+    db = SessionLocal()
+    try:
+        user, seed_job, _, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-published-then-failed",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=published_contents,
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        seed = handle_kb_ingest_document(db, seed_job)
+        assert seed["status"] == "success"
+        assert seed["chunk_count"] > 0
+
+        _fail_recognition_on(
+            monkeypatch, [(False, TOO_MANY_PAGES_REASON), (True, RECOGNITION_REASON)]
+        )
+        failing_parse = document_ingestion.parse_document
+        newer_job_ids: list[str] = []
+        newer_staged_files: list[Path] = []
+
+        _, job, older_staged, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the re-import that loses the target",
+            collection_existed_before=True,
+            document_existed_before=True,
+            generation_id=first_generation,
+            staged_dir="stage-reimport",
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            file_id=file_id,
+            generation_id=first_generation,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
+        )
+
+        def parse_document_while_a_newer_upload_fails(*args, **kwargs):
+            if newer_job_ids:
+                # The re-import's own parse, after the newer run failed.
+                return failing_parse(*args, **kwargs)
+            _, newer_job, newer_staged, _ = _staged_document_job(
+                db,
+                tmp_path,
+                user=user,
+                collection=collection,
+                file_id=file_id,
+                filename="doc.txt",
+                mime_type="text/plain",
+                contents=b"content of the run that replaces it",
+                collection_existed_before=True,
+                document_existed_before=True,
+                generation_id=second_generation,
+                staged_dir="stage-newer",
+            )
+            newer_job_ids.append(str(newer_job.id))
+            newer_staged_files.append(newer_staged)
+            admit_kb_ingest_target(
+                db,
+                user_id=int(user.id),
+                collection=collection,
+                target_path=str(target_file),
+                file_id=file_id,
+                generation_id=second_generation,
+                job_id=str(newer_job.id),
+                file_sha256="1" * 64,
+            )
+            # The newer run's parse is the one the service refuses, so its
+            # rollback runs here, against the document the publish left.
+            tasks_module.execute_background_job.apply(
+                args=[str(newer_job.id)], throw=False
+            )
+            return failing_parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            document_ingestion,
+            "parse_document",
+            parse_document_while_a_newer_upload_fails,
+        )
+
+        outcome = tasks_module.execute_background_job.apply(
+            args=[str(job.id)], throw=False
+        )
+
+        assert outcome.result["status"] == "superseded"
+
+        db.expire_all()
+        failed = (
+            db.query(BackgroundJob).filter(BackgroundJob.id == newer_job_ids[0]).first()
+        )
+        assert failed is not None
+        assert failed.status == BackgroundJobStatus.FAILED.value
+        # The document, its chunks and its bytes are the published ones, and
+        # the file list still reads the success they were published with.
+        listed = list_documents(
+            collection=collection, user_id=int(user.id), is_admin=False
+        )
+        assert [document.doc_id for document in listed.documents] == [seed["doc_id"]]
+        assert listed.documents[0].chunk_count == seed["chunk_count"]
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[file_id], user_id=int(user.id), is_admin=False, use_cache=False
+        ) == {file_id: "SUCCESS"}
+        assert target_file.read_bytes() == published_contents
+        assert not older_staged.exists()
+        assert not newer_staged_files[0].exists()
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(
     "replacement_fails",
     [

@@ -1058,12 +1058,58 @@ def _superseded_staged_document_result(payload: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _staged_document_found_is_a_placeholder(
+    db: Session,
+    payload: dict[str, Any],
+    result: IngestionResult,
+) -> bool:
+    """Whether the document this run found is a row no upload ever published.
+
+    A run that registered the document removes it when it fails, and one that
+    found it keeps it, because a row that was there before is the document a
+    previous upload published. The uploaded-file record at the target path says
+    the same: publishing writes the canonical file and its record in one step,
+    so no record there means nothing was ever published for this path. A row
+    with no chunk under such a path is what a superseded upload that stopped
+    before it published leaves behind -- its staged file is gone and its target
+    was never written, so the document is one nothing can open. The terminal
+    rollback removes that row with the ones it created, and leaves the document
+    a publish left alone.
+    """
+    from ...core.tools.core.RAG_tools.management import get_document_stats
+    from ..api.kb import _ingested_document_identity
+
+    register_created, doc_id = _ingested_document_identity(result)
+    if register_created or not doc_id:
+        return False
+    target_path = payload.get("target_path")
+    if target_path and (
+        db.query(UploadedFile)
+        .filter(UploadedFile.storage_path == str(target_path))
+        .first()
+        is not None
+    ):
+        return False
+    stats = get_document_stats(
+        str(payload["collection"]),
+        doc_id,
+        user_id=int(payload["user_id"]),
+        is_admin=bool(payload.get("is_admin", False)),
+    )
+    return (
+        stats.data is not None
+        and stats.data.document_exists
+        and stats.data.chunk_count == 0
+    )
+
+
 def _rollback_failed_staged_document_ingestion(
     db: Session,
     payload: dict[str, Any],
     result: IngestionResult,
     *,
     api_result: KBApiOperationResult[Any],
+    delete_found_document: bool = False,
 ) -> KBApiOperationResult[Any]:
     from ..api.kb import _rollback_failed_cloud_ingestion
 
@@ -1101,6 +1147,7 @@ def _rollback_failed_staged_document_ingestion(
                     file_backup_path=None,
                     had_existing_file=False,
                     embedding_model_id=embedding_model_id,
+                    delete_found_document=delete_found_document,
                 )
             ),
         )
@@ -1130,6 +1177,11 @@ def _rollback_failed_staged_document_ingestion_if_current(
         payload,
         result,
         api_result=api_result,
+        # A pipeline result observed the document itself, so it can tell a row
+        # a superseded upload left from the one a publish left.
+        delete_found_document=_staged_document_found_is_a_placeholder(
+            db, payload, result
+        ),
     )
 
 

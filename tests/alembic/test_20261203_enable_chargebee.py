@@ -197,7 +197,7 @@ def test_revision_metadata() -> None:
     migration = _load_migration_module()
 
     assert migration.revision == "20261203_enable_chargebee"
-    assert migration.down_revision == "20261202_xinference_widget_bind"
+    assert migration.down_revision == "20261201_seed_zoho_desk"
 
 
 def test_registry_default_is_visible() -> None:

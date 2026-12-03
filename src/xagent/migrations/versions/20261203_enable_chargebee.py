@@ -1,7 +1,7 @@
 """show the Chargebee connector in the catalog
 
 Revision ID: 20261203_enable_chargebee
-Revises: 20261202_xinference_widget_bind
+Revises: 20261201_seed_zoho_desk
 Create Date: 2026-12-03 00:00:00
 
 """
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261203_enable_chargebee"
-down_revision: str | None = "20261202_xinference_widget_bind"
+down_revision: str | None = "20261201_seed_zoho_desk"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

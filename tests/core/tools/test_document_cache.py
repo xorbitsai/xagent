@@ -934,6 +934,37 @@ class TestCacheExpiry:
         assert running.exists()
         assert unrelated.exists()
 
+    def test_a_temp_file_gone_after_the_listing_is_skipped(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        scope_dir = cache_dir_for_workspace(make_workspace(tmp_path))
+        scope_dir.mkdir(parents=True)
+        renamed = scope_dir / (
+            f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json.written.tmp"
+        )
+        abandoned = scope_dir / (
+            f".{'b' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json.dead.tmp"
+        )
+        abandoned.write_text("whole document text", encoding="utf-8")
+        os.utime(
+            abandoned,
+            (clock.now - document_cache._STALE_TEMP_SECONDS - 1,) * 2,
+        )
+        original_glob = Path.glob
+
+        def glob_listing_a_vanished_name(path, pattern):
+            if path == scope_dir and pattern == ".*.tmp":
+                # The write behind this name finished between the listing and
+                # the age check, so the file is already at its entry's name.
+                return iter([renamed, abandoned])
+            return original_glob(path, pattern)
+
+        monkeypatch.setattr(Path, "glob", glob_listing_a_vanished_name)
+
+        document_cache._remove_abandoned_temp_files(scope_dir, now=clock.now)
+
+        assert not abandoned.exists()
+
     @pytest.mark.parametrize(
         "result",
         [
@@ -2072,6 +2103,45 @@ class TestReadFileIntegration:
         assert_snapshot_calls(calls, source)
         assert ops.read_file("first.pdf") == "page one\npage two"
         assert len(calls) == 2
+
+    def test_a_write_survives_a_neighbour_temp_file_renamed_after_the_listing(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        ops = make_read_ops(tmp_path)
+        payload = b"%PDF-1.4 bytes"
+        source = ops.workspace.input_dir / "first.pdf"
+        source.write_bytes(payload)
+        scope_dir = cache_dir_for_workspace(ops.workspace)
+        neighbour = scope_dir / (
+            f".{'a' * 64}-{READ_FILE_CACHE_VARIANT}-pdf.json.written.tmp"
+        )
+        neighbour.parent.mkdir(parents=True, exist_ok=True)
+        neighbour.write_text("half of the neighbour's text", encoding="utf-8")
+        original_stat = Path.stat
+
+        def stat_after_the_rename(stat_path, *args, **kwargs):
+            if stat_path == neighbour:
+                # The neighbour's write finished between this write's listing
+                # of the directory and its age check: its name is gone.
+                neighbour.unlink()
+            return original_stat(stat_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat_after_the_rename)
+        calls: list[str] = []
+
+        def fake_extract(path: str) -> str:
+            calls.append(path)
+            return "page one\npage two"
+
+        patch_extract(monkeypatch, fake_extract)
+        entry = expected_entry(ops.workspace, payload, READ_FILE_CACHE_VARIANT)
+
+        assert ops.read_file("first.pdf") == "page one\npage two"
+        stored = json.loads(entry.read_text(encoding="utf-8"))
+        assert stored["text"] == "page one\npage two"
+        assert stored["complete"] is True
+        assert ops.read_file("first.pdf") == "page one\npage two"
+        assert_snapshot_calls(calls, source)
 
     @pytest.mark.parametrize(
         "fault",

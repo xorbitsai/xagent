@@ -102,10 +102,25 @@ retry logic retrying terminal destination-policy refusals.
 
 The optional LangChain adapter in chat/langchain.py is NOT covered. Its
 use_langchain_adapter resolver entrypoint must not be exposed as guarded merely
-because the basic adapter is the default. The optional Volcengine/BytePlus Ark
-video SDK in video/ark.py is also NOT migrated: it needs its own pinned SDK
-contract and supported HTTP-client injection. Do not enable those paths for
-untrusted endpoint configuration while relying on this managed-client guarantee.
+because the basic adapter is the default. Do not enable that path for untrusted
+endpoint configuration while relying on this managed-client guarantee.
+
+The Volcengine/BytePlus Ark video SDK in video/ark.py still sends requests
+through its own HTTPX client, not the managed transport. Instead, its base_url
+is restricted to an allowlist. Only these origins are accepted: the official
+https://ark.cn-beijing.volces.com and https://ark.ap-southeast.bytepluses.com
+origins (any path), or an exact origin listed in XAGENT_MODEL_PRIVATE_ENDPOINTS.
+Anything else is refused before the SDK client is built. The check covers
+saved rows, connection tests and the VOLCENGINE_ARK_BASE_URL, ARK_BASE_URL,
+MODELARK_BASE_URL, BYTEPLUS_ARK_BASE_URL and BYTEPLUS_BASE_URL environment
+fallbacks. Saving or editing an Ark video model with a refused base_url
+returns 400.
+
+Upgrade note: a deployment that routes Ark through its own gateway must list
+that gateway's origin in XAGENT_MODEL_PRIVATE_ENDPOINTS. Because the SDK
+transport is unmanaged, an approved Ark origin does NOT get DNS address pinning,
+the XAGENT_MODEL_PRIVATE_CIDRS check or the ambient-proxy policy described above.
+Approve only gateways you control.
 
 User code, stdio MCP programs and arbitrary SDKs remain outside application
 transport control. CASA #15 still needs deployment verification and the deferred

@@ -116,6 +116,9 @@ CONNECTOR_PROBES: Mapping[str, ConnectorProbe] = {
     "stripe": ConnectorProbe("stripe_list_customers", {"limit": 1}),
     "freshdesk": ConnectorProbe("freshdesk_list_agents", {"per_page": 1}),
     "chargebee": ConnectorProbe("chargebee_list_customers", {"limit": 1}),
+    # Lists one department: the token, data center and organization id all
+    # have to be right.
+    "zoho-desk": ConnectorProbe("zoho_desk_list_departments", {"limit": 1}),
     # Reads the configured database, then lists its containers: endpoint, key,
     # network access and database name all have to work.
     "cosmos": ConnectorProbe("cosmos_list_containers"),

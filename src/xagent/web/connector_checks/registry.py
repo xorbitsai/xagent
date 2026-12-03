@@ -2249,6 +2249,32 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
             ),
         ),
     ),
+    "zoho-desk": ConnectorChecks(
+        "zoho-desk",
+        # The L3 probe lists one department, which covers that tool. The rest
+        # waits for a live organization (xorbitsai/xagent-saas#3706).
+        reads=(_declared_l3("zoho-desk"),),
+        exemptions=_exemptions(
+            issue=_TIER_2,
+            reads=(
+                "zoho_desk_list_tickets",
+                "zoho_desk_search_tickets",
+                "zoho_desk_get_ticket",
+                "zoho_desk_list_ticket_threads",
+                "zoho_desk_get_ticket_thread",
+                "zoho_desk_list_ticket_comments",
+                "zoho_desk_get_ticket_comment",
+                "zoho_desk_get_contact",
+                "zoho_desk_search_contacts",
+            ),
+            writes=(
+                "zoho_desk_create_ticket",
+                "zoho_desk_send_reply",
+                "zoho_desk_add_comment",
+            ),
+            in_place_edits=("zoho_desk_update_ticket",),
+        ),
+    ),
     "cosmos": ConnectorChecks(
         "cosmos",
         reads=(

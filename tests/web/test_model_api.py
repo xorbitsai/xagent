@@ -3752,6 +3752,61 @@ class TestModelAPI:
 
         assert response.status_code == 400
 
+    def test_update_refuses_switching_an_ark_endpoint_to_video(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+    ):
+        """Changing only the category must not carry a stored URL past the check."""
+        sample_video_model_data["category"] = "llm"
+        sample_video_model_data["base_url"] = "http://10.0.0.1/api/v3"
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+
+        response = client.put(
+            f"/api/models/{sample_video_model_data['model_id']}",
+            json={"category": "video", "abilities": ["generate"]},
+            headers=regular_headers,
+        )
+
+        assert response.status_code == 400
+
+    def test_update_of_other_fields_is_allowed_on_a_previously_saved_row(
+        self,
+        test_db,
+        regular_user,
+        regular_headers,
+        sample_video_model_data,
+        monkeypatch,
+    ):
+        """A row saved before the check can still be edited or disabled."""
+        monkeypatch.setenv("XAGENT_MODEL_PRIVATE_ENDPOINTS", "http://ark-gateway:8080")
+        sample_video_model_data["base_url"] = "http://ark-gateway:8080/api/v3"
+        model_id = sample_video_model_data["model_id"]
+        created = client.post(
+            "/api/models/", json=sample_video_model_data, headers=regular_headers
+        )
+        assert created.status_code == 200
+        monkeypatch.delenv("XAGENT_MODEL_PRIVATE_ENDPOINTS")
+
+        edited = client.put(
+            f"/api/models/{model_id}",
+            json={"description": "disabled until the gateway is approved"},
+            headers=regular_headers,
+        )
+        assert edited.status_code == 200
+
+        moved = client.put(
+            f"/api/models/{model_id}",
+            json={"base_url": "http://ark-gateway:8080/v3"},
+            headers=regular_headers,
+        )
+        assert moved.status_code == 400
+
     def test_connection_test_fails_for_unapproved_ark_video_base_url(
         self, test_db, regular_user, regular_headers
     ):

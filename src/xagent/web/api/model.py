@@ -2149,13 +2149,16 @@ async def update_model(
         update_data.pop("bedrock_auth_mode", None)
     effective_model_name = update_data.get("model_name", db_model.model_name)
     _validate_provider_model_name(effective_provider, effective_model_name)
-    # Check the merged row: changing only the category or the provider can
-    # turn a stored endpoint into an Ark video endpoint.
-    _validate_ark_video_base_url(
-        update_data.get("category", db_model.category),
-        effective_provider,
-        update_data.get("base_url", db_model.base_url),
-    )
+    # Check the merged row whenever the endpoint identity changes: changing
+    # only the category or the provider can turn a stored endpoint into an Ark
+    # video endpoint. Other edits stay allowed, so a row saved before this
+    # check can still be disabled or fixed; the client refuses it at use time.
+    if {"base_url", "category", "model_provider"} & update_data.keys():
+        _validate_ark_video_base_url(
+            update_data.get("category", db_model.category),
+            effective_provider,
+            update_data.get("base_url", db_model.base_url),
+        )
     clear_bedrock_api_key = False
     if effective_provider == "bedrock":
         effective_category = update_data.get("category", db_model.category)

@@ -7,6 +7,8 @@ import re
 import time
 from typing import Any, List, Optional
 
+import httpx
+
 from ....config import MODEL_PRIVATE_ENDPOINTS
 from ...tools.core.media_errors import MediaParameterError, redact_provider_detail
 from ...utils.security import PrivateNetworkHostError
@@ -189,6 +191,30 @@ def validate_ark_base_url(base_url: str) -> None:
     )
 
 
+class _NoRedirectHttpxClient(httpx.Client):
+    """HTTPX client for the Ark SDK that never follows redirects.
+
+    The SDK's own client follows them, so a redirect from an accepted origin
+    could replay a request to an address ``validate_ark_base_url`` refuses;
+    a redirect now fails as a status error. The SDK sends its own timeout on
+    every request; the timeout and limits here match the SDK's defaults.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            timeout=httpx.Timeout(600.0, connect=60.0),
+            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            follow_redirects=False,
+        )
+
+    def __del__(self) -> None:
+        # Same cleanup as the SDK's default client, which this replaces.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _first_env(*names: str) -> Optional[str]:
     for name in names:
         value = os.getenv(name)
@@ -288,7 +314,11 @@ class ArkVideoModel(BaseVideoModel):
             return
         self.validate_configuration()
         Ark = self._load_ark_class()
-        self._client = Ark(base_url=self.base_url, api_key=self.api_key)
+        self._client = Ark(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            http_client=_NoRedirectHttpxClient(),
+        )
 
     def _client_create(self, content: list[dict[str, Any]], **kwargs: Any) -> Any:
         self._ensure_client()

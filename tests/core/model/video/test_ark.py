@@ -1,8 +1,11 @@
 import asyncio
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 
+from xagent.core.model.video.adapter import get_video_model_instance
 from xagent.core.model.video.ark import (
     ARK_BYTEPLUS_BASE_URL,
     ARK_DOMESTIC_BASE_URL,
@@ -11,7 +14,6 @@ from xagent.core.model.video.ark import (
     seedance_duration_limits,
     validate_ark_base_url,
 )
-from xagent.core.model.video.adapter import get_video_model_instance
 from xagent.core.utils.security import PrivateNetworkHostError
 
 
@@ -70,7 +72,7 @@ async def test_generate_video_creates_and_polls_task():
     class FakeArk:
         instances = []
 
-        def __init__(self, *, base_url, api_key):
+        def __init__(self, *, base_url, api_key, http_client):
             self.base_url = base_url
             self.api_key = api_key
             self.content_generation = SimpleNamespace(tasks=FakeTasks())
@@ -139,7 +141,7 @@ async def test_generate_video_retries_transient_polling_errors():
     class FakeArk:
         instances = []
 
-        def __init__(self, *, base_url, api_key):
+        def __init__(self, *, base_url, api_key, http_client):
             self.content_generation = SimpleNamespace(tasks=FakeTasks())
             FakeArk.instances.append(self)
 
@@ -186,7 +188,7 @@ async def test_duration_values_are_passed_through_without_guessing():
     class FakeArk:
         instances = []
 
-        def __init__(self, *, base_url, api_key):
+        def __init__(self, *, base_url, api_key, http_client):
             self.content_generation = SimpleNamespace(tasks=FakeTasks())
             FakeArk.instances.append(self)
 
@@ -231,7 +233,7 @@ async def test_openai_compatible_params_are_translated_for_seedance():
     class FakeArk:
         instances = []
 
-        def __init__(self, *, base_url, api_key):
+        def __init__(self, *, base_url, api_key, http_client):
             self.content_generation = SimpleNamespace(tasks=FakeTasks())
             FakeArk.instances.append(self)
 
@@ -420,3 +422,70 @@ async def test_saved_row_with_private_base_url_makes_no_connection():
     assert accepted == 0
     # A policy refusal is terminal: the retry wrapper must not repeat it.
     assert attempts == 2
+
+
+@pytest.mark.parametrize("provider", ["volcengine-ark", "byteplus-ark"])
+def test_byteplus_env_fallbacks_are_checked_too(monkeypatch, provider):
+    for name in ("BYTEPLUS_ARK_BASE_URL", "BYTEPLUS_BASE_URL"):
+        monkeypatch.delenv("BYTEPLUS_ARK_BASE_URL", raising=False)
+        monkeypatch.delenv("BYTEPLUS_BASE_URL", raising=False)
+        monkeypatch.setenv(name, "http://10.0.0.1/api/v3")
+
+        model = ArkVideoModel(
+            model_name="dreamina-seedance-2-0-fast-260128",
+            api_key="test-key",
+            model_provider=provider,
+        )
+        assert model.base_url == "http://10.0.0.1/api/v3"
+        with pytest.raises(PrivateNetworkHostError):
+            model.validate_configuration()
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_does_not_follow_a_redirect_from_an_approved_origin(
+    monkeypatch,
+):
+    """An accepted origin must not be able to redirect the SDK elsewhere."""
+    target_hits = 0
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal target_hits
+            target_hits += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"id": "leaked"}')
+
+        def log_message(self, *args):
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    target_port = target.server_address[1]
+
+    class Redirector(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/x")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirector = ThreadingHTTPServer(("127.0.0.1", 0), Redirector)
+    origin = f"http://127.0.0.1:{redirector.server_address[1]}"
+    monkeypatch.setenv("XAGENT_MODEL_PRIVATE_ENDPOINTS", origin)
+    for server in (target, redirector):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    model = ArkVideoModel(api_key="test-key", base_url=f"{origin}/api/v3")
+    try:
+        with pytest.raises(Exception):
+            await model.get_video_task("cgt-probe")
+    finally:
+        for server in (target, redirector):
+            server.shutdown()
+            server.server_close()
+
+    assert model._client._client.follow_redirects is False
+    assert target_hits == 0

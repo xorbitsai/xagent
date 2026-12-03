@@ -110,7 +110,9 @@ through its own HTTPX client, not the managed transport. Instead, its base_url
 is restricted to an allowlist. Only these origins are accepted: the official
 https://ark.cn-beijing.volces.com and https://ark.ap-southeast.bytepluses.com
 origins (any path), or an exact origin listed in XAGENT_MODEL_PRIVATE_ENDPOINTS.
-Anything else is refused before the SDK client is built. The check covers
+Anything else is refused before the SDK client is built, and the SDK client
+does not follow redirects, so an accepted origin cannot forward a request
+elsewhere. The check covers
 saved rows, connection tests and the VOLCENGINE_ARK_BASE_URL, ARK_BASE_URL,
 MODELARK_BASE_URL, BYTEPLUS_ARK_BASE_URL and BYTEPLUS_BASE_URL environment
 fallbacks. Saving or editing an Ark video model with a refused base_url

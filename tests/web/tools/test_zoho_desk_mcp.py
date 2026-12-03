@@ -801,6 +801,27 @@ def test_search_does_not_offer_a_page_past_its_reach(
     assert "first 5000 matches" in payload["message"]
 
 
+def test_a_capped_last_search_page_keeps_its_records_and_reach_notice(
+    monkeypatch: pytest.MonkeyPatch, configured_env: None
+):
+    """The last page search reaches, too long for the output limit, is
+    trimmed with its omitted ids; the notice that search stops there stays."""
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 2000)
+    items = [{"id": str(n), "subject": "s" * 40} for n in range(100)]
+    _install(monkeypatch, _ok({"data": items, "count": 12000}))
+    payload = _payload(
+        zoho_desk.zoho_desk_search_tickets(text="refund", limit=100, from_index=4900)
+    )
+    assert payload["status"] == "success"
+    assert payload["truncated"] is True
+    assert 0 < len(payload["tickets"]) < 100
+    kept = [ticket["id"] for ticket in payload["tickets"]]
+    assert kept + payload["omitted_ids"] == [str(n) for n in range(100)]
+    assert payload["has_more"] is False
+    assert "zoho_desk_get_ticket" in payload["message"]
+    assert "first 5000 matches" in payload["message"]
+
+
 def test_search_offers_the_last_reachable_page(
     monkeypatch: pytest.MonkeyPatch, configured_env: None
 ):
@@ -1024,6 +1045,9 @@ def test_message_getter_without_plain_text_cuts_the_html(
 def test_message_getter_that_fits_is_returned_whole(
     monkeypatch: pytest.MonkeyPatch, configured_env: None, call, field: str
 ):
+    # Pinned: an ambient XAGENT_TOOL_MAX_OUTPUT_LENGTH must not decide
+    # whether this small record fits.
+    monkeypatch.setattr(zoho_desk, "get_tool_max_output_length", lambda: 51200)
     record = {"id": "m1", "content": "<p>hi</p>", "plainText": "hi"}
     _install(monkeypatch, _ok(record))
     payload = _payload(call())

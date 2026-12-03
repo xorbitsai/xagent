@@ -339,24 +339,29 @@ def _success_with_capped_list(
     """
     max_output_length = get_tool_max_output_length()
     items = payload[field]
+    # A message the page already carries (the search horizon) is kept,
+    # after the truncation notice, rather than passed twice.
+    inherited = payload.get("message")
 
     def _build(kept: list[Any]) -> str:
         if len(kept) == len(items):
             return _success(**payload, truncated=False)
+        message = (
+            f"Returned {len(kept)} of {len(items)} {field}; the rest did "
+            "not fit the output size limit and are not on the next page. "
+            "Their ids are in omitted_ids: "
+            + (
+                f"fetch each with {get_tool}, or re-run with a smaller limit."
+                if get_tool
+                else "re-run with a smaller limit."
+            )
+        )
+        if inherited:
+            message = f"{message} {inherited}"
         return _success(
-            **{**payload, field: kept},
+            **{**payload, field: kept, "message": message},
             truncated=True,
             omitted_ids=_ids_of(items[len(kept) :]),
-            message=(
-                f"Returned {len(kept)} of {len(items)} {field}; the rest did "
-                "not fit the output size limit and are not on the next page. "
-                "Their ids are in omitted_ids: "
-                + (
-                    f"fetch each with {get_tool}, or re-run with a smaller limit."
-                    if get_tool
-                    else "re-run with a smaller limit."
-                )
-            ),
         )
 
     kept = items

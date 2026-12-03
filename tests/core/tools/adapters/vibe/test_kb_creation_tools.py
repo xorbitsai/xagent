@@ -1220,22 +1220,40 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(tmp_
     # on: two chunks are in there, without vectors to search them.
     assert "Warnings:" in result["message"]
     assert "an incomplete import of partial.txt" in result["message"]
-    assert "2 chunk(s) and 0 vector(s)" in result["message"]
+    assert (
+        "stopped at step compute_embeddings after writing 2 chunk(s), before all "
+        "of their vectors were saved" in result["message"]
+    )
     assert "searching it may find nothing or only part of it" in result["message"]
+    # No vector count: it stays 0 until every batch is written, so it cannot
+    # describe a run that stopped before that.
+    assert "vector(s)" not in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("failed_step", "chunk_count", "kept"),
+    ("failed_step", "chunk_count", "vector_count", "kept"),
     [
-        ("parse_document", 0, "a document with no content for report.pdf"),
-        ("compute_embeddings", 2, "an incomplete import of report.pdf"),
+        ("parse_document", 0, 0, "a document with no content for report.pdf"),
+        (
+            "compute_embeddings",
+            2,
+            0,
+            "an incomplete import of report.pdf (stopped at step compute_embeddings",
+        ),
+        (
+            "write_vectors_to_db",
+            2,
+            2,
+            "an incomplete import of report.pdf (all 2 chunk(s) and their vectors "
+            "were written",
+        ),
     ],
 )
 async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
-    tmp_path, failed_step, chunk_count, kept
+    tmp_path, failed_step, chunk_count, vector_count, kept
 ):
     """A failed run still registers the document, so ``produced_documents`` is 1.
 
@@ -1247,9 +1265,11 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
     document out.
 
     What it calls that document has to be what the run left: a parse failure
-    leaves nothing to read, while an embedding failure leaves the chunks it had
-    already written, and telling the model that a file with two chunks has no
-    content is a false lead.
+    leaves nothing to read, an embedding failure leaves the chunks it had
+    already written, and a failure in the write step that runs after every batch
+    landed leaves the whole document in the store -- telling the model either of
+    those has no content is a false lead, and so is saying the text of the last
+    one may not be searchable at all.
     """
     source_file = tmp_path / "report.pdf"
     source_file.write_bytes(b"%PDF-1.4 not really a pdf")
@@ -1275,7 +1295,7 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
         parse_hash=None,
         chunk_count=chunk_count,
         embedding_count=0,
-        vector_count=0,
+        vector_count=vector_count,
         completed_steps=[_ingestion_step("register_document", doc_id="doc-1")],
         failed_step=failed_step,
         # The failing step's own text can carry the source path, which is why
@@ -1322,8 +1342,22 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
     assert "delete those documents" in result["message"]
     if chunk_count:
         assert "no content" not in result["message"]
-        assert "2 chunk(s) and 0 vector(s)" in result["message"]
-        assert "searching it may find nothing or only part of it" in result["message"]
+        # Never a vector count: it stays 0 until every batch has been written,
+        # so quoting it misreports a run that stopped part way through them.
+        assert "vector(s)" not in result["message"]
+        if vector_count:
+            # Every batch landed; only what comes after the writes is missing,
+            # so the text is in the collection and a search may not reach it yet.
+            assert "may not show up in search yet" in result["message"]
+            assert "return the content it was replacing" in result["message"]
+        else:
+            assert (
+                f"stopped at step {failed_step} after writing 2 chunk(s), before "
+                "all of their vectors were saved" in result["message"]
+            )
+            assert (
+                "searching it may find nothing or only part of it" in result["message"]
+            )
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 

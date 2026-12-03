@@ -16,6 +16,7 @@ from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from ...core.RAG_tools.core.schemas import IngestionResult
     from ...core.RAG_tools.kb import KBToolCompatibilityFacade
 
 
@@ -129,6 +130,35 @@ def _snapshot_uploaded_file_record(record: Any) -> UploadedFileSnapshot:
         storage_status=getattr(record, "storage_status", None),
         checksum=getattr(record, "checksum", None),
         etag=(str(record.etag) if getattr(record, "etag", None) is not None else None),
+    )
+
+
+def _incomplete_import(filename: str, result: "IngestionResult") -> str:
+    """Describe one file's partial document as the collection now holds it.
+
+    Where the run stopped decides what a search can reach, so the wording has to
+    follow it. ``vector_count`` is set only once every batch has been written
+    (see ``EmbeddingStageResult``), and the pipeline's final step -- which retires
+    the content this import replaced and, on Milvus, makes the new rows visible --
+    comes after that, as does everything else left in the pipeline. A non-zero
+    count therefore means all the chunks and their vectors are in the store and
+    only that commit is missing; zero means the run never got that far.
+
+    No vector count is reported either way: it stays 0 for a run that did write
+    some batches, so quoting it would describe the collection wrongly, and the
+    caller acts the same on deleting the document or fixing the file.
+    """
+    if result.vector_count:
+        return (
+            f"an incomplete import of {filename} (all {result.chunk_count} chunk(s) "
+            f"and their vectors were written, but step {result.failed_step} did not "
+            "finish, so it may not show up in search yet, or search may still "
+            "return the content it was replacing)"
+        )
+    return (
+        f"an incomplete import of {filename} (stopped at step {result.failed_step} "
+        f"after writing {result.chunk_count} chunk(s), before all of their vectors "
+        "were saved, so searching it may find nothing or only part of it)"
     )
 
 
@@ -361,11 +391,7 @@ async def _create_knowledge_base_from_file_impl(
                 if result.produced_documents:
                     if result.chunk_count:
                         incomplete_imports.append(
-                            f"an incomplete import of {record.filename} (stopped at "
-                            f"step {result.failed_step} after writing "
-                            f"{result.chunk_count} chunk(s) and "
-                            f"{result.vector_count} vector(s), so searching it may "
-                            "find nothing or only part of it)"
+                            _incomplete_import(record.filename, result)
                         )
                     else:
                         empty_filenames.append(record.filename)

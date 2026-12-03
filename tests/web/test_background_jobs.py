@@ -4341,6 +4341,22 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         other_engine.dispose()
 
 
+def test_a_failed_ownership_read_ends_the_write_transaction(tmp_path, monkeypatch):
+    """The read runs under the barrier, so its failure still ends the transaction."""
+    from xagent.web.services import kb_ingest_targets as targets
+
+    db = _init_test_db(tmp_path / "kb-ownership-read-fails.db")()
+    with db:
+        unreadable = MagicMock(side_effect=RuntimeError("the target cannot be read"))
+        monkeypatch.setattr(targets, "is_latest_kb_ingest_generation", unreadable)
+        held = targets.hold_kb_ingest_generation(
+            db, user_id=1, collection="kb", target_path="doc.pdf", generation_id="g"
+        )
+        with pytest.raises(RuntimeError), held:
+            pass
+        assert not db.in_transaction()
+
+
 @pytest.mark.parametrize("cannot_withdraw", ["no-barrier", "deletion-fails"])
 def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
     tmp_path, monkeypatch, cannot_withdraw: str

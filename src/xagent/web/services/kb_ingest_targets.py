@@ -210,15 +210,14 @@ def hold_kb_ingest_generation(
     if not _hold_admission_barrier(db):
         yield False
         return
-    owned = is_latest_kb_ingest_generation(
-        db,
-        user_id=user_id,
-        collection=collection,
-        target_path=target_path,
-        generation_id=generation_id,
-    )
     try:
-        yield owned
+        yield is_latest_kb_ingest_generation(
+            db,
+            user_id=user_id,
+            collection=collection,
+            target_path=target_path,
+            generation_id=generation_id,
+        )
     finally:
         db.rollback()
 

@@ -28,7 +28,10 @@ from xagent.core.tools.core.workspace_file_tool import (
 )
 from xagent.core.workspace import TaskWorkspace
 from xagent.providers.pdf_parser import deepdoc_remote
-from xagent.providers.pdf_parser.deepdoc import DeepDocParser
+from xagent.providers.pdf_parser.deepdoc import (
+    DeepDocParser,
+    _translate_remote_elements,
+)
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
     REASON_NO_TEXT,
@@ -135,6 +138,9 @@ class TestExtractTextFromDocument:
 
         mock_figure = MagicMock()
         mock_figure.text = "Figure caption"
+        # A real ParsedFigures carries a dict here, and the caption reader asks
+        # it whether this text is the parser's own.
+        mock_figure.metadata = {}
 
         mock_result.text_segments = [mock_segment]
         mock_result.tables = []
@@ -589,6 +595,64 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert [call.parser_name for call in parse_calls] == ["deepdoc"]
         assert parse_calls[0].parser_kwargs == {"remote_timeout_seconds": 90}
 
+    def test_a_figure_without_a_caption_is_not_a_document_body(self, monkeypatch, pdf):
+        """A stand-in caption is ours, not the document's, so it is not text."""
+        elements = [{"type": "figure", "text": "", "metadata": {"page_number": 1}}]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"[Note: full recognition of this PDF was unavailable ({REASON_NO_TEXT})."
+        )
+        assert "--- Page 1 ---\nExtractable first page" in document.text
+        assert "Figure: Figure" not in document.text
+
+    def test_a_figure_without_a_caption_leaves_recognised_text_alone(
+        self, monkeypatch, pdf
+    ):
+        elements = [
+            {"type": "text", "text": "Recognised text", "metadata": {"page_number": 1}},
+            {"type": "figure", "text": "", "metadata": {"page_number": 2}},
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Recognised text"
+
+    def test_a_caption_the_service_sent_is_shown_as_written(self, monkeypatch, pdf):
+        """The word "Figure" is a real caption here, not a stand-in."""
+        elements = [
+            {"type": "figure", "text": "Figure", "metadata": {"page_number": 1}}
+        ]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Figure: Figure"
+
     def test_an_unavailable_service_falls_back_to_the_text_layer(
         self, monkeypatch, pdf, caplog
     ):
@@ -832,6 +896,33 @@ class TestExtractDocumentWithLocalDeepdoc:
         assert tried == ["deepdoc"]
         assert "Unable to parse document" in str(excinfo.value)
         assert "deepdoc could not read it" in str(excinfo.value)
+
+    def test_a_parse_that_found_only_a_caption_stand_in_has_no_text(
+        self, monkeypatch, tmp_path
+    ):
+        """The local path reads the caption too, so it must skip the stand-in.
+
+        With nothing else in the result there is no text to hand the model, and
+        that is what any other empty parse already reports -- a stand-in caption
+        is not a special case that deserves its own message.
+        """
+        pdf = write_pdf(tmp_path / "report.pdf", ["Anything", None])
+        elements = [{"type": "figure", "text": "", "metadata": {"page_number": 1}}]
+
+        async def fake_parse(parse_args):
+            return _translate_remote_elements("doc-1", elements)
+
+        monkeypatch.setattr(
+            "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert "Unable to parse document" in message
+        assert "Parser deepdoc returned empty content" in message
+        assert "Figure: Figure" not in message
 
 
 class FakeLocalPdfParser:

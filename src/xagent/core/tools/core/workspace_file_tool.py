@@ -184,8 +184,17 @@ def _table_texts(tables: List[ParsedTable]) -> list[str]:
 
 
 def _figure_texts(figures: List[ParsedFigures]) -> list[str]:
-    """Return the caption of every parsed figure that carries one."""
-    return [f"Figure: {figure.text}" for figure in figures if figure.text]
+    """Return the caption of every parsed figure that carries a real one.
+
+    A figure the parser found no caption for goes on to chunking with a stand-in
+    text, which is not something the document says, so it is left out of what
+    the model reads.
+    """
+    return [
+        f"Figure: {figure.text}"
+        for figure in figures
+        if figure.text and not figure.metadata.get("caption_placeholder")
+    ]
 
 
 def _extract_with_python_docx(file_path: str) -> str | None:

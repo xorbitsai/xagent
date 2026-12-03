@@ -183,7 +183,11 @@ def _process_figure_element(
     # Ensure figure has text for proper processing
     figure_text = bbox.get("text", "").strip()
     if not figure_text:
+        # Chunking needs a non-empty text, but this one is ours rather than the
+        # parser's finding, so readers that show captions to a model can tell it
+        # from a caption that really is the word "Figure".
         figure_text = "Figure"
+        figure_metadata["caption_placeholder"] = True
 
     logger.debug(
         f"Processed figure: text='{bbox.get('text', '')[:50]}...', image_path={image_path}"

@@ -374,13 +374,14 @@ def _is_retryable_status(status: int) -> bool:
 def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
     """Return the server's ``Retry-After`` delay, when it sent a usable one.
 
-    Only the delta-seconds form is read. The HTTP-date form is not a delay this
-    client can size a wait from, and inventing one from the local clock would
-    be worse than falling back to the caller's own interval. The same applies
-    to a delta-seconds value no caller can wait for: the field has no upper
-    bound, and a number past :data:`MAX_RETRY_AFTER_SECONDS` -- or past the
-    float range, where it stops being finite -- is not a wait this client can
-    pass on.
+    Only the delta-seconds form is read, and only a wait it allows: the field
+    is ``1*DIGIT``, so a negative value is no hint. The HTTP-date form is not a
+    delay this client can size a wait from, and inventing one from the local
+    clock would be worse than falling back to the caller's own interval. The
+    same applies to a delta-seconds value no caller can wait for: the field has
+    no upper bound, and a number past :data:`MAX_RETRY_AFTER_SECONDS` -- or
+    past the float range, where it stops being finite -- is not a wait this
+    client can pass on.
     """
     value = response.headers.get("Retry-After")
     if value is None:
@@ -389,7 +390,7 @@ def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
         seconds = float(value)
     except ValueError:
         return None
-    if not math.isfinite(seconds) or seconds > MAX_RETRY_AFTER_SECONDS:
+    if seconds < 0 or not math.isfinite(seconds) or seconds > MAX_RETRY_AFTER_SECONDS:
         return None
     return seconds
 

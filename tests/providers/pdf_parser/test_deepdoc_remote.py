@@ -1244,6 +1244,7 @@ class TestRetryHint:
                 {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, None, id="http-date"
             ),
             pytest.param({}, None, id="no-header"),
+            pytest.param({"Retry-After": "-5"}, None, id="negative"),
             pytest.param(
                 {"Retry-After": str(MAX_RETRY_AFTER_SECONDS + 1)},
                 None,

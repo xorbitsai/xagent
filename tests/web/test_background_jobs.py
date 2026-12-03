@@ -4899,6 +4899,163 @@ def test_kb_document_job_settles_the_document_an_overtaken_upload_leaves(
         db.close()
 
 
+def test_kb_document_job_holds_a_third_upload_off_the_placeholder_deletion(
+    tmp_path, monkeypatch
+):
+    """The placeholder verdict and the deletion it licenses are one step.
+
+    The run whose rollback removes the row a superseded upload left asks whether
+    that row is a placeholder and then deletes it. A third upload of the same
+    path submitted between the two steps is admitted there, and its own run
+    stores the document row and the running status it will publish under, which
+    the deletion then takes with the placeholder. Both steps run in the
+    generation lock, which holds the admission off: nothing is stored in the
+    gap, and the third upload's row and status land once the rollback is done.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import sessionmaker
+
+    from xagent.core.tools.core.RAG_tools.core.schemas import (
+        DocumentProcessingStatus,
+    )
+    from xagent.core.tools.core.RAG_tools.file.register_document import (
+        register_document,
+    )
+    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
+        update_collection_stats_sync,
+    )
+    from xagent.core.tools.core.RAG_tools.pipelines.document_ingestion import (
+        _record_ingestion_status,
+    )
+    from xagent.web.api import kb as kb_api
+    from xagent.web.jobs.exceptions import BackgroundJobHandlerError
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
+    from xagent.web.services.kb_reference_protection import (
+        _ingest_generation,
+        _IngestGeneration,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _fail_recognition_on(monkeypatch, [(False, TOO_MANY_PAGES_REASON)])
+    collection = "third_upload_kb"
+    file_id = "51515151-5151-4151-8151-515151515151"
+    first_generation = "52525252-5252-4252-8252-525252525252"
+    third_generation = "53535353-5353-4353-8353-535353535353"
+    db_path = tmp_path / "kb-recognition-third-upload.db"
+    SessionLocal = _init_test_db(db_path)
+    # The third upload's own connection gives up on the write lock after 0.05 s.
+    other_engine = create_engine(f"sqlite:///{db_path}", connect_args={"timeout": 0.05})
+    OtherSession = sessionmaker(bind=other_engine)
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-third-upload",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the run that fails",
+            collection_existed_before=False,
+            document_existed_before=True,
+            generation_id=first_generation,
+            admit=True,
+        )
+        # The row the failing run finds is one an upload stopped before
+        # publishing left: registered, never published, not a chunk.
+        update_collection_stats_sync(collection_name=collection)
+        placeholder = register_document(
+            collection=collection,
+            source_path=str(staged_file),
+            file_id=file_id,
+            user_id=int(user.id),
+        )
+        assert placeholder["created"] is True
+        _, third_job, third_staged, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content of the third upload",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=third_generation,
+            staged_dir="stage-third",
+        )
+
+        def store_the_third_uploads_rows() -> str:
+            """Store the row and running status the third upload's run stores."""
+            registered = register_document(
+                collection=collection,
+                source_path=str(third_staged),
+                file_id=file_id,
+                user_id=int(user.id),
+            )
+            _record_ingestion_status(
+                collection,
+                registered["doc_id"],
+                status=DocumentProcessingStatus.RUNNING,
+                message="Document ingestion started.",
+                parse_hash=None,
+                user_id=int(user.id),
+            )
+            return registered["doc_id"]
+
+        held_off: list[str] = []
+        stored_in_the_gap: list[str] = []
+        real_delete_document = kb_api.delete_document
+
+        def delete_while_a_third_upload_arrives(*args, **kwargs):
+            with OtherSession() as other:
+                try:
+                    _admit_payload_target(other, third_job, file_sha256="2" * 64)
+                except OperationalError as exc:
+                    held_off.append(str(exc.orig))
+                else:
+                    # Its run stores its rows as soon as it is admitted, in its
+                    # own generation's scope.
+                    token = _ingest_generation.set(
+                        _IngestGeneration(dict(third_job.payload), OtherSession)
+                    )
+                    try:
+                        stored_in_the_gap.append(store_the_third_uploads_rows())
+                    finally:
+                        _ingest_generation.reset(token)
+                other.rollback()
+            return real_delete_document(*args, **kwargs)
+
+        monkeypatch.setattr(
+            kb_api, "delete_document", delete_while_a_third_upload_arrives
+        )
+
+        with pytest.raises(BackgroundJobHandlerError):
+            handle_kb_ingest_document(db, job)
+
+        # Nothing the third upload stored in the gap went with the placeholder.
+        assert _listed_document_ids(collection, int(user.id)) == stored_in_the_gap
+        # Its admission was held off for the whole rollback, so it stored none.
+        assert held_off == ["database is locked"]
+
+        # Its run stores the row and the running status it publishes under once
+        # the rollback is done, and both are its own.
+        update_collection_stats_sync(collection_name=collection)
+        _admit_payload_target(db, third_job, file_sha256="2" * 64)
+        doc_id = store_the_third_uploads_rows()
+        assert _listed_document_ids(collection, int(user.id)) == [doc_id]
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[file_id], user_id=int(user.id), is_admin=False, use_cache=False
+        ) == {file_id: "RUNNING"}
+    finally:
+        db.close()
+        other_engine.dispose()
+
+
 @pytest.mark.parametrize(
     "replacement_fails",
     [

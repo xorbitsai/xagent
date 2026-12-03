@@ -3755,21 +3755,30 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(
         db.close()
 
 
-def test_kb_document_job_clears_a_failed_re_import_status_before_it_waits(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "gives_up", [False, True], ids=["while-it-waits", "when-it-gives-up"]
+)
+def test_kb_document_job_clears_a_failed_re_import_status(
+    tmp_path, monkeypatch, gives_up: bool
 ):
     """The document a re-import found keeps reading as the working one.
 
     A re-import that could not parse records a failed ingestion status for the
     document it found, and the listing reads a document's status from that row
     before it looks at the chunks. The wait clears it, as the terminal rollback
-    does, so a document that is still indexed does not look failed while the
-    job waits.
+    does, so a document that is still indexed does not look failed -- while the
+    job waits, and for good when a frozen collection outlasts the wait budget
+    and the give-up ends the job after the staged file alone was removed.
     """
     from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
+    from xagent.web.jobs.exceptions import (
+        BackgroundJobDeferred,
+        BackgroundJobHandlerError,
+    )
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        _MIGRATION_DEFERRED_AT_KEY,
+        _MIGRATION_GIVE_UP_MESSAGE,
         handle_kb_ingest_document,
     )
     from xagent.web.services.kb_file_service import (
@@ -3777,17 +3786,18 @@ def test_kb_document_job_clears_a_failed_re_import_status_before_it_waits(
     )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
-    collection = "reimport_wait_kb"
+    wait_is_over = _pin_migration_wait_budget(monkeypatch) if gives_up else 0
+    collection = "reimport_status_kb"
     file_id = "34343434-3434-4434-8434-343434343434"
     generation_id = "35353535-3535-4535-8535-353535353535"
 
-    SessionLocal = _init_test_db(tmp_path / "kb-recognition-reimport-wait.db")
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-reimport-status.db")
     db = SessionLocal()
     try:
         user, seed_job, _, target_file = _staged_document_job(
             db,
             tmp_path,
-            username="kb-recognition-reimport-wait",
+            username="kb-recognition-reimport-status",
             collection=collection,
             file_id=file_id,
             filename="doc.txt",
@@ -3816,7 +3826,6 @@ def test_kb_document_job_clears_a_failed_re_import_status_before_it_waits(
             admit=True,
             file_sha256="1" * 64,
         )
-
         with pytest.raises(BackgroundJobDeferred):
             handle_kb_ingest_document(db, job)
 
@@ -3834,80 +3843,9 @@ def test_kb_document_job_clears_a_failed_re_import_status_before_it_waits(
             seed_result["doc_id"]
         ]
         assert while_waiting.documents[0].chunk_count == seed_result["chunk_count"]
-        assert staged_file.exists()
-    finally:
-        db.close()
-
-
-def test_kb_document_job_clears_a_re_import_failure_a_frozen_collection_abandons(
-    tmp_path, monkeypatch
-):
-    """The give-up path deletes only the staged file, so the status is gone.
-
-    The frozen collection outlasts the wait budget after the re-import's
-    failure was recorded, and the give-up path does not roll the run back: the
-    document the re-import found and its indexed content stay for good, so the
-    failure status this run wrote has to be cleared before the waits, or the
-    listing reports a working document as failed for good.
-    """
-    from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _MIGRATION_DEFERRED_AT_KEY,
-        _MIGRATION_GIVE_UP_MESSAGE,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_file_service import (
-        aggregate_uploaded_file_statuses,
-    )
-
-    _prepare_real_ingest(tmp_path, monkeypatch)
-    wait_is_over = _pin_migration_wait_budget(monkeypatch)
-    collection = "reimport_frozen_kb"
-    file_id = "36363636-3636-4636-8636-363636363636"
-    generation_id = "37373737-3737-4737-8737-373737373737"
-
-    SessionLocal = _init_test_db(tmp_path / "kb-recognition-reimport-frozen.db")
-    db = SessionLocal()
-    try:
-        user, seed_job, _, target_file = _staged_document_job(
-            db,
-            tmp_path,
-            username="kb-recognition-reimport-frozen",
-            collection=collection,
-            file_id=file_id,
-            filename="doc.txt",
-            mime_type="text/plain",
-            contents=b"seeded content",
-            collection_existed_before=False,
-            document_existed_before=False,
-        )
-        seed_result = handle_kb_ingest_document(db, seed_job)
-        assert seed_result["status"] == "success"
-
-        _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
-        _, job, staged_file, _ = _staged_document_job(
-            db,
-            tmp_path,
-            user=user,
-            collection=collection,
-            file_id=file_id,
-            filename="doc.txt",
-            mime_type="text/plain",
-            contents=b"re-imported content",
-            collection_existed_before=True,
-            document_existed_before=True,
-            generation_id=generation_id,
-            staged_dir="stage-reimport",
-            admit=True,
-            file_sha256="1" * 64,
-        )
-        with pytest.raises(BackgroundJobDeferred):
-            handle_kb_ingest_document(db, job)
-
+        if not gives_up:
+            assert staged_file.exists()
+            return
         # The upgrade starts while the job waits, outlasting its wait budget.
         _freeze_collection(monkeypatch)
         with pytest.raises(BackgroundJobDeferred):

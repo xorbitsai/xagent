@@ -3,7 +3,9 @@
 Scope note: these are mocked against the REST API v2 contract published at
 apidocs.chargebee.com. They pin the request this module builds and how it
 translates a response; they cannot show that the documented shape matches a
-live site, which is still outstanding (xorbitsai/xagent-saas#2466).
+live site. That was checked separately against a live AU-hosted test site
+(xorbitsai/xagent-saas#2467), which is where the array-shaped next_offset
+covered below came from.
 """
 
 import asyncio

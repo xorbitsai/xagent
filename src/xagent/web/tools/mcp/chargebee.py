@@ -18,9 +18,10 @@ Configuration: ``CHARGEBEE_SITE`` (the ``acme`` in ``acme.chargebee.com``) and
 name and an empty password.
 
 Scope note: written against the published API v2 contract and covered by
-mocked tests; it has not been exercised against a live site. The API reference
-shows ``https://{site}.chargebee.com/api/v2`` for every data center, and that
-has not been checked against an EU or AU site either.
+mocked tests. All eight tools were also run against a live AU-hosted test site
+with a read-only key (xorbitsai/xagent-saas#2467): ``{site}.chargebee.com``
+served the API there, as the reference shows for every data center. EU-hosted
+sites have not been checked.
 """
 
 import json

@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from xagent.core.tools.core import pdf_text_layer
+from xagent.core.tools.core.document_cache import cache_dir_for_workspace
 from xagent.core.tools.core.document_parser import (
     DocumentCapabilities,
     DocumentParseArgs,
@@ -49,6 +50,27 @@ def local_pdf_switch_unset(monkeypatch):
     the tests that assert the default parser chain down the text-layer branch.
     """
     monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+
+
+@pytest.fixture
+def document_cache_root(tmp_path, monkeypatch):
+    """Point the document cache at ``tmp_path`` for a test that reads a document.
+
+    ``read_file`` stores the text it parsed for a document under the storage
+    root, whose shipped default is the user's home directory, so a test that
+    reads a document without this fixture leaves an entry outside ``tmp_path``.
+    The default itself is covered by the config tests, which do not use it.
+    """
+    root = tmp_path / "storage"
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(root))
+    return root
+
+
+def assert_document_cached_under(root, workspace):
+    """Assert this document read cached its text under the test's storage root."""
+    scope_dir = cache_dir_for_workspace(workspace)
+    assert scope_dir.is_relative_to(root)
+    assert list(scope_dir.glob("*.json"))
 
 
 class TestIsDocumentFile:
@@ -263,7 +285,7 @@ class TestExtractTextFromDocument:
 class TestWorkspaceFileOperationsDocumentParsing:
     """Test document parsing in WorkspaceFileOperations."""
 
-    def test_read_pdf_file(self, tmp_path):
+    def test_read_pdf_file(self, tmp_path, document_cache_root):
         """Test reading a PDF file through workspace operations."""
         # Create workspace
         workspace = TaskWorkspace("test_task", str(tmp_path))
@@ -287,8 +309,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.pdf")
             assert content == "Extracted PDF content"
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_docx_file(self, tmp_path):
+    def test_read_docx_file(self, tmp_path, document_cache_root):
         """Test reading a DOCX file through workspace operations."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -311,8 +334,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.docx")
             assert content == "Extracted DOCX content"
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_csv_as_document(self, tmp_path):
+    def test_read_csv_as_document(self, tmp_path, document_cache_root):
         """Test reading a CSV file as a document."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -335,8 +359,9 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.csv")
             assert "name,age" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
-    def test_read_markdown_as_document(self, tmp_path):
+    def test_read_markdown_as_document(self, tmp_path, document_cache_root):
         """Test reading a Markdown file as a document."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -359,6 +384,7 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("test.md")
             assert "Test Document" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
     def test_read_regular_text_file_not_affected(self, tmp_path):
         """Test that regular text files are read normally without document parsing."""
@@ -402,7 +428,7 @@ class TestWorkspaceFileOperationsDocumentParsing:
         assert isinstance(content, str)
         assert len(content) == 4  # Each byte becomes a character
 
-    def test_read_file_from_output_directory(self, tmp_path):
+    def test_read_file_from_output_directory(self, tmp_path, document_cache_root):
         """Test reading document file from output directory."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -425,12 +451,15 @@ class TestWorkspaceFileOperationsDocumentParsing:
         ):
             content = ops.read_file("output.pdf")
             assert content == "Output PDF content"
+        assert_document_cached_under(document_cache_root, workspace)
 
 
 class TestDocumentParsingIntegration:
     """Integration tests for document parsing with real file handling."""
 
-    def test_document_file_detection_and_parsing_flow(self, tmp_path):
+    def test_document_file_detection_and_parsing_flow(
+        self, tmp_path, document_cache_root
+    ):
         """Test the complete flow from file detection to parsing."""
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
@@ -456,6 +485,7 @@ class TestDocumentParsingIntegration:
         ):
             content = ops.read_file("integration.pdf")
             assert "Integration test content" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
     def test_non_document_file_normal_read_flow(self, tmp_path):
         """Test that non-document files use normal read flow."""
@@ -785,7 +815,9 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         with pytest.raises(RuntimeError, match="boom"):
             extract_document(str(pdf))
 
-    def test_read_file_returns_the_text_layer_text(self, monkeypatch, tmp_path):
+    def test_read_file_returns_the_text_layer_text(
+        self, monkeypatch, tmp_path, document_cache_root
+    ):
         workspace = TaskWorkspace("test_task", str(tmp_path))
         ops = WorkspaceFileOperations(workspace)
         pdf_path = write_pdf(
@@ -801,6 +833,7 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert pdf_path.name == "report.pdf"
         assert "[Note: full recognition of this PDF was unavailable" in content
         assert "Extractable first page" in content
+        assert_document_cached_under(document_cache_root, workspace)
 
 
 class TestExtractDocumentWithLocalDeepdoc:

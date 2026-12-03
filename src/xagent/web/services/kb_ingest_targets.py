@@ -115,7 +115,7 @@ def admit_kb_ingest_target(
         return target
 
 
-def _generation_owns_target(
+def is_latest_kb_ingest_generation(
     db: Session,
     *,
     user_id: int,
@@ -123,7 +123,12 @@ def _generation_owns_target(
     target_path: str,
     generation_id: str | None,
 ) -> bool:
-    """Whether ``generation_id`` still owns the target, read under its lock."""
+    """Whether ``generation_id`` still owns the target, read under its lock.
+
+    The ``SELECT ... FOR UPDATE`` holds only where the database has row locks,
+    and the transaction the answer was read under ends with it: a caller that
+    acts on the answer needs :func:`hold_kb_ingest_generation` instead.
+    """
     if not generation_id:
         return False
 
@@ -143,27 +148,10 @@ def _generation_owns_target(
     )
 
 
-def is_latest_kb_ingest_generation(
-    db: Session,
-    *,
-    user_id: int,
-    collection: str,
-    target_path: str,
-    generation_id: str | None,
-) -> bool:
-    return _generation_owns_target(
-        db,
-        user_id=user_id,
-        collection=collection,
-        target_path=target_path,
-        generation_id=generation_id,
-    )
-
-
 def _hold_admission_barrier(db: Session) -> bool:
     """Take the barrier an admission of this target has to wait for.
 
-    A database with row locks provides it in ``_generation_owns_target``'s
+    A database with row locks provides it in ``is_latest_kb_ingest_generation``'s
     ``SELECT ... FOR UPDATE``. SQLite ignores that clause, and pysqlite opens a
     transaction only before a write, so there a read takes no lock and an
     admission on another connection is not held off by it at all: the barrier
@@ -222,7 +210,7 @@ def hold_kb_ingest_generation(
     if not _hold_admission_barrier(db):
         yield False
         return
-    owned = _generation_owns_target(
+    owned = is_latest_kb_ingest_generation(
         db,
         user_id=user_id,
         collection=collection,

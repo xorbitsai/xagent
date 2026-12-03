@@ -1,7 +1,7 @@
 """seed built-in Zoho Desk (OAuth) MCP connector, hidden
 
 Revision ID: 20261201_seed_zoho_desk
-Revises: 20261201_user_oauth_account_prefs
+Revises: 20261202_xinference_widget_bind
 Create Date: 2026-12-01 00:00:00.000000
 
 """
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # revision identifiers, used by Alembic.
 revision: str = "20261201_seed_zoho_desk"
-down_revision: Union[str, None] = "20261201_user_oauth_account_prefs"
+down_revision: Union[str, None] = "20261202_xinference_widget_bind"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

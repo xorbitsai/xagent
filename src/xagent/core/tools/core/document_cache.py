@@ -580,7 +580,8 @@ def _write_entry(
     """Store the entry unless its lifetime is zero or the cache cannot be written.
 
     An entry that would expire immediately is not stored at all. A write that
-    fails -- a read-only directory, a full disk, a replace that raises -- is
+    fails for any reason -- a read-only directory, a full disk, a replace that
+    raises, a payload that cannot be serialized, a prune that fails -- is
     logged and dropped: the text this call produced is already in hand, so a
     cache that cannot be written costs the next read a parse, not this one.
     """
@@ -596,7 +597,7 @@ def _write_entry(
             complete_ttl=complete_ttl,
             partial_ttl=partial_ttl,
         )
-    except OSError as exc:
+    except Exception as exc:
         logger.warning(
             "Could not write document cache entry %s (%s)",
             cache_path.name,

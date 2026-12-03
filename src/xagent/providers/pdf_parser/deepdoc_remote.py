@@ -85,6 +85,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import time
 from io import BytesIO
 from pathlib import Path
@@ -155,6 +156,13 @@ TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
 # How much of the gateway's error message reaches the log line and the
 # exception: enough to identify the failure, not a whole HTML error page.
 ERROR_MESSAGE_MAX_CHARS = 300
+
+# The longest ``Retry-After`` this client takes at its word. The header is
+# ``1*DIGIT`` with no upper bound, so a response could otherwise ask a caller to
+# wait for years -- or, past the float range, report infinity. A week is far
+# longer than any outage a caller here can bridge, so anything past it means
+# "the service did not give a usable wait" and the caller's own interval applies.
+MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 
 ProgressCallback = Callable[[float, str], None]
 SaveImage = Callable[[bytes], str]
@@ -368,15 +376,22 @@ def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
 
     Only the delta-seconds form is read. The HTTP-date form is not a delay this
     client can size a wait from, and inventing one from the local clock would
-    be worse than falling back to the caller's own interval.
+    be worse than falling back to the caller's own interval. The same applies
+    to a delta-seconds value no caller can wait for: the field has no upper
+    bound, and a number past :data:`MAX_RETRY_AFTER_SECONDS` -- or past the
+    float range, where it stops being finite -- is not a wait this client can
+    pass on.
     """
     value = response.headers.get("Retry-After")
     if value is None:
         return None
     try:
-        return float(value)
+        seconds = float(value)
     except ValueError:
         return None
+    if not math.isfinite(seconds) or seconds > MAX_RETRY_AFTER_SECONDS:
+        return None
+    return seconds
 
 
 def _report_http_error(
@@ -424,12 +439,16 @@ def _reason_for_token_status(status: int) -> str:
     )
 
 
-def _report_token_error(response: httpx.Response) -> tuple[str, str, bool]:
+def _report_token_error(
+    response: httpx.Response,
+) -> tuple[str, str, bool, Optional[float]]:
     """Log why the credential exchange failed.
 
-    Returns ``(reason, detail, retryable)``: only a busy or failing service is
-    worth asking again; a refused or misrouted exchange fails the same way.
-    Raises nothing, for the same reason as :func:`_report_http_error`.
+    Returns ``(reason, detail, retryable, retry_after_seconds)``: only a busy or
+    failing service is worth asking again; a refused or misrouted exchange
+    fails the same way. A busy one may still say how long it needs, exactly as
+    it can for the parse request, so the caller's wait can match it instead of
+    guessing. Raises nothing, for the same reason as :func:`_report_http_error`.
     """
     code, message = _error_details(response)
     detail = _http_error_detail(response.status_code, code, message)
@@ -438,6 +457,7 @@ def _report_token_error(response: httpx.Response) -> tuple[str, str, bool]:
         _reason_for_token_status(response.status_code),
         detail,
         _is_retryable_status(response.status_code),
+        _retry_after_seconds(response),
     )
 
 
@@ -513,11 +533,12 @@ def _post_pdf(
     try:
         headers = _build_headers(base_url, transport)
     except httpx.HTTPStatusError as exc:
-        reason, detail, retryable = _report_token_error(exc.response)
+        reason, detail, retryable, retry_after = _report_token_error(exc.response)
         raise DeepDocRemoteError(
             f"Remote DeepDoc token exchange failed: {detail}",
             reason=reason,
             retryable=retryable,
+            retry_after_seconds=retry_after,
         ) from exc
 
     def _send(filename: str, fh: Any) -> dict[str, Any]:

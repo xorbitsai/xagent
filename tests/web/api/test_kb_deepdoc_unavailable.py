@@ -164,6 +164,13 @@ async def _post_ingest(tmp_path, result: IngestionResult):
     ("result_kwargs", "expected_retry_after"),
     [
         pytest.param({"retry_after_seconds": 7.0}, "7", id="service-named-a-wait"),
+        pytest.param(
+            # The route passes the hint on as it came, however long it is: a
+            # busy service's ten minutes is the caller's to wait or to drop.
+            {"retry_after_seconds": 600.0},
+            "600",
+            id="service-named-a-long-wait",
+        ),
         pytest.param({}, "60", id="fallback-to-the-configured-interval"),
         pytest.param(
             {"retryable": False, "retry_after_seconds": 7.0},

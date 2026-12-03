@@ -33,6 +33,7 @@ import pytest
 from xagent.providers.pdf_parser.deepdoc_remote import (
     ERROR_MESSAGE_MAX_CHARS,
     IMAGE_SCOPE,
+    MAX_RETRY_AFTER_SECONDS,
     MAX_ZOOMIN,
     PARSE_ENDPOINT,
     REASON_BUSY,
@@ -118,6 +119,7 @@ def routed_transport(
     token: str = "jwt-token",
     token_status: int = 200,
     token_payload: Any = None,
+    token_headers: Optional[dict[str, str]] = None,
     parse_status: int = 200,
     sink: Optional[list[httpx.Request]] = None,
 ) -> httpx.MockTransport:
@@ -137,7 +139,9 @@ def routed_transport(
                 if token_payload is not None
                 else {"access_token": token, "token_type": "bearer"}
             )
-            return httpx.Response(token_status, json=body, request=request)
+            return httpx.Response(
+                token_status, json=body, headers=token_headers, request=request
+            )
         return httpx.Response(parse_status, json=parse_payload, request=request)
 
     return httpx.MockTransport(handler)
@@ -794,21 +798,50 @@ class TestParseDocumentRemoteFailures:
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
 
     @pytest.mark.parametrize(
-        ("status", "token_payload", "expected_detail", "retryable"),
+        (
+            "status",
+            "token_payload",
+            "token_headers",
+            "expected_detail",
+            "retryable",
+            "retry_after_seconds",
+        ),
         [
             pytest.param(
                 404,
                 {"error": {"code": "not_found", "message": "no such route"}},
+                None,
                 "HTTP 404, code not_found: no such route",
                 False,
+                None,
                 id="missing-endpoint",
             ),
             pytest.param(
                 500,
                 {"error": {"message": "database down"}},
+                None,
                 "HTTP 500: database down",
                 True,
+                None,
                 id="server-error",
+            ),
+            pytest.param(
+                429,
+                {"error": {"message": "too many token requests"}},
+                {"Retry-After": "600"},
+                "HTTP 429: too many token requests",
+                True,
+                600.0,
+                id="busy-service-names-its-wait",
+            ),
+            pytest.param(
+                503,
+                {"error": {"message": "auth backend restarting"}},
+                {"Retry-After": "600"},
+                "HTTP 503: auth backend restarting",
+                True,
+                600.0,
+                id="failing-service-names-its-wait",
             ),
         ],
     )
@@ -819,8 +852,10 @@ class TestParseDocumentRemoteFailures:
         caplog: pytest.LogCaptureFixture,
         status: int,
         token_payload: Any,
+        token_headers: Optional[dict[str, str]],
         expected_detail: str,
         retryable: bool,
+        retry_after_seconds: Optional[float],
     ) -> None:
         """No document is on the wire yet, so this is not a rejected document."""
         source = tmp_path / "report.pdf"
@@ -841,6 +876,7 @@ class TestParseDocumentRemoteFailures:
                         sample_payload(),
                         token_status=status,
                         token_payload=token_payload,
+                        token_headers=token_headers,
                         sink=requests,
                     ),
                 )
@@ -852,6 +888,8 @@ class TestParseDocumentRemoteFailures:
         # Only a failing service is worth asking again; a misrouted exchange
         # fails identically next time.
         assert excinfo.value.retryable is retryable
+        # A busy exchange can name its wait, the same way the parse request can.
+        assert excinfo.value.retry_after_seconds == retry_after_seconds
         assert [request.url.path for request in requests] == [TOKEN_ENDPOINT]
         assert f"Remote DeepDoc token exchange failed: {expected_detail}" in (
             caplog.text
@@ -1206,6 +1244,19 @@ class TestRetryHint:
                 {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, None, id="http-date"
             ),
             pytest.param({}, None, id="no-header"),
+            pytest.param(
+                {"Retry-After": str(MAX_RETRY_AFTER_SECONDS + 1)},
+                None,
+                id="past-the-longest-wait-a-caller-can-bridge",
+            ),
+            # A week is already the ceiling; 400 digits is what a broken server
+            # sends, and it parses to infinity -- which no caller can turn into
+            # a countdown.
+            pytest.param(
+                {"Retry-After": "1" + "0" * 399},
+                None,
+                id="four-hundred-digits",
+            ),
         ],
     )
     def test_only_a_delta_seconds_retry_after_is_a_wait_this_client_can_size(

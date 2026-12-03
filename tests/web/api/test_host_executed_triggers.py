@@ -794,3 +794,126 @@ def test_ambiguous_claim_failure_is_unsettled_evidence_not_a_guess() -> None:
     assert _run_row(int(run.id)).status == TriggerRunStatus.RUNNING.value
     assert _unsettled_total() == before + 1
     assert recorder.calls == []
+
+
+async def _fire_host_run_async(trigger_id: int, source_event_id: str) -> int:
+    db = _direct_db_session()
+    try:
+        trigger = db.query(AgentTrigger).filter(AgentTrigger.id == trigger_id).one()
+        fired, _ = await fire_trigger(
+            db,
+            trigger=trigger,
+            event_payload={"a": 1},
+            source_event_id=source_event_id,
+            wait_for_completion=True,
+        )
+        return int(fired.id)
+    finally:
+        db.close()
+
+
+def _fire_host_run(trigger_id: int, source_event_id: str) -> int:
+    return asyncio.run(_fire_host_run_async(trigger_id, source_event_id))
+
+
+def test_host_run_within_deadline_completes_normally() -> None:
+    async def executor(_run: HostTriggerRun) -> None:
+        await asyncio.sleep(0.01)
+
+    register_trigger_executor("hostx", executor)
+    trigger_id = _make_trigger(executor="hostx")
+    with patch.object(triggers, "get_host_trigger_run_timeout_seconds", lambda: 5.0):
+        run_id = _fire_host_run(trigger_id, "evt-ok")
+
+    row = _run_row(run_id)
+    assert row.status == TriggerRunStatus.COMPLETED.value
+    assert row.error_message is None
+
+
+def test_hung_host_run_is_cancelled_and_failed_at_the_deadline() -> None:
+    state: dict[str, bool] = {"cancelled": False}
+
+    async def executor(_run: HostTriggerRun) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+
+    register_trigger_executor("hostx", executor)
+    trigger_id = _make_trigger(executor="hostx")
+
+    async def go() -> int:
+        # A missing deadline must fail the test, not hang it.
+        run_id = await asyncio.wait_for(
+            _fire_host_run_async(trigger_id, "evt-hung"), timeout=5.0
+        )
+        # Checked before the loop shuts down: the deadline itself cancelled it.
+        assert state["cancelled"] is True
+        return run_id
+
+    with patch.object(triggers, "get_host_trigger_run_timeout_seconds", lambda: 0.2):
+        run_id = asyncio.run(go())
+
+    row = _run_row(run_id)
+    assert row.status == TriggerRunStatus.FAILED.value
+    assert "TimeoutError" in (row.error_message or "")
+    assert "deadline" in (row.error_message or "")
+    assert row.finished_at is not None
+    db = _direct_db_session()
+    try:
+        trigger = db.query(AgentTrigger).filter(AgentTrigger.id == trigger_id).one()
+        assert "deadline" in (trigger.last_error or "")
+    finally:
+        db.close()
+    # The lease is released: no host run is left owned by this process.
+    assert triggers._host_run_tasks == {}
+    assert not _hold_kinds()
+
+
+def test_host_that_ignores_cancellation_cannot_overwrite_the_timed_out_run() -> None:
+    finished: dict[str, bool] = {}
+
+    async def stubborn(_run: HostTriggerRun) -> None:
+        # Swallows the deadline cancellation, then "completes" afterwards.
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.4)
+        finished["late"] = True
+
+    async def go() -> int:
+        register_trigger_executor("hostx", stubborn)
+        trigger_id = _make_trigger(executor="hostx")
+        db = _direct_db_session()
+        try:
+            trigger = db.query(AgentTrigger).filter(AgentTrigger.id == trigger_id).one()
+            fired, _ = await fire_trigger(
+                db,
+                trigger=trigger,
+                event_payload={"a": 1},
+                source_event_id="evt-late",
+                wait_for_completion=True,
+            )
+        finally:
+            db.close()
+        # Timed out and settled while the host coroutine is still alive.
+        assert _run_row(int(fired.id)).status == TriggerRunStatus.FAILED.value
+        assert "late" not in finished
+        await asyncio.sleep(0.8)
+        assert finished["late"] is True
+        # A late success write (what a host finishing after the deadline would
+        # produce) must not turn the timed-out run back into COMPLETED.
+        triggers._finish_host_trigger_run(int(fired.id), None)
+        return int(fired.id)
+
+    with (
+        patch.object(triggers, "get_host_trigger_run_timeout_seconds", lambda: 0.2),
+        patch.object(triggers, "_HOST_EXECUTOR_CANCEL_GRACE_SECONDS", 0.1),
+    ):
+        run_id = asyncio.run(go())
+
+    row = _run_row(run_id)
+    assert row.status == TriggerRunStatus.FAILED.value
+    assert "TimeoutError" in (row.error_message or "")

@@ -18,6 +18,7 @@ from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from ...config import get_host_trigger_run_timeout_seconds
 from ...core.tools.adapters.vibe.connector_runtime import (
     ERROR_RUNTIME_SECRET_UNAVAILABLE,
     ERROR_SCHEDULED_SECRET_UNAVAILABLE,
@@ -56,6 +57,7 @@ from .task_orchestrator import (
 )
 from .time_utils import coerce_utc as _coerce_utc
 from .trigger_executors import (
+    HostTriggerExecutor,
     HostTriggerRun,
     get_trigger_executor,
     registered_trigger_executor_kinds,
@@ -2312,6 +2314,64 @@ async def _settle_host_trigger_run(run_id: int, error_message: str | None) -> No
     )
 
 
+# How long a cancelled host executor gets to unwind before it is abandoned.
+_HOST_EXECUTOR_CANCEL_GRACE_SECONDS = 10.0
+
+
+def _abandon_host_executor(task: asyncio.Future[None], run_id: int) -> None:
+    """Let a host coroutine that ignores cancellation finish unobserved."""
+
+    def _consume(done: asyncio.Future[None]) -> None:
+        if not done.cancelled() and done.exception() is not None:
+            logger.warning(
+                "Abandoned host executor for trigger run %s ended with an error",
+                run_id,
+                exc_info=done.exception(),
+            )
+
+    task.add_done_callback(_consume)
+
+
+async def _await_host_executor(
+    executor: HostTriggerExecutor, host_run: HostTriggerRun
+) -> str | None:
+    """Run the host executor under the run deadline.
+
+    Returns None when it finished (a raised error propagates), or the failure
+    text when the deadline expired. On expiry the coroutine is cancelled and
+    given a short grace to unwind; one that ignores cancellation is abandoned.
+    Either way the caller settles the run once: a host that finishes late can
+    no longer reach the run, because the terminal write only moves RUNNING rows.
+    """
+    timeout = get_host_trigger_run_timeout_seconds()
+    task = asyncio.ensure_future(executor(host_run))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        _, pending = await asyncio.wait(
+            {task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS
+        )
+        if pending:
+            _abandon_host_executor(task, host_run.run_id)
+        raise
+    if done:
+        task.result()
+        return None
+    task.cancel()
+    _, pending = await asyncio.wait({task}, timeout=_HOST_EXECUTOR_CANCEL_GRACE_SECONDS)
+    if pending:
+        _abandon_host_executor(task, host_run.run_id)
+    elif not task.cancelled():
+        task.exception()  # mark retrieved; the run is failed as timed out
+    logger.error(
+        "Host executor for trigger run %s exceeded its %gs deadline",
+        host_run.run_id,
+        timeout,
+    )
+    return f"TimeoutError: host executor exceeded the {timeout:g}s run deadline"
+
+
 async def _execute_host_trigger_run(host_run: HostTriggerRun) -> None:
     executor = get_trigger_executor(host_run.executor)
     error_message: str | None = None
@@ -2320,7 +2380,7 @@ async def _execute_host_trigger_run(host_run: HostTriggerRun) -> None:
             raise TriggerServiceError(
                 f"Trigger executor {host_run.executor!r} is not registered"
             )
-        await executor(host_run)
+        error_message = await _await_host_executor(executor, host_run)
     except asyncio.CancelledError:
         await _settle_host_trigger_run(host_run.run_id, "Cancelled: executor stopped")
         raise

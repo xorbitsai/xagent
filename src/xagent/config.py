@@ -287,6 +287,7 @@ TRIGGER_DISPATCHER_BATCH_SIZE = "XAGENT_TRIGGER_DISPATCHER_BATCH_SIZE"
 TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS = (
     "XAGENT_TRIGGER_DISPATCHER_STARTUP_JITTER_SECONDS"
 )
+HOST_TRIGGER_RUN_TIMEOUT_SECONDS = "XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS"
 TRIGGER_CALLBACK_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_RATE_LIMIT"
 TRIGGER_CALLBACK_IP_RATE_LIMIT = "XAGENT_TRIGGER_CALLBACK_IP_RATE_LIMIT"
 TRIGGER_CRUD_RATE_LIMIT = "XAGENT_TRIGGER_CRUD_RATE_LIMIT"
@@ -1592,6 +1593,15 @@ def get_standby_step_timeout_seconds() -> float:
     fails with its name instead of leaving the host waiting in silence.
     """
     return _positive_seconds_env(STANDBY_STEP_TIMEOUT_SECONDS, 60.0)
+
+
+def get_host_trigger_run_timeout_seconds() -> float:
+    """Deadline for one host-executed trigger run (``XAGENT_HOST_TRIGGER_RUN_TIMEOUT_SECONDS``).
+
+    Default 1800 s, matching the host's scheduled-run deadline. On expiry the
+    executor is cancelled and the run is recorded FAILED with a timeout reason.
+    """
+    return _positive_seconds_env(HOST_TRIGGER_RUN_TIMEOUT_SECONDS, 1800.0)
 
 
 def get_sandbox_startup_cleanup_timeout_seconds() -> float:

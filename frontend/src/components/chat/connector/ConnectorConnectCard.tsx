@@ -85,6 +85,11 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
 
   const busy = state === "saving" || state === "signing" || skipping
   const locked = busy || !pending
+  // What the card can do right now, read by a callback that outlives its render
+  // (the account dialog's submit), so a stale one cannot start a sign-in.
+  const liveRef = useRef({ pending, busy, state })
+  liveRef.current = { pending, busy, state }
+  const attemptRef = useRef(0)
   const ready = connector.fields.every((f) => (values[f.key] ?? "").trim() !== "")
 
   const submit = async (event: React.FormEvent) => {
@@ -132,7 +137,8 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
   }
 
   const signIn = async (account?: string) => {
-    if (locked || !connector.provider) return
+    const live = liveRef.current
+    if (!live.pending || live.busy || (live.state !== "idle" && live.state !== "failed") || !connector.provider) return
     if (connector.oauth_account_input && account === undefined) {
       askAccount(false)
       return
@@ -142,7 +148,15 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
     setNativeError(null)
     setState("signing")
     try {
-      const popup = await openBuiltinOAuthPopup({ provider: connector.provider, appId: connector.app_id, account })
+      // Its own window per attempt: the seeded connect-apps widget may be
+      // signing in to the same provider under the shared window name.
+      attemptRef.current += 1
+      const popup = await openBuiltinOAuthPopup({
+        provider: connector.provider,
+        appId: connector.app_id,
+        account,
+        windowName: `${connector.provider}OAuth-chat-${connector.interaction_id}-${attemptRef.current}`,
+      })
       if (!mountedRef.current) return
       if (!popup.success) {
         setNativeError(popup.popupBlocked ? "connector.connect.nativePopupBlocked" : "connector.connect.nativeSignInFailed")

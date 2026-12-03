@@ -44,8 +44,12 @@ export function openBuiltinOAuthPopup(options: {
    * (lib/oauth-account.ts). Omit for every other provider: the backend
    * rejects the parameter there. */
   account?: string;
+  /** A window name of this attempt's own. The default is shared per provider,
+   * so a second launch for the same provider would navigate and later close
+   * the first attempt's popup; pass one when two callers can overlap. */
+  windowName?: string;
 }): Promise<OpenBuiltinOAuthPopupResult> {
-  const { provider, appId, account } = options;
+  const { provider, appId, account, windowName } = options;
   // The backend echoes this same value back as the postMessage's `provider`
   // field (auth.py: `provider: app_id or provider`) - matching against it
   // below is what lets a concurrent second connect's success message not
@@ -57,7 +61,7 @@ export function openBuiltinOAuthPopup(options: {
     const top = window.screenY + (window.outerHeight - POPUP_HEIGHT) / 2;
     const popup = openOAuthAuthorizationPopup({
       provider, appId, account,
-      name: `${provider}OAuth`,
+      name: windowName || `${provider}OAuth`,
       features: `width=${POPUP_WIDTH},height=${POPUP_HEIGHT},left=${left},top=${top},scrollbars=yes`,
     });
 

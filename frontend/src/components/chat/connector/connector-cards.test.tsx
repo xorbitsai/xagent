@@ -379,7 +379,10 @@ describe("ConnectorConnectCard native route", () => {
     api.completeConnector.mockResolvedValue(result({ secretMasked: null, taskResumed: true }))
     render(<ConnectorConnectCard {...props()} />)
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
-    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith({ provider: "google", appId: "google-calendar", account: undefined })
+    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith({
+      provider: "google", appId: "google-calendar", account: undefined,
+      windowName: expect.stringContaining(`googleOAuth-chat-${googleConnector.interaction_id}`),
+    })
     expect(api.completeConnector).toHaveBeenCalledWith(googleConnector.interaction_id)
     expect(screen.getByText("Connected")).toBeInTheDocument()
     expect(screen.queryByText(/stored in your vault/)).toBeNull()
@@ -422,8 +425,30 @@ describe("ConnectorConnectCard native route", () => {
     expect(popup.openBuiltinOAuthPopup).not.toHaveBeenCalled()
     fireEvent.change(await screen.findByLabelText("Zendesk subdomain"), { target: { value: "Acme" } })
     await act(async () => { fireEvent.submit(screen.getByLabelText("Zendesk subdomain").closest("form")!) })
-    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith({ provider: "zendesk", appId: "zendesk", account: "acme" })
+    expect(popup.openBuiltinOAuthPopup).toHaveBeenCalledWith(expect.objectContaining({ provider: "zendesk", appId: "zendesk", account: "acme" }))
     expect(screen.getByText("Connected")).toBeInTheDocument()
+  })
+
+  it("a retry opens a window of its own, never the shared provider one", async () => {
+    popup.openBuiltinOAuthPopup.mockResolvedValue({ success: false })
+    render(<ConnectorConnectCard {...props()} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" })) })
+    const names = popup.openBuiltinOAuthPopup.mock.calls.map((c) => c[0].windowName)
+    expect(names).toHaveLength(2)
+    expect(new Set(names).size).toBe(2)
+    expect(names.every((n) => n !== "googleOAuth")).toBe(true)
+  })
+
+  it("an open account step cannot start a sign-in once the card is no longer actionable", async () => {
+    const view = render(<ConnectorConnectCard {...props({ connector: zendeskConnector })} />)
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in with Zendesk" })) })
+    fireEvent.change(await screen.findByLabelText("Zendesk subdomain"), { target: { value: "acme" } })
+    const form = screen.getByLabelText("Zendesk subdomain").closest("form")!
+    view.rerender(<ConnectorConnectCard {...props({ connector: zendeskConnector, pending: false })} />)
+    await act(async () => { fireEvent.submit(form) })
+    expect(popup.openBuiltinOAuthPopup).not.toHaveBeenCalled()
+    expect(api.completeConnector).not.toHaveBeenCalled()
   })
 
   it("is read-only when the task is not waiting on it", async () => {

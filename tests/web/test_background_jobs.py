@@ -4129,12 +4129,16 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
 
 
 @pytest.mark.parametrize(
-    "placeholder_left",
-    [False, True],
-    ids=["before-the-wait", "before-the-placeholder-deletion"],
+    "placeholder_left, terminal",
+    [(False, False), (True, True), (False, True)],
+    ids=[
+        "before-the-wait",
+        "before-the-placeholder-deletion",
+        "before-the-row-deletion",
+    ],
 )
 def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
-    tmp_path, monkeypatch, placeholder_left: bool
+    tmp_path, monkeypatch, placeholder_left: bool, terminal: bool
 ):
     """On SQLite the ownership answer is fenced by the write lock, not the row.
 
@@ -4147,6 +4151,9 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
     lands once the run is done. The id is shared with every upload of the path,
     so an admission landing between the two steps would hand the newer upload's
     document row, and the status it stores under it, to the deletion.
+
+    The terminal rollback deletes the row a run registered in the same block:
+    the third parameter is that case with ``placeholder_left`` off.
     """
     from sqlalchemy import create_engine
     from sqlalchemy.exc import OperationalError
@@ -4180,11 +4187,7 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
     _prepare_real_ingest(tmp_path, monkeypatch)
     _fail_recognition_on(
         monkeypatch,
-        [
-            (False, TOO_MANY_PAGES_REASON)
-            if placeholder_left
-            else (True, RECOGNITION_REASON)
-        ],
+        [(False, TOO_MANY_PAGES_REASON) if terminal else (True, RECOGNITION_REASON)],
     )
     collection = "sqlite_fenced_kb"
     file_id = "31313131-3131-4131-8131-313131313131"
@@ -4282,7 +4285,7 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
             kb_api, "delete_document", admit_a_newer_upload_while_the_deletion_runs
         )
 
-        if placeholder_left:
+        if terminal:
             with pytest.raises(BackgroundJobHandlerError):
                 handle_kb_ingest_document(db, job)
             # Nothing the newer upload stored in the gap went with the
@@ -4310,7 +4313,7 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         assert not is_latest_kb_ingest_generation(
             db, **target, generation_id=first_generation
         )
-        if placeholder_left:
+        if terminal:
             doc_id = store_the_newer_uploads_rows()
             assert _listed_document_ids(collection, int(user.id)) == [doc_id]
             assert aggregate_uploaded_file_statuses(

@@ -27,12 +27,14 @@ A read copies the file to a temporary snapshot that keeps its name, then hashes
 and parses that snapshot, so the text an entry holds always comes from the
 exact bytes its key names -- even when the file is replaced or removed while a
 long parse is running. Making that snapshot is cache work, so a snapshot that
-cannot be made -- no temporary directory, a copy that fails, a temporary
-filesystem that cannot be read back -- does not fail the read: it is logged,
-the cache is skipped for this read, and the parser is handed the file itself.
-Removing the snapshot is cache work for the same reason: a removal that fails
-is logged, and the text or the parser's error it would have replaced is what
-the read returns or raises.
+cannot be made for any reason -- no temporary directory, a copy that fails, a
+temporary filesystem that cannot be read back, a failure nothing above names
+-- does not fail the read: it is logged, the cache is skipped for this read,
+and the parser is handed the file itself. Removing the snapshot is cache work
+for the same reason: a removal that fails for any reason is logged, and the
+text or the parser's error it would have replaced is what the read returns or
+raises. Neither step catches anything but ``Exception``, so an interrupt still
+propagates.
 
 The cache is an accelerator, not the source of truth, and it is never the
 reason a read fails. Reading, decoding or validating an entry that fails in
@@ -335,10 +337,11 @@ def _prepared_snapshot(
 
     The snapshot keeps the file's name (and so its suffix) and lives outside
     the source's directory, so hashing and parsing it cannot read another
-    file's bytes. This is cache work: a snapshot that cannot be prepared -- no
-    temporary directory, a copy that fails, a temporary filesystem that cannot
-    be read back -- is reported and then skipped, so the caller carries on
-    without the cache.
+    file's bytes. This is cache work: a snapshot that cannot be prepared for
+    any reason -- no temporary directory, a copy that fails, a temporary
+    filesystem that cannot be read back, a failure nothing above names -- is
+    reported and then skipped, so the caller carries on without the cache.
+    Only ``Exception`` is caught, so an interrupt still propagates.
 
     Returns:
         The temporary directory to remove once the parse is done, the snapshot
@@ -350,7 +353,7 @@ def _prepared_snapshot(
         snapshot = Path(temp_dir.name) / source.name
         shutil.copyfile(source, snapshot)
         return temp_dir, snapshot, _content_sha256(snapshot)
-    except OSError as exc:
+    except Exception as exc:
         logger.warning(
             "Reading %s without the document cache (%s)",
             source.name,
@@ -367,12 +370,14 @@ def _discard_snapshot(temp_dir: tempfile.TemporaryDirectory) -> None:
     Removing the snapshot is cache work, like making it: the text this read
     produced is already in hand, or the parser's exception is already on its
     way out, and neither may be replaced by a directory that cannot be
-    removed. The failure is logged and the directory is left for the
-    temporary filesystem's own cleanup.
+    removed. Any failure to remove it is logged -- not only the OS errors a
+    removal usually raises -- and the directory is left for the temporary
+    filesystem's own cleanup. Only ``Exception`` is caught, so an interrupt
+    still propagates.
     """
     try:
         temp_dir.cleanup()
-    except OSError as exc:
+    except Exception as exc:
         logger.warning(
             "Could not remove parse snapshot %s (%s)",
             Path(temp_dir.name).name,

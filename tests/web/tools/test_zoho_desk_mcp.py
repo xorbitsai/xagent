@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import requests
 
+from xagent.config import TOOL_MAX_OUTPUT_LENGTH
 from xagent.web.tools.mcp import zoho_desk
 
 
@@ -62,6 +63,13 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError(f"real HTTP request to {kwargs.get('url')!r}")
 
     monkeypatch.setattr(zoho_desk._session, "request", _unpatched)
+
+
+@pytest.fixture(autouse=True)
+def _default_output_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An ambient XAGENT_TOOL_MAX_OUTPUT_LENGTH must not decide whether a page
+    # or record is trimmed. Tests about trimming set their own limit.
+    monkeypatch.delenv(TOOL_MAX_OUTPUT_LENGTH, raising=False)
 
 
 @pytest.fixture(autouse=True)

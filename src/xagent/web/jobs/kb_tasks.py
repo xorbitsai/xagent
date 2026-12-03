@@ -7,7 +7,7 @@ import math
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -81,6 +81,19 @@ _MIGRATION_GIVE_UP_MESSAGE = (
 # deferrals, not its attempts, which the deferral deliberately does not spend.
 _DEEPDOC_REMOTE_ATTEMPTS_KEY = "_deepdoc_remote_attempts"
 
+# The earliest moment this job may try recognition again, when recognition
+# named a wait of its own. One broker countdown is capped so the job comes back
+# long before its delivery can be handed to a second worker, which is shorter
+# than a service may want to be left alone: the deadline is kept here so those
+# countdowns split up one wait instead of ending it.
+_DEEPDOC_REMOTE_NOT_BEFORE_KEY = "_deepdoc_remote_not_before"
+
+# The keys a job carries while it waits for recognition.
+_DEEPDOC_REMOTE_WAIT_KEYS = (
+    _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+    _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+)
+
 
 class StagedDocumentIngestSuperseded(RuntimeError):
     pass
@@ -137,29 +150,51 @@ def _deepdoc_remote_attempt(job: BackgroundJob) -> int:
     return int(dict(job.payload or {}).get(_DEEPDOC_REMOTE_ATTEMPTS_KEY) or 0)
 
 
-def _clear_deepdoc_remote_attempts(db: Session, job: BackgroundJob) -> None:
+def _deepdoc_remote_not_before(job: BackgroundJob) -> datetime | None:
+    """Return the earliest moment this job may ask recognition again, if any."""
+    value = dict(job.payload or {}).get(_DEEPDOC_REMOTE_NOT_BEFORE_KEY)
+    if value is None:
+        return None
+    deadline = datetime.fromisoformat(str(value))
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return deadline
+
+
+def _clear_deepdoc_remote_wait(db: Session, job: BackgroundJob) -> None:
+    """Forget the wait a job needed, once recognition has answered."""
     payload = dict(job.payload or {})
-    if _DEEPDOC_REMOTE_ATTEMPTS_KEY not in payload:
+    if not any(key in payload for key in _DEEPDOC_REMOTE_WAIT_KEYS):
         return
-    payload.pop(_DEEPDOC_REMOTE_ATTEMPTS_KEY)
+    for key in _DEEPDOC_REMOTE_WAIT_KEYS:
+        payload.pop(key, None)
     setattr(job, "payload", payload)
     db.add(job)
     db.commit()
 
 
-def _deepdoc_remote_delay_seconds(attempt: int, retry_after: float | None) -> int:
-    """Return how long to wait before trying a busy recognition service again.
+def _deepdoc_remote_wait_seconds(attempt: int, retry_after: float | None) -> int:
+    """Return how long to leave a busy recognition service alone.
 
     Exponential from the configured base so a short outage is absorbed in one
-    or two waits, capped so the job comes back long before the broker gives up
-    on this delivery and hands the same job to a second worker.
+    or two waits. The service's own hint is a floor, not a ceiling: calling it
+    before the wait it named only earns another refusal.
     """
     delay = math.ceil(get_kb_deepdoc_retry_delay_seconds() * 2.0 ** (attempt - 1))
     if retry_after is not None:
-        # The service named its own wait; it is a floor, not a ceiling, because
-        # the cap exists to keep the job inside one visibility window.
         delay = max(delay, math.ceil(retry_after))
-    return min(get_kb_deepdoc_retry_max_delay_seconds(), delay)
+    return delay
+
+
+def _deepdoc_remote_countdown_seconds(wait: int) -> int:
+    """Return the countdown for a wait, which one delivery cannot outlive.
+
+    The cap limits a single broker countdown, not how long the service may hold
+    the job away: a job waiting longer than a visibility window can be handed to
+    a second worker, which runs the same import twice. A longer wait is stored
+    as its own deadline and split into several countdowns instead.
+    """
+    return min(get_kb_deepdoc_retry_max_delay_seconds(), wait)
 
 
 def _deepdoc_remote_wait_number(
@@ -280,19 +315,46 @@ def _defer_deepdoc_remote_unavailable(
     attempt: int,
 ) -> BackgroundJobDeferred:
     """Return the deferral that holds this job for a service that may come back."""
+    wait = _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds)
     payload = dict(job.payload or {})
     payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt
+    if result.retry_after_seconds is not None:
+        # An absolute moment rather than a delay: the countdown below is capped,
+        # and a wait longer than the cap has to survive the countdowns it is
+        # split into. A service that named no wait needs no deadline, which is
+        # why the key is absent for it.
+        payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY] = (
+            datetime.now(timezone.utc) + timedelta(seconds=wait)
+        ).isoformat()
     setattr(job, "payload", payload)
     db.add(job)
     # Committed before the run unwinds: the next attempt reads this count, and
     # the deferral itself gives the spent attempt back.
     db.commit()
 
-    delay = _deepdoc_remote_delay_seconds(attempt, result.retry_after_seconds)
+    delay = _deepdoc_remote_countdown_seconds(wait)
     return BackgroundJobDeferred(
         "Document recognition is busy or unavailable "
         f"({deepdoc_remote_unavailable_reason(result)}); "
         f"retrying in {delay} s (retry {attempt} of "
+        f"{get_kb_deepdoc_retry_max_attempts()}).",
+        delay_seconds=delay,
+    )
+
+
+def _defer_deepdoc_remote_until(
+    job: BackgroundJob, deadline: datetime, remaining: timedelta
+) -> BackgroundJobDeferred:
+    """Return a deferral that keeps waiting for the service without asking it.
+
+    This delivery arrived before the moment the service named, so waking up is
+    not a retry: nothing is counted, withdrawn or rolled back, and the job
+    waits out the rest of the service's own time.
+    """
+    delay = _deepdoc_remote_countdown_seconds(math.ceil(remaining.total_seconds()))
+    return BackgroundJobDeferred(
+        "Document recognition is waiting for the service until "
+        f"{deadline.isoformat()} (retry {_deepdoc_remote_attempt(job)} of "
         f"{get_kb_deepdoc_retry_max_attempts()}).",
         delay_seconds=delay,
     )
@@ -494,6 +556,16 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         update_job_progress(db, job, message="Superseded by newer upload")
         return _superseded_staged_document_result(payload)
 
+    # Woken up ahead of the moment the service named: waiting is not trying, so
+    # this delivery asks recognition nothing, spends no wait and undoes nothing.
+    # Checked before the collection is looked at, so a service wait leaves the
+    # migration budget alone; the generation check above still ends a run a
+    # newer upload has replaced.
+    not_before = _deepdoc_remote_not_before(job)
+    now = datetime.now(timezone.utc)
+    if not_before is not None and now < not_before:
+        raise _defer_deepdoc_remote_until(job, not_before, not_before - now)
+
     def _assert_latest_generation() -> None:
         if not _is_staged_document_generation_latest(db, payload):
             raise StagedDocumentIngestSuperseded(_SUPERSEDED_STAGED_INGEST_MESSAGE)
@@ -675,8 +747,9 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         result_payload=result_payload,
     )
     # The service answered, so a later outage starts its own wait budget rather
-    # than inheriting the deferrals this document needed earlier.
-    _clear_deepdoc_remote_attempts(db, job)
+    # than inheriting the deferrals -- or the deadline -- this document needed
+    # earlier.
+    _clear_deepdoc_remote_wait(db, job)
     return result_payload
 
 

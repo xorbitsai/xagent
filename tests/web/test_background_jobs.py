@@ -15,6 +15,7 @@ from xagent.config import (
     KB_DEEPDOC_RETRY_DELAY_SECONDS,
     KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
     KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
+    KB_MIGRATION_DEFER_BUDGET_SECONDS,
 )
 from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionConfig,
@@ -2148,6 +2149,20 @@ def _backdate_created_at(db, job, *, seconds: int) -> None:
     db.expire_all()
 
 
+def _pin_migration_wait_budget(monkeypatch) -> int:
+    """Fix the migration wait budget and return an age past it, in seconds.
+
+    The budget is inherited from the environment, so a checkout's ``.env``
+    decides whether an anchored job is still inside it -- and a give-up test
+    that only backdates its anchor by a fixed amount waits instead of giving
+    up. Pinning the budget, and deriving the age from it, makes "the wait is
+    over" mean one thing: a minute past the budget this test set.
+    """
+    budget_seconds = 1200
+    monkeypatch.setenv(KB_MIGRATION_DEFER_BUDGET_SECONDS, str(budget_seconds))
+    return budget_seconds + 60
+
+
 def test_kb_document_job_defers_while_collection_is_migrating(tmp_path, monkeypatch):
     from xagent.web.jobs.exceptions import BackgroundJobDeferred
     from xagent.web.jobs.kb_tasks import (
@@ -2252,6 +2267,7 @@ def test_kb_document_job_gives_up_when_migration_budget_is_spent(tmp_path, monke
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
     _freeze_collection(monkeypatch)
+    wait_is_over = _pin_migration_wait_budget(monkeypatch)
 
     SessionLocal = _init_test_db(tmp_path / "kb-migration-give-up.db")
     db = SessionLocal()
@@ -2281,7 +2297,7 @@ def test_kb_document_job_gives_up_when_migration_budget_is_spent(tmp_path, monke
                 "ingestion_config": IngestionConfig().model_dump(mode="json"),
                 "collection_existed_before": True,
                 _MIGRATION_DEFERRED_AT_KEY: (
-                    datetime.now(timezone.utc) - timedelta(minutes=11)
+                    datetime.now(timezone.utc) - timedelta(seconds=wait_is_over)
                 ).isoformat(),
             },
         )
@@ -2682,6 +2698,7 @@ def test_kb_web_job_gives_up_with_a_terminal_message(tmp_path, monkeypatch):
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
     _freeze_collection(monkeypatch)
+    wait_is_over = _pin_migration_wait_budget(monkeypatch)
 
     SessionLocal = _init_test_db(tmp_path / "web-give-up-message.db")
     db = SessionLocal()
@@ -2701,7 +2718,7 @@ def test_kb_web_job_gives_up_with_a_terminal_message(tmp_path, monkeypatch):
                 "is_admin": False,
                 "collection_existed_before": True,
                 _MIGRATION_DEFERRED_AT_KEY: (
-                    datetime.now(timezone.utc) - timedelta(minutes=11)
+                    datetime.now(timezone.utc) - timedelta(seconds=wait_is_over)
                 ).isoformat(),
             },
         )
@@ -2868,6 +2885,65 @@ def _fail_recognition_on(monkeypatch, verdicts: list[tuple[bool, str] | None]) -
     monkeypatch.setattr(document_ingestion, "parse_document", parse_document)
 
 
+def _refuse_recognition_at_http(
+    monkeypatch, answers: list[tuple[int, dict[str, str]]]
+) -> list[object]:
+    """Answer the remote client's requests from ``answers``, one per request.
+
+    Only the HTTP transport is faked: the client, the parser's routing and the
+    job's handling of each answer are the real ones, so a test here sees the
+    same ``Retry-After`` the service would have sent. A request past the answers
+    is an error rather than a silent success: every test using this counts how
+    often recognition was really asked.
+    """
+    import httpx
+
+    from xagent.providers.pdf_parser import deepdoc_remote
+
+    monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_URL", "http://deepdoc.invalid")
+    monkeypatch.setenv("XAGENT_DEEPDOC_LOCAL_PDF_ENABLED", "false")
+    # An API key needs no exchange, so every request is the parse request.
+    monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_API_KEY", "test-key")
+    real_parse_document_remote = deepdoc_remote.parse_document_remote
+    remaining = list(answers)
+    requests: list[object] = []
+
+    def handler(request):
+        requests.append(request)
+        status, headers = remaining.pop(0)
+        return httpx.Response(
+            status, headers=headers, json={"detail": "refused"}, request=request
+        )
+
+    def with_mock_transport(*args, **kwargs):
+        kwargs["_transport"] = httpx.MockTransport(handler)
+        return real_parse_document_remote(*args, **kwargs)
+
+    monkeypatch.setattr(deepdoc_remote, "parse_document_remote", with_mock_transport)
+    return requests
+
+
+def _freeze_kb_task_clock(monkeypatch, instant: datetime):
+    """Make the job handler read ``instant`` as the current time.
+
+    A wait is sized from the clock, so a test that stands at a wake-up has to
+    move it. The returned class is the clock: setting ``instant`` on it moves
+    the whole handler to another moment.
+    """
+    from xagent.web.jobs import kb_tasks
+
+    class FrozenClock(datetime):
+        instant: datetime
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant
+
+    FrozenClock.instant = instant
+    monkeypatch.setattr(kb_tasks, "datetime", FrozenClock)
+    return FrozenClock
+
+
 def _listed_document_ids(collection: str, user_id: int) -> list[str]:
     """Return the documents the collection lists for its owner."""
     from xagent.web.api.kb import list_documents
@@ -3028,6 +3104,218 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
 
         assert raised.value.delay_seconds == expected_delay
         assert f"retrying in {expected_delay} s" in str(raised.value)
+    finally:
+        db.close()
+
+
+def test_kb_document_job_keeps_waiting_for_the_moment_the_service_named(
+    tmp_path, monkeypatch
+):
+    """A wait longer than the cap is one wait split up, not a wait cut short.
+
+    The cap keeps a single broker countdown inside the visibility window, so the
+    job comes back before the service said it would be ready. Each of those
+    wake-ups is not a retry: recognition is not asked, no wait is spent and the
+    staged upload stays until the moment the service named has come -- and only
+    then is the retry made, spending the first wait.
+    """
+    from xagent.web.jobs.exceptions import BackgroundJobDeferred
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+        handle_kb_ingest_document,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    requests = _refuse_recognition_at_http(
+        monkeypatch, [(429, {"Retry-After": "3600"}), (503, {})]
+    )
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    clock = _freeze_kb_task_clock(monkeypatch, start)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-long-wait.db")
+    db = SessionLocal()
+    try:
+        _, job, staged_file, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-long-wait",
+            collection="long_wait_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobDeferred) as first:
+            handle_kb_ingest_document(db, job)
+
+        # One countdown, the cap, with the service's moment kept beside it.
+        assert first.value.delay_seconds == 600
+        assert "retrying in 600 s (retry 1 of 5)" in str(first.value)
+        deadline = start + timedelta(seconds=3600)
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+        assert (
+            datetime.fromisoformat(job.payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY])
+            == deadline
+        )
+        assert len(requests) == 1
+
+        for elapsed in (600, 1200, 1800, 2400, 3000):
+            clock.instant = start + timedelta(seconds=elapsed)
+            with pytest.raises(BackgroundJobDeferred) as waiting:
+                handle_kb_ingest_document(db, job)
+
+            assert waiting.value.delay_seconds == 600
+            assert f"until {deadline.isoformat()} (retry 1 of 5)" in str(waiting.value)
+            assert len(requests) == 1
+            assert staged_file.read_bytes() == b"%PDF-1.4 staged content"
+            db.refresh(job)
+            assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+            assert (
+                datetime.fromisoformat(job.payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY])
+                == deadline
+            )
+
+        # The moment has come: this delivery is the retry, and it spends one.
+        clock.instant = deadline
+        with pytest.raises(BackgroundJobDeferred) as retried:
+            handle_kb_ingest_document(db, job)
+
+        assert len(requests) == 2
+        assert "retrying in 120 s (retry 2 of 5)" in str(retried.value)
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 2
+    finally:
+        db.close()
+
+
+def test_kb_document_job_stops_waiting_for_a_service_a_newer_upload_replaced(
+    tmp_path, monkeypatch
+):
+    """The service's moment does not outrank a newer upload of the same path.
+
+    A run that was waiting out a long ``Retry-After`` is woken up by the broker
+    long before the moment arrives; the upload that took the target over in the
+    meantime ends it, and it neither asks recognition nor keeps the staged file
+    its generation no longer owns.
+    """
+    from xagent.web.jobs.exceptions import BackgroundJobDeferred
+    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
+    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    requests = _refuse_recognition_at_http(
+        monkeypatch, [(429, {"Retry-After": "3600"})]
+    )
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    clock = _freeze_kb_task_clock(monkeypatch, start)
+    first_generation = "12121212-1212-4212-8212-121212121212"
+    second_generation = "13131313-1313-4313-8313-131313131313"
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-long-wait-replaced.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-long-wait-replaced",
+            collection="long_wait_replaced_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=first_generation,
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="long_wait_replaced_kb",
+            target_path=str(target_file),
+            file_id="99999999-9999-4999-8999-999999999999",
+            generation_id=first_generation,
+            job_id=str(job.id),
+            file_sha256="0" * 64,
+        )
+
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+        assert len(requests) == 1
+
+        # A row for the newer upload's job: the admission only records whose
+        # target it is, so this job carries no work of its own.
+        replacement = create_background_job(
+            db,
+            user_id=int(user.id),
+            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
+            payload={
+                "collection": "long_wait_replaced_kb",
+                "target_path": str(target_file),
+                "user_id": int(user.id),
+            },
+        )
+        admit_kb_ingest_target(
+            db,
+            user_id=int(user.id),
+            collection="long_wait_replaced_kb",
+            target_path=str(target_file),
+            file_id="88888888-8888-4888-8888-888888888888",
+            generation_id=second_generation,
+            job_id=str(replacement.id),
+            file_sha256="1" * 64,
+        )
+
+        # The broker's next countdown lands well before the service's moment.
+        clock.instant = start + timedelta(seconds=600)
+        result = handle_kb_ingest_document(db, job)
+
+        assert result["status"] == "superseded"
+        assert len(requests) == 1
+        assert not staged_file.exists()
+    finally:
+        db.close()
+
+
+def test_kb_document_job_waits_the_default_time_for_a_hint_it_cannot_size(
+    tmp_path, monkeypatch
+):
+    """A ``Retry-After`` no caller could wait for counts as no hint at all.
+
+    The header's delta-seconds form has no upper bound, so a service bug can
+    send a number that is not even finite as a float. Waiting on it would raise
+    instead of waiting, so the job goes back to its own rhythm.
+    """
+    from xagent.web.jobs.exceptions import BackgroundJobDeferred
+    from xagent.web.jobs.kb_tasks import (
+        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+        handle_kb_ingest_document,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    _refuse_recognition_at_http(monkeypatch, [(429, {"Retry-After": "1" + "0" * 399})])
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-unusable-hint.db")
+    db = SessionLocal()
+    try:
+        _, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-unusable-hint",
+            collection="unusable_hint_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobDeferred) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.delay_seconds == 60
+        assert "retrying in 60 s (retry 1 of 5)" in str(raised.value)
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+        # No deadline either: the service named no wait this client can keep.
+        assert _DEEPDOC_REMOTE_NOT_BEFORE_KEY not in job.payload
     finally:
         db.close()
 
@@ -3500,6 +3788,7 @@ def test_kb_document_job_clears_a_re_import_failure_a_frozen_collection_abandons
     from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
 
     _prepare_real_ingest(tmp_path, monkeypatch)
+    wait_is_over = _pin_migration_wait_budget(monkeypatch)
     collection = "reimport_frozen_kb"
     file_id = "36363636-3636-4636-8636-363636363636"
     generation_id = "37373737-3737-4737-8737-373737373737"
@@ -3556,7 +3845,7 @@ def test_kb_document_job_clears_a_re_import_failure_a_frozen_collection_abandons
             handle_kb_ingest_document(db, job)
         payload = dict(job.payload or {})
         payload[_MIGRATION_DEFERRED_AT_KEY] = (
-            datetime.now(timezone.utc) - timedelta(minutes=11)
+            datetime.now(timezone.utc) - timedelta(seconds=wait_is_over)
         ).isoformat()
         setattr(job, "payload", payload)
         db.add(job)
@@ -3594,6 +3883,7 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
     from xagent.core.tools.core.RAG_tools.core.schemas import IngestionStepResult
     from xagent.web.jobs.kb_tasks import (
         _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
         handle_kb_ingest_document,
     )
 
@@ -3610,6 +3900,15 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
             collection="cleared_kb",
             attempts=2,
         )
+        # The run after a wait the service asked for: the count and the moment
+        # it named are both part of the wait that this success ends.
+        payload = dict(job.payload or {})
+        payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY] = (
+            datetime.now(timezone.utc) - timedelta(minutes=5)
+        ).isoformat()
+        setattr(job, "payload", payload)
+        db.commit()
+        db.refresh(job)
         monkeypatch.setattr(
             "xagent.web.jobs.kb_tasks.run_document_ingestion",
             lambda **_: IngestionResult(
@@ -3633,6 +3932,7 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
         assert result["status"] == "success"
         db.refresh(job)
         assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+        assert _DEEPDOC_REMOTE_NOT_BEFORE_KEY not in job.payload
     finally:
         db.close()
 
@@ -4638,6 +4938,7 @@ def test_kb_document_job_keeps_nothing_when_the_migration_wait_runs_out(
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+    wait_is_over = _pin_migration_wait_budget(monkeypatch)
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-then-migration.db")
     db = SessionLocal()
@@ -4664,7 +4965,7 @@ def test_kb_document_job_keeps_nothing_when_the_migration_wait_runs_out(
             handle_kb_ingest_document(db, job)
         payload = dict(job.payload or {})
         payload[_MIGRATION_DEFERRED_AT_KEY] = (
-            datetime.now(timezone.utc) - timedelta(minutes=11)
+            datetime.now(timezone.utc) - timedelta(seconds=wait_is_over)
         ).isoformat()
         setattr(job, "payload", payload)
         db.add(job)

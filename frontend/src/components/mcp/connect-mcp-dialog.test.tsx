@@ -509,6 +509,22 @@ describe("ConnectMcpDialog closed state", () => {
   })
 })
 
+describe("ConnectMcpDialog Microsoft admin approval note", () => {
+  afterEach(cleanup)
+
+  it("tells users on the library tab that Microsoft apps may need IT admin approval", async () => {
+    apiRequestMock.mockReset()
+    apiRequestMock.mockResolvedValue({ ok: true, json: async () => ({ apps: [] }) })
+
+    render(<ConnectMcpDialog open onOpenChange={() => undefined} />)
+    await act(async () => {})
+
+    expect(screen.getByTestId("microsoft-admin-approval-note")).toHaveTextContent(
+      "tools.mcp.dialog.microsoftAdminApprovalNote",
+    )
+  })
+})
+
 describe("ConnectMcpDialog Custom API detail loading", () => {
   beforeEach(() => {
     apiRequestMock.mockReset()

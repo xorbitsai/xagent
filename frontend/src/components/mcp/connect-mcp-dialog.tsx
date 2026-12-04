@@ -27,6 +27,7 @@ import {
   Settings,
   Trash2,
   Plus,
+  Info,
 } from "lucide-react"
 import { useI18n } from "@/contexts/i18n-context"
 import { useAuth } from "@/contexts/auth-context"
@@ -1629,6 +1630,17 @@ export function ConnectMcpDialog({
                     })}
                   </div>
                 )}
+              </div>
+              {/* Microsoft tenants often block user consent for third-party
+                  apps, so connecting Outlook/Teams/OneDrive can stop at
+                  Microsoft's "Need admin approval" screen. Kept outside the
+                  scrolling grid so it stays visible however many apps load. */}
+              <div
+                data-testid="microsoft-admin-approval-note"
+                className="shrink-0 border-t bg-slate-50/60 px-6 py-2.5 flex items-start gap-2 text-xs text-slate-500"
+              >
+                <Info className="h-3.5 w-3.5 mt-0.5 shrink-0 text-slate-400" />
+                <span>{t('tools.mcp.dialog.microsoftAdminApprovalNote')}</span>
               </div>
             </div>
           </TabsContent>

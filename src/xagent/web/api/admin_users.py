@@ -46,6 +46,7 @@ from ..services.task_runtime import (
 from ..services.task_workspace_cleanup import (
     WorkspaceCleanupTarget,
     capture_workspace_cleanup_target_best_effort,
+    remove_task_document_cache,
     remove_task_workspace,
     unscoped_workspace_cleanup_target,
 )
@@ -280,6 +281,10 @@ def _remove_workspaces_sync(
 ) -> dict[int, str]:
     """Remove the captured workspaces, returning the error for each left behind.
 
+    Each task's parsed-document cache directory goes with its workspace, from
+    the same target; the cache lives outside the workspace and is keyed by
+    owner and scope, so nothing else on this path would reach it either.
+
     Runs after the rows are committed as deleted, so nothing here can fail the
     request: a raised error would tell the admin the account still exists.
     What it could not remove stays owed -- the obligation was recorded with the
@@ -290,11 +295,13 @@ def _remove_workspaces_sync(
     for target in targets:
         try:
             remove_task_workspace(target)
+            remove_task_document_cache(target)
         except Exception as exc:
             failures[target.task_id] = describe_cleanup_failure(exc)
             logger.error(
-                "User %s was deleted but the workspace of task %s could not be "
-                "removed; the retry driver will re-attempt it",
+                "User %s was deleted but the workspace or document cache of "
+                "task %s could not be removed; the retry driver will "
+                "re-attempt it",
                 user_id,
                 target.task_id,
                 exc_info=True,

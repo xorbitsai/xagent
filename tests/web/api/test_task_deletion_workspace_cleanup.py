@@ -23,6 +23,12 @@ from xagent.core.execution_scope import (
     set_execution_scope_snapshot_loader,
 )
 from xagent.core.task_runtime import TaskRuntimeContribution
+from xagent.core.tools.core.document_cache import (
+    READ_FILE_CACHE_VARIANT,
+    cache_dir_for_workspace,
+    cached_extraction,
+)
+from xagent.core.workspace import TaskWorkspace
 from xagent.web.api import admin_users
 from xagent.web.api import websocket as websocket_module
 from xagent.web.api.admin_users import delete_user
@@ -63,6 +69,13 @@ def _workspace_root(tmp_path, monkeypatch) -> Iterator[Path]:
     uploads.mkdir()
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
+    # The parsed-document cache would otherwise write under a developer's own
+    # storage root; its lifetimes are pinned so a write is never skipped.
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
+    monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv(
+        "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+    )
     register_scope_resolver(None)
     set_execution_scope_snapshot_loader(load_task_execution_scope_snapshot)
 
@@ -80,6 +93,29 @@ def _make_workspace(base: Path, task_id: int) -> Path:
     (workspace / "output").mkdir(parents=True)
     (workspace / "output" / "result.txt").write_text("payload")
     return workspace
+
+
+def _write_cached_document(
+    base: Path,
+    *,
+    name: str,
+    owner_id: int,
+    scope_segments: tuple[str, ...] = (),
+) -> Path:
+    """Cache one parsed document the way a read does; return its directory.
+
+    Written through ``cached_extraction`` from a workspace built with the same
+    owner and scope the task's reads run under, so the directory returned is
+    exactly the one the deletion has to name.
+    """
+    workspace = TaskWorkspace(name, str(base / name), scope_segments=scope_segments)
+    workspace.owner_user_id = owner_id
+    document = workspace.input_dir / "report.pdf"
+    document.write_bytes(b"%PDF-1.4 cached bytes")
+    cached_extraction(
+        workspace, document, READ_FILE_CACHE_VARIANT, lambda _path: "parsed text"
+    )
+    return cache_dir_for_workspace(workspace)
 
 
 @pytest.mark.asyncio
@@ -153,6 +189,52 @@ async def test_delete_cleans_a_scoped_workspace_only_the_row_can_locate(
         assert result["success"] is True
         assert result["workspace_cleanup_pending"] is False
         assert not workspace.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_clears_the_tasks_parsed_document_cache(
+    _workspace_root: Path,
+) -> None:
+    """The cache is outside the workspace, so removing one does not touch it.
+
+    Its directory is named from the owner and the execution scope, which is
+    exactly what the deletion captures before the row goes.
+    """
+    _admin_headers()
+    _register_second_user("cached-owner", "cachedpass1")
+    db = _direct_db_session()
+    try:
+        owner = db.query(User).filter(User.username == "cached-owner").one()
+        scope = ExecutionScope(
+            sandbox_key_suffix="team-7", workspace_segments=("team-7",)
+        )
+        task = Task(
+            user_id=int(owner.id),
+            title="cached",
+            description="",
+            agent_config={EXECUTION_SCOPE_AGENT_CONFIG_KEY: scope.to_dict()},
+        )
+        db.add(task)
+        db.commit()
+        task_id = int(task.id)
+        owner_id = int(owner.id)
+        workspace = _make_workspace(
+            _workspace_root / f"user_{owner_id}" / "team-7", task_id
+        )
+        cache_dir = _write_cached_document(
+            _workspace_root.parent / "probe",
+            name=f"probe-{task_id}",
+            owner_id=owner_id,
+            scope_segments=("team-7",),
+        )
+
+        result = await delete_task(task_id, db=db, user=owner)
+
+        assert result["workspace_cleanup_pending"] is False
+        assert not workspace.exists()
+        assert not cache_dir.exists()
     finally:
         db.close()
 
@@ -505,6 +587,95 @@ async def test_user_delete_cleans_a_scoped_workspace(_workspace_root: Path) -> N
             "external_cleanup_pending": False,
         }
         assert not workspace.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_user_delete_clears_each_tasks_parsed_document_cache(
+    _workspace_root: Path,
+) -> None:
+    """Every task's own scope names its cache directory, as on the task path."""
+    _admin_headers()
+    _register_second_user("bulk-cached-owner", "bulkcachedpass1")
+    db = _direct_db_session()
+    try:
+        admin = db.query(User).filter(User.username == "admin").one()
+        target = db.query(User).filter(User.username == "bulk-cached-owner").one()
+        owner_id = int(target.id)
+        scope = ExecutionScope(
+            sandbox_key_suffix="team-4", workspace_segments=("team-4",)
+        )
+        unscoped = Task(user_id=owner_id, title="unscoped", description="")
+        scoped = Task(
+            user_id=owner_id,
+            title="scoped",
+            description="",
+            agent_config={EXECUTION_SCOPE_AGENT_CONFIG_KEY: scope.to_dict()},
+        )
+        db.add_all([unscoped, scoped])
+        db.commit()
+        unscoped_id, scoped_id = int(unscoped.id), int(scoped.id)
+        probe = _workspace_root.parent / "probe"
+        cache_dirs = [
+            _write_cached_document(
+                probe, name=f"unscoped-{unscoped_id}", owner_id=owner_id
+            ),
+            _write_cached_document(
+                probe,
+                name=f"scoped-{scoped_id}",
+                owner_id=owner_id,
+                scope_segments=("team-4",),
+            ),
+        ]
+        other_owner_cache = _write_cached_document(
+            probe, name="other-owner", owner_id=owner_id + 1
+        )
+
+        response = await delete_user(owner_id, admin, db)
+
+        assert response == {
+            "message": "User deleted successfully",
+            "workspace_cleanup_pending": False,
+            "external_cleanup_pending": False,
+        }
+        assert [cache_dir.exists() for cache_dir in cache_dirs] == [False, False]
+        assert other_owner_cache.is_dir()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_user_delete_reports_pending_when_the_document_cache_cannot_be_removed(
+    _workspace_root: Path, monkeypatch
+) -> None:
+    """The account is gone either way; the cache is what stays owed."""
+    _admin_headers()
+    _register_second_user("stuck-cache-owner", "stuckcachepass1")
+    db = _direct_db_session()
+    try:
+        admin = db.query(User).filter(User.username == "admin").one()
+        target = db.query(User).filter(User.username == "stuck-cache-owner").one()
+        task = Task(user_id=int(target.id), title="stuck cache", description="")
+        db.add(task)
+        db.commit()
+        task_id = int(task.id)
+        workspace = _make_workspace(_workspace_root / f"user_{int(target.id)}", task_id)
+        target_id = int(target.id)
+
+        def refuse(*args, **kwargs):
+            raise PermissionError("cache volume is read-only")
+
+        monkeypatch.setattr(admin_users, "remove_task_document_cache", refuse)
+
+        response = await delete_user(target_id, admin, db)
+
+        assert response["workspace_cleanup_pending"] is True
+        assert not workspace.exists()
+        [owed] = list_cleanup_obligations(db)
+        assert (owed.task_id, owed.owner_id) == (task_id, target_id)
+        assert owed.status is CleanupObligationStatus.PENDING
+        assert "read-only" in (owed.last_error or "")
     finally:
         db.close()
 

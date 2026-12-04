@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -24,8 +25,11 @@ import xagent.core.tools.core.document_cache as document_cache
 import xagent.core.tools.core.workspace_file_tool as workspace_file_tool
 from xagent.core.tools.core.document_cache import (
     READ_FILE_CACHE_VARIANT,
+    cache_dir_for_scope,
     cache_dir_for_workspace,
     cached_extraction,
+    prune_expired_documents,
+    remove_cached_documents,
 )
 from xagent.core.tools.core.workspace_file_tool import (
     ExtractedDocument,
@@ -2277,3 +2281,244 @@ class TestReadFileIntegration:
         else:
             assert str(again.value) == f"cannot parse {source}"
             assert len(calls) == 2
+
+
+def age_on_disk(path: Path, *, now: float, seconds: float) -> None:
+    """Stamp ``path`` as if it had been written ``seconds`` before ``now``."""
+    stamp = now - seconds
+    os.utime(path, (stamp, stamp))
+
+
+class TestScopeDirectory:
+    """The directory a deletion names is the directory a read wrote."""
+
+    def test_a_trailing_task_segment_names_the_directory_reads_wrote(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(
+            tmp_path,
+            owner_user_id=7,
+            scope_segments=("team-9", "tasks", "12"),
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+
+        written = cache_dir_for_workspace(workspace)
+        assert written == cache_dir_for_scope(7, ("team-9",))
+        assert written == cache_dir_for_scope(7, ("team-9", "tasks", "12"))
+        assert written == expected_scope_dir(
+            cache_root, owner_user_id=7, scope_segments=("team-9",)
+        )
+        assert written.is_dir()
+
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+
+        assert not written.exists()
+
+    def test_removing_a_scope_leaves_other_scopes_and_owners_alone(
+        self, tmp_path, cache_root
+    ):
+        mine = make_workspace(
+            tmp_path, name="mine", owner_user_id=7, scope_segments=("team-9",)
+        )
+        other_scope = make_workspace(
+            tmp_path, name="other-scope", owner_user_id=7, scope_segments=("team-8",)
+        )
+        other_owner = make_workspace(
+            tmp_path, name="other-owner", owner_user_id=8, scope_segments=("team-9",)
+        )
+        for workspace in (mine, other_scope, other_owner):
+            path = write_document(workspace, "report.pdf", b"bytes")
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+        removed = cache_dir_for_workspace(mine)
+        untouched = [
+            cache_dir_for_workspace(other_scope),
+            cache_dir_for_workspace(other_owner),
+        ]
+        assert removed.is_dir() and all(directory.is_dir() for directory in untouched)
+
+        remove_cached_documents(7, ("team-9",))
+
+        assert not removed.exists()
+        assert [
+            sorted(entry.name for entry in directory.iterdir())
+            for directory in untouched
+        ] == [
+            [entry_name(b"bytes")],
+            [entry_name(b"bytes")],
+        ]
+
+    def test_removing_a_scope_that_was_never_written_is_a_success(self, cache_root):
+        remove_cached_documents(7, ("team-9",))
+
+        assert not expected_scope_dir(
+            cache_root, owner_user_id=7, scope_segments=("team-9",)
+        ).exists()
+
+    def test_a_failed_removal_reaches_the_caller(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+
+        def refuse(*args, **kwargs):
+            raise PermissionError("cache volume is read-only")
+
+        monkeypatch.setattr(document_cache.shutil, "rmtree", refuse)
+
+        with pytest.raises(PermissionError, match="read-only"):
+            remove_cached_documents(7, ("team-9",))
+        assert cache_dir_for_workspace(workspace).is_dir()
+
+
+class TestPeriodicSweep:
+    """The sweep that bounds how long text no read returns to stays on disk."""
+
+    def test_expired_entries_and_temp_files_go_and_fresh_ones_stay(
+        self, tmp_path, cache_root, clock
+    ):
+        expired = make_workspace(
+            tmp_path, name="expired", owner_user_id=7, scope_segments=("team-9",)
+        )
+        expired_path = write_document(expired, "old.pdf", b"old bytes")
+        cached_extraction(
+            expired, expired_path, READ_FILE_CACHE_VARIANT, CountingExtract("old")
+        )
+        fresh = make_workspace(
+            tmp_path, name="fresh", owner_user_id=7, scope_segments=("team-8",)
+        )
+        fresh_path = write_document(fresh, "new.pdf", b"new bytes")
+        cached_extraction(
+            fresh, fresh_path, READ_FILE_CACHE_VARIANT, CountingExtract("new")
+        )
+        expired_entry = expected_entry(expired, b"old bytes", READ_FILE_CACHE_VARIANT)
+        fresh_entry = expected_entry(fresh, b"new bytes", READ_FILE_CACHE_VARIANT)
+        stale_temp = expired_entry.parent / f".{expired_entry.name}.dead.tmp"
+        stale_temp.write_text("{}", encoding="utf-8")
+        live_temp = fresh_entry.parent / f".{fresh_entry.name}.live.tmp"
+        live_temp.write_text("{}", encoding="utf-8")
+        age_on_disk(expired_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        age_on_disk(stale_temp, now=clock.now, seconds=2 * 60 * 60)
+        age_on_disk(fresh_entry, now=clock.now, seconds=60)
+        age_on_disk(live_temp, now=clock.now, seconds=60)
+
+        prune_expired_documents()
+
+        assert not expired_entry.exists()
+        assert not stale_temp.exists()
+        assert fresh_entry.is_file()
+        assert live_temp.is_file()
+        # Emptied scope directories go with their last entry; one that still
+        # holds a fresh entry stays.
+        assert not expired_entry.parent.exists()
+        assert fresh_entry.parent.is_dir()
+
+    def test_a_missing_cache_root_is_not_an_error(self, cache_root, clock):
+        cache_dir = cache_root / "cache" / "read_file_documents"
+        assert not cache_dir.exists()
+
+        prune_expired_documents()
+
+        assert not cache_dir.exists()
+
+    def test_a_directory_removed_while_listed_is_skipped(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        """A deletion can remove a whole scope directory mid-sweep."""
+        going = make_workspace(
+            tmp_path, name="going", owner_user_id=7, scope_segments=("team-9",)
+        )
+        going_path = write_document(going, "going.pdf", b"going bytes")
+        cached_extraction(
+            going, going_path, READ_FILE_CACHE_VARIANT, CountingExtract("going")
+        )
+        staying = make_workspace(
+            tmp_path, name="staying", owner_user_id=7, scope_segments=("team-8",)
+        )
+        staying_path = write_document(staying, "staying.pdf", b"staying bytes")
+        cached_extraction(
+            staying, staying_path, READ_FILE_CACHE_VARIANT, CountingExtract("staying")
+        )
+        going_dir = cache_dir_for_workspace(going)
+        staying_entry = expected_entry(
+            staying, b"staying bytes", READ_FILE_CACHE_VARIANT
+        )
+        age_on_disk(staying_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+
+        real_prune = document_cache._prune_expired
+        deleted: list[str] = []
+
+        def remove_when_listed(cache_dir, **kwargs):
+            if cache_dir.name == going_dir.name:
+                deleted.append(cache_dir.name)
+                shutil.rmtree(cache_dir)
+            real_prune(cache_dir, **kwargs)
+
+        monkeypatch.setattr(document_cache, "_prune_expired", remove_when_listed)
+
+        prune_expired_documents()
+
+        assert deleted == [going_dir.name]
+        # The directory that vanished cost only itself: the other scope was
+        # still swept.
+        assert not staying_entry.exists()
+
+    def test_turning_the_cache_off_leaves_old_entries_to_the_sweep(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        age_on_disk(entry, now=clock.now, seconds=1)
+
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("again")
+            )
+            == "again"
+        )
+        assert entry.is_file()
+
+        prune_expired_documents()
+
+        assert not entry.exists()
+
+    def test_a_directory_that_cannot_be_removed_reaches_the_caller(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        age_on_disk(entry, now=clock.now, seconds=7 * DAY_SECONDS)
+
+        def refuse(self, *args, **kwargs):
+            raise PermissionError("cache volume is read-only")
+
+        monkeypatch.setattr(Path, "rmdir", refuse)
+
+        with pytest.raises(PermissionError, match="read-only"):
+            prune_expired_documents()
+        # The entry was swept before the directory removal failed; the loop
+        # that runs this logs the error and sweeps again next time.
+        assert not entry.exists()

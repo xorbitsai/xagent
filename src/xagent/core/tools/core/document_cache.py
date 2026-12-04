@@ -23,6 +23,32 @@ entry and kept only briefly: read_file answers from a PDF's text layer when
 recognition is unavailable, and that answer is worth reusing for a moment but
 should be retried rather than served for days.
 
+Entries do not live forever, and deleting the content they were parsed from
+deletes them: a task deleted in full, one whose content is redacted and one
+whose uploaded files are deleted all remove the whole owner-and-scope
+directory their reads wrote to. The cache is not inside the workspace -- it is
+shared by every task of that scope -- so it is removed by the deletion paths
+themselves, from the same owner and scope they captured
+(:func:`remove_cached_documents`). What no deletion reaches is bounded in
+time: a sweep the web application runs about once an hour removes entries
+older than the longer of the two lifetimes and the abandoned temporary files a
+killed write left behind (:func:`prune_expired_documents`), so document text
+stays on disk at most that lifetime plus roughly one sweep interval. An
+incomplete result and a stored failure are bounded by the same check, which is
+why one may outlive its own, shorter lifetime on disk; the read that asks for
+it still rejects it at once.
+
+The locks below are per process, and a deployment can run several processes on
+one storage root. A sweep can therefore judge an entry stale in the instant
+another process replaces it with a fresh one, and remove the fresh entry too:
+the consequence is one parse on the next read, which is why the sweep takes no
+cross-process lock. A deletion has the same shape in the other direction: a
+sibling task in the same scope may publish entries while the directory is
+being removed, so a directory can reappear afterwards holding only what the
+tasks still running read, and a file that appears in the middle of the removal
+can make it fail -- its caller reports the cleanup as failed and retries,
+which every deletion path here allows.
+
 A read copies the file to a temporary snapshot that keeps its name, then hashes
 and parses that snapshot, so the text an entry holds always comes from the
 exact bytes its key names -- even when the file is replaced or removed while a
@@ -60,22 +86,24 @@ one, never a half-written file, and a write that fails for any reason -- a
 read-only directory, a full disk, a replace that raises, a payload that cannot
 be serialized, a prune that fails -- is logged, dropped, and leaves the text
 this read produced as its answer. A temporary file from a write that was
-interrupted is removed when that directory is written next; a name a finished
-write has already renamed away by then is skipped, just as a vanished entry is.
+interrupted is removed when that directory is written next, or by the sweep
+once it is an hour old; a name a finished write has already renamed away by
+then is skipped, just as a vanished entry is.
 
 A write prunes the scope directory by modification time rather than decoding
 every sibling entry, so the text of a sibling is never read. It still
 enumerates the directory and stats every entry and temporary file in it, so
 the metadata work a write does grows with the number of names in the directory,
-not with the amount of text they hold. The trade-off of the age check is that
-an incomplete result or a failure, which is kept only briefly, may stay on disk
-until the longer of the two lifetimes has passed; the read that asks for it
-still rejects and deletes it at once, because that is where its own short
-lifetime is checked.
+not with the amount of text they hold. The sweep uses the same check, so both
+share its trade-off: an incomplete result or a failure, which is kept only
+briefly, may stay on disk until the longer of the two lifetimes has passed; the
+read that asks for it still rejects and deletes it at once, because that is
+where its own short lifetime is checked.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -84,7 +112,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -189,13 +217,120 @@ def cache_dir_for_workspace(workspace: TaskWorkspace) -> Path:
     resolved base directory identifies the workspace instead.
     """
     if workspace.owner_user_id is not None:
-        identity = f"user:{workspace.owner_user_id}/" + "/".join(
-            _shared_scope_segments(workspace.scope_segments)
-        )
-    else:
-        identity = f"dir:{workspace.base_dir}"
+        return cache_dir_for_scope(workspace.owner_user_id, workspace.scope_segments)
+    return _cache_dir_for_identity(f"dir:{workspace.base_dir}")
+
+
+def cache_dir_for_scope(owner_user_id: int, scope_segments: Sequence[str]) -> Path:
+    """Return the directory one owner's scope's entries live in.
+
+    This is the owner half of :func:`cache_dir_for_workspace`, named the same
+    way, so a caller holding only the owner and the scope -- a deletion, which
+    has no workspace object left to read -- names exactly the directory the
+    reads under that scope wrote to. A trailing per-task segment is dropped
+    first (see the module docstring), so a caller may pass the task's own
+    scope with or without it.
+    """
+    identity = f"user:{owner_user_id}/" + "/".join(
+        _shared_scope_segments(tuple(scope_segments))
+    )
+    return _cache_dir_for_identity(identity)
+
+
+def _cache_dir_for_identity(identity: str) -> Path:
+    """The one cache directory ``identity`` names."""
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
     return get_storage_root() / "cache" / _CACHE_DIR_NAME / digest
+
+
+def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -> None:
+    """Delete every entry cached for one owner and scope.
+
+    This is the deletion half of :func:`cache_dir_for_scope`: the directory
+    named by the owner and the scope goes as a whole, because that is the unit
+    the cache is shared and deleted in. A directory that is not there is a
+    success -- a task that never read a document, or a deletion being retried,
+    has nothing left to do.
+
+    Another task in the same owner and scope may be reading throughout, and a
+    read that misses writes its entry back, so the directory can be rebuilt
+    while or after this runs; what it then holds is only what those still
+    running tasks read. A file published in the middle of the removal can also
+    make ``shutil.rmtree`` fail. Neither case is handled here: the error
+    reaches the caller, which reports the cleanup as failed and retries it,
+    and the retry removes whatever grew back.
+
+    Args:
+        owner_user_id: The workspace owner whose entries to delete.
+        scope_segments: The execution scope's ``workspace_segments``, with or
+            without the trailing per-task segment.
+
+    Raises:
+        OSError: from ``shutil.rmtree`` when the directory is there and cannot
+            be removed.
+    """
+    cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+    if not cache_dir.exists():
+        return
+    shutil.rmtree(cache_dir)
+
+
+def prune_expired_documents() -> None:
+    """Delete entries and temporary files that outlived any valid lifetime.
+
+    The sweep walks every owner-and-scope directory under the cache root and
+    applies to it the check a write applies to its own directory: entries and
+    abandoned temporary files older than the longer of the two lifetimes are
+    removed under their key's lock, after a second look at their age, and a
+    directory the sweep leaves empty is removed with them. Without it an entry
+    is only pruned when the same scope is written again, which is exactly the
+    entry a deleted or an abandoned task leaves behind.
+
+    It is a sweep, not a deletion: nothing is read out of an entry and no
+    caller hears about what it removes, and a run in one process may remove a
+    fresh entry another process published for the same key in the meantime --
+    see the module docstring for why that is accepted. A lifetime of zero
+    needs no special case either: the age bound is then the other lifetime,
+    and entries written before the cache was turned off are swept like any
+    other.
+
+    Raises:
+        OSError: when a directory cannot be listed or removed for a reason
+            other than having been deleted meanwhile -- a read-only mount, an
+            entry that cannot be unlinked. The caller logs it and sweeps again
+            on its next pass; what this run already removed stays removed.
+    """
+    cache_root = get_storage_root() / "cache" / _CACHE_DIR_NAME
+    if not cache_root.is_dir():
+        return
+    now = time.time()
+    longest_ttl = max(
+        get_read_file_document_cache_ttl_seconds(),
+        get_read_file_document_cache_partial_ttl_seconds(),
+    )
+    for cache_dir in cache_root.iterdir():
+        try:
+            _prune_expired(cache_dir, now=now, longest_ttl=longest_ttl)
+            _remove_directory_if_empty(cache_dir)
+        except FileNotFoundError:
+            # A deletion path removed this directory between the listing and
+            # here; the other directories are still swept.
+            continue
+
+
+def _remove_directory_if_empty(cache_dir: Path) -> None:
+    """Remove a scope directory the sweep left empty.
+
+    ``rmdir`` refuses a directory something was written to after the sweep
+    looked at it, which is expected: another task in the same scope may be
+    reading right now, and the next sweep removes the directory once nothing
+    is left in it.
+    """
+    try:
+        cache_dir.rmdir()
+    except OSError as exc:
+        if exc.errno != errno.ENOTEMPTY:
+            raise
 
 
 def _shared_scope_segments(scope_segments: tuple[str, ...]) -> tuple[str, ...]:

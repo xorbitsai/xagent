@@ -61,6 +61,7 @@ from ..core.execution_scope import (
     ExecutionScopeResolverContractError,
 )
 from ..core.file_storage import StorageKeyScopeError
+from ..core.tools.core.document_cache import prune_expired_documents
 from ..core.tracing.langfuse import flush_langfuse, initialize_langfuse
 from .api.a2a import router as a2a_router
 from .api.admin_execution_events import router as admin_execution_events_router
@@ -1047,6 +1048,88 @@ async def stop_orphan_upload_gc_task(app_instance: FastAPI) -> None:
         except Exception as exc:
             logger.error(
                 "Orphan upload GC loop stopped after failure",
+                exc_info=exc,
+            )
+
+
+#: How often the read_file document cache is swept. Fixed on purpose: it is
+#: the granularity of the retention bound ``document_cache`` documents (an
+#: entry lives at most the longer of its two lifetimes, plus roughly this),
+#: not a tuning knob.
+DOCUMENT_CACHE_PRUNE_INTERVAL_SECONDS = 60 * 60
+
+
+async def run_document_cache_prune_loop(interval_seconds: float) -> None:
+    """Sweep expired read_file document cache entries until cancelled.
+
+    One pass runs as soon as the loop starts, then one per interval. The
+    pass itself is ``document_cache.prune_expired_documents``: it walks the
+    cache root and deletes entries and abandoned temporary files older than
+    any valid lifetime, which is what keeps text of a task nobody deleted
+    from staying on disk indefinitely. It is filesystem work over a directory
+    that can be large, so it runs in a worker thread. A pass that raises is
+    logged and the next one follows the same interval: a sweep that stopped
+    at its first error would leave expired text behind exactly as no sweep
+    would.
+    """
+
+    while True:
+        if not await tick_allowed("document-cache-prune"):
+            await wait_tick("document-cache-prune", interval_seconds)
+            continue
+        try:
+            await run_tracked(prune_expired_documents)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("Document cache prune failed")
+        await asyncio.sleep(interval_seconds)
+
+
+def start_document_cache_prune_task(
+    app_instance: FastAPI,
+) -> asyncio.Task[Any] | None:
+    """Start the loop that sweeps expired parsed-document text.
+
+    Runs in-app like the sibling singleton loops. Guarded under pytest for the
+    same reason they are: it deletes files under the real storage root, and a
+    developer's ``.env`` can point that root anywhere.
+    """
+
+    existing_task = getattr(app_instance.state, "document_cache_prune_task", None)
+    if existing_task is not None and not existing_task.done():
+        return cast(asyncio.Task[Any], existing_task)
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        logger.info("Skipping document cache prune loop (test environment)")
+        return None
+
+    task = asyncio.create_task(
+        run_document_cache_prune_loop(DOCUMENT_CACHE_PRUNE_INTERVAL_SECONDS)
+    )
+    app_instance.state.document_cache_prune_task = task
+    logger.info(
+        "Started document cache prune loop (interval=%ss)",
+        DOCUMENT_CACHE_PRUNE_INTERVAL_SECONDS,
+    )
+    return task
+
+
+async def stop_document_cache_prune_task(app_instance: FastAPI) -> None:
+    """Cancel and drain this process's document cache prune loop."""
+
+    task = getattr(app_instance.state, "document_cache_prune_task", None)
+    app_instance.state.document_cache_prune_task = None
+    if task is not None and not task.done():
+        logger.info("Cancelling document cache prune loop...")
+        task.cancel()
+    if task is not None:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error(
+                "Document cache prune loop stopped after failure",
                 exc_info=exc,
             )
 
@@ -2314,6 +2397,7 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
         start_task_auto_resume_task(app_instance)
     start_uploaded_file_recovery_task(app_instance)
     start_orphan_upload_gc_task(app_instance)
+    start_document_cache_prune_task(app_instance)
     start_retention_purge_task(app_instance)
     start_browser_session_sweep_task(app_instance)
     start_task_cleanup_retry_task(app_instance)
@@ -2979,6 +3063,7 @@ async def _stop_runtime_loops(*, keep_command_dispatcher: bool = False) -> None:
 
     await stop_community_telemetry_task(app)
     await stop_orphan_upload_gc_task(app)
+    await stop_document_cache_prune_task(app)
     await stop_composio_reconcile_task(app)
     await stop_composio_missing_account_task(app)
     await stop_retention_purge_task(app)
@@ -3291,11 +3376,11 @@ async def retire_writers(
     thread or task that is in neither is not covered, whatever it does.
 
     **Stopped (tasks cancelled and awaited):** command dispatcher and its
-    detached prompt dispatches, orphan-upload GC, Composio reconcile and
-    missing-account, retention purge, task-cleanup retry, uploaded-file
-    recovery and reconcile, auto-resume, lease recovery, community telemetry,
-    sandbox idle sweep, startup file-storage sync, LanceDB migration, trigger
-    dispatcher, chat channels.
+    detached prompt dispatches, orphan-upload GC, document cache prune,
+    Composio reconcile and missing-account, retention purge, task-cleanup
+    retry, uploaded-file recovery and reconcile, auto-resume, lease recovery,
+    community telemetry, sandbox idle sweep, startup file-storage sync,
+    LanceDB migration, trigger dispatcher, chat channels.
 
     **Fenced:** socket-owned writes. After the fence no WebSocket handler
     starts a write (message/start commands, builder turns, ASR sessions,
@@ -3312,9 +3397,10 @@ async def retire_writers(
     trigger scan, preview-run reaper, trigger run start and pending-run scan
     (``services/triggers``), the LanceDB user-id, documents and
     uploaded-file-link backfills, the retention-purge batch, task-cleanup
-    retry (workspace removal, live-id check, claim, settle), community telemetry
-    reports, the Composio reconcile and missing-account passes, socket command
-    enqueue, channel input acceptance/claim/staging threads (Feishu, Slack, Telegram,
+    retry (workspace removal, live-id check, claim, settle), the document
+    cache sweep, community telemetry reports, the Composio reconcile and
+    missing-account passes, socket command enqueue, channel input
+    acceptance/claim/staging threads (Feishu, Slack, Telegram,
     shared channel execution) and the blocking calls a builder chat turn makes
     through ``xagent.core.utils.blocking.run_blocking`` (knowledge-base
     ingestion and the knowledge-base coordinator, LanceDB metadata-table

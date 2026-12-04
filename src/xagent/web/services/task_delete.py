@@ -31,6 +31,7 @@ from .task_cleanup_obligations import (
     extension_obligation,
     record_cleanup_obligations_no_commit,
     settle_cleanup_attempts_sync,
+    workspace_target_from_obligation,
 )
 from .task_deletion import purge_task_rows
 from .task_execution_controller import TaskControlState
@@ -45,8 +46,8 @@ from .task_runtime import (
     task_extension_bindings_from_agent_config,
 )
 from .task_workspace_cleanup import (
-    WorkspaceCleanupTarget,
     capture_workspace_cleanup_target_best_effort,
+    remove_task_document_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,6 @@ class CommittedTaskDeletion:
     """A committed row deletion plus the cleanup obligations it recorded."""
 
     snapshot: TaskDeleteSnapshot
-    workspace_target: WorkspaceCleanupTarget | None
     recorded_workspace: RecordedCleanupObligation
     extensions_owed: tuple[CleanupObligation, ...]
 
@@ -326,7 +326,6 @@ async def commit_task_deletion(
     invalidate_task_cache(snapshot.task_id)
     return CommittedTaskDeletion(
         snapshot=snapshot,
-        workspace_target=workspace_target,
         recorded_workspace=recorded_workspace,
         extensions_owed=extensions_owed,
     )
@@ -337,11 +336,21 @@ async def finish_task_deletion(
     *,
     request: Any = None,
 ) -> TaskDeleteOutcome:
-    """Release the runtime/workspace and settle the recorded obligation."""
+    """Release the runtime/workspace and settle the recorded obligation.
+
+    The removal runs from the target the obligation recorded, not from a
+    second capture: ``workspace_target_from_obligation`` is what the retry
+    driver will act on, so an inline attempt that succeeded or failed named
+    exactly the same directories the driver would -- and the parsed-document
+    cache, which sits outside the workspace, is one of them. Either removal
+    raising leaves the obligation pending, which is what makes the driver
+    re-attempt the pair.
+    """
 
     from .agent_service_manager import get_agent_manager
 
     snapshot = committed.snapshot
+    target = workspace_target_from_obligation(committed.recorded_workspace)
     workspace_error: str | None = None
     try:
         manager = get_agent_manager(request)
@@ -349,13 +358,14 @@ async def finish_task_deletion(
             manager.remove_agent,
             snapshot.task_id,
             snapshot.task_user_id,
-            workspace_target=committed.workspace_target,
+            workspace_target=target,
         )
+        await asyncio.to_thread(remove_task_document_cache, target)
     except Exception as exc:
         workspace_error = describe_cleanup_failure(exc)
         logger.error(
-            "Task %s rows were deleted but its workspace cleanup failed; the "
-            "retry driver will re-attempt it",
+            "Task %s rows were deleted but its workspace or document cache "
+            "cleanup failed; the retry driver will re-attempt it",
             snapshot.task_id,
             exc_info=True,
         )

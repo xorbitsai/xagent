@@ -1518,6 +1518,63 @@ class TestRemoteOnlyPdfParsing:
         assert isinstance(excinfo.value.__cause__, DeepDocRemoteError)
 
     @pytest.mark.asyncio
+    async def test_a_refused_document_is_reported_as_permanent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """A refusal is the document's problem: waiting for it changes nothing."""
+        pdf_file = tmp_path / "refused.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 401",
+                reason=deepdoc_remote.REASON_BUSY,
+                retryable=False,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.retryable is False
+        assert excinfo.value.retry_after_seconds is None
+
+    @pytest.mark.asyncio
+    async def test_a_busy_service_passes_its_wait_through(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        pdf_file = tmp_path / "busy.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        def failing_parse_document_remote(*args: Any, **kwargs: Any) -> Any:
+            raise DeepDocRemoteError(
+                "Remote DeepDoc request failed: HTTP 429",
+                reason=deepdoc_remote.REASON_BUSY,
+                retry_after_seconds=7.5,
+            )
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", failing_parse_document_remote
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.retryable is True
+        assert excinfo.value.retry_after_seconds == 7.5
+
+    @pytest.mark.asyncio
     async def test_a_translation_failure_reports_an_unusable_response(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -1557,6 +1614,9 @@ class TestRemoteOnlyPdfParsing:
             await DeepDocParser().parse(str(pdf_file))
 
         assert excinfo.value.reason == deepdoc_remote.REASON_UNUSABLE
+        # A response this side could not read is not a verdict on the document,
+        # so another attempt may well not produce it.
+        assert excinfo.value.retryable is True
         assert not crop.exists(), "crop from the discarded remote result was kept"
 
     @pytest.mark.asyncio
@@ -1605,6 +1665,8 @@ class TestRemoteOnlyPdfParsing:
             await DeepDocParser().parse(str(pdf_file))
 
         assert excinfo.value.reason == "document recognition is not configured"
+        # Nothing is going to configure a server while this job waits.
+        assert excinfo.value.retryable is False
 
     @pytest.mark.asyncio
     async def test_the_remote_wait_is_forwarded_and_stays_out_of_the_metadata(

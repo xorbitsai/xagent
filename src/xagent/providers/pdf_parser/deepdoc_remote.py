@@ -6,7 +6,10 @@ instead of running local ONNX inference. Any failure raises
 parsing" unless the deployment switched the local models off (see
 :func:`xagent.config.get_deepdoc_local_pdf_enabled`); that turns the failure
 into :class:`DeepDocRemoteUnavailableError` instead. Each error carries a short
-``reason`` for the model, alongside the detail that stays in the log.
+``reason`` for the model, alongside the detail that stays in the log, and says
+whether the same document could parse on a later attempt (``retryable``, with
+the server's ``retry_after_seconds`` when it asked for one). A caller with
+nothing to fall back on defers on a retryable failure instead of giving up.
 
 This module deliberately depends on nothing but ``httpx`` and
 ``xagent.config``. In particular it must not import ``deepdoc.py``: the
@@ -82,6 +85,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import time
 from io import BytesIO
 from pathlib import Path
@@ -153,6 +157,13 @@ TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
 # exception: enough to identify the failure, not a whole HTML error page.
 ERROR_MESSAGE_MAX_CHARS = 300
 
+# The longest ``Retry-After`` this client takes at its word. The header is
+# ``1*DIGIT`` with no upper bound, so a response could otherwise ask a caller to
+# wait for years -- or, past the float range, report infinity. A week is far
+# longer than any outage a caller here can bridge, so anything past it means
+# "the service did not give a usable wait" and the caller's own interval applies.
+MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
+
 ProgressCallback = Callable[[float, str], None]
 SaveImage = Callable[[bytes], str]
 
@@ -166,11 +177,26 @@ class DeepDocRemoteError(Exception):
 
     ``reason`` is the one-line description meant for the model. The exception
     message keeps the detail that is useful in a log, which is not.
+
+    ``retryable`` says whether sending the same document again could succeed:
+    true for a busy, failing or unreachable service, false for a request the
+    service refused on its own merits. ``retry_after_seconds`` carries the
+    server's own ``Retry-After`` hint when it sent one, so a caller that waits
+    can wait as long as asked instead of guessing.
     """
 
-    def __init__(self, message: str, *, reason: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        retryable: bool = True,
+        retry_after_seconds: Optional[float] = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 class DeepDocRemoteUnavailableError(Exception):
@@ -179,11 +205,23 @@ class DeepDocRemoteUnavailableError(Exception):
     Raised by :class:`~xagent.providers.pdf_parser.deepdoc.DeepDocParser`
     instead of parsing locally, so the caller can read the PDF's own text layer
     (``read_file``) or report why the parse failed (everything else).
+
+    ``retryable`` and ``retry_after_seconds`` carry the same verdict as the
+    :class:`DeepDocRemoteError` this stands in for, so a caller that cannot
+    fail the document outright can tell a busy service from a rejected one.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        retryable: bool = True,
+        retry_after_seconds: Optional[float] = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 def is_remote_configured() -> bool:
@@ -322,16 +360,72 @@ def _reason_for_status(status: int, code: Optional[str]) -> str:
     return f"the document recognition service rejected the document (HTTP {status})"
 
 
-def _report_http_error(response: httpx.Response) -> tuple[str, str]:
-    """Log why the service refused the request; return ``(reason, detail)``.
+def _is_retryable_status(status: int) -> bool:
+    """Return whether the same document could parse on a later attempt.
 
-    Raises nothing: the caller turns this into a :class:`DeepDocRemoteError`
-    so the whole client keeps one failure type.
+    A busy (429) or failing (5xx) service is not refusing this document, so the
+    same request may well succeed later. Every other status is about the
+    request itself: a 400 that reports too many pages fails identically next
+    time, and 401/403 are credentials an unattended retry cannot fix.
+    """
+    return status == httpx.codes.TOO_MANY_REQUESTS or status >= 500
+
+
+def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
+    """Return the server's ``Retry-After`` delay, when it sent a usable one.
+
+    Only the delta-seconds form is read, and only a wait it allows: the field
+    is ``1*DIGIT``, so a negative value is no hint. The HTTP-date form is not a
+    delay this client can size a wait from, and inventing one from the local
+    clock would be worse than falling back to the caller's own interval. The
+    same applies to a delta-seconds value no caller can wait for: the field has
+    no upper bound, and a number past :data:`MAX_RETRY_AFTER_SECONDS` -- or
+    past the float range, where it stops being finite -- is not a wait this
+    client can pass on.
+    """
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    if seconds < 0 or not math.isfinite(seconds) or seconds > MAX_RETRY_AFTER_SECONDS:
+        return None
+    return seconds
+
+
+def _report_failure(
+    response: httpx.Response,
+    reason_for: Callable[[int, Optional[str]], str],
+    step: str,
+) -> tuple[str, str, bool, Optional[float]]:
+    """Log a refused request, and what the caller may do about it.
+
+    ``reason_for`` is the only part the two refusals do not share: a refused
+    credential exchange names a misrouted deployment where a refused parse names
+    the document. The rest is the same for both -- only a busy (429) or failing
+    (5xx) service is worth asking again, and the wait it named is what the
+    caller's own wait should match instead of guessing. Raises nothing: the
+    caller turns this into a :class:`DeepDocRemoteError` so the whole client
+    keeps one failure type.
     """
     code, message = _error_details(response)
     detail = _http_error_detail(response.status_code, code, message)
-    logger.warning("Remote DeepDoc request failed: %s", detail)
-    return _reason_for_status(response.status_code, code), detail
+    logger.warning("Remote DeepDoc %s failed: %s", step, detail)
+    return (
+        reason_for(response.status_code, code),
+        detail,
+        _is_retryable_status(response.status_code),
+        _retry_after_seconds(response),
+    )
+
+
+def _report_http_error(
+    response: httpx.Response,
+) -> tuple[str, str, bool, Optional[float]]:
+    """Log why the service refused the request."""
+    return _report_failure(response, _reason_for_status, "request")
 
 
 def _http_error_detail(status: int, code: Optional[str], message: Optional[str]) -> str:
@@ -359,15 +453,15 @@ def _reason_for_token_status(status: int) -> str:
     )
 
 
-def _report_token_error(response: httpx.Response) -> tuple[str, str]:
-    """Log why the credential exchange failed; return ``(reason, detail)``.
-
-    Raises nothing, for the same reason as :func:`_report_http_error`.
-    """
-    code, message = _error_details(response)
-    detail = _http_error_detail(response.status_code, code, message)
-    logger.warning("Remote DeepDoc token exchange failed: %s", detail)
-    return _reason_for_token_status(response.status_code), detail
+def _report_token_error(
+    response: httpx.Response,
+) -> tuple[str, str, bool, Optional[float]]:
+    """Log why the credential exchange failed."""
+    return _report_failure(
+        response,
+        lambda status, _code: _reason_for_token_status(status),
+        "token exchange",
+    )
 
 
 def _post_pdf(
@@ -442,9 +536,12 @@ def _post_pdf(
     try:
         headers = _build_headers(base_url, transport)
     except httpx.HTTPStatusError as exc:
-        reason, detail = _report_token_error(exc.response)
+        reason, detail, retryable, retry_after = _report_token_error(exc.response)
         raise DeepDocRemoteError(
-            f"Remote DeepDoc token exchange failed: {detail}", reason=reason
+            f"Remote DeepDoc token exchange failed: {detail}",
+            reason=reason,
+            retryable=retryable,
+            retry_after_seconds=retry_after,
         ) from exc
 
     def _send(filename: str, fh: Any) -> dict[str, Any]:
@@ -664,9 +761,12 @@ def parse_document_remote(
         # its own status, code and message.
         raise
     except httpx.HTTPStatusError as exc:
-        reason, detail = _report_http_error(exc.response)
+        reason, detail, retryable, retry_after = _report_http_error(exc.response)
         raise DeepDocRemoteError(
-            f"Remote DeepDoc request failed: {detail}", reason=reason
+            f"Remote DeepDoc request failed: {detail}",
+            reason=reason,
+            retryable=retryable,
+            retry_after_seconds=retry_after,
         ) from exc
     except httpx.TimeoutException as exc:
         raise DeepDocRemoteError(

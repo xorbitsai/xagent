@@ -1218,6 +1218,31 @@ class IngestionStepResult(BaseModel):
     )
 
 
+# A failure the pipeline can name as a class of its own. This one says the
+# document was not parsed because recognition was unavailable, not because of
+# the document, so a caller may prefer waiting for the service over failing the
+# import outright.
+DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE: str = "deepdoc_remote_unavailable"
+
+# How that failure reads: one clean sentence around the provider's path-free
+# reason, so no caller has to quote the underlying exception.
+_DEEPDOC_REMOTE_UNAVAILABLE_MESSAGE_PREFIX = "Document recognition is unavailable: "
+
+
+def deepdoc_remote_unavailable_message(reason: str) -> str:
+    """Return the message an ``IngestionResult`` carries when recognition is down."""
+    return f"{_DEEPDOC_REMOTE_UNAVAILABLE_MESSAGE_PREFIX}{reason}"
+
+
+def deepdoc_remote_unavailable_reason(result: "IngestionResult") -> str:
+    """Return the path-free reason behind a remote-unavailable ingestion result.
+
+    The inverse of :func:`deepdoc_remote_unavailable_message`, and safe on any
+    result: a message that does not carry the prefix is already the reason.
+    """
+    return result.message.removeprefix(_DEEPDOC_REMOTE_UNAVAILABLE_MESSAGE_PREFIX)
+
+
 class IngestionResult(BaseModel):
     """Structured response for the document ingestion pipeline."""
 
@@ -1254,6 +1279,26 @@ class IngestionResult(BaseModel):
     file_id: Optional[str] = Field(
         None,
         description="Uploaded file ID for preview/download via /api/files (when ingest registers the file)",
+    )
+    error_code: Optional[str] = Field(
+        None,
+        description=(
+            "Machine-readable failure class, when the pipeline has one: "
+            f"``{DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE}`` when the document was "
+            "not parsed because recognition was unavailable rather than because "
+            "of the document itself"
+        ),
+    )
+    retryable: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether running the same document again could succeed; only set "
+            "alongside an ``error_code``"
+        ),
+    )
+    retry_after_seconds: Optional[float] = Field(
+        None,
+        description="How long the failing service asked us to wait, if it said so",
     )
 
     @property

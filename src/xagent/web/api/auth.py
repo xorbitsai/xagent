@@ -4876,13 +4876,27 @@ def _generic_oauth_login(
         # requested explicitly above, and the callback keeps that token only
         # when Google confirms it covers them (otherwise it restarts this
         # request with a forced consent).
-        params["prompt"] = (
-            "select_account"
-            if google_shared_mode
+        #
+        # prompt=consent alone does not show the account chooser: with one
+        # Google session in the browser, Google goes straight to that
+        # account's consent screen. A first connect therefore adds
+        # select_account (prompt is space-delimited). The forced-consent
+        # retry keeps consent alone, since the user just picked the account
+        # on the request it restarts.
+        if (
+            google_shared_mode
             and google_shared_has_refresh_token
             and not force_google_consent
-            else "consent"
-        )
+        ):
+            params["prompt"] = "select_account"
+        elif force_google_consent:
+            params["prompt"] = "consent"
+        else:
+            params["prompt"] = "select_account consent"
+    if provider.lower() == "github":
+        # GitHub signs in the browser's sole GitHub session without asking;
+        # select_account forces its account picker.
+        params["prompt"] = "select_account"
     if provider.lower() == "zoom":
         params["prompt"] = "login"
     if provider.lower() == "microsoft":

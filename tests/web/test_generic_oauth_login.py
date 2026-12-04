@@ -705,7 +705,7 @@ def test_non_salesforce_provider_omits_pkce_code_challenge(db_session):
 
 
 def test_non_zoom_provider_does_not_set_prompt_login(db_session):
-    """Sanity: only Zoom gets prompt=login (Google gets prompt=consent, others none)."""
+    """Sanity: only Zoom gets prompt=login; an unlisted provider gets none."""
     db, user = db_session
     token = _token_for(user)
 
@@ -781,6 +781,73 @@ def test_microsoft_connector_login_sets_prompt_select_account(db_session, app_id
         provider="microsoft",
         token=token,
         app_id=app_id,
+        redirect=None,
+        db=db,
+        db_provider=provider,
+    )
+
+    qs = parse_qs(urlparse(_location(resp)).query)
+    assert qs.get("prompt") == ["select_account"]
+
+
+GOOGLE_APP_IDS = sorted(
+    row["app_id"]
+    for row in get_builtin_public_mcp_app_rows()
+    if row["provider_name"] == "google"
+)
+
+
+@pytest.mark.parametrize("app_id", [None, *GOOGLE_APP_IDS])
+def test_google_first_connect_shows_account_picker_and_consent(
+    db_session, monkeypatch, app_id
+):
+    """prompt=consent alone skips Google's account chooser when the browser
+    has one Google session, so a first connect must also ask for
+    select_account."""
+    db, user = db_session
+    monkeypatch.setenv("XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED", "true")
+    if app_id is not None:
+        app_row = get_builtin_public_mcp_app(app_id)
+        assert app_row is not None
+        db.add(PublicMCPApp(**app_row))
+        db.commit()
+
+    provider = _provider(
+        auth_url="https://accounts.google.com/o/oauth2/v2/auth",
+        default_scopes=["openid"],
+        redirect_uri="https://app.example.com/api/auth/google/callback",
+    )
+    resp = generic_oauth_login(
+        provider="google",
+        token=_token_for(user),
+        app_id=app_id,
+        redirect=None,
+        db=db,
+        db_provider=provider,
+    )
+
+    qs = parse_qs(urlparse(_location(resp)).query)
+    assert qs.get("prompt") == ["select_account consent"]
+
+
+def test_github_connector_login_sets_prompt_select_account(db_session):
+    """GitHub signs in the browser's sole GitHub session without asking, so
+    the connector must force its account picker."""
+    db, user = db_session
+    app_row = get_builtin_public_mcp_app("github")
+    assert app_row is not None
+    db.add(PublicMCPApp(**app_row))
+    db.commit()
+
+    provider = _provider(
+        auth_url="https://github.com/login/oauth/authorize",
+        default_scopes=["read:user"],
+        redirect_uri="https://app.example.com/api/auth/github/callback",
+    )
+    resp = generic_oauth_login(
+        provider="github",
+        token=_token_for(user),
+        app_id="github",
         redirect=None,
         db=db,
         db_provider=provider,

@@ -1593,6 +1593,7 @@ const zh = {
         searchPlaceholder: "搜索 MCP...",
         serversFound: "找到 {count} 个MCP应用",
         noServersFound: "未找到 MCP 应用",
+        microsoftAdminApprovalNote: "Microsoft 应用（Outlook、Teams、OneDrive 等）可能需要你所在组织的 IT 管理员批准后才能连接。",
         selected: "已选 {count} 个",
         connect: "连接",
         connecting: "连接中...",

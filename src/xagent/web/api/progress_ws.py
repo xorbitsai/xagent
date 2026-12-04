@@ -65,7 +65,7 @@ async def progress_websocket_endpoint(
         if (
             task_progress
             and task_progress.user_id
-            and str(task_progress.user_id) != str(user.id)
+            and task_progress.user_id != user.id
         ):
             logger.warning(
                 f"User {user.id} attempted to access task {task_id} owned by {task_progress.user_id}"
@@ -155,7 +155,7 @@ async def get_task_progress(
             raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 
         # Ownership check
-        if task_progress.user_id and str(task_progress.user_id) != str(user.id):
+        if task_progress.user_id and task_progress.user_id != user.id:
             raise HTTPException(
                 status_code=403, detail="Not authorized to access this task"
             )

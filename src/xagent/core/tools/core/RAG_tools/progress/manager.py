@@ -97,8 +97,33 @@ class ProgressManager:
                     logger.info("Task %s exists in terminal state, resetting", task_id)
                     self._active_tasks.pop(task_id, None)
                 else:
-                    logger.warning("Task %s already exists, reusing", task_id)
-                    return task_id
+                    # Prevent cross-user reuse of a derived (non-random)
+                    # task id.  Collection names are shared across users,
+                    # so two callers can map to the same id.  If the
+                    # existing task belongs to a different user (or has
+                    # no owner while the new caller does), generate a
+                    # fresh unique id instead of silently reusing the
+                    # other user's task record.
+                    if (
+                        user_id is not None
+                        and (
+                            existing_task.user_id is None
+                            or existing_task.user_id != user_id
+                        )
+                    ):
+                        original_id = task_id
+                        task_id = f"{task_id}_{uuid.uuid4().hex[:8]}"
+                        logger.warning(
+                            "Task %s already owned by user %s; "
+                            "created %s for user %s instead",
+                            original_id,
+                            existing_task.user_id,
+                            task_id,
+                            user_id,
+                        )
+                    else:
+                        logger.warning("Task %s already exists, reusing", task_id)
+                        return task_id
 
             task_progress = TaskProgress(
                 task_id=task_id,

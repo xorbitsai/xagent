@@ -309,6 +309,7 @@ async def test_every_check_passes_on_the_seeded_site_and_leaves_nothing(
         "cloud_id",
         "project_key",
         "summary",
+        "description",
     }
     assert _check_rows(result) == {
         "session": ("pass", None, None),

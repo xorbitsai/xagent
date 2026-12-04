@@ -2951,6 +2951,7 @@ def test_create_issue_sends_expected_fields(monkeypatch):
     mock_request = Mock(
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
             MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
         ]
     )
@@ -2968,7 +2969,7 @@ def test_create_issue_sends_expected_fields(monkeypatch):
 
     assert result["status"] == "success"
     assert result["issue"]["key"] == "ENG-2"
-    create_call = mock_request.call_args_list[1]
+    create_call = mock_request.call_args_list[2]
     assert create_call.kwargs["json"] == {
         "fields": {
             "project": {"key": "ENG"},
@@ -2985,6 +2986,7 @@ def test_create_issue_sends_labels(monkeypatch):
     mock_request = Mock(
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
             MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
         ]
     )
@@ -2992,12 +2994,15 @@ def test_create_issue_sends_labels(monkeypatch):
 
     result = json.loads(
         jira.jira_create_issue(
-            project_key="ENG", summary="New bug", labels=["MVP", "backend"]
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            labels=["MVP", "backend"],
         )
     )
 
     assert result["status"] == "success"
-    assert mock_request.call_args_list[1].kwargs["json"]["fields"]["labels"] == [
+    assert mock_request.call_args_list[2].kwargs["json"]["fields"]["labels"] == [
         "MVP",
         "backend",
     ]
@@ -3008,7 +3013,9 @@ def test_create_issue_rejects_label_with_space(monkeypatch):
     monkeypatch.setattr(jira.requests, "request", mock_request)
 
     result = json.loads(
-        jira.jira_create_issue(project_key="ENG", summary="New bug", labels=["a b"])
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="d", labels=["a b"]
+        )
     )
 
     assert result["status"] == "error"
@@ -3116,7 +3123,9 @@ def test_create_issue_rejects_empty_summary(monkeypatch):
     mock_request = Mock()
     monkeypatch.setattr(jira.requests, "request", mock_request)
 
-    result = json.loads(jira.jira_create_issue(project_key="ENG", summary=""))
+    result = json.loads(
+        jira.jira_create_issue(project_key="ENG", summary="", description="d")
+    )
 
     assert result["status"] == "error"
     assert "summary" in result["message"]
@@ -3127,7 +3136,9 @@ def test_create_issue_rejects_whitespace_only_summary(monkeypatch):
     mock_request = Mock()
     monkeypatch.setattr(jira.requests, "request", mock_request)
 
-    result = json.loads(jira.jira_create_issue(project_key="ENG", summary="   "))
+    result = json.loads(
+        jira.jira_create_issue(project_key="ENG", summary="   ", description="d")
+    )
 
     assert result["status"] == "error"
     assert "summary" in result["message"]
@@ -3189,7 +3200,7 @@ def test_summary_and_priority_rejection_does_not_log_an_error(monkeypatch, caplo
 
     with caplog.at_level("ERROR", logger="jira-mcp"):
         create_result = json.loads(
-            jira.jira_create_issue(project_key="ENG", summary="")
+            jira.jira_create_issue(project_key="ENG", summary="", description="d")
         )
         update_summary_result = json.loads(jira.jira_update_issue("ENG-1", summary=""))
         update_priority_result = json.loads(
@@ -6771,7 +6782,7 @@ def test_additive_write_tools_declare_non_idempotent_write(tool_name):
     the issue again, so they must declare idempotentHint=False: that is what
     enrolls them in the ReAct same-turn duplicate-write guard. Undeclared,
     a model that re-issues jira_create_issue in one turn creates an issue
-    per call (ITDEV-1544..1547 were one turn's four identical calls)."""
+    per call."""
     tool = jira.mcp._tool_manager.get_tool(tool_name)
 
     assert tool.annotations is not None
@@ -6786,3 +6797,363 @@ def test_overwriting_write_tools_declare_destructive_idempotent(tool_name):
     assert tool.annotations is not None
     assert tool.annotations.destructiveHint is True
     assert tool.annotations.idempotentHint is True
+
+
+def test_create_issue_schema_requires_description():
+    tool = jira.mcp._tool_manager.get_tool("jira_create_issue")
+
+    assert "description" in tool.parameters["required"]
+
+
+@pytest.mark.parametrize("description", ["", "   ", "\n\t"])
+def test_create_issue_rejects_blank_description(monkeypatch, description):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description=description
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "description" in result["message"]
+    mock_request.assert_not_called()
+
+
+def _recent_page(*issues):
+    return MockResponse(json_data={"issues": list(issues)})
+
+
+def _hit(key, summary):
+    return {
+        "key": key,
+        "id": key.split("-")[1],
+        "fields": {"summary": summary, "status": {"name": "Backlog"}},
+    }
+
+
+def test_create_issue_returns_existing_issue_with_same_summary(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(
+                _hit("ENG-7", "Other issue"),
+                _hit("ENG-5", "  new   BUG "),
+            ),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["created"] is False
+    assert result["existing_issue"]["key"] == "ENG-5"
+    assert result["existing_issue"]["description_excerpt"] == "Login fails"
+    assert "description_excerpt_truncated" not in result["existing_issue"]
+    assert "allow_duplicate" in result["message"]
+    methods = [c.kwargs["method"] for c in mock_request.call_args_list]
+    assert "POST" not in methods
+    search_call = mock_request.call_args_list[1]
+    assert search_call.kwargs["url"].endswith("/site-a/rest/api/3/search/jql")
+    jql = search_call.kwargs["params"]["jql"]
+    assert 'project = "ENG"' in jql
+    assert "created >= -1d" in jql
+
+
+def test_create_issue_creates_when_no_recent_issue_matches(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-7", "New bug in login")),
+            MockResponse(json_data={"key": "ENG-8", "id": "10008"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-8"
+    create_call = mock_request.call_args_list[2]
+    assert create_call.kwargs["method"] == "POST"
+    assert create_call.kwargs["url"].endswith("/site-a/rest/api/2/issue")
+
+
+def test_create_issue_allow_duplicate_skips_the_check(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            allow_duplicate=True,
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-9"
+    assert [c.kwargs["method"] for c in mock_request.call_args_list] == ["GET", "POST"]
+
+
+def test_create_issue_still_creates_when_duplicate_check_fails(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
+            MockResponse(json_data={"key": "ENG-10", "id": "10010"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-10"
+    assert "duplicate check" in result["duplicate_check"]
+
+
+def test_create_issue_duplicate_check_quotes_the_project_key(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-11", "id": "10011"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    jira.jira_create_issue(
+        project_key='EN"G\\',
+        summary="New bug",
+        description="Steps",
+        cloud_id="site-a",
+    )
+
+    jql = mock_request.call_args_list[0].kwargs["params"]["jql"]
+    # One backslash and one quote in the key, each escaped once.
+    assert jql.startswith('project = "EN\\"G\\\\" AND ')
+
+
+def test_create_issue_duplicate_reads_a_bounded_description_excerpt(monkeypatch):
+    long_description = "x" * (jira.DUPLICATE_DESCRIPTION_EXCERPT_CHARS + 1)
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": long_description}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    existing = result["existing_issue"]
+    assert len(existing["description_excerpt"]) == (
+        jira.DUPLICATE_DESCRIPTION_EXCERPT_CHARS
+    )
+    assert existing["description_excerpt_truncated"] is True
+    read_call = mock_request.call_args_list[1]
+    assert read_call.kwargs["url"].endswith("/site-a/rest/api/2/issue/ENG-5")
+    assert read_call.kwargs["params"] == {"fields": "description"}
+
+
+def test_create_issue_duplicate_still_returned_when_excerpt_read_fails(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(status_code=404, json_data={"errorMessages": ["gone"]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["key"] == "ENG-5"
+    assert "404" in result["existing_issue"]["description_excerpt_error"]
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def _screen_rejects_description():
+    return MockResponse(
+        status_code=400,
+        json_data={
+            "errorMessages": [],
+            "errors": {
+                "description": "Field 'description' cannot be set. It is not on "
+                "the appropriate screen, or unknown."
+            },
+        },
+    )
+
+
+def test_create_issue_retries_without_description_the_screen_lacks(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            _screen_rejects_description(),
+            MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-12"
+    assert "created without it" in result["description_dropped"]
+    assert "not on the appropriate screen" in result["description_dropped"]
+    first, retry = mock_request.call_args_list[1:]
+    assert first.kwargs["json"]["fields"]["description"] == "Steps"
+    assert "description" not in retry.kwargs["json"]["fields"]
+    assert retry.kwargs["json"]["fields"]["summary"] == "New bug"
+
+
+def test_create_issue_does_not_retry_other_rejections(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            MockResponse(
+                status_code=400,
+                json_data={
+                    "errors": {"priority": "Priority name 'Urgent' is not valid"}
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            priority="Urgent",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "priority" in result["message"]
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_rejects_description_over_jira_limit(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="x" * (jira.JIRA_TEXT_FIELD_MAX_CHARS + 1),
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert str(jira.JIRA_TEXT_FIELD_MAX_CHARS) in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_create_issue_sends_description_at_jira_limit(monkeypatch):
+    description = "x" * jira.JIRA_TEXT_FIELD_MAX_CHARS
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            MockResponse(json_data={"key": "ENG-13", "id": "10013"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description=description,
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "success"
+    sent = mock_request.call_args_list[1].kwargs["json"]["fields"]["description"]
+    assert sent == description
+
+
+def test_create_issue_does_not_retry_a_non_400_over_description(monkeypatch):
+    rejected = _screen_rejects_description()
+    rejected.status_code = 403
+    mock_request = Mock(side_effect=[_recent_page(), rejected])
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_reports_a_failed_retry_without_a_third_post(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            _screen_rejects_description(),
+            MockResponse(
+                status_code=400,
+                json_data={
+                    "errors": {"priority": "Priority name 'Urgent' is not valid"}
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            priority="Urgent",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "priority" in result["message"]
+    methods = [c.kwargs["method"] for c in mock_request.call_args_list]
+    assert methods.count("POST") == 2

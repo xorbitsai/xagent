@@ -7,6 +7,7 @@ from typing import Any, Iterable, NamedTuple
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
@@ -31,6 +32,16 @@ logger = logging.getLogger("jira-mcp")
 
 
 mcp = FastMCP("jira-mcp")
+
+# Write tools declare how a repeat behaves. A repeat of an additive write
+# (create, comment, attachment, transition) adds a second record or moves the
+# issue again, so it is idempotentHint=False -- the declaration that enrolls
+# the tool in the ReAct same-turn duplicate-write guard, which answers an
+# identical repeat with the first call's result instead of executing it.
+# Update and delete overwrite or remove what is there; repeating them changes
+# nothing further, so they are destructive but idempotent.
+ADDITIVE_WRITE = ToolAnnotations(destructiveHint=False, idempotentHint=False)
+OVERWRITING_WRITE = ToolAnnotations(destructiveHint=True, idempotentHint=True)
 
 ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 ME_URL = "https://api.atlassian.com/me"
@@ -2473,7 +2484,7 @@ def jira_get_issue(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_create_issue(
     project_key: str,
     summary: str,
@@ -2528,7 +2539,7 @@ def jira_create_issue(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def jira_update_issue(
     issue_key: str,
     cloud_id: str = "",
@@ -2725,7 +2736,7 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_transition_issue(
     issue_key: str, transition_name: str, cloud_id: str = ""
 ) -> str:
@@ -3205,7 +3216,7 @@ def jira_list_comments(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_add_comment(issue_key: str, body: str, cloud_id: str = "") -> str:
     """
     Add a comment to an issue.
@@ -3231,7 +3242,7 @@ def _attachment_error(issue_key: str, exc: Exception, hint: str | None = None) -
     return _error(f"{hint}: {safe_message}" if hint else safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_add_attachment(issue_key: str, file_path: str, cloud_id: str = "") -> str:
     """
     Attach a local file to an issue.
@@ -3283,7 +3294,7 @@ def _delete_error(issue_key: str, exc: Exception, hint: str | None = None) -> st
     return _error(f"{hint}: {safe_message}" if hint else safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def jira_delete_issue(
     issue_key: str, delete_subtasks: bool = False, cloud_id: str = ""
 ) -> str:

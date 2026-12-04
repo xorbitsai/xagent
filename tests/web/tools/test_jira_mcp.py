@@ -6750,3 +6750,39 @@ def test_search_sends_current_status_questions_to_get_issue():
     text = " ".join(doc.split())
     assert "does not guarantee that this search is read-after-write consistent" in text
     assert "read it with jira_get_issue instead of quoting a search result" in text
+
+
+# ---------------------------------------------------------------------------
+# jira_create_issue: one issue per request (xorbitsai/xagent-saas#3882)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "jira_create_issue",
+        "jira_add_comment",
+        "jira_add_attachment",
+        "jira_transition_issue",
+    ],
+)
+def test_additive_write_tools_declare_non_idempotent_write(tool_name):
+    """Repeating one of these adds a second issue/comment/attachment or moves
+    the issue again, so they must declare idempotentHint=False: that is what
+    enrolls them in the ReAct same-turn duplicate-write guard. Undeclared,
+    a model that re-issues jira_create_issue in one turn creates an issue
+    per call (ITDEV-1544..1547 were one turn's four identical calls)."""
+    tool = jira.mcp._tool_manager.get_tool(tool_name)
+
+    assert tool.annotations is not None
+    assert tool.annotations.idempotentHint is False
+    assert tool.annotations.destructiveHint is False
+
+
+@pytest.mark.parametrize("tool_name", ["jira_update_issue", "jira_delete_issue"])
+def test_overwriting_write_tools_declare_destructive_idempotent(tool_name):
+    tool = jira.mcp._tool_manager.get_tool(tool_name)
+
+    assert tool.annotations is not None
+    assert tool.annotations.destructiveHint is True
+    assert tool.annotations.idempotentHint is True

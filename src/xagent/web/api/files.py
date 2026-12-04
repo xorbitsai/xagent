@@ -51,8 +51,6 @@ from .. import jwt_codec as jwt
 from ..auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from ..auth_dependencies import (
     _AccessTokenRejected,
-    _required_http_rejection,
-    _resolve_access_token_user,
     _validate_access_token_claim_bindability,
     get_current_user,
     is_admin_user,
@@ -1091,10 +1089,7 @@ def _public_file_credential(
         return PublicFileCredential()
     token = credentials.credentials
     if _signed_claim_type(token) == "access":
-        try:
-            return PublicFileCredential(user=_resolve_access_token_user(token, db))
-        except _AccessTokenRejected as rejected:
-            _required_http_rejection(rejected.reason)
+        return PublicFileCredential(user=get_current_user(credentials, db))
     return PublicFileCredential(token=token)
 
 

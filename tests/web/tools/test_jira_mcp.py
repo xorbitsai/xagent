@@ -6774,7 +6774,6 @@ def test_search_sends_current_status_questions_to_get_issue():
         "jira_create_issue",
         "jira_add_comment",
         "jira_add_attachment",
-        "jira_transition_issue",
     ],
 )
 def test_additive_write_tools_declare_non_idempotent_write(tool_name):
@@ -6788,6 +6787,17 @@ def test_additive_write_tools_declare_non_idempotent_write(tool_name):
     assert tool.annotations is not None
     assert tool.annotations.idempotentHint is False
     assert tool.annotations.destructiveHint is False
+
+
+def test_transition_declares_a_non_idempotent_overwrite():
+    """A transition overwrites the status, and a repeat moves the issue
+    again: destructive and not idempotent, which still enrolls it in the
+    duplicate-write guard."""
+    tool = jira.mcp._tool_manager.get_tool("jira_transition_issue")
+
+    assert tool.annotations is not None
+    assert tool.annotations.destructiveHint is True
+    assert tool.annotations.idempotentHint is False
 
 
 @pytest.mark.parametrize("tool_name", ["jira_update_issue", "jira_delete_issue"])
@@ -6862,9 +6872,18 @@ def test_create_issue_returns_existing_issue_with_same_summary(monkeypatch):
     assert "POST" not in methods
     search_call = mock_request.call_args_list[1]
     assert search_call.kwargs["url"].endswith("/site-a/rest/api/3/search/jql")
-    jql = search_call.kwargs["params"]["jql"]
-    assert 'project = "ENG"' in jql
-    assert "created >= -1d" in jql
+    params = search_call.kwargs["params"]
+    # Open issues of any age: a request repeated weeks later still finds the
+    # issue tracking it, while a closed one does not block a new copy.
+    assert params["jql"] == (
+        'project = "ENG" AND statusCategory != Done ORDER BY created DESC'
+    )
+    assert params["maxResults"] == jira.DUPLICATE_SCAN_LIMIT == jira.MAX_LIMIT
+    assert params["fields"] == "summary,status,created"
+    # Advisory: a short budget for the search and the excerpt read.
+    assert search_call.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
+    read_call = mock_request.call_args_list[2]
+    assert read_call.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
 
 
 def test_create_issue_creates_when_no_recent_issue_matches(monkeypatch):
@@ -7157,3 +7176,83 @@ def test_create_issue_reports_a_failed_retry_without_a_third_post(monkeypatch):
     assert "priority" in result["message"]
     methods = [c.kwargs["method"] for c in mock_request.call_args_list]
     assert methods.count("POST") == 2
+
+
+def test_create_issue_duplicate_check_does_not_wait_out_a_429(monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr(jira.time, "sleep", sleep)
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(status_code=429, headers={"Retry-After": "20"}),
+            MockResponse(json_data={"key": "ENG-14", "id": "10014"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "429" in result["duplicate_check"]
+    sleep.assert_not_called()
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_does_not_retry_when_other_fields_are_refused_too(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            MockResponse(
+                status_code=400,
+                json_data={
+                    "errors": {
+                        "description": "Field 'description' cannot be set.",
+                        "priority": "Priority name 'Urgent' is not valid",
+                    }
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            priority="Urgent",
+            cloud_id="site-a",
+        )
+    )
+
+    # Both refusals reach the model; nothing is retried.
+    assert result["status"] == "error"
+    assert "description" in result["message"]
+    assert "priority" in result["message"]
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr(jira.time, "sleep", sleep)
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(status_code=429, headers={"Retry-After": "20"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert "429" in result["existing_issue"]["description_excerpt_error"]
+    sleep.assert_not_called()
+    assert mock_request.call_count == 2

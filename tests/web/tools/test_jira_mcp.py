@@ -7347,53 +7347,43 @@ def test_create_issue_similar_match_ignores_case_punctuation_and_filler_words(
     assert result["existing_issue"]["key"] == "ENG-4"
 
 
-def test_create_issue_creates_when_summaries_differ_in_a_key_word(monkeypatch):
-    # 3 of 4 words shared: a different platform is a different issue.
+@pytest.mark.parametrize(
+    ("existing", "summary"),
+    [
+        # Swapping a word makes another issue, however long the title.
+        ("Fix login bug on Android app", "Fix login bug on iOS app"),
+        ("Weekly report 2026-12-04", "Weekly report 2026-12-11"),
+        ("Onboard new hire Alice Smith", "Onboard new hire Bob Smith"),
+        # Too few meaningful words to call titles similar.
+        ("Update the docs for billing", "Update the docs"),
+    ],
+)
+def test_create_issue_creates_when_no_summary_contains_the_other(
+    monkeypatch, existing, summary
+):
     mock_request = Mock(
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
-            _recent_page(_hit("ENG-4", "Fix login bug on Android")),
+            _recent_page(_hit("ENG-4", existing)),
             MockResponse(json_data={"key": "ENG-8", "id": "10008"}),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
 
     result = json.loads(
-        jira.jira_create_issue(
-            project_key="ENG", summary="Fix login bug on iOS", description="d"
-        )
+        jira.jira_create_issue(project_key="ENG", summary=summary, description="d")
     )
 
     assert result["status"] == "success"
     assert result["issue"]["key"] == "ENG-8"
 
 
-def test_create_issue_short_summaries_need_an_exact_match(monkeypatch):
-    # Two meaningful words are too few to call titles similar.
+def test_create_issue_flags_a_longer_summary_containing_an_open_one(monkeypatch):
+    # The other direction: the new title extends an open issue's.
     mock_request = Mock(
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
-            _recent_page(_hit("ENG-4", "Update the docs for billing")),
-            MockResponse(json_data={"key": "ENG-8", "id": "10008"}),
-        ]
-    )
-    monkeypatch.setattr(jira.requests, "request", mock_request)
-
-    result = json.loads(
-        jira.jira_create_issue(
-            project_key="ENG", summary="Update the docs", description="d"
-        )
-    )
-
-    assert result["status"] == "success"
-
-
-def test_create_issue_similar_summary_at_the_share_threshold(monkeypatch):
-    # 4 of 5 words shared is exactly the threshold: flagged.
-    mock_request = Mock(
-        side_effect=[
-            MockResponse(json_data=[_SITE_A]),
-            _recent_page(_hit("ENG-4", "Billing export drops refunded invoices")),
+            _recent_page(_hit("ENG-4", "Billing export drops invoices")),
             MockResponse(json_data={"fields": {"description": "d"}}),
         ]
     )
@@ -7402,9 +7392,33 @@ def test_create_issue_similar_summary_at_the_share_threshold(monkeypatch):
     result = json.loads(
         jira.jira_create_issue(
             project_key="ENG",
-            summary="Billing export drops refunded orders",
+            summary="Billing export drops refunded invoices",
             description="d",
         )
     )
 
     assert result["status"] == "possible_duplicate"
+    assert result["existing_issue"]["key"] == "ENG-4"
+
+
+def test_create_issue_returns_the_newest_of_two_similar_issues(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(
+                _hit("ENG-9", "Login fails on Safari browser"),
+                _hit("ENG-4", "Login fails on Safari browser again"),
+            ),
+            MockResponse(json_data={"fields": {"description": "d"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="Login fails on Safari", description="d"
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"
+    assert result["existing_issue"]["key"] == "ENG-9"

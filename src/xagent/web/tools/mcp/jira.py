@@ -2538,17 +2538,19 @@ def _normalized_summary(value: Any) -> str:
     return " ".join(str(value or "").split()).casefold()
 
 
-#: A summary counts as similar to an open issue's when the shorter of the
-#: two, counted in meaningful words, has at least this many, and at least
-#: this share of them appear in the other. That catches a retry that trimmed
-#: or reworded part of the title ("... - 5 duplicate ITDEV-1544 to 1547
-#: tickets raised by Toby" -> "... - duplicate ITDEV tickets raised by
-#: Toby") while titles that differ in a key word ("Fix login bug on iOS" /
-#: "... on Android", 3 of 4) or are too short to tell ("Update the docs")
-#: are still created. A similar match is only flagged: the model compares
-#: descriptions and decides.
+#: A summary counts as similar to an open issue's when every meaningful
+#: word of the shorter one (counted in meaningful words, at least this many)
+#: appears in the other: a retry that trimmed or extended the title ("... - 5
+#: duplicate ITDEV-1544 to 1547 tickets raised by Toby" -> "... - duplicate
+#: ITDEV tickets raised by Toby"). Titles that swap a word -- another
+#: platform, date, week, version or person ("Weekly report 2026-12-04" /
+#: "... 2026-12-11") -- are created as usual, and so are titles too short to
+#: tell ("Update the docs"). A reworded title is not caught. Words are runs
+#: of letters and digits, so a title in a language written without spaces
+#: (Chinese, Japanese) is mostly one or two words and only an equal summary
+#: matches. A similar match is only flagged: the model compares descriptions
+#: and decides.
 SIMILAR_SUMMARY_MIN_WORDS = 3
-SIMILAR_SUMMARY_MIN_SHARE = 0.8
 #: Words left out when comparing summaries: they carry no meaning of their
 #: own, so sharing them says nothing about two titles being the same issue.
 _SUMMARY_FILLER_WORDS = frozenset(
@@ -2562,10 +2564,8 @@ def _summary_words(value: Any) -> set[str]:
 
 
 def _similar_summaries(a: set[str], b: set[str]) -> bool:
-    shorter = min(len(a), len(b))
-    if shorter < SIMILAR_SUMMARY_MIN_WORDS:
-        return False
-    return len(a & b) >= SIMILAR_SUMMARY_MIN_SHARE * shorter
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= SIMILAR_SUMMARY_MIN_WORDS and shorter <= longer
 
 
 def _open_issue_with_summary(
@@ -2575,7 +2575,7 @@ def _open_issue_with_summary(
     summary matches `summary`, as ("duplicate", issue), or None.
 
     An equal summary (ignoring case and runs of whitespace) wins over a
-    newer similar one (see SIMILAR_SUMMARY_MIN_SHARE), which is returned as
+    newer similar one (see SIMILAR_SUMMARY_MIN_WORDS), which is returned as
     ("possible_duplicate", issue).
 
     Summaries are compared here rather than with a JQL `summary ~` clause:
@@ -2698,8 +2698,8 @@ def jira_create_issue(
     labels: optional labels to set on the new issue (e.g. ["MVP"]). Each
     label must be a single word -- Jira rejects spaces, so use "-" or "_".
     allow_duplicate: before creating, the project's newest 100 open issues
-    are checked for one with the same summary, or a similar one (most of
-    its meaningful words shared, such as a reworded or shortened title). If
+    are checked for one with the same summary, or a similar one (one
+    title's meaningful words all in the other, such as a shortened title). If
     there is one, nothing is created: status "duplicate" (same summary) or
     "possible_duplicate" (similar) returns that issue, with its status,
     when it was created and the start of its description. Compare that

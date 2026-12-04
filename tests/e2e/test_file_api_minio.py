@@ -220,6 +220,7 @@ def test_public_preview_relative_asset_restores_durable_only_file_from_minio(
         preview_asset = app.client.get(
             f"/api/files/public/preview/{html_file_id}",
             params={"relative_path": "assets/app.js"},
+            headers=app.headers,
         )
 
         assert preview_asset.status_code == 200

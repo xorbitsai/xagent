@@ -248,9 +248,6 @@ Exclusions:
   (`XAGENT_FILE_DELIVERY_REDIRECT_ENABLED`, off by default) a download can still
   start up to `XAGENT_FILE_DELIVERY_SIGNED_URL_TTL_SECONDS` (300 s by default)
   after expiry and then also runs to completion.
-- `/api/files/public/preview` and `/api/files/public/download` accept the file
-  ID alone for ordinary tasks, independent of any login; tracked in #1268
-  (https://github.com/xorbitsai/xagent/issues/1268#issuecomment-6852127073).
 - The `/v1` task event stream and the `/api/a2a` streams accept API keys only,
   never browser tokens, so the policy does not apply to them.
 

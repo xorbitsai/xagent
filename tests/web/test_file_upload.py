@@ -274,8 +274,8 @@ class TestFileUpload:
         for endpoint, headers in [
             (f"/api/files/preview/{file_id}", auth_headers),
             (f"/api/files/download/{file_id}", auth_headers),
-            (f"/api/files/public/preview/{file_id}", {}),
-            (f"/api/files/public/download/{file_id}", {}),
+            (f"/api/files/public/preview/{file_id}", auth_headers),
+            (f"/api/files/public/download/{file_id}", auth_headers),
         ]:
             result = client.get(endpoint, headers=headers)
             assert result.status_code == 200
@@ -325,11 +325,12 @@ class TestFileUpload:
             (f"/api/files/download/{file_id}", auth_headers),
             (f"/api/files/preview/{file_id}", auth_headers),
             (f"/api/files/preview-pdf/{file_id}", auth_headers),
-            (f"/api/files/public/download/{file_id}", {}),
-            (f"/api/files/public/preview/{file_id}", {}),
+            (f"/api/files/public/download/{file_id}", auth_headers),
+            (f"/api/files/public/preview/{file_id}", auth_headers),
         ]:
             result = client.get(endpoint, headers=headers)
             assert result.status_code == 403
+            assert result.json()["detail"] != "Public file access token required"
 
         assert stale_path.read_bytes() == b"wrong local bytes"
 
@@ -860,7 +861,7 @@ class TestFileUpload:
         assert response.status_code == 403
 
     def test_public_preview_registered_file_rejects_local_path_outside_uploads(
-        self, client, test_db, tmp_path
+        self, client, test_db, tmp_path, auth_headers
     ):
         """Public preview must not expose registered paths outside uploads."""
         admin_user, test_app = test_db
@@ -885,10 +886,13 @@ class TestFileUpload:
             db.close()
 
         response = client.get(
-            "/api/files/public/preview/33333333-3333-4333-8333-333333333333"
+            "/api/files/public/preview/33333333-3333-4333-8333-333333333333",
+            headers=auth_headers,
         )
 
+        # The containment guard, not the credential check, refuses it.
         assert response.status_code == 403
+        assert response.json()["detail"] == "Access denied"
 
     def test_preview_remote_storage_outage_returns_503_when_local_missing(
         self, client, temp_uploads_dir, auth_headers, monkeypatch
@@ -1021,7 +1025,9 @@ class TestFileUpload:
             object_root, temp_uploads_dir, "integrity-public.txt"
         )
 
-        preview = client.get(f"/api/files/public/preview/{file_id}")
+        preview = client.get(
+            f"/api/files/public/preview/{file_id}", headers=auth_headers
+        )
 
         assert preview.status_code == 409
         assert "re-upload" in preview.json()["detail"]
@@ -1042,9 +1048,10 @@ class TestFileUpload:
         assert upload.status_code == 200
         file_id = upload.json()["file_id"]
 
-        # Deliberately omit ``headers=auth_headers``: the whole point of
-        # the public route is that it works without a token.
-        download = client.get(f"/api/files/public/download/{file_id}")
+        # The owner's login opens the public route.
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200
         assert download.content == b"source content"
@@ -1053,14 +1060,20 @@ class TestFileUpload:
         ("route", "expected_disposition"),
         [("preview", "inline"), ("download", "attachment")],
     )
-    def test_public_output_for_authenticated_task_with_selected_files_needs_no_token(
-        self, route, expected_disposition, client, test_db, temp_uploads_dir
+    def test_public_output_for_authenticated_task_with_selected_files_needs_owner_login(
+        self,
+        route,
+        expected_disposition,
+        client,
+        test_db,
+        temp_uploads_dir,
+        auth_headers,
     ):
         """An input attachment must not turn a signed-in task into a guest task.
 
         ``selected_file_ids`` makes ``agent_config`` a dict, but generated outputs
-        still use the normal file-id capability. Only share/widget tasks require
-        an additional public-access token.
+        are still ordinary files: the owner's login opens them and no credential
+        at all is refused.
         """
         from xagent.web.models.task import Task
 
@@ -1099,7 +1112,11 @@ class TestFileUpload:
         finally:
             db.close()
 
-        response = client.get(f"/api/files/public/{route}/{file_id}")
+        assert client.get(f"/api/files/public/{route}/{file_id}").status_code == 403
+
+        response = client.get(
+            f"/api/files/public/{route}/{file_id}", headers=auth_headers
+        )
 
         assert response.status_code == 200, response.text
         assert response.content == b"generated analysis"
@@ -1166,7 +1183,9 @@ class TestFileUpload:
         assert upload.status_code == 200
         file_id = upload.json()["file_id"]
 
-        download = client.get(f"/api/files/public/download/{file_id}")
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200
         disposition = download.headers.get("content-disposition", "")
@@ -1196,7 +1215,9 @@ class TestFileUpload:
         assert upload.status_code == 200, upload.json()
         file_id = upload.json()["file_id"]
 
-        download = client.get(f"/api/files/public/download/{file_id}")
+        download = client.get(
+            f"/api/files/public/download/{file_id}", headers=auth_headers
+        )
 
         assert download.status_code == 200, download.text
         disposition = download.headers.get("content-disposition", "")
@@ -1214,7 +1235,7 @@ class TestFileUpload:
         assert download.status_code == 404
 
     def test_public_download_registered_file_rejects_local_path_outside_uploads(
-        self, client, test_db, tmp_path
+        self, client, test_db, tmp_path, auth_headers
     ):
         """Public download must not expose registered paths outside the
         uploads root (mirror of the same guard on public_preview)."""
@@ -1240,10 +1261,13 @@ class TestFileUpload:
             db.close()
 
         response = client.get(
-            "/api/files/public/download/44444444-4444-4444-8444-444444444444"
+            "/api/files/public/download/44444444-4444-4444-8444-444444444444",
+            headers=auth_headers,
         )
 
+        # The containment guard, not the credential check, refuses it.
         assert response.status_code == 403
+        assert response.json()["detail"] == "Access denied"
 
     def test_upload_python_file_success(
         self, client, test_db, sample_files, temp_uploads_dir, auth_headers
@@ -2345,7 +2369,9 @@ class TestSvgPreviewSecurity:
     ):
         file_id = self._upload_svg(client, auth_headers)
 
-        preview = client.get(f"/api/files/public/preview/{file_id}")
+        preview = client.get(
+            f"/api/files/public/preview/{file_id}", headers=auth_headers
+        )
 
         assert preview.status_code == 200
         assert preview.headers["content-type"] == "image/png"

@@ -7256,3 +7256,155 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
     assert "429" in result["existing_issue"]["description_excerpt_error"]
     sleep.assert_not_called()
     assert mock_request.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Similar summaries
+# ---------------------------------------------------------------------------
+
+
+def test_create_issue_flags_a_shortened_summary_as_possible_duplicate(monkeypatch):
+    # The production case: a retry in the same turn trimmed the title.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(
+                _hit("ENG-7", "Update pricing of SME tiers"),
+                _hit(
+                    "ENG-1549",
+                    "Jira ticket creation errors - 5 duplicate ITDEV-1544 to "
+                    "1547 tickets raised by Toby",
+                ),
+            ),
+            MockResponse(json_data={"fields": {"description": "Toby made 4 copies"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="Jira ticket creation errors - duplicate ITDEV tickets raised by Toby",
+            description="Steps",
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"
+    assert result["created"] is False
+    assert result["existing_issue"]["key"] == "ENG-1549"
+    assert result["existing_issue"]["description_excerpt"] == "Toby made 4 copies"
+    assert "allow_duplicate" in result["message"]
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+    read_call = mock_request.call_args_list[2]
+    assert read_call.kwargs["url"].endswith("/rest/api/2/issue/ENG-1549")
+    assert read_call.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
+
+
+def test_create_issue_prefers_an_identical_summary_over_a_newer_similar_one(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(
+                _hit("ENG-9", "Login fails on Safari browser"),
+                _hit("ENG-4", "Login fails on Safari"),
+            ),
+            MockResponse(json_data={"fields": {"description": "d"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="login fails on safari", description="d"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["key"] == "ENG-4"
+
+
+def test_create_issue_similar_match_ignores_case_punctuation_and_filler_words(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-4", "login fails in the Safari browser")),
+            MockResponse(json_data={"fields": {"description": "d"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="Login: fails on Safari!", description="d"
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"
+    assert result["existing_issue"]["key"] == "ENG-4"
+
+
+def test_create_issue_creates_when_summaries_differ_in_a_key_word(monkeypatch):
+    # 3 of 4 words shared: a different platform is a different issue.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-4", "Fix login bug on Android")),
+            MockResponse(json_data={"key": "ENG-8", "id": "10008"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="Fix login bug on iOS", description="d"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-8"
+
+
+def test_create_issue_short_summaries_need_an_exact_match(monkeypatch):
+    # Two meaningful words are too few to call titles similar.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-4", "Update the docs for billing")),
+            MockResponse(json_data={"key": "ENG-8", "id": "10008"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="Update the docs", description="d"
+        )
+    )
+
+    assert result["status"] == "success"
+
+
+def test_create_issue_similar_summary_at_the_share_threshold(monkeypatch):
+    # 4 of 5 words shared is exactly the threshold: flagged.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-4", "Billing export drops refunded invoices")),
+            MockResponse(json_data={"fields": {"description": "d"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="Billing export drops refunded orders",
+            description="d",
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"

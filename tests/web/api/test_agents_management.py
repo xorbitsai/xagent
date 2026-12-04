@@ -958,8 +958,9 @@ def _create_public_task_file(
     guest_id: str,
     filename: str = "shared-note.txt",
     content: bytes = b"hello from public task",
+    subdir: str = "",
 ) -> str:
-    uploads_root = get_uploads_dir() / f"user_{owner_id}"
+    uploads_root = get_uploads_dir() / f"user_{owner_id}" / subdir
     uploads_root.mkdir(parents=True, exist_ok=True)
     file_path = uploads_root / filename
     file_path.write_bytes(content)
@@ -3546,10 +3547,11 @@ def test_public_file_ticket_redeems_relative_preview_assets() -> None:
         guest_id=_share_guest_id(access_token),
         filename="ticket-page.html",
         content=b"<img src='ticket-asset.png'>",
+        subdir="web_task_ticket",
     )
-    (get_uploads_dir() / f"user_{owner_id}" / "ticket-asset.png").write_bytes(
-        b"asset-bytes"
-    )
+    (
+        get_uploads_dir() / f"user_{owner_id}" / "web_task_ticket" / "ticket-asset.png"
+    ).write_bytes(b"asset-bytes")
     ticket = _mint_public_file_ticket(page_id, guest_headers).json()["ticket"]
     url = f"/api/files/public/preview/{page_id}"
 
@@ -3560,6 +3562,21 @@ def test_public_file_ticket_redeems_relative_preview_assets() -> None:
     assert asset.content == b"asset-bytes"
     anonymous = client.get(url, params={"relative_path": "ticket-asset.png"})
     assert anonymous.status_code == 403, anonymous.text
+
+    # A guest file stored directly in the owner's upload root has no private
+    # directory of its own, so a guest cannot ask for neighbours of it.
+    root_page = _create_public_task_file(
+        owner_id=owner_id,
+        agent_id=agent_id,
+        guest_id=_share_guest_id(access_token),
+        filename="root-page.html",
+    )
+    root_ticket = _mint_public_file_ticket(root_page, guest_headers).json()["ticket"]
+    refused = client.get(
+        f"/api/files/public/preview/{root_page}",
+        params={"relative_path": "root-page.html", "ticket": root_ticket},
+    )
+    assert refused.status_code == 403, refused.text
 
 
 def test_public_file_ticket_without_secret_digest_stays_gated_on_live_widget() -> None:
@@ -4622,3 +4639,27 @@ def test_public_guest_draft_upload_is_scoped_to_its_deployment_owner() -> None:
     )
     assert via_ticket.status_code == 200, via_ticket.text
     assert _mint_public_file_ticket(draft_id, other_guest).status_code == 403
+
+
+def test_public_guest_draft_cannot_reach_owner_files_through_relative_path() -> None:
+    from xagent.web.services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+
+    _admin_headers()
+    owner_id = _user_id("admin")
+    draft_id = _create_loose_file(
+        owner_id=owner_id, with_task=False, upload_source=TASKLESS_SHARE_UPLOAD_SOURCE
+    )
+    # An ordinary file of the owner, next to the draft in the upload root,
+    # which exists locally so no per-record check would run for it.
+    secret = get_uploads_dir() / f"user_{owner_id}" / "owner-secret.txt"
+    secret.write_bytes(b"owner secret")
+    guest = _published_share_guest(owner_id, "draft-relative-share")
+
+    response = client.get(
+        f"/api/files/public/preview/{draft_id}",
+        params={"relative_path": "owner-secret.txt"},
+        headers=guest,
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "Access denied"
+    assert b"owner secret" not in response.content

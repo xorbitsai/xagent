@@ -618,9 +618,11 @@ class TestAdminFileAccess:
         response = client.get(
             f"/api/files/public/preview/{base_file.file_id}",
             params={"relative_path": "../../web_task_84/output/secret.txt"},
+            headers=create_auth_headers(regular_user),
         )
 
         assert response.status_code == 403
+        assert response.json()["detail"] == "Access denied"
 
     def test_public_preview_sets_no_store_cache_control(
         self, test_db, temp_uploads_dir

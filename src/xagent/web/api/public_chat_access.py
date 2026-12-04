@@ -864,10 +864,13 @@ def resolve_taskless_draft_guest(
 ) -> tuple[int, dict[str, Any]]:
     """Resolve the guest behind a request for a task-less draft upload.
 
-    Draft uploads (``TASKLESS_SHARE_UPLOAD_SOURCE``) have no task, so the
-    credential's own share or widget deployment is the only scope. Returns the
-    owner that deployment runs as, which the caller compares with the file's
-    owner, and the validated guest claims.
+    Draft uploads (``TASKLESS_SHARE_UPLOAD_SOURCE``) have no task and record no
+    guest or deployment, so the only scope is the owner: returns the owner the
+    credential's live share or widget deployment runs as, which the caller
+    compares with the file's owner, and the validated guest claims. Any guest
+    of any share/widget deployment of that owner can therefore read that
+    owner's drafts, including other guests' -- far narrower than an anonymous
+    file ID, but not per deployment or per guest.
     """
     if credential.ticket_claims is not None:
         claims = _guest_claims_from_ticket(

@@ -58,7 +58,8 @@ read the guest token only from the Authorization header and ignore `?token=`.
 They never serve a request without a credential: a signed-in login Bearer or
 file stream ticket must belong to the file's owner or an administrator, and a
 guest credential opens only a guest task's files and that deployment owner's
-task-less draft uploads, never an ordinary file.
+task-less draft uploads, never an ordinary file. A guest `relative_path` is
+refused for drafts and for files stored directly in the owner's upload root.
 URLs the browser loads itself (media elements, "Open" links, HTML-preview
 assets) cannot send that header, so the frontend exchanges it for a
 short-lived ticket bound to one file: `POST /api/files/public/tickets/{file_id}`
@@ -68,8 +69,10 @@ returns `{ticket, expires_in}`, used as `?ticket=` on those two routes
 carries no reusable identity: only a digest of the share token / widget key
 and a keyed, non-reversible binding of the guest id (never the id itself,
 which `/api/widget/auth` would re-sign into a fresh guest token). Redemption
-restores the guest from the file's own task and revalidates against the live
-deployment on every use, so disabling or rotating the link revokes it. One
+restores the guest from the file's own task (a task-less draft upload has none:
+it only requires the deployment's owner to be the file's owner, so any guest of
+that owner's share/widget deployments can read that owner's drafts) and
+revalidates against the live deployment on every use, so disabling or rotating the link revokes it. One
 exception: a ticket minted from a legacy widget token that carries no
 `widget_key` has no key digest to compare, so rotating the widget key does not
 revoke it before it expires; disabling or unpublishing the widget still does,

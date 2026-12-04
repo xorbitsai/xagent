@@ -2511,6 +2511,16 @@ async def public_preview_file(
         file_ref = ManagedFileRef(file_record)
         base_path = file_ref.local_path
         owner_user_id = _file_user_id_value(file_record)
+        if relative_path and credential.user is None:
+            # A guest's relative target is only checked against the base
+            # file's directory. A task-less draft, or any file stored directly
+            # in the owner's upload root, would expose the owner's other files.
+            user_root = scoped_user_root(get_uploads_dir(), owner_user_id)
+            if (
+                file_record.task_id is None
+                or base_path.parent.resolve() == user_root.resolve()
+            ):
+                raise HTTPException(status_code=403, detail="Access denied")
         if file_ref.has_durable_object and not relative_path:
             try:
                 target_path = await async_managed_copy(

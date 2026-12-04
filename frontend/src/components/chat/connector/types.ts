@@ -1,4 +1,5 @@
 import { isJsonRecord } from "@/lib/api-wrapper"
+import type { OAuthAccountInput } from "@/lib/oauth-account"
 
 export interface ConnectorLogoData {
   mark: string
@@ -34,6 +35,15 @@ export interface ConnectorInfo {
   fields: ConnectorField[]
   probe?: { checks: string[]; found: ConnectorRoute }
   agent_name?: string | null
+  /**
+   * Route `native` only: what the in-card sign-in needs. The popup runs the
+   * same builtin OAuth login as Tools and apps, scoped to `app_id`.
+   */
+  provider?: string
+  /** Button text, e.g. "Sign in with Google". */
+  sign_in_label?: string
+  /** Set when the provider needs the customer's account label first (Zendesk). */
+  oauth_account_input?: OAuthAccountInput
 }
 
 /** `metadata.result_card` of an assistant message with `display: "result_card"`. */
@@ -85,7 +95,7 @@ function logo(v: unknown): ConnectorLogoData {
 /**
  * Defensive parse of untrusted wire data; null when unusable. The interaction
  * id is the `interaction_id` of the interaction item itself (`interactionId`),
- * not a field of `connector`. A card with no id or no fields cannot be used.
+ * not a field of `connector`. A card with no id cannot be used, nor can a key card with no fields or a native card with no provider or app.
  */
 export function parseConnectorInfo(raw: unknown, interactionId: string | undefined): ConnectorInfo | null {
   if (!isJsonRecord(raw) || !interactionId || !text(raw.name)) return null
@@ -98,7 +108,14 @@ export function parseConnectorInfo(raw: unknown, interactionId: string | undefin
           : [],
       )
     : []
-  if (fields.length === 0) return null
+  // A native card signs in through a popup instead of taking fields.
+  const provider = text(raw.provider)
+  if (route === "native" ? !provider || !text(raw.app_id) : fields.length === 0) return null
+  const accountRaw = isJsonRecord(raw.oauth_account_input) ? raw.oauth_account_input : null
+  const oauth_account_input: OAuthAccountInput | undefined =
+    route === "native" && accountRaw && text(accountRaw.label) && text(accountRaw.suffix)
+      ? { label: text(accountRaw.label), placeholder: text(accountRaw.placeholder), help: text(accountRaw.help), suffix: text(accountRaw.suffix) }
+      : undefined
   return {
     interaction_id: interactionId,
     app_id: text(raw.app_id),
@@ -113,6 +130,7 @@ export function parseConnectorInfo(raw: unknown, interactionId: string | undefin
       ? { checks: strings(probe.checks), found: probe.found === "native" || probe.found === "api" ? probe.found : "mcp" }
       : undefined,
     agent_name: typeof raw.agent_name === "string" ? raw.agent_name : null,
+    ...(route === "native" ? { provider, sign_in_label: text(raw.sign_in_label), oauth_account_input } : {}),
   }
 }
 

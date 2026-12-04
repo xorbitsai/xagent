@@ -1,18 +1,21 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react"
 import { useI18n } from "@/contexts/i18n-context"
 import type { TranslationKey } from "@/i18n/translations"
-import { getConnectorState, resumeConnector, saveConnector, skipConnector } from "@/lib/connector-connect"
+import { completeConnector, getConnectorState, resumeConnector, saveConnector, skipConnector } from "@/lib/connector-connect"
+import { openBuiltinOAuthPopup } from "@/lib/oauth-connect"
+import { useOAuthAccountStep } from "@/components/mcp/oauth-account-dialog"
 import type { ConnectorConnectResult, ConnectorErrorCode } from "@/lib/page-extension-contracts"
 import { ConnectorLogo, CARD, CARD_W } from "./ConnectorLogo"
 import { ConnectorConnectedBody, LockIcon } from "./ConnectorConnectedBody"
 import type { ConnectorInfo } from "./types"
 
-type ConnectorCardState = "idle" | "saving" | "connected" | "failed" | "skipped" | "unavailable" | "stale"
+type ConnectorCardState = "idle" | "saving" | "signing" | "connected" | "failed" | "skipped" | "unavailable" | "stale"
 
 const ROUTE_KEYS = { native: "connector.connect.routeNative", mcp: "connector.connect.routeMcp", api: "connector.connect.routeApi" } as const
 const STATE_KEYS: Record<ConnectorCardState, TranslationKey> = {
   idle: "connector.connect.stateIdle",
   saving: "connector.connect.stateSaving",
+  signing: "connector.connect.stateSigningIn",
   connected: "connector.connect.stateConnected",
   failed: "connector.connect.stateFailed",
   skipped: "connector.connect.stateSkipped",
@@ -48,6 +51,9 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
   const [result, setResult] = useState<ConnectorConnectResult | null>(null)
   const [failure, setFailure] = useState<{ code: ConnectorErrorCode | null; field: string | null } | null>(null)
   const [skipError, setSkipError] = useState(false)
+  // Native cards: why the last sign-in attempt did not connect.
+  const [nativeError, setNativeError] = useState<TranslationKey | null>(null)
+  const { requestAccount, accountDialog } = useOAuthAccountStep()
   // The card is settled but the host has not (or may not have) continued the task.
   const [needsContinue, setNeedsContinue] = useState(false)
   const [continuing, setContinuing] = useState(false)
@@ -77,8 +83,13 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
     return () => { cancelled = true }
   }, [connector.interaction_id])
 
-  const busy = state === "saving" || skipping
+  const busy = state === "saving" || state === "signing" || skipping
   const locked = busy || !pending
+  // What the card can do right now, read by a callback that outlives its render
+  // (the account dialog's submit), so a stale one cannot start a sign-in.
+  const liveRef = useRef({ pending, busy, state })
+  liveRef.current = { pending, busy, state }
+  const attemptRef = useRef(0)
   const ready = connector.fields.every((f) => (values[f.key] ?? "").trim() !== "")
 
   const submit = async (event: React.FormEvent) => {
@@ -110,6 +121,65 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
     } catch {
       if (!mountedRef.current) return
       setFailure({ code: null, field: null })
+      setState("failed")
+    }
+  }
+
+  // Runs the same builtin OAuth login as Tools and apps, scoped to this app.
+  // The popup's success is only a hint: the host re-checks that the connection
+  // is usable before it settles the card, so a failed check leaves it pending.
+  const askAccount = (retry: boolean) => {
+    if (!connector.oauth_account_input) return
+    requestAccount({
+      key: connector.app_id, name: connector.name, icon: connector.logo.icon_url ?? undefined,
+      input: connector.oauth_account_input, onSubmit: (label) => void signIn(label),
+    }, { retry })
+  }
+
+  const signIn = async (account?: string) => {
+    const live = liveRef.current
+    if (!live.pending || live.busy || (live.state !== "idle" && live.state !== "failed") || !connector.provider) return
+    if (connector.oauth_account_input && account === undefined) {
+      askAccount(false)
+      return
+    }
+    actedRef.current = true
+    setSkipError(false)
+    setNativeError(null)
+    setState("signing")
+    try {
+      // Its own window per attempt: the seeded connect-apps widget may be
+      // signing in to the same provider under the shared window name.
+      attemptRef.current += 1
+      const popup = await openBuiltinOAuthPopup({
+        provider: connector.provider,
+        appId: connector.app_id,
+        account,
+        windowName: `${connector.provider}OAuth-chat-${connector.interaction_id}-${attemptRef.current}`,
+      })
+      if (!mountedRef.current) return
+      if (!popup.success) {
+        setNativeError(popup.popupBlocked ? "connector.connect.nativePopupBlocked" : "connector.connect.nativeSignInFailed")
+        setState("failed")
+        // Only while the card can still act: a late failure must not open a dialog over "No longer needed".
+        if (!popup.popupBlocked && liveRef.current.pending) askAccount(true)
+        return
+      }
+      const res = await completeConnector(connector.interaction_id)
+      if (!mountedRef.current) return
+      if (res.state === "unavailable") {
+        setState("unavailable")
+      } else if (res.state === "connected") {
+        setResult(res)
+        setState("connected")
+        setNeedsContinue(res.taskResumed !== true)
+      } else {
+        setNativeError("connector.connect.nativeNotReady")
+        setState("failed")
+      }
+    } catch {
+      if (!mountedRef.current) return
+      setNativeError("connector.connect.nativeSignInFailed")
       setState("failed")
     }
   }
@@ -174,6 +244,30 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
       scope={result?.scope ?? "local"}
       tools={result?.tools ?? []}
     />
+  ) : connector.route === "native" ? (
+    <div className="grid gap-[10px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={locked}
+          onClick={() => void signIn()}
+          className="inline-flex items-center justify-center gap-[7px] rounded-[10px] bg-[#2536E0] px-[15px] py-[9px] text-[13px] font-[600] text-white disabled:opacity-60"
+        >
+          {state === "signing"
+            ? t("connector.connect.signingIn")
+            : connector.sign_in_label || t("connector.connect.signIn", { provider: connector.name })}
+        </button>
+        <button type="button" disabled={locked} onClick={skip} className="rounded-[9px] px-[11px] py-[8px] text-[12.5px] text-[#6B6B76] hover:bg-[#F5F5F7]">
+          {t("connector.connect.skip")}
+        </button>
+      </div>
+      <div className="flex items-start gap-[7px] text-[11.5px] leading-[1.45] text-[#6B6B76]">
+        <LockIcon size={14} className="mt-[1px] shrink-0 basis-[14px] fill-none stroke-[#15804A] stroke-2 [stroke-linecap:round] [stroke-linejoin:round]" />
+        <span>{t("connector.connect.nativeNote", { name: connector.name })}</span>
+      </div>
+      {nativeError && <p role="alert" className="m-0 text-[11.5px] text-[#C0322E]">{t(nativeError, { name: connector.name })}</p>}
+      {skipError && <p role="alert" className="m-0 text-[11.5px] text-[#C0322E]">{t("connector.connect.skipFailed")}</p>}
+    </div>
   ) : (
     <>
       {connector.key_label && (
@@ -253,6 +347,7 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
         <span role="status" className={`shrink-0 text-[11.5px] font-[600] ${stateColor}`}>{t(STATE_KEYS[shownState])}</span>
       </div>
       {body && <div className="border-t border-[#F0F0F4] px-[15px] pb-[14px] pt-[12px]">{body}</div>}
+      {accountDialog}
       {needsContinue && pending && (state === "connected" || state === "skipped") && (
         <div className="flex flex-wrap items-center gap-2 border-t border-[#F0F0F4] px-[15px] py-[10px] text-[12.5px] text-[#3D3D46]">
           <span role={continueError ? "alert" : undefined}>{t(continueError ? "connector.connect.continueFailed" : "connector.connect.continueHint")}</span>

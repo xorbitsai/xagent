@@ -71,13 +71,17 @@ scroll, form and playback state each period, so it is intentionally not done.
 For signed-in users, the default access policy signs the same way, with a
 signed-in file stream ticket (`GET /api/files/stream-tickets/{file_id}`)
 minted with the user's login Bearer; the ticket is reused for at most two
-minutes per file and per login session. Known limitation: every managed-file
-reference in the HTML (`file:<id>`, `/api/files/public/preview/<id>`), not only
-the document's own `relative_path` assets, is signed as the viewer, and the
-mint endpoint does not check ownership. The `srcdoc` runs scripts and can make
-external requests, so an HTML author can obtain viewer-scoped tickets for any
-file ID the viewer can access (for example an administrator) and send them out. A follow-up change will limit signing to files in the same task
-as the HTML.
+minutes per file, per scope and per login session. Every managed-file
+reference in the HTML (`file:<id>`, `/api/files/public/preview/<id>`, relative
+assets) is minted with `scope_file_id=<the HTML's own file id>`. The server
+(`check_ticket_scope`) then requires that the viewer can access the HTML file
+and that the referenced file is owned by the same user as the HTML, so a
+document can only obtain tickets for its author's own files, even when
+the viewer is an administrator. Anything else is a 403, and the reference
+keeps its plain URL and fails to load. Guest tickets are unaffected: they are
+bound to the guest's task. Deployments that wrap `GET
+/api/files/stream-tickets/{file_id}` must forward `scope_file_id` and call
+`check_ticket_scope`, or the protection does not apply to them.
 
 File API asset URLs are made absolute before
 delivery so an empty API URL still targets the app origin, not the runner host.

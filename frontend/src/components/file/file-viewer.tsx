@@ -266,7 +266,8 @@ export function FileViewer({
       return
     }
     // Subresources load without headers, so a policy that needs one signs
-    // each distinct asset URL with a short-lived file ticket first. An asset
+    // each distinct asset URL with a short-lived file ticket first, scoped to
+    // this document so the server only signs files its owner owns. An asset
     // that cannot be signed keeps its plain URL and simply fails to load.
     //
     // Signed once per preparation, deliberately not refreshed: tickets live
@@ -287,7 +288,7 @@ export function FileViewer({
     })
     void Promise.all(Array.from(assetUrls, async (url) => {
       try {
-        return [url, await authorize(url)] as const
+        return [url, await authorize(url, { scopeFileId: fileId })] as const
       } catch {
         return [url, url] as const
       }

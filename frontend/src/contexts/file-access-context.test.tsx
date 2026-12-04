@@ -558,6 +558,31 @@ describe("FileAccessProvider", () => {
       )
     })
 
+    it("sends scope_file_id and caches tickets per scope, never across scopes", async () => {
+      apiRequestMock.mockImplementation(async (url: string) => {
+        const scope = new URL(url, "http://localhost").searchParams.get("scope_file_id")
+        return mintResponse("scope-x", `t-${(scope ?? "none").replace("/", "-")}`)
+      })
+      const url = defaultFileAccessPolicy.inlinePreviewUrl("scope-x")
+      await expect(authorize(url, { scopeFileId: "doc/1" })).resolves.toBe(`${url}?ticket=t-doc-1`)
+      await expect(authorize(url, { scopeFileId: "doc-2" })).resolves.toBe(`${url}?ticket=t-doc-2`)
+      await expect(authorize(url)).resolves.toBe(`${url}?ticket=t-none`)
+      expect(apiRequestMock.mock.calls.map(([called]) => called)).toEqual([
+        "/api/files/stream-tickets/scope-x?scope_file_id=doc%2F1",
+        "/api/files/stream-tickets/scope-x?scope_file_id=doc-2",
+        "/api/files/stream-tickets/scope-x",
+      ])
+    })
+
+    it("does not add a scope to media streaming tickets", async () => {
+      apiRequestMock.mockResolvedValue(mintResponse("media-a", "m"))
+      await defaultFileAccessPolicy.getStreamingUrl?.("media-a")
+      expect(apiRequestMock).toHaveBeenCalledWith(
+        "/api/files/stream-tickets/media-a",
+        expect.anything(),
+      )
+    })
+
     it("rejects URLs that are not this API's public file routes", async () => {
       for (const url of [
         "https://evil.example/api/files/public/preview/x",

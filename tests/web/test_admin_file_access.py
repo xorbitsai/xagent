@@ -2039,3 +2039,93 @@ def test_legacy_preview_redirects_to_the_private_route(monkeypatch, test_db):
     )
     assert response.status_code == 307
     assert response.headers["location"] == "/api/files/preview/file-123"
+
+
+def _scoped_mint(client: TestClient, user: User, file_id: str, scope_file_id: str):
+    return client.get(
+        f"/api/files/stream-tickets/{file_id}",
+        params={"scope_file_id": scope_file_id},
+        headers=create_auth_headers(user),
+    )
+
+
+def _scope_files(test_db, uploads: Path):
+    admin, owner, other, client, session, html = _setup(test_db, uploads)
+    task = Task(user_id=other.id, title="o", description="d")
+    session.add(task)
+    session.commit()
+    sibling = create_uploaded_file(
+        session, uploads, int(cast(Any, owner.id)), int(cast(Any, html.task_id)),
+        "sibling.png", "owner sibling",
+    )  # fmt: skip
+    foreign = create_uploaded_file(
+        session, uploads, int(cast(Any, other.id)), int(cast(Any, task.id)),
+        "foreign.png", "other bytes",
+    )  # fmt: skip
+    return admin, owner, other, client, html, sibling, foreign
+
+
+def test_scoped_ticket_allows_the_authors_own_files(test_db, temp_uploads_dir):
+    _admin, owner, _other, client, html, sibling, _foreign = _scope_files(
+        test_db, temp_uploads_dir
+    )
+    assert _scoped_mint(client, owner, sibling.file_id, html.file_id).status_code == 200
+    assert _scoped_mint(client, owner, html.file_id, html.file_id).status_code == 200
+
+
+def test_scoped_ticket_for_admin_is_limited_to_the_documents_owner(
+    test_db, temp_uploads_dir
+):
+    admin, _owner, _other, client, html, sibling, foreign = _scope_files(
+        test_db, temp_uploads_dir
+    )
+    assert _scoped_mint(client, admin, sibling.file_id, html.file_id).status_code == 200
+    denied = _scoped_mint(client, admin, foreign.file_id, html.file_id)
+    assert denied.status_code == 403
+    # The same admin can still mint it unscoped (media streaming).
+    assert client.get(
+        f"/api/files/stream-tickets/{foreign.file_id}",
+        headers=create_auth_headers(admin),
+    ).status_code == 200  # fmt: skip
+
+
+def test_scoped_ticket_requires_access_to_the_scope_file(test_db, temp_uploads_dir):
+    _admin, _owner, other, client, html, sibling, foreign = _scope_files(
+        test_db, temp_uploads_dir
+    )
+    # Not the owner of the HTML: denied even for a file they own themselves.
+    assert _scoped_mint(client, other, foreign.file_id, html.file_id).status_code == 403
+    assert _scoped_mint(client, other, sibling.file_id, html.file_id).status_code == 403
+
+
+@pytest.mark.parametrize("bad", ["not-a-uuid", "00000000-0000-0000-0000-000000000000"])
+def test_scoped_ticket_rejects_unregistered_files(test_db, temp_uploads_dir, bad):
+    _admin, owner, _other, client, html, _sibling, _foreign = _scope_files(
+        test_db, temp_uploads_dir
+    )
+    assert _scoped_mint(client, owner, bad, html.file_id).status_code == 403
+    assert _scoped_mint(client, owner, html.file_id, bad).status_code == 403
+
+
+def test_unscoped_ticket_behaviour_is_unchanged_for_legacy_paths(
+    test_db, temp_uploads_dir
+):
+    _admin, owner, _other, client, _html, _sibling, _foreign = _scope_files(
+        test_db, temp_uploads_dir
+    )
+    response = client.get(
+        "/api/files/stream-tickets/web_task_1/output/a.png",
+        headers=create_auth_headers(owner),
+    )
+    assert response.status_code == 200
+
+
+def test_direct_two_argument_call_stays_unscoped():
+    # Deployments wrap the mint route and call the function directly with
+    # (file_id, user): the new parameters must default to plain values, not
+    # truthy FastAPI Query()/Depends() markers.
+    import asyncio
+
+    user = User(id=7, username="direct", password_hash="x", is_admin=False)
+    result = asyncio.run(files_module.issue_preview_stream_ticket("some-file", user))
+    assert result["path"].startswith("/api/files/preview/some-file?ticket=")

@@ -7967,3 +7967,128 @@ def test_update_issue_rejects_a_blank_component_name(monkeypatch, field):
     assert result["status"] == "error"
     assert field in result["message"]
     mock_request.assert_not_called()
+
+
+def test_get_project_options_shrinks_workflows_when_components_are_not_enough(
+    monkeypatch,
+):
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 1500)
+    types = [
+        {"name": f"Type {i:03d}", "statuses": [{"name": f"Status {i:03d}"}]}
+        for i in range(100)
+    ]
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(side_effect=[MockResponse(json_data=[]), MockResponse(json_data=types)]),
+    )
+
+    raw = jira.jira_get_project_options(project_key="ENG", cloud_id="site-a")
+
+    assert len(raw) <= 1500
+    result = json.loads(raw)
+    assert result["truncated"] is True
+    assert 0 < len(result["workflows"]) < 100
+
+
+def test_transition_issue_rejects_a_blank_status(monkeypatch):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status=" ", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+    assert "status" in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_transition_issue_by_status_reports_an_unknown_outcome(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _issue_in("Backlog"),
+            _transitions(("11", "Plan it", "Scheduled")),
+            requests.exceptions.ReadTimeout("read timed out"),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status="Scheduled", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+    assert result["message"].startswith("Whether ENG-1 moved to 'Scheduled'")
+    assert "jira_get_issue" in result["message"]
+
+
+def test_transition_issue_by_status_notes_an_unknown_destination(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _issue_in("To Do"),
+            _raw_transitions(_transition_without_target("31", "Done")),
+            MockResponse(status_code=204),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status="Done", cloud_id="site-a")
+    )
+
+    assert result["status"] == "success"
+    assert "status_set" not in result
+    assert "jira_get_issue" in result["status_note"]
+
+
+def test_transition_issue_by_status_does_not_claim_a_missing_issue_exists(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(status_code=404, json_data={"errorMessages": ["No issue."]}),
+            MockResponse(status_code=404, json_data={"errorMessages": ["No issue."]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-404", status="Done", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+    assert result["message"].startswith("ENG-404 was not moved to 'Done'")
+    assert "exists" not in result["message"]
+    assert ".." not in result["message"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "phrase"),
+    [
+        ({"components": ["Backend"]}, "requested components were not applied"),
+        ({"status": "Scheduled"}, "requested status was not applied"),
+    ],
+)
+def test_create_issue_duplicate_note_names_what_was_not_applied(
+    monkeypatch, kwargs, phrase
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": [_hit("ENG-5", "Parser leaks tags")]}),
+            MockResponse(json_data={"fields": {"description": "Steps"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="Parser leaks tags",
+            description="Steps",
+            cloud_id="site-a",
+            **kwargs,
+        )
+    )
+
+    assert phrase in result["not_applied"]

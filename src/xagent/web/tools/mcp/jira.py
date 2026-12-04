@@ -2556,7 +2556,9 @@ def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str | None:
     transition was applied whose destination Jira does not say.
 
     - Already in `status` (case-insensitive): nothing is POSTed, so the
-      transition's post-functions do not run again.
+      transition's post-functions do not run again. (If the current status
+      cannot be read, this is not known, and a transition into the same
+      status may still be applied.)
     - Exactly one transition leads to `status` (its ``to.name``): applied.
       Users ask for a status ("Scheduled") while the workflow can name the
       transition anything ("Plan it").
@@ -2593,8 +2595,7 @@ def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str | None:
     if len(candidates) > 1:
         listed = ", ".join(_describe_transition(t) for t in candidates)
         raise RuntimeError(
-            f"several transitions reach '{status}' ({listed}); none was applied "
-            "-- move it with jira_transition_issue and the transition_name to use"
+            f"several transitions reach '{status}' ({listed}); none was applied"
         )
     if not candidates:
         raise RuntimeError(
@@ -2628,30 +2629,39 @@ def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str | None:
 
 
 def _status_move_fields(
-    cloud_id: str, issue_key: str, status: str, subject: str
+    cloud_id: str, issue_key: str, status: str, *, just_created: bool
 ) -> dict[str, str]:
     """The result fields for moving issue_key to `status` (see
-    _move_to_status): status_set, plus status_note when the destination is
+    _move_to_status): status_set, or status_note when the destination is
     unknown, or status_error when it was not moved or may not have been.
-    `subject` opens the error sentence ("The issue was created" / "The
-    issue").
+    just_created says the issue was created by this call, which the error
+    then says first; otherwise nothing about the issue is assumed (the key
+    may be wrong).
     """
     try:
         moved_to = _move_to_status(cloud_id, issue_key, status)
     except _TransitionOutcomeUnknown as e:
+        logger.warning(f"Moving Jira issue {issue_key} to '{status}': outcome unknown")
+        unknown = (
+            f"whether {issue_key} moved to '{status}' is unknown: Jira gave no "
+            f"definite answer ({_safe_text(e).rstrip('.')}). Check its status "
+            "with jira_get_issue before trying again."
+        )
         return {
-            "status_error": (
-                f"{subject}, but whether it moved to '{status}' is unknown: Jira "
-                f"gave no definite answer ({_safe_text(e)}). Check its status "
-                "with jira_get_issue before trying again."
-            )
+            "status_error": f"The issue was created, but {unknown}"
+            if just_created
+            else unknown[0].upper() + unknown[1:]
         }
     except Exception as e:
+        logger.warning(f"Moving Jira issue {issue_key} to '{status}' failed")
+        not_moved = (
+            f"{issue_key} was not moved to '{status}': "
+            f"{_safe_text(e).rstrip('.')}. To move it, pick a transition from "
+            "jira_list_transitions and pass its name to jira_transition_issue."
+        )
         return {
             "status_error": (
-                f"{subject} but was not moved to '{status}': {_safe_text(e)}. "
-                "To move it, pick a transition from jira_list_transitions and "
-                "pass its name to jira_transition_issue."
+                f"The issue was created, but {not_moved}" if just_created else not_moved
             )
         }
     if moved_to is None:
@@ -3028,14 +3038,14 @@ def jira_create_issue(
             if new_key:
                 extra.update(
                     _status_move_fields(
-                        cloud_id, str(new_key), status, "The issue was created"
+                        cloud_id, str(new_key), status, just_created=True
                     )
                 )
             else:
                 # The issue exists whatever happens here; saying so and why
                 # the status was not set is the only honest outcome.
                 extra["status_error"] = (
-                    f"The issue was created but was not moved to '{status}': "
+                    f"The issue was created, but it was not moved to '{status}': "
                     "Jira did not return the new issue's key"
                 )
         return _success(issue=result, **extra)
@@ -3280,7 +3290,7 @@ def jira_transition_issue(
     available transitions depend on the issue's current status).
     status: the status to put the issue in (e.g. "Scheduled"), when the
     user names a status rather than a transition. Nothing is applied if
-    the issue is already there; the transition leading there is applied
+    the issue is known to be there already; the transition leading there is applied
     only when there is exactly one, otherwise status_error lists the
     candidates ("name -> status") to choose from by transition_name. On
     success status_set is the issue's status; status_note says when Jira
@@ -3294,7 +3304,7 @@ def jira_transition_issue(
         try:
             resolved_cloud_id = _resolve_cloud_id(cloud_id)
             fields = _status_move_fields(
-                resolved_cloud_id, issue_key, status, "The issue exists"
+                resolved_cloud_id, issue_key, status, just_created=False
             )
         except Exception as e:
             safe_message = _safe_text(e)

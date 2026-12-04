@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from xagent.config import (
     CELERY_BROKER_URL,
@@ -18,10 +20,30 @@ from xagent.config import (
     KB_MIGRATION_DEFER_BUDGET_SECONDS,
 )
 from xagent.core.tools.core.RAG_tools.core.schemas import (
+    DocumentProcessingStatus,
     IngestionConfig,
     IngestionResult,
+    IngestionStepResult,
     WebCrawlConfig,
     WebIngestionResult,
+    deepdoc_remote_unavailable_message,
+)
+from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
+from xagent.core.tools.core.RAG_tools.utils.string_utils import (
+    generate_deterministic_doc_id,
+)
+from xagent.web.api.kb import list_collections, list_documents
+from xagent.web.jobs.exceptions import (
+    BackgroundJobDeferred,
+    BackgroundJobHandlerError,
+)
+from xagent.web.jobs.kb_tasks import (
+    _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+    _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+    _MIGRATION_DEFERRED_AT_KEY,
+    _MIGRATION_GIVE_UP_MESSAGE,
+    _deepdoc_remote_not_before,
+    handle_kb_ingest_document,
 )
 from xagent.web.models.background_job import (
     BackgroundJob,
@@ -37,6 +59,11 @@ from xagent.web.services.background_jobs import (
     is_background_job_enqueue_available,
     requeue_stale_background_jobs,
     update_job_progress,
+)
+from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
+from xagent.web.services.kb_ingest_targets import (
+    admit_kb_ingest_target,
+    is_latest_kb_ingest_generation,
 )
 from xagent.web.services.triggers import enqueue_trigger_event_job
 
@@ -2756,9 +2783,6 @@ def _recognition_outage_result(
     retry_after_seconds: float | None = None,
 ) -> IngestionResult:
     """Return the result the pipeline reports when recognition is unavailable."""
-    from xagent.core.tools.core.RAG_tools.core.schemas import (
-        deepdoc_remote_unavailable_message,
-    )
 
     return IngestionResult(
         status="partial",
@@ -2773,7 +2797,6 @@ def _recognition_outage_result(
 
 def _admit_payload_target(db, job, *, file_sha256: str = "0" * 64) -> None:
     """Reserve the target path a job's payload names for its generation."""
-    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
 
     payload = dict(job.payload or {})
     admit_kb_ingest_target(
@@ -2853,7 +2876,6 @@ def _prepare_real_ingest(tmp_path, monkeypatch) -> None:
     """Run the real ingestion pipeline against a stub embedder and tmp storage."""
     from xagent.core.model.model import EmbeddingModelConfig
     from xagent.core.storage.manager import initialize_storage_manager
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
@@ -2888,7 +2910,6 @@ def _fail_recognition_on(
     from xagent.core.tools.core.RAG_tools.core.exceptions import (
         DocumentValidationError,
     )
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
     from xagent.providers.pdf_parser import deepdoc_remote
 
     real_parse_document = document_ingestion.parse_document
@@ -2977,7 +2998,6 @@ def _freeze_kb_task_clock(monkeypatch, instant: datetime):
 
 def _listed_document_ids(collection: str, user_id: int) -> list[str]:
     """Return the documents the collection lists for its owner."""
-    from xagent.web.api.kb import list_documents
 
     listing = list_documents(collection=collection, user_id=user_id, is_admin=False)
     return [document.doc_id for document in listing.documents]
@@ -2985,7 +3005,6 @@ def _listed_document_ids(collection: str, user_id: int) -> list[str]:
 
 def _collection_metadata(collection: str):
     """Return the collection's metadata row, or None when the row is gone."""
-    import asyncio
 
     from xagent.core.tools.core.RAG_tools.storage.factory import get_metadata_store
 
@@ -2997,9 +3016,6 @@ def _collection_metadata(collection: str):
 
 def _listed_collection_names(user_id: int) -> list[str]:
     """Return the collection names the owner's list shows."""
-    import asyncio
-
-    from xagent.web.api.kb import list_collections
 
     result = asyncio.run(list_collections(user_id=user_id, is_admin=False))
     return [collection.name for collection in result.collections]
@@ -3007,14 +3023,6 @@ def _listed_collection_names(user_id: int) -> list[str]:
 
 def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkeypatch):
     """A busy service is worth waiting for; the upload is not undone meanwhile."""
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_ingest_targets import (
-        is_latest_kb_ingest_generation,
-    )
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
@@ -3098,12 +3106,6 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
     retry_after_seconds: float | None,
     expected_delay: int,
 ):
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _deepdoc_remote_not_before,
-        handle_kb_ingest_document,
-    )
-
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
     _clear_recognition_retry_overrides(monkeypatch)
@@ -3154,12 +3156,6 @@ def test_kb_document_job_keeps_waiting_for_the_moment_the_service_named(
     staged upload stays until the moment the service named has come -- and only
     then is the retry made, spending the first wait.
     """
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
@@ -3236,14 +3232,6 @@ def test_kb_document_job_stops_waiting_for_a_service_a_newer_upload_replaced(
     recognition, keeping the staged file its generation no longer owns or
     touching what was published.
     """
-    from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
@@ -3343,12 +3331,6 @@ def test_kb_document_job_waits_the_default_time_for_a_hint_it_cannot_size(
     send a number that is not even finite as a float. Waiting on it would raise
     instead of waiting, so the job goes back to its own rhythm.
     """
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
@@ -3389,17 +3371,6 @@ def test_kb_document_job_removes_a_new_collection_when_the_waits_run_out(
     rollback needs, and the brand-new collection it made look occupied goes
     with it.
     """
-    from xagent.core.tools.core.RAG_tools.utils.string_utils import (
-        generate_deterministic_doc_id,
-    )
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "2")
@@ -3462,11 +3433,6 @@ def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait
     the run before it gave one back before waiting, so the rollback removes it
     along with the new collection it made look occupied.
     """
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "2")
@@ -3531,14 +3497,6 @@ def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
     Refused before or after a wait, the terminal rollback has to remove the
     document the first run registered and the new collection it made.
     """
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     if waits:
@@ -3584,11 +3542,6 @@ def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_docum
     tmp_path, monkeypatch
 ):
     """Failing must not take a collection this upload did not create."""
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
@@ -3661,17 +3614,6 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(
     document an earlier publish left keeps its content, its chunks and the
     success the file list reads for them.
     """
-    from sqlalchemy.exc import OperationalError
-
-    from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
-    from xagent.web.services.kb_file_service import (
-        aggregate_uploaded_file_statuses,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
@@ -3784,20 +3726,6 @@ def test_kb_document_job_clears_a_failed_re_import_status(
     job waits, and for good when a frozen collection outlasts the wait budget
     and the give-up ends the job after the staged file alone was removed.
     """
-    from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        _MIGRATION_DEFERRED_AT_KEY,
-        _MIGRATION_GIVE_UP_MESSAGE,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_file_service import (
-        aggregate_uploaded_file_statuses,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     wait_is_over = _pin_migration_wait_budget(monkeypatch) if gives_up else 0
@@ -3901,12 +3829,6 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
     tmp_path, monkeypatch
 ):
     """A later outage starts its own budget instead of inheriting an old one."""
-    from xagent.core.tools.core.RAG_tools.core.schemas import IngestionStepResult
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
-        handle_kb_ingest_document,
-    )
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
@@ -3962,12 +3884,6 @@ def test_kb_document_job_drops_a_deferral_when_a_newer_upload_arrives(
     tmp_path, monkeypatch
 ):
     """The wait belongs to one upload generation; a newer one ends it."""
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_ingest_targets import admit_kb_ingest_target
 
     monkeypatch.setenv(CELERY_ENABLED, "false")
     monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
@@ -4031,7 +3947,6 @@ def _existence_stamps_at_submit(collection: str, file_id: str) -> tuple[bool, bo
     They are read when the upload is submitted, so they see whatever the jobs
     that ran before left behind.
     """
-    import asyncio
 
     from xagent.web.api.kb import (
         _document_existed_before_ingest_for_file_id,
@@ -4065,14 +3980,6 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
     deletion of it.
     """
     from xagent.web.api import kb as kb_api
-    from xagent.web.jobs.exceptions import BackgroundJobDeferred
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_ingest_targets import (
-        is_latest_kb_ingest_generation,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     generation_id = "66666666-6666-4666-8666-666666666666"
@@ -4170,12 +4077,8 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
     the third parameter is that case with ``placeholder_left`` off.
     """
     from sqlalchemy import create_engine
-    from sqlalchemy.exc import OperationalError
     from sqlalchemy.orm import sessionmaker
 
-    from xagent.core.tools.core.RAG_tools.core.schemas import (
-        DocumentProcessingStatus,
-    )
     from xagent.core.tools.core.RAG_tools.file.register_document import (
         register_document,
     )
@@ -4186,13 +4089,6 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         _record_ingestion_status,
     )
     from xagent.web.api import kb as kb_api
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
-    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
-    from xagent.web.services.kb_ingest_targets import is_latest_kb_ingest_generation
     from xagent.web.services.kb_reference_protection import (
         _ingest_generation,
         _IngestGeneration,
@@ -4369,13 +4265,6 @@ def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
     when another writer holds SQLite's write lock past the busy timeout, and
     when the deletion it asks for itself fails.
     """
-    from sqlalchemy.exc import OperationalError
-
-    from xagent.web.jobs.exceptions import BackgroundJobHandlerError
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
@@ -4451,14 +4340,6 @@ def test_kb_document_job_ends_when_a_newer_upload_takes_the_target_while_it_pars
     waiting, leaves the collection for the newer upload to fill, and removes
     nothing -- not even the row it registered itself.
     """
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
-    from xagent.core.tools.core.RAG_tools.utils.string_utils import (
-        generate_deterministic_doc_id,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     first_generation = "12121212-1212-4121-8121-121212121212"
@@ -4538,15 +4419,6 @@ def test_kb_document_job_does_not_wait_when_a_re_import_lost_the_target(
     reports through the terminal path, which finds itself superseded.
     """
     from xagent.core.tools.core.RAG_tools.kb import get_kb_coordinator
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
-    from xagent.web.api.kb import list_documents
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
-    from xagent.web.services.kb_ingest_targets import (
-        is_latest_kb_ingest_generation,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     collection = "reimport_overtaken_kb"
@@ -4663,10 +4535,7 @@ def test_kb_document_job_keeps_what_the_upload_that_took_the_target_published(
     its canonical bytes, not its job result -- goes with the older run.
     """
     from xagent.core.tools.core.RAG_tools.management import get_document_stats
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
     from xagent.web.jobs import tasks as tasks_module
-    from xagent.web.jobs.kb_tasks import _DEEPDOC_REMOTE_ATTEMPTS_KEY
-    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     collection = "republished_kb"
@@ -4799,15 +4668,8 @@ def test_kb_document_job_settles_the_document_an_overtaken_upload_leaves(
     With one, the row is the document that publish left, and it keeps its
     content, its chunks and the success the file list reads for them.
     """
-    from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
-    from xagent.web.api.kb import list_documents
     from xagent.web.jobs import tasks as tasks_module
-    from xagent.web.jobs.kb_tasks import (
-        _DEEPDOC_REMOTE_ATTEMPTS_KEY,
-        handle_kb_ingest_document,
-    )
     from xagent.web.models.kb_ingest_target import KBIngestTarget
-    from xagent.web.services.kb_file_service import aggregate_uploaded_file_statuses
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     collection = "settled_kb"
@@ -4976,11 +4838,6 @@ def test_kb_document_job_hands_no_document_to_the_upload_that_replaces_it(
     both. Reading the row the waiting job left would keep the placeholder and
     leave a document whose source file was never published.
     """
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import handle_kb_ingest_document
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     file_id = "77777777-7777-4777-8777-777777777777"
@@ -5077,15 +4934,6 @@ def test_kb_document_job_keeps_nothing_when_the_migration_wait_runs_out(
     whose source was never published -- and a brand-new collection's metadata
     with it.
     """
-    from xagent.web.jobs.exceptions import (
-        BackgroundJobDeferred,
-        BackgroundJobHandlerError,
-    )
-    from xagent.web.jobs.kb_tasks import (
-        _MIGRATION_DEFERRED_AT_KEY,
-        _MIGRATION_GIVE_UP_MESSAGE,
-        handle_kb_ingest_document,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])

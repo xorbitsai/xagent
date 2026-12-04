@@ -9,6 +9,7 @@ project for the write check.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -41,6 +42,10 @@ FIXTURES = {
 VERDICTS = {"jira_create_issue": "deny", "jira_delete_issue": "deny"}
 NAMED = re.compile(r"xagent-smoke-[0-9]{12}-[0-9a-f]{6}-issue")
 _JQL = re.compile(r"project = (?P<project>[A-Z]+) ORDER BY (key|created) ASC")
+# jira_create_issue's duplicate check: the project's open issues.
+_RECENT_JQL = re.compile(
+    r'project = "(?P<project>[A-Z]+)" AND statusCategory != Done ORDER BY created DESC'
+)
 _ISSUE = re.compile(r"/rest/api/2/issue/(?P<key>[^/]+)(?P<suffix>/comment|/changelog)?")
 # The site's field table, in the shape Jira's /rest/api/2/field answers with:
 # one system field and one custom field, the custom one with the JQL names
@@ -86,6 +91,7 @@ class Site:
         }
         self.issues: dict[str, dict[str, Any]] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
+        self.duplicate_checks: list[str] = []
         self.counters: dict[str, int] = {}
         self.requests: list[tuple[str, str]] = []
         self.add(READ_PROJECT, "Seeded issue", "Seeded description")
@@ -141,6 +147,13 @@ class Site:
         self.requests.append((method, path))
         params = kwargs.get("params") or {}
         body = kwargs.get("json_data") or {}
+        if (method, path) == ("GET", "/rest/api/3/search/jql") and (
+            recent := _RECENT_JQL.fullmatch(params["jql"])
+        ):
+            # The write project holds no open issue with the run-scoped name:
+            # the check runs before that issue exists.
+            self.duplicate_checks.append(recent["project"])
+            return {"issues": []}
         if (method, path) == ("GET", "/rest/api/3/search/jql"):
             match = _JQL.fullmatch(params["jql"])
             assert match, params["jql"]
@@ -301,14 +314,30 @@ async def test_every_check_passes_on_the_seeded_site_and_leaves_nothing(
 ) -> None:
     seeded = dict(site.issues)
     tools = _tools()
+    created: list[dict[str, Any]] = []
+    create = tools["jira_create_issue"]
+    assert create.respond is not None
+    respond = create.respond
+
+    def record(args: dict[str, Any]) -> Any:
+        answer = respond(args)
+        created.append(json.loads(answer["content"][0]["text"]))
+        return answer
+
+    create.respond = record
 
     result = await _run(_adapter(tools=tools))
 
     _assert_every_issue_call_names_the_site(tools)
+    # The duplicate check ran and answered: the create did not fail it open.
+    assert site.duplicate_checks == [WRITE_PROJECT]
+    assert created[0]["status"] == "success"
+    assert "duplicate_check" not in created[0]
     assert set(tools["jira_create_issue"].calls[0]) == {
         "cloud_id",
         "project_key",
         "summary",
+        "description",
     }
     assert _check_rows(result) == {
         "session": ("pass", None, None),

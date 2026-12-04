@@ -7,6 +7,7 @@ from typing import Any, Iterable, NamedTuple
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
@@ -31,6 +32,19 @@ logger = logging.getLogger("jira-mcp")
 
 
 mcp = FastMCP("jira-mcp")
+
+# Write tools declare how a repeat behaves. A repeat of an additive write
+# (create, comment, attachment) adds a second record, so it is
+# idempotentHint=False -- the declaration that enrolls the tool in the ReAct
+# same-turn duplicate-write guard, which answers an identical repeat with the
+# first call's result instead of executing it. A transition overwrites the
+# status (and resolution), and a repeat moves the issue again: destructive and
+# not idempotent, enrolled the same way. Update and delete overwrite or remove
+# what is there; repeating them changes nothing further, so they are
+# destructive but idempotent.
+ADDITIVE_WRITE = ToolAnnotations(destructiveHint=False, idempotentHint=False)
+MOVING_WRITE = ToolAnnotations(destructiveHint=True, idempotentHint=False)
+OVERWRITING_WRITE = ToolAnnotations(destructiveHint=True, idempotentHint=True)
 
 ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 ME_URL = "https://api.atlassian.com/me"
@@ -196,6 +210,30 @@ def _extract_error_detail(response: requests.Response) -> str | None:
     return truncate_error_text("; ".join(messages))
 
 
+class JiraHTTPError(RuntimeError):
+    """An HTTP error response from Jira. The message is what callers have
+    always seen; status_code and field_errors (Jira's per-field "errors"
+    object, {} when absent) let a caller react to one specific rejection
+    without parsing the message.
+    """
+
+    def __init__(
+        self, message: str, status_code: int, field_errors: dict[str, Any]
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.field_errors = field_errors
+
+
+def _field_errors(response: Any) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    return errors if isinstance(errors, dict) else {}
+
+
 def _request_absolute(
     method: str,
     url: str,
@@ -245,7 +283,9 @@ def _request_absolute(
             detail = truncate_error_text(response.text.strip())
         if detail:
             message = f"{message} - {detail}"
-        raise RuntimeError(message) from exc
+        raise JiraHTTPError(
+            message, response.status_code, _field_errors(response)
+        ) from exc
 
     if response.status_code == 204 or not response.content:
         return {}
@@ -2473,22 +2513,138 @@ def jira_get_issue(
         return _error(safe_message)
 
 
-@mcp.tool()
+#: Which issues jira_create_issue compares against: the project's open ones
+#: (not in a Done status), however old. A user repeating a request should be
+#: pointed to the issue still tracking it whenever they ask again, while a
+#: recurring issue (a weekly report, say) whose earlier copy was closed is
+#: created as usual.
+DUPLICATE_SCOPE_JQL = "statusCategory != Done"
+#: Newest open issues compared. A project with more open issues than this can
+#: miss an older duplicate. Jira's search is also not read-after-
+#: write consistent (see jira_search_issues), so an issue created seconds
+#: ago may not be found yet: an identical repeat in the same turn is stopped
+#: by the duplicate-write guard instead, but a repeat with different
+#: arguments that soon can still get through. The check is a guard, not a
+#: guarantee.
+DUPLICATE_SCAN_LIMIT = MAX_LIMIT
+#: The duplicate check is advisory, so its search and excerpt read get a short
+#: budget and no 429 retry: a slow or rate-limited Jira fails the check open
+#: quickly instead of holding up the create.
+DUPLICATE_CHECK_TIMEOUT_SECONDS = 5
+
+
+def _normalized_summary(value: Any) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _open_issue_with_summary(
+    cloud_id: str, project_key: str, summary: str
+) -> dict[str, Any] | None:
+    """The newest open issue in project_key (DUPLICATE_SCOPE_JQL) whose
+    summary equals `summary` ignoring case and runs of whitespace, or None.
+
+    Summaries are compared here rather than with a JQL `summary ~` clause:
+    that is a fuzzy text search whose reserved characters (- : ? and more)
+    would have to be escaped and which matches words, not the whole title.
+    """
+    escaped_key = project_key.replace("\\", "\\\\").replace('"', '\\"')
+    jql = f'project = "{escaped_key}" AND {DUPLICATE_SCOPE_JQL} ORDER BY created DESC'
+    issues, _ = _fetch_and_summarize_page(
+        cloud_id,
+        jql,
+        DUPLICATE_SCAN_LIMIT,
+        "",
+        fields_param="summary,status,created",
+        timeout=DUPLICATE_CHECK_TIMEOUT_SECONDS,
+        allow_retry=False,
+    )
+    wanted = _normalized_summary(summary)
+    for issue in issues:
+        if _normalized_summary(issue.get("summary")) == wanted:
+            found = {key: value for key, value in issue.items() if value is not None}
+            found.update(_description_excerpt(cloud_id, found.get("key")))
+            return found
+    return None
+
+
+#: How much of a matching issue's description the duplicate result shows:
+#: enough for the model to tell "the same request again" from "a different
+#: request that happens to share the title".
+DUPLICATE_DESCRIPTION_EXCERPT_CHARS = 500
+
+
+def _description_excerpt(cloud_id: str, issue_key: Any) -> dict[str, Any]:
+    """{"description_excerpt": ...} for issue_key, read as plain text from
+    REST v2 (search returns v3's rich-text tree instead). Best effort: on
+    any failure the result says the excerpt is unavailable rather than
+    failing the duplicate check.
+    """
+    if not isinstance(issue_key, str) or not issue_key:
+        return {}
+    try:
+        result = _request(
+            "GET",
+            cloud_id,
+            _issue_path(issue_key),
+            params={"fields": "description"},
+            timeout=DUPLICATE_CHECK_TIMEOUT_SECONDS,
+            allow_retry=False,
+        )
+        description = _as_dict(_as_dict(result).get("fields")).get("description")
+    except Exception as e:
+        return {"description_excerpt_error": _safe_text(e)}
+    text = description if isinstance(description, str) else ""
+    excerpt = text[:DUPLICATE_DESCRIPTION_EXCERPT_CHARS]
+    payload: dict[str, Any] = {"description_excerpt": excerpt}
+    if len(text) > len(excerpt):
+        payload["description_excerpt_truncated"] = True
+    return payload
+
+
+#: Jira Cloud's limit for a text field such as description, checked before
+#: sending so the common too-long case is reported instead of retried. It
+#: counts code points; Jira may count UTF-16 units, so text heavy in emoji
+#: can still be refused as too long -- that, like any other 400 over the
+#: description, is handled by the create's retry without it.
+JIRA_TEXT_FIELD_MAX_CHARS = 32767
+
+
+def _rejected_description(error: Exception) -> str | None:
+    """Jira's message for the description field when a create was refused
+    with a 400 over it alone (typically the project's create screen lacking
+    the field), else None. Jira's wording is localized, so the reason is
+    passed on rather than told apart here. When other fields were refused
+    too, retrying without the description would only fail again over them,
+    so the original error -- which names every field -- is reported instead.
+    """
+    if not isinstance(error, JiraHTTPError) or error.status_code != 400:
+        return None
+    if set(error.field_errors) != {"description"}:
+        return None
+    return _safe_text(error.field_errors["description"])
+
+
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_create_issue(
     project_key: str,
     summary: str,
+    description: str,
     cloud_id: str = "",
-    description: str = "",
     issue_type: str = "Task",
     assignee_account_id: str = "",
     priority: str = "",
     labels: list[str] | None = None,
+    allow_duplicate: bool = False,
 ) -> str:
     """
-    Create a new issue.
+    Create one new issue. Call it once per issue the user asked for: if it
+    returns status "success", the issue exists -- do not call it again for
+    the same issue.
     project_key: the target project's key (e.g. "ENG"), from jira_list_projects.
     summary: the issue title.
-    description: optional body (plain text).
+    description: the issue body (plain text), required. Write it from the
+    details the user gave -- what happened, steps, actual and expected
+    result -- not just a restatement of the summary.
     issue_type: the issue type's name (e.g. "Task", "Bug", "Story") --
     must be one of the target project's configured issue types.
     assignee_account_id: optional account id from jira_search_users.
@@ -2496,19 +2652,79 @@ def jira_create_issue(
     be one of the site's configured priorities.
     labels: optional labels to set on the new issue (e.g. ["MVP"]). Each
     label must be a single word -- Jira rejects spaces, so use "-" or "_".
+    allow_duplicate: before creating, the project's newest 100 open issues
+    are checked for one with the same summary; if there is one, nothing is created and
+    status "duplicate" returns that issue, with its status, when it was
+    created and the start of its description. If it is the same request,
+    tell the user it already exists instead of creating another. Pass true
+    when the existing issue is clearly about something else (including an
+    earlier copy of an issue created on a schedule, such as last week's
+    report), or the user still wants another issue with the same summary
+    after being told. When unsure, ask the user.
+    If Jira refuses the description (for example, the project's create
+    screen has no description field), the issue is created without one and
+    description_dropped says so with Jira's reason.
     """
     try:
         if err := _clean_text_error(summary, "summary"):
             return err
+        if not isinstance(description, str) or not description.strip():
+            return _error(
+                "description cannot be empty -- write the issue body from the "
+                "details the user gave"
+            )
+        if len(description) > JIRA_TEXT_FIELD_MAX_CHARS:
+            return _error(
+                f"description is {len(description)} characters; Jira accepts at "
+                f"most {JIRA_TEXT_FIELD_MAX_CHARS} -- shorten it (summarize long "
+                "logs, or attach them with jira_add_attachment)"
+            )
         if labels and (err := _labels_error(labels, "labels")):
             return err
+        # Resolved once so the duplicate check and the create hit the same
+        # site with one accessible-resources lookup.
+        cloud_id = _resolve_cloud_id(cloud_id)
+        extra: dict[str, Any] = {}
+        if not allow_duplicate:
+            try:
+                existing = _open_issue_with_summary(cloud_id, project_key, summary)
+            except Exception as e:
+                # Fail open: the check exists to stop repeats, and an error in
+                # it (a permission the search lacks, a timeout) must not make
+                # creating impossible. The result says it was skipped.
+                extra["duplicate_check"] = (
+                    f"skipped: the duplicate check failed ({_safe_text(e)})"
+                )
+            else:
+                if existing is not None:
+                    return json.dumps(
+                        {
+                            "status": "duplicate",
+                            "created": False,
+                            "existing_issue": existing,
+                            "message": (
+                                f"No issue was created: {existing.get('key')} "
+                                "in this project has the same summary and is "
+                                "still open. Compare its description_excerpt "
+                                "with what the user asked for: if it is the "
+                                "same request, tell the user it already "
+                                "exists and point them to it; if it is "
+                                "clearly about something else (such as an "
+                                "earlier copy of a scheduled, recurring "
+                                "issue), or the user still wants a second "
+                                "issue after being told, call again with "
+                                "allow_duplicate=true. When unsure, ask the "
+                                "user."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
         fields: dict[str, Any] = {
             "project": {"key": project_key},
             "summary": summary,
             "issuetype": {"name": issue_type},
+            "description": description,
         }
-        if description:
-            fields["description"] = description
         if assignee_account_id:
             fields["assignee"] = {"accountId": assignee_account_id}
         if priority:
@@ -2516,10 +2732,33 @@ def jira_create_issue(
         if labels:
             fields["labels"] = labels
 
-        result = _request(
-            "POST", cloud_id, "/rest/api/2/issue", json_data={"fields": fields}
-        )
-        return _success(issue=result)
+        try:
+            result = _request(
+                "POST", cloud_id, "/rest/api/2/issue", json_data={"fields": fields}
+            )
+        except Exception as e:
+            reason = _rejected_description(e)
+            if reason is None:
+                raise
+            # Jira refused the whole create over the description -- usually
+            # because the project's create screen has no such field. A 400
+            # means nothing was created, so creating once more without it
+            # does not make a second issue; the result says the description
+            # was not saved, in Jira's own words.
+            without_description = {
+                name: value for name, value in fields.items() if name != "description"
+            }
+            result = _request(
+                "POST",
+                cloud_id,
+                "/rest/api/2/issue",
+                json_data={"fields": without_description},
+            )
+            extra["description_dropped"] = (
+                "Jira refused the description, so the issue was created "
+                f"without it. Jira said: {reason}. Tell the user."
+            )
+        return _success(issue=result, **extra)
     except Exception as e:
         safe_message = _safe_text(e)
         logger.error(
@@ -2528,7 +2767,7 @@ def jira_create_issue(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def jira_update_issue(
     issue_key: str,
     cloud_id: str = "",
@@ -2725,7 +2964,7 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def jira_transition_issue(
     issue_key: str, transition_name: str, cloud_id: str = ""
 ) -> str:
@@ -3205,7 +3444,7 @@ def jira_list_comments(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_add_comment(issue_key: str, body: str, cloud_id: str = "") -> str:
     """
     Add a comment to an issue.
@@ -3231,7 +3470,7 @@ def _attachment_error(issue_key: str, exc: Exception, hint: str | None = None) -
     return _error(f"{hint}: {safe_message}" if hint else safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_add_attachment(issue_key: str, file_path: str, cloud_id: str = "") -> str:
     """
     Attach a local file to an issue.
@@ -3283,7 +3522,7 @@ def _delete_error(issue_key: str, exc: Exception, hint: str | None = None) -> st
     return _error(f"{hint}: {safe_message}" if hint else safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def jira_delete_issue(
     issue_key: str, delete_subtasks: bool = False, cloud_id: str = ""
 ) -> str:

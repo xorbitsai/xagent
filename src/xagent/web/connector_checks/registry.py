@@ -419,7 +419,15 @@ def _jira_checks() -> ConnectorChecks:
                 "jira.issue_round_trip",
                 create=ToolStep(
                     "jira_create_issue",
-                    {"cloud_id": tenant, "project_key": write_project, "summary": name},
+                    {
+                        "cloud_id": tenant,
+                        "project_key": write_project,
+                        "summary": name,
+                        "description": (
+                            "Created by a connector check run and deleted again "
+                            "by the same run."
+                        ),
+                    },
                     assertions=(StatusSuccess(), IsType(("issue", "key"), "string")),
                 ),
                 verify=read_back,

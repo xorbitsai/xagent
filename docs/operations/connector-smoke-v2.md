@@ -72,6 +72,10 @@ ConnectorChecks(
                     "cloud_id": TENANT,
                     "project_key": FixtureRef("jira.write_project_key"),
                     "summary": ISSUE,
+                    "description": (
+                        "Created by a connector check run and deleted again "
+                        "by the same run."
+                    ),
                 },
                 assertions=(StatusSuccess(), IsType(("issue", "key"), "string")),
             ),

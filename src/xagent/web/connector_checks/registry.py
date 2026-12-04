@@ -454,6 +454,7 @@ def _jira_checks() -> ConnectorChecks:
                 )
                 for tool in (
                     "jira_list_projects",
+                    "jira_get_project_options",
                     "jira_search_users",
                     "jira_list_transitions",
                 )

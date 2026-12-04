@@ -30,6 +30,7 @@ from .kb_file_service import (
 )
 from .kb_ingest_targets import (
     admit_kb_ingest_target,
+    hold_kb_ingest_generation,
     is_latest_kb_ingest_generation,
     release_kb_ingest_target_generation,
     tombstone_kb_ingest_target,
@@ -73,6 +74,7 @@ __all__ = [
     "capture_uploaded_file_refresh_snapshot",
     "restore_uploaded_file_refresh_snapshot",
     "admit_kb_ingest_target",
+    "hold_kb_ingest_generation",
     "is_latest_kb_ingest_generation",
     "release_kb_ingest_target_generation",
     "tombstone_kb_ingest_target",

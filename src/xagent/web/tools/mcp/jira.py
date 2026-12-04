@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, NamedTuple
@@ -2773,11 +2774,48 @@ def _normalized_summary(value: Any) -> str:
     return " ".join(str(value or "").split()).casefold()
 
 
+#: A summary counts as similar to an open issue's when every meaningful
+#: word of the shorter one (counted in meaningful words, at least this many)
+#: appears in the other: a retry that trimmed or extended the title ("... - 5
+#: duplicate ITDEV-1544 to 1547 tickets raised by Toby" -> "... - duplicate
+#: ITDEV tickets raised by Toby"). Titles that swap a word -- another
+#: platform, date, week, version or person ("Weekly report 2026-12-04" /
+#: "... 2026-12-11") -- are usually created as usual, and so are titles too
+#: short to tell ("Update the docs"). Words are compared as a set, so a
+#: repeated word counts once: "Weekly report 2026-12-12" is {weekly, report,
+#: 2026, 12}, contained in "... 2026-12-05", and is flagged. A reworded
+#: title is not caught. Words are runs
+#: of letters and digits, so a title in a language written without spaces
+#: (Chinese, Japanese) is mostly one or two words and only an equal summary
+#: matches. A similar match is only flagged: the model compares descriptions
+#: and decides.
+SIMILAR_SUMMARY_MIN_WORDS = 3
+#: Words left out when comparing summaries: they carry no meaning of their
+#: own, so sharing them says nothing about two titles being the same issue.
+_SUMMARY_FILLER_WORDS = frozenset(
+    "a an the and or of to in on for with by at from is are be as it this that".split()
+)
+
+
+def _summary_words(value: Any) -> set[str]:
+    words = re.findall(r"\w+", str(value or "").casefold())
+    return {word for word in words if word not in _SUMMARY_FILLER_WORDS}
+
+
+def _similar_summaries(a: set[str], b: set[str]) -> bool:
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= SIMILAR_SUMMARY_MIN_WORDS and shorter <= longer
+
+
 def _open_issue_with_summary(
     cloud_id: str, project_key: str, summary: str
-) -> dict[str, Any] | None:
+) -> tuple[str, dict[str, Any]] | None:
     """The newest open issue in project_key (DUPLICATE_SCOPE_JQL) whose
-    summary equals `summary` ignoring case and runs of whitespace, or None.
+    summary matches `summary`, as ("duplicate", issue), or None.
+
+    An equal summary (ignoring case and runs of whitespace) wins over a
+    newer similar one (see SIMILAR_SUMMARY_MIN_WORDS), which is returned as
+    ("possible_duplicate", issue).
 
     Summaries are compared here rather than with a JQL `summary ~` clause:
     that is a fuzzy text search whose reserved characters (- : ? and more)
@@ -2795,12 +2833,22 @@ def _open_issue_with_summary(
         allow_retry=False,
     )
     wanted = _normalized_summary(summary)
+    wanted_words = _summary_words(summary)
+    match: tuple[str, dict[str, Any]] | None = None
     for issue in issues:
         if _normalized_summary(issue.get("summary")) == wanted:
-            found = {key: value for key, value in issue.items() if value is not None}
-            found.update(_description_excerpt(cloud_id, found.get("key")))
-            return found
-    return None
+            match = ("duplicate", issue)
+            break
+        if match is None and _similar_summaries(
+            wanted_words, _summary_words(issue.get("summary"))
+        ):
+            match = ("possible_duplicate", issue)
+    if match is None:
+        return None
+    kind, issue = match
+    found = {key: value for key, value in issue.items() if value is not None}
+    found.update(_description_excerpt(cloud_id, found.get("key")))
+    return kind, found
 
 
 #: How much of a matching issue's description the duplicate result shows:
@@ -2902,14 +2950,16 @@ def jira_create_issue(
     issue is still created and status_error says why, listing the
     transitions to choose from with jira_transition_issue.
     allow_duplicate: before creating, the project's newest 100 open issues
-    are checked for one with the same summary; if there is one, nothing is created and
-    status "duplicate" returns that issue, with its status, when it was
-    created and the start of its description. If it is the same request,
-    tell the user it already exists instead of creating another. Pass true
-    when the existing issue is clearly about something else (including an
-    earlier copy of an issue created on a schedule, such as last week's
-    report), or the user still wants another issue with the same summary
-    after being told. When unsure, ask the user.
+    are checked for one with the same summary, or a similar one (one
+    title's meaningful words all in the other, such as a shortened title). If
+    there is one, nothing is created: status "duplicate" (same summary) or
+    "possible_duplicate" (similar) returns that issue, with its status,
+    when it was created and the start of its description. Compare that
+    description with this one: if it is the same request, tell the user it
+    already exists instead of creating another. Pass true when the existing
+    issue is clearly about something else (including an earlier copy of an
+    issue created on a schedule, such as last week's report), or the user
+    still wants another issue after being told. When unsure, ask the user.
     If Jira refuses the description (for example, the project's create
     screen has no description field), the issue is created without one and
     description_dropped says so with Jira's reason.
@@ -2950,10 +3000,16 @@ def jira_create_issue(
                 )
             else:
                 if existing is not None:
+                    kind, issue = existing
+                    how = (
+                        "the same summary"
+                        if kind == "duplicate"
+                        else "a similar summary"
+                    )
                     duplicate: dict[str, Any] = {
-                        "status": "duplicate",
+                        "status": kind,
                         "created": False,
-                        "existing_issue": existing,
+                        "existing_issue": issue,
                     }
                     if components or status:
                         # Nothing was written, so the model must not report
@@ -2968,7 +3024,7 @@ def jira_create_issue(
                         )
                         duplicate["not_applied"] = (
                             f"The requested {requested} {'were' if components else 'was'} not applied to "
-                            f"{existing.get('key')}; set them with "
+                            f"{issue.get('key')}; set them with "
                             "jira_update_issue / jira_transition_issue if the "
                             "user wants them on the existing issue."
                         )
@@ -2976,8 +3032,8 @@ def jira_create_issue(
                         duplicate
                         | {
                             "message": (
-                                f"No issue was created: {existing.get('key')} "
-                                "in this project has the same summary and is "
+                                f"No issue was created: {issue.get('key')} "
+                                f"in this project has {how} and is "
                                 "still open. Compare its description_excerpt "
                                 "with what the user asked for: if it is the "
                                 "same request, tell the user it already "

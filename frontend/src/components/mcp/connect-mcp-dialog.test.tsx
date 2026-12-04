@@ -81,7 +81,11 @@ vi.mock("@/components/ui/tabs", () => ({
   TabsTrigger: ({ children, onClick }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
     <button type="button" onClick={onClick}>{children}</button>
   ),
-  TabsContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  // data-tab keeps which tab a node was rendered into checkable, since every
+  // tab renders at once under this stub.
+  TabsContent: ({ children, value }: { children: React.ReactNode; value: string }) => (
+    <div data-tab={value}>{children}</div>
+  ),
 }))
 
 vi.mock("./custom-api-form", () => ({
@@ -519,9 +523,11 @@ describe("ConnectMcpDialog Microsoft admin approval note", () => {
     render(<ConnectMcpDialog open onOpenChange={() => undefined} />)
     await act(async () => {})
 
-    expect(screen.getByTestId("microsoft-admin-approval-note")).toHaveTextContent(
-      "tools.mcp.dialog.microsoftAdminApprovalNote",
-    )
+    const note = screen.getByTestId("microsoft-admin-approval-note")
+    expect(note).toHaveTextContent("tools.mcp.dialog.microsoftAdminApprovalNote")
+    expect(note.closest("[data-tab]")).toHaveAttribute("data-tab", "library")
+    // Outside the scrolling app grid, so a long catalog cannot push it out of view.
+    expect(note.closest(".overflow-y-auto")).toBeNull()
   })
 })
 

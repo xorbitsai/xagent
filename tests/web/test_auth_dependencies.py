@@ -866,6 +866,12 @@ def test_auth_consumer_topology_is_closed_across_source_tree() -> None:
             "get_current_user",
             (),
         ),
+        (
+            "web/api/files.py",
+            "_public_file_credential",
+            "get_current_user",
+            (),
+        ),
         ("web/api/auth.py", "_generic_oauth_login", "get_user_from_token", ()),
         (
             "web/api/websocket_auth.py",

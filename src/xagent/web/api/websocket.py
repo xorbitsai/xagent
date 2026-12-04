@@ -1076,7 +1076,7 @@ async def redirect_legacy_preview(
         ) from exc
 
     return RedirectResponse(
-        url=f"/api/files/public/preview/{file_id}",
+        url=f"/api/files/preview/{file_id}",
         status_code=307,
     )
 

@@ -3518,7 +3518,8 @@ def test_public_file_routes_reject_credentials_in_the_wrong_carrier() -> None:
     # The long-lived guest token is not a ticket.
     as_ticket = client.get(preview_url, params={"ticket": access_token})
     assert as_ticket.status_code == 401, as_ticket.text
-    # A signed-in user's private stream ticket does not open public routes.
+    # A signed-in stream ticket is judged as one: the share file is owned by
+    # this admin, so it opens; a ticket for another file does not.
     stream = client.get(
         f"/api/files/stream-tickets/{file_id}", headers=_admin_headers()
     )
@@ -3528,7 +3529,11 @@ def test_public_file_routes_reject_credentials_in_the_wrong_carrier() -> None:
         response = client.get(
             f"/api/files/public/{route}/{file_id}", params={"ticket": stream_ticket}
         )
-        assert response.status_code == 401, response.text
+        assert response.status_code == 200, response.text
+        replayed = client.get(
+            f"/api/files/public/{route}/{file_id}x", params={"ticket": stream_ticket}
+        )
+        assert replayed.status_code == 401, replayed.text
 
 
 def test_public_file_ticket_redeems_relative_preview_assets() -> None:

@@ -1,9 +1,12 @@
+import logging
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 import xagent.web.api.files as files_module
 from xagent.core.file_storage.factory import get_unscoped_file_storage
+from xagent.web.api import websocket as websocket_api
 from xagent.web.api.auth import hash_password
 from xagent.web.api.files import file_router
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
@@ -1853,3 +1857,185 @@ class TestAdminFileAccess:
         response = client.get(f"/api/files/preview/{uploaded_file.file_id}")
 
         assert response.status_code == 403
+
+
+# Login credentials on the public file routes (issue #4130, step 1).
+ROUTES = ["preview", "download"]
+
+
+def _setup(test_db, uploads: Path, agent_config: dict[str, Any] | None = None):
+    admin, owner, app, session = test_db
+    task = Task(user_id=owner.id, title="t", description="d", agent_config=agent_config)
+    session.add(task)
+    session.commit()
+    file = create_uploaded_file(
+        session, uploads, int(cast(Any, owner.id)), int(cast(Any, task.id)),
+        "note.txt", "owner bytes",
+    )  # fmt: skip
+    other = User(username="other", password_hash="x", is_admin=False)
+    session.add(other)
+    session.commit()
+    return admin, owner, other, TestClient(app), session, file
+
+
+def _stream_ticket(client: TestClient, user: User, file_id: str) -> str:
+    response = client.get(
+        f"/api/files/stream-tickets/{file_id}", headers=create_auth_headers(user)
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["path"].split("ticket=", 1)[1]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_bearer_requires_owner_or_admin(test_db, temp_uploads_dir, route):
+    admin, owner, other, client, _s, file = _setup(test_db, temp_uploads_dir)
+    url = f"/api/files/public/{route}/{file.file_id}"
+    for user, status in ((owner, 200), (admin, 200), (other, 403)):
+        response = client.get(url, headers=create_auth_headers(user))
+        assert response.status_code == status, (user.username, response.text)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_stream_ticket_requires_owner_or_admin(test_db, temp_uploads_dir, route):
+    admin, owner, other, client, _s, file = _setup(test_db, temp_uploads_dir)
+    url = f"/api/files/public/{route}/{file.file_id}"
+    for user, status in ((owner, 200), (admin, 200), (other, 403)):
+        ticket = _stream_ticket(client, user, str(file.file_id))
+        response = client.get(url, params={"ticket": ticket})
+        assert response.status_code == status, (user.username, response.text)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_bad_stream_tickets_are_rejected(test_db, temp_uploads_dir, route):
+    _a, owner, _o, client, session, file = _setup(test_db, temp_uploads_dir)
+    url = f"/api/files/public/{route}/{file.file_id}"
+    assert client.get(url, params={"ticket": "garbage"}).status_code == 401
+
+    expired = jwt.encode(
+        {
+            "sub": owner.username,
+            "user_id": owner.id,
+            "type": "file_stream_ticket",
+            "file_id": file.file_id,
+            "exp": datetime.now(timezone.utc) - timedelta(seconds=5),
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+    assert client.get(url, params={"ticket": expired}).status_code == 401
+
+    # Bound to one file.
+    ticket = _stream_ticket(client, owner, str(file.file_id))
+    other_file = f"/api/files/public/{route}/{file.file_id}x"
+    assert client.get(other_file, params={"ticket": ticket}).status_code == 401
+
+    # A revoked login no longer opens the file, by ticket or by Bearer.
+    headers = create_auth_headers(owner)
+    ticket = _stream_ticket(client, owner, str(file.file_id))
+    owner_row = session.query(User).filter(User.id == owner.id).one()
+    owner_row.session_epoch = "rotated-epoch-value-0123456789ab"
+    session.commit()
+    assert client.get(url, params={"ticket": ticket}).status_code == 401
+    assert client.get(url, headers=headers).status_code == 401
+
+
+def test_expired_login_bearer_is_rejected(test_db, temp_uploads_dir):
+    _a, owner, _o, client, _s, file = _setup(test_db, temp_uploads_dir)
+    expired = jwt.encode(
+        {
+            "sub": owner.username,
+            "user_id": owner.id,
+            "type": "access",
+            "exp": datetime.now(timezone.utc) - timedelta(seconds=5),
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+    response = client.get(
+        f"/api/files/public/preview/{file.file_id}",
+        headers={"Authorization": f"Bearer {expired}"},
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_no_credential_still_served_and_logged(
+    test_db, temp_uploads_dir, route, caplog
+):
+    _a, _o, _x, client, _s, file = _setup(test_db, temp_uploads_dir)
+    with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+        response = client.get(f"/api/files/public/{route}/{file.file_id}")
+    assert response.status_code == 200
+    messages = [r.getMessage() for r in caplog.records]
+    assert (
+        f"public_file_anonymous_access route=public_{route} file_id={file.file_id}"
+        in messages
+    )
+
+
+def test_authenticated_requests_are_not_logged_as_anonymous(
+    test_db, temp_uploads_dir, caplog
+):
+    _a, owner, _o, client, _s, file = _setup(test_db, temp_uploads_dir)
+    with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+        client.get(
+            f"/api/files/public/preview/{file.file_id}",
+            headers=create_auth_headers(owner),
+        )
+    assert not [r for r in caplog.records if "anonymous" in r.getMessage()]
+
+
+def test_guest_file_needs_guest_credential_but_owner_login_is_accepted(
+    test_db, temp_uploads_dir
+):
+    admin, owner, other, client, _s, file = _setup(
+        test_db,
+        temp_uploads_dir,
+        agent_config={"auth_mode": "widget", "guest_id": "guest-1"},
+    )
+    url = f"/api/files/public/preview/{file.file_id}"
+    assert client.get(url).status_code == 403  # guest behaviour unchanged
+    assert client.get(url, headers={"Authorization": "Bearer junk"}).status_code == 401
+    assert client.get(url, headers=create_auth_headers(owner)).status_code == 200
+    assert client.get(url, headers=create_auth_headers(admin)).status_code == 200
+    assert client.get(url, headers=create_auth_headers(other)).status_code == 403
+    ticket = _stream_ticket(client, owner, str(file.file_id))
+    assert client.get(url, params={"ticket": ticket}).status_code == 200
+
+
+def test_relative_assets_follow_the_base_file_owner(test_db, temp_uploads_dir):
+    _a, owner, other, client, session, base = _setup(test_db, temp_uploads_dir)
+    asset = Path(str(base.storage_path)).parent / "app.js"
+    asset.write_text("console.log(1)")
+    create_uploaded_file(
+        session, temp_uploads_dir, int(cast(Any, owner.id)), int(cast(Any, base.task_id)),
+        "app.js", "console.log(1)",
+    )  # fmt: skip
+    url = f"/api/files/public/preview/{base.file_id}"
+    params = {"relative_path": "app.js"}
+    ok = client.get(url, params=params, headers=create_auth_headers(owner))
+    assert ok.status_code == 200, ok.text
+    ticket = _stream_ticket(client, owner, str(base.file_id))
+    assert client.get(url, params={**params, "ticket": ticket}).status_code == 200
+    denied = client.get(url, params=params, headers=create_auth_headers(other))
+    assert denied.status_code == 403
+
+
+def test_legacy_preview_redirects_to_the_private_route(monkeypatch, test_db):
+    _a, owner, app, session = test_db
+    monkeypatch.setattr(
+        websocket_api, "_register_legacy_preview_isolated", lambda *_: "file-123"
+    )
+    monkeypatch.setattr(
+        websocket_api, "release_db_connection_if_clean", lambda _db: True
+    )
+    app = FastAPI()
+    app.include_router(websocket_api.ws_router)
+    app.dependency_overrides[websocket_api.get_db] = lambda: session
+    response = TestClient(app).get(
+        "/preview/user_1/report.pdf",
+        headers=create_auth_headers(owner),
+        follow_redirects=False,
+    )
+    assert response.status_code == 307
+    assert response.headers["location"] == "/api/files/preview/file-123"

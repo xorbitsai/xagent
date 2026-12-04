@@ -959,40 +959,73 @@ def _resolve_public_preview_target(
 
 @dataclass(frozen=True)
 class PublicFileCredential:
-    """Guest credential presented to one public file request.
+    """Credential presented to one public file request.
 
     ``token`` is a guest token from the Authorization header; ``ticket_claims``
-    are the claims of a file ticket already verified against the route file.
+    are the claims of a guest file ticket already verified against the route
+    file. ``user`` is the signed-in user a login Bearer token or a signed-in
+    file stream ticket resolved to.
     """
 
-    # repr=False on both: neither credential may be rendered in logs/tracebacks.
+    # repr=False on all: no credential may be rendered in logs/tracebacks.
     token: str | None = field(default=None, repr=False)
     ticket_claims: dict[str, Any] | None = field(default=None, repr=False)
+    user: User | None = field(default=None, repr=False)
 
 
 def _validate_public_task_file_access(
     db: Session,
     file_record: UploadedFile,
     credential: PublicFileCredential,
+    *,
+    route: str = "public_file",
 ) -> dict[str, Any] | None:
-    """Apply guest-token isolation without changing normal file capabilities.
+    """Apply per-file access rules for the public file routes.
 
-    Ordinary signed-in tasks use the unguessable file ID as the capability for
-    public preview and download URLs. Share and widget tasks additionally bind
-    file access to a guest credential -- the guest token in the Authorization
-    header, or a file-bound ticket minted from it -- which must resolve to the
-    same task. Credentials are only interpreted for guest-bound files, so a
-    signed-in client's own Bearer header on this route is simply unused.
+    A signed-in credential (login Bearer token or signed-in file stream
+    ticket) must belong to the file's owner or an administrator, for guest and
+    non-guest files alike. Share and widget tasks otherwise bind file access to
+    a guest credential -- the guest token in the Authorization header, or a
+    file-bound ticket minted from it -- which must resolve to the same task.
+
+    A non-guest file requested with no credential at all is still served, for
+    now: the file ID is the only capability. Those requests are logged under a
+    stable key so the remaining anonymous traffic can be measured.
 
     Returns the guest claims that were validated for a guest-bound file (so a
-    ticket can be minted from them), or ``None`` when the file is not
-    guest-bound and no credential was consulted.
+    ticket can be minted from them), or ``None`` when no guest credential was
+    consulted.
     """
     if (
         file_record.detached_reason is not None
         or file_record.storage_status == "compensating"
     ):
         raise HTTPException(status_code=403, detail="Access denied")
+
+    if credential.user is not None:
+        _check_file_access(file_record, credential.user)
+        return None
+
+    guest_claims = _guest_claims_for_public_file(db, file_record, credential)
+    if (
+        guest_claims is None
+        and credential.token is None
+        and credential.ticket_claims is None
+    ):
+        logger.warning(
+            "public_file_anonymous_access route=%s file_id=%s",
+            route,
+            file_record.file_id,
+        )
+    return guest_claims
+
+
+def _guest_claims_for_public_file(
+    db: Session,
+    file_record: UploadedFile,
+    credential: PublicFileCredential,
+) -> dict[str, Any] | None:
+    """Validate the guest credential for a guest-bound file, else ``None``."""
     if not file_record.task_id:
         return None
 
@@ -1030,23 +1063,52 @@ def _public_file_credential(
     file_id: str,
     ticket: Optional[str] = Query(default=None),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security),
+    db: Session = Depends(get_db),
 ) -> PublicFileCredential:
-    """Collect the guest credential for a public file route.
+    """Collect the credential for a public file route.
 
-    The guest token is only read from the Authorization header; the retired
-    ``?token=`` query parameter is ignored. A present ``ticket`` is verified on
-    its own (signature, expiry, purpose, binding to this route's file id) and
-    never falls through to the header, mirroring the stream-ticket contract.
+    Credentials are only read from the Authorization header and ``?ticket=``;
+    the retired ``?token=`` query parameter is ignored. A present ``ticket`` is
+    verified on its own (signature, expiry, purpose, binding to this route's
+    file id) and never falls through to the header, mirroring the stream-ticket
+    contract. It is either a signed-in file stream ticket or a guest file
+    ticket, told apart by its signed ``type``. A Bearer token is a login access
+    token when it says so and otherwise a guest token.
     """
     from .public_chat_access import verify_public_file_ticket
 
     if ticket:
+        if _signed_claim_type(ticket) == FILE_STREAM_TICKET_TYPE:
+            return PublicFileCredential(
+                user=_user_from_stream_ticket(db, ticket, file_id)
+            )
         return PublicFileCredential(
             ticket_claims=verify_public_file_ticket(ticket, file_id)
         )
-    return PublicFileCredential(
-        token=credentials.credentials if credentials is not None else None
-    )
+    if credentials is None:
+        return PublicFileCredential()
+    token = credentials.credentials
+    if _signed_claim_type(token) == "access":
+        return PublicFileCredential(user=get_current_user(credentials, db))
+    return PublicFileCredential(token=token)
+
+
+def _signed_claim_type(token: str) -> object:
+    """The ``type`` claim of a correctly signed token, else ``None``.
+
+    Only used to pick which verifier owns the token; expiry is left to that
+    verifier so each keeps its own rejection contract.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_sub": False, "verify_exp": False},
+        )
+    except jwt.JWTError:
+        return None
+    return claims.get("type")
 
 
 def _find_registered_preview_asset(
@@ -2319,7 +2381,10 @@ async def issue_public_file_ticket(
     if file_record is None:
         raise HTTPException(status_code=404, detail="File not found")
     guest_claims = _validate_public_task_file_access(
-        db, file_record, PublicFileCredential(token=credentials.credentials)
+        db,
+        file_record,
+        PublicFileCredential(token=credentials.credentials),
+        route="public_ticket_mint",
     )
     if guest_claims is None:
         # Not a guest-bound file: the file id alone already opens it, but the
@@ -2351,9 +2416,12 @@ async def public_download_file(
     ``/api/files/download/{file_id}`` route would 401 every plain
     browser navigation.
 
-    For ordinary files the ``file_id`` is the only required capability,
-    matching the ``public/preview`` contract. Files of share/widget guest
-    tasks additionally need a guest credential: the guest token in the
+    A login Bearer token or a signed-in file stream ticket
+    (``GET /stream-tickets/{file_id}``) must belong to the file's owner or an
+    administrator. For now, an ordinary file requested with no credential at
+    all is still served by ``file_id`` alone (logged), matching the
+    ``public/preview`` contract. Files of share/widget guest
+    tasks otherwise need a guest credential: the guest token in the
     ``Authorization`` header, or -- for plain browser navigations, which
     cannot send that header -- a short-lived ``?ticket=`` minted by
     ``POST /public/tickets/{file_id}``. The public frontend adds that ticket
@@ -2373,7 +2441,9 @@ async def public_download_file(
         )
 
     if file_record:
-        _validate_public_task_file_access(db, file_record, credential)
+        _validate_public_task_file_access(
+            db, file_record, credential, route="public_download"
+        )
         file_ref = ManagedFileRef(file_record)
         owner_user_id = _file_user_id_value(file_record)
         file_name = str(file_record.filename)
@@ -2440,7 +2510,9 @@ async def public_preview_file(
         )
 
     if file_record:
-        _validate_public_task_file_access(db, file_record, credential)
+        _validate_public_task_file_access(
+            db, file_record, credential, route="public_preview"
+        )
         file_ref = ManagedFileRef(file_record)
         base_path = file_ref.local_path
         owner_user_id = _file_user_id_value(file_record)
@@ -2495,7 +2567,9 @@ async def public_preview_file(
             relative_path=relative_path,
         )
         if asset_record is not None:
-            _validate_public_task_file_access(db, asset_record, credential)
+            _validate_public_task_file_access(
+                db, asset_record, credential, route="public_preview_asset"
+            )
             asset_ref = ManagedFileRef(asset_record)
             try:
                 target_path = await async_managed_copy(asset_ref, restore_local=True)

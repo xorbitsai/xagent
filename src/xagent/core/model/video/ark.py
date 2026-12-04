@@ -7,13 +7,30 @@ import re
 import time
 from typing import Any, List, Optional
 
+import httpx
+
+from ....config import MODEL_PRIVATE_ENDPOINTS
 from ...tools.core.media_errors import MediaParameterError, redact_provider_detail
+from ...utils.security import PrivateNetworkHostError
 from ..chat.token_context import MediaCallType
 from ..media_metering import record_provider_usage
+from ..network_policy import ModelNetworkPolicy
 from .base import BaseVideoModel, BilledVideoTaskError, BilledVideoTaskTimeout
 
 ARK_DOMESTIC_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 ARK_BYTEPLUS_BASE_URL = "https://ark.ap-southeast.bytepluses.com/api/v3"
+ARK_VIDEO_PROVIDERS = frozenset({"volcengine-ark", "byteplus-ark"})
+
+# The Ark SDKs send requests through their own HTTPX client, outside the
+# managed model transport (docs/model-outbound-security.md). Until that client
+# is replaced, a base_url is accepted only if it is one of these official
+# origins or an exact origin the operator approved for model clients.
+_OFFICIAL_ARK_ORIGINS = frozenset(
+    {
+        ("https", "ark.cn-beijing.volces.com", 443),
+        ("https", "ark.ap-southeast.bytepluses.com", 443),
+    }
+)
 _STANDARD_RATIOS = (
     ("16:9", 16 / 9),
     ("9:16", 9 / 16),
@@ -152,6 +169,52 @@ def _size_to_seedance_params(
     return ratio, resolution
 
 
+def validate_ark_base_url(base_url: str) -> None:
+    """Refuse an Ark ``base_url`` that is not an official or approved origin.
+
+    Raises the non-retryable ``PrivateNetworkHostError`` the managed model
+    clients use. Any path under an accepted origin is allowed.
+    """
+    policy = ModelNetworkPolicy()
+    try:
+        origin = policy.origin(base_url)
+    except ValueError:
+        origin = None
+    if origin is not None and (
+        origin in _OFFICIAL_ARK_ORIGINS or origin in policy.origins
+    ):
+        return
+    raise PrivateNetworkHostError(
+        "Ark video base_url must use an official ModelArk endpoint "
+        f"({ARK_DOMESTIC_BASE_URL} or {ARK_BYTEPLUS_BASE_URL}) or an origin "
+        f"approved in {MODEL_PRIVATE_ENDPOINTS}"
+    )
+
+
+class _NoRedirectHttpxClient(httpx.Client):
+    """HTTPX client for the Ark SDK that never follows redirects.
+
+    The SDK's own client follows them, so a redirect from an accepted origin
+    could replay a request to an address ``validate_ark_base_url`` refuses;
+    a redirect now fails as a status error. The SDK sends its own timeout on
+    every request; the timeout and limits here match the SDK's defaults.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            timeout=httpx.Timeout(600.0, connect=60.0),
+            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            follow_redirects=False,
+        )
+
+    def __del__(self) -> None:
+        # Same cleanup as the SDK's default client, which this replaces.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _first_env(*names: str) -> Optional[str]:
     for name in names:
         value = os.getenv(name)
@@ -241,6 +304,9 @@ class ArkVideoModel(BaseVideoModel):
             raise ValueError("ModelArk API key cannot be empty")
         if not self.base_url:
             raise ValueError("Ark base_url cannot be empty")
+        # Checked here, not at save time only, so rows saved before this
+        # check and env-configured URLs are refused before any SDK call.
+        validate_ark_base_url(self.base_url)
         self._load_ark_class()
 
     def _ensure_client(self) -> None:
@@ -248,7 +314,11 @@ class ArkVideoModel(BaseVideoModel):
             return
         self.validate_configuration()
         Ark = self._load_ark_class()
-        self._client = Ark(base_url=self.base_url, api_key=self.api_key)
+        self._client = Ark(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            http_client=_NoRedirectHttpxClient(),
+        )
 
     def _client_create(self, content: list[dict[str, Any]], **kwargs: Any) -> Any:
         self._ensure_client()

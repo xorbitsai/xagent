@@ -426,6 +426,29 @@ async def _read_transcribe_upload_with_size_limit(file: UploadFile) -> bytes:
     return audio_bytes
 
 
+def _validate_ark_video_base_url(
+    category: Optional[str], provider: str, base_url: Optional[str]
+) -> None:
+    """Reject an Ark video endpoint at save time with a 4xx.
+
+    The client refuses the same URL before any request; this only moves the
+    error to where the user can fix it. An empty base_url uses the default.
+    """
+    from xagent.core.model.video.ark import (
+        ARK_VIDEO_PROVIDERS,
+        validate_ark_base_url,
+    )
+
+    # A stored row may still carry a provider alias such as "ark".
+    provider = canonical_provider_name(provider)
+    if category != "video" or provider not in ARK_VIDEO_PROVIDERS or not base_url:
+        return
+    try:
+        validate_ark_base_url(base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _validate_provider_model_name(provider: str, model_name: str) -> None:
     """Validate provider-specific curated model names before saving."""
 
@@ -596,6 +619,7 @@ async def create_model(
 
         base_url = ARK_BYTEPLUS_BASE_URL
     _validate_provider_model_name(model_provider, model.model_name)
+    _validate_ark_video_base_url(model.category, model_provider, base_url)
     bedrock_api_key = model.api_key or ""
     if model_provider == "bedrock":
         if model.category != "llm":
@@ -2125,6 +2149,16 @@ async def update_model(
         update_data.pop("bedrock_auth_mode", None)
     effective_model_name = update_data.get("model_name", db_model.model_name)
     _validate_provider_model_name(effective_provider, effective_model_name)
+    # Check the merged row whenever the endpoint identity changes: changing
+    # only the category or the provider can turn a stored endpoint into an Ark
+    # video endpoint. Other edits stay allowed, so a row saved before this
+    # check can still be disabled or fixed; the client refuses it at use time.
+    if {"base_url", "category", "model_provider"} & update_data.keys():
+        _validate_ark_video_base_url(
+            update_data.get("category", db_model.category),
+            effective_provider,
+            update_data.get("base_url", db_model.base_url),
+        )
     clear_bedrock_api_key = False
     if effective_provider == "bedrock":
         effective_category = update_data.get("category", db_model.category)

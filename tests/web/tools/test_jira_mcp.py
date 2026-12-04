@@ -7263,54 +7263,6 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_get_project_options_lists_components_and_statuses(monkeypatch):
-    mock_request = Mock(
-        side_effect=[
-            MockResponse(json_data=[_SITE_A]),
-            MockResponse(
-                json_data=[
-                    {"id": "10001", "name": "Backend", "self": "x"},
-                    {"id": "10002", "name": "Frontend", "lead": {"x": 1}},
-                ]
-            ),
-            MockResponse(
-                json_data=[
-                    {
-                        "id": "1",
-                        "name": "Task",
-                        "subtask": False,
-                        "statuses": [
-                            {"id": "10006", "name": "Backlog"},
-                            {"id": "10007", "name": "Scheduled"},
-                        ],
-                    },
-                    {
-                        "id": "2",
-                        "name": "Bug",
-                        "statuses": [{"id": "10006", "name": "Backlog"}],
-                    },
-                ]
-            ),
-        ]
-    )
-    monkeypatch.setattr(jira.requests, "request", mock_request)
-
-    result = json.loads(jira.jira_get_project_options(project_key="ENG"))
-
-    assert result["status"] == "success"
-    assert result["components"] == [
-        {"id": "10001", "name": "Backend"},
-        {"id": "10002", "name": "Frontend"},
-    ]
-    assert result["issue_types"] == [
-        {"name": "Task", "statuses": ["Backlog", "Scheduled"]},
-        {"name": "Bug", "statuses": ["Backlog"]},
-    ]
-    urls = [c.kwargs["url"] for c in mock_request.call_args_list[1:]]
-    assert urls[0].endswith("/site-a/rest/api/2/project/ENG/components")
-    assert urls[1].endswith("/site-a/rest/api/2/project/ENG/statuses")
-
-
 def test_get_project_options_encodes_the_project_key(monkeypatch):
     mock_request = Mock(
         side_effect=[
@@ -7378,67 +7330,6 @@ def _transitions(*pairs):
 
 def _issue_in(status):
     return MockResponse(json_data={"fields": {"status": {"name": status}}})
-
-
-def test_create_issue_moves_new_issue_to_requested_status(monkeypatch):
-    mock_request = Mock(
-        side_effect=[
-            MockResponse(json_data=[_SITE_A]),
-            MockResponse(json_data={"issues": []}),
-            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
-            _transitions(("11", "Plan it", "Scheduled"), ("21", "Start", "In Dev")),
-            MockResponse(status_code=204),
-        ]
-    )
-    monkeypatch.setattr(jira.requests, "request", mock_request)
-
-    result = json.loads(
-        jira.jira_create_issue(
-            project_key="ENG",
-            summary="Parser leaks tags",
-            description="Steps",
-            status="scheduled",
-        )
-    )
-
-    assert result["status"] == "success"
-    assert result["issue"]["key"] == "ENG-9"
-    assert result["status_set"] == "Scheduled"
-    post = mock_request.call_args_list[4]
-    assert post.kwargs["method"] == "POST"
-    assert post.kwargs["url"].endswith("/rest/api/2/issue/ENG-9/transitions")
-    assert post.kwargs["json"] == {"transition": {"id": "11"}}
-
-
-def test_create_issue_reports_status_it_could_not_reach(monkeypatch):
-    mock_request = Mock(
-        side_effect=[
-            MockResponse(json_data=[_SITE_A]),
-            MockResponse(json_data={"issues": []}),
-            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
-            _transitions(("21", "Start", "In Dev")),
-            _issue_in("Backlog"),
-        ]
-    )
-    monkeypatch.setattr(jira.requests, "request", mock_request)
-
-    result = json.loads(
-        jira.jira_create_issue(
-            project_key="ENG",
-            summary="Parser leaks tags",
-            description="Steps",
-            status="Scheduled",
-        )
-    )
-
-    # The issue exists either way; the caller must hear both facts.
-    assert result["status"] == "success"
-    assert result["issue"]["key"] == "ENG-9"
-    assert "status_set" not in result
-    assert "Scheduled" in result["status_error"]
-    assert "In Dev" in result["status_error"]
-    assert "(Backlog)" in result["status_error"]
-    assert [c.kwargs["method"] for c in mock_request.call_args_list].count("POST") == 1
 
 
 def test_create_issue_skips_status_change_for_a_duplicate(monkeypatch):
@@ -7513,99 +7404,6 @@ def _create_with_status(monkeypatch, status, *after_create):
     return result, mock_request
 
 
-def test_create_issue_status_already_reached_is_not_an_error(monkeypatch):
-    # A new issue starts in its workflow's first status, which usually has
-    # no transition back into itself.
-    result, mock_request = _create_with_status(
-        monkeypatch,
-        "backlog",
-        _transitions(("21", "Start", "In Dev")),
-        _issue_in("Backlog"),
-    )
-
-    assert result["status_set"] == "Backlog"
-    assert "status_error" not in result
-    assert "status_note" not in result
-    read_call = mock_request.call_args_list[3]
-    assert read_call.kwargs["url"].endswith("/site-a/rest/api/2/issue/ENG-9")
-    assert read_call.kwargs["params"] == {"fields": "status"}
-    assert [c.kwargs["method"] for c in mock_request.call_args_list].count("POST") == 1
-
-
-def test_create_issue_prefers_the_transition_into_the_status(monkeypatch):
-    # A transition merely named like the status loses to the one that
-    # actually leads there.
-    result, mock_request = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        _transitions(("31", "Scheduled", "Closed"), ("11", "Plan it", "Scheduled")),
-        MockResponse(status_code=204),
-    )
-
-    assert result["status_set"] == "Scheduled"
-    assert "status_note" not in result
-    assert mock_request.call_args_list[3].kwargs["json"] == {"transition": {"id": "11"}}
-
-
-def test_create_issue_flags_a_name_match_that_lands_elsewhere(monkeypatch):
-    result, mock_request = _create_with_status(
-        monkeypatch,
-        "Done",
-        _transitions(("21", "Start", "In Dev"), ("31", "Done", "Closed")),
-        _issue_in("To Do"),
-        MockResponse(status_code=204),
-    )
-
-    assert result["status_set"] == "Closed"
-    assert "'Closed'" in result["status_note"]
-    assert mock_request.call_args_list[4].kwargs["json"] == {"transition": {"id": "31"}}
-
-
-def test_create_issue_status_unknown_when_transition_gets_no_answer(monkeypatch):
-    result, _ = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        _transitions(("11", "Plan it", "Scheduled")),
-        requests.exceptions.ReadTimeout("read timed out"),
-    )
-
-    assert result["status"] == "success"
-    assert "status_set" not in result
-    assert "unknown" in result["status_error"]
-    assert "not moved" not in result["status_error"]
-
-
-@pytest.mark.parametrize("status_code", [400, 429, 499])
-def test_create_issue_status_rejected_by_jira_reports_not_moved(
-    monkeypatch, status_code
-):
-    # A 4xx (a 429 included, once its one retry is spent) is Jira refusing
-    # the transition: it did not happen.
-    result, _ = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        _transitions(("11", "Plan it", "Scheduled")),
-        MockResponse(
-            status_code=status_code, json_data={"errorMessages": ["Field required"]}
-        ),
-    )
-
-    assert "not moved" in result["status_error"]
-    assert "Field required" in result["status_error"]
-
-
-def test_create_issue_status_reports_transitions_read_failure(monkeypatch):
-    result, _ = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
-    )
-
-    assert result["issue"]["key"] == "ENG-9"
-    assert "not moved" in result["status_error"]
-    assert "403" in result["status_error"]
-
-
 def test_create_issue_status_reports_missing_issue_key(monkeypatch):
     mock_request = Mock(
         side_effect=[
@@ -7642,25 +7440,6 @@ def test_list_transitions_includes_the_status_each_leads_to(monkeypatch):
     assert result["transitions"] == [{"id": "11", "name": "Plan it", "to": "Scheduled"}]
 
 
-def test_transition_issue_accepts_the_target_status_name(monkeypatch):
-    mock_request = Mock(
-        side_effect=[
-            _transitions(("21", "Start", "In Dev"), ("11", "Plan it", "Scheduled")),
-            MockResponse(status_code=204),
-        ]
-    )
-    monkeypatch.setattr(jira.requests, "request", mock_request)
-
-    result = json.loads(
-        jira.jira_transition_issue("ENG-1", "scheduled", cloud_id="site-a")
-    )
-
-    assert result["status"] == "success"
-    assert result["transitioned_to"] == "Plan it"
-    assert result["status_now"] == "Scheduled"
-    assert mock_request.call_args_list[1].kwargs["json"] == {"transition": {"id": "11"}}
-
-
 def test_transition_issue_prefers_a_transition_name_over_a_status_name(monkeypatch):
     mock_request = Mock(
         side_effect=[
@@ -7694,49 +7473,6 @@ def test_update_issue_sets_labels_and_components_together(monkeypatch):
     assert update["components"] == [{"add": {"name": "Backend"}}]
 
 
-def test_create_issue_status_already_reached_beats_a_same_named_transition(
-    monkeypatch,
-):
-    result, mock_request = _create_with_status(
-        monkeypatch,
-        "Backlog",
-        _transitions(("31", "Backlog", "Selected for Development")),
-        _issue_in("Backlog"),
-    )
-
-    assert result["status_set"] == "Backlog"
-    assert "status_note" not in result
-    assert [c.kwargs["method"] for c in mock_request.call_args_list].count("POST") == 1
-
-
-@pytest.mark.parametrize("status_code", [500, 504])
-def test_create_issue_status_unknown_when_jira_answers_with_a_5xx(
-    monkeypatch, status_code
-):
-    result, _ = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        _transitions(("11", "Plan it", "Scheduled")),
-        MockResponse(status_code=status_code, text="Server error"),
-    )
-
-    assert "status_set" not in result
-    assert "unknown" in result["status_error"]
-    assert "not moved" not in result["status_error"]
-
-
-def test_create_issue_status_error_when_current_status_unreadable(monkeypatch):
-    result, _ = _create_with_status(
-        monkeypatch,
-        "Scheduled",
-        _transitions(("21", "Start", "In Dev")),
-        MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
-    )
-
-    assert "not moved" in result["status_error"]
-    assert "(unknown)" in result["status_error"]
-
-
 def test_transition_issue_lists_where_each_available_transition_leads(monkeypatch):
     monkeypatch.setattr(
         jira.requests,
@@ -7765,3 +7501,469 @@ def test_transition_issue_lists_where_each_available_transition_leads(monkeypatc
     assert result["message"].endswith(
         "Available transitions: Plan it -> Scheduled, Close"
     )
+
+
+def _transition_without_target(tid, name):
+    return {"id": tid, "name": name}
+
+
+def _raw_transitions(*transitions):
+    return MockResponse(json_data={"transitions": list(transitions)})
+
+
+def _posts(mock_request):
+    return [c for c in mock_request.call_args_list if c.kwargs["method"] == "POST"]
+
+
+def test_get_project_options_groups_statuses_by_workflow(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(
+                json_data=[
+                    {"id": "10001", "name": "Backend", "self": "x"},
+                    {"id": "10002", "name": "Frontend", "lead": {"x": 1}},
+                ]
+            ),
+            MockResponse(
+                json_data=[
+                    {
+                        "id": "1",
+                        "name": "Task",
+                        "subtask": False,
+                        "statuses": [
+                            {"id": "10006", "name": "Backlog"},
+                            {"id": "10007", "name": "Scheduled"},
+                        ],
+                    },
+                    {
+                        "id": "2",
+                        "name": "Bug",
+                        "statuses": [{"id": "10006", "name": "Backlog"}],
+                    },
+                    {
+                        "id": "3",
+                        "name": "Story",
+                        "statuses": [
+                            {"id": "10006", "name": "Backlog"},
+                            {"id": "10007", "name": "Scheduled"},
+                        ],
+                    },
+                ]
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(jira.jira_get_project_options(project_key="ENG"))
+
+    assert result["status"] == "success"
+    assert result["components"] == [
+        {"id": "10001", "name": "Backend"},
+        {"id": "10002", "name": "Frontend"},
+    ]
+    # Types sharing a set of statuses are listed once.
+    assert result["workflows"] == [
+        {"issue_types": ["Task", "Story"], "statuses": ["Backlog", "Scheduled"]},
+        {"issue_types": ["Bug"], "statuses": ["Backlog"]},
+    ]
+    assert result["truncated"] is False
+    urls = [c.kwargs["url"] for c in mock_request.call_args_list[1:]]
+    assert urls[0].endswith("/site-a/rest/api/2/project/ENG/components")
+    assert urls[1].endswith("/site-a/rest/api/2/project/ENG/statuses")
+
+
+def test_get_project_options_shrinks_to_fit_the_output_limit(monkeypatch):
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 1500)
+    components = [{"id": str(i), "name": f"Component {i:03d}"} for i in range(200)]
+    types = [{"name": "Task", "statuses": [{"name": "Backlog"}]}]
+    monkeypatch.setattr(
+        jira.requests,
+        "request",
+        Mock(
+            side_effect=[
+                MockResponse(json_data=components),
+                MockResponse(json_data=types),
+            ]
+        ),
+    )
+
+    raw = jira.jira_get_project_options(project_key="ENG", cloud_id="site-a")
+
+    assert len(raw) <= 1500
+    result = json.loads(raw)
+    assert result["truncated"] is True
+    assert 0 < len(result["components"]) < 200
+    assert result["workflows"] == [{"issue_types": ["Task"], "statuses": ["Backlog"]}]
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [MockResponse(json_data={"errorMessages": ["x"]}), MockResponse(json_data=[])],
+        [MockResponse(status_code=404, json_data={"errorMessages": ["No project"]})],
+    ],
+)
+def test_get_project_options_reports_a_bad_response(monkeypatch, responses):
+    monkeypatch.setattr(jira.requests, "request", Mock(side_effect=responses))
+
+    result = json.loads(
+        jira.jira_get_project_options(project_key="ENG", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+
+
+def test_create_issue_moves_new_issue_to_requested_status(monkeypatch):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "scheduled",
+        _issue_in("Backlog"),
+        _transitions(("11", "Plan it", "Scheduled"), ("21", "Start", "In Dev")),
+        MockResponse(status_code=204),
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-9"
+    assert result["status_set"] == "Scheduled"
+    assert "status_note" not in result
+    read_call = mock_request.call_args_list[2]
+    assert read_call.kwargs["url"].endswith("/site-a/rest/api/2/issue/ENG-9")
+    assert read_call.kwargs["params"] == {"fields": "status"}
+    post = mock_request.call_args_list[4]
+    assert post.kwargs["method"] == "POST"
+    assert post.kwargs["url"].endswith("/rest/api/2/issue/ENG-9/transitions")
+    assert post.kwargs["json"] == {"transition": {"id": "11"}}
+
+
+def test_create_issue_does_not_move_an_issue_already_in_the_status(monkeypatch):
+    # No self-transition: it would re-run the transition's post-functions.
+    result, mock_request = _create_with_status(
+        monkeypatch, "backlog", _issue_in("Backlog")
+    )
+
+    assert result["status_set"] == "Backlog"
+    assert "status_error" not in result
+    assert len(_posts(mock_request)) == 1
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_reports_status_it_could_not_reach(monkeypatch):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        _transitions(("21", "Start", "In Dev")),
+    )
+
+    # The issue exists either way; the caller must hear both facts.
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-9"
+    assert "status_set" not in result
+    assert "Scheduled" in result["status_error"]
+    assert "Start -> In Dev" in result["status_error"]
+    assert "(Backlog)" in result["status_error"]
+    assert "jira_transition_issue" in result["status_error"]
+    assert len(_posts(mock_request)) == 1
+
+
+def test_create_issue_does_not_pick_among_transitions_into_the_status(monkeypatch):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Closed",
+        _issue_in("In Dev"),
+        _transitions(("31", "Done", "Closed"), ("41", "Won't Do", "Closed")),
+    )
+
+    assert "status_set" not in result
+    assert "Done -> Closed" in result["status_error"]
+    assert "Won't Do -> Closed" in result["status_error"]
+    assert len(_posts(mock_request)) == 1
+
+
+def test_create_issue_never_applies_a_named_transition_leading_elsewhere(
+    monkeypatch,
+):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Done",
+        _issue_in("To Do"),
+        _transitions(("21", "Start", "In Dev"), ("31", "Done", "Closed")),
+    )
+
+    assert "status_set" not in result
+    assert "Done -> Closed" in result["status_error"]
+    assert len(_posts(mock_request)) == 1
+
+
+def test_create_issue_applies_a_named_transition_without_a_target(monkeypatch):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Done",
+        _issue_in("To Do"),
+        _raw_transitions(_transition_without_target("31", "Done")),
+        MockResponse(status_code=204),
+    )
+
+    # Jira does not say where it leads, so success is not claimed.
+    assert "status_set" not in result
+    assert "status_error" not in result
+    assert "jira_get_issue" in result["status_note"]
+    assert mock_request.call_args_list[4].kwargs["json"] == {"transition": {"id": "31"}}
+
+
+def test_create_issue_does_not_pick_among_named_transitions_without_a_target(
+    monkeypatch,
+):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Done",
+        _issue_in("To Do"),
+        _raw_transitions(
+            _transition_without_target("31", "Done"),
+            _transition_without_target("32", "done"),
+        ),
+    )
+
+    assert "status_set" not in result
+    assert "several transitions" in result["status_error"]
+    assert len(_posts(mock_request)) == 1
+
+
+def test_create_issue_target_match_beats_a_transition_named_like_the_status(
+    monkeypatch,
+):
+    result, mock_request = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        _raw_transitions(
+            _transition_without_target("31", "Scheduled"),
+            {"id": "11", "name": "Plan it", "to": {"name": "Scheduled"}},
+        ),
+        MockResponse(status_code=204),
+    )
+
+    assert result["status_set"] == "Scheduled"
+    assert mock_request.call_args_list[4].kwargs["json"] == {"transition": {"id": "11"}}
+
+
+def test_create_issue_status_unknown_when_transition_gets_no_answer(monkeypatch):
+    result, _ = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        _transitions(("11", "Plan it", "Scheduled")),
+        requests.exceptions.ReadTimeout("read timed out"),
+    )
+
+    assert result["status"] == "success"
+    assert "status_set" not in result
+    assert "unknown" in result["status_error"]
+    assert "not moved" not in result["status_error"]
+
+
+@pytest.mark.parametrize("status_code", [500, 504])
+def test_create_issue_status_unknown_when_jira_answers_with_a_5xx(
+    monkeypatch, status_code
+):
+    result, _ = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        _transitions(("11", "Plan it", "Scheduled")),
+        MockResponse(status_code=status_code, text="Server error"),
+    )
+
+    assert "status_set" not in result
+    assert "unknown" in result["status_error"]
+    assert "not moved" not in result["status_error"]
+
+
+@pytest.mark.parametrize("status_code", [400, 429, 499])
+def test_create_issue_status_rejected_by_jira_reports_not_moved(
+    monkeypatch, status_code
+):
+    # A 4xx is Jira refusing the transition: it did not happen. (The 429
+    # here has no Retry-After, so it is not retried.)
+    result, _ = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        _transitions(("11", "Plan it", "Scheduled")),
+        MockResponse(
+            status_code=status_code, json_data={"errorMessages": ["Field required"]}
+        ),
+    )
+
+    assert "not moved" in result["status_error"]
+    assert "Field required" in result["status_error"]
+
+
+def test_create_issue_status_reports_transitions_read_failure(monkeypatch):
+    result, _ = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        _issue_in("Backlog"),
+        MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
+    )
+
+    assert result["issue"]["key"] == "ENG-9"
+    assert "not moved" in result["status_error"]
+    assert "403" in result["status_error"]
+
+
+def test_create_issue_status_error_when_current_status_unreadable(monkeypatch):
+    result, _ = _create_with_status(
+        monkeypatch,
+        "Scheduled",
+        MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
+        _transitions(("21", "Start", "In Dev")),
+    )
+
+    assert "not moved" in result["status_error"]
+    assert "(unknown)" in result["status_error"]
+
+
+def test_create_issue_duplicate_says_components_and_status_were_not_applied(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": [_hit("ENG-5", "Parser leaks tags")]}),
+            MockResponse(json_data={"fields": {"description": "Steps"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="Parser leaks tags",
+            description="Steps",
+            components=["Backend"],
+            status="Scheduled",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert "components and status" in result["not_applied"]
+    assert "ENG-5" in result["not_applied"]
+
+
+def test_create_issue_duplicate_without_components_or_status_has_no_note(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": [_hit("ENG-5", "Parser leaks tags")]}),
+            MockResponse(json_data={"fields": {"description": "Steps"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="Parser leaks tags",
+            description="Steps",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert "not_applied" not in result
+
+
+def test_transition_issue_moves_to_a_status(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _issue_in("Backlog"),
+            _transitions(("21", "Start", "In Dev"), ("11", "Plan it", "Scheduled")),
+            MockResponse(status_code=204),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status="scheduled", cloud_id="site-a")
+    )
+
+    assert result["status"] == "success"
+    assert result["status_set"] == "Scheduled"
+    assert mock_request.call_args_list[2].kwargs["json"] == {"transition": {"id": "11"}}
+
+
+def test_transition_issue_by_status_reports_ambiguity_as_an_error(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _issue_in("In Dev"),
+            _transitions(("31", "Done", "Closed"), ("41", "Won't Do", "Closed")),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status="Closed", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+    assert "Done -> Closed" in result["message"]
+    assert "Won't Do -> Closed" in result["message"]
+    assert _posts(mock_request) == []
+
+
+def test_transition_issue_by_status_already_there_posts_nothing(monkeypatch):
+    mock_request = Mock(side_effect=[_issue_in("Scheduled")])
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", status="Scheduled", cloud_id="site-a")
+    )
+
+    assert result["status_set"] == "Scheduled"
+    assert mock_request.call_count == 1
+
+
+def test_transition_issue_name_does_not_fall_back_to_a_status(monkeypatch):
+    # A transition name means that transition; a status is passed as status.
+    mock_request = Mock(side_effect=[_transitions(("11", "Plan it", "Scheduled"))])
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", "Scheduled", cloud_id="site-a")
+    )
+
+    assert result["status"] == "error"
+    assert "Plan it -> Scheduled" in result["message"]
+    assert _posts(mock_request) == []
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"transition_name": "Start", "status": "In Dev"}]
+)
+def test_transition_issue_needs_exactly_one_of_name_and_status(monkeypatch, kwargs):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_transition_issue("ENG-1", cloud_id="site-a", **kwargs)
+    )
+
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["add_components", "remove_components"])
+def test_update_issue_rejects_a_blank_component_name(monkeypatch, field):
+    mock_request = Mock()
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_update_issue("ENG-9", cloud_id="site-a", **{field: ["Backend", " "]})
+    )
+
+    assert result["status"] == "error"
+    assert field in result["message"]
+    mock_request.assert_not_called()

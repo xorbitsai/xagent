@@ -2550,47 +2550,58 @@ def _current_status(cloud_id: str, issue_key: str) -> str | None:
     return name if isinstance(name, str) and name else None
 
 
-def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str:
-    """Put the issue in `status` and return the status name it ends up in.
+def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str | None:
+    """Put the issue in `status`, moving it only when the way there is
+    unambiguous. Returns the status name it is now in, or None when a
+    transition was applied whose destination Jira does not say.
 
-    Matched on the transition's target status (``to.name``), case-
-    insensitively, falling back to the transition's own name: users ask for
-    a status ("Scheduled"), while a workflow can name the transition that
-    reaches it anything ("Plan it"). When no transition leads there, the
-    issue may already be in that status -- a new issue starts in its
-    workflow's first status, and workflows rarely offer a transition back
-    into the current one -- so that is checked before the name fallback.
+    - Already in `status` (case-insensitive): nothing is POSTed, so the
+      transition's post-functions do not run again.
+    - Exactly one transition leads to `status` (its ``to.name``): applied.
+      Users ask for a status ("Scheduled") while the workflow can name the
+      transition anything ("Plan it").
+    - Several lead there (e.g. "Done" and "Won't Do", both into "Closed"
+      with different resolutions): nothing is applied; the error lists
+      them so the caller can choose by name.
+    - None leads there: a transition merely *named* like the status is
+      used only when Jira gives no destination for it (no ``to``) and it
+      is the only one; a named transition that leads elsewhere is never
+      applied.
 
-    Raises when the issue cannot be put in `status`, naming the available
-    transitions and the current status; raises _TransitionOutcomeUnknown
-    when the transition request got no definite answer (no response, or a
-    5xx).
+    Raises when the issue cannot be put in `status`, naming the candidates
+    or the available transitions ("name -> status") and the current
+    status; raises _TransitionOutcomeUnknown when the transition request
+    got no definite answer (no response, or a 5xx).
     """
+    needle = status.strip().casefold()
+    current = _current_status(cloud_id, issue_key)
+    if current is not None and current.casefold() == needle:
+        return current
     result = _request("GET", cloud_id, _issue_path(issue_key, "/transitions"))
     if not isinstance(result, dict):
         raise RuntimeError("Unexpected response format from Jira transitions API")
     transitions = [t for t in result.get("transitions") or [] if isinstance(t, dict)]
-    needle = status.strip().casefold()
-    match = next(
-        (t for t in transitions if _transition_target(t).casefold() == needle), None
-    )
-    current: str | None = None
-    if match is None:
-        # Before falling back to a transition merely named like the status:
-        # an issue already there must not be moved somewhere else.
-        current = _current_status(cloud_id, issue_key)
-        if current is not None and current.casefold() == needle:
-            return current
-        match = next(
-            (t for t in transitions if str(t.get("name") or "").casefold() == needle),
-            None,
+    available = ", ".join(_describe_transition(t) for t in transitions) or "none"
+    candidates = [t for t in transitions if _transition_target(t).casefold() == needle]
+    if not candidates:
+        candidates = [
+            t
+            for t in transitions
+            if not _transition_target(t)
+            and str(t.get("name") or "").casefold() == needle
+        ]
+    if len(candidates) > 1:
+        listed = ", ".join(_describe_transition(t) for t in candidates)
+        raise RuntimeError(
+            f"several transitions reach '{status}' ({listed}); none was applied "
+            "-- move it with jira_transition_issue and the transition_name to use"
         )
-    if match is None:
-        available = ", ".join(_describe_transition(t) for t in transitions) or "none"
+    if not candidates:
         raise RuntimeError(
             f"no transition from its current status ({current or 'unknown'}) "
             f"reaches '{status}' (available: {available})"
         )
+    match = candidates[0]
     transition_id = match.get("id")
     if transition_id is None or (
         isinstance(transition_id, str)
@@ -2613,20 +2624,62 @@ def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str:
         raise _TransitionOutcomeUnknown(str(e)) from e
     except Exception as e:
         raise _TransitionOutcomeUnknown(str(e)) from e
-    return _transition_target(match) or str(match.get("name") or status)
+    return _transition_target(match) or None
+
+
+def _status_move_fields(
+    cloud_id: str, issue_key: str, status: str, subject: str
+) -> dict[str, str]:
+    """The result fields for moving issue_key to `status` (see
+    _move_to_status): status_set, plus status_note when the destination is
+    unknown, or status_error when it was not moved or may not have been.
+    `subject` opens the error sentence ("The issue was created" / "The
+    issue").
+    """
+    try:
+        moved_to = _move_to_status(cloud_id, issue_key, status)
+    except _TransitionOutcomeUnknown as e:
+        return {
+            "status_error": (
+                f"{subject}, but whether it moved to '{status}' is unknown: Jira "
+                f"gave no definite answer ({_safe_text(e)}). Check its status "
+                "with jira_get_issue before trying again."
+            )
+        }
+    except Exception as e:
+        return {
+            "status_error": (
+                f"{subject} but was not moved to '{status}': {_safe_text(e)}. "
+                "To move it, pick a transition from jira_list_transitions and "
+                "pass its name to jira_transition_issue."
+            )
+        }
+    if moved_to is None:
+        return {
+            "status_note": (
+                f"The transition named '{status}' was applied, but Jira does not "
+                "say which status it leads to. Check the issue's status with "
+                "jira_get_issue before telling the user."
+            )
+        }
+    return {"status_set": moved_to}
 
 
 @mcp.tool()
 def jira_get_project_options(project_key: str, cloud_id: str = "") -> str:
     """
     List what a project accepts when creating or updating an issue: its
-    components, and its issue types with the statuses each one's workflow
-    has. Use the component names with jira_create_issue / jira_update_issue,
-    and a status name with jira_create_issue's status or
-    jira_transition_issue.
+    components, and the statuses its issue types' workflows have --
+    grouped as workflows, each listing the issue types that share one set
+    of statuses. Use the component names with jira_create_issue /
+    jira_update_issue, and a status name with jira_create_issue's status or
+    jira_transition_issue's status.
     project_key: the project's key (e.g. "ENG"), from jira_list_projects.
+    A project with too many components or workflows to fit the output
+    limit gets the first ones, with truncated true.
     """
     try:
+        max_output_length = get_tool_max_output_length()
         cloud_id = _resolve_cloud_id(cloud_id)
         project = _path_segment(project_key)
         raw_components = _request(
@@ -2640,21 +2693,44 @@ def jira_get_project_options(project_key: str, cloud_id: str = "") -> str:
             for c in raw_components
             if isinstance(c, dict)
         ]
-        issue_types = [
-            {
-                "name": t.get("name"),
-                "statuses": [
-                    st.get("name")
-                    for st in t.get("statuses") or []
-                    if isinstance(st, dict)
-                ],
-            }
-            for t in raw_types
-            if isinstance(t, dict)
-        ]
-        return _success(
-            project_key=project_key, components=components, issue_types=issue_types
-        )
+        # Issue types usually share a workflow, so each set of statuses is
+        # listed once with the types that use it.
+        workflows: list[dict[str, Any]] = []
+        by_statuses: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for t in raw_types:
+            if not isinstance(t, dict):
+                continue
+            statuses = tuple(
+                st.get("name") for st in t.get("statuses") or [] if isinstance(st, dict)
+            )
+            if statuses not in by_statuses:
+                by_statuses[statuses] = {"issue_types": [], "statuses": list(statuses)}
+                workflows.append(by_statuses[statuses])
+            by_statuses[statuses]["issue_types"].append(t.get("name"))
+
+        def response_for(component_count: int, workflow_count: int) -> str:
+            truncated = component_count < len(components) or workflow_count < len(
+                workflows
+            )
+            return _success(
+                project_key=project_key,
+                components=components[:component_count],
+                workflows=workflows[:workflow_count],
+                truncated=truncated,
+            )
+
+        # Like jira_list_fields: halve until it fits rather than return a
+        # response the output filter would cut mid-JSON. Components go
+        # first; the workflows are what a status is chosen from.
+        component_count, workflow_count = len(components), len(workflows)
+        response = response_for(component_count, workflow_count)
+        while len(response) > max_output_length and component_count > 0:
+            component_count //= 2
+            response = response_for(component_count, workflow_count)
+        while len(response) > max_output_length and workflow_count > 0:
+            workflow_count //= 2
+            response = response_for(component_count, workflow_count)
+        return response
     except Exception as e:
         safe_message = _safe_text(e)
         logger.error(
@@ -2809,8 +2885,12 @@ def jira_create_issue(
     status: optional status to move the new issue to right after creating it
     (e.g. "Scheduled"), one of the statuses jira_get_project_options lists
     for the issue type. Jira creates every issue in its workflow's first
-    status, so this is a second step: if the new issue has no transition to
-    that status, the issue is still created and status_error says why.
+    status, so this is a second step, taken only when exactly one
+    transition leads there (as jira_transition_issue's status does). On
+    success status_set is the issue's status; status_note says when Jira
+    does not report where the applied transition leads. Otherwise the
+    issue is still created and status_error says why, listing the
+    transitions to choose from with jira_transition_issue.
     allow_duplicate: before creating, the project's newest 100 open issues
     are checked for one with the same summary; if there is one, nothing is created and
     status "duplicate" returns that issue, with its status, when it was
@@ -2860,11 +2940,31 @@ def jira_create_issue(
                 )
             else:
                 if existing is not None:
+                    duplicate: dict[str, Any] = {
+                        "status": "duplicate",
+                        "created": False,
+                        "existing_issue": existing,
+                    }
+                    if components or status:
+                        # Nothing was written, so the model must not report
+                        # the requested components or status as set.
+                        requested = " and ".join(
+                            name
+                            for name, value in (
+                                ("components", components),
+                                ("status", status),
+                            )
+                            if value
+                        )
+                        duplicate["not_applied"] = (
+                            f"The requested {requested} {'were' if components else 'was'} not applied to "
+                            f"{existing.get('key')}; set them with "
+                            "jira_update_issue / jira_transition_issue if the "
+                            "user wants them on the existing issue."
+                        )
                     return json.dumps(
-                        {
-                            "status": "duplicate",
-                            "created": False,
-                            "existing_issue": existing,
+                        duplicate
+                        | {
                             "message": (
                                 f"No issue was created: {existing.get('key')} "
                                 "in this project has the same summary and is "
@@ -2925,33 +3025,18 @@ def jira_create_issue(
             )
         if status:
             new_key = result.get("key") if isinstance(result, dict) else None
-            try:
-                if not new_key:
-                    raise RuntimeError("Jira did not return the new issue's key")
-                moved_to = _move_to_status(cloud_id, str(new_key), status)
-                extra["status_set"] = moved_to
-                if moved_to.casefold() != status.strip().casefold():
-                    # Matched by the transition's name, and that transition
-                    # leads somewhere else: the caller must not report the
-                    # status it asked for.
-                    extra["status_note"] = (
-                        f"No transition leads to a status named '{status}'; "
-                        f"the transition named '{status}' was applied and the "
-                        f"issue is now in '{moved_to}'. Tell the user."
+            if new_key:
+                extra.update(
+                    _status_move_fields(
+                        cloud_id, str(new_key), status, "The issue was created"
                     )
-            except _TransitionOutcomeUnknown as e:
-                extra["status_error"] = (
-                    f"The issue was created, but whether it moved to '{status}' "
-                    f"is unknown: Jira gave no definite answer ({_safe_text(e)}). "
-                    "Check "
-                    "its status with jira_get_issue before trying again."
                 )
-            except Exception as e:
+            else:
                 # The issue exists whatever happens here; saying so and why
                 # the status was not set is the only honest outcome.
                 extra["status_error"] = (
-                    f"The issue was created but not moved to '{status}': "
-                    f"{_safe_text(e)}"
+                    f"The issue was created but was not moved to '{status}': "
+                    "Jira did not return the new issue's key"
                 )
         return _success(issue=result, **extra)
     except Exception as e:
@@ -3155,8 +3240,8 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
     List an issue's available workflow transitions (e.g. "Start Progress",
     "Done") -- id, name, and "to", the status each one leads to. Resolve a
     transition here before passing it to jira_transition_issue, or pass the
-    name (or the status it leads to) directly since jira_transition_issue
-    resolves it internally too.
+    name directly since jira_transition_issue resolves it internally too
+    (or pass the status, via its status parameter).
     """
     try:
         result = _request(
@@ -3185,16 +3270,42 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
 
 @mcp.tool(annotations=MOVING_WRITE)
 def jira_transition_issue(
-    issue_key: str, transition_name: str, cloud_id: str = ""
+    issue_key: str, transition_name: str = "", status: str = "", cloud_id: str = ""
 ) -> str:
     """
     Move an issue through its workflow (e.g. to "Done", "In Progress").
+    Pass exactly one of transition_name and status.
     transition_name: a transition's name, case-insensitive (see
     jira_list_transitions for the exact set available on this issue --
-    available transitions depend on the issue's current status). When no
-    transition has that name, the transition leading to a status of that
-    name is used.
+    available transitions depend on the issue's current status).
+    status: the status to put the issue in (e.g. "Scheduled"), when the
+    user names a status rather than a transition. Nothing is applied if
+    the issue is already there; the transition leading there is applied
+    only when there is exactly one, otherwise status_error lists the
+    candidates ("name -> status") to choose from by transition_name. On
+    success status_set is the issue's status; status_note says when Jira
+    does not report where the applied transition leads.
     """
+    if bool(transition_name) == bool(status):
+        return _error("pass exactly one of transition_name and status")
+    if status:
+        if err := _clean_text_error(status, "status"):
+            return err
+        try:
+            resolved_cloud_id = _resolve_cloud_id(cloud_id)
+            fields = _status_move_fields(
+                resolved_cloud_id, issue_key, status, "The issue exists"
+            )
+        except Exception as e:
+            safe_message = _safe_text(e)
+            logger.error(
+                f"Error moving Jira issue {issue_key} to status '{status}': "
+                f"{safe_message}"
+            )
+            return _error(safe_message)
+        if "status_error" in fields:
+            return _error(fields["status_error"])
+        return _success(issue_key=issue_key, **fields)
     try:
         resolved_cloud_id = _resolve_cloud_id(cloud_id)
         result = _request(
@@ -3210,9 +3321,6 @@ def jira_transition_issue(
         ]
         match = next(
             (t for t in transitions if str(t.get("name") or "").lower() == needle),
-            None,
-        ) or next(
-            (t for t in transitions if _transition_target(t).lower() == needle),
             None,
         )
         if not match:
@@ -3243,10 +3351,7 @@ def jira_transition_issue(
             _issue_path(issue_key, "/transitions"),
             json_data={"transition": {"id": transition_id}},
         )
-        moved: dict[str, Any] = {"transitioned_to": match.get("name")}
-        if target := _transition_target(match):
-            moved["status_now"] = target
-        return _success(issue_key=issue_key, **moved)
+        return _success(issue_key=issue_key, transitioned_to=match.get("name"))
     except Exception as e:
         safe_message = _safe_text(e)
         logger.error(

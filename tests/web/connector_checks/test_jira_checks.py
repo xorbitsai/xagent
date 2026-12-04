@@ -200,6 +200,7 @@ _TOOLS = (
     "jira_get_current_user",
     "jira_list_projects",
     "jira_list_fields",
+    "jira_get_project_options",
     "jira_search_issues",
     "jira_get_issue",
     "jira_create_issue",

@@ -2544,8 +2544,11 @@ def _normalized_summary(value: Any) -> str:
 #: duplicate ITDEV-1544 to 1547 tickets raised by Toby" -> "... - duplicate
 #: ITDEV tickets raised by Toby"). Titles that swap a word -- another
 #: platform, date, week, version or person ("Weekly report 2026-12-04" /
-#: "... 2026-12-11") -- are created as usual, and so are titles too short to
-#: tell ("Update the docs"). A reworded title is not caught. Words are runs
+#: "... 2026-12-11") -- are usually created as usual, and so are titles too
+#: short to tell ("Update the docs"). Words are compared as a set, so a
+#: repeated word counts once: "Weekly report 2026-12-12" is {weekly, report,
+#: 2026, 12}, contained in "... 2026-12-05", and is flagged. A reworded
+#: title is not caught. Words are runs
 #: of letters and digits, so a title in a language written without spaces
 #: (Chinese, Japanese) is mostly one or two words and only an equal summary
 #: matches. A similar match is only flagged: the model compares descriptions

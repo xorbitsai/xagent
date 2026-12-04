@@ -559,19 +559,38 @@ describe("FileAccessProvider", () => {
     })
 
     it("sends scope_file_id and caches tickets per scope, never across scopes", async () => {
-      apiRequestMock.mockImplementation(async (url: string) => {
-        const scope = new URL(url, "http://localhost").searchParams.get("scope_file_id")
-        return mintResponse("scope-x", `t-${(scope ?? "none").replace("/", "-")}`)
-      })
-      const url = defaultFileAccessPolicy.inlinePreviewUrl("scope-x")
-      await expect(authorize(url, { scopeFileId: "doc/1" })).resolves.toBe(`${url}?ticket=t-doc-1`)
-      await expect(authorize(url, { scopeFileId: "doc-2" })).resolves.toBe(`${url}?ticket=t-doc-2`)
-      await expect(authorize(url)).resolves.toBe(`${url}?ticket=t-none`)
-      expect(apiRequestMock.mock.calls.map(([called]) => called)).toEqual([
-        "/api/files/stream-tickets/scope-x?scope_file_id=doc%2F1",
-        "/api/files/stream-tickets/scope-x?scope_file_id=doc-2",
-        "/api/files/stream-tickets/scope-x",
-      ])
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date("2030-01-01T00:00:00Z"))
+        const exp = Date.now() / 1000 + 600
+        // Future-expiry tickets are reusable, so only the cache key can keep
+        // one scope's ticket from being handed to another.
+        const scoped = (tag: string) => {
+          const b64 = (value: object) =>
+            btoa(JSON.stringify(value)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")
+          return `${b64({ alg: "HS256" })}.${b64({ exp, tag })}.sig`
+        }
+        apiRequestMock.mockImplementation(async (url: string) => {
+          const scope = new URL(url, "http://localhost").searchParams.get("scope_file_id")
+          return mintResponse("scope-x", scoped(scope ?? "none"))
+        })
+        const url = defaultFileAccessPolicy.inlinePreviewUrl("scope-x")
+        const ticketOf = async (scopeFileId?: string) =>
+          new URL(await authorize(url, { scopeFileId }), "http://localhost").searchParams.get("ticket")
+        const docOne = await ticketOf("doc/1")
+        expect(docOne).toBe(scoped("doc/1"))
+        expect(await ticketOf("doc/1")).toBe(docOne)
+        expect(apiRequestMock).toHaveBeenCalledTimes(1)
+        expect(await ticketOf("doc-2")).toBe(scoped("doc-2"))
+        expect(await ticketOf()).toBe(scoped("none"))
+        expect(apiRequestMock.mock.calls.map(([called]) => called)).toEqual([
+          "/api/files/stream-tickets/scope-x?scope_file_id=doc%2F1",
+          "/api/files/stream-tickets/scope-x?scope_file_id=doc-2",
+          "/api/files/stream-tickets/scope-x",
+        ])
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it("does not add a scope to media streaming tickets", async () => {

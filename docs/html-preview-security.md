@@ -77,8 +77,10 @@ assets) is minted with `scope_file_id=<the HTML's own file id>`. The server
 (`check_ticket_scope`) then requires that the viewer can access the HTML file
 and that the referenced file is owned by the same user as the HTML, so a
 document can only obtain tickets for its author's own files, even when
-the viewer is an administrator. Anything else is a 403, and the reference
-keeps its plain URL and fails to load. Guest tickets are unaffected: they are
+the viewer is an administrator. Anything else is a 403 and the reference
+keeps its plain, unsigned URL. That URL fails to load once public file routes
+refuse anonymous access (#4130 step 3, #4138); until then the route may still
+serve it without credentials. Guest tickets are unaffected: they are
 bound to the guest's task. Deployments that wrap `GET
 /api/files/stream-tickets/{file_id}` must forward `scope_file_id` and call
 `check_ticket_scope`, or the protection does not apply to them.

@@ -7269,7 +7269,7 @@ def test_create_issue_flags_a_shortened_summary_as_possible_duplicate(monkeypatc
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
             _recent_page(
-                _hit("ENG-7", "Update pricing of SME tiers"),
+                _hit("ENG-7", "Update pricing of starter tiers"),
                 _hit(
                     "ENG-1549",
                     "Jira ticket creation errors - 5 duplicate ITDEV-1544 to "

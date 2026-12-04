@@ -70,7 +70,7 @@ const PUBLIC_FILE_ROUTE = new RegExp(`^${FILES_API_PREFIX}/public/(?:preview|dow
 const TICKET_SHAPE = /^[A-Za-z0-9._~-]{1,8192}$/
 // Re-mint this long before the server-side expiry so a URL handed to the
 // browser does not expire while its first request is still in flight.
-// Clamped to half the ticket's lifetime (see mintTicket), so a deployment
+// Clamped to half the ticket's lifetime (see ticketEntry), so a deployment
 // with a short XAGENT_FILE_STREAM_TICKET_TTL_SECONDS still caches a ticket
 // for a while instead of treating every fresh one as already stale.
 const TICKET_REFRESH_MARGIN_MS = 30_000

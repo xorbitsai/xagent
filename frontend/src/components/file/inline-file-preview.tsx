@@ -7,7 +7,11 @@ import { PptxPreviewRenderer } from '@/components/file/pptx-preview-renderer'
 import { ArtifactValidation } from '@/components/file/artifact-validation'
 import { cn, getApiUrl } from '@/lib/utils'
 import { useFileAccess, type FileAccessPolicy } from '@/contexts/file-access-context'
-import { authorizeForNavigation, openResolvedUrlInNewTab } from './file-navigation'
+import {
+  authorizeForNavigation,
+  downloadResolvedUrl,
+  openResolvedUrlInNewTab,
+} from './file-navigation'
 import {
   arrayBufferToBase64,
   getInlineFileDownloadUrl,
@@ -176,9 +180,9 @@ export function __resetStreamingUrlCacheForTests(): void {
 
 /**
  * Click/auxclick handler for a plain file link (``href`` built by the
- * policy). A no-op when the href already loads as is; otherwise opens it in
- * a new tab with a ticket added at click time, so the static href (and so
- * the address bar of a copied link) never carries a credential.
+ * policy). A no-op when the href already loads as is; otherwise downloads it
+ * in place with a ticket added at click time, so the static href (and so the
+ * address bar of a copied link) never carries a credential.
  * Middle-click/ctrl-click fire 'auxclick', which bypasses onClick, so wire
  * this to both. Right-click "Open in new tab" cannot be intercepted and
  * still navigates the bare href.
@@ -191,7 +195,7 @@ function handleAuthorizedLinkClick(
   if (!fileAccess.authorizeBrowserUrl) return
   if (event.type === 'auxclick' && event.button !== 1) return
   event.preventDefault()
-  openResolvedUrlInNewTab(() => authorizeForNavigation(fileAccess, href))
+  downloadResolvedUrl(() => authorizeForNavigation(fileAccess, href))
 }
 
 /**
@@ -278,6 +282,9 @@ function useResolvedMediaUrl(
     canStream || needsBlobFetch ? '' : previewUrl
   )
   const [isStreamingUrl, setIsStreamingUrl] = useState(false)
+  // True when resolvedUrl is the ticketed fallback: it may load in the media
+  // element but must never become a static href (see openUrl below).
+  const [isSignedFallbackUrl, setIsSignedFallbackUrl] = useState(false)
   // Set once the *media element itself* (not just minting) has failed to
   // load a streaming URL for this fileId, so this hook stops retrying
   // strategy (1) and settles on (2)/(3) for the remainder of this mount.
@@ -297,7 +304,9 @@ function useResolvedMediaUrl(
     // in an href). Falls back to the bare URL if signing fails.
     const settleOnSignedPreviewUrl = async () => {
       const signedUrl = await authorizeForNavigation(fileAccess, previewUrl)
-      if (!isCancelled) setResolvedUrl(signedUrl)
+      if (isCancelled) return
+      setResolvedUrl(signedUrl)
+      setIsSignedFallbackUrl(signedUrl !== previewUrl)
     }
 
     const loadBlobOrDirect = async () => {
@@ -444,7 +453,7 @@ function useResolvedMediaUrl(
     // except the bare previewUrl (the blob fetch fell back to it), which
     // under the public policy needs a file ticket to load in a new tab.
     if (!isStreamingUrl) {
-      return resolvedUrl === previewUrl
+      return resolvedUrl === previewUrl || isSignedFallbackUrl
         ? authorizeForNavigation(fileAccess, previewUrl)
         : resolvedUrl
     }
@@ -465,11 +474,11 @@ function useResolvedMediaUrl(
     } catch {
       return authorizeForNavigation(fileAccess, previewUrl)
     }
-  }, [isStreamingUrl, needsBlobFetch, fileId, fileAccess, previewUrl, resolvedUrl])
+  }, [isStreamingUrl, isSignedFallbackUrl, needsBlobFetch, fileId, fileAccess, previewUrl, resolvedUrl])
 
   return {
     resolvedUrl,
-    openUrl: isStreamingUrl ? previewUrl : resolvedUrl,
+    openUrl: isStreamingUrl || isSignedFallbackUrl ? previewUrl : resolvedUrl,
     isStreamingUrl,
     resolveOpenUrl,
     remintStreamingUrl,
@@ -597,7 +606,7 @@ function InlineMediaPreview({
     // only to smuggle a fresh URL past the 403-prone static href while
     // streaming, and would be pure overhead (and a needless popup-blocker
     // dependency) here. The one exception is the bare previewUrl under a
-    // policy that authorizes browser URLs (public widget/share): that href
+    // policy that authorizes browser URLs (default and public widget/share): that href
     // needs a ticket added before a new tab can load it.
     const hrefLoadsAsIs =
       !isStreamingUrl && (openUrl !== previewUrl || !fileAccess.authorizeBrowserUrl)

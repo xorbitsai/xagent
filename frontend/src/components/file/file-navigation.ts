@@ -27,9 +27,27 @@ export function openResolvedUrlInNewTab(resolve: () => Promise<string>): void {
 }
 
 /**
+ * Download a file without leaving the page or opening a tab: resolve the
+ * (signed) URL at click time, then click a temporary hidden anchor. The
+ * download route answers with an attachment, so the current page stays put.
+ */
+export function downloadResolvedUrl(resolve: () => Promise<string>): void {
+  void resolve().then((url) => {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = ''
+    anchor.rel = 'noopener noreferrer'
+    anchor.style.display = 'none'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+  })
+}
+
+/**
  * Give a policy-built file URL to a plain browser navigation. Under a policy
- * whose URLs need a header the browser cannot send (the public widget/share
- * policy, for share/widget task files), add a short-lived file ticket;
+ * whose URLs need a header the browser cannot send (the default signed-in
+ * policy and the public widget/share policy), add a short-lived file ticket;
  * otherwise, or if that fails, return the URL unchanged.
  */
 export async function authorizeForNavigation(
@@ -39,7 +57,8 @@ export async function authorizeForNavigation(
   if (!fileAccess.authorizeBrowserUrl) return url
   try {
     return await fileAccess.authorizeBrowserUrl(url)
-  } catch {
+  } catch (error) {
+    console.warn('Could not sign the file URL; using it unsigned.', error)
     return url
   }
 }

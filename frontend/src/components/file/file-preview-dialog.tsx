@@ -150,20 +150,16 @@ export function FilePreviewDialog({ open, onOpenChange }: FilePreviewDialogProps
 
   const handleOpenInNewWindow = () => {
     if (filePreview.fileId) {
-      // Browser-renderable kinds (images, PDFs, plain text, …) go
-      // through the public preview URL so a standalone tab can display
-      // them inline. .pptx is intentionally routed to /download
-      // instead: the public-preview URL would return the raw OOXML
-      // package with ``Content-Disposition: inline``, which a browser
-      // tab cannot render. By using /download we make the affordance
-      // explicit — the user gets the .pptx file, not a "preview" of
-      // raw bytes pretending to be one. Browser-rendered .pptx
-      // previews live inside PptxPreviewRenderer (canvas-based),
-      // mounted by the in-app dialog rather than a standalone tab.
+      // Browser-renderable kinds (images, PDFs, plain text, ...) open the
+      // public preview URL so a standalone tab can display them inline.
+      // .pptx opens the public download URL instead: the preview route would
+      // return the raw OOXML package inline, which a tab cannot render
+      // (in-app .pptx previews live in PptxPreviewRenderer). Both are public
+      // routes, so they are signed at click time below.
       const isPptx = filePreview.fileName.toLowerCase().endsWith('.pptx')
       const fileId = filePreview.fileId
       const fileUrl = isPptx
-        ? getFileDownloadUrl(fileId)
+        ? fileAccess.inlineDownloadUrl(fileId)
         : fileAccess.inlinePreviewUrl(fileId)
 
       // Sign at click time (never in a static href) so the new tab can load

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, List, Union
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from xagent.core.model.embedding.base import BaseEmbedding
 from xagent.core.model.model import EmbeddingModelConfig
@@ -22,6 +23,7 @@ from xagent.core.tools.core.RAG_tools.core.schemas import (
     EmbeddingWriteResponse,
     IngestionConfig,
     IngestionResult,
+    IngestionStepResult,
     ParseDocumentResponse,
     ParsedParagraph,
     ParseMethod,
@@ -1947,3 +1949,52 @@ def test_an_unrelated_failure_keeps_its_own_message() -> None:
     assert result.retryable is None
     assert result.retry_after_seconds is None
     assert result.message == "adapter missing"
+
+
+@pytest.mark.parametrize(
+    "gate_error",
+    [
+        RuntimeError("superseded"),
+        OperationalError("SELECT 1", {}, Exception("database is locked")),
+        None,
+    ],
+    ids=["superseded", "database-error", "gate-allows"],
+)
+def test_a_refusing_gate_keeps_the_failure_status_unwritten(
+    monkeypatch: pytest.MonkeyPatch, gate_error: Exception | None
+) -> None:
+    """A gate that refuses, or breaks, must not cost the caller its result."""
+    written = []
+    monkeypatch.setattr(
+        document_ingestion,
+        "_record_ingestion_status",
+        lambda *args, **kwargs: written.append(kwargs["status"]),
+    )
+    failure = RuntimeError("the parser gave up")
+
+    def commit_gate() -> None:
+        if gate_error is not None:
+            raise gate_error
+
+    result = document_ingestion._handle_ingestion_error(
+        exc=failure,
+        collection="demo",
+        doc_id="doc-1",
+        parse_hash=None,
+        current_step="parse_document",
+        completed_steps=[IngestionStepResult(name="save_parsed_content")],
+        chunk_count=0,
+        embedding_count=0,
+        vector_count=0,
+        warnings=[],
+        commit_gate=commit_gate,
+    )
+
+    assert isinstance(result, IngestionResult)
+    assert result.status == "partial"
+    assert result.message == str(failure)
+    if gate_error is None:
+        # The control row: a gate that allows the write still records the failure.
+        assert written == [DocumentProcessingStatus.FAILED]
+    else:
+        assert written == []

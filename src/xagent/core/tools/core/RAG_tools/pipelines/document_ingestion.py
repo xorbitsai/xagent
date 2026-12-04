@@ -1115,20 +1115,36 @@ def _handle_ingestion_error(
     )
 
     status = "partial" if completed_steps else "error"
+    gate_refused = False
     if commit_gate is not None:
         # The document id is shared by every upload of the path, so a run that
         # lost the target would write its failure onto the newer upload's
         # document. Ask the same gate every write asks and let it refuse: a
         # caller without one has no generation to check and writes as before.
-        commit_gate()
-    _record_ingestion_status(
-        collection,
-        doc_id,
-        status=DocumentProcessingStatus.FAILED,
-        message=str(exc),
-        parse_hash=parse_hash,
-        user_id=user_id,
-    )
+        # A refusal, or an error while asking, leaves the status unwritten
+        # instead of replacing this result with an exception of its own: the
+        # caller decides from the result whether to wait and what to roll back,
+        # and a run that lost the target is ended there by its own generation
+        # check.
+        try:
+            commit_gate()
+        except Exception as gate_error:
+            gate_refused = True
+            logger.warning(
+                "Not recording the failure of document %s: the commit gate "
+                "refused it: %s",
+                doc_id,
+                gate_error,
+            )
+    if not gate_refused:
+        _record_ingestion_status(
+            collection,
+            doc_id,
+            status=DocumentProcessingStatus.FAILED,
+            message=str(exc),
+            parse_hash=parse_hash,
+            user_id=user_id,
+        )
 
     # The wrapped error is reported by class, in one clean sentence: the
     # exception chain above spells out the file path and whatever the provider

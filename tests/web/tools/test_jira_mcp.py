@@ -7422,3 +7422,23 @@ def test_create_issue_returns_the_newest_of_two_similar_issues(monkeypatch):
 
     assert result["status"] == "possible_duplicate"
     assert result["existing_issue"]["key"] == "ENG-9"
+
+
+def test_create_issue_flags_the_same_words_in_another_order(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-4", "Login fails on Safari")),
+            MockResponse(json_data={"fields": {"description": "d"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="Safari: login fails", description="d"
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"
+    assert result["existing_issue"]["key"] == "ENG-4"

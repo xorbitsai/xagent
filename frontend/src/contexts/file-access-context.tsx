@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useMemo } from "react"
 
 import { apiRequest } from "@/lib/api-wrapper"
+import { readAuthSessionSnapshot } from "@/lib/auth-cache"
 import { getApiUrl } from "@/lib/utils"
 
 export type FileAccessRequest = (
@@ -64,6 +65,225 @@ const STREAM_TICKET_MINT_TIMEOUT_MS = 10_000
 // avoid on the server side.
 const FILES_API_PREFIX = "/api/files"
 
+const PUBLIC_FILES_PREFIX = `${FILES_API_PREFIX}/public/`
+const PUBLIC_FILE_ROUTE = new RegExp(`^${FILES_API_PREFIX}/public/(?:preview|download)/([^/?#]+)$`)
+const TICKET_SHAPE = /^[A-Za-z0-9._~-]{1,8192}$/
+// Re-mint this long before the server-side expiry so a URL handed to the
+// browser does not expire while its first request is still in flight.
+// Clamped to half the ticket's lifetime (see ticketEntry), so a deployment
+// with a short XAGENT_FILE_STREAM_TICKET_TTL_SECONDS still caches a ticket
+// for a while instead of treating every fresh one as already stale.
+const TICKET_REFRESH_MARGIN_MS = 30_000
+// Upper bound on reusing a signed-in stream ticket. Its lifetime is derived
+// from the JWT `exp` (no `iat`), so a client clock running behind the server
+// would otherwise keep reusing an already-expired ticket; this caps the damage.
+const STREAM_TICKET_MAX_REUSE_MS = 120_000
+
+const resolveAgainstPage = (url: string): URL =>
+  new URL(url, typeof window === "undefined" ? "http://localhost" : window.location.origin)
+
+/** Whether a URL targets this API's public file routes (the only place the
+ * guest token is ever sent). */
+const isPublicFileRoute = (url: string): boolean => {
+  try {
+    const resolved = resolveAgainstPage(url)
+    const apiOrigin = resolveAgainstPage(buildUrl("/")).origin
+    return resolved.origin === apiOrigin && resolved.pathname.startsWith(PUBLIC_FILES_PREFIX)
+  } catch {
+    return false
+  }
+}
+
+type TicketEntry = { ticket: string; refreshAt: number }
+
+const ticketEntry = (ticket: string, lifetimeMs: number): TicketEntry => {
+  const marginMs = Math.min(TICKET_REFRESH_MARGIN_MS, lifetimeMs / 2)
+  return { ticket, refreshAt: Date.now() + lifetimeMs - marginMs }
+}
+
+/**
+ * Per-fileId ticket cache with single-flight minting. Pending and settled
+ * mints are shared by fileId; a failed or timed-out mint is evicted so the
+ * next load retries instead of re-throwing a cached rejection. An entry
+ * whose refreshAt is already past is never reused.
+ */
+const createTicketCache = (
+  readTicket: (fileId: string, signal: AbortSignal) => Promise<TicketEntry>,
+) => {
+  const tickets = new Map<string, Promise<TicketEntry>>()
+  // When each settled mint stops being reused, keyed by its cache promise.
+  // Pending mints have no entry, so pruning never drops a per-file
+  // single-flight promise.
+  const settledRefreshAt = new WeakMap<Promise<TicketEntry>, number>()
+  // Without this, a file that is never requested again would keep its stale
+  // entry for the life of the cache, so it would grow with every file visited.
+  const pruneStaleTickets = () => {
+    const now = Date.now()
+    for (const [fileId, cached] of tickets) {
+      const refreshAt = settledRefreshAt.get(cached)
+      if (refreshAt !== undefined && refreshAt <= now) tickets.delete(fileId)
+    }
+  }
+
+  const fetchTicket = async (fileId: string): Promise<TicketEntry> => {
+    // A hung mint would otherwise stall every load for this file behind the
+    // cached pending promise. The deadline covers the whole mint -- headers,
+    // body and validation -- not just the request: aborting cancels a real
+    // fetch's body read too, and the race settles even when the body stream
+    // ignores the signal.
+    const controller = new AbortController()
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        reject(new Error("File ticket mint timed out"))
+        controller.abort()
+      }, STREAM_TICKET_MINT_TIMEOUT_MS)
+    })
+    try {
+      return await Promise.race([readTicket(fileId, controller.signal), deadline])
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  return async (fileId: string): Promise<string> => {
+    pruneStaleTickets()
+    const cached = tickets.get(fileId)
+    if (cached) {
+      const entry = await cached.catch(() => null)
+      if (entry && entry.refreshAt > Date.now()) return entry.ticket
+      const current = tickets.get(fileId)
+      if (current === cached) {
+        tickets.delete(fileId)
+      } else if (current) {
+        // A concurrent caller already replaced this stale entry with its own
+        // mint: share that one (without re-checking it) instead of minting
+        // a second ticket.
+        return (await current).ticket
+      }
+    }
+    const pending = fetchTicket(fileId)
+    tickets.set(fileId, pending)
+    try {
+      // A just-minted ticket is returned as is, never re-checked against
+      // refreshAt: that check is only for reuse, so no TTL can make this loop.
+      const entry = await pending
+      settledRefreshAt.set(pending, entry.refreshAt)
+      return entry.ticket
+    } catch (error) {
+      if (tickets.get(fileId) === pending) tickets.delete(fileId)
+      throw error
+    }
+  }
+}
+
+/** Add a file ticket to a URL on this API's public file routes, keeping the
+ * URL absolute or relative as given. Rejects for any other URL. */
+const authorizeWithTicket = async (
+  url: string,
+  mintTicket: (fileId: string) => Promise<string>,
+): Promise<string> => {
+  const resolved = resolveAgainstPage(url)
+  const match = isPublicFileRoute(url) ? PUBLIC_FILE_ROUTE.exec(resolved.pathname) : null
+  if (!match) throw new Error("Not a public file URL")
+  const ticket = await mintTicket(decodeURIComponent(match[1]))
+  resolved.searchParams.set("ticket", ticket)
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)
+    ? resolved.toString()
+    : `${resolved.pathname}${resolved.search}${resolved.hash}`
+}
+
+/** Seconds-precision lifetime from a JWT's `exp`. Unverified (the server
+ * verifies the ticket); only used to decide how long to reuse it. */
+const jwtLifetimeMs = (ticket: string): number | null => {
+  try {
+    const payload = ticket.split(".")[1]
+    if (!payload) return null
+    const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/"))
+    const exp = (JSON.parse(json) as { exp?: unknown }).exp
+    if (typeof exp !== "number" || !Number.isFinite(exp)) return null
+    const lifetimeMs = exp * 1000 - Date.now()
+    return lifetimeMs > 0 ? lifetimeMs : null
+  } catch {
+    return null
+  }
+}
+
+// Mint a signed-in stream ticket and return its validated `path`. Callers
+// take the ticket from this path only, so a deployment that wraps the mint
+// endpoint and re-signs the ticket keeps working.
+const fetchStreamTicketPath = async (fileId: string, signal?: AbortSignal): Promise<string> => {
+  const response = await apiRequest(
+    buildUrl(`${FILES_API_PREFIX}/stream-tickets/${encodeFileId(fileId)}`),
+    { signal },
+  )
+  if (!response.ok) {
+    throw new Error(`Failed to mint stream ticket: ${response.status}`)
+  }
+  // The mint endpoint's response shape is a server contract this client
+  // doesn't otherwise validate; a malformed/unexpected payload must
+  // surface as a caught rejection (so the caller falls back to the blob
+  // path) rather than silently becoming a broken `undefined`-based URL.
+  // Bound to this exact fileId, not just the generic preview prefix: a
+  // prefix-only check would pass a path with extra segments after it
+  // (e.g. a dot-segment escaping to a different route) as long as it
+  // still started with "/api/files/preview/" -- exploitability is ~nil
+  // today (this server is the sole minter, and the ticket's own file_id
+  // claim is re-checked at redemption regardless of what path string got
+  // us there), but there's no reason to accept a shape looser than what
+  // this server actually returns. Decoded and compared, not re-encoded
+  // and string-matched: the server encodes file_id with Python's
+  // urllib.parse.quote(safe=""), which escapes a different character set
+  // than encodeURIComponent does (e.g. "!*'()" round-trip unescaped
+  // through encodeURIComponent but ARE escaped by quote) -- re-encoding
+  // fileId here and comparing strings would reject a genuinely valid
+  // response for any fileId containing one of those characters.
+  // decodeURIComponent has no such mismatch: it decodes any valid
+  // percent-encoded UTF-8 sequence regardless of which safe-set the
+  // encoder chose, so it round-trips correctly against either encoder.
+  const previewPrefix = `${FILES_API_PREFIX}/preview/`
+  const data: unknown = await response.json()
+  const path =
+    data && typeof data === "object" ? (data as { path?: unknown }).path : undefined
+  if (typeof path !== "string" || !path.startsWith(previewPrefix)) {
+    throw new Error("Stream ticket response has an unexpected shape")
+  }
+  const encodedFileIdAndQuery = path.slice(previewPrefix.length)
+  const encodedFileId = encodedFileIdAndQuery.split("?")[0]
+  let decodedFileId: string
+  try {
+    decodedFileId = decodeURIComponent(encodedFileId)
+  } catch {
+    throw new Error("Stream ticket response has an unexpected shape")
+  }
+  if (decodedFileId !== fileId) {
+    throw new Error("Stream ticket response has an unexpected shape")
+  }
+  return path
+}
+
+const readStreamTicket = async (fileId: string, signal: AbortSignal): Promise<TicketEntry> => {
+  const path = await fetchStreamTicketPath(fileId, signal)
+  const ticket = new URL(path, "http://localhost").searchParams.get("ticket")
+  if (!ticket || !TICKET_SHAPE.test(ticket)) {
+    throw new Error("Stream ticket response has an unexpected shape")
+  }
+  // No lifetime in the response: without a readable JWT `exp` the ticket is
+  // used once and not reused.
+  return ticketEntry(ticket, Math.min(jwtLifetimeMs(ticket) ?? 0, STREAM_TICKET_MAX_REUSE_MS))
+}
+
+// Tickets belong to the signed-in session that minted them: a different login
+// in the same page gets a fresh cache, and the previous one is dropped.
+let streamTicketCache: { sessionId: string | null; mint: (fileId: string) => Promise<string> } | null = null
+const mintStreamTicket = (fileId: string): Promise<string> => {
+  const sessionId = readAuthSessionSnapshot().sessionId
+  if (!streamTicketCache || streamTicketCache.sessionId !== sessionId) {
+    streamTicketCache = { sessionId, mint: createTicketCache(readStreamTicket) }
+  }
+  return streamTicketCache.mint(fileId)
+}
+
 // Exported so tests unrelated to streaming-ticket mechanics can spread this
 // and override just `getStreamingUrl` (e.g. to undefined), rather than
 // depending on an incidental mock-shape quirk (a mocked response missing
@@ -97,64 +317,20 @@ export const defaultFileAccessPolicy: FileAccessPolicy = {
   requiresBlobFetch: true,
   getStreamingUrl: async (fileId) => {
     // A hung mint request would otherwise leave a media element stuck
-    // loading indefinitely, with nothing to time it out -- the caller's own
-    // unmount handling (isCancelled checks in useResolvedMediaUrl) ignores
-    // a late response but doesn't abort the underlying request.
+    // loading indefinitely; the caller's own unmount handling ignores a late
+    // response but doesn't abort the underlying request.
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), STREAM_TICKET_MINT_TIMEOUT_MS)
-    let response: Response
     try {
-      response = await apiRequest(
-        buildUrl(`${FILES_API_PREFIX}/stream-tickets/${encodeFileId(fileId)}`),
-        { signal: controller.signal },
-      )
+      return buildUrl(await fetchStreamTicketPath(fileId, controller.signal))
     } finally {
       clearTimeout(timeout)
     }
-    if (!response.ok) {
-      throw new Error(`Failed to mint stream ticket: ${response.status}`)
-    }
-    // The mint endpoint's response shape is a server contract this client
-    // doesn't otherwise validate; a malformed/unexpected payload must
-    // surface as a caught rejection (so the caller falls back to the blob
-    // path) rather than silently becoming a broken `undefined`-based URL.
-    // Bound to this exact fileId, not just the generic preview prefix: a
-    // prefix-only check would pass a path with extra segments after it
-    // (e.g. a dot-segment escaping to a different route) as long as it
-    // still started with "/api/files/preview/" -- exploitability is ~nil
-    // today (this server is the sole minter, and the ticket's own file_id
-    // claim is re-checked at redemption regardless of what path string got
-    // us there), but there's no reason to accept a shape looser than what
-    // this server actually returns. Decoded and compared, not re-encoded
-    // and string-matched: the server encodes file_id with Python's
-    // urllib.parse.quote(safe=""), which escapes a different character set
-    // than encodeURIComponent does (e.g. "!*'()" round-trip unescaped
-    // through encodeURIComponent but ARE escaped by quote) -- re-encoding
-    // fileId here and comparing strings would reject a genuinely valid
-    // response for any fileId containing one of those characters.
-    // decodeURIComponent has no such mismatch: it decodes any valid
-    // percent-encoded UTF-8 sequence regardless of which safe-set the
-    // encoder chose, so it round-trips correctly against either encoder.
-    const previewPrefix = `${FILES_API_PREFIX}/preview/`
-    const data: unknown = await response.json()
-    const path =
-      data && typeof data === "object" ? (data as { path?: unknown }).path : undefined
-    if (typeof path !== "string" || !path.startsWith(previewPrefix)) {
-      throw new Error("Stream ticket response has an unexpected shape")
-    }
-    const encodedFileIdAndQuery = path.slice(previewPrefix.length)
-    const encodedFileId = encodedFileIdAndQuery.split("?")[0]
-    let decodedFileId: string
-    try {
-      decodedFileId = decodeURIComponent(encodedFileId)
-    } catch {
-      throw new Error("Stream ticket response has an unexpected shape")
-    }
-    if (decodedFileId !== fileId) {
-      throw new Error("Stream ticket response has an unexpected shape")
-    }
-    return buildUrl(path)
   },
+  // The public routes need a credential a browser-loaded URL cannot carry as
+  // a header; add a file-bound ticket at click/load time. Never persist the
+  // result in an href.
+  authorizeBrowserUrl: (url) => authorizeWithTicket(url, mintStreamTicket),
 }
 
 const FileAccessContext = createContext<FileAccessPolicy>(defaultFileAccessPolicy)
@@ -175,31 +351,6 @@ export function FileAccessProvider({
 
 export function useFileAccess(): FileAccessPolicy {
   return useContext(FileAccessContext)
-}
-
-const PUBLIC_FILES_PREFIX = `${FILES_API_PREFIX}/public/`
-const PUBLIC_FILE_ROUTE = new RegExp(`^${FILES_API_PREFIX}/public/(?:preview|download)/([^/?#]+)$`)
-const TICKET_SHAPE = /^[A-Za-z0-9._~-]{1,8192}$/
-// Re-mint this long before the server-side expiry so a URL handed to the
-// browser does not expire while its first request is still in flight.
-// Clamped to half the ticket's lifetime (see mintTicket), so a deployment
-// with a short XAGENT_FILE_STREAM_TICKET_TTL_SECONDS still caches a ticket
-// for a while instead of treating every fresh one as already stale.
-const TICKET_REFRESH_MARGIN_MS = 30_000
-
-const resolveAgainstPage = (url: string): URL =>
-  new URL(url, typeof window === "undefined" ? "http://localhost" : window.location.origin)
-
-/** Whether a URL targets this API's public file routes (the only place the
- * guest token is ever sent). */
-const isPublicFileRoute = (url: string): boolean => {
-  try {
-    const resolved = resolveAgainstPage(url)
-    const apiOrigin = resolveAgainstPage(buildUrl("/")).origin
-    return resolved.origin === apiOrigin && resolved.pathname.startsWith(PUBLIC_FILES_PREFIX)
-  } catch {
-    return false
-  }
 }
 
 /**
@@ -229,26 +380,6 @@ export function createPublicFileAccessPolicy(accessToken: string): FileAccessPol
     return fetch(url, { ...options, headers, credentials: "same-origin" })
   }
 
-  type TicketEntry = { ticket: string; refreshAt: number }
-  // One cache per policy instance (so per guest token): pending and settled
-  // mints by fileId. A failed or timed-out mint is evicted, so the next load
-  // retries instead of re-throwing a cached rejection.
-  const tickets = new Map<string, Promise<TicketEntry>>()
-  // When each settled mint stops being reused, keyed by its cache promise.
-  // Pending mints have no entry, so pruning never drops a per-file
-  // single-flight promise.
-  const settledRefreshAt = new WeakMap<Promise<TicketEntry>, number>()
-  // Without this, a file that is never requested again would keep its stale
-  // entry for the life of the policy, so the cache would grow with every
-  // file visited.
-  const pruneStaleTickets = () => {
-    const now = Date.now()
-    for (const [fileId, cached] of tickets) {
-      const refreshAt = settledRefreshAt.get(cached)
-      if (refreshAt !== undefined && refreshAt <= now) tickets.delete(fileId)
-    }
-  }
-
   const readTicket = async (fileId: string, signal: AbortSignal): Promise<TicketEntry> => {
     const response = await request(
       buildUrl(`${FILES_API_PREFIX}/public/tickets/${encodeFileId(fileId)}`),
@@ -265,72 +396,12 @@ export function createPublicFileAccessPolicy(accessToken: string): FileAccessPol
       || typeof expiresIn !== "number" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
       throw new Error("File ticket response has an unexpected shape")
     }
-    const lifetimeMs = expiresIn * 1000
-    const marginMs = Math.min(TICKET_REFRESH_MARGIN_MS, lifetimeMs / 2)
-    return { ticket, refreshAt: Date.now() + lifetimeMs - marginMs }
+    return ticketEntry(ticket, expiresIn * 1000)
   }
+  // One cache per policy instance (so per guest token).
+  const mintTicket = createTicketCache(readTicket)
 
-  const fetchTicket = async (fileId: string): Promise<TicketEntry> => {
-    // A hung mint would otherwise stall every media/HTML-preview load for
-    // this file behind the cached pending promise. The deadline covers the
-    // whole mint -- headers, body and validation -- not just the request:
-    // aborting cancels a real fetch's body read too, and the race settles
-    // even when the body stream ignores the signal.
-    const controller = new AbortController()
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => {
-        reject(new Error("File ticket mint timed out"))
-        controller.abort()
-      }, STREAM_TICKET_MINT_TIMEOUT_MS)
-    })
-    try {
-      return await Promise.race([readTicket(fileId, controller.signal), deadline])
-    } finally {
-      clearTimeout(timeout)
-    }
-  }
-
-  const mintTicket = async (fileId: string): Promise<string> => {
-    pruneStaleTickets()
-    const cached = tickets.get(fileId)
-    if (cached) {
-      const entry = await cached.catch(() => null)
-      if (entry && entry.refreshAt > Date.now()) return entry.ticket
-      const current = tickets.get(fileId)
-      if (current === cached) {
-        tickets.delete(fileId)
-      } else if (current) {
-        // A concurrent caller already replaced this stale entry with its own
-        // mint: share that one (without re-checking it) instead of minting
-        // a second ticket.
-        return (await current).ticket
-      }
-    }
-    const pending = fetchTicket(fileId)
-    tickets.set(fileId, pending)
-    try {
-      // A just-minted ticket is returned as is, never re-checked against
-      // refreshAt: that check is only for reuse, so no TTL can make this loop.
-      const entry = await pending
-      settledRefreshAt.set(pending, entry.refreshAt)
-      return entry.ticket
-    } catch (error) {
-      if (tickets.get(fileId) === pending) tickets.delete(fileId)
-      throw error
-    }
-  }
-
-  const authorizeBrowserUrl = async (url: string): Promise<string> => {
-    const resolved = resolveAgainstPage(url)
-    const match = isPublicFileRoute(url) ? PUBLIC_FILE_ROUTE.exec(resolved.pathname) : null
-    if (!match) throw new Error("Not a public file URL")
-    const ticket = await mintTicket(decodeURIComponent(match[1]))
-    resolved.searchParams.set("ticket", ticket)
-    return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)
-      ? resolved.toString()
-      : `${resolved.pathname}${resolved.search}${resolved.hash}`
-  }
+  const authorizeBrowserUrl = (url: string) => authorizeWithTicket(url, mintTicket)
 
   return {
     previewUrl: inlinePreviewUrl,

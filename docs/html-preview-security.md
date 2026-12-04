@@ -66,7 +66,20 @@ minted over the guest's Authorization header (`POST
 the preview is prepared; assets the document requests only after that (lazy
 images, in-document media, in-preview navigations) fail until the preview is
 reopened. Re-signing on a timer would re-deliver the document and reset its
-scroll, form and playback state each period, so it is intentionally not done. File API asset URLs are made absolute before
+scroll, form and playback state each period, so it is intentionally not done.
+
+For signed-in users, the default access policy signs the same way, with a
+signed-in file stream ticket (`GET /api/files/stream-tickets/{file_id}`)
+minted with the user's login Bearer; the ticket is reused for at most two
+minutes per file and per login session. Known limitation: every managed-file
+reference in the HTML (`file:<id>`, `/api/files/public/preview/<id>`), not only
+the document's own `relative_path` assets, is signed as the viewer, and the
+mint endpoint does not check ownership. The `srcdoc` runs scripts and can make
+external requests, so an HTML author can obtain viewer-scoped tickets for any
+file ID the viewer can access (for example an administrator) and send them out. A follow-up change will limit signing to files in the same task
+as the HTML.
+
+File API asset URLs are made absolute before
 delivery so an empty API URL still targets the app origin, not the runner host.
 
 Docker frontend builds accept the same named build argument. Official

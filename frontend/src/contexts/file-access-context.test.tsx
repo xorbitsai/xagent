@@ -6,8 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 
+const authState = vi.hoisted(() => ({ sessionId: "session-a" as string | null }))
+
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
+}))
+
+vi.mock("@/lib/auth-cache", async (importActual) => ({
+  ...(await importActual<typeof import("@/lib/auth-cache")>()),
+  readAuthSessionSnapshot: () => ({ sessionId: authState.sessionId }),
 }))
 
 import {
@@ -522,5 +529,114 @@ describe("FileAccessProvider", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  describe("default policy browser URL signing", () => {
+    const jwt = (exp: number) => {
+      const b64 = (value: object) => btoa(JSON.stringify(value)).replace(/=+$/, "")
+      return `${b64({ alg: "HS256" })}.${b64({ exp })}.sig`
+    }
+    const mintResponse = (fileId: string, ticket: string) => ({
+      ok: true,
+      json: async () => ({ path: `/api/files/preview/${fileId}?ticket=${ticket}` }),
+    })
+    const authorize = defaultFileAccessPolicy.authorizeBrowserUrl!
+
+    it("signs public preview and download URLs with the ticket from the response path", async () => {
+      apiRequestMock.mockResolvedValue(mintResponse("sign-a", "plain-ticket"))
+      const preview = defaultFileAccessPolicy.inlinePreviewUrl("sign-a")
+      await expect(authorize(preview)).resolves.toBe(`${preview}?ticket=plain-ticket`)
+      const asset = defaultFileAccessPolicy.relativePreviewUrl("sign-a", "a/b.png")
+      const signed = new URL(await authorize(asset), "http://localhost")
+      expect(signed.searchParams.get("relative_path")).toBe("a/b.png")
+      expect(signed.searchParams.get("ticket")).toBe("plain-ticket")
+      const download = defaultFileAccessPolicy.inlineDownloadUrl("sign-a")
+      await expect(authorize(download)).resolves.toBe(`${download}?ticket=plain-ticket`)
+      expect(apiRequestMock).toHaveBeenCalledWith(
+        "/api/files/stream-tickets/sign-a",
+        expect.anything(),
+      )
+    })
+
+    it("rejects URLs that are not this API's public file routes", async () => {
+      for (const url of [
+        "https://evil.example/api/files/public/preview/x",
+        "/api/files/preview/x",
+        "/api/files/public/other/x",
+        "/api/files/public/preview/x/y",
+      ]) {
+        await expect(authorize(url)).rejects.toThrow()
+      }
+      expect(apiRequestMock).not.toHaveBeenCalled()
+    })
+
+    it("rejects when minting fails or returns a ticket-less or foreign-file path", async () => {
+      apiRequestMock.mockResolvedValueOnce({ ok: false, status: 403 })
+      await expect(authorize("/api/files/public/preview/fail-a")).rejects.toThrow()
+      apiRequestMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ path: "/api/files/preview/fail-b" }),
+      })
+      await expect(authorize("/api/files/public/preview/fail-b")).rejects.toThrow()
+      apiRequestMock.mockResolvedValueOnce(mintResponse("other", "t"))
+      await expect(authorize("/api/files/public/preview/fail-c")).rejects.toThrow()
+    })
+
+    it("shares one in-flight mint per file and reuses a ticket until shortly before its exp", async () => {
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date("2030-01-01T00:00:00Z"))
+        const nowSec = Date.now() / 1000
+        apiRequestMock.mockResolvedValue(mintResponse("cache-a", jwt(nowSec + 600)))
+        const url = "/api/files/public/preview/cache-a"
+        const [one, two] = await Promise.all([authorize(url), authorize(url)])
+        expect(one).toBe(two)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(1)
+        vi.setSystemTime(Date.now() + 575_000)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("caps reuse of a ticket at two minutes however far its exp is", async () => {
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date("2030-01-01T00:00:00Z"))
+        apiRequestMock.mockResolvedValue(mintResponse("cap-a", jwt(Date.now() / 1000 + 3600)))
+        const url = "/api/files/public/preview/cap-a"
+        await authorize(url)
+        vi.setSystemTime(Date.now() + 80_000)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(1)
+        vi.setSystemTime(Date.now() + 20_000)
+        await authorize(url)
+        expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("mints again after the signed-in session changes", async () => {
+      apiRequestMock.mockResolvedValue(mintResponse("swap-a", jwt(Date.now() / 1000 + 600)))
+      const url = "/api/files/public/preview/swap-a"
+      authState.sessionId = "session-a"
+      await authorize(url)
+      await authorize(url)
+      expect(apiRequestMock).toHaveBeenCalledTimes(1)
+      authState.sessionId = "session-b"
+      await authorize(url)
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      authState.sessionId = "session-a"
+    })
+
+    it("does not reuse a ticket whose lifetime cannot be read", async () => {
+      apiRequestMock.mockResolvedValue(mintResponse("cache-b", "opaque"))
+      await authorize("/api/files/public/preview/cache-b")
+      await authorize("/api/files/public/preview/cache-b")
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+    })
   })
 })

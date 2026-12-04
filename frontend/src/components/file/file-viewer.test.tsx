@@ -1,12 +1,20 @@
 /// <reference types="@testing-library/jest-dom/vitest" />
 import React from "react"
 import { renderToString } from "react-dom/server"
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, render as rtlRender, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { createPublicFileAccessPolicy, FileAccessProvider } from "@/contexts/file-access-context"
+import {
+  createPublicFileAccessPolicy,
+  defaultFileAccessPolicy,
+  FileAccessProvider,
+  type FileAccessPolicy,
+} from "@/contexts/file-access-context"
 
 const apiConfig = vi.hoisted(() => ({ origin: "http://api.local" }))
+const apiRequestMock = vi.hoisted(() => vi.fn())
+
+vi.mock("@/lib/api-wrapper", () => ({ apiRequest: apiRequestMock }))
 
 vi.mock("@/lib/utils", async () => {
   const actual = await vi.importActual<typeof import("@/lib/utils")>("@/lib/utils")
@@ -23,6 +31,14 @@ vi.mock("@/contexts/i18n-context", () => ({
 }))
 
 import { FileViewer } from "./file-viewer"
+
+// Most tests here assert URL rewriting synchronously; the default policy's
+// browser-URL signing is covered separately.
+const unsignedPolicy: FileAccessPolicy = { ...defaultFileAccessPolicy, authorizeBrowserUrl: undefined }
+const render = (ui: React.ReactElement) =>
+  rtlRender(ui, {
+    wrapper: ({ children }) => <FileAccessProvider policy={unsignedPolicy}>{children}</FileAccessProvider>,
+  })
 
 describe("FileViewer HTML preview", () => {
   beforeEach(() => {
@@ -54,6 +70,33 @@ describe("FileViewer HTML preview", () => {
     rerender(<FileViewer fileName="next.html" fileId="next-id" content=""
       isLoading={false} error={null} viewMode="preview" />)
     expect(screen.queryByTitle("next.html")).toBeNull()
+  })
+
+  it("signs managed-file assets with a signed-in stream ticket under the default policy", async () => {
+    apiConfig.origin = ""
+    vi.stubEnv("NEXT_PUBLIC_XAGENT_HTML_PREVIEW_ORIGIN", "https://preview.example.test")
+    const mint = vi.fn(async (url: string) => ({
+      ok: true,
+      json: async () => ({ path: `/api/files/preview/${url.split("/").pop()}?ticket=st-${url.split("/").pop()}` }),
+    }))
+    apiRequestMock.mockImplementation(mint)
+    rtlRender(<FileAccessProvider policy={defaultFileAccessPolicy}>
+      <FileViewer fileName="signed.html" fileId="html-id"
+        content={'<img src="file:image-id"><link href="./style.css">'}
+        isLoading={false} error={null} viewMode="preview" />
+    </FileAccessProvider>)
+    let html = ""
+    await waitFor(() => {
+      const frame = screen.getByTitle("signed.html") as HTMLIFrameElement
+      const post = vi.spyOn(frame.contentWindow!, "postMessage")
+      act(() => window.dispatchEvent(new MessageEvent("message", {
+        source: frame.contentWindow, origin: "null", data: { type: "xagent-html-preview-ready", version: 1 },
+      })))
+      expect(post).toHaveBeenCalled()
+      html = post.mock.calls[0][0].html as string
+    })
+    expect(html).toContain(`/api/files/public/preview/image-id?ticket=st-image-id`)
+    expect(html).toContain(`/api/files/public/preview/html-id?relative_path=.%2Fstyle.css&amp;ticket=st-html-id`)
   })
 
   it("signs public managed-file assets with a file ticket, never the guest token", async () => {

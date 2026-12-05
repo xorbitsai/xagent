@@ -519,7 +519,7 @@ def get_agent_pattern_for_execution_mode(execution_mode: str | None) -> str:
     """Map UI execution mode to agent pattern name.
 
     Supported modes:
-        flash: strict single call
+        flash: short ReAct run that answers directly or after a successful tool round
         balanced: ReAct
         think: DAG plan-execute
         auto: LLM-selected final answer / ReAct / DAG

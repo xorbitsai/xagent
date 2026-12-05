@@ -239,3 +239,86 @@ class TestProgressManager:
 
         assert task.end_time is not None
         assert task.end_time > task.start_time
+
+    def test_create_task_does_not_reuse_running_task_of_another_user(self):
+        """A colliding task_id owned by another user allocates a separate task."""
+        manager = ProgressManager()
+        manager._active_tasks.clear()
+
+        first_id = manager.create_task(
+            "search", task_id="search_shared_0001", user_id=1, metadata={"q": "a"}
+        )
+        manager.update_task_progress(
+            first_id,
+            status=DocumentProcessingStatus.RUNNING,
+            current_step="embed_query",
+            overall_progress=0.4,
+        )
+
+        second_id = manager.create_task(
+            "search", task_id="search_shared_0001", user_id=2, metadata={"q": "b"}
+        )
+
+        assert first_id == "search_shared_0001"
+        assert second_id != first_id
+        assert second_id.startswith("search_shared_0001_")
+
+        first_task = manager.get_task_progress(first_id)
+        second_task = manager.get_task_progress(second_id)
+        assert first_task is not None
+        assert second_task is not None
+        assert first_task.user_id == 1
+        assert first_task.status == DocumentProcessingStatus.RUNNING
+        assert first_task.current_step == "embed_query"
+        assert first_task.metadata == {"q": "a"}
+        assert second_task.user_id == 2
+        assert second_task.status == DocumentProcessingStatus.PENDING
+        assert second_task.metadata == {"q": "b"}
+
+    def test_create_task_does_not_reuse_ownerless_running_task_for_owned_caller(self):
+        """An ownerless running task must not be reused by an authenticated caller."""
+        manager = ProgressManager()
+        manager._active_tasks.clear()
+
+        first_id = manager.create_task(
+            "search", task_id="search_anon_0001", user_id=None
+        )
+        manager.update_task_progress(first_id, status=DocumentProcessingStatus.RUNNING)
+
+        second_id = manager.create_task("search", task_id="search_anon_0001", user_id=7)
+
+        assert second_id != first_id
+        first_task = manager.get_task_progress(first_id)
+        second_task = manager.get_task_progress(second_id)
+        assert first_task is not None
+        assert second_task is not None
+        assert first_task.user_id is None
+        assert second_task.user_id == 7
+
+    def test_create_task_reuses_running_task_for_same_owner(self):
+        """Calling create_task with an active id owned by the same user reuses it."""
+        manager = ProgressManager()
+        manager._active_tasks.clear()
+
+        first_id = manager.create_task("search", task_id="search_same_0001", user_id=3)
+        manager.update_task_progress(first_id, status=DocumentProcessingStatus.RUNNING)
+
+        second_id = manager.create_task("search", task_id="search_same_0001", user_id=3)
+
+        assert second_id == first_id
+
+    def test_create_task_resets_terminal_task_for_different_owner(self):
+        """Once a task reaches a terminal state, another user may reuse the id."""
+        manager = ProgressManager()
+        manager._active_tasks.clear()
+
+        first_id = manager.create_task("search", task_id="search_done_0001", user_id=1)
+        manager.complete_task(first_id, success=True)
+
+        second_id = manager.create_task("search", task_id="search_done_0001", user_id=2)
+
+        assert second_id == first_id
+        task = manager.get_task_progress(second_id)
+        assert task is not None
+        assert task.user_id == 2
+        assert task.status == DocumentProcessingStatus.PENDING

@@ -24,7 +24,12 @@ from .agent_team_scope import (
     validate_team_agent_connectors,
     validate_team_agent_knowledge_bases,
 )
-from .agent_versions import ConfigActor, OwnedBy, apply_agent_change
+from .agent_versions import (
+    ConfigActor,
+    OwnedBy,
+    apply_agent_change,
+    record_agent_created,
+)
 
 # Single source of truth for the widget embed credential; re-exported here so
 # existing ``from ..services.agent_store import new_widget_key`` callers keep
@@ -365,7 +370,14 @@ class AgentStore:
         visibility: str | None = None,
         template_id: str | None = None,
         before_commit: Callable[[Agent], None] | None = None,
+        actor: ConfigActor | None = None,
     ) -> Agent:
+        """``add_agent`` (which records version 1), ``before_commit``, commit.
+
+        ``before_commit`` runs after version 1 is written, so it must not
+        change any of the eight versioned fields; version 1 would no longer
+        match the committed row.
+        """
         agent = self.add_agent(
             user_id=user_id,
             name=name,
@@ -388,6 +400,7 @@ class AgentStore:
             share_updated_at=share_updated_at,
             visibility=visibility,
             template_id=template_id,
+            actor=actor,
         )
         if before_commit is not None:
             before_commit(agent)
@@ -423,7 +436,14 @@ class AgentStore:
         share_updated_at: datetime | None = None,
         visibility: str | None = None,
         template_id: str | None = None,
+        actor: ConfigActor | None = None,
     ) -> Agent:
+        """Insert a new agent and record its version 1; flush, no commit.
+
+        The version is attributed to ``actor`` (``unspecified`` when
+        omitted). The agent row and its first version are in the caller's
+        transaction: on any exception the caller rolls back, never commits.
+        """
         if status == AgentStatus.PUBLISHED and published_at is None:
             published_at = datetime.now(timezone.utc)
         # Widget-enabled agents always carry an embed credential; agents
@@ -465,6 +485,11 @@ class AgentStore:
         )
         self.db.add(agent)
         self.db.flush()
+        record_agent_created(
+            self.db,
+            agent,
+            actor=actor if actor is not None else ConfigActor.unspecified(),
+        )
         return agent
 
     def update_agent_fields(

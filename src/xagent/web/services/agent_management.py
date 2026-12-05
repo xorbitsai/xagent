@@ -835,6 +835,7 @@ class AgentManagementService:
         prompt_context_fields: list[dict[str, Any]] | None = None,
         generate_runtime_key: bool = True,
         template_id: str | None = None,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Sole external create entry point: validate KBs (async) then
         run the transactional create. Every public create path
@@ -861,6 +862,7 @@ class AgentManagementService:
             prompt_context_fields=prompt_context_fields,
             generate_runtime_key=generate_runtime_key,
             template_id=template_id,
+            actor=actor,
         )
 
     def create_agent_with_optional_key(
@@ -881,6 +883,7 @@ class AgentManagementService:
         runtime_key_candidate: ApiKeyCandidate | None = None,
         template_id: str | None = None,
         origin: str = AgentOrigin.USER.value,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Create an agent and (optionally) its first runtime key in a
         single transaction. Internal transaction executor: assumes
@@ -891,7 +894,8 @@ class AgentManagementService:
         Committing the agent and its first key separately would leave a
         persisted agent behind if the key step fails, so a client retry
         would hit duplicate-name even though the create appeared to
-        fail. This method stages both writes (flush, no commit) and
+        fail. This method stages both writes (flush, no commit; the agent
+        insert also stages its version 1, attributed to ``actor``) and
         commits once at the boundary, rolling back atomically on any
         failure.
 
@@ -913,11 +917,14 @@ class AgentManagementService:
         (scoped to ``origin=template_quick_access``), similarly turns an
         insert into ``TemplateQuickAccessRaceError`` below -- see
         ``AgentManagementService._resolve_agent_from_template_sync``. The
-        only remaining IntegrityError source is the runtime key's
-        ``key_prefix`` unique constraint (the ``uq_agent_api_keys_agent_active``
-        partial index that used to also live here was dropped for multi-key
-        support -- an agent may hold more than one active key now), handled
-        separately inside ``complete_runtime_key_delivery``.
+        insert of the agent's version 1 can raise IntegrityError on the
+        ``agent_versions`` (agent_id, version_no) unique constraint; it
+        matches neither translation and propagates. The other source is the
+        runtime key's ``key_prefix`` unique constraint (the
+        ``uq_agent_api_keys_agent_active`` partial index that used to also
+        live here was dropped for multi-key support -- an agent may hold more
+        than one active key now), handled separately inside
+        ``complete_runtime_key_delivery``.
 
         Delivery contract: once a runtime-key receipt exists, an ambiguous
         commit result or post-commit response failure is wrapped in
@@ -945,6 +952,7 @@ class AgentManagementService:
                 prompt_context_fields=prompt_context_fields or [],
                 template_id=template_id,
                 origin=origin,
+                actor=actor,
             )
         except IntegrityError as exc:
             self.db.rollback()
@@ -1025,6 +1033,7 @@ class AgentManagementService:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         generate_runtime_key: bool = True,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Resolve a template (async I/O) then create the agent through
         :meth:`create_agent`, so KB validation and the single commit
@@ -1053,6 +1062,7 @@ class AgentManagementService:
             user_id=user_id,
             is_admin=is_admin,
             generate_runtime_key=generate_runtime_key,
+            actor=actor,
             name=final_name,
             description=final_description,
             template_id=template_id,
@@ -2311,6 +2321,7 @@ class AgentManagementRuntime:
         user_id: int,
         is_admin: bool,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> AgentCreateSnapshot:
         await _validate_agent_knowledge_bases(
             knowledge_bases=spec.knowledge_bases,
@@ -2322,6 +2333,7 @@ class AgentManagementRuntime:
             lambda: self._create_agent_with_retry_sync(
                 user_id=user_id,
                 spec=spec,
+                actor=actor,
             )
         )
         assert result is not None
@@ -2332,6 +2344,7 @@ class AgentManagementRuntime:
         *,
         user_id: int,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> _RuntimeKeyDeliveryOutcome[AgentCreateSnapshot]:
         attempts = PREFIX_COLLISION_RETRIES if spec.generate_runtime_key else 1
         for attempt in range(attempts):
@@ -2364,6 +2377,7 @@ class AgentManagementRuntime:
                     generate_runtime_key=spec.generate_runtime_key,
                     runtime_key_candidate=candidate,
                     template_id=spec.template_id,
+                    actor=actor,
                 )
                 agent_snapshot = _agent_response_snapshot(
                     service.store.agent_to_response_dict(agent)
@@ -2477,6 +2491,7 @@ class AgentManagementRuntime:
         tool_categories: list[str] | None,
         suggested_prompts: list[str] | None,
         generate_runtime_key: bool,
+        actor: ConfigActor | None = None,
     ) -> AgentCreateSnapshot:
         spec = await self._spec_from_template(
             template_id=template_id,
@@ -2495,6 +2510,7 @@ class AgentManagementRuntime:
             user_id=user_id,
             is_admin=is_admin,
             spec=spec,
+            actor=actor,
         )
 
     async def resolve_agent_from_template(
@@ -2504,6 +2520,7 @@ class AgentManagementRuntime:
         is_admin: bool,
         template_id: str,
         name: str | None = None,
+        actor: ConfigActor | None = None,
     ) -> tuple[AgentResponseSnapshot, bool]:
         """Atomic server-side get-or-create keyed on (user_id, template_id,
         origin=template_quick_access).
@@ -2562,6 +2579,7 @@ class AgentManagementRuntime:
                 user_id=user_id,
                 template_id=template_id,
                 spec=spec,
+                actor=actor,
             )
         )
 
@@ -2571,6 +2589,7 @@ class AgentManagementRuntime:
         user_id: int,
         template_id: str,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> tuple[AgentResponseSnapshot, bool]:
         SessionLocal = get_session_local()
         with SessionLocal() as db:
@@ -2641,6 +2660,7 @@ class AgentManagementRuntime:
                         generate_runtime_key=False,
                         template_id=template_id,
                         origin=AgentOrigin.TEMPLATE_QUICK_ACCESS.value,
+                        actor=actor,
                     )
                 except (DuplicateAgentNameError, TemplateQuickAccessRaceError) as exc:
                     # A concurrent request inserted between our select and our

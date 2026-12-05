@@ -1,15 +1,18 @@
 """Changes to an agent's versioned fields, recorded as version rows.
 
 Eight columns of an ``agents`` row are versioned (``VERSIONED_FIELDS``).
-Changes made through :func:`apply_agent_change` are recorded: it updates the
-row and records the new state as an ``agent_versions`` row in the caller's
-transaction. Creating an agent does not record a version yet; its first row is
-written the first time this function is called for it.
+:func:`record_agent_created` records version 1 of a new agent in the
+transaction that inserts it (``AgentStore.add_agent`` calls it). Changes made
+through :func:`apply_agent_change` are recorded: it updates the row and
+records the new state as an ``agent_versions`` row in the caller's
+transaction. An agent written without either function (it predates
+versioning, or was inserted directly) gets its first row the first time
+:func:`apply_agent_change` is called for it.
 :func:`rewrite_agent_references` rewrites a renamed connector or knowledge
 base in the agent row and in every version row the same way, without
 recording a new version.
 
-Neither function commits or rolls back the caller's transaction.
+None of these functions commits or rolls back the caller's transaction.
 ``AgentStore.update_agent_fields`` is the committing wrapper used by the
 product's save paths.
 
@@ -118,8 +121,10 @@ def model_slot_is_unset(value: Any) -> bool:
 ACTOR_KINDS: frozenset[str] = frozenset(
     {"user", "api_key", "workspace_key", "system", "unspecified"}
 )
-# A change records a ``save`` version; ``initial`` and ``untracked`` are
-# written only by the baseline check.
+# Creating an agent records a ``create`` version and a change a ``save``
+# version; ``initial`` and ``untracked`` are written only by the baseline
+# check.
+_CREATE_VERSION_KIND = "create"
 _CHANGE_VERSION_KIND = "save"
 # Version rows rewritten per PostgreSQL statement by ``rewrite_agent_references``.
 _VERSION_WRITE_CHUNK = 1000
@@ -351,6 +356,43 @@ def _insert_version(
             content=content,
         )
     )
+
+
+def record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> None:
+    """Record version 1 (kind ``create``) of a newly inserted agent.
+
+    ``agent`` must already be flushed in ``db`` (it has an id); otherwise
+    ``ValueError``. Unflushed changes to its versioned fields raise
+    :class:`PendingVersionedChange`. The version's content is the eight
+    versioned fields as stored in the row, read back from the database.
+
+    Never commits or rolls back: the version belongs to the transaction that
+    inserts the agent. Any exception propagates, and the caller must roll
+    back rather than commit an agent without its first version.
+    """
+    state: InstanceState[Any] = sa_inspect(agent)
+    if not state.persistent or state.session is not db or agent.id is None:
+        raise ValueError("record_agent_created needs an agent flushed in this session")
+    agent_id = int(agent.id)
+    _refuse_pending(db, agent_id)
+    with db.no_autoflush:
+        row = (
+            db.execute(
+                select(*(_AGENTS.c[field] for field in VERSIONED_FIELDS)).where(
+                    _AGENTS.c.id == agent_id
+                )
+            )
+            .mappings()
+            .one()
+        )
+        _insert_version(
+            db,
+            agent_id=agent_id,
+            version_no=1,
+            kind=_CREATE_VERSION_KIND,
+            actor=actor,
+            content=dict(row),
+        )
 
 
 def apply_agent_change(

@@ -30,7 +30,6 @@ from ..web.models.skill import UserSkill
 from ..web.models.user import User
 from ..web.services.agent_store import AgentStore
 from ..web.services.agent_versions import ConfigActor
-from ..web.services.model_service import with_default_general_model
 from .bundle import ArchivedItem, MigrationBundle
 
 logger = logging.getLogger(__name__)
@@ -159,22 +158,22 @@ class MigrationLoader:
             return existing
 
         name = self._unique_agent_name(bundle.agent_name)
-        agent = Agent(
+        # add_agent fills the owner's default general model and records
+        # version 1 in this transaction.
+        agent = AgentStore(self.db).add_agent(
             user_id=self.user_id,
             name=name,
             # Doubles as the marker _find_migrated_agent keys re-run reuse on.
             description=f"Imported from {bundle.source}.",
             instructions=instructions,
             execution_mode="balanced",
-            # This path builds its Agent outside AgentStore.add_agent, so it
-            # has to reach for the shared fallback itself.
-            models=with_default_general_model(self.db, {}, user_id=self.user_id),
+            models={},
             knowledge_bases=[],
             skills=[],
             tool_categories=[],
             suggested_prompts=[],
+            actor=ConfigActor.user(self.user_id, entry_point="import"),
         )
-        self.db.add(agent)
         self.db.commit()
         self.db.refresh(agent)
         report.agent_name = name

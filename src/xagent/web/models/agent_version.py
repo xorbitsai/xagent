@@ -2,14 +2,16 @@
 
 One row per recorded state of the eight versioned fields of an ``agents`` row
 (``xagent.web.services.agent_versions.VERSIONED_FIELDS``). Rows are written
-only by ``apply_agent_change``; afterwards their ``content`` is changed only by
-``rewrite_agent_references`` (a connector or knowledge base was renamed) and by
-migrations that normalize how a versioned field is spelled.
+only by ``record_agent_created`` (version 1 of a new agent, in the
+transaction that inserts it) and ``apply_agent_change``; afterwards their
+``content`` is changed only by ``rewrite_agent_references`` (a connector or
+knowledge base was renamed) and by migrations that normalize how a versioned
+field is spelled.
 
 The current version number of an agent is the largest ``version_no`` of its
 rows, or 0 when it has none. Having no rows is a normal state: agents that
-existed before versioning, or were written without ``apply_agent_change``,
-get their first row the next time that function is called for them.
+existed before versioning, or were inserted without ``AgentStore.add_agent``,
+get their first row the next time ``apply_agent_change`` is called for them.
 """
 
 from sqlalchemy import (
@@ -46,7 +48,7 @@ class AgentVersion(Base):  # type: ignore
         Integer, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
     )
     version_no = Column(Integer, nullable=False)
-    # ``initial``, ``save`` or ``untracked``.
+    # ``create``, ``initial``, ``save`` or ``untracked``.
     kind = Column(String(32), nullable=False)
     # ``user``, ``api_key``, ``workspace_key``, ``system`` or ``unspecified``.
     actor_kind = Column(String(16), nullable=False)

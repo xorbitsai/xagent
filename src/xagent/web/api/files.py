@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, NamedTuple, NoReturn, Optional, Tuple, cast
+from typing import Annotated, Any, Dict, NamedTuple, NoReturn, Optional, Tuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -2100,10 +2100,41 @@ def _user_from_bearer_or_stream_ticket(
     return _AuthenticatedFileRequest(get_current_user(credentials, db), False)
 
 
+def check_ticket_scope(
+    db: Session, file_id: str, scope_file_id: str, user: User
+) -> None:
+    """Allow a ticket for ``file_id`` only inside ``scope_file_id``'s owner.
+
+    Untrusted HTML previewed by a signed-in user can reference arbitrary
+    file IDs; signing them with the viewer's identity would let the document
+    obtain tickets for files it should never reach (for example when the
+    viewer is an administrator). A scoped mint therefore requires that the
+    viewer can access the scope file (the HTML) and that the target file
+    belongs to the same owner as the HTML. Raises 403 otherwise.
+    """
+    if not (is_valid_uuid(scope_file_id) and is_valid_uuid(file_id)):
+        raise HTTPException(status_code=403, detail="Access denied")
+    records = {
+        str(record.file_id): record
+        for record in db.query(UploadedFile)
+        .filter(UploadedFile.file_id.in_({scope_file_id, file_id}))
+        .all()
+    }
+    scope_record = records.get(scope_file_id)
+    target_record = records.get(file_id)
+    if scope_record is None or target_record is None:
+        raise HTTPException(status_code=403, detail="Access denied")
+    _check_file_access(scope_record, user)
+    if _file_user_id_value(target_record) != _file_user_id_value(scope_record):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+
 @file_router.get("/stream-tickets/{file_id:path}", response_model=None)
 async def issue_preview_stream_ticket(
     file_id: str,
     user: User = Depends(get_current_user),
+    scope_file_id: Annotated[Optional[str], Query()] = None,
+    db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Mint a short-lived ticket for streaming this one file via query param.
 
@@ -2119,7 +2150,15 @@ async def issue_preview_stream_ticket(
     by) ``preview_file`` when the ticket is redeemed — this endpoint only
     needs to know a Bearer-authenticated user is asking, the same
     precondition ``preview_file`` already requires today.
+
+    With ``scope_file_id`` (the document the URL is embedded in, e.g. a
+    previewed HTML page) the mint additionally requires that ``file_id`` is
+    owned by the same user as that document; see ``check_ticket_scope``.
+    Callers that invoke this function directly with ``(file_id, user)`` get
+    the unscoped behaviour, since the default is a plain ``None``.
     """
+    if scope_file_id:
+        check_ticket_scope(db, file_id, scope_file_id, user)
     ticket = create_access_token(
         {
             **user_session_claims(user),

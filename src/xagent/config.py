@@ -505,7 +505,9 @@ def get_agent_pattern_for_execution_mode(execution_mode: str | None) -> str:
     """Map UI execution mode to agent pattern name.
 
     Supported modes:
-        flash: short ReAct run that answers directly or after a successful tool round
+        flash: short ReAct run that answers directly or after one tool round;
+            a failed tool round reopens tools for one more turn, and a tool
+            call in that turn ends the run with one answer-only turn
         balanced: ReAct
         think: DAG plan-execute
         auto: LLM-selected final answer / ReAct / DAG

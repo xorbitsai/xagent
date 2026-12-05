@@ -21,6 +21,7 @@ from sqlalchemy.pool import StaticPool
 
 from xagent.web.models import Agent, Base, User
 from xagent.web.models.agent import AgentOrigin, AgentStatus
+from xagent.web.models.agent_version import AgentVersion
 from xagent.web.services import workforce_creator
 from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.workforce_creator import (
@@ -395,6 +396,10 @@ def test_prompt_created_worker_retries_name_collision_in_savepoint(db_session) -
     assert call_count["n"] == 2
     assert agent.name == "Research Worker"
     assert agent.origin == AgentOrigin.USER.value
+    versions = db_session.query(
+        AgentVersion.agent_id, AgentVersion.version_no, AgentVersion.kind
+    ).all()
+    assert versions == [(agent.id, 1, "create")]
 
 
 def test_gives_up_with_409_if_retries_are_exhausted(db_session) -> None:

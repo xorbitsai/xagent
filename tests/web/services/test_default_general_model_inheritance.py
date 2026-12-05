@@ -3,9 +3,8 @@
 Server-side creation paths pass no model config (``workforce_creator``
 hardcodes ``models=None``), which persisted as an unset slot: the builder
 rendered "--" and its required-field guard refused to save, and vibe
-delegation failed outright. Every create path reaches
-``AgentStore.add_agent``; ``migration/loaders.py`` builds its ``Agent``
-outside the store and calls the same helper itself.
+delegation failed outright. Every create path, the import tool's included,
+reaches ``AgentStore.add_agent``.
 
 The resolution order is the one the LLM-returning resolvers use: the user's
 own default, then a visible user's shared default.
@@ -395,8 +394,7 @@ def _imported_agent(db: Session, user: User) -> Agent:
 
 
 def test_imported_agent_inherits_the_owners_default(db: Session) -> None:
-    """The loader builds its Agent outside ``add_agent``, so a fallback wired
-    into the store alone would miss this path."""
+    """The import tool passes an empty model config through ``add_agent``."""
     user = _user_row(db, "importer")
     model_pk = _model(db, "gpt-x")
     _own(db, int(user.id), model_pk)

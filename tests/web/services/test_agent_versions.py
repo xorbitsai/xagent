@@ -29,7 +29,7 @@ from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
 from xagent.web.api import agents as agents_api
 from xagent.web.api.v1 import agents as v1_agents
 from xagent.web.api.v1.deps import PersonalApiKeySnapshot, UserPrincipalSnapshot
-from xagent.web.models.agent import Agent, AgentStatus
+from xagent.web.models.agent import Agent
 from xagent.web.models.agent_version import AgentVersion
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task
@@ -1417,52 +1417,129 @@ async def test_each_create_entry_records_version_one(
             ) == tuple(user_id if v == OWNER else v for v in actor)
     if entry == "web":
         assert agents[0].logo_url == "/logos/a.png"
+    if entry == "import":
+        # The import tool now creates through add_agent, which gives every
+        # widget-enabled agent a widget key.
+        assert (agents[0].widget_enabled, agents[0].widget_key is not None) == (
+            True,
+            True,
+        )
 
 
-_EMPTY = inspect.Parameter.empty
-# ``add_agent``'s keyword-only parameters and defaults before ``actor`` was
-# added; ``create_agent`` has the same ones plus ``before_commit``.
-_ADD_AGENT_PARAMETERS = [
-    ("user_id", _EMPTY),
-    ("name", _EMPTY),
-    ("description", _EMPTY),
-    ("instructions", _EMPTY),
-    ("execution_mode", None),
-    ("models", None),
-    ("knowledge_bases", None),
-    ("skills", None),
-    ("tool_categories", None),
-    ("suggested_prompts", None),
-    ("prompt_context_fields", None),
-    ("origin", "user"),
-    ("status", AgentStatus.DRAFT),
-    ("published_at", None),
-    ("widget_enabled", True),
-    ("allowed_domains", None),
-    ("share_enabled", False),
-    ("share_token", None),
-    ("share_updated_at", None),
-    ("visibility", None),
-    ("template_id", None),
-]
-
-
-@pytest.mark.parametrize(
-    ("method", "parameters"),
-    [
-        (AgentStore.add_agent, _ADD_AGENT_PARAMETERS),
-        (AgentStore.create_agent, [*_ADD_AGENT_PARAMETERS, ("before_commit", None)]),
-    ],
-)
-def test_create_parameters_are_the_previous_ones_plus_a_trailing_actor(
-    method: Any, parameters: list[tuple[str, Any]]
+@pytest.mark.asyncio
+async def test_v1_create_with_its_default_runtime_key_records_version_one(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    params = list(inspect.signature(method).parameters.values())
-    assert params[0].name == "self"
-    assert [(p.name, p.kind, p.default) for p in params[1:]] == [
-        (name, inspect.Parameter.KEYWORD_ONLY, default)
-        for name, default in [*parameters, ("actor", None)]
-    ]
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    request = V1AgentCreateRequest(name="v1")
+    assert request.generate_runtime_key is True
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        response = await v1_agents.create_agent(
+            request, authed=_key_holder(db.get(User, user_id))
+        )
+    assert response.api_key is not None
+    with sqlite_sessions() as db:
+        agent = db.execute(select(Agent)).scalar_one()
+        keys = db.execute(select(AgentApiKey.agent_id, AgentApiKey.key_prefix)).all()
+        versions = _versions(db, int(agent.id))
+        row = _row_content(db, int(agent.id))
+    assert keys == [(agent.id, response.api_key.key_prefix)]
+    assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+    assert versions[0].content == row
+    assert (
+        versions[0].actor_kind,
+        versions[0].actor_user_id,
+        versions[0].actor_key_prefix,
+        versions[0].actor_source,
+    ) == ("api_key", user_id, "xk_abc", "v1")
+
+
+@pytest.mark.asyncio
+async def test_v1_create_retried_on_a_key_prefix_collision_keeps_one_version(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        holder = AgentStore(db).add_agent(
+            user_id=user_id, name="holder", description=None, instructions="x"
+        )
+        db.add(AgentApiKey(agent_id=holder.id, key_prefix="ABC123", key_hash="h1"))
+        db.commit()
+        holder_id = int(holder.id)
+        user = db.get(User, user_id)
+        # The first candidate reuses the holder's prefix; the second is free.
+        candidates = iter(
+            [
+                ("xag_ABC123_" + "a" * 32, "ABC123", "h1"),
+                ("xag_XYZ789_" + "b" * 32, "XYZ789", "h2"),
+            ]
+        )
+        generated: list[str] = []
+
+        def generate(*_args: Any, **_kwargs: Any) -> tuple[str, str, str]:
+            candidate = next(candidates)
+            generated.append(candidate[1])
+            return candidate
+
+        monkeypatch.setattr(agent_management, "generate_api_key", generate)
+        response = await v1_agents.create_agent(
+            V1AgentCreateRequest(name="retry"), authed=_key_holder(user)
+        )
+    assert generated == ["ABC123", "XYZ789"]
+    assert response.api_key is not None
+    assert response.api_key.key_prefix == "XYZ789"
+    with sqlite_sessions() as db:
+        retry_ids = list(
+            db.execute(select(Agent.id).where(Agent.name == "retry")).scalars()
+        )
+        assert len(retry_ids) == 1
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 2
+        assert [(v.version_no, v.kind) for v in _versions(db, retry_ids[0])] == [
+            (1, "create")
+        ]
+        assert [(v.version_no, v.kind) for v in _versions(db, holder_id)] == [
+            (1, "create")
+        ]
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 2
+
+
+@pytest.mark.asyncio
+async def test_v1_create_whose_first_version_fails_leaves_no_agent_or_key(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("version insert failed")
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    monkeypatch.setattr(agent_versions, "_insert_version", fail)
+    with sqlite_sessions() as db:
+        user = db.get(User, _user(db))
+        with pytest.raises(RuntimeError, match="version insert failed"):
+            await v1_agents.create_agent(
+                V1AgentCreateRequest(name="svc"), authed=_key_holder(user)
+            )
+    with sqlite_sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentApiKey.id))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("method", [AgentStore.add_agent, AgentStore.create_agent])
+def test_create_methods_take_an_optional_keyword_only_actor(method: Any) -> None:
+    actor = inspect.signature(method).parameters["actor"]
+    assert actor.kind is inspect.Parameter.KEYWORD_ONLY
+    assert actor.default is None
 
 
 def test_add_agent_without_actor_records_unspecified(

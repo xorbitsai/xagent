@@ -324,25 +324,36 @@ def test_race_retry_recovers_from_a_genuine_name_collision(db_session) -> None:
     that competing row right along with the failed insert, and the retry
     then succeeded with the original, undisambiguated name (proving the
     retry mechanism works, but not testing this branch's classification
-    at all). Raising a pre-built IntegrityError directly is the reliable
-    way to exercise the classification logic without depending on
-    SAVEPOINT/rollback timing.
+    at all). So the test lets the first attempt really insert the agent (and
+    its version 1) and then raises a pre-built name-collision IntegrityError.
+    That exercises the classification without a second session, and the
+    savepoint has a real insert to discard: afterwards exactly one agent
+    and one ``create`` version remain.
     """
     user = _create_user(db_session)
     real_add_agent = AgentStore.add_agent
     call_count = {"n": 0}
 
-    def _fail_once_with_name_violation(self, **kwargs):
+    def _insert_then_fail_once(self, **kwargs):
         call_count["n"] += 1
+        agent = real_add_agent(self, **kwargs)
         if call_count["n"] == 1:
+            # The failed attempt really inserted the agent and its version 1;
+            # only the savepoint can take them back out.
+            assert (
+                self.db.query(AgentVersion)
+                .filter(AgentVersion.agent_id == agent.id)
+                .count()
+                == 1
+            )
             raise IntegrityError(
                 "INSERT INTO agents (...)",
                 {},
                 Exception("UNIQUE constraint failed: agents.user_id, agents.name"),
             )
-        return real_add_agent(self, **kwargs)
+        return agent
 
-    with patch.object(AgentStore, "add_agent", _fail_once_with_name_violation):
+    with patch.object(AgentStore, "add_agent", _insert_then_fail_once):
         resolved = asyncio.run(
             _get_or_create_quick_access_worker_agent(
                 db_session,
@@ -361,6 +372,11 @@ def test_race_retry_recovers_from_a_genuine_name_collision(db_session) -> None:
         .count()
         == 1
     )
+    assert db_session.query(Agent.id).all() == [(resolved.id,)]
+    versions = db_session.query(
+        AgentVersion.agent_id, AgentVersion.version_no, AgentVersion.kind
+    ).all()
+    assert versions == [(resolved.id, 1, "create")]
 
 
 def test_prompt_created_worker_retries_name_collision_in_savepoint(db_session) -> None:
@@ -368,17 +384,26 @@ def test_prompt_created_worker_retries_name_collision_in_savepoint(db_session) -
     real_add_agent = AgentStore.add_agent
     call_count = {"n": 0}
 
-    def _fail_once_with_name_violation(self, **kwargs):
+    def _insert_then_fail_once(self, **kwargs):
         call_count["n"] += 1
+        agent = real_add_agent(self, **kwargs)
         if call_count["n"] == 1:
+            # The failed attempt really inserted the agent and its version 1;
+            # only the savepoint can take them back out.
+            assert (
+                self.db.query(AgentVersion)
+                .filter(AgentVersion.agent_id == agent.id)
+                .count()
+                == 1
+            )
             raise IntegrityError(
                 "INSERT INTO agents (...)",
                 {},
                 Exception("UNIQUE constraint failed: agents.user_id, agents.name"),
             )
-        return real_add_agent(self, **kwargs)
+        return agent
 
-    with patch.object(AgentStore, "add_agent", _fail_once_with_name_violation):
+    with patch.object(AgentStore, "add_agent", _insert_then_fail_once):
         agent = _create_staged_agent(
             db_session,
             user,
@@ -396,6 +421,7 @@ def test_prompt_created_worker_retries_name_collision_in_savepoint(db_session) -
     assert call_count["n"] == 2
     assert agent.name == "Research Worker"
     assert agent.origin == AgentOrigin.USER.value
+    assert db_session.query(Agent.id).all() == [(agent.id,)]
     versions = db_session.query(
         AgentVersion.agent_id, AgentVersion.version_no, AgentVersion.kind
     ).all()

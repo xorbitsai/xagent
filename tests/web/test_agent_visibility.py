@@ -504,13 +504,14 @@ def test_non_admin_cannot_downgrade_admins_only_agent(db, team_of_admin_and_memb
         ).scalar_one()
         == "admins"
     )
+    # Only the version recorded when the agent was created.
     assert (
         db.execute(
             select(func.count(AgentVersion.id)).where(
                 AgentVersion.agent_id == int(agent.id)
             )
         ).scalar_one()
-        == 0
+        == 1
     )
 
 

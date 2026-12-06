@@ -1115,6 +1115,7 @@ class CreateAgentTool(AbstractBaseTool):
                     tool_categories=tool_categories,
                     status=AgentStatus.DRAFT,  # Create as DRAFT, not PUBLISHED
                     suggested_prompts=[],
+                    actor=ConfigActor.user(self._user_id, entry_point="builder_tool"),
                 )
 
                 # Generate the tool name and markdown link

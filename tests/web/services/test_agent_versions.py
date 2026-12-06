@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,11 +26,15 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.postgres_disposable import disposable_database_factory
 from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
+from xagent.web.api import agents as agents_api
+from xagent.web.api.v1 import agents as v1_agents
+from xagent.web.api.v1.deps import PersonalApiKeySnapshot, UserPrincipalSnapshot
 from xagent.web.models.agent import Agent
 from xagent.web.models.agent_version import AgentVersion
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task
 from xagent.web.models.user import User
+from xagent.web.schemas.v1 import V1AgentCreateRequest, V1AgentTemplateCreateRequest
 from xagent.web.services import agent_versions
 from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_versions import (
@@ -42,6 +47,8 @@ from xagent.web.services.agent_versions import (
     PendingVersionedChange,
     SessionBoundaryError,
     SystemWrite,
+    VersionOneMismatch,
+    _record_agent_created,
     apply_agent_change,
     model_slot_is_unset,
     rewrite_agent_references,
@@ -90,6 +97,12 @@ def _user(db: Session, name: str = "owner") -> int:
 
 
 def _agent(db: Session, user_id: int, name: str = "a", **fields: Any) -> int:
+    """An agent as it exists when it predates versioning: no version rows.
+
+    Most cases here exercise the save path's baseline check from that state;
+    agents created with their first version are covered under "creating an
+    agent" below.
+    """
     values: dict[str, Any] = {
         "description": None,
         "instructions": "v1",
@@ -97,6 +110,11 @@ def _agent(db: Session, user_id: int, name: str = "a", **fields: Any) -> int:
         **fields,
     }
     agent = AgentStore(db).add_agent(user_id=user_id, name=name, **values)
+    db.execute(
+        AgentVersion.__table__.delete().where(
+            AgentVersion.__table__.c.agent_id == agent.id
+        )
+    )
     db.commit()
     return int(agent.id)
 
@@ -743,11 +761,13 @@ def test_unchanged_save_writes_nothing(sessions: sessionmaker[Session]) -> None:
     assert count == 2
 
 
-def _shell_calls() -> list[ast.Call]:
+def _method_calls(*methods: str) -> list[ast.Call]:
+    """Calls ``<expr>.<method>(...)`` of any of ``methods`` under ``src``."""
     if shutil.which("git") is None:
         pytest.skip("git is not available")
+    patterns = [arg for method in methods for arg in ("-e", f"{method}(")]
     listed = subprocess.run(
-        ["git", "grep", "-l", "update_agent_fields(", "--", "src"],
+        ["git", "grep", "-l", "-F", *patterns, "--", "src"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -761,13 +781,13 @@ def _shell_calls() -> list[ast.Call]:
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "update_agent_fields"
+            and node.func.attr in methods
         )
     return calls
 
 
 def test_every_wrapper_call_names_its_actor() -> None:
-    calls = _shell_calls()
+    calls = _method_calls("update_agent_fields")
     # web agents API 8, builder tool 1, personal-key skills, connectors and
     # update 3, import tool 1. A new call site updates this count and passes
     # ``actor``.
@@ -884,7 +904,7 @@ def test_import_rerun_records_an_import_version(
 
     assert report.agent_reused is True
     assert row["instructions"] == "second persona"
-    assert [v.kind for v in versions] == ["initial", "save"]
+    assert [v.kind for v in versions] == ["create", "save"]
     assert versions[-1].content == row
     assert (versions[-1].actor_kind, versions[-1].actor_source) == ("user", "import")
     assert versions[-1].actor_user_id == int(user.id)
@@ -1207,7 +1227,483 @@ def test_import_rerun_on_an_unmanageable_agent_reports_a_skip(
         "agent Hermes: not updated, the importing user can no longer manage it"
     ]
     assert row["instructions"] == "first persona"
-    assert versions == []
+    assert [v.kind for v in versions] == ["create"]
+
+
+# -- creating an agent -----------------------------------------------------
+
+# Every call that creates an agent or hands creation down passes ``actor``:
+# the store's create_agent -> add_agent 1, web agents API 3, /v1 agents API 2,
+# builder tool 1, management service and runtime 8, workforce inserts 3,
+# import tool 1. A new call site updates this count and passes ``actor``.
+_CREATE_METHODS = (
+    "add_agent",
+    "create_agent",
+    "create_agent_with_optional_key",
+    "create_agent_from_template",
+    "resolve_agent_from_template",
+    "_create_agent_with_retry_sync",
+    "_resolve_agent_from_template_sync",
+)
+
+
+def test_every_create_call_names_its_actor() -> None:
+    calls = _method_calls(*_CREATE_METHODS)
+    assert len(calls) == 19
+    assert all(any(k.arg == "actor" for k in call.keywords) for call in calls)
+
+
+class _Templates:
+    """Every template id names an agent template."""
+
+    async def get_template(self, template_id: str) -> dict[str, Any]:
+        return {"name": f"T {template_id}", "agent_config": {"instructions": "t"}}
+
+
+_REQUEST = SimpleNamespace(
+    app=SimpleNamespace(state=SimpleNamespace(template_manager=_Templates()))
+)
+
+
+def _key_holder(user: User) -> Any:
+    return (
+        UserPrincipalSnapshot(id=user.id, username="o", email=None, is_admin=False),
+        PersonalApiKeySnapshot(key_prefix="xk_abc"),
+    )
+
+
+async def _via_builder(db: Session, user: User, sessions: Any) -> None:
+    from xagent.core.tools.adapters.vibe.agent_tool import CreateAgentTool
+
+    result = await CreateAgentTool(
+        session_factory=sessions, user_id=int(user.id)
+    ).run_json_async({"name": "b", "description": "d", "instructions": "i"})
+    assert result["status"] == "success"
+
+
+async def _via_workforce_prompt(db: Session, user: User, sessions: Any) -> None:
+    from xagent.web.services.workforce_creator import _create_staged_agent
+
+    for is_manager in (True, False):
+        spec = {"name": f"m{is_manager}", "instructions": "i"}
+        _create_staged_agent(db, user, spec, is_manager=is_manager)
+    db.commit()
+
+
+async def _via_workforce_template(db: Session, user: User, sessions: Any) -> None:
+    from xagent.web.services.workforce_creator import create_workforce_from_template
+
+    workforce = {
+        "name": "WF",
+        "workforce_config": {
+            "manager": {"instructions": "lead"},
+            "agents": [{"template_id": "t", "assignment_instructions": "do"}],
+        },
+    }
+    await create_workforce_from_template(db, user, _Templates(), workforce)
+
+
+async def _via_import(db: Session, user: User, sessions: Any) -> None:
+    from xagent.migration.loaders import MigrationLoader
+
+    MigrationLoader(db, user=user).load(_bundle("persona"))
+
+
+def _web(call: Any, request: Any) -> Any:
+    return lambda db, user, _sessions: call(request, _REQUEST, current_user=user, db=db)
+
+
+def _v1(call: Any, request: Any) -> Any:
+    return lambda _db, user, _sessions: call(
+        request, _REQUEST, authed=_key_holder(user)
+    )
+
+
+OWNER = "<creating user>"
+WEB_ACTOR = ("user", OWNER, None, "web")
+API_KEY_ACTOR = ("api_key", OWNER, "xk_abc", "v1")
+# entry -> (how to create, expected actor columns, agents it creates);
+# ``OWNER`` stands for the creating user's id. The web create uploads a logo,
+# which saves the agent once more right after creating it.
+CREATE_ENTRIES: dict[str, tuple[Any, tuple[Any, ...], int]] = {
+    "web": (
+        lambda db, user, _sessions: agents_api.create_agent(
+            agents_api.AgentCreateRequest(name="web", logo_base64="AAAA"),
+            current_user=user,
+            db=db,
+        ),
+        WEB_ACTOR,
+        1,
+    ),
+    "web_template": (
+        _web(
+            agents_api.create_agent_from_template,
+            agents_api.AgentFromTemplateRequest(template_id="t"),
+        ),
+        WEB_ACTOR,
+        1,
+    ),
+    "web_quick_access": (
+        _web(
+            agents_api.resolve_agent_from_template,
+            agents_api.AgentFromTemplateRequest(template_id="t"),
+        ),
+        WEB_ACTOR,
+        1,
+    ),
+    "builder_tool": (_via_builder, ("user", OWNER, None, "builder_tool"), 1),
+    "v1": (
+        lambda _db, user, _sessions: v1_agents.create_agent(
+            V1AgentCreateRequest(name="v1", generate_runtime_key=False),
+            authed=_key_holder(user),
+        ),
+        API_KEY_ACTOR,
+        1,
+    ),
+    "v1_template": (
+        _v1(
+            v1_agents.create_agent_from_template,
+            V1AgentTemplateCreateRequest(template_id="t", generate_runtime_key=False),
+        ),
+        API_KEY_ACTOR,
+        1,
+    ),
+    "workforce_prompt": (
+        _via_workforce_prompt,
+        ("user", OWNER, None, "workforce_prompt"),
+        2,
+    ),
+    # The manager and the worker agent.
+    "workforce_template": (
+        _via_workforce_template,
+        ("user", OWNER, None, "workforce_template"),
+        2,
+    ),
+    "import": (_via_import, ("user", OWNER, None, "import"), 1),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", sorted(CREATE_ENTRIES))
+async def test_each_create_entry_records_version_one(
+    sqlite_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    from xagent.web.services import agent_management
+
+    async def visible(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(agents_api, "_validate_knowledge_bases_exist", visible)
+    monkeypatch.setattr(agents_api, "_save_logo", lambda *_args: "/logos/a.png")
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    create, actor, created = CREATE_ENTRIES[entry]
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        await create(db, db.get(User, user_id), sqlite_sessions)
+    with sqlite_sessions() as db:
+        agents = list(db.execute(select(Agent).order_by(Agent.id)).scalars())
+        assert len(agents) == created
+        for agent in agents:
+            versions = _versions(db, int(agent.id))
+            assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+            assert versions[0].content == _row_content(db, int(agent.id))
+            assert (
+                versions[0].actor_kind,
+                versions[0].actor_user_id,
+                versions[0].actor_key_prefix,
+                versions[0].actor_source,
+            ) == tuple(user_id if v == OWNER else v for v in actor)
+    if entry == "web":
+        assert agents[0].logo_url == "/logos/a.png"
+    if entry == "import":
+        # The import tool now creates through add_agent, which gives every
+        # widget-enabled agent a widget key.
+        assert (agents[0].widget_enabled, agents[0].widget_key is not None) == (
+            True,
+            True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_v1_create_with_its_default_runtime_key_records_version_one(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    request = V1AgentCreateRequest(name="v1")
+    assert request.generate_runtime_key is True
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        response = await v1_agents.create_agent(
+            request, authed=_key_holder(db.get(User, user_id))
+        )
+    assert response.api_key is not None
+    with sqlite_sessions() as db:
+        agent = db.execute(select(Agent)).scalar_one()
+        keys = db.execute(select(AgentApiKey.agent_id, AgentApiKey.key_prefix)).all()
+        versions = _versions(db, int(agent.id))
+        row = _row_content(db, int(agent.id))
+    assert keys == [(agent.id, response.api_key.key_prefix)]
+    assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+    assert versions[0].content == row
+    assert (
+        versions[0].actor_kind,
+        versions[0].actor_user_id,
+        versions[0].actor_key_prefix,
+        versions[0].actor_source,
+    ) == ("api_key", user_id, "xk_abc", "v1")
+
+
+@pytest.mark.asyncio
+async def test_v1_create_retried_on_a_key_prefix_collision_keeps_one_version(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        holder = AgentStore(db).add_agent(
+            user_id=user_id, name="holder", description=None, instructions="x"
+        )
+        db.add(AgentApiKey(agent_id=holder.id, key_prefix="ABC123", key_hash="h1"))
+        db.commit()
+        holder_id = int(holder.id)
+        user = db.get(User, user_id)
+        # The first candidate reuses the holder's prefix; the second is free.
+        candidates = iter(
+            [
+                ("xag_ABC123_" + "a" * 32, "ABC123", "h1"),
+                ("xag_XYZ789_" + "b" * 32, "XYZ789", "h2"),
+            ]
+        )
+        generated: list[str] = []
+
+        def generate(*_args: Any, **_kwargs: Any) -> tuple[str, str, str]:
+            candidate = next(candidates)
+            generated.append(candidate[1])
+            return candidate
+
+        monkeypatch.setattr(agent_management, "generate_api_key", generate)
+        response = await v1_agents.create_agent(
+            V1AgentCreateRequest(name="retry"), authed=_key_holder(user)
+        )
+    assert generated == ["ABC123", "XYZ789"]
+    assert response.api_key is not None
+    assert response.api_key.key_prefix == "XYZ789"
+    with sqlite_sessions() as db:
+        retry_ids = list(
+            db.execute(select(Agent.id).where(Agent.name == "retry")).scalars()
+        )
+        assert len(retry_ids) == 1
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 2
+        assert [(v.version_no, v.kind) for v in _versions(db, retry_ids[0])] == [
+            (1, "create")
+        ]
+        assert [(v.version_no, v.kind) for v in _versions(db, holder_id)] == [
+            (1, "create")
+        ]
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 2
+
+
+@pytest.mark.asyncio
+async def test_v1_create_whose_first_version_fails_leaves_no_agent_or_key(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.models.agent_api_key import AgentApiKey
+    from xagent.web.services import agent_management
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("version insert failed")
+
+    monkeypatch.setattr(agent_management, "get_session_local", lambda: sqlite_sessions)
+    monkeypatch.setattr(agent_versions, "_insert_version", fail)
+    with sqlite_sessions() as db:
+        user = db.get(User, _user(db))
+        with pytest.raises(RuntimeError, match="version insert failed"):
+            await v1_agents.create_agent(
+                V1AgentCreateRequest(name="svc"), authed=_key_holder(user)
+            )
+    with sqlite_sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentApiKey.id))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("method", [AgentStore.add_agent, AgentStore.create_agent])
+def test_create_methods_take_an_optional_keyword_only_actor(method: Any) -> None:
+    actor = inspect.signature(method).parameters["actor"]
+    assert actor.kind is inspect.Parameter.KEYWORD_ONLY
+    assert actor.default is None
+
+
+def test_add_agent_without_actor_records_unspecified(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        agent = AgentStore(db).add_agent(
+            user_id=_user(db), name="a", description=None, instructions="v1"
+        )
+        db.commit()
+        versions = _versions(db, int(agent.id))
+
+    assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+    assert (versions[0].actor_kind, versions[0].actor_user_id) == ("unspecified", None)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("not_flushed", ValueError),
+        ("other_session", ValueError),
+        ("unflushed_change", PendingVersionedChange),
+    ],
+)
+def test_recording_version_one_refuses_an_agent_it_cannot_read_back(
+    sqlite_sessions: sessionmaker[Session], case: str, error: type[Exception]
+) -> None:
+    with sqlite_sessions() as db, sqlite_sessions() as other:
+        session = other if case == "other_session" else db
+        if case == "not_flushed":
+            agent: Agent | None = Agent(user_id=_user(db), name="a")
+            db.add(agent)
+        else:
+            agent = db.get(Agent, _agent(db, _user(db)))
+        assert agent is not None
+        if case == "unflushed_change":
+            agent.instructions = "unsaved"
+        with pytest.raises(error):
+            _record_agent_created(session, agent, actor=WEB)
+
+
+def test_failed_first_version_fails_the_create(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xagent.web.services import agent_versions
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("version insert failed")
+
+    monkeypatch.setattr(agent_versions, "_insert_version", fail)
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        with pytest.raises(RuntimeError):
+            AgentStore(db).create_agent(
+                user_id=user_id, name="a", description=None, instructions="v1"
+            )
+    with sqlite_sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+
+
+def _change_instructions(db: Session, how: str) -> Any:
+    """A ``before_commit`` that changes ``instructions`` in one of the ways
+    a host writer could."""
+
+    def before_commit(agent: Agent) -> None:
+        if how == "attribute":
+            agent.instructions = "changed by host"
+        elif how == "attribute_flushed":
+            agent.instructions = "changed by host"
+            db.flush()
+        else:  # "sql_update"
+            db.execute(
+                text(
+                    "UPDATE agents SET instructions = 'changed by host' WHERE id = :id"
+                ),
+                {"id": int(agent.id)},
+            )
+
+    return before_commit
+
+
+@pytest.mark.parametrize("how", ["attribute", "attribute_flushed", "sql_update"])
+def test_before_commit_that_changes_a_versioned_field_fails_the_create(
+    sessions: sessionmaker[Session], how: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        with pytest.raises(VersionOneMismatch, match="instructions"):
+            AgentStore(db).create_agent(
+                user_id=user_id,
+                name="a",
+                description=None,
+                instructions="v1",
+                before_commit=_change_instructions(db, how),
+            )
+        db.rollback()
+    with sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("how", ["other_table", "unversioned_field"])
+def test_before_commit_that_leaves_versioned_fields_alone_commits(
+    sessions: sessionmaker[Session], how: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+
+        def before_commit(agent: Agent) -> None:
+            if how == "other_table":
+                db.add(User(username="host row", password_hash="x", is_admin=False))
+            else:
+                agent.description = "set by host"
+
+        agent_id = int(
+            AgentStore(db)
+            .create_agent(
+                user_id=user_id,
+                name="a",
+                description=None,
+                instructions="v1",
+                before_commit=before_commit,
+            )
+            .id
+        )
+    with sessions() as db:
+        versions = _versions(db, agent_id)
+        assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+        assert versions[0].content == _row_content(db, agent_id)
+        if how == "other_table":
+            assert db.execute(select(func.count(User.id))).scalar_one() == 2
+        else:
+            assert db.get(Agent, agent_id).description == "set by host"
+
+
+@pytest.mark.asyncio
+async def test_web_create_whose_host_settings_change_a_versioned_field_is_a_500(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from xagent.web.services import agent_host_settings
+
+    async def visible(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def writer(_db: Session, agent: Agent, _user: User, _settings: Any) -> None:
+        agent.instructions = "changed by host"
+
+    monkeypatch.setattr(agents_api, "_validate_knowledge_bases_exist", visible)
+    monkeypatch.setattr(agent_host_settings, "_writer", writer)
+    with sqlite_sessions() as db:
+        user = db.get(User, _user(db))
+        with pytest.raises(HTTPException) as info:
+            await agents_api.create_agent(
+                agents_api.AgentCreateRequest(name="web", host_settings={"k": "v"}),
+                current_user=user,
+                db=db,
+            )
+    assert info.value.status_code == 500
+    assert "after version 1 was recorded" in str(info.value.detail)
+    with sqlite_sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
 
 
 # -- several agents, reference rewrites ------------------------------------

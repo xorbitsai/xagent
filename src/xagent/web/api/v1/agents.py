@@ -45,6 +45,7 @@ from ...services.agent_management import (
     TemplateNotFoundError,
     WorkforceTemplateNotSupportedError,
 )
+from ...services.agent_versions import ConfigActor
 from ...services.api_keys import (
     AgentKeyMetadata,
     AgentKeyRevocation,
@@ -143,11 +144,12 @@ async def create_agent(
         get_user_from_personal_key
     ),
 ) -> V1AgentCreateResponse:
-    user, _key = authed
+    user, key = authed
     try:
         result = await AgentManagementRuntime().create_agent(
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
+            actor=ConfigActor.api_key(int(user.id), key.key_prefix),
             spec=AgentCreateSpec.from_values(
                 name=request.name,
                 description=request.description,
@@ -200,7 +202,7 @@ async def create_agent_from_template(
         get_user_from_personal_key
     ),
 ) -> V1AgentCreateResponse:
-    user, _key = authed
+    user, key = authed
     template_manager = getattr(fastapi_request.app.state, "template_manager", None)
     try:
         result = await AgentManagementRuntime(
@@ -208,6 +210,7 @@ async def create_agent_from_template(
         ).create_agent_from_template(
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
+            actor=ConfigActor.api_key(int(user.id), key.key_prefix),
             template_id=request.template_id,
             name=request.name,
             description=request.description,

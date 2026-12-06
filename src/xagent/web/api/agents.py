@@ -651,6 +651,7 @@ async def resolve_agent_from_template(
             is_admin=is_admin,
             template_id=data.template_id,
             name=data.name,
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if created:
             # This endpoint is the entry point for two frontend flows that
@@ -730,6 +731,7 @@ async def create_agent_from_template(
         ).create_agent_from_template(
             user_id=user_id,
             is_admin=is_admin,
+            actor=ConfigActor.user(user_id, entry_point="web"),
             template_id=data.template_id,
             name=data.name,
             description=None,
@@ -800,6 +802,7 @@ async def create_agent(
                     for declaration in agent_data.prompt_context_fields
                 ],
                 visibility=agent_data.visibility,
+                actor=ConfigActor.user(user_id, entry_point="web"),
                 before_commit=(
                     partial(
                         stage_agent_host_settings,

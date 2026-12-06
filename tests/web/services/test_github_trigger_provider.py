@@ -183,6 +183,7 @@ def _connect_github(
     token_type: str | None = None,
     token: str = "gho_test",
     provider_user_id: str = "42",
+    resource_owner_key: str | None = None,
 ):
     account = UserOAuth(
         user_id=user.id,
@@ -190,6 +191,7 @@ def _connect_github(
         access_token=token,
         provider_user_id=provider_user_id,
         token_type=token_type,
+        resource_owner_key=resource_owner_key,
     )
     db.add(account)
     db.commit()
@@ -1228,3 +1230,125 @@ def test_teardown_ignores_a_same_repository_trigger_that_reused_the_id(
 
     urls = [h["config"]["url"] for h in github.hooks.values()]
     assert len(urls) == 1 and urls[0].endswith(str(replacement.callback_id))
+
+
+OWNER_KEY = "toby:ws-1:member-1"
+
+
+def _create_with_key(db, user, agent, account, key, **extra):
+    return create_agent_trigger(
+        db,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_type="github",
+        config={
+            "repository": "Acme/Widgets",
+            "oauth_account_id": account.id,
+            "resource_owner_key": key,
+            **extra,
+        },
+    )[0]
+
+
+def test_owner_keyed_account_drives_create_disable_enable_delete(
+    db_session, owner, github
+):
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, token="gho_member", resource_owner_key=OWNER_KEY
+    )
+    trigger = _create_with_key(db_session, user, agent, member, OWNER_KEY)
+
+    assert trigger.provisioning_status == TriggerProvisioningStatus.ACTIVE.value
+    assert trigger.config["resource_owner_key"] == OWNER_KEY
+    assert github.methods() == ["POST"]
+
+    update_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_id=trigger.id,
+        updates={"enabled": False},
+    )
+    assert github.hooks == {}
+    update_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_id=trigger.id,
+        updates={"enabled": True},
+    )
+    assert len(github.hooks) == 1
+    delete_agent_trigger(
+        db_session, user_id=user.id, agent_id=agent.id, trigger_id=trigger.id
+    )
+    assert github.hooks == {}
+    assert set(github.tokens) == {"Bearer gho_member"}
+
+
+def test_owner_key_must_match_the_account_exactly(db_session, owner, github):
+    user, agent = owner
+    ordinary = _connect_github(db_session, user, provider_user_id="1")
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    cases = [
+        (member, None),  # owned account, no key
+        (ordinary, OWNER_KEY),  # ordinary account, key set
+        (member, "toby:ws-1:someone-else"),  # different key
+    ]
+    for account, key in cases:
+        with pytest.raises(TriggerServiceError):
+            _create_with_key(db_session, user, agent, account, key)
+    assert github.calls == []
+
+
+def test_owner_key_is_pinned_for_the_triggers_lifetime(db_session, owner, github):
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    trigger = _create_with_key(db_session, user, agent, member, OWNER_KEY)
+    for key in (None, "toby:ws-1:someone-else"):
+        with pytest.raises(TriggerServiceError):
+            update_agent_trigger(
+                db_session,
+                user_id=user.id,
+                agent_id=agent.id,
+                trigger_id=trigger.id,
+                updates={
+                    "config": {
+                        "repository": "Acme/Widgets",
+                        "oauth_account_id": member.id,
+                        "resource_owner_key": key,
+                    }
+                },
+            )
+    assert trigger.config["resource_owner_key"] == OWNER_KEY
+
+
+def test_blank_owner_key_is_rejected(db_session, owner, github):
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    with pytest.raises(TriggerServiceError):
+        _create_with_key(db_session, user, agent, member, "  ")
+    assert github.calls == []
+
+
+def test_unkeyed_trigger_never_reaches_an_owned_account(db_session, owner, github):
+    """Default None keeps the ordinary namespace: owned rows stay invisible."""
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    with pytest.raises(TriggerServiceError):
+        create_agent_trigger(
+            db_session,
+            user_id=user.id,
+            agent_id=agent.id,
+            trigger_type="github",
+            config={"repository": "Acme/Widgets", "oauth_account_id": member.id},
+        )
+    assert github.calls == []

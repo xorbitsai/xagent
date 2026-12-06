@@ -2,7 +2,7 @@
 
 One row per recorded state of the eight versioned fields of an ``agents`` row
 (``xagent.web.services.agent_versions.VERSIONED_FIELDS``). Rows are written
-only by ``record_agent_created`` (version 1 of a new agent, in the
+only by ``AgentStore.add_agent`` (version 1 of a new agent, in the
 transaction that inserts it) and ``apply_agent_change``; afterwards their
 ``content`` is changed only by ``rewrite_agent_references`` (a connector or
 knowledge base was renamed) and by migrations that normalize how a versioned

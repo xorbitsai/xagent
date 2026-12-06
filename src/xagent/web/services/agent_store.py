@@ -28,8 +28,8 @@ from .agent_versions import (
     ConfigActor,
     OwnedBy,
     _ensure_row_matches_version_one,
+    _record_agent_created,
     apply_agent_change,
-    record_agent_created,
 )
 
 # Single source of truth for the widget embed credential; re-exported here so
@@ -490,7 +490,7 @@ class AgentStore:
         )
         self.db.add(agent)
         self.db.flush()
-        record_agent_created(
+        _record_agent_created(
             self.db,
             agent,
             actor=actor if actor is not None else ConfigActor.unspecified(),

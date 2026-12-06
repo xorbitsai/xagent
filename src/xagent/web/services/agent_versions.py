@@ -1,12 +1,12 @@
 """Changes to an agent's versioned fields, recorded as version rows.
 
 Eight columns of an ``agents`` row are versioned (``VERSIONED_FIELDS``).
-:func:`record_agent_created` records version 1 of a new agent in the
-transaction that inserts it (``AgentStore.add_agent`` calls it). Changes made
-through :func:`apply_agent_change` are recorded: it updates the row and
-records the new state as an ``agent_versions`` row in the caller's
-transaction. An agent written without either function (it predates
-versioning, or was inserted directly) gets its first row the first time
+``AgentStore.add_agent`` records version 1 of a new agent in the transaction
+that inserts it, through the module-private ``_record_agent_created``.
+Changes made through :func:`apply_agent_change` are recorded: it updates the
+row and records the new state as an ``agent_versions`` row in the caller's
+transaction. An agent written without either (it predates versioning, or was
+inserted directly) gets its first row the first time
 :func:`apply_agent_change` is called for it.
 :func:`rewrite_agent_references` rewrites a renamed connector or knowledge
 base in the agent row and in every version row the same way, without
@@ -384,11 +384,12 @@ def _read_versioned_fields(db: Session, agent_id: int) -> dict[str, Any]:
     return dict(row)
 
 
-def record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> None:
+def _record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> None:
     """Record version 1 (kind ``create``) of a newly inserted agent.
 
-    ``agent`` must already be flushed in ``db`` (it has an id); otherwise
-    ``ValueError``. Unflushed changes to its versioned fields raise
+    Called only by ``AgentStore.add_agent``, right after it flushes the new
+    row. ``agent`` must already be flushed in ``db`` (it has an id);
+    otherwise ``ValueError``. Unflushed changes to its versioned fields raise
     :class:`PendingVersionedChange`. The version's content is the eight
     versioned fields as stored in the row, read back from the database.
 
@@ -398,7 +399,7 @@ def record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> No
     """
     state: InstanceState[Any] = sa_inspect(agent)
     if not state.persistent or state.session is not db or agent.id is None:
-        raise ValueError("record_agent_created needs an agent flushed in this session")
+        raise ValueError("_record_agent_created needs an agent flushed in this session")
     agent_id = int(agent.id)
     _refuse_pending(db, agent_id)
     with db.no_autoflush:

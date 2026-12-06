@@ -48,9 +48,9 @@ from xagent.web.services.agent_versions import (
     SessionBoundaryError,
     SystemWrite,
     VersionOneMismatch,
+    _record_agent_created,
     apply_agent_change,
     model_slot_is_unset,
-    record_agent_created,
     rewrite_agent_references,
 )
 
@@ -1322,7 +1322,6 @@ def _v1(call: Any, request: Any) -> Any:
 OWNER = "<creating user>"
 WEB_ACTOR = ("user", OWNER, None, "web")
 API_KEY_ACTOR = ("api_key", OWNER, "xk_abc", "v1")
-SYSTEM = "system"
 # entry -> (how to create, expected actor columns, agents it creates);
 # ``OWNER`` stands for the creating user's id. The web create uploads a logo,
 # which saves the agent once more right after creating it.
@@ -1371,13 +1370,13 @@ CREATE_ENTRIES: dict[str, tuple[Any, tuple[Any, ...], int]] = {
     ),
     "workforce_prompt": (
         _via_workforce_prompt,
-        (SYSTEM, None, None, "workforce_prompt"),
+        ("user", OWNER, None, "workforce_prompt"),
         2,
     ),
     # The manager and the worker agent.
     "workforce_template": (
         _via_workforce_template,
-        (SYSTEM, None, None, "workforce_template"),
+        ("user", OWNER, None, "workforce_template"),
         2,
     ),
     "import": (_via_import, ("user", OWNER, None, "import"), 1),
@@ -1488,7 +1487,7 @@ def test_add_agent_without_actor_records_unspecified(
         ("unflushed_change", PendingVersionedChange),
     ],
 )
-def test_record_agent_created_refuses_an_agent_it_cannot_read_back(
+def test_recording_version_one_refuses_an_agent_it_cannot_read_back(
     sqlite_sessions: sessionmaker[Session], case: str, error: type[Exception]
 ) -> None:
     with sqlite_sessions() as db, sqlite_sessions() as other:
@@ -1502,7 +1501,7 @@ def test_record_agent_created_refuses_an_agent_it_cannot_read_back(
         if case == "unflushed_change":
             agent.instructions = "unsaved"
         with pytest.raises(error):
-            record_agent_created(session, agent, actor=WEB)
+            _record_agent_created(session, agent, actor=WEB)
 
 
 def test_failed_first_version_fails_the_create(

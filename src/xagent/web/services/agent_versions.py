@@ -242,6 +242,14 @@ class SessionBoundaryError(RuntimeError):
     """
 
 
+class VersionOneMismatch(RuntimeError):
+    """A new agent's stored versioned fields no longer equal its version 1.
+
+    Raised before the create commits; the caller rolls back, so neither the
+    agent nor its version 1 is committed.
+    """
+
+
 Change = Mapping[str, Any] | Callable[[dict[str, Any]], Mapping[str, Any]]
 Validate = Callable[[dict[str, Any], dict[str, Any]], None]
 
@@ -358,6 +366,24 @@ def _insert_version(
     )
 
 
+def _read_versioned_fields(db: Session, agent_id: int) -> dict[str, Any]:
+    """The agent row's eight versioned fields as this transaction sees them.
+
+    Reads the database, not the session's object; does not flush.
+    """
+    with db.no_autoflush:
+        row = (
+            db.execute(
+                select(*(_AGENTS.c[field] for field in VERSIONED_FIELDS)).where(
+                    _AGENTS.c.id == agent_id
+                )
+            )
+            .mappings()
+            .one()
+        )
+    return dict(row)
+
+
 def record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> None:
     """Record version 1 (kind ``create``) of a newly inserted agent.
 
@@ -376,22 +402,46 @@ def record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> No
     agent_id = int(agent.id)
     _refuse_pending(db, agent_id)
     with db.no_autoflush:
-        row = (
-            db.execute(
-                select(*(_AGENTS.c[field] for field in VERSIONED_FIELDS)).where(
-                    _AGENTS.c.id == agent_id
-                )
-            )
-            .mappings()
-            .one()
-        )
         _insert_version(
             db,
             agent_id=agent_id,
             version_no=1,
             kind=_CREATE_VERSION_KIND,
             actor=actor,
-            content=dict(row),
+            content=_read_versioned_fields(db, agent_id),
+        )
+
+
+def _ensure_row_matches_version_one(db: Session, agent_id: int) -> None:
+    """Raise :class:`VersionOneMismatch` when a just-created agent's stored
+    versioned fields differ from its version 1.
+
+    For ``AgentStore.create_agent``, which runs a caller's callback between
+    recording version 1 and committing. Flushes first, then reads the row and
+    version 1 from the database, so a change made through the session's
+    object (flushed or not) or by SQL in this transaction is seen. Fields are
+    compared with :func:`same_value`, the comparison that decides whether a
+    state is a new version. Never commits or rolls back: on the exception the
+    caller rolls back the create.
+    """
+    agent_id = int(agent_id)
+    db.flush()
+    stored = _read_versioned_fields(db, agent_id)
+    with db.no_autoflush:
+        first = db.execute(
+            select(_VERSIONS.c.content).where(
+                _VERSIONS.c.agent_id == agent_id, _VERSIONS.c.version_no == 1
+            )
+        ).scalar_one()
+    changed = [
+        field
+        for field in VERSIONED_FIELDS
+        if not same_value(field, first.get(field), stored[field])
+    ]
+    if changed:
+        raise VersionOneMismatch(
+            f"agent {agent_id} changed {', '.join(changed)} "
+            "after version 1 was recorded"
         )
 
 

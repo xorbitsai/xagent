@@ -47,6 +47,7 @@ from xagent.web.services.agent_versions import (
     PendingVersionedChange,
     SessionBoundaryError,
     SystemWrite,
+    VersionOneMismatch,
     apply_agent_change,
     model_slot_is_unset,
     record_agent_created,
@@ -1521,6 +1522,112 @@ def test_failed_first_version_fails_the_create(
             )
     with sqlite_sessions() as db:
         assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+
+
+def _change_instructions(db: Session, how: str) -> Any:
+    """A ``before_commit`` that changes ``instructions`` in one of the ways
+    a host writer could."""
+
+    def before_commit(agent: Agent) -> None:
+        if how == "attribute":
+            agent.instructions = "changed by host"
+        elif how == "attribute_flushed":
+            agent.instructions = "changed by host"
+            db.flush()
+        else:  # "sql_update"
+            db.execute(
+                text(
+                    "UPDATE agents SET instructions = 'changed by host' WHERE id = :id"
+                ),
+                {"id": int(agent.id)},
+            )
+
+    return before_commit
+
+
+@pytest.mark.parametrize("how", ["attribute", "attribute_flushed", "sql_update"])
+def test_before_commit_that_changes_a_versioned_field_fails_the_create(
+    sessions: sessionmaker[Session], how: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        with pytest.raises(VersionOneMismatch, match="instructions"):
+            AgentStore(db).create_agent(
+                user_id=user_id,
+                name="a",
+                description=None,
+                instructions="v1",
+                before_commit=_change_instructions(db, how),
+            )
+        db.rollback()
+    with sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("how", ["other_table", "unversioned_field"])
+def test_before_commit_that_leaves_versioned_fields_alone_commits(
+    sessions: sessionmaker[Session], how: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+
+        def before_commit(agent: Agent) -> None:
+            if how == "other_table":
+                db.add(User(username="host row", password_hash="x", is_admin=False))
+            else:
+                agent.description = "set by host"
+
+        agent_id = int(
+            AgentStore(db)
+            .create_agent(
+                user_id=user_id,
+                name="a",
+                description=None,
+                instructions="v1",
+                before_commit=before_commit,
+            )
+            .id
+        )
+    with sessions() as db:
+        versions = _versions(db, agent_id)
+        assert [(v.version_no, v.kind) for v in versions] == [(1, "create")]
+        assert versions[0].content == _row_content(db, agent_id)
+        if how == "other_table":
+            assert db.execute(select(func.count(User.id))).scalar_one() == 2
+        else:
+            assert db.get(Agent, agent_id).description == "set by host"
+
+
+@pytest.mark.asyncio
+async def test_web_create_whose_host_settings_change_a_versioned_field_is_a_500(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from xagent.web.services import agent_host_settings
+
+    async def visible(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def writer(_db: Session, agent: Agent, _user: User, _settings: Any) -> None:
+        agent.instructions = "changed by host"
+
+    monkeypatch.setattr(agents_api, "_validate_knowledge_bases_exist", visible)
+    monkeypatch.setattr(agent_host_settings, "_writer", writer)
+    with sqlite_sessions() as db:
+        user = db.get(User, _user(db))
+        with pytest.raises(HTTPException) as info:
+            await agents_api.create_agent(
+                agents_api.AgentCreateRequest(name="web", host_settings={"k": "v"}),
+                current_user=user,
+                db=db,
+            )
+    assert info.value.status_code == 500
+    assert "after version 1 was recorded" in str(info.value.detail)
+    with sqlite_sessions() as db:
+        assert db.execute(select(func.count(Agent.id))).scalar_one() == 0
+        assert db.execute(select(func.count(AgentVersion.id))).scalar_one() == 0
 
 
 # -- several agents, reference rewrites ------------------------------------

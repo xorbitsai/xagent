@@ -27,6 +27,7 @@ from .agent_team_scope import (
 from .agent_versions import (
     ConfigActor,
     OwnedBy,
+    _ensure_row_matches_version_one,
     apply_agent_change,
     record_agent_created,
 )
@@ -374,9 +375,12 @@ class AgentStore:
     ) -> Agent:
         """``add_agent`` (which records version 1), ``before_commit``, commit.
 
-        ``before_commit`` runs after version 1 is written, so it must not
-        change any of the eight versioned fields; version 1 would no longer
-        match the committed row.
+        ``before_commit`` runs after version 1 is written and must not change
+        any of the eight versioned fields. When it is given, the session is
+        flushed after it returns and the row is re-read from the database; if
+        a versioned field no longer equals version 1, ``VersionOneMismatch``
+        is raised before the commit. On any exception nothing is committed and
+        the caller rolls back.
         """
         agent = self.add_agent(
             user_id=user_id,
@@ -404,6 +408,7 @@ class AgentStore:
         )
         if before_commit is not None:
             before_commit(agent)
+            _ensure_row_matches_version_one(self.db, int(agent.id))
         self.db.commit()
         self.db.refresh(agent)
         # Agents are created personal (team_id NULL); promotion is explicit.

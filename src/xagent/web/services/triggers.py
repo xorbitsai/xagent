@@ -740,7 +740,10 @@ def _validate_config(
         )
     if trigger_type == TriggerType.GITHUB.value:
         _resolve_github_account_id(
-            db, user_id=user_id, oauth_account_id=typed.oauth_account_id
+            db,
+            user_id=user_id,
+            oauth_account_id=typed.oauth_account_id,
+            resource_owner_key=typed.resource_owner_key,
         )
         if existing_config is not None:
             _keep_github_binding_identity(typed, existing_config)
@@ -751,14 +754,22 @@ def _validate_config(
 
 
 def _resolve_github_account_id(
-    db: Session, *, user_id: int, oauth_account_id: int
+    db: Session,
+    *,
+    user_id: int,
+    oauth_account_id: int,
+    resource_owner_key: str | None = None,
 ) -> None:
-    """Require the selected account to be one of the owner's GitHub grants."""
+    """Require the selected account to be one of the owner's GitHub grants.
+
+    The account must live in exactly the trigger's owner namespace: ``None``
+    selects only ordinary accounts, a key selects only that key's accounts.
+    """
     account = get_scoped_user_oauth_account(
         db,
         user_id=int(user_id),
         account_id=int(oauth_account_id),
-        resource_owner_key=None,
+        resource_owner_key=resource_owner_key,
     )
     if account is None or account.provider != "github":
         raise TriggerServiceError("GitHub account not found")
@@ -780,7 +791,9 @@ def _keep_github_binding_identity(typed: Any, existing_config: dict[str, Any]) -
             "A GitHub trigger's repository cannot be changed; "
             "create a new trigger for the other repository"
         )
-    if int(typed.oauth_account_id) != int(existing.oauth_account_id):
+    if int(typed.oauth_account_id) != int(existing.oauth_account_id) or (
+        typed.resource_owner_key != existing.resource_owner_key
+    ):
         raise TriggerServiceError(
             "A GitHub trigger's connected account cannot be changed; "
             "create a new trigger to use another account"

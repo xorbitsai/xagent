@@ -400,6 +400,7 @@ class GithubProvider:
                     db,
                     user_id=identity.user_id,
                     oauth_account_id=current.oauth_account_id,
+                    resource_owner_key=current.resource_owner_key,
                 )
                 # Refresh commits, which also ends the row lock: reload after.
                 token = await ensure_fresh_token(db, account)
@@ -498,9 +499,9 @@ class GithubProvider:
         if not callback_id:
             return  # never had a callback URL, so no hook can point at it
         try:
-            account_id = self.validate_config(
-                config if isinstance(config, dict) else {}
-            ).oauth_account_id
+            stored = self.validate_config(config if isinstance(config, dict) else {})
+            account_id = stored.oauth_account_id
+            owner_key = stored.resource_owner_key
         except TriggerConfigError:
             logger.warning(
                 "GitHub trigger %s has no usable account in its config; "
@@ -511,7 +512,10 @@ class GithubProvider:
             return
         try:
             account = resolve_github_account(
-                db, user_id=user_id, oauth_account_id=account_id
+                db,
+                user_id=user_id,
+                oauth_account_id=account_id,
+                resource_owner_key=owner_key,
             )
             # Refresh commits, so it runs before the row lock is taken.
             token = await ensure_fresh_token(db, account)

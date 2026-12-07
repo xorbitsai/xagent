@@ -115,6 +115,29 @@ def test_orphan_rows_in_the_directory_are_still_deleted(
     assert _kept(sessions, *other) == (True, True)
 
 
+def test_only_another_owners_rows_under_the_name_still_hide_it(
+    test_env, temp_uploads, tmp_path
+):
+    app, headers, user, sessions = test_env
+    session = sessions()
+    try:
+        session.add(User(id=OTHER, username=f"u{OTHER}", password_hash="x"))
+        session.commit()
+    finally:
+        session.close()
+    theirs = _upload(
+        sessions,
+        tmp_path,
+        OTHER,
+        temp_uploads.resolve() / f"user_{OTHER}" / "my_kb" / "a.txt",
+    )
+
+    response = scale._delete_via_api(app, headers, "/api/kb/collections/my_kb")
+
+    assert response.status_code == 404, response.text
+    assert _kept(sessions, *theirs) == (True, True)
+
+
 def test_prefix_match_escapes_like_wildcards(tmp_path):
     engine = create_engine("sqlite://")
     UploadedFile.__table__.create(engine)

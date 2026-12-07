@@ -6031,6 +6031,7 @@ def _get_collection_delete_mode(
     collection_name: str,
     user_id: int,
     is_admin: bool,
+    db: Optional[Session] = None,
 ) -> _DeleteMode:
     """Return full|config_only for collection delete."""
     if not collection_name or not collection_name.strip():
@@ -6044,7 +6045,7 @@ def _get_collection_delete_mode(
     if (
         total_count == 0
         and own_count == 0
-        and not _caller_owns_collection_storage(collection_name, user_id)
+        and not _caller_owns_collection_storage(collection_name, user_id, db)
     ):
         # Indistinguishable from a name the caller never had, so both must return
         # the same 404; otherwise this reveals a name in use by someone else.
@@ -6055,18 +6056,27 @@ def _get_collection_delete_mode(
     return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
 
 
-def _caller_owns_collection_storage(collection_name: str, user_id: int) -> bool:
-    """Config row or an own storage dir: evidence the name is the caller's own."""
+def _caller_owns_collection_storage(
+    collection_name: str,
+    user_id: int,
+    db: Optional[Session] = None,
+) -> bool:
+    """Own config row, storage dir, or row under it: evidence the name is ours."""
     if user_id in _get_api_compatibility_facade().list_collection_config_owner_ids(
         collection_name
     ):
         return True
-    return get_upload_path(
+    if get_upload_path(
         "",
         user_id=user_id,
         collection=collection_name,
         create_if_not_exists=False,
-    ).exists()
+    ).exists():
+        return True
+    # Rows can outlive their physical dir once bytes move to the durable store.
+    return db is not None and user_id in list_collection_uploaded_file_owner_ids(
+        db, collection_name=collection_name
+    )
 
 
 def _get_document_record_owner_id(
@@ -6334,7 +6344,7 @@ def _perform_kb_collection_delete(
             delete_mode = "full"
         else:
             delete_mode = _get_collection_delete_mode(
-                safe_collection, user_id, is_admin=False
+                safe_collection, user_id, is_admin=False, db=db
             )
 
         if delete_mode == "config_only":
@@ -6486,7 +6496,9 @@ async def delete_collection_api(
     delete_mode: _DeleteMode = (
         "full"
         if _user.is_admin
-        else _get_collection_delete_mode(safe_collection, int(_user.id), is_admin=False)
+        else _get_collection_delete_mode(
+            safe_collection, int(_user.id), is_admin=False, db=db
+        )
     )
     # A config-only delete removes just the caller's config row; only the data path is gated.
     if delete_mode == "full":
@@ -6548,7 +6560,7 @@ async def batch_delete_collections_api(
                     "full"
                     if effective_user.is_admin
                     else _get_collection_delete_mode(
-                        safe_name, int(effective_user.id), is_admin=False
+                        safe_name, int(effective_user.id), is_admin=False, db=db
                     )
                 )
                 async with pending_collection_async(safe_name):

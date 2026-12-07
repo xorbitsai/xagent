@@ -1,7 +1,7 @@
 """seed built-in QuickBooks (Composio OAuth) MCP connector
 
 Revision ID: 20261207_seed_quickbooks
-Revises: 20261203_enable_chargebee
+Revises: 20261207_mcp_oauth_account_identity
 Create Date: 2026-12-07 00:00:00.000000
 
 QuickBooks connects only through Composio's managed QuickBooks app
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # revision identifiers, used by Alembic.
 revision: str = "20261207_seed_quickbooks"
-down_revision: Union[str, None] = "20261203_enable_chargebee"
+down_revision: Union[str, None] = "20261207_mcp_oauth_account_identity"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

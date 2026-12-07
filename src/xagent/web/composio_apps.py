@@ -71,9 +71,9 @@ class ComposioApp(NamedTuple):
     label: str
     # The env switch that sends the app's new connects through Composio
     # ("composio"; anything else keeps them native). None for a Composio-only
-    # app, which has no native client: it always goes through Composio, and
-    # whether it is offered at all follows its Composio settings
-    # (``composio_config_present``).
+    # app, which has no native client: it is on exactly where its Composio
+    # settings are configured (``composio_config_present``), and off (not
+    # offered, claiming no callbacks) elsewhere.
     backend_env: str | None
     auth_config_env: str
     toolkit_slug: str
@@ -474,7 +474,11 @@ def composio_web_app(provider: str, app_id: str | None) -> ComposioApp | None:
 
 def _uses_composio(app: ComposioApp) -> bool:
     if app.backend_env is None:
-        return True
+        # A Composio-only app has no switch: it is on exactly where this
+        # deployment holds its Composio settings, the same condition that
+        # shows it in the catalog. Elsewhere it must not claim shared
+        # callbacks (a denial-shaped Meta callback stays native).
+        return composio_config_present(app)
     backend = (_env(app.backend_env) or "native").lower()
     if (
         backend not in ("native", AUTH_BACKEND)

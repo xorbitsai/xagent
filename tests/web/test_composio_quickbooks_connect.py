@@ -180,12 +180,31 @@ def test_quickbooks_is_registered_on_composios_quickbooks_toolkit():
     assert app.auth_config_env == "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
 
 
-def test_quickbooks_always_goes_through_composio():
+def test_quickbooks_goes_through_composio_where_configured(quickbooks_env):
     app = composio_apps.composio_web_app("quickbooks", "quickbooks")
     assert app is not None and app.app_id == "quickbooks"
     assert composio_apps.composio_app("quickbooks", "quickbooks") is app
     # Only ever started under its own provider.
     assert composio_apps.composio_app("salesforce", "quickbooks") is None
+
+
+def test_unconfigured_quickbooks_is_off_and_claims_no_callbacks(
+    composio_env, monkeypatch
+):
+    """Without its auth config it is not offered, and a denial-shaped
+    callback is not taken as a Composio one on its account."""
+    monkeypatch.delenv("COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID", raising=False)
+    for app in composio_apps.COMPOSIO_APPS.values():
+        if app.backend_env is not None:
+            monkeypatch.delenv(app.backend_env, raising=False)
+
+    assert composio_apps.composio_app("quickbooks", "quickbooks") is None
+    assert (
+        composio_auth.callback_step(
+            {"status": "failed", "connected_account_id": "ca_x"}
+        )
+        is None
+    )
 
 
 def test_the_builtin_row_is_visible_and_composio_only():

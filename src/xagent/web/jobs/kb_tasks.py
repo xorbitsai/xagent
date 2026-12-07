@@ -259,8 +259,6 @@ def _deepdoc_remote_wait_budget_remaining(job: BackgroundJob) -> tuple[int, int]
     if first_wait is None:
         return 0, budget
     first_at = datetime.fromisoformat(str(first_wait))
-    if first_at.tzinfo is None:
-        first_at = first_at.replace(tzinfo=timezone.utc)
     waited = max(0, int((datetime.now(timezone.utc) - first_at).total_seconds()))
     return waited, budget - waited
 

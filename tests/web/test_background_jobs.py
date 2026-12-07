@@ -45,6 +45,7 @@ from xagent.web.jobs.kb_tasks import (
     _MIGRATION_DEFERRED_AT_KEY,
     _MIGRATION_GIVE_UP_MESSAGE,
     _deepdoc_remote_not_before,
+    _human_duration,
     handle_kb_ingest_document,
 )
 from xagent.web.models.background_job import (
@@ -3179,6 +3180,25 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
         db.close()
 
 
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        pytest.param(0, "0 s", id="nothing"),
+        pytest.param(45, "45 s", id="seconds"),
+        pytest.param(60, "1 min", id="one-minute"),
+        pytest.param(125, "2 min 5 s", id="minutes-and-seconds"),
+        pytest.param(3600, "1 h", id="one-hour"),
+        pytest.param(7500, "2 h 5 min", id="hours-and-minutes"),
+        pytest.param(86400, "1 d", id="one-day"),
+        pytest.param(90000, "1 d 1 h", id="days-and-hours"),
+        pytest.param(-5, "0 s", id="a-clock-that-went-backwards"),
+    ],
+)
+def test_a_wait_is_reported_in_whole_units(seconds: int, expected: str):
+    """The failure message says how long a job waited in units a reader parses."""
+    assert _human_duration(seconds) == expected
+
+
 def test_kb_document_job_stamps_the_first_wait_of_the_budget(tmp_path, monkeypatch):
     """The budget counts from the first wait, not from the job's creation."""
 
@@ -4503,6 +4523,83 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
             is_admin=False,
             use_cache=False,
         ) == {file_id: "RUNNING"}
+    finally:
+        db.close()
+
+
+def test_kb_document_job_does_not_wait_when_it_lost_the_target_without_storing(
+    tmp_path, monkeypatch
+):
+    """A run that lost the target while it parsed has nothing to withdraw.
+
+    It registered no document, so nothing under the shared id is the newer
+    upload's to inherit: the run only has to notice that it no longer owns the
+    target, and ends without waiting and without taking the fence.
+    """
+    from xagent.web.services import kb_ingest_targets as targets
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
+    collection = "lost_target_kb"
+    file_id = "91919191-9191-4191-8191-919191919191"
+    fence = MagicMock()
+    monkeypatch.setattr(targets, "file_reference_lock", fence)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-lost-target.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-lost-target",
+            collection=collection,
+            file_id=file_id,
+            generation_id="92929292-9292-4292-8292-929292929292",
+            admit=True,
+        )
+        _, newer_job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            generation_id="93939393-9393-4393-8393-939393939393",
+            staged_dir="stage-newer",
+        )
+
+        def ingest_after_a_newer_upload_arrived(**_kwargs):
+            _admit_payload_target(db, newer_job, file_sha256="1" * 64)
+            return IngestionResult(
+                status="partial",
+                doc_id=None,
+                failed_step="parse_document",
+                message=deepdoc_remote_unavailable_message(RECOGNITION_REASON),
+                error_code="deepdoc_remote_unavailable",
+                retryable=True,
+            )
+
+        monkeypatch.setattr(
+            "xagent.web.jobs.kb_tasks.run_document_ingestion",
+            ingest_after_a_newer_upload_arrived,
+        )
+
+        result = handle_kb_ingest_document(db, job)
+
+        assert result["status"] == "superseded"
+        # No wait was queued, and nothing was fenced: this run had nothing
+        # under the id the newer upload now owns.
+        assert not fence.called
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            generation_id="93939393-9393-4393-8393-939393939393",
+        )
+        assert not staged_file.exists()
     finally:
         db.close()
 

@@ -984,10 +984,11 @@ def _checked_parameter(value: Any, kind: str) -> str:
     return text
 
 
-def connected_account() -> Mapping[str, Any]:
-    """The call's connected account (see ``using_connected_account``) as
-    Composio's API returns it. Raises ``ComposioProxyError`` when Composio
-    does not answer with an account."""
+def connected_account_base_url() -> str | None:
+    """The connected account's ``base_url`` as Composio keeps it (the call's
+    account, see ``using_connected_account``), None when it has none. Raises ``ComposioProxyError`` when
+    Composio does not answer with the account, or answers in a shape this
+    client does not know."""
     api_key = _required_env(COMPOSIO_API_KEY_ENV)
     connected_account_id = _connected_account_id()
     try:
@@ -1007,20 +1008,7 @@ def connected_account() -> Mapping[str, Any]:
     if not 200 <= status < 300:
         message, slug = _composio_refusal("Composio account lookup", status, answer)
         raise ComposioProxyError(message, status=status, slug=slug)
-    if not isinstance(answer, dict):
-        raise ComposioProxyError(
-            "Composio account lookup returned an unexpected answer"
-        )
-    return answer
-
-
-def connected_account_base_url() -> str | None:
-    """The connected account's ``base_url`` as Composio keeps it (the call's
-    account, see ``using_connected_account``), None when it has none. Raises ``ComposioProxyError`` when
-    Composio does not answer with the account, or answers in a shape this
-    client does not know."""
-    answer = connected_account()
-    data = answer.get("data")
+    data = answer.get("data") if isinstance(answer, dict) else None
     base_url = data.get("base_url") if isinstance(data, dict) else None
     if not isinstance(data, dict) or not isinstance(base_url, (str, type(None))):
         # Not the same as an account without a base_url: that is a fact about

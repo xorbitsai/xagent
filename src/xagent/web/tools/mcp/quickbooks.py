@@ -4,8 +4,9 @@ QuickBooks has no native Intuit client here: every grant is held by
 Composio's managed QuickBooks app, so this server only ever runs on a
 Composio grant and sends each call through Composio's proxy, which adds the
 token (see ``composio_proxy``). Every QuickBooks Online path lives under
-``/v3/company/<realm>``; the realm (company id) is read from the connected
-account once per process (``composio_apps.quickbooks_realm_id``).
+``/v3/company/<realm>``; the realm (company id) is the one the connect
+verified and stored as the grant's ``provider_user_id``, launched here as
+``QUICKBOOKS_REALM_ID`` (``tools.config._composio_grant_env``).
 
 The tools mirror the QuickBooks Online Accounting API rather than wrapping
 each entity: one query tool (QuickBooks' SQL-like query language), one
@@ -23,24 +24,29 @@ Errors are returned as ``{"status": "error", "message": ...}`` (see
 ``mcp_error_envelope``); QuickBooks' own ``Fault`` messages are passed on
 so the model can correct a request.
 
-Not verified against a live company yet: the realm's field on the
-connected account and the ``send`` call's empty body through the proxy are
-the parts to confirm first on stage.
+Every request asks for JSON (``Accept: application/json``): QuickBooks
+answers XML without it. Query and report answers are trimmed row by row to
+the output limit, so a long answer keeps the rows that fit.
+
+Not verified against a live company yet: the ``send`` call's empty body
+through the proxy is the part to confirm first on stage.
 """
 
-import functools
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from ....config import get_tool_max_output_length
 from ...composio_apps import (
     QUICKBOOKS_API_HOST,
     QUICKBOOKS_MINOR_VERSION,
-    quickbooks_realm_id,
+    QUICKBOOKS_REALM_ID_ENV,
+    QUICKBOOKS_REALM_RE,
 )
 from . import composio_proxy
 from .composio_metering import ComposioMeteringFastMCP
@@ -95,22 +101,16 @@ class QuickBooksError(Exception):
     """A QuickBooks or Composio refusal, worded for the model."""
 
 
-def _success(**payload: Any) -> str:
-    return json.dumps({"status": "success", **payload}, ensure_ascii=False)
-
-
 def _error(message: str) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-@functools.cache
 def _realm() -> str:
-    """The company this process serves; one grant is one company."""
-    realm = quickbooks_realm_id(composio_proxy.connected_account())
-    if realm is None:
+    """The company this process serves: the grant's verified realm."""
+    realm = (os.environ.get(QUICKBOOKS_REALM_ID_ENV) or "").strip()
+    if not QUICKBOOKS_REALM_RE.fullmatch(realm):
         raise QuickBooksError(
-            "The QuickBooks connection names no company. Reconnect QuickBooks "
-            "and choose the company on Intuit's page."
+            "The QuickBooks connection names no company. Reconnect QuickBooks."
         )
     return realm
 
@@ -159,7 +159,7 @@ def _request(
         f"https://{QUICKBOOKS_API_HOST}/v3/company/{_realm()}{path}",
         allowed_hosts=(QUICKBOOKS_API_HOST,),
         query={**(query or {}), "minorversion": QUICKBOOKS_MINOR_VERSION},
-        headers=headers,
+        headers={"Accept": "application/json", **(headers or {})},
         body=body,
         timeout=DEFAULT_TIMEOUT_SECONDS,
     )
@@ -200,6 +200,72 @@ def _result(data: Any) -> str:
     return success_with_capped_dict("result", data)
 
 
+def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
+    """The success envelope with ``rows``, halved until it fits the output
+    limit. ``success_with_capped_dict`` only trims top-level keys, which
+    would empty a query or report answer whole; this keeps the rows that
+    fit and says how many were dropped, with ``hint`` on how to read the
+    rest."""
+    limit = get_tool_max_output_length()
+
+    def build(kept: list[Any], note: bool) -> str:
+        payload: dict[str, Any] = {
+            "status": "success",
+            **fields,
+            "rows": kept,
+            "truncated": len(kept) < len(rows),
+        }
+        if note:
+            payload["message"] = (
+                f"Returned {len(kept)} of {len(rows)} rows; the rest did not "
+                f"fit the output limit. {hint}"
+            )
+        return json.dumps(payload, ensure_ascii=False)
+
+    kept = rows
+    response = build(kept, False)
+    while len(response) > limit and kept:
+        kept = kept[: len(kept) // 2]
+        response = build(kept, True)
+    if len(response) > limit:
+        # Only the note itself is still over an operator's tiny limit.
+        response = build(kept, False)
+    return response
+
+
+def _query_result(data: Any) -> str:
+    """A query answer with its records capped row by row.
+
+    ``QueryResponse`` holds one list, keyed by the queried entity, next to
+    ``startPosition``/``maxResults`` (a ``count(*)`` query holds
+    ``totalCount`` only)."""
+    answer = data.get("QueryResponse") if isinstance(data, dict) else None
+    if not isinstance(answer, dict):
+        return _result(data)
+    lists = {key: value for key, value in answer.items() if isinstance(value, list)}
+    if len(lists) != 1:
+        return _result(data)
+    ((entity, rows),) = lists.items()
+    paging = {key: value for key, value in answer.items() if key != entity}
+    return _capped_rows(
+        rows,
+        "Read fewer rows per call with MAXRESULTS and page with STARTPOSITION.",
+        entity=entity,
+        **paging,
+    )
+
+
+def _report_result(data: Any) -> str:
+    """A report with its top-level rows (``Rows.Row``) capped row by row."""
+    rows = data.get("Rows", {}).get("Row") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return _result(data)
+    rest = {key: value for key, value in data.items() if key not in ("Rows", "time")}
+    return _capped_rows(
+        rows, "Narrow the report period or filter it, e.g. by customer.", **rest
+    )
+
+
 @mcp.tool(annotations=READ_ONLY)
 def quickbooks_get_company_info() -> str:
     """
@@ -236,7 +302,8 @@ def quickbooks_query(query: str) -> str:
     are single-quoted.
     """
     return _run(
-        "query", lambda: _result(_request("GET", "/query", query={"query": query}))
+        "query",
+        lambda: _query_result(_request("GET", "/query", query={"query": query})),
     )
 
 
@@ -287,7 +354,7 @@ def quickbooks_get_report(
                 f"ProfitAndLoss, got {report_name!r}"
             )
         query = {str(name): str(value) for name, value in (params or {}).items()}
-        return _result(_request("GET", f"/reports/{report_name}", query=query))
+        return _report_result(_request("GET", f"/reports/{report_name}", query=query))
 
     return _run("report", call)
 
@@ -352,7 +419,8 @@ def quickbooks_update_entity(
             raise QuickBooksError(
                 "fields must include the record's Id and current SyncToken"
             )
-        body = {**fields, "sparse": True} if sparse else fields
+        # The argument wins over a "sparse" key copied into ``fields``.
+        body = {**fields, "sparse": sparse}
         return _result(_request("POST", f"/{segment}", body=body))
 
     return _run("update", call)

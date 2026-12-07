@@ -377,6 +377,12 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
         from .composio_auth import composio_app
 
         visible = visible and composio_app("google", "gmail") is not None
+    # QuickBooks connects through Composio only: without its switch a connect
+    # is refused, so the tile stays hidden whatever the row says.
+    if app.app_id == "quickbooks":
+        from .composio_auth import composio_app
+
+        visible = visible and composio_app("quickbooks", "quickbooks") is not None
 
     app_dict: Dict[str, Any] = {
         "id": app.app_id,

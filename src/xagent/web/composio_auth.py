@@ -353,8 +353,9 @@ def _identity_host_invalid_page(app_id: str) -> HTMLResponse:
         return _reject("composio_rejected").response
     return _page(
         f"{app.label} wasn't connected",
-        f"The {app.label} account Composio returned doesn't name an address "
-        f"this app can use, so {app.label} wasn't connected.",
+        f"The {app.label} account Composio returned doesn't name "
+        f"{app.identity_host_noun} this app can use, so {app.label} wasn't "
+        "connected.",
         f"Close this window, select Connect again, and {app.identity_host_help}",
         status_code=400,
     )
@@ -776,6 +777,10 @@ def fetch_provider_user_id(
             "parameters": [
                 {"name": name, "value": value, "type": "query"}
                 for name, value in app.identity_params
+            ]
+            + [
+                {"name": name, "value": value, "type": "header"}
+                for name, value in app.identity_headers
             ],
         },
     )

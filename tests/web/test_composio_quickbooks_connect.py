@@ -10,6 +10,7 @@ Composio's proxy. Composio is faked here; no request leaves the process.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -245,7 +246,9 @@ def test_an_actor_connect_stores_the_company_it_read(quickbooks):
     assert identity["endpoint"] == COMPANY_INFO_URL
     assert identity["method"] == "GET"
     assert identity["parameters"] == [
-        {"name": "minorversion", "value": "75", "type": "query"}
+        {"name": "minorversion", "value": "75", "type": "query"},
+        # QuickBooks answers XML unless asked for JSON.
+        {"name": "Accept", "value": "application/json", "type": "header"},
     ]
     (grant,) = _grants(db)
     assert (grant.provider, grant.provider_user_id, grant.token_type) == (
@@ -272,16 +275,27 @@ def test_a_connect_needs_no_provider_row(quickbooks, monkeypatch):
     assert response.status_code == 200, response.body
 
 
-def test_an_account_naming_no_company_is_refused_without_a_proxy_call(quickbooks):
+def test_an_account_naming_no_company_is_refused_without_a_proxy_call(
+    quickbooks, caplog
+):
     db, user, composio = quickbooks
-    composio.quickbooks_state = {}
+    composio.quickbooks_state = {"scope": "com.intuit.quickbooks.accounting"}
 
-    response = _connect_actor(db, user, composio)
+    with caplog.at_level(logging.WARNING):
+        response = _connect_actor(db, user, composio)
 
     assert response.status_code == 400
-    assert "choose the QuickBooks Online company" in response.body.decode()
+    body = response.body.decode()
+    assert "doesn't name a QuickBooks Online company" in body
+    assert "choose the QuickBooks Online company" in body
     assert _identity_reads(composio) == []
     assert _grants(db) == []
+    # Where the realm might be is logged by key name, never by value.
+    (line,) = [
+        r.getMessage() for r in caplog.records if "names no realm" in r.getMessage()
+    ]
+    assert "state.val keys=['scope']" in line
+    assert "com.intuit" not in line
 
 
 def test_a_reply_without_company_info_is_refused(quickbooks):
@@ -290,8 +304,11 @@ def test_a_reply_without_company_info_is_refused(quickbooks):
 
     response = _connect_actor(db, user, composio)
 
-    assert response.status_code != 200
+    assert response.status_code == 503
+    assert "can't be connected right now" in response.body.decode()
     assert _grants(db) == []
+    # The account the refused connect activated is deleted.
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[-1]}"]
 
 
 def test_a_web_connect_goes_through_composio(quickbooks):
@@ -312,3 +329,65 @@ def test_a_web_connect_goes_through_composio(quickbooks):
     assert grant.resource_owner_key is None
     assert (grant.provider, grant.provider_user_id) == ("quickbooks", REALM)
     assert _flow_cookies(browser) == []
+
+
+# --- Launch and catalog ---------------------------------------------------------
+
+
+def test_the_launch_carries_the_verified_realm(monkeypatch):
+    from xagent.web.tools import config as tools_config
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "key")
+
+    env = tools_config._composio_grant_env(
+        app_id="quickbooks",
+        connected_account_id="ca_1",
+        composio_user_id="xagent-user",
+        provider_user_id=REALM,
+    )
+
+    assert env["QUICKBOOKS_REALM_ID"] == REALM
+
+
+def test_a_grant_without_a_realm_is_reported_unavailable(monkeypatch):
+    from xagent.web.tools import config as tools_config
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "key")
+
+    with pytest.raises(tools_config._OAuthInstanceUrlRequired):
+        tools_config._composio_grant_env(
+            app_id="quickbooks",
+            connected_account_id="ca_1",
+            composio_user_id="xagent-user",
+        )
+
+
+def test_other_apps_get_no_realm(monkeypatch):
+    from xagent.web.tools import config as tools_config
+
+    monkeypatch.setenv("COMPOSIO_API_KEY", "key")
+
+    env = tools_config._composio_grant_env(
+        app_id="salesforce",
+        connected_account_id="ca_1",
+        composio_user_id="xagent-user",
+        provider_user_id="005Hs00000AbCdEFGH",
+    )
+
+    assert "QUICKBOOKS_REALM_ID" not in env
+
+
+@pytest.mark.parametrize("switch", ["composio", None])
+def test_the_catalog_shows_quickbooks_only_with_its_switch_on(monkeypatch, switch):
+    from xagent.web.mcp_apps import _app_to_dict
+
+    if switch is None:
+        monkeypatch.delenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", switch)
+    app = get_builtin_public_mcp_app("quickbooks")
+    assert app is not None
+
+    shown = _app_to_dict(PublicMCPApp(**{**app, "is_visible_in_connector": True}))
+
+    assert shown["is_visible_in_connector"] is (switch is not None)

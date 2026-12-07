@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from sqlalchemy.orm import Session
 
@@ -328,9 +328,23 @@ def _staged_document_generation_lock(
         yield current
 
 
+class _StagedDocumentWithdrawal(NamedTuple):
+    """What a withdrawal before a wait left for the terminal rollback.
+
+    ``may_wait`` false means this run has to report instead of waiting. The
+    steps it took before that matter to the rollback that follows: of them,
+    only the document deletion leaves it with nothing left to delete, and a
+    second deletion for a row that is already gone reads as a rollback that
+    failed.
+    """
+
+    may_wait: bool
+    document_deleted: bool
+
+
 def _withdraw_staged_document_for_deferral(
     db: Session, payload: dict[str, Any], result: IngestionResult
-) -> bool:
+) -> _StagedDocumentWithdrawal:
     """Undo what this run stored, before the job waits.
 
     The row a run registered must not outlive it: the next upload of the same
@@ -358,16 +372,19 @@ def _withdraw_staged_document_for_deferral(
     SQLite the database's write lock, until the deletion and the status clear
     are done, so no admission can land between that answer and them.
 
-    Returns whether the job may wait: False when a newer upload owns the target
-    (this run is superseded and must remove nothing) or when the ownership
-    answer could not be fenced or acted on.
+    Returns whether the job may wait, along with whether the document this run
+    registered is already gone: when a step after the deletion fails, the
+    terminal rollback must not ask for that row again. Every other step it
+    takes is still the terminal rollback's to finish.
     """
-    from ..api.kb import _rollback_ingested_document
+    from ..api.kb import _ingested_document_identity, _rollback_ingested_document
 
+    created, doc_id = _ingested_document_identity(result)
+    document_deleted = False
     try:
         with _staged_document_generation_lock(db, payload) as current:
             if not current:
-                return False
+                return _StagedDocumentWithdrawal(False, False)
             _rollback_ingested_document(
                 collection_name=str(payload["collection"]),
                 result=result,
@@ -375,13 +392,17 @@ def _withdraw_staged_document_for_deferral(
                 is_admin=bool(payload.get("is_admin", False)),
                 label="recognition wait",
             )
+            # Reached only when the deletion, if this run had one to make,
+            # finished: _rollback_ingested_document raises otherwise.
+            document_deleted = bool(created and doc_id)
         # A collection this upload created is empty again, so its metadata goes
         # under the same rule the terminal rollback uses: new and empty only.
-        return _cleanup_failed_staged_job_collection_metadata_if_current(
+        may_wait = _cleanup_failed_staged_job_collection_metadata_if_current(
             db,
             payload,
             context="background staged document recognition wait",
         )
+        return _StagedDocumentWithdrawal(may_wait, document_deleted)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Could not withdraw the document of the KB ingest job for "
@@ -390,7 +411,7 @@ def _withdraw_staged_document_for_deferral(
             payload.get("user_id"),
             exc,
         )
-        return False
+        return _StagedDocumentWithdrawal(False, document_deleted)
 
 
 def _defer_deepdoc_remote_unavailable(
@@ -757,6 +778,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             # the newer upload's now -- and a newer upload taking the target
             # over while this run waits is handled by the generation check.
             attempt = _deepdoc_remote_wait_number(job, result)
+            document_deleted = False
             if attempt is None:
                 result_payload["message"] = _deepdoc_remote_failure_message(result)
             else:
@@ -765,18 +787,26 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 unwaitable = _deepdoc_remote_unwaitable_message(job, result)
                 if unwaitable is not None:
                     result_payload["message"] = unwaitable
-                elif _withdraw_staged_document_for_deferral(db, payload, result):
-                    raise _defer_deepdoc_remote_unavailable(
-                        db,
-                        job,
-                        result,
-                        attempt=attempt,
+                else:
+                    withdrawal = _withdraw_staged_document_for_deferral(
+                        db, payload, result
                     )
+                    # Told to the terminal rollback below: a deletion it already
+                    # made must not be asked for a second time.
+                    document_deleted = withdrawal.document_deleted
+                    if withdrawal.may_wait:
+                        raise _defer_deepdoc_remote_unavailable(
+                            db,
+                            job,
+                            result,
+                            attempt=attempt,
+                        )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
             result,
             api_result=api_result,
+            document_deleted=document_deleted,
         )
         if rollback_api_result is False:
             _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -1209,6 +1239,7 @@ def _rollback_failed_staged_document_ingestion(
     *,
     api_result: KBApiOperationResult[Any],
     delete_found_document: bool = False,
+    document_deleted: bool = False,
 ) -> KBApiOperationResult[Any]:
     from ..api.kb import _rollback_failed_cloud_ingestion
 
@@ -1247,6 +1278,7 @@ def _rollback_failed_staged_document_ingestion(
                     had_existing_file=False,
                     embedding_model_id=embedding_model_id,
                     delete_found_document=delete_found_document,
+                    document_deleted=document_deleted,
                 )
             ),
         )
@@ -1267,6 +1299,7 @@ def _rollback_failed_staged_document_ingestion_if_current(
     result: IngestionResult,
     *,
     api_result: KBApiOperationResult[Any],
+    document_deleted: bool = False,
 ) -> KBApiOperationResult[Any] | Literal[False]:
     from ..api.kb import _ingested_document_identity
 
@@ -1288,12 +1321,17 @@ def _rollback_failed_staged_document_ingestion_if_current(
                     and doc_id
                     and _staged_document_found_is_a_placeholder(db, payload, doc_id)
                 ),
+                document_deleted=document_deleted,
             )
     if _is_staged_document_generation_latest(db, payload):
         # Still the owner: only the barrier was missing, so roll back as before
         # and delete no row this run found.
         return _rollback_failed_staged_document_ingestion(
-            db, payload, result, api_result=api_result
+            db,
+            payload,
+            result,
+            api_result=api_result,
+            document_deleted=document_deleted,
         )
     _cleanup_staged_document_input(payload)
     return False

@@ -4591,6 +4591,71 @@ def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
         db.close()
 
 
+def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
+    tmp_path, monkeypatch
+):
+    """A withdrawal that removed the document is not asked to remove it twice.
+
+    The wait's withdrawal deletes the row this run registered and then clears a
+    newly created, now empty collection. When that second step fails, the run
+    reports the recognition failure and the terminal rollback finishes the rest
+    -- but a second deletion of the row that is already gone would answer
+    "not found" and turn the whole report into "Failed to fully roll back".
+    """
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+
+    from xagent.web.api import kb as kb_api_module
+
+    real_cleanup = kb_api_module._cleanup_collection_metadata_after_failed_ingest
+
+    async def refuse_the_cleanup_the_wait_runs(**kwargs):
+        if kwargs["context"] == "background staged document recognition wait":
+            raise RuntimeError("collection metadata store is unreachable")
+        await real_cleanup(**kwargs)
+
+    monkeypatch.setattr(
+        kb_api_module,
+        "_cleanup_collection_metadata_after_failed_ingest",
+        refuse_the_cleanup_the_wait_runs,
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdrawn-twice.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-withdrawn-twice",
+            collection="withdrawn_twice_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="51515151-5151-4151-8151-515151515151",
+            admit=True,
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        # The recognition failure itself, not a rollback that could not finish.
+        assert str(raised.value) == deepdoc_remote_unavailable_message(
+            RECOGNITION_REASON
+        )
+        assert "Failed to fully roll back" not in str(raised.value)
+        # The document the withdrawal removed stays removed, the rest of the
+        # rollback still ran, and the upload's staged file is gone.
+        assert _listed_document_ids("withdrawn_twice_kb", int(user.id)) == []
+        assert _collection_metadata("withdrawn_twice_kb") is None
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+    finally:
+        db.close()
+
+
 def test_kb_document_job_ends_when_a_newer_upload_takes_the_target_while_it_parses(
     tmp_path, monkeypatch
 ):

@@ -78,7 +78,7 @@ def _downgrade(migration, connection):
         migration.downgrade()
 
 
-def test_upgrade_inserts_the_hidden_row(tmp_path):
+def test_upgrade_inserts_the_row(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
     migration = _load_migration_module()
     with engine.begin() as connection:
@@ -97,7 +97,7 @@ def test_upgrade_inserts_the_hidden_row(tmp_path):
     assert row["name"] == "QuickBooks"
     assert row["transport"] == "oauth"
     assert row["provider_name"] == "quickbooks"
-    assert row["is_visible_in_connector"] == 0
+    assert row["is_visible_in_connector"] == 1
     launch = json.loads(row["launch_config"])
     assert launch == {
         "command": "python",

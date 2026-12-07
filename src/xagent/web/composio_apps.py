@@ -69,7 +69,12 @@ class ComposioApp(NamedTuple):
     # minted for this provider and is refused under any other.
     provider: str
     label: str
-    backend_env: str
+    # The env switch that sends the app's new connects through Composio
+    # ("composio"; anything else keeps them native). None for a Composio-only
+    # app, which has no native client: it always goes through Composio, and
+    # whether it is offered at all follows its Composio settings
+    # (``composio_config_present``).
+    backend_env: str | None
     auth_config_env: str
     toolkit_slug: str
     # GET this through the proxy with ``identity_params`` as its query;
@@ -145,7 +150,6 @@ _SALESFORCE_HOST_RE = re.compile(
 _VISIBLE_ASCII_RE = re.compile(r"[!-~]+")
 
 QUICKBOOKS_APP_ID = "quickbooks"
-QUICKBOOKS_AUTH_BACKEND_ENV = "XAGENT_QUICKBOOKS_AUTH_BACKEND"
 COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV = "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
 # QuickBooks Online's production API host. Composio's managed QuickBooks app
 # is a production app, and production keys never reach sandbox companies, so
@@ -385,8 +389,9 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         identity_host_help=_SALESFORCE_IDENTITY_HOST_HELP,
         web_start=True,
     ),
-    # Composio-only: no native Intuit client exists, so both web and actor
-    # connects go through Composio's managed QuickBooks app (ITDEV-1136).
+    # Composio-only (no backend switch): no native Intuit client exists, so
+    # both web and actor connects go through Composio's managed QuickBooks
+    # app (ITDEV-1136), offered wherever its auth config is set.
     # The grant records the realm it read, but like every app that is not
     # multi_account, a reconnect replaces the owner's grant whatever the
     # company: one company per owner.
@@ -394,7 +399,7 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         app_id=QUICKBOOKS_APP_ID,
         provider=QUICKBOOKS_APP_ID,
         label="QuickBooks",
-        backend_env=QUICKBOOKS_AUTH_BACKEND_ENV,
+        backend_env=None,
         auth_config_env=COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV,
         toolkit_slug=QUICKBOOKS_APP_ID,
         identity_url=_quickbooks_company_info_url,
@@ -468,6 +473,8 @@ def composio_web_app(provider: str, app_id: str | None) -> ComposioApp | None:
 
 
 def _uses_composio(app: ComposioApp) -> bool:
+    if app.backend_env is None:
+        return True
     backend = (_env(app.backend_env) or "native").lower()
     if (
         backend not in ("native", AUTH_BACKEND)

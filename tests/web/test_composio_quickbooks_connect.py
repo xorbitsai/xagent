@@ -1,9 +1,9 @@
 """QuickBooks connects through Composio-hosted auth (ITDEV-1136).
 
-QuickBooks has no native Intuit client: with
-``XAGENT_QUICKBOOKS_AUTH_BACKEND=composio`` both Toby (actor) and web
-connects go through Composio's ``quickbooks`` toolkit, without any
-``oauth_providers`` row. The grant is keyed by the company (realm) the
+QuickBooks has no native Intuit client and no backend switch: both Toby
+(actor) and web connects always go through Composio's ``quickbooks``
+toolkit, without any ``oauth_providers`` row, and the catalog offers it only
+where its Composio auth config is set. The grant is keyed by the company (realm) the
 connected account names, after that company's CompanyInfo is read through
 Composio's proxy. Composio is faked here; no request leaves the process.
 """
@@ -91,7 +91,6 @@ def composio(monkeypatch) -> QuickBooksComposio:
 
 @pytest.fixture
 def quickbooks_env(composio_env, monkeypatch):
-    monkeypatch.setenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", "composio")
     monkeypatch.setenv("COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID", QUICKBOOKS_AUTH_CONFIG_ID)
 
 
@@ -176,28 +175,26 @@ def test_quickbooks_is_registered_on_composios_quickbooks_toolkit():
         "quickbooks",
         True,
     )
-    assert app.backend_env == "XAGENT_QUICKBOOKS_AUTH_BACKEND"
+    # Composio-only: no backend switch.
+    assert app.backend_env is None
     assert app.auth_config_env == "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
 
 
-def test_quickbooks_follows_its_own_switch(monkeypatch):
-    monkeypatch.delenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", raising=False)
-    assert composio_apps.composio_web_app("quickbooks", "quickbooks") is None
-
-    monkeypatch.setenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", "composio")
+def test_quickbooks_always_goes_through_composio():
     app = composio_apps.composio_web_app("quickbooks", "quickbooks")
     assert app is not None and app.app_id == "quickbooks"
+    assert composio_apps.composio_app("quickbooks", "quickbooks") is app
     # Only ever started under its own provider.
     assert composio_apps.composio_app("salesforce", "quickbooks") is None
 
 
-def test_the_builtin_row_ships_hidden_and_composio_only():
+def test_the_builtin_row_is_visible_and_composio_only():
     app = get_builtin_public_mcp_app("quickbooks")
 
     assert app is not None
     assert app["transport"] == "oauth"
     assert app["provider_name"] == "quickbooks"
-    assert app["is_visible_in_connector"] is False
+    assert app["is_visible_in_connector"] is True
     assert "env_mapping" not in app["launch_config"]
     assert app["launch_config"]["args"] == ["-m", "xagent.web.tools.mcp.quickbooks"]
 
@@ -377,17 +374,31 @@ def test_other_apps_get_no_realm(monkeypatch):
     assert "QUICKBOOKS_REALM_ID" not in env
 
 
-@pytest.mark.parametrize("switch", ["composio", None])
-def test_the_catalog_shows_quickbooks_only_with_its_switch_on(monkeypatch, switch):
+@pytest.mark.parametrize(
+    "unset",
+    [
+        None,
+        "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID",
+        "COMPOSIO_API_KEY",
+        "COMPOSIO_USER_ID_SECRET",
+    ],
+)
+def test_the_catalog_shows_quickbooks_only_where_composio_is_configured(
+    monkeypatch, unset
+):
     from xagent.web.mcp_apps import _app_to_dict
 
-    if switch is None:
-        monkeypatch.delenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("XAGENT_QUICKBOOKS_AUTH_BACKEND", switch)
+    for name in (
+        "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID",
+        "COMPOSIO_API_KEY",
+        "COMPOSIO_USER_ID_SECRET",
+    ):
+        monkeypatch.setenv(name, "set")
+    if unset is not None:
+        monkeypatch.delenv(unset)
     app = get_builtin_public_mcp_app("quickbooks")
     assert app is not None
 
-    shown = _app_to_dict(PublicMCPApp(**{**app, "is_visible_in_connector": True}))
+    shown = _app_to_dict(PublicMCPApp(**app))
 
-    assert shown["is_visible_in_connector"] is (switch is not None)
+    assert shown["is_visible_in_connector"] is (unset is None)

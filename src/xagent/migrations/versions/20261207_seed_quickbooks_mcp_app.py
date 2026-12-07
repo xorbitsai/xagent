@@ -1,4 +1,4 @@
-"""seed built-in QuickBooks (Composio OAuth) MCP connector, hidden
+"""seed built-in QuickBooks (Composio OAuth) MCP connector
 
 Revision ID: 20261207_seed_quickbooks
 Revises: 20261203_enable_chargebee
@@ -64,8 +64,9 @@ ROW = {
     "provider_name": APP_ID,
     "category": "Accounting",
     "oauth_scopes": ["com.intuit.quickbooks.accounting"],
-    # Hidden until verified against a live company (ITDEV-1136).
-    "is_visible_in_connector": False,
+    # The catalog still shows it only where its Composio settings are
+    # configured (mcp_apps), so a deployment without them never offers it.
+    "is_visible_in_connector": True,
     "launch_config": {
         "command": "python",
         "args": ["-m", "xagent.web.tools.mcp.quickbooks"],

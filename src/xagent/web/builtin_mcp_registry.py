@@ -1763,16 +1763,15 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             "transport": "oauth",
             # Composio-only: there is no oauth_providers row for this
             # provider. Every connect goes through Composio's managed
-            # QuickBooks app (composio_apps.COMPOSIO_APPS["quickbooks"],
-            # XAGENT_QUICKBOOKS_AUTH_BACKEND=composio), which grants the one
-            # Accounting scope below; a native start has no client to use.
+            # QuickBooks app (composio_apps.COMPOSIO_APPS["quickbooks"]),
+            # which grants the one Accounting scope below.
             "provider_name": "quickbooks",
             "category": "Accounting",
             "oauth_scopes": ["com.intuit.quickbooks.accounting"],
-            # Hidden until verified against a live company (ITDEV-1136),
-            # the rollout chargebee and zoho-desk followed; flipped by a
-            # follow-up migration.
-            "is_visible_in_connector": False,
+            # Visible, but the catalog shows it only where its Composio
+            # settings are configured (mcp_apps): setting
+            # COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID is what rolls it out.
+            "is_visible_in_connector": True,
             # No env_mapping: a Composio grant launches with Composio's ids
             # instead (tools.config._composio_grant_env).
             "launch_config": {

@@ -151,6 +151,13 @@ _HUBSPOT_TOOL_GUIDANCE = {
         "property value or to conclude that contact records are inaccessible. "
         "After resolving the internal property name, call search_crm_objects."
     ),
+    "get_organization_details": (
+        " Use this tool when the user asks which HubSpot account or portal "
+        "this connection targets, or whether it is connected to the wrong "
+        "account. Answer from the portal name and ID it returns; do not infer "
+        "the account from other tool results or guess it. If it fails, tell "
+        "the user you could not verify the account instead of concluding one."
+    ),
     "get_user_details": (
         " Use this tool to verify contact read access when a contact record tool "
         "is unavailable or rejects a lookup. Report only the access status this "

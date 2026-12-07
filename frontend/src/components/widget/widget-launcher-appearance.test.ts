@@ -1,0 +1,267 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import {
+  evaluateWidgetScript,
+  isWidgetAppearanceRequest,
+  openWidget,
+  stubWidgetFetch,
+} from "@/test-utils/widget-script"
+
+const HOST = "https://chat.example"
+const ICON_PATH = `/uploads/widget_appearance/agent_7_${"a".repeat(32)}.png`
+
+function runWidget(attributes: Record<string, string> = { "data-widget-key": "widget/secret" }) {
+  const script = document.createElement("script")
+  script.src = `${HOST}/widget.js`
+  for (const [name, value] of Object.entries(attributes)) {
+    script.setAttribute(name, value)
+  }
+  document.body.appendChild(script)
+  Object.defineProperty(document, "currentScript", { configurable: true, value: script })
+  evaluateWidgetScript()
+}
+
+function fab() {
+  const element = document.querySelector<HTMLButtonElement>(".xagent-widget-fab")
+  if (!element) throw new Error("widget button not mounted")
+  return element
+}
+
+function styleText() {
+  return document.head.querySelector("style")!.innerHTML
+}
+
+function appearanceResponse(body: unknown) {
+  return Promise.resolve(Response.json(body))
+}
+
+// Reading a Response body takes more than a few microtasks in jsdom.
+async function settle() {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+describe("widget launcher appearance", () => {
+  let currentScriptDescriptor: PropertyDescriptor | undefined
+  const fetchMock = vi.fn()
+  const appearanceFetch = vi.fn()
+
+  beforeEach(() => {
+    currentScriptDescriptor = Object.getOwnPropertyDescriptor(document, "currentScript")
+    document.head.innerHTML = ""
+    document.body.innerHTML = ""
+    localStorage.clear()
+    localStorage.setItem("xagent_guest_id", "guest-fixed")
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(Response.json({ ticket: "t", agent_id: 1 }))
+    appearanceFetch.mockReset()
+    appearanceFetch.mockImplementation(() => Promise.resolve(new Response(null, { status: 404 })))
+    stubWidgetFetch(vi.stubGlobal, fetchMock, appearanceFetch)
+  })
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    for (const container of document.querySelectorAll(".xagent-widget-container")) {
+      container.remove()
+    }
+    await Promise.resolve()
+    if (currentScriptDescriptor) {
+      Object.defineProperty(document, "currentScript", currentScriptDescriptor)
+    } else {
+      Reflect.deleteProperty(document, "currentScript")
+    }
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it("asks for the owner appearance by widget key without credentials", () => {
+    runWidget()
+
+    expect(appearanceFetch).toHaveBeenCalledTimes(1)
+    const [url, init] = appearanceFetch.mock.calls[0]
+    expect(url).toBe(`${HOST}/api/widget/appearance?widget_key=widget%2Fsecret`)
+    expect(init).toEqual({ credentials: "omit" })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("holds the launcher hidden until the appearance is applied", async () => {
+    let resolve!: (response: Response) => void
+    appearanceFetch.mockReturnValueOnce(new Promise<Response>((r) => { resolve = r }))
+    runWidget({ "data-widget-key": "k", "data-button-color": "#112233" })
+
+    expect(fab()).toHaveClass("xagent-widget-fab-pending")
+    expect(styleText()).toMatch(/\.xagent-widget-fab-pending \{\s*visibility: hidden;/)
+
+    resolve(Response.json({ launcher_color: "#abcdef", launcher_icon_color: "#123456" }))
+    await settle()
+
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+    expect(fab()).toHaveClass("xagent-widget-fab-enter")
+    expect(fab().style.backgroundColor).toBe("rgb(171, 205, 239)")
+    expect(fab().style.color).toBe("rgb(18, 52, 86)")
+    expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe("rgba(171, 205, 239, 0.45)")
+  })
+
+  it("keeps the attribute colors when the owner saved none", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_color: null }))
+    runWidget({ "data-widget-key": "k", "data-button-color": "#112233", "data-icon-color": "#445566" })
+    await settle()
+
+    expect(fab().style.backgroundColor).toBe("")
+    expect(fab().style.color).toBe("")
+    expect(styleText()).toContain("background-color: #112233;")
+    expect(styleText()).toContain("color: #445566;")
+    expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe("rgba(17, 34, 51, 0.45)")
+  })
+
+  it.each([
+    ["a failed request", () => Promise.resolve(new Response(null, { status: 500 }))],
+    ["a network error", () => Promise.reject(new TypeError("offline"))],
+    ["a synchronous throw", () => { throw new TypeError("blocked") }],
+    ["a body that is not JSON", () => Promise.resolve(new Response("nope", { status: 200 }))],
+  ])("reveals the default launcher after %s", async (_label, respond) => {
+    appearanceFetch.mockImplementationOnce(respond)
+    runWidget()
+    await settle()
+
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    expect(fab().querySelector("svg")).not.toBeNull()
+    expect(fab().style.backgroundColor).toBe("")
+  })
+
+  it("reveals the launcher after the timeout and applies a late appearance", async () => {
+    vi.useFakeTimers()
+    let resolve!: (response: Response) => void
+    appearanceFetch.mockReturnValueOnce(new Promise<Response>((r) => { resolve = r }))
+    runWidget()
+
+    vi.advanceTimersByTime(1499)
+    expect(fab()).toHaveClass("xagent-widget-fab-pending")
+    vi.advanceTimersByTime(1)
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+
+    vi.useRealTimers()
+    resolve(Response.json({ launcher_color: "#ff0000", launcher_animation: "none" }))
+    await settle()
+
+    expect(fab().style.backgroundColor).toBe("rgb(255, 0, 0)")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).toHaveClass("xagent-widget-fab-enter")
+  })
+
+  it("ignores values that do not pass its own checks", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({
+      launcher_color: "red; background-image: url(x)",
+      launcher_icon_color: "#12345",
+      launcher_icon_url: "https://evil.example/icon.png",
+      launcher_animation: "spin",
+    }))
+    runWidget()
+    await settle()
+
+    expect(fab().style.backgroundColor).toBe("")
+    expect(fab().style.color).toBe("")
+    expect(fab().querySelector("img")).toBeNull()
+    expect(fab().querySelector("svg")).not.toBeNull()
+    // Any value other than "none" keeps the default pulse.
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+  })
+
+  it.each([
+    "/uploads/widget_appearance/agent_7_short.png",
+    `/uploads/agent_logos/agent_7_${"a".repeat(32)}.png`,
+    `//evil.example/uploads/widget_appearance/agent_7_${"a".repeat(32)}.png`,
+    `/uploads/widget_appearance/agent_7_${"a".repeat(32)}.svg`,
+    `${ICON_PATH}\n`,
+  ])("rejects the launcher icon path %j", async (path) => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_icon_url: path }))
+    runWidget()
+    await settle()
+
+    expect(fab().querySelector("img")).toBeNull()
+  })
+
+  it("shows the owner icon while closed and the minimize icon while open", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_icon_url: ICON_PATH }))
+    runWidget()
+    await settle()
+
+    const img = fab().querySelector("img")
+    expect(img).not.toBeNull()
+    expect(img!.getAttribute("src")).toBe(`${HOST}${ICON_PATH}`)
+    expect(img!.getAttribute("alt")).toBe("")
+    expect(fab().querySelector("svg")).toBeNull()
+
+    openWidget()
+    expect(fab().querySelector("img")).toBeNull()
+    expect(fab().querySelector("svg")).not.toBeNull()
+
+    fab().click()
+    expect(fab().querySelector("img")?.getAttribute("src")).toBe(`${HOST}${ICON_PATH}`)
+  })
+
+  it("falls back to the chat icon when the owner icon fails to load", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_icon_url: ICON_PATH }))
+    runWidget()
+    await settle()
+
+    fab().querySelector("img")!.dispatchEvent(new Event("error"))
+
+    expect(fab().querySelector("img")).toBeNull()
+    expect(fab().querySelector("svg")).not.toBeNull()
+  })
+
+  it("stops the pulse on the first open and does not bring it back", async () => {
+    runWidget()
+    await settle()
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+
+    openWidget()
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    fab().click()
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+  })
+
+  it("does not apply an appearance that arrives after teardown", async () => {
+    let resolve!: (response: Response) => void
+    appearanceFetch.mockReturnValueOnce(new Promise<Response>((r) => { resolve = r }))
+    runWidget()
+    const button = fab()
+
+    document.querySelector(".xagent-widget-container")!.remove()
+    await settle()
+    resolve(Response.json({ launcher_color: "#ff0000", launcher_icon_url: ICON_PATH }))
+    await settle()
+
+    expect(button.style.backgroundColor).toBe("")
+    expect(button.querySelector("img")).toBeNull()
+  })
+
+  it("turns the launcher animations off for reduced motion", () => {
+    runWidget()
+
+    expect(styleText()).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.xagent-widget-fab-enter,\s*\.xagent-widget-fab-pulse \{\s*animation: none;/,
+    )
+  })
+
+  it("does not ask for an appearance on the legacy token channel", async () => {
+    runWidget({ "data-token": "legacy" })
+    await settle()
+
+    expect(appearanceFetch).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.some(([url]) => isWidgetAppearanceRequest(url))).toBe(false)
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+  })
+
+  it("does not ask for an appearance in session mode", async () => {
+    runWidget({ "data-encrypted-context": `grant-${Math.random()}` })
+    await settle()
+
+    expect(appearanceFetch).not.toHaveBeenCalled()
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+  })
+})

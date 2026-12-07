@@ -316,6 +316,7 @@ export default defineConfig({
       "src/components/widget/widget-history-list.test.tsx",
       "src/components/widget/widget-history-view.test.tsx",
       "src/components/widget/widget-open.test.ts",
+      "src/components/widget/widget-launcher-appearance.test.ts",
       "src/components/widget/public-agent-chat-page.test.tsx",
       "src/components/widget/public-agent-chat-page.voice.test.tsx",
       "src/components/widget/session-agent-chat-page.test.tsx",

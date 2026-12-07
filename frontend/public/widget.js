@@ -1053,8 +1053,11 @@
   var HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
   var LAUNCHER_ICON_PATH =
     /^\/uploads\/widget_appearance\/(agent|workforce)_\d+_[0-9a-f]{32}\.(png|jpg|webp)$/;
+  var SHORT_HEX_COLOR = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
   var launcherIconSrc = null;
-  var launcherPulse = true;
+  // Only an owner's explicit "pulse" turns the pulse on, so embeds without a
+  // saved choice (and the session and token channels) look as before.
+  var launcherPulse = false;
   var launcherRevealed = false;
 
   function showClosedIcon() {
@@ -1065,19 +1068,37 @@
     var img = document.createElement('img');
     img.src = launcherIconSrc;
     img.alt = '';
-    // A broken image must not leave a blank button behind.
+    // A broken image must not leave a blank button behind, now or on any
+    // later close.
     img.onerror = function () {
+      launcherIconSrc = null;
       if (fab.contains(img)) fab.innerHTML = chatIcon;
     };
     fab.innerHTML = '';
     fab.appendChild(img);
   }
 
-  function pulseColor(hex) {
-    if (!HEX_COLOR.test(hex || '')) return null;
-    var value = parseInt(hex.slice(1), 16);
-    return 'rgba(' + ((value >> 16) & 255) + ', ' + ((value >> 8) & 255) + ', ' +
-      (value & 255) + ', 0.45)';
+  // The pulse ring in the launcher color: #rgb and #rrggbb directly, any other
+  // CSS color (a data-button-color such as "red" or "rgb(...)") through
+  // color-mix where the browser has it; otherwise the stylesheet's gray.
+  function pulseColor(color) {
+    var value = (color || '').trim();
+    var short = SHORT_HEX_COLOR.exec(value);
+    if (short) {
+      value = '#' + short[1] + short[1] + short[2] + short[2] + short[3] + short[3];
+    }
+    if (HEX_COLOR.test(value)) {
+      var rgb = parseInt(value.slice(1), 16);
+      return 'rgba(' + ((rgb >> 16) & 255) + ', ' + ((rgb >> 8) & 255) + ', ' +
+        (rgb & 255) + ', 0.45)';
+    }
+    var mixed = 'color-mix(in srgb, ' + value + ' 45%, transparent)';
+    var canCheck = window.CSS && typeof window.CSS.supports === 'function';
+    if (value && canCheck && window.CSS.supports('color', value) &&
+        window.CSS.supports('color', mixed)) {
+      return mixed;
+    }
+    return null;
   }
 
   function setLauncherPulse(enabled) {
@@ -1100,7 +1121,7 @@
       launcherIconSrc = host + appearance.launcher_icon_url;
       if (!isOpen) showClosedIcon();
     }
-    setLauncherPulse(appearance.launcher_animation !== 'none');
+    setLauncherPulse(appearance.launcher_animation === 'pulse');
   }
 
   function revealLauncher() {
@@ -1142,10 +1163,19 @@
       });
   }
 
-  var attributeButtonColor = scriptTag.getAttribute('data-button-color');
-  if (pulseColor(attributeButtonColor)) {
-    fab.style.setProperty('--xagent-widget-pulse-color', pulseColor(attributeButtonColor));
+  var attributePulseColor = pulseColor(scriptTag.getAttribute('data-button-color'));
+  if (attributePulseColor) {
+    fab.style.setProperty('--xagent-widget-pulse-color', attributePulseColor);
   }
+  // Each animation runs once: a launcher that is hidden and shown again (the
+  // mobile panel hides it while open) must not replay it.
+  fab.addEventListener('animationend', function (event) {
+    if (event.animationName === 'xagent-widget-fab-enter') {
+      fab.classList.remove('xagent-widget-fab-enter');
+    } else if (event.animationName === 'xagent-widget-fab-pulse') {
+      fab.classList.remove('xagent-widget-fab-pulse');
+    }
+  });
   showClosedIcon();
   // In the no-ready mobile states, this is the only dismiss control the
   // panel has at all -- an unlabeled icon-only button leaves a screen
@@ -1263,6 +1293,9 @@
   // resulting size to the iframe only when the attribute asked to expand.
   // Later opens keep whatever size was last set.
   function openPanel() {
+    // The launcher is the minimize control: an open while the appearance is
+    // still loading must not leave it hidden.
+    revealLauncher();
     var expandedOnFirstOpen = false;
     if (!initialSizeApplied) {
       initialSizeApplied = true;
@@ -1275,8 +1308,10 @@
     isOpen = true;
     hasOpened = true;
     panel.classList.add('open');
-    // The pulse only invites the first open.
+    // The pulse only invites the first open, and the entrance has done its
+    // job by now.
     fab.classList.remove('xagent-widget-fab-pulse');
+    fab.classList.remove('xagent-widget-fab-enter');
     fab.innerHTML = minimizeIcon;
     fab.setAttribute('aria-label', 'Minimize chat');
     applyScrollLock();

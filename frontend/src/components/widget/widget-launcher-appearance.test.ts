@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
   evaluateWidgetScript,
-  isWidgetAppearanceRequest,
   openWidget,
   stubWidgetFetch,
 } from "@/test-utils/widget-script"
@@ -124,7 +123,7 @@ describe("widget launcher appearance", () => {
     await settle()
 
     expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
     expect(fab().querySelector("svg")).not.toBeNull()
     expect(fab().style.backgroundColor).toBe("")
   })
@@ -139,14 +138,14 @@ describe("widget launcher appearance", () => {
     expect(fab()).toHaveClass("xagent-widget-fab-pending")
     vi.advanceTimersByTime(1)
     expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
 
     vi.useRealTimers()
-    resolve(Response.json({ launcher_color: "#ff0000", launcher_animation: "none" }))
+    resolve(Response.json({ launcher_color: "#ff0000", launcher_animation: "pulse" }))
     await settle()
 
     expect(fab().style.backgroundColor).toBe("rgb(255, 0, 0)")
-    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
     expect(fab()).toHaveClass("xagent-widget-fab-enter")
   })
 
@@ -164,8 +163,8 @@ describe("widget launcher appearance", () => {
     expect(fab().style.color).toBe("")
     expect(fab().querySelector("img")).toBeNull()
     expect(fab().querySelector("svg")).not.toBeNull()
-    // Any value other than "none" keeps the default pulse.
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    // Only an explicit "pulse" turns the pulse on.
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
   })
 
   it.each([
@@ -210,17 +209,93 @@ describe("widget launcher appearance", () => {
 
     expect(fab().querySelector("img")).toBeNull()
     expect(fab().querySelector("svg")).not.toBeNull()
+
+    // A later close does not try the broken image again.
+    openWidget()
+    fab().click()
+    expect(fab().querySelector("img")).toBeNull()
+    expect(fab().querySelector("svg")).not.toBeNull()
   })
 
-  it("stops the pulse on the first open and does not bring it back", async () => {
+  it.each([
+    ["no saved choice", {}],
+    ["null", { launcher_animation: null }],
+    ["none", { launcher_animation: "none" }],
+  ])("does not pulse for %s", async (_label, body) => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse(body))
+    runWidget()
+    await settle()
+
+    expect(fab()).toHaveClass("xagent-widget-fab-enter")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+  })
+
+  it("stops the pulse and the entrance on the first open and does not bring them back", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_animation: "pulse" }))
     runWidget()
     await settle()
     expect(fab()).toHaveClass("xagent-widget-fab-pulse")
 
     openWidget()
     expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-enter")
     fab().click()
     expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-enter")
+  })
+
+  it("drops each animation class once its animation has run", async () => {
+    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_animation: "pulse" }))
+    runWidget()
+    await settle()
+
+    const ended = (animationName: string) => {
+      const event = new Event("animationend")
+      Object.defineProperty(event, "animationName", { value: animationName })
+      fab().dispatchEvent(event)
+    }
+    ended("xagent-widget-fab-enter")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-enter")
+    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    ended("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+  })
+
+  it("reveals the launcher at once when the panel opens while the appearance loads", () => {
+    appearanceFetch.mockReturnValueOnce(new Promise<Response>(() => undefined))
+    runWidget()
+    expect(fab()).toHaveClass("xagent-widget-fab-pending")
+
+    openWidget()
+
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+  })
+
+  it.each([
+    ["#rgb", "#f00", "rgba(255, 0, 0, 0.45)"],
+    ["#rrggbb", "#112233", "rgba(17, 34, 51, 0.45)"],
+  ])("rings the pulse in a %s button color", async (_label, color, ring) => {
+    runWidget({ "data-widget-key": "k", "data-button-color": color })
+    await settle()
+
+    expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe(ring)
+  })
+
+  it("rings the pulse in any other CSS color through color-mix", async () => {
+    vi.stubGlobal("CSS", { supports: () => true })
+    runWidget({ "data-widget-key": "k", "data-button-color": "red" })
+    await settle()
+
+    expect(fab().style.getPropertyValue("--xagent-widget-pulse-color"))
+      .toBe("color-mix(in srgb, red 45%, transparent)")
+  })
+
+  it("keeps the stylesheet's ring where color-mix is unsupported", async () => {
+    vi.stubGlobal("CSS", { supports: (_property: string, value: string) => !value.startsWith("color-mix") })
+    runWidget({ "data-widget-key": "k", "data-button-color": "red" })
+    await settle()
+
+    expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe("")
   })
 
   it("does not apply an appearance that arrives after teardown", async () => {
@@ -251,9 +326,8 @@ describe("widget launcher appearance", () => {
     await settle()
 
     expect(appearanceFetch).not.toHaveBeenCalled()
-    expect(fetchMock.mock.calls.some(([url]) => isWidgetAppearanceRequest(url))).toBe(false)
     expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
   })
 
   it("does not ask for an appearance in session mode", async () => {
@@ -262,6 +336,6 @@ describe("widget launcher appearance", () => {
 
     expect(appearanceFetch).not.toHaveBeenCalled()
     expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
   })
 })

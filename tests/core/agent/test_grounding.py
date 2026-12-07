@@ -65,7 +65,7 @@ def test_grounding_rule_forbids_unverified_connector_account_claims(
     rule = grounding_rule(can_call_tools=can_call_tools)
 
     assert "which external account, workspace, or portal a connector is" in rule
-    assert "tool result establishes it" in rule
+    assert "account details the system provides for that connector" in rule
     assert "could not verify it and draw no conclusion" in rule
 
 

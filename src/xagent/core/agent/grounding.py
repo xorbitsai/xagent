@@ -32,7 +32,8 @@ never scoped to the company being asked about, is a real production instance
 of this -- the fact (a deal's amount and stage) was real, only its reported
 owner was not. The same sentence also forbids claiming which external account,
 workspace, or portal a connector is connected to, or that it is connected to
-the wrong one, without a tool result establishing it. This is unconditional
+the wrong one, without a tool result, or account details the system provides
+for that connector, establishing it. This is unconditional
 (unlike the tool-argument clause, it does not depend on ``can_call_tools``):
 the misattribution happens when the answer is composed, which occurs at every
 call site this module serves.
@@ -107,7 +108,8 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         for a template or sample. It also forbids reporting a genuinely
         sourced fact under an entity other than the one the tool call was
         scoped to, and asserting a connector's account identity without a tool
-        result, regardless of ``can_call_tools``. When ``can_call_tools``
+        result, or account details the system provides for that connector,
+        establishing it, regardless of ``can_call_tools``. When ``can_call_tools``
         is true it also forbids supplying a fact-carrying tool-call argument
         that no source provides, while leaving arguments the model is
         expected to compose untouched -- except for a fact value written
@@ -159,8 +161,9 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         "something else; when it did not, report the fact under the record "
         "it actually came from instead. Likewise, state which external "
         "account, workspace, or portal a connector is connected to, or that "
-        "it is connected to the wrong one, only when this conversation or a "
-        "tool result establishes it; if no tool can verify the account, or "
+        "it is connected to the wrong one, only when a tool result, or "
+        "account details the system provides for that connector, establish "
+        "it; if no tool can verify the account, or "
         "verification fails, say you could not verify it and draw no "
         "conclusion. "
     )

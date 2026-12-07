@@ -4,12 +4,12 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy.exc import OperationalError
 
 from xagent.config import (
     CELERY_BROKER_URL,
@@ -2814,6 +2814,37 @@ def _admit_payload_target(db, job, *, file_sha256: str = "0" * 64) -> None:
     )
 
 
+def _refuse_the_admission_lock(monkeypatch) -> None:
+    """Make this path's admission lock unavailable, as another process would."""
+
+    import filelock
+
+    def another_process_holds_the_lock(*_args, **_kwargs):
+        raise filelock.Timeout("kb-ingest.lock")
+
+    monkeypatch.setattr(
+        "xagent.web.services.kb_ingest_targets.file_reference_lock",
+        another_process_holds_the_lock,
+    )
+
+
+def _the_admission_lock_is_held(file_id: str) -> bool:
+    """Ask, without waiting, whether this path's admission lock is taken."""
+
+    from filelock import FileLock
+    from filelock import Timeout as LockTimeout
+
+    from xagent.core.tools.core.RAG_tools.storage import file_reference
+
+    lock = FileLock(file_reference._identity_path(file_id, "lock"), timeout=0)
+    try:
+        lock.acquire()
+    except LockTimeout:
+        return True
+    lock.release()
+    return False
+
+
 def _staged_document_job(
     db,
     tmp_path,
@@ -3903,16 +3934,7 @@ def test_kb_document_job_keeps_a_document_the_re_import_found(
             else [(False, TOO_MANY_PAGES_REASON)],
         )
         if not barrier_taken:
-
-            def another_writer_holds_the_lock(*_args, **_kwargs):
-                raise OperationalError(
-                    "BEGIN IMMEDIATE", {}, Exception("database is locked")
-                )
-
-            monkeypatch.setattr(
-                "xagent.web.services.kb_ingest_targets.begin_sqlite_write_transaction",
-                another_writer_holds_the_lock,
-            )
+            _refuse_the_admission_lock(monkeypatch)
         _, job, staged_file, target_file = _staged_document_job(
             db,
             tmp_path,
@@ -4236,15 +4258,15 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
     id, and would outlive a wait that later gives up on a collection migration.
     The staged file, the target reservation and the wait count are the next
     run's, so those stay; the next run rebuilds the collection, registers the
-    document again and publishes it. The withdrawal runs in the transaction
-    that holds the target's row lock, so a newer upload cannot be admitted
-    between the check that says this run still owns the document and the
-    deletion of it.
+    document again and publishes it. The withdrawal holds the admission lock of
+    this path's file, so a newer upload cannot be admitted between the check
+    that says this run still owns the document and the deletion of it.
     """
     from xagent.web.api import kb as kb_api
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     generation_id = "66666666-6666-4666-8666-666666666666"
+    file_id = "99999999-9999-4999-8999-999999999999"
     contents = b"deferred content"
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON), None])
 
@@ -4264,11 +4286,11 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
             generation_id=generation_id,
             admit=True,
         )
-        deletions_in_the_target_locks_transaction: list[bool] = []
+        fenced_deletions: list[bool] = []
         real_delete_document = kb_api.delete_document
 
         def delete_document_while_the_target_is_still_ours(*args, **kwargs):
-            deletions_in_the_target_locks_transaction.append(db.in_transaction())
+            fenced_deletions.append(_the_admission_lock_is_held(file_id))
             return real_delete_document(*args, **kwargs)
 
         monkeypatch.setattr(
@@ -4279,7 +4301,7 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
             handle_kb_ingest_document(db, job)
 
         assert f"({RECOGNITION_REASON})" in str(raised.value)
-        assert deletions_in_the_target_locks_transaction == [True]
+        assert fenced_deletions == [True]
         # Nothing this run registered survives the wait...
         assert _listed_document_ids("deferred_meta_kb", int(user.id)) == []
         assert _collection_metadata("deferred_meta_kb") is None
@@ -4312,35 +4334,27 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
 
 
 @pytest.mark.parametrize(
-    "placeholder_left, terminal",
-    [(False, False), (True, True), (False, True)],
-    ids=[
-        "before-the-wait",
-        "before-the-placeholder-deletion",
-        "before-the-row-deletion",
-    ],
+    "placeholder_left",
+    [True, False],
+    ids=["before-the-placeholder-deletion", "before-the-row-deletion"],
 )
 def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
-    tmp_path, monkeypatch, placeholder_left: bool, terminal: bool
+    tmp_path, monkeypatch, placeholder_left: bool
 ):
-    """On SQLite the ownership answer is fenced by the write lock, not the row.
+    """On SQLite the fence is the path's admission lock, not the database's.
 
-    Two rollbacks read whether this run still owns the target and then delete
-    what the document id holds: the withdrawal before a recognition wait, and
-    the terminal one that removes the row a superseded upload left. SQLite
-    ignores the row lock, so the answer and the deletion take the database's
-    write lock, and an admission started while the deletion is in flight runs
-    into "database is locked" instead of landing in the middle of it -- and
-    lands once the run is done. The id is shared with every upload of the path,
-    so an admission landing between the two steps would hand the newer upload's
+    The terminal rollback reads whether this run still owns the target and then
+    deletes what the shared document id holds. SQLite ignores the row lock, so
+    that answer and the deletion hold the admission lock of this path's file --
+    the lock a whole admission takes -- and an upload of the same path admitted
+    while the deletion is in flight waits for it instead of landing in the
+    middle of it. The id is shared with every upload of the path, so an
+    admission landing between the two steps would hand the newer upload's
     document row, and the status it stores under it, to the deletion.
 
-    The terminal rollback deletes the row a run registered in the same block:
-    the third parameter is that case with ``placeholder_left`` off.
+    The placeholder case deletes the row a superseded upload left behind before
+    it published; the other deletes the row this run registered.
     """
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
     from xagent.core.tools.core.RAG_tools.file.register_document import (
         register_document,
     )
@@ -4351,25 +4365,14 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         _record_ingestion_status,
     )
     from xagent.web.api import kb as kb_api
-    from xagent.web.services.kb_reference_protection import (
-        _ingest_generation,
-        _IngestGeneration,
-    )
 
     _prepare_real_ingest(tmp_path, monkeypatch)
-    _fail_recognition_on(
-        monkeypatch,
-        [(False, TOO_MANY_PAGES_REASON) if terminal else (True, RECOGNITION_REASON)],
-    )
+    _fail_recognition_on(monkeypatch, [(False, TOO_MANY_PAGES_REASON)])
     collection = "sqlite_fenced_kb"
     file_id = "31313131-3131-4131-8131-313131313131"
     first_generation = "32323232-3232-4232-8232-323232323232"
     second_generation = "38383838-3838-4838-8838-383838383838"
-    db_path = tmp_path / "kb-recognition-sqlite-lock.db"
-    SessionLocal = _init_test_db(db_path)
-    # The other connection gives up on a write lock after 0.05 s, not 5.
-    other_engine = create_engine(f"sqlite:///{db_path}", connect_args={"timeout": 0.05})
-    OtherSession = sessionmaker(bind=other_engine)
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-sqlite-lock.db")
     db = SessionLocal()
     try:
         user, job, staged_file, target_file = _staged_document_job(
@@ -4430,50 +4433,56 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
             )
             return registered["doc_id"]
 
-        held_off: list[str] = []
-        stored_in_the_gap: list[str] = []
+        # Read off the job here: the admission runs in its own thread, which
+        # must not touch an ORM instance this session owns.
+        newer_payload = dict(newer_job.payload or {})
+        newer_admission = {
+            "user_id": int(newer_payload["user_id"]),
+            "collection": str(newer_payload["collection"]),
+            "target_path": str(newer_payload["target_path"]),
+            "file_id": str(newer_payload["file_id"]),
+            "generation_id": str(newer_payload["generation_id"]),
+            "job_id": str(newer_job.id),
+        }
+        admission_landed = threading.Event()
+        admission_errors: list[BaseException] = []
+
+        def admit_the_newer_upload() -> None:
+            try:
+                with SessionLocal() as other:
+                    admit_kb_ingest_target(
+                        other, file_sha256="1" * 64, **newer_admission
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                admission_errors.append(exc)
+            finally:
+                admission_landed.set()
+
+        admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
+        held_off: list[bool] = []
         real_delete_document = kb_api.delete_document
 
         def admit_a_newer_upload_while_the_deletion_runs(*args, **kwargs):
-            with OtherSession() as other:
-                try:
-                    _admit_payload_target(other, newer_job, file_sha256="1" * 64)
-                except OperationalError as exc:
-                    held_off.append(str(exc.orig))
-                else:
-                    # Its run stores its rows as soon as it is admitted, in its
-                    # own generation's scope.
-                    token = _ingest_generation.set(
-                        _IngestGeneration(dict(newer_job.payload), OtherSession)
-                    )
-                    try:
-                        stored_in_the_gap.append(store_the_newer_uploads_rows())
-                    finally:
-                        _ingest_generation.reset(token)
-                other.rollback()
+            admission.start()
+            # Blocked on the same lock this deletion runs under, or landed in
+            # the middle of it.
+            held_off.append(not admission_landed.wait(0.5))
             return real_delete_document(*args, **kwargs)
 
         monkeypatch.setattr(
             kb_api, "delete_document", admit_a_newer_upload_while_the_deletion_runs
         )
 
-        if terminal:
-            with pytest.raises(BackgroundJobHandlerError):
-                handle_kb_ingest_document(db, job)
-            # Nothing the newer upload stored in the gap went with what the
-            # rollback removed.
-            assert _listed_document_ids(collection, int(user.id)) == stored_in_the_gap
-        else:
-            with pytest.raises(BackgroundJobDeferred):
-                handle_kb_ingest_document(db, job)
-            # The upload the job is waiting on kept its staged file.
-            assert staged_file.read_bytes() == b"locked content"
-        assert held_off == ["database is locked"]
+        with pytest.raises(BackgroundJobHandlerError):
+            handle_kb_ingest_document(db, job)
 
-        # The barrier was held for the rollback, not for the wait: the same
-        # admission lands now, which keeps the rows the newer upload stores.
-        update_collection_stats_sync(collection_name=collection)
-        _admit_payload_target(db, newer_job, file_sha256="1" * 64)
+        assert held_off == [True], "the newer upload landed during the deletion"
+        # It waited for the deletion and only then landed, with its own
+        # generation: this run's rollback removed nothing of the newer upload's.
+        admission.join(timeout=30)
+        assert not admission.is_alive()
+        assert admission_errors == []
+        assert _listed_document_ids(collection, int(user.id)) == []
         target = dict(
             user_id=int(user.id),
             collection=collection,
@@ -4485,22 +4494,178 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         assert not is_latest_kb_ingest_generation(
             db, **target, generation_id=first_generation
         )
-        if terminal:
-            doc_id = store_the_newer_uploads_rows()
-            assert _listed_document_ids(collection, int(user.id)) == [doc_id]
-            assert aggregate_uploaded_file_statuses(
-                file_ids=[file_id],
-                user_id=int(user.id),
-                is_admin=False,
-                use_cache=False,
-            ) == {file_id: "RUNNING"}
+        update_collection_stats_sync(collection_name=collection)
+        doc_id = store_the_newer_uploads_rows()
+        assert _listed_document_ids(collection, int(user.id)) == [doc_id]
+        assert aggregate_uploaded_file_statuses(
+            file_ids=[file_id],
+            user_id=int(user.id),
+            is_admin=False,
+            use_cache=False,
+        ) == {file_id: "RUNNING"}
+    finally:
+        db.close()
+
+
+def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
+    tmp_path, monkeypatch
+):
+    """The withdrawal before a wait holds the same lock a whole admission takes.
+
+    A newer upload of the path admits under the lock of its file, so the
+    withdrawal's ownership answer and the deletion it licenses stay one step
+    with admission: while the deletion runs, that lock cannot be taken.
+    """
+    from xagent.web.api import kb as kb_api
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+    collection = "withdrawal_fenced_kb"
+    file_id = "61616161-6161-4161-8161-616161616161"
+    generation_id = "62626262-6262-4262-8262-626262626262"
+
+    lock_was_held: list[bool] = []
+    real_delete_document = kb_api.delete_document
+
+    def look_at_the_admission_lock_while_the_deletion_runs(*args, **kwargs):
+        lock_was_held.append(_the_admission_lock_is_held(file_id))
+        return real_delete_document(*args, **kwargs)
+
+    monkeypatch.setattr(
+        kb_api,
+        "delete_document",
+        look_at_the_admission_lock_while_the_deletion_runs,
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdrawal-fenced.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-withdrawal-fenced",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"withdrawn content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=generation_id,
+            admit=True,
+        )
+
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+
+        assert lock_was_held == [True]
+        # The upload the job is waiting on kept its staged file, and the row
+        # this run had registered is gone while the wait runs.
+        assert staged_file.read_bytes() == b"withdrawn content"
+        assert _listed_document_ids(collection, int(user.id)) == []
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            generation_id=generation_id,
+        )
+    finally:
+        db.close()
+
+
+def test_a_rollback_fenced_by_the_admission_lock_leaves_other_writers_running(
+    tmp_path, monkeypatch
+):
+    """The fence does not hold SQLite's write lock through the rollback.
+
+    A failed staged import rolls back through its vector-store deletes, and the
+    fence for that deletion used to be ``BEGIN IMMEDIATE``: one slow delete held
+    the database's single write lock, and every other writer in the application
+    failed with "database is locked" after its busy timeout. The fence is the
+    admission lock of this path's file instead, so an unrelated write on another
+    connection goes through while the deletion is in flight.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from xagent.web.api import kb as kb_api
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _fail_recognition_on(monkeypatch, [(False, TOO_MANY_PAGES_REASON)])
+    db_path = tmp_path / "kb-unrelated-writer.db"
+    SessionLocal = _init_test_db(db_path)
+    # The unrelated writer gives up on a write lock after 0.05 s, not 5 s.
+    other_engine = create_engine(f"sqlite:///{db_path}", connect_args={"timeout": 0.05})
+    OtherSession = sessionmaker(bind=other_engine)
+    db = SessionLocal()
+    try:
+        user, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-unrelated-writer",
+            collection="unrelated_writer_kb",
+            file_id="71717171-7171-4171-8171-717171717171",
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="72727272-7272-4272-8272-727272727272",
+            admit=True,
+        )
+        user_id = int(user.id)
+        file_id = "71717171-7171-4171-8171-717171717171"
+        deletion_started = threading.Event()
+        release_the_deletion = threading.Event()
+        fenced: list[bool] = []
+        outcome: list[BaseException] = []
+        real_delete_document = kb_api.delete_document
+
+        def hold_the_deletion_open(*args, **kwargs):
+            fenced.append(_the_admission_lock_is_held(file_id))
+            deletion_started.set()
+            assert release_the_deletion.wait(30)
+            return real_delete_document(*args, **kwargs)
+
+        monkeypatch.setattr(kb_api, "delete_document", hold_the_deletion_open)
+
+        def run_the_job() -> None:
+            try:
+                handle_kb_ingest_document(db, job)
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                outcome.append(exc)
+
+        rollback = threading.Thread(target=run_the_job, daemon=True)
+        rollback.start()
+        assert deletion_started.wait(30)
+
+        # An unrelated write on another connection, while the deletion is in
+        # flight: it must not wait for it.
+        with OtherSession() as other:
+            create_background_job(
+                other,
+                user_id=user_id,
+                job_type=BackgroundJobType.KB_INGEST_WEB,
+                payload={"collection": "unrelated_writer", "user_id": user_id},
+            )
+
+        release_the_deletion.set()
+        rollback.join(timeout=30)
+        assert not rollback.is_alive()
+        # The deletion really did run inside the fence, and the unrelated write
+        # went through while it was in flight.
+        assert fenced == [True]
+        assert [type(exc) for exc in outcome] == [BackgroundJobHandlerError]
+        assert _listed_document_ids("unrelated_writer_kb", user_id) == []
     finally:
         db.close()
         other_engine.dispose()
 
 
 def test_a_failed_ownership_read_ends_the_write_transaction(tmp_path, monkeypatch):
-    """The read runs under the barrier, so its failure still ends the transaction."""
+    """The read runs under the fence, so its failure still ends the transaction."""
     from xagent.web.services import kb_ingest_targets as targets
 
     db = _init_test_db(tmp_path / "kb-ownership-read-fails.db")()
@@ -4508,11 +4673,71 @@ def test_a_failed_ownership_read_ends_the_write_transaction(tmp_path, monkeypatc
         unreadable = MagicMock(side_effect=RuntimeError("the target cannot be read"))
         monkeypatch.setattr(targets, "is_latest_kb_ingest_generation", unreadable)
         held = targets.hold_kb_ingest_generation(
-            db, user_id=1, collection="kb", target_path="doc.pdf", generation_id="g"
+            db,
+            user_id=1,
+            collection="kb",
+            target_path="doc.pdf",
+            generation_id="g",
+            file_id="an-uploaded-file",
         )
         with pytest.raises(RuntimeError), held:
             pass
         assert not db.in_transaction()
+
+
+def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
+    tmp_path, monkeypatch
+):
+    """Nothing under the shared document id means no admission can inherit it.
+
+    A run that failed before it registered a document leaves no row and no
+    status behind, so there is nothing an admission of the same path could take
+    over and no reason to hold its lock: the run still checks that it owns the
+    target before rolling the rest back.
+    """
+    from xagent.web.services import kb_ingest_targets as targets
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
+    fence = MagicMock()
+    monkeypatch.setattr(targets, "file_reference_lock", fence)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-nothing-stored.db")
+    db = SessionLocal()
+    try:
+        _, job, staged_file, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-nothing-stored",
+            collection="nothing_stored_kb",
+            generation_id="81818181-8181-4181-8181-818181818181",
+            admit=True,
+        )
+        monkeypatch.setattr(
+            "xagent.web.jobs.kb_tasks.run_document_ingestion",
+            lambda **_: IngestionResult(
+                status="partial",
+                doc_id=None,
+                failed_step="parse_document",
+                message=deepdoc_remote_unavailable_message(RECOGNITION_REASON),
+                error_code="deepdoc_remote_unavailable",
+                retryable=False,
+            ),
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        # Still the owner, rolled back without a fence: it had nothing to
+        # remove under the id an admission would inherit.
+        assert not fence.called
+        assert raised.value.result["message"] == (
+            f"Document recognition failed for this document: {RECOGNITION_REASON}"
+        )
+        assert not staged_file.exists()
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize("cannot_withdraw", ["no-barrier", "deletion-fails"])
@@ -4532,16 +4757,7 @@ def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
     generation_id = "43434343-4343-4343-8343-434343434343"
     if cannot_withdraw == "no-barrier":
-
-        def another_writer_holds_the_lock(*_args, **_kwargs):
-            raise OperationalError(
-                "BEGIN IMMEDIATE", {}, Exception("database is locked")
-            )
-
-        monkeypatch.setattr(
-            "xagent.web.services.kb_ingest_targets.begin_sqlite_write_transaction",
-            another_writer_holds_the_lock,
-        )
+        _refuse_the_admission_lock(monkeypatch)
     else:
 
         def refuse_to_delete(*_args, **_kwargs):

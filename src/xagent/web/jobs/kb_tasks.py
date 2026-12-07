@@ -303,7 +303,7 @@ def _deepdoc_remote_unwaitable_message(
 def _staged_document_generation_lock(
     db: Session, payload: dict[str, Any]
 ) -> Iterator[bool]:
-    """Answer whether this run owns the target, holding its row lock.
+    """Answer whether this run owns the target, holding admission off.
 
     ``_is_staged_document_generation_latest`` answers the same question and
     ends the transaction it read under, which is all a caller that only looks
@@ -312,8 +312,10 @@ def _staged_document_generation_lock(
     of this path, so an admission that lands in between takes the same row and
     hands this run's deletion to the newer upload's data.
     ``hold_kb_ingest_generation`` holds admissions off for the whole block --
-    the target's row lock where the database has one, SQLite's write lock where
-    it does not -- and answers False when it cannot.
+    the target's row lock where the database has one, the admission lock of
+    this path's file on SQLite -- and answers False when it cannot. That lock
+    is the one ``guard_ingest_admission`` takes around a whole admission, so
+    the block sits between two admissions rather than inside one.
     """
     if not _has_generation_gate(payload):
         yield True
@@ -324,6 +326,7 @@ def _staged_document_generation_lock(
         collection=str(payload["collection"]),
         target_path=str(payload["target_path"]),
         generation_id=str(payload["generation_id"]),
+        file_id=str(payload["file_id"]),
     ) as current:
         yield current
 
@@ -382,19 +385,28 @@ def _withdraw_staged_document_for_deferral(
     created, doc_id = _ingested_document_identity(result)
     document_deleted = False
     try:
-        with _staged_document_generation_lock(db, payload) as current:
-            if not current:
-                return _StagedDocumentWithdrawal(False, False)
-            _rollback_ingested_document(
-                collection_name=str(payload["collection"]),
-                result=result,
-                user_id=int(payload["user_id"]),
-                is_admin=bool(payload.get("is_admin", False)),
-                label="recognition wait",
-            )
-            # Reached only when the deletion, if this run had one to make,
-            # finished: _rollback_ingested_document raises otherwise.
-            document_deleted = bool(created and doc_id)
+        if doc_id:
+            # A row, or the status of a row, under the shared document id: an
+            # admission landing between the answer and the deletion would hand
+            # the newer upload's document to it, so both stay in one fence.
+            with _staged_document_generation_lock(db, payload) as current:
+                if not current:
+                    return _StagedDocumentWithdrawal(False, False)
+                _rollback_ingested_document(
+                    collection_name=str(payload["collection"]),
+                    result=result,
+                    user_id=int(payload["user_id"]),
+                    is_admin=bool(payload.get("is_admin", False)),
+                    label="recognition wait",
+                )
+                # Reached only when the deletion, if this run had one to make,
+                # finished: _rollback_ingested_document raises otherwise.
+                document_deleted = bool(created)
+        elif not _is_staged_document_generation_latest(db, payload):
+            # Nothing was stored under the shared id, so there is nothing an
+            # admission could inherit; only a newer upload owning the target
+            # still ends this run without waiting.
+            return _StagedDocumentWithdrawal(False, False)
         # A collection this upload created is empty again, so its metadata goes
         # under the same rule the terminal rollback uses: new and empty only.
         may_wait = _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -766,6 +778,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background staged document superseded result",
             )
             return _superseded_staged_document_result(payload)
+        document_deleted = False
         if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
             # Ahead of the rollback: recognition being down says nothing about
             # this document, so the upload keeps its staged file and its target
@@ -778,7 +791,6 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             # the newer upload's now -- and a newer upload taking the target
             # over while this run waits is handled by the generation check.
             attempt = _deepdoc_remote_wait_number(job, result)
-            document_deleted = False
             if attempt is None:
                 result_payload["message"] = _deepdoc_remote_failure_message(result)
             else:
@@ -1126,8 +1138,12 @@ def _cleanup_staged_document_input(payload: dict[str, Any]) -> None:
 
 
 def _has_generation_gate(payload: dict[str, Any]) -> bool:
+    # ``file_id`` is part of the gate because it is the key of the admission
+    # lock the SQLite fence holds: a payload without one could not be fenced at
+    # all, and every staged upload carries it.
     return bool(
         payload.get("target_path")
+        and payload.get("file_id")
         and payload.get("generation_id")
         and payload.get("user_id") is not None
         and payload.get("collection")
@@ -1308,24 +1324,26 @@ def _rollback_failed_staged_document_ingestion_if_current(
     # that the row this run found is a placeholder and the deletion it licenses
     # are one step with admission, as in the wait's withdrawal, and so is the
     # row a run registered. An admission landing between either step would hand
-    # the newer upload's document row, and its status, to the deletion.
-    with _staged_document_generation_lock(db, payload) as current:
-        if current:
-            return _rollback_failed_staged_document_ingestion(
-                db,
-                payload,
-                result,
-                api_result=api_result,
-                delete_found_document=bool(
-                    not created
-                    and doc_id
-                    and _staged_document_found_is_a_placeholder(db, payload, doc_id)
-                ),
-                document_deleted=document_deleted,
-            )
+    # the newer upload's document row, and its status, to the deletion. A result
+    # with no document registered has no such row, so it needs no fence.
+    if doc_id:
+        with _staged_document_generation_lock(db, payload) as current:
+            if current:
+                return _rollback_failed_staged_document_ingestion(
+                    db,
+                    payload,
+                    result,
+                    api_result=api_result,
+                    delete_found_document=bool(
+                        not created
+                        and _staged_document_found_is_a_placeholder(db, payload, doc_id)
+                    ),
+                    document_deleted=document_deleted,
+                )
     if _is_staged_document_generation_latest(db, payload):
-        # Still the owner: only the barrier was missing, so roll back as before
-        # and delete no row this run found.
+        # No fence was needed, or it could not be taken while this run still
+        # owns the target: roll back the rest as before and delete no row this
+        # run found.
         return _rollback_failed_staged_document_ingestion(
             db,
             payload,

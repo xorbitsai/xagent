@@ -3,14 +3,15 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from filelock import Timeout
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ...db.sqlite import begin_sqlite_write_transaction
+from ...core.tools.core.RAG_tools.storage.file_reference import file_reference_lock
 from ..models.database import release_db_connection_if_clean
 from ..models.kb_ingest_target import KBIngestTarget
 from .kb_reference_protection import guard_ingest_admission
@@ -148,37 +149,36 @@ def is_latest_kb_ingest_generation(
     )
 
 
-def _hold_admission_barrier(db: Session) -> bool:
-    """Take the barrier an admission of this target has to wait for.
+@contextmanager
+def _hold_admission_fence(file_id: str) -> Iterator[bool]:
+    """Hold this path's admission lock for the block, or answer that it is taken.
 
-    A database with row locks provides it in ``is_latest_kb_ingest_generation``'s
-    ``SELECT ... FOR UPDATE``. SQLite ignores that clause, and pysqlite opens a
-    transaction only before a write, so there a read takes no lock and an
-    admission on another connection is not held off by it at all: the barrier
-    is the database's single write lock, taken with ``BEGIN IMMEDIATE`` before
-    the ownership answer is read.
+    ``guard_ingest_admission`` holds that lock around a whole admission -- the
+    target read, the generation change and the commit -- so holding it here puts
+    this block between two admissions of the same file rather than between one
+    admission's read and its commit. It is a filesystem lock under the shared
+    LanceDB directory, so it also holds off other processes.
 
-    That statement has to be the session's first one, so the session is ended
-    first -- which needs one that may not have written anything uncommitted.
-    Returns whether the barrier is held; a session that cannot give one, or a
-    write lock another connection holds past the connection's busy timeout,
-    answers False and leaves the ownership answer unread.
+    A lock another process keeps past the timeout answers False instead of
+    waiting for it: a caller that could not take the fence must not act on an
+    answer it would need the fence for.
     """
-    if db.get_bind().dialect.name != "sqlite":
-        return True
+    stack = ExitStack()
     try:
-        if not release_db_connection_if_clean(db):
-            return False
-        begin_sqlite_write_transaction(db)
-    except (RuntimeError, SQLAlchemyError):
+        stack.enter_context(file_reference_lock([file_id]))
+    except Timeout:
         logger.warning(
-            "Could not take the write lock that fences admissions off the KB "
-            "ingest target; not reading whether this run still owns it",
+            "Could not take the file lock that fences admissions off the KB "
+            "ingest target of %s; not reading whether this run still owns it",
+            file_id,
             exc_info=True,
         )
-        db.rollback()
-        return False
-    return True
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        stack.close()
 
 
 @contextmanager
@@ -189,37 +189,64 @@ def hold_kb_ingest_generation(
     collection: str,
     target_path: str,
     generation_id: str | None,
+    file_id: str,
 ) -> Iterator[bool]:
     """Answer whether this generation owns the target, holding admission off.
 
     ``is_latest_kb_ingest_generation`` is enough for a caller that only reads
     the answer. A caller that *acts* on it -- removing what the generation
-    stored -- cannot use it: an admission takes the same row lock, so an answer
+    stored -- cannot use it: an admission takes the same barrier, so an answer
     that stops being true before the caller's write lands removes what the
-    newer upload now holds. Keeping the lock until the block exits makes the
+    newer upload now holds. Keeping the barrier until the block exits makes the
     check and that write one step with respect to admission.
 
-    The barrier is a row lock where the database has one and SQLite's write
-    lock where it does not (``_hold_admission_barrier``). Without one the block
-    yields False rather than the unread answer: a caller that could not fence
-    admissions off must not act on an answer it would need the fence for.
+    The barrier is the target's row lock where the database has one. SQLite
+    ignores ``SELECT ... FOR UPDATE``, so there the barrier is the admission
+    lock of this path's file (``_hold_admission_fence``): every upload of the
+    path computes the same ``file_id`` and so admits under the same lock, which
+    is why the block only needs to read the target -- no admission can be
+    half-committed while it holds it. That read's transaction is ended before
+    the block starts, so the deletes the caller runs inside it hold no SQLite
+    write lock: one slow vector-store delete no longer stops every other writer
+    in the application. A newer upload of the path waits for the block instead,
+    and is refused as busy past the lock's own timeout.
 
-    The transaction ends on the way out, so the caller enters with a clean one
-    and must not leave pending ORM changes in the block.
+    Without a barrier the block yields False rather than the unread answer: a
+    caller that could not fence admissions off must not act on an answer it
+    would need the fence for.
     """
-    if not _hold_admission_barrier(db):
+    if db.get_bind().dialect.name != "sqlite":
+        try:
+            yield is_latest_kb_ingest_generation(
+                db,
+                user_id=user_id,
+                collection=collection,
+                target_path=target_path,
+                generation_id=generation_id,
+            )
+        finally:
+            db.rollback()
+        return
+
+    if not release_db_connection_if_clean(db):
         yield False
         return
-    try:
-        yield is_latest_kb_ingest_generation(
-            db,
-            user_id=user_id,
-            collection=collection,
-            target_path=target_path,
-            generation_id=generation_id,
-        )
-    finally:
-        db.rollback()
+
+    with _hold_admission_fence(file_id) as held:
+        if not held:
+            yield False
+            return
+        try:
+            current = is_latest_kb_ingest_generation(
+                db,
+                user_id=user_id,
+                collection=collection,
+                target_path=target_path,
+                generation_id=generation_id,
+            )
+        finally:
+            db.rollback()
+        yield current
 
 
 def release_kb_ingest_target_generation(

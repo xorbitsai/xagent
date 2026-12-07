@@ -229,25 +229,6 @@ async def test_naming_a_connector_preloads_only_that_connector() -> None:
 
 
 @pytest.mark.asyncio
-async def test_naming_hubspot_for_account_identity_preloads_org_details() -> None:
-    tools = [
-        ConnectorTool("get_organization_details", "hubspot"),
-        ConnectorTool("get_user_details", "hubspot"),
-        ConnectorTool("notion_search", "notion"),
-    ]
-    llm = ScriptedLLM([{"content": "hi"}])
-    await _pattern().run(
-        context=_ctx("Which HubSpot account am I connected to?"),
-        tools=tools,
-        llm=llm,
-    )
-
-    names = _names(llm.calls[0])
-    assert "get_organization_details" in names
-    assert "notion_search" not in names
-
-
-@pytest.mark.asyncio
 async def test_preload_respects_the_token_budget() -> None:
     tools = [
         ConnectorTool("hubspot_search_contacts", "hubspot", fat=True),

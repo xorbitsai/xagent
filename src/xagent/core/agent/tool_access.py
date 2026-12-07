@@ -38,11 +38,7 @@ TOOL_ACCESS_RULES = (
     "this call, use it to request the missing connection or uploaded/pasted "
     "data; otherwise report the missing source without claiming completion. "
     "Do not claim a connection is absent from the account just because this "
-    "task cannot access it. Never state which external account, workspace, or "
-    "portal a connector is connected to, or that it is connected to the wrong "
-    "one, unless a tool result from this run establishes it; if no tool can "
-    "verify the account, or verification fails, say you could not verify it "
-    "and draw no conclusion."
+    "task cannot access it."
 )
 
 

@@ -80,7 +80,12 @@ class ComposioApp(NamedTuple):
     # ``verify_account`` read, returning None when the account names no
     # usable host.
     identity_url: str | Callable[[Mapping[str, Any]], str | None]
-    identity_field: str
+    # Either the name of a top-level field of the reply, or, for an app whose
+    # reply does not carry the id it is keyed by, a function of the reply and
+    # the connected account returning the id (None when the reply does not
+    # prove it). QuickBooks keys a grant by the company (realm) the account
+    # names; the reply only proves the account can read that company.
+    identity_field: str | Callable[[Mapping[str, Any], Mapping[str, Any]], object]
     identity_params: tuple[tuple[str, str], ...]
     identity_id_pattern: re.Pattern[str]
     # Shown by the connect UI while the app goes through Composio:
@@ -133,6 +138,74 @@ _SALESFORCE_HOST_RE = re.compile(
 # Printable ASCII without the space: what a base_url may consist of, checked
 # before urlsplit, which would silently drop tabs and newlines.
 _VISIBLE_ASCII_RE = re.compile(r"[!-~]+")
+
+QUICKBOOKS_APP_ID = "quickbooks"
+QUICKBOOKS_AUTH_BACKEND_ENV = "XAGENT_QUICKBOOKS_AUTH_BACKEND"
+COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV = "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
+# QuickBooks Online's production API host. Composio's managed QuickBooks app
+# is a production app, and production keys never reach sandbox companies, so
+# the sandbox host (sandbox-quickbooks.api.intuit.com) is not served.
+QUICKBOOKS_API_HOST = "quickbooks.api.intuit.com"
+# Intuit retired every minor version below 75 (August 2025): a request that
+# names none, or an older one, is served as 75 anyway. Naming it pins the
+# response shape the tools are written against.
+QUICKBOOKS_MINOR_VERSION = "75"
+# Realm (company) ids are decimal, e.g. "9130347596974445".
+_QUICKBOOKS_REALM_RE = re.compile(r"[0-9]{1,32}")
+# Where the company id Intuit hands back with the authorization code
+# (``realmId``) may sit on a Composio connected account. Composio documents
+# no QuickBooks field: ``state.val`` is where the account keeps what it
+# learned at sign-in (``scope``, ``displayName`` and Salesforce's
+# ``base_url`` were seen live there or in its deprecated ``data`` mirror),
+# under either Intuit's own spelling or Composio's snake_case one.
+# UNVERIFIED until the first live connect (ITDEV-1136): narrow this to the
+# key actually seen.
+_QUICKBOOKS_REALM_KEYS = ("realmId", "realm_id")
+
+
+def quickbooks_realm_id(account: Mapping[str, Any]) -> str | None:
+    """The QuickBooks company (realm) id a Composio connected account names.
+
+    ``account`` is the connected account as Composio's API returns it. Every
+    QuickBooks Online API path is under ``/v3/company/<realm>``, so both the
+    connect's identity read and the runtime's calls take it from here. None
+    when the account names no well-formed realm.
+    """
+    state = account.get("state")
+    holders = (
+        state.get("val") if isinstance(state, Mapping) else None,
+        account.get("data"),
+    )
+    for holder in holders:
+        if not isinstance(holder, Mapping):
+            continue
+        for key in _QUICKBOOKS_REALM_KEYS:
+            # Intuit sends it as a query parameter, so it arrives as text.
+            value = holder.get(key)
+            if isinstance(value, str) and _QUICKBOOKS_REALM_RE.fullmatch(value):
+                return value
+    return None
+
+
+def _quickbooks_company_info_url(account: Mapping[str, Any]) -> str | None:
+    """The CompanyInfo read of the account's company: the identity call."""
+    realm = quickbooks_realm_id(account)
+    if realm is None:
+        return None
+    return f"https://{QUICKBOOKS_API_HOST}/v3/company/{realm}/companyinfo/{realm}"
+
+
+def _quickbooks_identity(
+    reply: Mapping[str, Any], account: Mapping[str, Any]
+) -> object:
+    """The realm, once the CompanyInfo reply proves the account can read it.
+
+    CompanyInfo's own ``Id`` is a per-company record id (usually "1"), not
+    the realm, so the grant is keyed by the realm the request was sent to.
+    """
+    if not isinstance(reply.get("CompanyInfo"), Mapping):
+        return None
+    return quickbooks_realm_id(account)
 
 
 def _salesforce_userinfo_url(account: Mapping[str, Any]) -> str | None:
@@ -291,6 +364,25 @@ COMPOSIO_APPS: dict[str, ComposioApp] = {
         identity_id_pattern=_SALESFORCE_USER_ID_RE,
         connect_guidance=SALESFORCE_CONNECT_GUIDANCE,
         identity_host_help=_SALESFORCE_IDENTITY_HOST_HELP,
+        web_start=True,
+    ),
+    # Composio-only: no native Intuit client exists, so both web and actor
+    # connects go through Composio's managed QuickBooks app (ITDEV-1136).
+    # One grant per company: the grant is keyed by the realm it reads.
+    QUICKBOOKS_APP_ID: ComposioApp(
+        app_id=QUICKBOOKS_APP_ID,
+        provider=QUICKBOOKS_APP_ID,
+        label="QuickBooks",
+        backend_env=QUICKBOOKS_AUTH_BACKEND_ENV,
+        auth_config_env=COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID_ENV,
+        toolkit_slug=QUICKBOOKS_APP_ID,
+        identity_url=_quickbooks_company_info_url,
+        identity_field=_quickbooks_identity,
+        identity_params=(("minorversion", QUICKBOOKS_MINOR_VERSION),),
+        identity_id_pattern=_QUICKBOOKS_REALM_RE,
+        identity_host_help=(
+            "on Intuit's page choose the QuickBooks Online company to connect."
+        ),
         web_start=True,
     ),
 }

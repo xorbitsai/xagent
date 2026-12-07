@@ -440,10 +440,11 @@ class _OAuthInstanceUrlRequired(Exception):
 # Apps whose MCP subprocess can run a Composio-backed grant through Proxy
 # Execute: Facebook (#3531), Instagram in Instagram Login mode (#3533) and
 # Gmail (#3647), whose googleapiclient calls go through a proxy transport,
-# Google Drive, and Salesforce (#3646). Another app's Composio grant is
-# reported unavailable until its subprocess can proxy it.
+# Google Drive, Salesforce (#3646) and QuickBooks (ITDEV-1136), which has no
+# native grant at all. Another app's Composio grant is reported unavailable
+# until its subprocess can proxy it.
 _COMPOSIO_PROXY_APPS = frozenset(
-    {"facebook", "instagram", "gmail", "google-drive", "salesforce"}
+    {"facebook", "instagram", "gmail", "google-drive", "salesforce", "quickbooks"}
 )
 
 

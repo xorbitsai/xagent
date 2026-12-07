@@ -4427,6 +4427,7 @@ const zh = {
     retry: "重试",
     welcome_message: "欢迎语",
     welcome_message_hint: "作为 agent 的第一条消息显示。留空则使用默认欢迎语。{count}/{max}",
+    welcome_message_too_long: "欢迎语不能超过 {max} 个字符。",
     launcher_color: "气泡颜色",
     launcher_icon_color: "气泡图标颜色",
     launcher_icon: "气泡图标",
@@ -4438,8 +4439,11 @@ const zh = {
     pick_color: "选择{name}",
     default_placeholder: "默认",
     use_default: "恢复默认",
+    use_default_for: "{name}恢复默认",
     color_invalid: "请填写十六进制颜色，例如 #1a73e8。",
     remove_image: "移除",
+    remove_image_for: "移除{name}",
+    image_unsaved: "请在一小时内保存外观以保留这张图片，超时未保存的上传会被清理。",
     uploading: "上传中…",
     image_type: "请选择 PNG、JPEG 或 WebP 图片。",
     image_too_large: "请选择不超过 1 MB 的图片。",
@@ -4450,9 +4454,8 @@ const zh = {
     save_failed: "外观保存失败，请重试。",
     reset: "全部恢复默认",
     unsaved: "有未保存的修改",
-    refresh_note: "已经打开的页面刷新后才会生效。这些设置会覆盖嵌入代码中的 data-button-color 和 data-icon-color 属性。",
-    preview: "预览",
-    preview_agent: "Agent"
+    refresh_note: "保存后最多约一分钟对访客生效；已经打开的页面需要刷新后才能看到。这些设置会覆盖嵌入代码中的 data-button-color 和 data-icon-color 属性。",
+    preview: "预览"
   },
   widget_voice_setting: {
     title: "语音通话",

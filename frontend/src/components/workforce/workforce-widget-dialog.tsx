@@ -300,6 +300,8 @@ export function WorkforceWidgetDialog({ workforce, open, onClose }: WorkforceWid
             {widgetEnabled && workforce && (
               <WidgetAppearanceSetting
                 key={`appearance-${workforce.id}`}
+                // The workforce widget shows the workforce's name and no logo of its own.
+                agentName={workforce.name}
                 {...workforceWidgetAppearanceApi(workforce.id)}
               />
             )}

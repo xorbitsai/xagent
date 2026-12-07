@@ -30,6 +30,7 @@ vi.mock("@/contexts/i18n-context", () => ({
 import { translations } from "@/i18n/translations"
 import {
   EMPTY_WIDGET_APPEARANCE,
+  WidgetAppearanceRequestError,
   agentWidgetAppearanceApi,
   normalizeWidgetAppearance,
   workforceWidgetAppearanceApi,
@@ -52,6 +53,7 @@ function key(name: string) {
 }
 
 function setup(overrides: {
+  agentLogoUrl?: string | null
   load?: () => Promise<WidgetAppearance>
   save?: (appearance: WidgetAppearance) => Promise<WidgetAppearance>
   upload?: (file: File) => Promise<string>
@@ -59,12 +61,24 @@ function setup(overrides: {
   const load = overrides.load ?? vi.fn(async () => SAVED)
   const save = overrides.save ?? vi.fn(async (appearance: WidgetAppearance) => appearance)
   const upload = overrides.upload ?? vi.fn(async () => ICON)
-  render(<WidgetAppearanceSetting load={load} save={save} upload={upload} />)
+  render(
+    <WidgetAppearanceSetting
+      agentName="Support Agent"
+      agentLogoUrl={overrides.agentLogoUrl}
+      load={load}
+      save={save}
+      upload={upload}
+    />,
+  )
   return { load, save, upload }
 }
 
 async function ready() {
   return screen.findByLabelText(key("welcome_message"))
+}
+
+function named(name: string, field: string) {
+  return `${key(name)}:${JSON.stringify({ name: key(field) })}`
 }
 
 function saveButton() {
@@ -144,13 +158,42 @@ describe("WidgetAppearanceSetting", () => {
     setup()
     await ready()
 
-    fireEvent.change(screen.getByLabelText(key("pick_color") + ':{"name":"' + key("header_color") + '"}'), {
+    fireEvent.change(screen.getByLabelText(named("pick_color", "header_color")), {
       target: { value: "#ff0000" },
     })
     expect(screen.getByLabelText(key("header_color"))).toHaveValue("#ff0000")
 
-    fireEvent.click(screen.getAllByRole("button", { name: key("use_default") })[1])
+    fireEvent.click(screen.getByRole("button", { name: named("use_default_for", "header_color") }))
     expect(screen.getByLabelText(key("header_color"))).toHaveValue("")
+    // The launcher color keeps its own value.
+    expect(screen.getByLabelText(key("launcher_color"))).toHaveValue("#112233")
+  })
+
+  it("accepts a pasted color with spaces around it", async () => {
+    const { save } = setup()
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("header_color")), { target: { value: " #1A73E8 " } })
+    expect(screen.getByLabelText(key("header_color"))).toHaveAttribute("aria-invalid", "false")
+    fireEvent.click(saveButton())
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ ...SAVED, header_color: "#1a73e8" }))
+  })
+
+  it("counts the welcome message in characters as the server does", async () => {
+    setup()
+    await ready()
+    const welcome = screen.getByLabelText(key("welcome_message"))
+
+    // 480 characters but 510 UTF-16 units: within the limit.
+    fireEvent.change(welcome, { target: { value: "x".repeat(450) + "😀".repeat(30) } })
+    expect(screen.getByText(key("welcome_message_hint") + ':{"count":480,"max":500}')).toBeInTheDocument()
+    expect(saveButton()).toBeEnabled()
+
+    fireEvent.change(welcome, { target: { value: "x".repeat(471) + "😀".repeat(30) } })
+    expect(screen.getByText(key("welcome_message_too_long") + ':{"max":500}')).toBeInTheDocument()
+    expect(welcome).toHaveAttribute("aria-invalid", "true")
+    expect(saveButton()).toBeDisabled()
   })
 
   it("resets every field to the defaults, saved only on Save", async () => {
@@ -167,7 +210,11 @@ describe("WidgetAppearanceSetting", () => {
   })
 
   it("keeps the edits and reports the server's reason when saving fails", async () => {
-    setup({ save: vi.fn(async () => { throw new Error("launcher_color: invalid") }) })
+    setup({
+      save: vi.fn(async () => {
+        throw new WidgetAppearanceRequestError("Failed", "launcher_color: invalid")
+      }),
+    })
     await ready()
 
     fireEvent.change(screen.getByLabelText(key("welcome_message")), { target: { value: "New" } })
@@ -176,6 +223,20 @@ describe("WidgetAppearanceSetting", () => {
     await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith("launcher_color: invalid"))
     expect(screen.getByLabelText(key("welcome_message"))).toHaveValue("New")
     expect(saveButton()).toBeEnabled()
+  })
+
+  it.each([
+    ["no reason from the server", new WidgetAppearanceRequestError("Failed to save the widget appearance", null)],
+    ["a network failure", new TypeError("Failed to fetch")],
+  ])("reports a failed save in the user's language when there is %s", async (_label, error) => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    setup({ save: vi.fn(async () => { throw error }) })
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("welcome_message")), { target: { value: "New" } })
+    fireEvent.click(saveButton())
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(key("save_failed")))
   })
 
   it("uploads a picked image, previews it and saves its path", async () => {
@@ -190,8 +251,23 @@ describe("WidgetAppearanceSetting", () => {
     await waitFor(() =>
       expect(screen.getByTestId("preview-launcher").querySelector("img")).toHaveAttribute("src", `http://api.local${ICON}`),
     )
+    // Unsaved uploads are only kept for a while.
+    expect(screen.getByText(key("image_unsaved"))).toBeInTheDocument()
     fireEvent.click(saveButton())
     await waitFor(() => expect(save).toHaveBeenCalledWith({ ...SAVED, launcher_icon_url: ICON }))
+    await waitFor(() => expect(screen.queryByText(key("image_unsaved"))).toBeNull())
+  })
+
+  it("uploads an image the platform gives no type, for the server to check", async () => {
+    const upload = vi.fn(async () => LOGO)
+    setup({ upload })
+    await ready()
+
+    const file = image("logo.webp", "")
+    fireEvent.change(screen.getByLabelText(key("header_logo")), { target: { files: [file] } })
+
+    await waitFor(() => expect(upload).toHaveBeenCalledWith(file))
+    expect(toastErrorMock).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -210,7 +286,7 @@ describe("WidgetAppearanceSetting", () => {
   it("reports a failed upload and keeps the previous image", async () => {
     setup({
       load: vi.fn(async () => ({ ...SAVED, header_logo_url: LOGO })),
-      upload: vi.fn(async () => { throw new Error("Too many images") }),
+      upload: vi.fn(async () => { throw new WidgetAppearanceRequestError("Failed", "Too many images") }),
     })
     await ready()
 
@@ -220,11 +296,22 @@ describe("WidgetAppearanceSetting", () => {
     expect(screen.getByTestId("preview-header").querySelector("img")).toHaveAttribute("src", `http://api.local${LOGO}`)
   })
 
+  it("reports an upload that failed without a reason in the user's language", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    setup({ upload: vi.fn(async () => { throw new TypeError("Failed to fetch") }) })
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("header_logo")), { target: { files: [image("logo.png")] } })
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(key("upload_failed")))
+  })
+
   it("removes an image", async () => {
     const { save } = setup({ load: vi.fn(async () => ({ ...SAVED, header_logo_url: LOGO })) })
     await ready()
 
-    fireEvent.click(screen.getByRole("button", { name: key("remove_image") }))
+    expect(screen.queryByRole("button", { name: named("remove_image_for", "launcher_icon") })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: named("remove_image_for", "header_logo") }))
     expect(screen.getByTestId("preview-header").querySelector("img")).toBeNull()
     fireEvent.click(saveButton())
     await waitFor(() => expect(save).toHaveBeenCalledWith(SAVED))
@@ -257,6 +344,28 @@ describe("WidgetAppearanceSetting", () => {
     expect(screen.getByTestId("preview-welcome")).toHaveTextContent("Hello!")
     expect(screen.getByTestId("preview-header").style.color).toBe("rgb(0, 0, 0)")
     expect(screen.getByTestId("preview-launcher").style.backgroundColor).toBe("rgb(37, 54, 224)")
+  })
+
+  it("previews the agent's own name and logo, as the widget shows them", async () => {
+    setup({ agentLogoUrl: "/uploads/agent_logos/agent_7.png" })
+    await ready()
+
+    const header = screen.getByTestId("preview-header")
+    expect(screen.getByTestId("preview-agent-name")).toHaveTextContent("Support Agent")
+    expect(header.querySelector("img")).toHaveAttribute("src", "http://api.local/uploads/agent_logos/agent_7.png")
+
+    // A header logo takes the agent logo's place.
+    fireEvent.change(screen.getByLabelText(key("header_logo")), { target: { files: [image("logo.png")] } })
+    await waitFor(() => expect(header.querySelector("img")).toHaveAttribute("src", `http://api.local${ICON}`))
+  })
+
+  it("leaves the logo slot empty when the agent logo does not load", async () => {
+    setup({ agentLogoUrl: "/uploads/agent_logos/missing.png" })
+    await ready()
+
+    fireEvent.error(screen.getByTestId("preview-header").querySelector("img")!)
+
+    expect(screen.getByTestId("preview-header").querySelector("img")).toBeNull()
   })
 
   it("offers a retry when loading fails", async () => {
@@ -317,12 +426,18 @@ describe("widget appearance API", () => {
     await expect(api.load()).rejects.toThrow("Workforce widget not enabled")
 
     apiRequestMock.mockResolvedValueOnce(new Response("oops", { status: 500 }))
-    await expect(api.save(SAVED)).rejects.toThrow("Failed to save the widget appearance")
+    const failed = await api.save(SAVED).catch((error: unknown) => error)
+    expect(failed).toBeInstanceOf(WidgetAppearanceRequestError)
+    expect(failed).toMatchObject({ message: "Failed to save the widget appearance", serverMessage: null })
+
+    // A validation list is not a reason to show as is.
+    apiRequestMock.mockResolvedValueOnce(Response.json({ detail: [{ msg: "bad" }] }, { status: 422 }))
+    await expect(api.save(SAVED)).rejects.toMatchObject({ serverMessage: null })
 
     apiRequestMock.mockResolvedValueOnce(Response.json({ url: 3 }))
     await expect(api.upload(image("icon.png"))).rejects.toThrow("Failed to upload the image")
 
     apiRequestMock.mockResolvedValueOnce(Response.json({ detail: "Too many images" }, { status: 429 }))
-    await expect(api.upload(image("icon.png"))).rejects.toThrow("Too many images")
+    await expect(api.upload(image("icon.png"))).rejects.toMatchObject({ serverMessage: "Too many images" })
   })
 })

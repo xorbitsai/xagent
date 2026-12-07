@@ -662,6 +662,8 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
                 {deployAgent?.widget_enabled && (
                   <WidgetAppearanceSetting
                     key={`appearance-${agentId}`}
+                    agentName={deployAgent.name}
+                    agentLogoUrl={deployAgent.logo_url}
                     {...agentWidgetAppearanceApi(agentId)}
                   />
                 )}

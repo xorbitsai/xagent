@@ -13,7 +13,8 @@ vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
 }))
 
-vi.mock("@/lib/utils", () => ({
+vi.mock("@/lib/utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/utils")>()),
   cn: (...values: Array<string | false | null | undefined>) =>
     values.filter(Boolean).join(" "),
   getApiUrl: () => "https://configured-api.example.test",
@@ -357,7 +358,7 @@ describe("DeployAgentDialog regional targets", () => {
   it("offers the agent's appearance settings in the embed view", async () => {
     render(
       <DeployAgentDialog
-        deployAgent={AGENT}
+        deployAgent={{ ...AGENT, logo_url: "/uploads/agent_logos/agent_7.png" }}
         onClose={vi.fn()}
         onUpdate={vi.fn()}
       />,
@@ -366,6 +367,12 @@ describe("DeployAgentDialog regional targets", () => {
     fireEvent.click(screen.getByText("deploy_agent.options.embed.title"))
     const slot = await screen.findByTestId("embed-extension")
     const welcome = await screen.findByLabelText("widget_appearance_setting.welcome_message")
+    // The preview shows the agent as the widget does.
+    expect(screen.getByTestId("preview-agent-name")).toHaveTextContent("Regional agent")
+    expect(screen.getByTestId("preview-header").querySelector("img")).toHaveAttribute(
+      "src",
+      "https://configured-api.example.test/uploads/agent_logos/agent_7.png",
+    )
 
     expect(welcome).toHaveValue("Hi from Acme")
     expect(slot).toContainElement(welcome)

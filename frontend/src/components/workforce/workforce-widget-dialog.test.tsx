@@ -36,10 +36,10 @@ vi.mock("@/lib/workforces-api", () => ({
 // The appearance form loads through apiRequest itself; its own suite covers
 // it, so here it only records what the dialog hands it.
 const appearanceProps = vi.hoisted(() => ({
-  current: null as null | { load: () => Promise<unknown> },
+  current: null as null | { agentName: string; agentLogoUrl?: string | null; load: () => Promise<unknown> },
 }))
 vi.mock("@/components/build/widget-appearance-setting", () => ({
-  WidgetAppearanceSetting: (props: { load: () => Promise<unknown> }) => {
+  WidgetAppearanceSetting: (props: NonNullable<typeof appearanceProps.current>) => {
     appearanceProps.current = props
     return <div data-testid="widget-appearance-setting" />
   },
@@ -251,6 +251,9 @@ describe("WorkforceWidgetDialog", () => {
     )
 
     expect(await screen.findByTestId("widget-appearance-setting")).toBeInTheDocument()
+    // The workforce widget shows the workforce's name and no logo.
+    expect(appearanceProps.current?.agentName).toBe("Regional Workforce")
+    expect(appearanceProps.current?.agentLogoUrl).toBeUndefined()
     apiRequestMock.mockResolvedValueOnce(Response.json({ header_color: "#123456" }))
     await expect(appearanceProps.current?.load()).resolves.toMatchObject({ header_color: "#123456" })
     expect(apiRequestMock).toHaveBeenLastCalledWith(

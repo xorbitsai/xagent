@@ -174,12 +174,39 @@ export function normalizeWidgetAppearance(raw: unknown): WidgetAppearance {
   }
 }
 
+// A failed widget-appearance request. `serverMessage` is the server's own
+// explanation (a text `detail`); it is null for anything else (a validation
+// list, a non-JSON error page), so the form shows its own localized message.
+export class WidgetAppearanceRequestError extends Error {
+  readonly serverMessage: string | null
+
+  constructor(fallbackMessage: string, serverMessage: string | null) {
+    super(serverMessage ?? fallbackMessage)
+    this.name = "WidgetAppearanceRequestError"
+    this.serverMessage = serverMessage
+  }
+}
+
+async function widgetAppearanceRequestError(
+  response: Response,
+  fallbackMessage: string,
+): Promise<WidgetAppearanceRequestError> {
+  let serverMessage: string | null = null
+  try {
+    const data = await response.json()
+    if (typeof data?.detail === "string" && data.detail.trim()) serverMessage = data.detail
+  } catch {
+    // Not JSON: no server message.
+  }
+  return new WidgetAppearanceRequestError(fallbackMessage, serverMessage)
+}
+
 export async function readWidgetAppearance(
   response: Response,
   fallbackMessage: string,
 ): Promise<WidgetAppearance> {
   if (!response.ok) {
-    throw await parseAgentUpdateError(response, fallbackMessage)
+    throw await widgetAppearanceRequestError(response, fallbackMessage)
   }
   return normalizeWidgetAppearance(await response.json())
 }
@@ -189,11 +216,11 @@ export async function readWidgetAppearanceImage(
   fallbackMessage: string,
 ): Promise<string> {
   if (!response.ok) {
-    throw await parseAgentUpdateError(response, fallbackMessage)
+    throw await widgetAppearanceRequestError(response, fallbackMessage)
   }
   const data = await response.json()
   if (typeof data?.url !== "string" || !data.url) {
-    throw new Error(fallbackMessage)
+    throw new WidgetAppearanceRequestError(fallbackMessage, null)
   }
   return data.url
 }

@@ -11,9 +11,10 @@ import { toast } from "@/components/ui/sonner"
 import { useI18n } from "@/contexts/i18n-context"
 import {
   EMPTY_WIDGET_APPEARANCE,
+  WidgetAppearanceRequestError,
   type WidgetAppearance,
 } from "@/lib/agent-widget-config"
-import { getApiUrl } from "@/lib/utils"
+import { getApiUrl, resolveAgentLogoUrl } from "@/lib/utils"
 
 export const WELCOME_MESSAGE_MAX_LENGTH = 500
 export const IMAGE_MAX_BYTES = 1024 * 1024
@@ -29,6 +30,10 @@ type ColorField = "launcher_color" | "launcher_icon_color" | "header_color"
 type ImageField = "launcher_icon_url" | "header_logo_url"
 
 interface WidgetAppearanceSettingProps {
+  // The agent's (or workforce's) own name and logo, which the widget shows
+  // when no header logo is set.
+  agentName: string
+  agentLogoUrl?: string | null
   load: () => Promise<WidgetAppearance>
   save: (appearance: WidgetAppearance) => Promise<WidgetAppearance>
   upload: (file: File) => Promise<string>
@@ -100,13 +105,34 @@ function imageSrc(path: string | null) {
   return path ? `${getApiUrl()}${path}` : null
 }
 
+// The server counts the welcome message in code points (Python len), not
+// UTF-16 units, so an emoji counts once.
+function codePointLength(value: string) {
+  return [...value].length
+}
+
+// The server's own message when it sent one as text; otherwise the localized
+// fallback, so a validation list, an error page or a network failure is not
+// shown in English.
+function failureMessage(error: unknown, fallback: string) {
+  return error instanceof WidgetAppearanceRequestError && error.serverMessage
+    ? error.serverMessage
+    : fallback
+}
+
 /**
  * The owner's settings for how the embedded chat widget looks: the welcome
  * message, the launcher and header colors, the launcher animation and the two
  * images, with a preview. Nothing changes for visitors until Save; images are
  * uploaded when picked and only used once saved.
  */
-export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearanceSettingProps) {
+export function WidgetAppearanceSetting({
+  agentName,
+  agentLogoUrl = null,
+  load,
+  save,
+  upload,
+}: WidgetAppearanceSettingProps) {
   const { t } = useI18n()
   const id = useId()
   const [state, setState] = useState<LoadState>({ status: "loading" })
@@ -115,6 +141,7 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
   const [draft, setDraft] = useState<Draft>(toDraft(EMPTY_WIDGET_APPEARANCE))
   const [isSaving, setIsSaving] = useState(false)
   const [uploading, setUploading] = useState<ImageField | null>(null)
+  const [agentLogoFailed, setAgentLogoFailed] = useState(false)
   const loadRef = useRef(load)
   const mountedRef = useRef(true)
 
@@ -155,6 +182,8 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
   const colorsValid = validColor(draft.launcher_color)
     && validColor(draft.launcher_icon_color)
     && validColor(draft.header_color)
+  const welcomeLength = codePointLength(draft.welcome_message.trim())
+  const welcomeValid = welcomeLength <= WELCOME_MESSAGE_MAX_LENGTH
   const next = fromDraft(draft)
   const dirty = ready && !sameAppearance(next, saved)
   const isDefault = sameAppearance(next, EMPTY_WIDGET_APPEARANCE)
@@ -172,7 +201,7 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
     } catch (error) {
       if (!mountedRef.current) return
       console.error(error)
-      toast.error(error instanceof Error ? error.message : t("widget_appearance_setting.save_failed"))
+      toast.error(failureMessage(error, t("widget_appearance_setting.save_failed")))
     } finally {
       if (mountedRef.current) setIsSaving(false)
     }
@@ -180,7 +209,9 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
 
   const handleImage = async (field: ImageField, file: File | undefined) => {
     if (!file) return
-    if (!IMAGE_TYPES.includes(file.type)) {
+    // Some platforms report no type for a valid image; the server checks the
+    // bytes, so only a type that is known to be wrong is refused here.
+    if (file.type && !IMAGE_TYPES.includes(file.type)) {
       toast.error(t("widget_appearance_setting.image_type"))
       return
     }
@@ -196,7 +227,7 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
     } catch (error) {
       if (!mountedRef.current) return
       console.error(error)
-      toast.error(error instanceof Error ? error.message : t("widget_appearance_setting.upload_failed"))
+      toast.error(failureMessage(error, t("widget_appearance_setting.upload_failed")))
     } finally {
       if (mountedRef.current) setUploading(null)
     }
@@ -225,11 +256,17 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
             onChange={(event) => update({ [field]: event.target.value })}
             disabled={busy}
             aria-invalid={!valid}
-            maxLength={7}
             className="font-mono"
           />
           {value && (
-            <Button type="button" variant="ghost" size="sm" onClick={() => update({ [field]: "" })} disabled={busy}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={t("widget_appearance_setting.use_default_for", { name: label })}
+              onClick={() => update({ [field]: "" })}
+              disabled={busy}
+            >
               {t("widget_appearance_setting.use_default")}
             </Button>
           )}
@@ -268,7 +305,14 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
             className="max-w-xs"
           />
           {draft[field] && (
-            <Button type="button" variant="ghost" size="sm" onClick={() => update({ [field]: null })} disabled={busy}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={t("widget_appearance_setting.remove_image_for", { name: label })}
+              onClick={() => update({ [field]: null })}
+              disabled={busy}
+            >
               {t("widget_appearance_setting.remove_image")}
             </Button>
           )}
@@ -276,6 +320,9 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
         <p className="text-xs text-muted-foreground">
           {uploading === field ? t("widget_appearance_setting.uploading") : hint}
         </p>
+        {draft[field] !== saved[field] && draft[field] && (
+          <p className="text-xs text-muted-foreground">{t("widget_appearance_setting.image_unsaved")}</p>
+        )}
       </div>
     )
   }
@@ -286,7 +333,9 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
     : DEFAULT_LAUNCHER_ICON_COLOR
   const headerColor = HEX_COLOR.test(draft.header_color.trim()) ? draft.header_color.trim() : null
   const launcherIconSrc = imageSrc(draft.launcher_icon_url)
-  const headerLogoSrc = imageSrc(draft.header_logo_url)
+  // As the widget does: the header logo, else the agent's own logo.
+  const agentLogoSrc = agentLogoFailed ? null : resolveAgentLogoUrl(agentLogoUrl, getApiUrl())
+  const headerLogoSrc = imageSrc(draft.header_logo_url) ?? agentLogoSrc
 
   return (
     <div className="space-y-4 rounded-lg border p-4">
@@ -316,17 +365,22 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
                 id={`${id}-welcome`}
                 value={draft.welcome_message}
                 placeholder={t("widgetChat.messages.welcome")}
-                maxLength={WELCOME_MESSAGE_MAX_LENGTH}
                 onChange={(event) => update({ welcome_message: event.target.value })}
                 disabled={busy}
+                aria-invalid={!welcomeValid}
                 rows={3}
               />
               <p className="text-xs text-muted-foreground">
                 {t("widget_appearance_setting.welcome_message_hint", {
-                  count: draft.welcome_message.length,
+                  count: welcomeLength,
                   max: WELCOME_MESSAGE_MAX_LENGTH,
                 })}
               </p>
+              {!welcomeValid && (
+                <p className="text-xs text-destructive">
+                  {t("widget_appearance_setting.welcome_message_too_long", { max: WELCOME_MESSAGE_MAX_LENGTH })}
+                </p>
+              )}
             </div>
 
             {colorRow("launcher_color", t("widget_appearance_setting.launcher_color"), DEFAULT_LAUNCHER_COLOR)}
@@ -354,7 +408,7 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
             )}
 
             <div className="flex flex-wrap items-center gap-2 pt-2">
-              <Button type="button" onClick={() => void handleSave()} disabled={busy || !dirty || !colorsValid}>
+              <Button type="button" onClick={() => void handleSave()} disabled={busy || !dirty || !colorsValid || !welcomeValid}>
                 {isSaving ? t("widget_appearance_setting.saving") : t("widget_appearance_setting.save")}
               </Button>
               <Button
@@ -381,9 +435,16 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
                 data-testid="preview-header"
               >
                 <div className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/10">
-                  {headerLogoSrc && <img src={headerLogoSrc} alt="" className="h-full w-full object-cover" />}
+                  {headerLogoSrc && (
+                    <img
+                      src={headerLogoSrc}
+                      alt=""
+                      className="h-full w-full object-cover"
+                      onError={headerLogoSrc === agentLogoSrc ? () => setAgentLogoFailed(true) : undefined}
+                    />
+                  )}
                 </div>
-                <span className="truncate text-xs font-semibold">{t("widget_appearance_setting.preview_agent")}</span>
+                <span className="truncate text-xs font-semibold" data-testid="preview-agent-name">{agentName}</span>
               </div>
               <div className="space-y-2 p-3">
                 <div

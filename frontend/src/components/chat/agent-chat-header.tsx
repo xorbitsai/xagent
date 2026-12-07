@@ -95,6 +95,7 @@ function AgentChatHeaderContent({
   const [profileOpen, setProfileOpen] = useState(false)
   const [deployOpen, setDeployOpen] = useState(false)
   const [deployView, setDeployView] = useState<"options" | "channel" | "embed" | "api" | "share">("options")
+  const [deployChannel, setDeployChannel] = useState<string | undefined>()
   const [routinesOpen, setRoutinesOpen] = useState(false)
   // Details that have been fetched or saved under this mounted identity; the
   // initial placeholder is not an agent worth reporting (or offering to extensions).
@@ -149,7 +150,11 @@ function AgentChatHeaderContent({
         {detailsKnown && (
           <AgentChannelHeaderAction
             agent={agent}
-            onOpen={() => { setDeployView("channel"); setDeployOpen(true) }}
+            onOpen={(channel?: unknown) => {
+              setDeployView("channel")
+              setDeployChannel(typeof channel === "string" ? channel : undefined)
+              setDeployOpen(true)
+            }}
           />
         )}
         {rightSlot}
@@ -168,7 +173,7 @@ function AgentChatHeaderContent({
           </PopoverTrigger>
           <PopoverContent align="end" sideOffset={7} className="w-56 rounded-xl p-1.5 shadow-xl">
             <button onClick={() => openAction(() => setProfileOpen(true))} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><User className="h-4 w-4 text-muted-foreground" /> {t("workspace.profile")}</button>
-            <button onClick={() => openAction(() => { setDeployView("options"); setDeployOpen(true) })} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><Rocket className="h-4 w-4 text-muted-foreground" /> {t("workspace.deploy")}</button>
+            <button onClick={() => openAction(() => { setDeployView("options"); setDeployChannel(undefined); setDeployOpen(true) })} className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-accent"><Rocket className="h-4 w-4 text-muted-foreground" /> {t("workspace.deploy")}</button>
           </PopoverContent>
         </Popover>
       </header>
@@ -190,10 +195,10 @@ function AgentChatHeaderContent({
           {detailsKnown && (
             <AgentChannelProfileSection
               agent={agent}
-              onOpenDeploy={(view) => {
+              onOpenDeploy={(view, channel) => {
                 setProfileOpen(false)
                 if (view === "webhook") setRoutinesOpen(true)
-                else { setDeployView(view); setDeployOpen(true) }
+                else { setDeployView(view); setDeployChannel(view === "channel" ? channel : undefined); setDeployOpen(true) }
               }}
             />
           )}
@@ -204,6 +209,7 @@ function AgentChatHeaderContent({
         <DeployAgentDialog
           deployAgent={agent}
           initialView={deployView}
+          initialChannel={deployChannel}
           onClose={() => setDeployOpen(false)}
           onUpdate={(updated) => setAgent((current) => ({ ...current, ...updated }))}
           onManageApiKey={() => router.push(`/api-keys?agent=${agent.id}`)}

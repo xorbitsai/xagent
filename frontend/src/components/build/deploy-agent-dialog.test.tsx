@@ -61,19 +61,26 @@ vi.mock("@/lib/deploy-agent-extension", () => ({
 }))
 
 vi.mock("@/lib/agent-channel-extension", () => ({
-  AgentChannelOption: ({ agent, onOpen }: { agent: { name: string }; onOpen: () => void }) => (
-    <button type="button" onClick={onOpen}>{`channel-option ${agent.name}`}</button>
+  // The bare button hands onOpen a click event, as an extension written before
+  // channel keys does with `onClick={onOpen}`.
+  AgentChannelOption: ({ agent, onOpen }: { agent: { name: string }; onOpen: (channel?: unknown) => void }) => (
+    <>
+      <button type="button" onClick={onOpen}>{`channel-option ${agent.name}`}</button>
+      <button type="button" onClick={() => onOpen("teams")}>channel-option-teams</button>
+    </>
   ),
   AgentChannelView: ({
     agent,
+    channel,
     onBack,
     onClose,
   }: {
     agent: { name: string }
+    channel?: string
     onBack: () => void
     onClose: () => void
   }) => (
-    <div data-testid="channel-view">
+    <div data-testid="channel-view" data-channel={channel ?? "none"}>
       {agent.name}
       <button type="button" onClick={onBack}>channel-back</button>
       <button type="button" onClick={onClose}>channel-close</button>
@@ -479,6 +486,20 @@ describe("DeployAgentDialog regional targets", () => {
       fireEvent.click(screen.getByText("channel-back"))
       expect(screen.queryByTestId("channel-view")).not.toBeInTheDocument()
       expect(screen.getByText("deploy_agent.options.embed.title")).toBeInTheDocument()
+    })
+
+    it("passes the option's channel key to the view and clears it on back", () => {
+      renderDialog()
+      fireEvent.click(screen.getByText("channel-option-teams"))
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "teams")
+      fireEvent.click(screen.getByText("channel-back"))
+      fireEvent.click(screen.getByText("channel-option Regional agent"))
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "none")
+    })
+
+    it("opens the view for initialChannel", () => {
+      renderDialog({ initialView: "channel", initialChannel: "teams" })
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "teams")
     })
 
     it("closes through the view's onClose", () => {

@@ -1,11 +1,35 @@
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from xagent.core.tools.core.RAG_tools.utils.migration_utils import (
+    _acquire_migration_lock,
     _infer_embedding_config_from_collection,
     _model_tag_to_model_id,
+    _release_migration_lock,
     migrate_collection_metadata,
 )
 from xagent.core.tools.core.RAG_tools.utils.tag_mapping import register_tag_mapping
+
+
+def test_migration_lock_refuses_a_second_holder_and_can_be_reacquired(
+    tmp_path: Path,
+) -> None:
+    first = _acquire_migration_lock(str(tmp_path), "vectors")
+    assert first is not None and first >= 0
+    try:
+        second = _acquire_migration_lock(str(tmp_path), "vectors")
+        try:
+            assert second is None
+        finally:
+            _release_migration_lock(second)
+    finally:
+        _release_migration_lock(first)
+
+    reopened = _acquire_migration_lock(str(tmp_path), "vectors")
+    try:
+        assert reopened is not None and reopened >= 0
+    finally:
+        _release_migration_lock(reopened)
 
 
 class TestMigrateCollectionMetadata:

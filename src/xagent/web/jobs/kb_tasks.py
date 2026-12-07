@@ -14,6 +14,7 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from ...config import (
+    get_kb_deepdoc_retry_budget_seconds,
     get_kb_deepdoc_retry_delay_seconds,
     get_kb_deepdoc_retry_max_attempts,
     get_kb_deepdoc_retry_max_delay_seconds,
@@ -88,10 +89,16 @@ _DEEPDOC_REMOTE_ATTEMPTS_KEY = "_deepdoc_remote_attempts"
 # countdowns split up one wait instead of ending it.
 _DEEPDOC_REMOTE_NOT_BEFORE_KEY = "_deepdoc_remote_not_before"
 
+# When this job first decided to wait for recognition. The wait budget counts
+# from here rather than from the job's creation, so the queue time before the
+# first refusal -- which says nothing about the service -- is not charged to it.
+_DEEPDOC_REMOTE_FIRST_WAIT_KEY = "_deepdoc_remote_first_wait_at"
+
 # The keys a job carries while it waits for recognition.
 _DEEPDOC_REMOTE_WAIT_KEYS = (
     _DEEPDOC_REMOTE_ATTEMPTS_KEY,
     _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+    _DEEPDOC_REMOTE_FIRST_WAIT_KEY,
 )
 
 
@@ -221,6 +228,77 @@ def _deepdoc_remote_wait_number(
     return attempt
 
 
+def _human_duration(seconds: int) -> str:
+    """Return a whole-unit duration such as ``2 h 5 min``, for a failure message.
+
+    Two units at most, and none of them fractional: the message says how long a
+    job has already waited and how long it was allowed to, which is all a reader
+    deciding what to do with the document needs.
+    """
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} min" if seconds == 0 else f"{minutes} min {seconds} s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} min"
+    days, hours = divmod(hours, 24)
+    return f"{days} d" if hours == 0 else f"{days} d {hours} h"
+
+
+def _deepdoc_remote_wait_budget_remaining(job: BackgroundJob) -> tuple[int, int]:
+    """Return ``(waited, remaining)`` seconds of this job's wait budget.
+
+    ``waited`` is 0 until the job first decides to wait, and ``remaining`` is
+    what is left of the budget from then on -- negative once it is spent.
+    """
+    budget = get_kb_deepdoc_retry_budget_seconds()
+    first_wait = dict(job.payload or {}).get(_DEEPDOC_REMOTE_FIRST_WAIT_KEY)
+    if first_wait is None:
+        return 0, budget
+    first_at = datetime.fromisoformat(str(first_wait))
+    if first_at.tzinfo is None:
+        first_at = first_at.replace(tzinfo=timezone.utc)
+    waited = max(0, int((datetime.now(timezone.utc) - first_at).total_seconds()))
+    return waited, budget - waited
+
+
+def _deepdoc_remote_unwaitable_message(
+    job: BackgroundJob, result: IngestionResult
+) -> str | None:
+    """Return why this job may not wait at all, or None when the wait fits.
+
+    A job holds its staged file, its target and its reference reservation for as
+    long as it waits, so its waits have a total budget. A spent budget ends it,
+    and so does a wait the service itself asked for that does not fit in what is
+    left: deferring only to give up at the other end keeps the upload parked for
+    a wake-up that can never come.
+
+    The message says how long the job has waited and how long it may, because
+    both are what a reader needs to decide whether to retry it later.
+    """
+    waited, remaining = _deepdoc_remote_wait_budget_remaining(job)
+    if remaining <= 0:
+        return (
+            "Document recognition was still unavailable after waiting "
+            f"{_human_duration(waited)}, the limit for waiting on it is "
+            f"{_human_duration(get_kb_deepdoc_retry_budget_seconds())}: "
+            f"{deepdoc_remote_unavailable_reason(result)}"
+        )
+    hinted = result.retry_after_seconds
+    if hinted is not None and math.ceil(hinted) > remaining:
+        return (
+            "Document recognition asked to wait "
+            f"{_human_duration(math.ceil(hinted))}, longer than the "
+            f"{_human_duration(remaining)} left of the limit for waiting on it "
+            f"(waited {_human_duration(waited)} so far): "
+            f"{deepdoc_remote_unavailable_reason(result)}"
+        )
+    return None
+
+
 @contextmanager
 def _staged_document_generation_lock(
     db: Session, payload: dict[str, Any]
@@ -322,17 +400,29 @@ def _defer_deepdoc_remote_unavailable(
     *,
     attempt: int,
 ) -> BackgroundJobDeferred:
-    """Return the deferral that holds this job for a service that may come back."""
-    wait = _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds)
+    """Return the deferral that holds this job for a service that may come back.
+
+    The wait is cut to what is left of the budget, so the moment the service
+    named and the countdown that leads to it both stay inside it: the caller has
+    already refused a job that could not fit its wait.
+    """
+    now = datetime.now(timezone.utc)
+    _, remaining = _deepdoc_remote_wait_budget_remaining(job)
+    wait = min(
+        _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds), remaining
+    )
     payload = dict(job.payload or {})
     payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt
+    # Stamped on the first wait only, so a later wait still measures its budget
+    # from the refusal that started it.
+    payload.setdefault(_DEEPDOC_REMOTE_FIRST_WAIT_KEY, now.isoformat())
     if result.retry_after_seconds is not None:
         # An absolute moment rather than a delay: the countdown below is capped,
         # and a wait longer than the cap has to survive the countdowns it is
         # split into. A service that named no wait needs no deadline, which is
         # why the key is absent for it.
         payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY] = (
-            datetime.now(timezone.utc) + timedelta(seconds=wait)
+            now + timedelta(seconds=wait)
         ).isoformat()
     setattr(job, "payload", payload)
     db.add(job)
@@ -669,13 +759,19 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             attempt = _deepdoc_remote_wait_number(job, result)
             if attempt is None:
                 result_payload["message"] = _deepdoc_remote_failure_message(result)
-            elif _withdraw_staged_document_for_deferral(db, payload, result):
-                raise _defer_deepdoc_remote_unavailable(
-                    db,
-                    job,
-                    result,
-                    attempt=attempt,
-                )
+            else:
+                # Decided before the withdrawal: a wait the budget cannot hold
+                # is not worth undoing this run's rows for.
+                unwaitable = _deepdoc_remote_unwaitable_message(job, result)
+                if unwaitable is not None:
+                    result_payload["message"] = unwaitable
+                elif _withdraw_staged_document_for_deferral(db, payload, result):
+                    raise _defer_deepdoc_remote_unavailable(
+                        db,
+                        job,
+                        result,
+                        attempt=attempt,
+                    )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,

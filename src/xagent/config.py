@@ -283,6 +283,7 @@ KB_MIGRATION_DEFER_BUDGET_SECONDS = "XAGENT_KB_MIGRATION_DEFER_BUDGET_SECONDS"
 KB_DEEPDOC_RETRY_MAX_ATTEMPTS = "XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS"
 KB_DEEPDOC_RETRY_DELAY_SECONDS = "XAGENT_KB_DEEPDOC_RETRY_DELAY_SECONDS"
 KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS = "XAGENT_KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS"
+KB_DEEPDOC_RETRY_BUDGET_SECONDS = "XAGENT_KB_DEEPDOC_RETRY_BUDGET_SECONDS"
 KB_MILVUS_CLEANUP_INTERVAL_SECONDS = "XAGENT_KB_MILVUS_CLEANUP_INTERVAL_SECONDS"
 KB_MILVUS_CLEANUP_ENABLED = "XAGENT_KB_MILVUS_CLEANUP_ENABLED"
 TASKLESS_UPLOAD_TTL_SECONDS = "XAGENT_TASKLESS_UPLOAD_TTL_SECONDS"
@@ -2314,6 +2315,18 @@ def get_kb_deepdoc_retry_max_delay_seconds() -> int:
     worker, which runs the same import twice.
     """
     return _get_positive_int_env(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, 600)
+
+
+def get_kb_deepdoc_retry_budget_seconds() -> int:
+    """Return the longest an ingest job may wait for unavailable recognition.
+
+    Counted from the job's first wait, not from its creation: the queue time
+    before that belongs to the backlog. A job whose budget is spent fails
+    instead of deferring again, and so does one whose service asks for a longer
+    wait than what is left -- the staged file, the target reservation and the
+    reference it holds are not parked for longer than this.
+    """
+    return _get_positive_int_env(KB_DEEPDOC_RETRY_BUDGET_SECONDS, 24 * 60 * 60)
 
 
 def get_kb_milvus_cleanup_interval_seconds() -> int:

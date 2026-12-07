@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from xagent.config import (
     CELERY_BROKER_URL,
     CELERY_ENABLED,
+    KB_DEEPDOC_RETRY_BUDGET_SECONDS,
     KB_DEEPDOC_RETRY_DELAY_SECONDS,
     KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
     KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
@@ -39,6 +40,7 @@ from xagent.web.jobs.exceptions import (
 )
 from xagent.web.jobs.kb_tasks import (
     _DEEPDOC_REMOTE_ATTEMPTS_KEY,
+    _DEEPDOC_REMOTE_FIRST_WAIT_KEY,
     _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
     _MIGRATION_DEFERRED_AT_KEY,
     _MIGRATION_GIVE_UP_MESSAGE,
@@ -2773,6 +2775,7 @@ def _clear_recognition_retry_overrides(monkeypatch) -> None:
         KB_DEEPDOC_RETRY_MAX_ATTEMPTS,
         KB_DEEPDOC_RETRY_DELAY_SECONDS,
         KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS,
+        KB_DEEPDOC_RETRY_BUDGET_SECONDS,
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -3141,6 +3144,195 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
             assert waited.total_seconds() == pytest.approx(
                 max(expected_delay, retry_after_seconds), abs=5
             )
+    finally:
+        db.close()
+
+
+def test_kb_document_job_stamps_the_first_wait_of_the_budget(tmp_path, monkeypatch):
+    """The budget counts from the first wait, not from the job's creation."""
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    clock = _freeze_kb_task_clock(monkeypatch, start)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-stamp.db")
+    db = SessionLocal()
+    try:
+        _, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-budget-stamp",
+            collection="budget_stamp_kb",
+        )
+        monkeypatch.setattr(
+            "xagent.web.jobs.kb_tasks.run_document_ingestion",
+            lambda **_: _recognition_outage_result(),
+        )
+
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+
+        db.refresh(job)
+        first_wait = job.payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY]
+        assert datetime.fromisoformat(first_wait) == start
+
+        # The second wait measures from the same moment, not from its own.
+        clock.instant = start + timedelta(seconds=60)
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY] == first_wait
+    finally:
+        db.close()
+
+
+def test_kb_document_job_cuts_a_wait_to_what_is_left_of_the_budget(
+    tmp_path, monkeypatch
+):
+    """A wait that fits the budget is taken, cut to what is left of it."""
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    _clear_recognition_retry_overrides(monkeypatch)
+    monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, "7200")
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    _freeze_kb_task_clock(monkeypatch, start)
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-cut.db")
+    db = SessionLocal()
+    try:
+        _, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-budget-cut",
+            collection="budget_cut_kb",
+            attempts=1,
+        )
+        payload = dict(job.payload or {})
+        payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY] = (
+            start - timedelta(seconds=7155)
+        ).isoformat()
+        setattr(job, "payload", payload)
+        db.commit()
+        db.refresh(job)
+        monkeypatch.setattr(
+            "xagent.web.jobs.kb_tasks.run_document_ingestion",
+            lambda **_: _recognition_outage_result(retry_after_seconds=30.0),
+        )
+
+        with pytest.raises(BackgroundJobDeferred) as raised:
+            handle_kb_ingest_document(db, job)
+
+        # The ladder would wait 120 s and the service asked for 30; 45 s is all
+        # the budget has left, and the moment kept for the service stays inside
+        # it too.
+        assert raised.value.delay_seconds == 45
+        assert "retrying in 45 s (retry 2 of 5)" in str(raised.value)
+        db.refresh(job)
+        assert _deepdoc_remote_not_before(job) == start + timedelta(seconds=45)
+    finally:
+        db.close()
+
+
+def test_kb_document_job_gives_up_when_the_recognition_budget_is_spent(
+    tmp_path, monkeypatch
+):
+    """A spent budget fails the import, saying how long it waited and its limit."""
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, "7200")
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    _freeze_kb_task_clock(monkeypatch, start)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-spent.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-budget-spent",
+            collection="budget_spent_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+        payload = dict(job.payload or {})
+        payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY] = (
+            start - timedelta(seconds=7300)
+        ).isoformat()
+        setattr(job, "payload", payload)
+        db.commit()
+        db.refresh(job)
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert raised.value.result["message"] == (
+            "Document recognition was still unavailable after waiting 2 h 1 min, "
+            f"the limit for waiting on it is 2 h: {RECOGNITION_REASON}"
+        )
+        # Rolled back like any other terminal recognition failure.
+        assert _listed_document_ids("budget_spent_kb", int(user.id)) == []
+        assert _collection_metadata("budget_spent_kb") is None
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        # No wait was taken, so the count did not move either.
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+    finally:
+        db.close()
+
+
+def test_kb_document_job_fails_at_once_when_the_wait_exceeds_the_budget(
+    tmp_path, monkeypatch
+):
+    """A wait the service asks for beyond the budget is never deferred on."""
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    _freeze_kb_task_clock(monkeypatch, start)
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON, 7 * 24 * 60 * 60.0)])
+    withdrawal = MagicMock()
+    monkeypatch.setattr(
+        "xagent.web.jobs.kb_tasks._withdraw_staged_document_for_deferral", withdrawal
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-hint.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-budget-hint",
+            collection="budget_hint_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert raised.value.result["message"] == (
+            "Document recognition asked to wait 7 d, longer than the 1 d left of "
+            "the limit for waiting on it (waited 0 s so far): "
+            f"{RECOGNITION_REASON}"
+        )
+        # Nothing was withdrawn for a wait that was never going to happen.
+        assert not withdrawal.called
+        assert _listed_document_ids("budget_hint_kb", int(user.id)) == []
+        assert _collection_metadata("budget_hint_kb") is None
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_FIRST_WAIT_KEY not in job.payload
+        assert _DEEPDOC_REMOTE_NOT_BEFORE_KEY not in job.payload
     finally:
         db.close()
 
@@ -3908,11 +4100,15 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
             collection="cleared_kb",
             attempts=2,
         )
-        # The run after a wait the service asked for: the count and the moment
-        # it named are both part of the wait that this success ends.
+        # The run after a wait the service asked for: the count, the moment
+        # it named and the start of the budget are all part of the wait that
+        # this success ends.
         payload = dict(job.payload or {})
         payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY] = (
             datetime.now(timezone.utc) - timedelta(minutes=5)
+        ).isoformat()
+        payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY] = (
+            datetime.now(timezone.utc) - timedelta(minutes=9)
         ).isoformat()
         setattr(job, "payload", payload)
         db.commit()
@@ -3941,6 +4137,7 @@ def test_kb_document_job_clears_the_recognition_attempts_after_success(
         db.refresh(job)
         assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
         assert _DEEPDOC_REMOTE_NOT_BEFORE_KEY not in job.payload
+        assert _DEEPDOC_REMOTE_FIRST_WAIT_KEY not in job.payload
     finally:
         db.close()
 

@@ -216,6 +216,17 @@ def test_update_is_sparse(composio):
     }
 
 
+def test_a_full_update_sends_the_record_as_given(composio):
+    record = {"Id": "56", "SyncToken": "1", "DisplayName": "Acme", "Active": False}
+    composio.answer(200, {"Vendor": record})
+
+    quickbooks.quickbooks_update_entity("Vendor", record, sparse=False)
+
+    (call,) = composio.calls
+    assert call["endpoint"] == f"{BASE}/vendor"
+    assert call["body"] == record
+
+
 def test_update_without_a_sync_token_is_refused(composio):
     result = _parsed(quickbooks.quickbooks_update_entity("Invoice", {"Id": "145"}))
 

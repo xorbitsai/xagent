@@ -322,20 +322,28 @@ def quickbooks_create_entity(entity_type: str, fields: dict[str, Any]) -> str:
 
 
 @mcp.tool(annotations=UPDATE)
-def quickbooks_update_entity(entity_type: str, fields: dict[str, Any]) -> str:
+def quickbooks_update_entity(
+    entity_type: str, fields: dict[str, Any], sparse: bool = True
+) -> str:
     """
-    Change fields of a QuickBooks record (a sparse update: fields left out
-    keep their values). Confirm the record and the change with the user
-    before calling it.
+    Change a QuickBooks record. Confirm the record and the change with the
+    user before calling it.
 
     entity_type: the entity name, e.g. Invoice, Customer.
     fields: must include the record's "Id" and current "SyncToken" (read it
-    with quickbooks_get_entity first), plus the fields to change, e.g.
-    {"Id": "145", "SyncToken": "2", "DueDate": "2026-12-31"}.
-    A list field such as Line is replaced as a whole: send every line the
-    record should keep. To deactivate a name-list record (Customer, Vendor,
-    Item, Account, Employee) set {"Active": false}; QuickBooks does not
-    delete those. A stale SyncToken is refused: read the record again.
+    with quickbooks_get_entity first). A stale SyncToken is refused: read
+    the record again.
+    sparse: true (the default) sends only the fields to change, e.g.
+    {"Id": "145", "SyncToken": "2", "DueDate": "2026-12-31"}; fields left
+    out keep their values, but a list field such as Line is replaced as a
+    whole. Intuit documents a sparse update for Invoice, Customer, Estimate,
+    SalesReceipt, RefundReceipt, JournalEntry and Deposit. For the others
+    (Vendor, Item, Account, Employee, Bill, Purchase, CreditMemo,
+    PurchaseOrder, Payment, BillPayment) pass sparse=false and send the
+    complete record as quickbooks_get_entity returned it, with the changes
+    applied: in a full update every writable field left out is cleared.
+    Customer, Vendor, Item, Account and Employee cannot be deleted;
+    deactivate one by setting "Active" to false.
     """
 
     def call() -> str:
@@ -344,7 +352,7 @@ def quickbooks_update_entity(entity_type: str, fields: dict[str, Any]) -> str:
             raise QuickBooksError(
                 "fields must include the record's Id and current SyncToken"
             )
-        body = {**fields, "sparse": True}
+        body = {**fields, "sparse": True} if sparse else fields
         return _result(_request("POST", f"/{segment}", body=body))
 
     return _run("update", call)
@@ -353,13 +361,14 @@ def quickbooks_update_entity(entity_type: str, fields: dict[str, Any]) -> str:
 @mcp.tool(annotations=UPDATE)
 def quickbooks_delete_entity(entity_type: str, entity_id: str, sync_token: str) -> str:
     """
-    Delete a QuickBooks transaction (Invoice, Bill, Payment, Estimate,
-    JournalEntry, Purchase, SalesReceipt, CreditMemo, Deposit, ...). This is
-    permanent: confirm the record with the user before calling it. Prefer
-    quickbooks_void_entity for a sent invoice or a recorded payment, which
-    keeps the record for the audit trail. Name-list records (Customer,
-    Vendor, Item, Account) cannot be deleted; deactivate them with
-    quickbooks_update_entity and {"Active": false}.
+    Delete a QuickBooks transaction (Invoice, Bill, BillPayment, Payment,
+    Estimate, JournalEntry, Purchase, PurchaseOrder, SalesReceipt,
+    CreditMemo, RefundReceipt, Deposit, ...). This is permanent: confirm the
+    record with the user before calling it. Prefer quickbooks_void_entity
+    for a sent invoice or a recorded payment, which keeps the record for the
+    audit trail. Customer, Vendor, Item, Account and Employee cannot be
+    deleted; deactivate one with quickbooks_update_entity ("Active": false,
+    as a full update for all but Customer).
 
     entity_type: the entity name, e.g. Invoice.
     entity_id: the record's Id.

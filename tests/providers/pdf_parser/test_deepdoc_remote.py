@@ -37,6 +37,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     MAX_ZOOMIN,
     PARSE_ENDPOINT,
     REASON_BUSY,
+    REASON_LOCAL_PROCESSING,
     REASON_TIMEOUT,
     REASON_TOO_MANY_PAGES,
     REASON_UNREACHABLE,
@@ -1022,17 +1023,20 @@ class TestParseDocumentRemoteFailures:
     def test_save_image_failure_raises_deepdoc_remote_error(
         self, tmp_path: Path, exc: Exception
     ) -> None:
-        """save_image is caller-supplied, so any exception from it must be wrapped."""
+        """save_image writes to this side's disk, so its failure is not retryable."""
         source = tmp_path / "report.pdf"
         source.write_bytes(b"%PDF-1.7 fake")
 
-        with pytest.raises(DeepDocRemoteError):
+        with pytest.raises(DeepDocRemoteError) as excinfo:
             parse_document_remote(
                 str(source),
                 ext=".pdf",
                 save_image=failing_save_image(exc),
                 _transport=json_transport(sample_payload()),
             )
+
+        assert excinfo.value.reason == REASON_LOCAL_PROCESSING
+        assert excinfo.value.retryable is False
 
     @pytest.mark.parametrize(
         ("transport_factory", "leaked_type"),

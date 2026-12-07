@@ -3538,6 +3538,71 @@ def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
         db.close()
 
 
+def test_kb_document_job_fails_at_once_on_a_result_it_cannot_process(
+    tmp_path, monkeypatch
+):
+    """A response this side cannot process is not a service outage.
+
+    The service answered, so waiting for it and re-uploading the whole PDF
+    would end at the same TypeError on the same bytes. The import fails right
+    away, once, and rolls back what it registered.
+    """
+
+    from xagent.providers.pdf_parser import deepdoc_remote
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_URL", "http://deepdoc.invalid")
+    # Without a local parser to fall back to, the failure is the import's.
+    monkeypatch.setenv("XAGENT_DEEPDOC_LOCAL_PDF_ENABLED", "false")
+    recognition_asks: list[object] = []
+
+    def answer_with_an_unreadable_element(*args, **kwargs):
+        recognition_asks.append(args[0])
+        return [
+            {
+                "type": "text",
+                "text": "trips the translator",
+                "metadata": {"page_number": {"not": "a number"}},
+            }
+        ]
+
+    monkeypatch.setattr(
+        deepdoc_remote, "parse_document_remote", answer_with_an_unreadable_element
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-local-failure.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-local-failure",
+            collection="local_failure_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert raised.value.result["message"] == (
+            "Document recognition failed for this document: "
+            f"{deepdoc_remote.REASON_LOCAL_PROCESSING}"
+        )
+        # Asked once: a wait would have asked again after re-uploading.
+        assert len(recognition_asks) == 1
+        assert _listed_document_ids("local_failure_kb", int(user.id)) == []
+        assert _collection_metadata("local_failure_kb") is None
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
+    finally:
+        db.close()
+
+
 def test_kb_document_job_keeps_an_existing_collection_and_removes_only_its_document(
     tmp_path, monkeypatch
 ):

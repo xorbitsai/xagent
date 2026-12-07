@@ -265,13 +265,15 @@ def _remote_failure_report(
     """Return ``(reason, retryable, retry_after_seconds)`` for a failed remote parse.
 
     Only the client's own errors know why the service failed and whether it
-    could answer later; an exception from translating its response did not come
-    from the service itself, and an unusable response is what that looks like
-    from here -- a shape another attempt may well not produce.
+    could answer later. Everything else was raised here, while translating a
+    response or writing what it carried: the same bytes would be translated the
+    same way again, so another attempt cannot succeed. Reporting that as
+    retryable would re-upload and re-run the whole document for a failure that
+    repeats byte for byte.
     """
     if isinstance(exc, deepdoc_remote.DeepDocRemoteError):
         return exc.reason, exc.retryable, exc.retry_after_seconds
-    return deepdoc_remote.REASON_UNUSABLE, True, None
+    return deepdoc_remote.REASON_LOCAL_PROCESSING, False, None
 
 
 def _element_metadata_dict(element: Dict[str, Any]) -> Dict[str, Any]:

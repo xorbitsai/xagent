@@ -148,6 +148,11 @@ REASON_NO_TEXT = "the document recognition service returned no text"
 # There is nothing to call at all: no remote URL is configured, and local
 # parsing was disabled by the deployment.
 REASON_NOT_CONFIGURED = "document recognition is not configured"
+# The service answered, but the answer could not be turned into a parse result
+# on this side -- a crop that could not be written, a field of the wrong shape.
+# Unlike every reason above, this one says nothing about the service: sending
+# the same document again would fail the same way.
+REASON_LOCAL_PROCESSING = "the recognition result could not be processed"
 
 # The gateway's own code for "too many pages for one request". The 400 that
 # carries it deserves a reason of its own rather than the generic rejection.
@@ -629,6 +634,7 @@ def _normalize_elements(
         ValueError: If the payload does not carry a list of elements that each
             look like a parsed element.
         binascii.Error: If an element's image is not valid base64.
+        DeepDocRemoteError: If a crop could not be written to disk.
 
     Any crop already written before a failure is removed before the exception
     propagates, so a rejected response leaves nothing behind.
@@ -698,7 +704,18 @@ def _normalize_elements_inner(
             # DeepDocRemoteError and the caller falls back, rather than a
             # truncated image being written to disk and treated as valid.
             image_bytes = base64.b64decode(image_base64, validate=True)
-            image_path = save_image(image_bytes)
+            try:
+                image_path = save_image(image_bytes)
+            except Exception as exc:
+                # Writing a crop touches this side's disk, not the service: a
+                # full disk or a missing directory is there for every attempt,
+                # so re-uploading the whole document to fail the same way is
+                # pure waste.
+                raise DeepDocRemoteError(
+                    f"Remote DeepDoc image could not be written: {exc}",
+                    reason=REASON_LOCAL_PROCESSING,
+                    retryable=False,
+                ) from exc
             written.append(image_path)
             normalized_element["image"] = image_path
         else:
@@ -792,7 +809,8 @@ def parse_document_remote(
             reason=REASON_UNUSABLE,
         ) from exc
     except OSError as exc:
-        # Covers both an unreadable source file and a failed image write.
+        # The source file itself: the crops are written by
+        # _normalize_elements_inner, which reports its own failures.
         raise DeepDocRemoteError(
             f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
         ) from exc

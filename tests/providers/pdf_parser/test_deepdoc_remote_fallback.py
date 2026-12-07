@@ -14,11 +14,13 @@ production code ever moves local-parser construction back above the remote
 dispatch, these tests fail immediately.
 """
 
+import base64
 import logging
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 import pytest
 
 from xagent.providers.pdf_parser import deepdoc as deepdoc_module
@@ -1574,16 +1576,26 @@ class TestRemoteOnlyPdfParsing:
         assert excinfo.value.retryable is True
         assert excinfo.value.retry_after_seconds == 7.5
 
+    @pytest.mark.parametrize(
+        "local_failure", ["while-translating", "while-writing-a-crop"]
+    )
     @pytest.mark.asyncio
-    async def test_a_translation_failure_reports_an_unusable_response(
+    async def test_a_local_failure_is_reported_and_not_retried(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         remote_configured: str,
         isolate_artifacts_dir: Path,
+        local_failure: str,
     ) -> None:
-        """The translator's own errors are not the service's, but they are still it failing."""
-        pdf_file = tmp_path / "translation_failure.pdf"
+        """A failure on this side says nothing about the service.
+
+        Translating the response and writing the crops it carries both happen
+        here, after the service answered. The same bytes fail the same way on
+        every attempt, so the failure is reported as permanent instead of
+        sending the whole document again.
+        """
+        pdf_file = tmp_path / "local_failure.pdf"
         pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
         arm_local_parser_tripwire(monkeypatch)
 
@@ -1591,33 +1603,66 @@ class TestRemoteOnlyPdfParsing:
         crop.parent.mkdir(parents=True, exist_ok=True)
         crop.write_bytes(b"fake png")
 
-        monkeypatch.setattr(
-            deepdoc_remote,
-            "parse_document_remote",
-            lambda *args, **kwargs: [
-                {
-                    "type": "table",
-                    "text": "<table></table>",
-                    "image": str(crop),
-                    "metadata": {"page_number": 1},
-                },
-                {
-                    "type": "text",
-                    "text": "trips the translator",
-                    "image": None,
-                    "metadata": {"page_number": "not-a-number"},
-                },
-            ],
-        )
+        if local_failure == "while-translating":
+            monkeypatch.setattr(
+                deepdoc_remote,
+                "parse_document_remote",
+                lambda *args, **kwargs: [
+                    {
+                        "type": "table",
+                        "text": "<table></table>",
+                        "image": str(crop),
+                        "metadata": {"page_number": 1},
+                    },
+                    {
+                        "type": "text",
+                        "text": "trips the translator",
+                        "metadata": {"page_number": {"not": "a number"}},
+                    },
+                ],
+            )
+        else:
+            real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+            def answer_with_a_crop(request: Any) -> Any:
+                return httpx.Response(
+                    200,
+                    json={
+                        "elements": [
+                            {
+                                "type": "table",
+                                "text": "<table></table>",
+                                "image_base64": base64.b64encode(b"fake png").decode(),
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+
+            def with_mock_transport(*args: Any, **kwargs: Any) -> Any:
+                kwargs["_transport"] = httpx.MockTransport(answer_with_a_crop)
+                return real_parse_document_remote(*args, **kwargs)
+
+            monkeypatch.setattr(
+                deepdoc_remote, "parse_document_remote", with_mock_transport
+            )
+
+            def refuse_to_write_the_crop(*args: Any, **kwargs: Any) -> Any:
+                raise OSError("No space left on device")
+
+            monkeypatch.setattr(
+                deepdoc_module, "_save_bytes_to_disk", refuse_to_write_the_crop
+            )
 
         with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
             await DeepDocParser().parse(str(pdf_file))
 
-        assert excinfo.value.reason == deepdoc_remote.REASON_UNUSABLE
-        # A response this side could not read is not a verdict on the document,
-        # so another attempt may well not produce it.
-        assert excinfo.value.retryable is True
-        assert not crop.exists(), "crop from the discarded remote result was kept"
+        assert excinfo.value.reason == deepdoc_remote.REASON_LOCAL_PROCESSING
+        # Re-uploading and re-recognizing would reach the same failure.
+        assert excinfo.value.retryable is False
+        assert excinfo.value.retry_after_seconds is None
+        if local_failure == "while-translating":
+            assert not crop.exists(), "crop from the discarded remote result was kept"
 
     @pytest.mark.asyncio
     async def test_the_failure_reason_is_logged_without_the_path(

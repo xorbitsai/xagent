@@ -7,7 +7,16 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Dict, List, Literal, Optional, cast
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
@@ -76,6 +85,15 @@ from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
 from ..services.llm_utils import AutoModelUnavailableError, UserAwareModelStorage
 from ..services.message_metadata import displayed_message_clause
+from ..services.widget_appearance import (
+    WidgetAppearance,
+    WidgetAppearanceImageResponse,
+    delete_appearance_images,
+    get_agent_appearance,
+    put_agent_appearance,
+    read_image_upload,
+    upload_agent_appearance_image,
+)
 from ..services.widget_voice_switch import (
     OwnerCaller,
     OwnerWidgetVoiceResponse,
@@ -1392,6 +1410,7 @@ def delete_agent(
                     agent_id,
                     exc_info=True,
                 )
+        delete_appearance_images(result.widget_image_urls)
         logger.info(f"Deleted agent {agent_id} for user {current_user.id}")
         return {"message": "Agent deleted successfully"}
 
@@ -1715,6 +1734,46 @@ async def put_agent_widget_voice(
     """Turn widget voice on or off for this agent."""
     caller = OwnerCaller.of(current_user)
     return await put_agent_voice(db, caller, agent_id, request.enabled)
+
+
+@router.get("/{agent_id}/widget-appearance", response_model=WidgetAppearance)
+async def get_agent_widget_appearance(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearance:
+    """The look of this agent's embedded widget. Gated like agent editing."""
+    return get_agent_appearance(db, current_user, agent_id)
+
+
+@router.put("/{agent_id}/widget-appearance", response_model=WidgetAppearance)
+async def put_agent_widget_appearance(
+    agent_id: int,
+    request: WidgetAppearance,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearance:
+    """Replace the look of this agent's embedded widget.
+
+    Fields left out or ``null`` return to the widget's defaults. Images must
+    first be uploaded through ``POST .../widget-appearance/images``.
+    """
+    return put_agent_appearance(db, current_user, agent_id, request)
+
+
+@router.post(
+    "/{agent_id}/widget-appearance/images",
+    response_model=WidgetAppearanceImageResponse,
+)
+async def upload_agent_widget_appearance_image(
+    agent_id: int,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WidgetAppearanceImageResponse:
+    """Upload a PNG, JPEG or WebP image (at most 1 MB) for this agent's widget."""
+    data = await read_image_upload(file)
+    return upload_agent_appearance_image(db, current_user, agent_id, data)
 
 
 @router.post("/{agent_id}/logo", response_model=dict)

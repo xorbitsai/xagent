@@ -22,6 +22,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
+from .widget_appearance import appearance_image_urls, delete_appearance_images
 from .workforce_access import can_edit_workforce
 from .workforce_runtime import (
     WorkforceRunPauseTarget,
@@ -361,10 +362,16 @@ def delete_workforce_permanently(
         # FK at all (owner_type/owner_id is a polymorphic pointer, not a
         # real foreign key to workforces.id), so it still needs an explicit
         # delete here.
-        db.query(Deployment).filter(
+        deployment_filter = (
             Deployment.owner_type == DeploymentOwnerType.WORKFORCE.value,
             Deployment.owner_id == workforce_id,
-        ).delete(synchronize_session=False)
+        )
+        widget_image_urls = appearance_image_urls(
+            db.query(Deployment.widget_appearance).filter(*deployment_filter).scalar()
+        )
+        db.query(Deployment).filter(*deployment_filter).delete(
+            synchronize_session=False
+        )
 
         # workers/runs/builder_messages/triggers all carry
         # passive_deletes=True (models/workforce.py) precisely so this does
@@ -388,6 +395,7 @@ def delete_workforce_permanently(
         db.rollback()
         raise
 
+    delete_appearance_images(widget_image_urls)
     if deleted_manager_identity is not None:
         try:
             invalidate_agent_cache(*deleted_manager_identity)

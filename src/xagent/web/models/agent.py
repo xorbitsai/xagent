@@ -157,6 +157,10 @@ class Agent(Base):  # type: ignore
     widget_voice_enabled = Column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Owner-set look of the embedded widget (launcher colors and icon, header
+    # color and logo, welcome message), validated by
+    # ``services.widget_appearance``. NULL means every default.
+    widget_appearance = Column(JSON, nullable=True)
 
     # Status
     origin = Column(

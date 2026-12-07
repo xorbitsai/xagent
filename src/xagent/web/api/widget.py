@@ -10,11 +10,12 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     WebSocket,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
@@ -50,6 +51,7 @@ from ..services.speech_streams import (
     run_asr_stream,
     tts_stream_response,
 )
+from ..services.widget_appearance import WidgetAppearance, widget_owner_appearance
 from ..services.widget_domains import (
     origin_to_domain,
     require_domain_allowed,
@@ -595,6 +597,7 @@ async def authenticate_widget(
             agent_name=workforce.name,
             agent_description=workforce.description,
             suggested_prompts=[],
+            appearance=widget_owner_appearance(db, workforce=workforce),
         )
         response.voice_enabled = await _widget_voice_offered(
             db, int(user.id), agent_id=None, workforce_id=int(workforce.id)
@@ -631,11 +634,51 @@ async def authenticate_widget(
         agent_logo=agent.logo_url,
         agent_description=agent.description,
         suggested_prompts=agent.suggested_prompts or [],
+        appearance=widget_owner_appearance(db, agent=agent),
     )
     response.voice_enabled = await _widget_voice_offered(
         db, int(user.id), agent_id=int(agent.id), workforce_id=None
     )
     return response
+
+
+# Browsers may reuse a widget's appearance for this long, so a page view does
+# not always cost a request; an owner's change shows within it.
+WIDGET_APPEARANCE_MAX_AGE_SECONDS = 60
+
+
+@widget_router.get("/appearance", response_model=WidgetAppearance)
+def get_widget_appearance(
+    http_request: Request,
+    widget_key: str = Query(..., max_length=512),
+    db: Session = Depends(get_db),
+) -> Any:
+    """The owner-set look of a widget, for widget.js to style its launcher
+    before the chat is first opened.
+
+    Keyed by the public widget key, like ``/embed-ticket``, and failing the
+    same way: an unknown key, a disabled widget and an unpublished agent or
+    inactive workforce all answer one 403. Only cosmetic fields are returned,
+    which every visitor of the embedding page sees anyway, so the embedding
+    origin is not checked here; ``/embed-ticket`` still checks it before any
+    chat access. Counted against the same per-IP and per-widget budget as
+    widget auth.
+    """
+    if not get_share_rate_limiter().allow_widget_auth(
+        _widget_auth_rate_limit_entity_key(None, widget_key),
+        remote_ip_from_request(http_request),
+    ):
+        raise HTTPException(status_code=429, detail="Too many requests")
+    owner = _resolve_widget_owner_by_key(db, widget_key)
+    appearance = widget_owner_appearance(
+        db, agent=owner.agent, workforce=owner.workforce
+    )
+    return JSONResponse(
+        content=appearance.model_dump(mode="json"),
+        headers={
+            "Cache-Control": f"public, max-age={WIDGET_APPEARANCE_MAX_AGE_SECONDS}"
+        },
+    )
 
 
 get_current_widget_user_dep = build_public_chat_dependency("widget")

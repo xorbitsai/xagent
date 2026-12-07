@@ -77,6 +77,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
+from .widget_appearance import appearance_image_urls
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -519,6 +520,9 @@ class _AgentWorkforceReferenceSnapshot:
 @dataclass(frozen=True)
 class AgentDeleteResult:
     logo_url: str | None
+    # Images the deleted agent's widget appearance named, for the caller to
+    # delete once the delete is committed.
+    widget_image_urls: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -753,6 +757,7 @@ class AgentManagementService:
             raise conflict
 
         logo_url = cast("str | None", agent.logo_url)
+        widget_image_urls = appearance_image_urls(agent.widget_appearance)
         agent_owner_user_id = int(agent.user_id)
         agent_team_id = cast("int | None", agent.team_id)
         # The agent's triggers cascade away with it; snapshot the ones that own
@@ -793,7 +798,7 @@ class AgentManagementService:
                 agent_id,
                 exc_info=True,
             )
-        return AgentDeleteResult(logo_url=logo_url)
+        return AgentDeleteResult(logo_url=logo_url, widget_image_urls=widget_image_urls)
 
     async def validate_knowledge_bases(
         self,

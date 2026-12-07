@@ -5,7 +5,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
@@ -43,6 +51,14 @@ from ..services.deployments import (
 from ..services.llm_utils import AutoModelUnavailableError
 from ..services.task_agent_execution import load_agent_execution_detail
 from ..services.triggers import unregister_deleted_trigger_bindings
+from ..services.widget_appearance import (
+    WidgetAppearance,
+    WidgetAppearanceImageResponse,
+    get_workforce_appearance,
+    put_workforce_appearance,
+    read_image_upload,
+    upload_workforce_appearance_image,
+)
 from ..services.widget_voice_switch import (
     OwnerCaller,
     OwnerWidgetVoiceResponse,
@@ -1171,6 +1187,50 @@ async def put_workforce_widget_voice(
     """
     caller = OwnerCaller.of(user)
     return await put_workforce_voice(db, caller, workforce_id, request.enabled)
+
+
+@router.get("/{workforce_id}/widget-appearance", response_model=WidgetAppearance)
+async def get_workforce_widget_appearance(
+    workforce_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearance:
+    """The look of this workforce's embedded widget.
+
+    Gated on ``can_edit_workforce``. Every default without a deployment row.
+    """
+    return get_workforce_appearance(db, user, workforce_id)
+
+
+@router.put("/{workforce_id}/widget-appearance", response_model=WidgetAppearance)
+async def put_workforce_widget_appearance(
+    workforce_id: int,
+    request: WidgetAppearance,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearance:
+    """Replace the look of this workforce's embedded widget.
+
+    The widget must already have a deployment row (this never creates one).
+    Fields left out or ``null`` return to the widget's defaults.
+    """
+    return put_workforce_appearance(db, user, workforce_id, request)
+
+
+@router.post(
+    "/{workforce_id}/widget-appearance/images",
+    response_model=WidgetAppearanceImageResponse,
+)
+async def upload_workforce_widget_appearance_image(
+    workforce_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> WidgetAppearanceImageResponse:
+    """Upload a PNG, JPEG or WebP image (at most 1 MB) for this workforce's
+    widget."""
+    data = await read_image_upload(file)
+    return upload_workforce_appearance_image(db, user, workforce_id, data)
 
 
 @router.post(

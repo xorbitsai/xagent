@@ -42,6 +42,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/components/widget/widget-history-list.tsx",
         "src/components/widget/widget-history-shell.tsx",
         "src/components/widget/widget-history-view.tsx",
+        "src/components/widget/widget-chat-start.tsx",
         "src/contexts/app-context-chat.tsx",
         "src/contexts/auth-context.tsx",
         "src/contexts/connector-runtime-dialog-context.tsx",
@@ -65,6 +66,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/lib/widget-parent-message.ts",
         "src/lib/widget-session-history.ts",
         "src/lib/widget-session-upload.ts",
+        "src/lib/widget-appearance.ts",
         "src/contexts/presentation-capabilities.tsx",
         "src/contexts/session-message-queue.ts",
         "src/components/chat/queued-message-list.tsx",
@@ -121,6 +123,14 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         },
         "src/components/widget/widget-chrome-controls.tsx": {
           statements: 95, branches: 90, functions: 95, lines: 95,
+        },
+        // The owner-set appearance: the widget's start screen and the checks
+        // every appearance value passes before it is used.
+        "src/components/widget/widget-chat-start.tsx": {
+          statements: 95, branches: 90, functions: 95, lines: 95,
+        },
+        "src/lib/widget-appearance.ts": {
+          statements: 100, branches: 100, functions: 100, lines: 100,
         },
         // The link session modules carry the reconnect-token boundary and the
         // fail-closed rules, so they keep a high floor.
@@ -313,6 +323,7 @@ export default defineConfig({
       "src/components/widget/widget-session.test.ts",
       "src/components/widget/widget-chrome.test.ts",
       "src/components/widget/widget-chrome-controls.test.tsx",
+      "src/components/widget/widget-chat-start.test.tsx",
       "src/components/widget/widget-history-list.test.tsx",
       "src/components/widget/widget-history-view.test.tsx",
       "src/components/widget/widget-open.test.ts",
@@ -362,6 +373,7 @@ export default defineConfig({
       "src/lib/widget-parent-message.test.ts",
       "src/lib/widget-session-history.test.ts",
       "src/lib/widget-session-upload.test.ts",
+      "src/lib/widget-appearance.test.ts",
       "src/lib/client-errors.test.ts",
       "src/lib/send-failure-notice.test.ts",
     ],

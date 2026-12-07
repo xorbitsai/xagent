@@ -5,7 +5,12 @@ import { Loader2, MessageSquarePlus } from "lucide-react"
 import { ChatStartScreen } from "@/components/chat/ChatStartScreen"
 import { WidgetVoiceConversation } from "@/components/chat/widget-voice-conversation"
 import { TaskConversationPanel } from "@/components/task/task-conversation-panel"
-import { iconButtonClassName, WidgetChromeControls } from "@/components/widget/widget-chrome-controls"
+import { WidgetChatStartScreen, WidgetWelcomeMessage } from "@/components/widget/widget-chat-start"
+import {
+  iconButtonClassName,
+  tintedIconButtonClassName,
+  WidgetChromeControls,
+} from "@/components/widget/widget-chrome-controls"
 import { AppProvider, useApp, type AppProviderTransportConfig } from "@/contexts/app-context-chat"
 import { useWidgetInitialMessage } from "@/hooks/use-widget-initial-message"
 import { useWidgetOpenMessage, W_SEND_FAILED } from "@/hooks/use-widget-open-message"
@@ -21,6 +26,12 @@ import { notifySendFailure } from "@/lib/send-failure-notice"
 import { pageMayUseMicrophone } from "@/lib/widget-microphone"
 import { normalizeTaskStatus } from "@/lib/task-status"
 import { requestPromptContext } from "@/lib/widget-parent-message"
+import {
+  DEFAULT_WIDGET_CHAT_APPEARANCE,
+  parseWidgetChatAppearance,
+  readableTextColor,
+  type WidgetChatAppearance,
+} from "@/lib/widget-appearance"
 import {
   getApiUrl,
   getWsUrl,
@@ -49,6 +60,8 @@ type PublicAuthResult = {
   workforce_id?: number | null
   // The server offers voice calls to this widget visitor. Missing means no.
   voice_enabled?: boolean | null
+  // The owner-set widget appearance; see parseWidgetChatAppearance.
+  appearance?: unknown
 }
 
 // A voice call is offered only to an embedded widget whose server said so, and
@@ -79,6 +92,8 @@ interface PublicConversationContentProps {
   agentLogo: string | null
   agentDescription: string | null
   suggestedPrompts: string[]
+  // Only the embedded widget has one; share links keep the default look.
+  appearance?: WidgetChatAppearance
   onAuthInvalidated?: () => void
   voiceCallOffered?: boolean
   showToolProcess?: boolean
@@ -176,6 +191,7 @@ function PublicConversationContent({
   agentLogo,
   agentDescription,
   suggestedPrompts,
+  appearance = DEFAULT_WIDGET_CHAT_APPEARANCE,
   onAuthInvalidated,
   voiceCallOffered = false,
 }: PublicConversationContentProps) {
@@ -510,6 +526,18 @@ function PublicConversationContent({
 
   const resolvedAgentName = state.currentTask?.agentName || agentName || t("widgetChat.title")
   const resolvedAgentLogo = state.currentTask?.agentLogoUrl || agentLogo || null
+  const resolvedAgentLogoSrc = resolvedAgentLogo
+    ? resolvedAgentLogo.startsWith("http") ? resolvedAgentLogo : `${getApiUrl()}${resolvedAgentLogo.startsWith("/") ? "" : "/"}${resolvedAgentLogo}`
+    : null
+  // The owner's header logo stands for the agent in the header and beside the
+  // welcome message; without one the agent's own logo does.
+  const avatarSrc = appearance.headerLogoPath ? `${getApiUrl()}${appearance.headerLogoPath}` : resolvedAgentLogoSrc
+  const headerColor = appearance.headerColor
+  const headerStyle = headerColor
+    ? { backgroundColor: headerColor, color: readableTextColor(headerColor) }
+    : undefined
+  const welcomeMessage = appearance.welcomeMessage || t("widgetChat.messages.welcome")
+  const chatStyle = authMode === "widget"
   const shouldShowStartScreen = !state.taskId && hasResolvedStoredTask
   const showStatus = !createTaskError
   const statusText = state.isHistoryLoading
@@ -520,12 +548,18 @@ function PublicConversationContent({
 
   return (
     <div className="h-screen flex flex-col bg-background">
-      <div className="flex-none p-4 border-b bg-card text-card-foreground shadow-sm z-10">
+      <div
+        className={headerStyle
+          ? "flex-none p-4 shadow-sm z-10"
+          : "flex-none p-4 border-b bg-card text-card-foreground shadow-sm z-10"}
+        style={headerStyle}
+        data-testid="widget-chat-header"
+      >
         <div className="flex items-center gap-3">
           <div className="flex items-center justify-center w-8 h-8 rounded-full bg-primary/10 text-primary overflow-hidden">
-            {resolvedAgentLogo ? (
+            {avatarSrc ? (
               <img
-                src={resolvedAgentLogo.startsWith("http") ? resolvedAgentLogo : `${getApiUrl()}${resolvedAgentLogo.startsWith("/") ? "" : "/"}${resolvedAgentLogo}`}
+                src={avatarSrc}
                 alt={resolvedAgentName}
                 className="w-full h-full object-cover"
               />
@@ -536,9 +570,11 @@ function PublicConversationContent({
           <div>
             <h1 className="text-sm font-semibold">{resolvedAgentName}</h1>
             {showStatus ? (
-              <p className="text-xs text-muted-foreground">{statusText}</p>
+              <p className={headerStyle ? "text-xs opacity-80" : "text-xs text-muted-foreground"}>{statusText}</p>
             ) : (
-              <p className="text-xs text-destructive">{createTaskError}</p>
+              // On a header in the owner's color the error keeps the header's
+              // text color, so it stays readable whatever the color is.
+              <p className={headerStyle ? "text-xs font-medium" : "text-xs text-destructive"}>{createTaskError}</p>
             )}
           </div>
           {/* A standalone share link has no parent widget.js to signal, so
@@ -563,6 +599,7 @@ function PublicConversationContent({
                 label: t("widgetChat.newConversation"),
                 onClick: handleNewConversation,
               } : undefined}
+              buttonClassName={headerStyle ? tintedIconButtonClassName : undefined}
             />
           )}
         </div>
@@ -590,6 +627,21 @@ function PublicConversationContent({
           <div className="flex h-full items-center justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
+        ) : shouldShowStartScreen && chatStyle ? (
+          <WidgetChatStartScreen
+            welcomeMessage={welcomeMessage}
+            agentName={resolvedAgentName}
+            avatarUrl={avatarSrc}
+            prompts={suggestedPrompts}
+            onSend={(message, files, config) => handleSend(message, config, files)}
+            isSending={isBootstrappingTask || state.isProcessing}
+            inputValue={draftMessage}
+            onInputChange={setDraftMessage}
+            files={draftFiles}
+            onFilesChange={setDraftFiles}
+            voiceInputEnabled={voiceInputEnabled}
+            onVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
+          />
         ) : shouldShowStartScreen ? (
           <div className="h-full overflow-y-auto">
             <main className="container max-w-4xl mx-auto px-4 py-8">
@@ -631,6 +683,9 @@ function PublicConversationContent({
             deferFileUpload={true}
             onSend={handleSend}
             onProvidedVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
+            leadingContent={chatStyle ? (
+              <WidgetWelcomeMessage text={welcomeMessage} agentName={resolvedAgentName} avatarUrl={avatarSrc} />
+            ) : undefined}
           />
         )}
       </div>
@@ -839,6 +894,7 @@ export function PublicAgentChatPage({
         agentLogo={resolvedAuthResult.agent_logo ?? null}
         agentDescription={resolvedAuthResult.agent_description ?? null}
         suggestedPrompts={resolvedAuthResult.suggested_prompts ?? []}
+        appearance={authMode === "widget" ? parseWidgetChatAppearance(resolvedAuthResult.appearance) : undefined}
         onAuthInvalidated={onAuthInvalidated}
         voiceCallOffered={widgetVoiceCallOffered(authMode, resolvedAuthResult.voice_enabled)}
       />

@@ -1,5 +1,5 @@
 import React from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import type { AppProviderTransportConfig } from "@/contexts/app-context-chat"
 import { MessageDeliveryError } from "@/hooks/use-websocket"
@@ -100,6 +100,33 @@ vi.mock("@/components/chat/ChatStartScreen", () => ({
   },
 }))
 
+// The widget's own start screen stands in for ChatStartScreen in widget mode,
+// so it gets the same stand-in: a button that sends the first message.
+vi.mock("@/components/widget/widget-chat-start", () => ({
+  WidgetChatStartScreen: (props: {
+    onSend: (message: string, files: File[], config?: Record<string, string>) => Promise<void>
+    agentName: string
+    voiceInputEnabled?: boolean
+    welcomeMessage: string
+  }) => {
+    app.startScreenProps = props
+    return (
+      <div>
+        <p data-testid="welcome">{props.welcomeMessage}</p>
+        <button
+          type="button"
+          onClick={() => {
+            void props.onSend("first message", [], { mode: "balanced" }).catch(() => undefined)
+          }}
+        >
+          start:{props.agentName}
+        </button>
+      </div>
+    )
+  },
+  WidgetWelcomeMessage: (props: { text: string }) => <p data-testid="welcome">{props.text}</p>,
+}))
+
 vi.mock("@/components/task/task-conversation-panel", () => ({
   TaskConversationPanel: (props: {
     showProcessView?: boolean
@@ -111,7 +138,9 @@ vi.mock("@/components/task/task-conversation-panel", () => ({
   }) => {
     app.conversationPanelProps = props
     return (
-      <div data-testid="conversation-panel" data-show-process-view={String(props.showProcessView)} />
+      <div data-testid="conversation-panel" data-show-process-view={String(props.showProcessView)}>
+        {(props as { leadingContent?: React.ReactNode }).leadingContent}
+      </div>
     )
   },
 }))
@@ -1675,5 +1704,114 @@ describe("PublicAgentChatPage", () => {
         it(`${id}: ${guestCase.name}`, guestCase.run)
       }
     }
+  })
+
+  describe("widget appearance", () => {
+    const ICON = `/uploads/widget_appearance/agent_17_${"b".repeat(32)}.png`
+
+    afterEach(() => {
+      localStorage.clear()
+    })
+
+    function header() {
+      return screen.getByTestId("widget-chat-header")
+    }
+
+    it("opens with the default welcome message and the default header", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(successfulAgentAuth))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("widgetChat.messages.welcome")
+      expect(header()).toHaveClass("bg-card")
+      expect(header().getAttribute("style")).toBeNull()
+    })
+
+    it("applies the owner's welcome message, header color and header logo", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: {
+          welcome_message: "  Welcome to Acme support!  ",
+          header_color: "#1A2B3C",
+          header_logo_url: ICON,
+        },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("Welcome to Acme support!")
+      expect(header()).not.toHaveClass("bg-card")
+      expect(header().style.backgroundColor).toBe("rgb(26, 43, 60)")
+      // A dark header gets white text.
+      expect(header().style.color).toBe("rgb(255, 255, 255)")
+      expect(within(header()).getByRole("img")).toHaveAttribute("src", `https://api.example${ICON}`)
+      expect(app.startScreenProps).toMatchObject({ avatarUrl: `https://api.example${ICON}` })
+      expect(screen.getByRole("button", { name: "widgetChat.minimize" }).className).toContain("text-current")
+    })
+
+    it("puts black text on a light header", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { header_color: "#f5f5dc" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(header().style.color).toBe("rgb(0, 0, 0)")
+    })
+
+    it("falls back to the agent logo and drops values that fail its checks", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: {
+          welcome_message: "x".repeat(501),
+          header_color: "red",
+          header_logo_url: "https://evil.example/logo.png",
+        },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.getByTestId("welcome")).toHaveTextContent("widgetChat.messages.welcome")
+      expect(header()).toHaveClass("bg-card")
+      expect(within(header()).getByRole("img")).toHaveAttribute(
+        "src",
+        "https://api.example/uploads/agent_logos/agent.png",
+      )
+    })
+
+    it("keeps the welcome message above a conversation in progress", async () => {
+      localStorage.setItem("widget_task_17_guest-1", "71")
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { welcome_message: "Hi from Acme" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      const panel = await screen.findByTestId("conversation-panel")
+      expect(within(panel).getByTestId("welcome")).toHaveTextContent("Hi from Acme")
+    })
+
+    it("keeps the default look and start screen on share links", async () => {
+      localStorage.clear()
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        appearance: { welcome_message: "Hi from Acme", header_color: "#1a2b3c" },
+      }))
+
+      renderSharePage()
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      expect(screen.queryByTestId("welcome")).toBeNull()
+      expect(header()).toHaveClass("bg-card")
+      expect(app.startScreenProps).not.toHaveProperty("welcomeMessage")
+    })
   })
 })

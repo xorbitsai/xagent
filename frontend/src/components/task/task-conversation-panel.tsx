@@ -92,6 +92,10 @@ interface TaskConversationPanelProps {
   // chat with that agent: its avatar stands beside the status line while it
   // works, and its color (when its avatar has one) tints the conversation.
   agent?: AvatarPersona
+  // Drawn above the first message once the history has loaded, such as the
+  // embedded widget's welcome message. It is display only: not a message of
+  // the task.
+  leadingContent?: React.ReactNode
 }
 
 type CombinedItem = {
@@ -324,6 +328,7 @@ export function TaskConversationPanel({
   voiceConversationEnabled = false,
   onProvidedVoiceConversation,
   agent,
+  leadingContent,
 }: TaskConversationPanelProps) {
   const {
     state,
@@ -1095,6 +1100,7 @@ export function TaskConversationPanel({
                 </div>
               ) : (
                 <>
+                  {leadingContent}
                   {timelineItems.map((item) => {
                     if (item.isSystemNotice) {
                       return <CompactionNotice key={item.id} text={item.content as string} />

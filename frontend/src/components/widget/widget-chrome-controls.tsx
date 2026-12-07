@@ -16,6 +16,12 @@ export const iconButtonClassName =
   + "disabled:pointer-events-none disabled:opacity-50 "
   + "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 
+// For a header in the owner's color: the icons take the header's text color.
+export const tintedIconButtonClassName =
+  "p-2 rounded-md text-current opacity-80 hover:opacity-100 hover:bg-black/10 transition "
+  + "disabled:pointer-events-none disabled:opacity-50 "
+  + "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current"
+
 interface WidgetChromeControlsProps {
   // Undefined omits the new-conversation menu item -- expand/collapse is
   // always offered regardless, so the "..." trigger itself always renders.
@@ -50,6 +56,9 @@ interface WidgetChromeControlsProps {
   // (widget_expand_state, widget_expand_rejected).
   expanded?: boolean
   onExpandedChange?: (expanded: boolean) => void
+  // The class of the two header buttons; tintedIconButtonClassName for a
+  // header in the owner's color.
+  buttonClassName?: string
 }
 
 export function WidgetChromeControls({
@@ -57,6 +66,7 @@ export function WidgetChromeControls({
   history,
   expanded: controlledExpanded,
   onExpandedChange,
+  buttonClassName = iconButtonClassName,
 }: WidgetChromeControlsProps) {
   const { t } = useI18n()
   const [isMenuOpen, setIsMenuOpen] = useState(false)
@@ -207,7 +217,7 @@ export function WidgetChromeControls({
           aria-label={t("widgetChat.moreOptions")}
           aria-haspopup="menu"
           aria-expanded={isMenuOpen}
-          className={iconButtonClassName}
+          className={buttonClassName}
         >
           {newConversation?.pending ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -264,7 +274,7 @@ export function WidgetChromeControls({
         onClick={handleClose}
         title={closeEndsChat ? t("widgetLink.close") : t("widgetChat.minimize")}
         aria-label={closeEndsChat ? t("widgetLink.close") : t("widgetChat.minimize")}
-        className={iconButtonClassName}
+        className={buttonClassName}
       >
         {closeEndsChat ? (
           <X className="w-4 h-4" data-icon="close" />

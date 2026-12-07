@@ -4375,6 +4375,7 @@ def test_kb_document_job_withdraws_what_it_created_before_it_waits(
             tmp_path,
             username="kb-recognition-withdraw",
             collection="deferred_meta_kb",
+            file_id=file_id,
             filename="doc.txt",
             mime_type="text/plain",
             contents=contents,
@@ -4541,11 +4542,13 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
             "generation_id": str(newer_payload["generation_id"]),
             "job_id": str(newer_job.id),
         }
+        admission_started = threading.Event()
         admission_landed = threading.Event()
         admission_errors: list[BaseException] = []
 
         def admit_the_newer_upload() -> None:
             try:
+                admission_started.set()
                 with SessionLocal() as other:
                     admit_kb_ingest_target(
                         other, file_sha256="1" * 64, **newer_admission
@@ -4561,6 +4564,9 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
 
         def admit_a_newer_upload_while_the_deletion_runs(*args, **kwargs):
             admission.start()
+            # Waited for, so a thread that has not been scheduled yet is not
+            # read as an admission the fence held off.
+            assert admission_started.wait(30)
             # Blocked on the same lock this deletion runs under, or landed in
             # the middle of it.
             held_off.append(not admission_landed.wait(0.5))
@@ -4575,7 +4581,7 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
 
         assert held_off == [True], "the newer upload landed during the deletion"
         # It waited for the deletion and only then landed, with its own
-        # generation: this run's rollback removed nothing of the newer upload's.
+        # generation.
         admission.join(timeout=30)
         assert not admission.is_alive()
         assert admission_errors == []
@@ -4591,6 +4597,8 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         assert not is_latest_kb_ingest_generation(
             db, **target, generation_id=first_generation
         )
+        # With the rollback finished, the same path registers and reports a row
+        # and a status of its own again: nothing of this run is left in the way.
         update_collection_stats_sync(collection_name=collection)
         doc_id = store_the_newer_uploads_rows()
         assert _listed_document_ids(collection, int(user.id)) == [doc_id]
@@ -4923,8 +4931,8 @@ def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
     Waiting would leave the row behind for the next upload of the same path to
     inherit, so the run reports the failure, and the terminal rollback then
     cleans the upload up -- or says what it could not undo. The run gives up
-    when another writer holds SQLite's write lock past the busy timeout, and
-    when the deletion it asks for itself fails.
+    when this path's admission lock is held past its timeout, and when the
+    deletion it asks for itself fails.
     """
 
     _prepare_real_ingest(tmp_path, monkeypatch)

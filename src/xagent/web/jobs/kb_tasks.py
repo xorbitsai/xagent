@@ -369,9 +369,10 @@ def _withdraw_staged_document_for_deferral(
     every upload of the path stores its document under the same id. A newer
     upload admitted while this run parsed owns whatever is stored there now, so
     the withdrawal asks what the terminal rollback asks -- whether this run's
-    generation still owns the target -- and holds the target's row lock, and on
-    SQLite the database's write lock, until the deletion and the status clear
-    are done, so no admission can land between that answer and them.
+    generation still owns the target -- and holds the target's row lock where the
+    database has one, and this path's admission lock on SQLite, until the
+    deletion and the status clear are done, so no admission can land between
+    that answer and them.
 
     Returns whether the job may wait, along with whether the document this run
     registered is already gone: when a step after the deletion fails, the
@@ -1143,12 +1144,8 @@ def _cleanup_staged_document_input(payload: dict[str, Any]) -> None:
 
 
 def _has_generation_gate(payload: dict[str, Any]) -> bool:
-    # ``file_id`` is part of the gate because it is the key of the admission
-    # lock the SQLite fence holds: a payload without one could not be fenced at
-    # all, and every staged upload carries it.
     return bool(
         payload.get("target_path")
-        and payload.get("file_id")
         and payload.get("generation_id")
         and payload.get("user_id") is not None
         and payload.get("collection")

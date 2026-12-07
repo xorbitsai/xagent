@@ -150,8 +150,8 @@ REASON_NO_TEXT = "the document recognition service returned no text"
 REASON_NOT_CONFIGURED = "document recognition is not configured"
 # The service answered, but the answer could not be turned into a parse result
 # on this side -- a crop that could not be written, a field of the wrong shape.
-# Unlike every reason above, this one says nothing about the service: sending
-# the same document again would fail the same way.
+# Sending the same document again would fail the same way, which is what makes
+# this the one reason a retry cannot change.
 REASON_LOCAL_PROCESSING = "the recognition result could not be processed"
 # The document itself could not be read here, before anything was sent. That is
 # a failure on this side and not an answer from the service, and the same bytes
@@ -189,7 +189,9 @@ class DeepDocRemoteError(Exception):
 
     ``retryable`` says whether sending the same document again could succeed:
     true for a busy, failing or unreachable service, false for a request the
-    service refused on its own merits. ``retry_after_seconds`` carries the
+    service refused on its own merits, and false for a failure on this side --
+    a crop that cannot be written, a source file that cannot be read -- which
+    the same document would hit again. ``retry_after_seconds`` carries the
     server's own ``Retry-After`` hint when it sent one, so a caller that waits
     can wait as long as asked instead of guessing.
     """
@@ -825,8 +827,7 @@ def parse_document_remote(
             retryable=False,
         ) from exc
     except Exception as exc:
-        # save_image is caller-supplied, so it may fail in ways this module
-        # cannot enumerate. Fallback must still be the outcome.
+        # Anything this client did not name. Fallback must still be the outcome.
         raise DeepDocRemoteError(
             f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
         ) from exc

@@ -12,6 +12,7 @@ from xagent.core.agent import (
     ExecutionContext,
     ExecutionLifecycleStatus,
     PatternRuntime,
+    ReActPattern,
 )
 from xagent.core.agent import registry as registry_module
 from xagent.core.agent.checkpoint import CheckpointPersistenceError
@@ -375,6 +376,114 @@ async def test_registry_cancelled_execution_cannot_resume(tmp_path: Path) -> Non
         await handle.task
 
     assert await registry.resume("exec-cancel-resume") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_through_registry", [True, False])
+async def test_registry_cleans_up_a_cancelled_resume(
+    tmp_path: Path, cancel_through_registry: bool
+) -> None:
+    pattern = BlockingPattern()
+    registry = ExecutionRegistry()
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[pattern]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    execution_id = "exec-cancel-running-resume"
+    handle = registry.register(execution_id, runner)
+    handle.status = ExecutionLifecycleStatus.INTERRUPTED
+    events: list[dict[str, Any]] = []
+    registry.subscribe(events.append)
+
+    caller = asyncio.create_task(registry.resume(execution_id, task="Block forever"))
+    try:
+        await asyncio.wait_for(pattern.started.wait(), timeout=5)
+        assert handle.is_running
+        assert handle.status is ExecutionLifecycleStatus.RUNNING
+        assert await registry.resume(execution_id, task="Duplicate") is None
+        if cancel_through_registry:
+            assert registry.cancel(execution_id, reason="test cancellation")
+        else:
+            caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, timeout=5)
+        assert handle.task is None
+        assert registry.get(execution_id) is None
+        assert [event["type"] for event in events] == ["execution.cancelled"]
+    finally:
+        if not caller.done():
+            caller.cancel()
+            await asyncio.gather(caller, return_exceptions=True)
+
+
+class GatedReActLLM:
+    """A ReAct model whose every call waits for the test before answering."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def chat(self, **_: Any) -> dict[str, Any]:
+        self.started.set()
+        # Never answers: every call is released by an interrupt, which cancels
+        # the in-flight model call so the runtime raises ``LLMCallInterrupted``.
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_registry_cancel_during_a_resumed_react_model_call_is_terminal(
+    tmp_path: Path,
+) -> None:
+    tracer = TracerCheckpointStore()
+    registry = ExecutionRegistry()
+    llm = GatedReActLLM()
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[ReActPattern(max_iterations=3)], llm=llm),
+        tracer=tracer,
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+    execution_id = "exec-resumed-react-cancel"
+    events: list[dict[str, Any]] = []
+    registry.subscribe(events.append)
+
+    handle = registry.start(runner, execution_id=execution_id, task="Write a line")
+    first_run = handle.task
+    assert first_run is not None
+    await asyncio.wait_for(llm.started.wait(), timeout=5)
+    # A cooperative pause during the model call is resumable, as before.
+    assert registry.pause(execution_id, reason="pause before the first step")
+    first = await asyncio.wait_for(first_run, timeout=5)
+    assert first["status"] == "interrupted"
+    assert handle.status is ExecutionLifecycleStatus.INTERRUPTED
+    assert handle.is_resumable
+    assert tracer.by_execution_id[execution_id]["status"] == "interrupted"
+    assert [event["type"] for event in events] == [
+        "execution.started",
+        "execution.interrupted",
+    ]
+
+    # The continuation is a real resumed ReAct run blocked in its model call.
+    llm.started.clear()
+    resumed = asyncio.create_task(registry.resume(execution_id))
+    await asyncio.wait_for(llm.started.wait(), timeout=5)
+    assert handle.status is ExecutionLifecycleStatus.RUNNING
+    assert handle.is_running
+    assert registry.cancel(execution_id, reason="stop the resumed run")
+    result = await asyncio.wait_for(resumed, timeout=5)
+    # The runtime normalizes the cancellation so the pattern can checkpoint;
+    # the registry must still settle it as the terminal cancellation it was.
+    assert result["status"] == "interrupted"
+    assert handle.status is ExecutionLifecycleStatus.CANCELLED
+    assert handle.last_error == "stop the resumed run"
+    assert handle.task is None
+    assert not handle.is_resumable
+    assert registry.get(execution_id) is None
+    assert [event["type"] for event in events] == [
+        "execution.started",
+        "execution.interrupted",
+        "execution.cancelled",
+    ]
+    assert await registry.resume(execution_id) is None
 
 
 @pytest.mark.asyncio

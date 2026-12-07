@@ -81,7 +81,11 @@ from ...core.tools.adapters.vibe.signed_upload import (
 from ...core.tools.core.web_content import get_trusted_proxy_url
 from ...core.utils.public_http_transport import create_public_async_client
 from .. import zoho_desk_oauth
-from ..composio_apps import is_multi_account_app
+from ..composio_apps import (
+    QUICKBOOKS_APP_ID,
+    QUICKBOOKS_REALM_ID_ENV,
+    is_multi_account_app,
+)
 from ..services import shopify_store_locks
 from ..services.actor_mcp_runtime import (
     ActorMCPStdioSessionIdentity,
@@ -280,6 +284,9 @@ class _LegacyOAuthTokenResolution:
     # An actor's usable Composio accounts of a multi-account app, the default
     # (the one ``access_token`` names) first; empty for every other grant.
     composio_accounts: tuple[ConnectedAccount, ...] = ()
+    # The grant's UserOAuth.provider_user_id: the identity its connect
+    # verified (QuickBooks' realm, which its subprocess needs).
+    provider_user_id: str | None = None
 
 
 TokenResolverResult = ResolvedToken | Awaitable[ResolvedToken | None] | None
@@ -440,10 +447,11 @@ class _OAuthInstanceUrlRequired(Exception):
 # Apps whose MCP subprocess can run a Composio-backed grant through Proxy
 # Execute: Facebook (#3531), Instagram in Instagram Login mode (#3533) and
 # Gmail (#3647), whose googleapiclient calls go through a proxy transport,
-# Google Drive, and Salesforce (#3646). Another app's Composio grant is
-# reported unavailable until its subprocess can proxy it.
+# Google Drive, Salesforce (#3646) and QuickBooks (ITDEV-1136), which has no
+# native grant at all. Another app's Composio grant is reported unavailable
+# until its subprocess can proxy it.
 _COMPOSIO_PROXY_APPS = frozenset(
-    {"facebook", "instagram", "gmail", "google-drive", "salesforce"}
+    {"facebook", "instagram", "gmail", "google-drive", "salesforce", "quickbooks"}
 )
 
 
@@ -475,6 +483,7 @@ def _composio_grant_env(
     connected_account_id: str,
     composio_user_id: str | None,
     connected_accounts: tuple[ConnectedAccount, ...] = (),
+    provider_user_id: str | None = None,
 ) -> dict[str, str]:
     """Env for a Composio-backed grant, which replaces the launch config's
     env_mapping: the grant holds Composio ids, not a provider token.
@@ -484,6 +493,10 @@ def _composio_grant_env(
     subprocess as ``COMPOSIO_CONNECTED_ACCOUNTS`` so each tool call can run
     on the account it names. Every other grant passes none and launches
     exactly as before.
+
+    QuickBooks also gets the realm its connect verified (the grant's
+    ``provider_user_id``) as ``QUICKBOOKS_REALM_ID``: every QuickBooks path
+    is under that company, and a grant without it cannot run.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -520,6 +533,10 @@ def _composio_grant_env(
         env[COMPOSIO_CONNECTED_ACCOUNTS_ENV] = encode_connected_accounts(
             connected_accounts
         )
+    if app_id == QUICKBOOKS_APP_ID:
+        if not provider_user_id:
+            raise _OAuthInstanceUrlRequired(env_key=QUICKBOOKS_REALM_ID_ENV)
+        env[QUICKBOOKS_REALM_ID_ENV] = provider_user_id
     return env
 
 
@@ -4560,6 +4577,7 @@ class WebToolConfig(BaseToolConfig):
         instance_url: str | None = None,
         grant_token_type: str | None = None,
         composio_accounts: tuple[ConnectedAccount, ...] = (),
+        provider_user_id: str | None = None,
     ) -> Dict[str, Any]:
         from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -4580,6 +4598,7 @@ class WebToolConfig(BaseToolConfig):
                         connected_account_id=access_token,
                         composio_user_id=instance_url,
                         connected_accounts=composio_accounts,
+                        provider_user_id=provider_user_id,
                     )
                 )
                 # The subprocess runs on Composio's grant, so its tool calls are
@@ -5063,12 +5082,14 @@ class WebToolConfig(BaseToolConfig):
         access_token = str(oauth_account.access_token)
         instance_url = getattr(oauth_account, "instance_url", None)
         token_type = getattr(oauth_account, "token_type", None)
+        provider_user_id = getattr(oauth_account, "provider_user_id", None)
         oauth_db.commit()
         return _LegacyOAuthTokenResolution(
             access_token=access_token,
             instance_url=instance_url,
             credential_present=True,
             token_type=token_type,
+            provider_user_id=provider_user_id,
         )
 
     def _resolve_shared_google_oauth_account(
@@ -5954,6 +5975,7 @@ class WebToolConfig(BaseToolConfig):
                         instance_url=legacy_token.instance_url,
                         grant_token_type=legacy_token.token_type,
                         composio_accounts=legacy_token.composio_accounts,
+                        provider_user_id=legacy_token.provider_user_id,
                     )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[

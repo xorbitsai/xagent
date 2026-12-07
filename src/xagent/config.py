@@ -4145,9 +4145,11 @@ def get_read_file_document_cache_ttl_seconds() -> int:
     read them is deleted: deleting a task, redacting its content or deleting
     only its files all remove the cache directory of the task's owner and
     execution scope. What no deletion reaches is swept: a loop that runs
-    about once an hour deletes entries and abandoned temporary files older
-    than the longer of this lifetime and the partial one, so text stays on
-    disk at most that much plus roughly one sweep interval.
+    about once an hour deletes entries older than the longer of this lifetime
+    and the partial one, so document text stays on disk at most that much
+    plus roughly one sweep interval. A temporary file a killed write left
+    behind is not measured against either lifetime: it goes once it is an
+    hour old, a fixed bound the sweep applies whatever these settings are.
 
     ``0`` disables the cache for new reads: ``read_file`` parses the document
     on every call and writes nothing. Entries an earlier lifetime wrote are

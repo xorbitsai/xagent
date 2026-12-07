@@ -324,8 +324,11 @@ class TaskFileDeletionReport:
     partially cleaned and must be re-run. A task whose files were deleted but
     whose parsed-document cache could not be removed afterwards is reported
     ``failed`` too: the uploads are already gone, so a re-run of the same call
-    has only the cache removal left to do. ``busy`` and ``missing`` mean what
-    they mean for :class:`TaskContentRedactionReport`.
+    has only the cache removal left to do. The cache removal covers the text
+    as it stood when the files went: the workspace's copy of a file is not
+    deleted with them, and a later read of that copy parses it again and
+    stores a fresh entry. ``busy`` and ``missing`` mean what they mean for
+    :class:`TaskContentRedactionReport`.
     """
 
     deleted: tuple[int, ...] = ()
@@ -380,7 +383,11 @@ def delete_task_content_files(
     task's owner and scope is removed with them: it holds the text parsed out
     of the files being deleted. That removal runs after the commit and can
     fail, which is reported as ``failed`` -- see
-    :class:`TaskFileDeletionReport`.
+    :class:`TaskFileDeletionReport`. The workspace's copy of a file is not
+    deleted with it, so a later read of that copy parses it again and stores a
+    fresh entry: what this guarantees is that no text of the file is left in
+    the cache when it is deleted, not that the task's remaining copy is never
+    parsed again.
 
     Blocking (database, object storage and filesystem I/O); async callers
     run it in a worker thread.

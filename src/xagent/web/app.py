@@ -1062,15 +1062,19 @@ DOCUMENT_CACHE_PRUNE_INTERVAL_SECONDS = 60 * 60
 async def run_document_cache_prune_loop(interval_seconds: float) -> None:
     """Sweep expired read_file document cache entries until cancelled.
 
-    One pass runs as soon as the loop starts, then one per interval. The
-    pass itself is ``document_cache.prune_expired_documents``: it walks the
-    cache root and deletes entries and abandoned temporary files older than
-    any valid lifetime, which is what keeps text of a task nobody deleted
-    from staying on disk indefinitely. It is filesystem work over a directory
-    that can be large, so it runs in a worker thread. A pass that raises is
-    logged and the next one follows the same interval: a sweep that stopped
-    at its first error would leave expired text behind exactly as no sweep
-    would.
+    A serving generation takes its first pass as soon as the loop starts, then
+    one per interval; a standby generation waits out the tick guard below
+    first -- at most one interval, or until this generation starts serving --
+    so its first pass comes after that wait. The pass itself is
+    ``document_cache.prune_expired_documents``: it walks the cache root,
+    deletes entries older than any valid lifetime, deletes the temporary files
+    a killed write left behind once they are an hour old, and removes the
+    directories it empties. That is what keeps the text of a task nobody
+    deleted from staying on disk indefinitely. It is filesystem work over a
+    directory that can be large, so it runs in a worker thread. A pass that
+    raises is logged and the next one follows the same interval: a sweep that
+    stopped at its first error would leave expired text behind exactly as no
+    sweep would.
     """
 
     while True:

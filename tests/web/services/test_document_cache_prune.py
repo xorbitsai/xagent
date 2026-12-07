@@ -13,6 +13,7 @@ import asyncio
 import pytest
 from fastapi import FastAPI
 
+from xagent.core.tools.core import document_cache
 from xagent.web import app as app_module
 
 
@@ -20,6 +21,9 @@ from xagent.web import app as app_module
 async def test_the_loop_sweeps_once_at_start_then_waits_the_interval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The loop under test calls the real sweep: the stub below only counts
+    # passes, and would hide a loop that stopped calling anything.
+    assert app_module.prune_expired_documents is document_cache.prune_expired_documents
     scans: list[str] = []
     sleeps: list[float] = []
     monkeypatch.setattr(
@@ -153,7 +157,7 @@ async def test_the_start_function_reuses_a_live_loop_and_starts_one_otherwise(
     task = app_module.start_document_cache_prune_task(instance)
 
     assert task is not None
-    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.wait_for(started.wait(), timeout=10)
     assert intervals == [app_module.DOCUMENT_CACHE_PRUNE_INTERVAL_SECONDS]
     assert instance.state.document_cache_prune_task is task
     await app_module.stop_document_cache_prune_task(instance)

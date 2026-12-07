@@ -17,11 +17,13 @@ under a scoped base is no longer named by any probed candidate. The
 directory then survives the task that owned it, with nothing left to find
 it by.
 
-Neither remover runs from the generic "delete this workspace" exit
-(``remove_agent``, ``TaskWorkspace.cleanup``): the read_file cache is keyed
+The parsed-document cache is not cleared from the generic "delete this
+workspace" exit (``remove_agent``, ``TaskWorkspace.cleanup``): it is keyed
 per owner and scope rather than per task, so clearing it there would throw
-away every other task's entries too, and ``remove_agent`` runs at the end of
-a turn, not only on a deletion.
+away every other task's entries too, and ``remove_agent`` -- which does
+remove the workspace, that being how a deletion finishes the workspace half --
+also runs at the end of a turn, not only on a deletion. Only the explicit
+deletion services call :func:`remove_task_document_cache`.
 """
 
 from __future__ import annotations
@@ -58,7 +60,8 @@ class WorkspaceCleanupTarget:
     directory afterwards.
 
     ``scope_segments`` is the execution scope the workspace was written
-    under, and it names the parsed-document cache directory the same way.
+    under; the parsed-document cache is named from the same segments, with the
+    trailing per-task segment dropped the way ``document_cache`` drops it.
     ``None`` means *unknown*: only a workspace obligation recorded before its
     locator carried the scope reads back that way (see
     ``task_cleanup_obligations.workspace_target_from_obligation``). An
@@ -127,8 +130,8 @@ def _target_for(
     """Assemble the candidate list for an already-decided scope."""
 
     base_dirs: list[str] = []
+    segments = scope.workspace_segments if scope is not None else ()
     if owner_id:
-        segments = scope.workspace_segments if scope is not None else ()
         for base_dir in (
             canonical_workspace_base(owner_id, segments),
             canonical_workspace_base(owner_id),

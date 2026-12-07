@@ -249,16 +249,23 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     This is the deletion half of :func:`cache_dir_for_scope`: the directory
     named by the owner and the scope goes as a whole, because that is the unit
     the cache is shared and deleted in. A directory that is not there is a
-    success -- a task that never read a document, or a deletion being retried,
-    has nothing left to do.
+    success -- a task that never read a document, a deletion being retried,
+    and a second deletion of the same owner and scope, which is shared by
+    every task of that scope, all have nothing left to do. The directory being
+    gone is decided by the removal itself, not by a check before it: between
+    such a check and the removal, another deleter or the sweep can remove the
+    directory, and that race has the same outcome as finding it absent.
 
     Another task in the same owner and scope may be reading throughout, and a
     read that misses writes its entry back, so the directory can be rebuilt
     while or after this runs; what it then holds is only what those still
-    running tasks read. A file published in the middle of the removal can also
-    make ``shutil.rmtree`` fail. Neither case is handled here: the error
-    reaches the caller, which reports the cleanup as failed and retries it,
-    and the retry removes whatever grew back.
+    running tasks read. A removal can also fail with the directory still where
+    it was: a file published in the middle of it makes ``shutil.rmtree`` end on
+    a directory that is not empty, and a name it had listed going away -- a
+    writer renaming its temporary file onto the final name, a write's own
+    prune removing a sibling -- makes it fail on that name. Both reach the
+    caller, which reports the cleanup as failed and retries it, and the retry
+    removes whatever grew back.
 
     Args:
         owner_user_id: The workspace owner whose entries to delete.
@@ -266,25 +273,42 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
             without the trailing per-task segment.
 
     Raises:
-        OSError: from ``shutil.rmtree`` when the directory is there and cannot
-            be removed.
+        OSError: from ``shutil.rmtree`` when the directory cannot be removed --
+            it is still there after a name it listed went away, or a file
+            appeared inside it.
     """
     cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
-    if not cache_dir.exists():
-        return
-    shutil.rmtree(cache_dir)
+    try:
+        shutil.rmtree(cache_dir)
+    except FileNotFoundError:
+        if not cache_dir.exists():
+            # Another deletion of the same owner and scope, or the sweep
+            # emptying the directory, got there first. The outcome asked for
+            # is the one on disk, so this is a success.
+            return
+        # One of the names the removal listed went away while it ran, and the
+        # directory itself is still there: the removal did not finish.
+        raise
 
 
 def prune_expired_documents() -> None:
     """Delete entries and temporary files that outlived any valid lifetime.
 
     The sweep walks every owner-and-scope directory under the cache root and
-    applies to it the check a write applies to its own directory: entries and
-    abandoned temporary files older than the longer of the two lifetimes are
-    removed under their key's lock, after a second look at their age, and a
-    directory the sweep leaves empty is removed with them. Without it an entry
-    is only pruned when the same scope is written again, which is exactly the
-    entry a deleted or an abandoned task leaves behind.
+    applies to it the check a write applies to its own directory: entries
+    older than the longer of the two lifetimes are removed under their key's
+    lock, after a second look at their age; temporary files a killed write
+    left behind go once they are older than their own, fixed one-hour bound,
+    which is not one of the lifetimes and takes no key's lock; and a directory
+    the sweep leaves empty is removed with them. Without it an entry is only
+    pruned when the same scope is written again, which is exactly the entry a
+    deleted or an abandoned task leaves behind.
+
+    Ages are judged against the lifetimes configured in the process that runs
+    the sweep. Only the web application runs it, so entries a worker parsed
+    are swept under the web process's settings, and when the two are
+    configured differently the sweep's own value is the one that decides how
+    long they stay.
 
     It is a sweep, not a deletion: nothing is read out of an entry and no
     caller hears about what it removes, and a run in one process may remove a
@@ -295,10 +319,11 @@ def prune_expired_documents() -> None:
     other.
 
     Raises:
-        OSError: when a directory cannot be listed or removed for a reason
-            other than having been deleted meanwhile -- a read-only mount, an
-            entry that cannot be unlinked. The caller logs it and sweeps again
-            on its next pass; what this run already removed stays removed.
+        OSError: when the cache root itself cannot be listed -- a read-only
+            mount, a directory that cannot be searched. The caller logs it and
+            sweeps again on its next pass; what this run already removed stays
+            removed. One scope directory the sweep cannot work in does not
+            stop the others: it is logged and skipped.
     """
     cache_root = get_storage_root() / "cache" / _CACHE_DIR_NAME
     if not cache_root.is_dir():
@@ -316,6 +341,16 @@ def prune_expired_documents() -> None:
             # A deletion path removed this directory between the listing and
             # here; the other directories are still swept.
             continue
+        except OSError as exc:
+            # A directory this process cannot work in -- permissions that
+            # changed between deployments, a read-only mount -- must not end
+            # the sweep: the listing order is stable, so every directory
+            # behind it would go unswept for as long as the problem lasted.
+            logger.warning(
+                "Could not sweep document cache directory %s (%s)",
+                cache_dir.name,
+                type(exc).__name__,
+            )
 
 
 def _remove_directory_if_empty(cache_dir: Path) -> None:

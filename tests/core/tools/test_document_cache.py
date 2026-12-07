@@ -2359,6 +2359,77 @@ class TestScopeDirectory:
             cache_root, owner_user_id=7, scope_segments=("team-9",)
         ).exists()
 
+    def test_a_directory_the_other_deletion_removed_first_is_a_success(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        """Two deletions of one owner and scope can name the same directory.
+
+        Scope directories are shared by every task of an owner and scope, so
+        two deletions -- two tasks of that scope at once, a retry meeting the
+        attempt before it -- both name one directory. Whichever runs second
+        finds it gone and has nothing left to do: no writer and no new entry
+        are involved, so reporting a cleanup failure would be wrong.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        cache_dir = cache_dir_for_workspace(workspace)
+        assert cache_dir.is_dir()
+        real_rmtree = shutil.rmtree
+
+        def removed_by_the_other_deletion(directory, *args, **kwargs):
+            # Stands in for the deletion that wins the race between this call
+            # naming the directory and removing it: the directory really goes,
+            # and this call meets the gap it left.
+            real_rmtree(directory, *args, **kwargs)
+            raise FileNotFoundError(2, "No such file or directory", str(directory))
+
+        monkeypatch.setattr(
+            document_cache.shutil, "rmtree", removed_by_the_other_deletion
+        )
+
+        remove_cached_documents(7, ("team-9",))
+
+        assert not cache_dir.exists()
+
+    def test_a_listed_name_going_away_while_the_directory_stays_raises(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        """A removal that lost one name did not finish, and says so.
+
+        A writer renames its temporary file onto the entry's final name, and a
+        write's prune removes a sibling: either takes a name away after the
+        removal listed it. The directory is still there, holding what the
+        removal did not reach, so the cleanup failed and its caller has to
+        report it and retry.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        for name, payload in (("pair", b"one"), ("pair2", b"two")):
+            path = write_document(workspace, f"{name}.pdf", payload)
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract(name)
+            )
+        cache_dir = cache_dir_for_workspace(workspace)
+        gone, kept = sorted(cache_dir.iterdir())
+
+        def lose_one_listed_name(directory, *args, **kwargs):
+            gone.unlink()
+            raise FileNotFoundError(2, "No such file or directory", str(gone))
+
+        monkeypatch.setattr(document_cache.shutil, "rmtree", lose_one_listed_name)
+
+        with pytest.raises(FileNotFoundError):
+            remove_cached_documents(7, ("team-9",))
+
+        assert cache_dir.is_dir()
+        assert kept.is_file()
+
     def test_a_failed_removal_reaches_the_caller(
         self, tmp_path, cache_root, monkeypatch
     ):
@@ -2499,26 +2570,102 @@ class TestPeriodicSweep:
 
         assert not entry.exists()
 
-    def test_a_directory_that_cannot_be_removed_reaches_the_caller(
-        self, tmp_path, cache_root, clock, monkeypatch
+    def test_a_directory_that_cannot_be_listed_does_not_end_the_sweep(
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
     ):
-        workspace = make_workspace(
-            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        """A scope directory this process cannot read costs only itself.
+
+        Permissions can change between deployments -- a volume created by
+        another uid, a release that runs as a different user -- and a
+        directory that cannot be listed used to end the sweep at that point on
+        every pass. The listing order is stable, so every directory behind it
+        would never be swept and its text would outlive any bound.
+        """
+        scopes = [("team-9",), ("team-8",), ("team-7",)]
+        entries = []
+        for index, scope in enumerate(scopes):
+            workspace = make_workspace(
+                tmp_path,
+                name=f"scope-{index}",
+                owner_user_id=7,
+                scope_segments=scope,
+            )
+            path = write_document(workspace, "report.pdf", b"bytes")
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+            entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+            age_on_disk(entry, now=clock.now, seconds=7 * DAY_SECONDS)
+            entries.append(entry)
+        cache_root_dir = cache_root / "cache" / "read_file_documents"
+        blocked = list(cache_root_dir.iterdir())[0]
+        blocked_entry = next(entry for entry in entries if entry.parent == blocked)
+        real_prune = document_cache._prune_expired
+
+        def cannot_list_one(cache_dir, **kwargs):
+            if cache_dir.name == blocked.name:
+                raise PermissionError("cache directory cannot be listed")
+            real_prune(cache_dir, **kwargs)
+
+        monkeypatch.setattr(document_cache, "_prune_expired", cannot_list_one)
+
+        prune_expired_documents()
+
+        # The directory that could not be listed was left alone, and the
+        # directories behind it were swept as usual.
+        assert blocked_entry.is_file()
+        for entry in entries:
+            if entry is not blocked_entry:
+                assert not entry.exists()
+        assert f"{blocked.name} (PermissionError)" in caplog.text
+        assert caplog.text.count("Could not sweep document cache directory") == 1
+
+    def test_a_directory_that_cannot_be_removed_is_logged_and_the_rest_are_swept(
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
+    ):
+        """A directory that refuses removal must not end the sweep either.
+
+        A read-only mount or an ownership change makes ``rmdir`` of an emptied
+        scope directory fail. The entries in it were already removed, so there
+        is nothing to report to the caller and nothing to retry here: the
+        sweep logs which directory it could not finish and carries on with the
+        ones behind it.
+        """
+        kept = make_workspace(
+            tmp_path, name="kept", owner_user_id=7, scope_segments=("team-9",)
         )
-        path = write_document(workspace, "report.pdf", b"bytes")
+        kept_path = write_document(kept, "kept.pdf", b"kept bytes")
         cached_extraction(
-            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            kept, kept_path, READ_FILE_CACHE_VARIANT, CountingExtract("kept")
         )
-        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
-        age_on_disk(entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        swept = make_workspace(
+            tmp_path, name="swept", owner_user_id=7, scope_segments=("team-8",)
+        )
+        swept_path = write_document(swept, "swept.pdf", b"swept bytes")
+        cached_extraction(
+            swept, swept_path, READ_FILE_CACHE_VARIANT, CountingExtract("swept")
+        )
+        kept_entry = expected_entry(kept, b"kept bytes", READ_FILE_CACHE_VARIANT)
+        swept_entry = expected_entry(swept, b"swept bytes", READ_FILE_CACHE_VARIANT)
+        age_on_disk(kept_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        age_on_disk(swept_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        blocked = kept_entry.parent
+        real_rmdir = Path.rmdir
 
-        def refuse(self, *args, **kwargs):
-            raise PermissionError("cache volume is read-only")
+        def refuse_one(directory, *args, **kwargs):
+            if directory.name == blocked.name:
+                raise PermissionError("cache volume is read-only")
+            return real_rmdir(directory, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "rmdir", refuse)
+        monkeypatch.setattr(Path, "rmdir", refuse_one)
 
-        with pytest.raises(PermissionError, match="read-only"):
-            prune_expired_documents()
-        # The entry was swept before the directory removal failed; the loop
-        # that runs this logs the error and sweeps again next time.
-        assert not entry.exists()
+        prune_expired_documents()
+
+        # The entry was swept before the directory removal failed, and the
+        # other scope was swept in full.
+        assert not kept_entry.exists()
+        assert blocked.is_dir()
+        assert not swept_entry.exists()
+        assert not swept_entry.parent.exists()
+        assert f"{blocked.name} (PermissionError)" in caplog.text
+        assert caplog.text.count("Could not sweep document cache directory") == 1

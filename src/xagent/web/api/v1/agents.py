@@ -378,9 +378,8 @@ async def publish_agent(
 
     A published agent can be used through the public chat widget (when it is
     enabled and the request's origin is allowed), the share link (when sharing
-    is on), A2A, by other agents that call it, in workforces, and by
-    integrations that require a published agent. Starting a task with a runtime
-    key or a personal key does not depend on this.
+    is on), A2A, by other agents that call it, and in workforces. Starting a task with a
+    runtime key or a personal key does not depend on this.
 
     A request that sends a body is accepted and the body is ignored. An agent
     that is already published is returned as it is: nothing is written and
@@ -412,10 +411,8 @@ async def unpublish_agent(
     """Unpublish an agent the key holder can manage, as the web app does.
 
     The public chat widget, the share link, A2A, calls from other agents,
-    workforces, and integrations that require a published agent stop working
-    with this agent from their next request. Starting a task with a runtime
-    key or a personal key is not affected, and neither is an integration
-    that was already set up with the agent.
+    and workforces stop working with this agent from their next request.
+    Starting a task with a runtime key or a personal key is not affected.
 
     A request that sends a body is accepted and the body is ignored. An agent
     that is not published is returned as it is and nothing is written. The

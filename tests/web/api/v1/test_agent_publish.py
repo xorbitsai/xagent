@@ -87,7 +87,14 @@ _TRANSITIONS = [
     ("published-publish", AgentStatus.PUBLISHED, "publish", False),
     ("published-unpublish", AgentStatus.PUBLISHED, "unpublish", True),
     ("draft-unpublish", AgentStatus.DRAFT, "unpublish", False),
+    ("archived-publish", AgentStatus.ARCHIVED, "publish", True),
+    ("archived-unpublish", AgentStatus.ARCHIVED, "unpublish", False),
 ]
+
+
+def _utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize(
@@ -100,29 +107,34 @@ def test_publish_unpublish_transitions(caplog, status, action, changes):
     agent_id = _seed_agent(
         holder.user_id,
         status=status,
-        published_at=EARLIER if status == AgentStatus.PUBLISHED else None,
+        published_at=EARLIER if status != AgentStatus.DRAFT else None,
     )
     before = _get(holder.key, agent_id).json()
     published = action == "publish"
+    expected = (
+        AgentStatus.PUBLISHED
+        if published
+        else (AgentStatus.DRAFT if changes else status)
+    )
 
     with caplog.at_level(logging.INFO):
+        requested_at = datetime.now(timezone.utc)
         resp = _post(holder.key, agent_id, action)
+        answered_at = datetime.now(timezone.utc)
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["status"] == (
-        AgentStatus.PUBLISHED.value if published else AgentStatus.DRAFT.value
-    )
+    assert body["status"] == expected.value
     if not changes:
         # The stored time is returned as it was, not stamped again.
         assert body["published_at"] == before["published_at"]
         assert _records(caplog, PUBLISH_LOG) == []
     elif published:
-        assert body["published_at"] is not None
         assert body["published_at"] != before["published_at"]
+        assert requested_at <= _utc(body["published_at"]) <= answered_at
     else:
         assert body["published_at"] is None
-    assert _row(agent_id)["status"] == AgentStatus(body["status"])
+    assert _row(agent_id)["status"] == expected
     assert body == _get(holder.key, agent_id).json()
     if changes:
         logged = _records(caplog, PUBLISH_LOG)
@@ -238,40 +250,82 @@ def test_publish_opens_and_unpublish_closes_the_widget():
 # ===== a failed write =====
 
 
-def test_failure_in_the_write_logs_outcome_unknown(caplog):
+@pytest.mark.parametrize("action", ROUTES)
+def test_failure_in_the_write_logs_outcome_unknown(caplog, action):
     holder = Holder()
-    agent_id = _seed_agent(holder.user_id)
+    published = action == "publish"
+    agent_id = _seed_agent(
+        holder.user_id,
+        status=AgentStatus.DRAFT if published else AgentStatus.PUBLISHED,
+        published_at=None if published else EARLIER,
+    )
     before = _row(agent_id)
     boom = OperationalError("UPDATE secret_table", {}, Exception("secret detail"))
 
     with (
-        patch.object(AgentStore, "publish_agent", side_effect=boom),
+        patch.object(
+            AgentStore,
+            "publish_agent" if published else "unpublish_agent",
+            side_effect=boom,
+        ),
         caplog.at_level(logging.INFO),
     ):
-        resp = _post(holder.key, agent_id, "publish")
+        resp = _post(holder.key, agent_id, action)
 
     _error(resp, 500, "internal_error")
     assert "secret" not in resp.text.lower()
     assert _row(agent_id) == before
     unknown = _records(caplog, UNKNOWN_LOG)
     assert [r.args for r in unknown] == [
+        (holder.prefix, holder.user_id, agent_id, published)
+    ]
+    assert _records(caplog, PUBLISH_LOG) == []
+
+
+def test_failure_after_the_commit_keeps_the_change_and_a_retry_is_safe(caplog):
+    holder = Holder()
+    agent_id = _seed_agent(holder.user_id)
+    boom = OperationalError("DELETE cache", {}, Exception("cache down"))
+
+    with (
+        patch(
+            "xagent.web.services.agent_store.invalidate_agent_cache",
+            side_effect=boom,
+        ),
+        caplog.at_level(logging.INFO),
+    ):
+        failed = _post(holder.key, agent_id, "publish")
+
+    _error(failed, 500, "internal_error")
+    assert _row(agent_id)["status"] == AgentStatus.PUBLISHED
+    stored_at = _row(agent_id)["published_at"]
+    assert [r.args for r in _records(caplog, UNKNOWN_LOG)] == [
         (holder.prefix, holder.user_id, agent_id, True)
     ]
     assert _records(caplog, PUBLISH_LOG) == []
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        retry = _post(holder.key, agent_id, "publish")
+
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["status"] == AgentStatus.PUBLISHED.value
+    assert _row(agent_id)["published_at"] == stored_at
+    assert _records(caplog, PUBLISH_LOG) == []
+    assert _records(caplog, UNKNOWN_LOG) == []
 
 
 # ===== no lock, no overwrite =====
 
 
 @pytest.mark.postgresql
-def test_publish_does_not_overwrite_concurrent_update(monkeypatch):
+def test_publish_does_not_overwrite_concurrent_update():
     """The write sets two columns, so a change another session committed to
     another column after this one loaded the agent survives."""
     with disposable_database_factory("xagent_v1_agent_publish") as make_database:
         engine = make_database("publish")
         Base.metadata.create_all(bind=engine)
         factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        monkeypatch.setattr(agent_management, "get_session_local", lambda: factory)
 
         with factory() as db:
             user = User(username="holder", password_hash="x", is_admin=False)

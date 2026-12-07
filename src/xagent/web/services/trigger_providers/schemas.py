@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ...models.trigger import TriggerProvisioningStatus, TriggerType
+from ..user_oauth import normalize_user_oauth_resource_owner_key
 
 
 def _utcnow() -> datetime:
@@ -397,6 +398,18 @@ class GithubTriggerConfig(BaseTriggerConfig):
     """Connected GitHub account that manages the hook. Required and fixed for
     the trigger's lifetime: the account that creates the hook is the one that
     must remove it."""
+    resource_owner_key: str | None = None
+    """Owner namespace of ``oauth_account_id``. ``None`` (the default) means an
+    ordinary account; a string selects only the account row carrying exactly
+    that key. Fixed for the trigger's lifetime together with the account."""
+
+    @field_validator("resource_owner_key", mode="before")
+    @classmethod
+    def _owner_key(cls, value: Any) -> str | None:
+        try:
+            return normalize_user_oauth_resource_owner_key(value)
+        except ValueError as exc:
+            raise ValueError(f"resource_owner_key: {exc}") from exc
 
     @field_validator("repository")
     @classmethod

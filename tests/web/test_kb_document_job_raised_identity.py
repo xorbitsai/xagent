@@ -488,6 +488,37 @@ def test_raise_before_registration_rolls_back_cleanly(test_env, temp_uploads) ->
     assert not Path(payload["source_path"]).exists()
 
 
+def test_a_raised_rollback_that_cannot_take_the_fence_still_rolls_back(
+    test_env, temp_uploads, monkeypatch
+) -> None:
+    """A fence that cannot be taken leaves the check it replaced, not a skip.
+
+    Another process holding this path's admission lock is the case the fence
+    answers False on. The run still owns the target, so the row it registered
+    and the rest of what it raised from are rolled back as they were before the
+    fence existed -- the check is simply not fenced.
+    """
+    import filelock
+
+    from xagent.web.services import kb_ingest_targets as targets
+
+    def another_process_holds_the_lock(*_args, **_kwargs):
+        raise filelock.Timeout("kb-ingest.lock")
+
+    monkeypatch.setattr(targets, "file_reference_lock", another_process_holds_the_lock)
+    seen: dict[str, Any] = {}
+    job_id = _submit(test_env, b"new")
+    payload = _payload(test_env, job_id)
+
+    outcome = _run(test_env, job_id, _register_then_raise(seen))
+
+    _assert_original_error(outcome)
+    assert _list_refs(payload["file_id"]) == []
+    assert _file_ids(test_env) == []
+    assert not _collection_exists("coll")
+    assert not Path(payload["source_path"]).exists()
+
+
 def test_superseded_job_leaves_the_document_to_the_newer_upload(
     test_env, temp_uploads
 ) -> None:

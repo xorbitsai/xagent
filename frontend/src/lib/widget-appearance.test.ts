@@ -43,6 +43,15 @@ describe("parseWidgetChatAppearance", () => {
   it("keeps a welcome message of exactly 500 characters", () => {
     expect(parseWidgetChatAppearance({ welcome_message: "x".repeat(500) }).welcomeMessage).toHaveLength(500)
   })
+
+  it("counts the welcome message in code points, as the server does", () => {
+    // 480 code points but 510 UTF-16 units: within the server's limit.
+    const withEmoji = "x".repeat(450) + "😀".repeat(30)
+    expect(parseWidgetChatAppearance({ welcome_message: withEmoji }).welcomeMessage).toBe(withEmoji)
+    // 501 code points: over it.
+    expect(parseWidgetChatAppearance({ welcome_message: "x".repeat(471) + "😀".repeat(30) }).welcomeMessage)
+      .toBeNull()
+  })
 })
 
 describe("readableTextColor", () => {

@@ -1752,6 +1752,27 @@ describe("PublicAgentChatPage", () => {
       expect(screen.getByRole("button", { name: "widgetChat.minimize" }).className).toContain("text-current")
     })
 
+    it("falls back to the agent logo when the owner logo fails to load", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        ...successfulAgentAuth,
+        agent_logo: "/uploads/agent_logos/agent.png",
+        appearance: { header_logo_url: ICON, header_color: "#767676" },
+      }))
+
+      renderWidgetPage({ widgetKey: "widget-secret" })
+
+      await screen.findByRole("button", { name: "start:Support Agent" })
+      fireEvent.error(within(header()).getByRole("img"))
+
+      expect(within(header()).getByRole("img")).toHaveAttribute(
+        "src",
+        "https://api.example/uploads/agent_logos/agent.png",
+      )
+      expect(app.startScreenProps).toMatchObject({ avatarUrl: "https://api.example/uploads/agent_logos/agent.png" })
+      // The status line keeps the header's full text color.
+      expect(within(header()).getByText("widgetChat.status.online")).not.toHaveClass("opacity-80")
+    })
+
     it("puts black text on a light header", async () => {
       fetchMock.mockResolvedValueOnce(jsonResponse({
         ...successfulAgentAuth,

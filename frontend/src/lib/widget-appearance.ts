@@ -26,7 +26,8 @@ export function parseWidgetChatAppearance(raw: unknown): WidgetChatAppearance {
   const value = raw as Record<string, unknown>
   const welcome = typeof value.welcome_message === "string" ? value.welcome_message.trim() : ""
   return {
-    welcomeMessage: welcome && welcome.length <= WELCOME_MESSAGE_MAX_LENGTH ? welcome : null,
+    // The server's limit counts code points (Python len), not UTF-16 units.
+    welcomeMessage: welcome && [...welcome].length <= WELCOME_MESSAGE_MAX_LENGTH ? welcome : null,
     headerColor:
       typeof value.header_color === "string" && HEX_COLOR.test(value.header_color)
         ? value.header_color.toLowerCase()

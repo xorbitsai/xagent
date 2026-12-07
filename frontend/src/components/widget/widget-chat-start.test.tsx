@@ -162,5 +162,6 @@ describe("WidgetChatStartScreen", () => {
 
     expect(screen.getByTestId("voice-orb-hero")).toBeInTheDocument()
     expect(screen.getByText("Track my order").closest("[aria-hidden='true']")).not.toBeNull()
+    expect(screen.getByText("Track my order")).toBeDisabled()
   })
 })

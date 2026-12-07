@@ -14,18 +14,19 @@ type WidgetWelcomeMessageProps = {
   text: string
   agentName: string
   avatarUrl: string | null
+  onAvatarError?: () => void
   children?: React.ReactNode
 }
 
 // The greeting a widget conversation opens with, drawn as the agent's first
 // message. It is only shown: it is never sent, stored in the task or given to
 // the model.
-export function WidgetWelcomeMessage({ text, agentName, avatarUrl, children }: WidgetWelcomeMessageProps) {
+export function WidgetWelcomeMessage({ text, agentName, avatarUrl, onAvatarError, children }: WidgetWelcomeMessageProps) {
   return (
     <div className="flex items-start gap-3" data-testid="widget-welcome-message">
       <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/10 text-primary">
         {avatarUrl ? (
-          <img src={avatarUrl} alt="" className="h-full w-full object-cover" />
+          <img src={avatarUrl} alt="" className="h-full w-full object-cover" onError={onAvatarError} />
         ) : (
           <Bot className="h-4 w-4" aria-hidden="true" />
         )}
@@ -45,6 +46,7 @@ type WidgetChatStartScreenProps = {
   welcomeMessage: string
   agentName: string
   avatarUrl: string | null
+  onAvatarError?: () => void
   prompts: string[]
   onSend: (
     message: string,
@@ -67,6 +69,7 @@ export function WidgetChatStartScreen({
   welcomeMessage,
   agentName,
   avatarUrl,
+  onAvatarError,
   prompts,
   onSend,
   isSending,
@@ -94,7 +97,12 @@ export function WidgetChatStartScreen({
     <div className="flex h-full flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto">
         <main className="mx-auto max-w-4xl space-y-6 px-4 py-6">
-          <WidgetWelcomeMessage text={welcomeMessage} agentName={agentName} avatarUrl={avatarUrl}>
+          <WidgetWelcomeMessage
+            text={welcomeMessage}
+            agentName={agentName}
+            avatarUrl={avatarUrl}
+            onAvatarError={onAvatarError}
+          >
             {prompts.length > 0 && (
               <div
                 role="group"
@@ -106,7 +114,7 @@ export function WidgetChatStartScreen({
                   <button
                     key={index}
                     type="button"
-                    disabled={isSending}
+                    disabled={isSending || inCall}
                     onClick={() => sendPrompt(prompt)}
                     className="max-w-full rounded-full border border-border bg-background px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >

@@ -531,7 +531,14 @@ function PublicConversationContent({
     : null
   // The owner's header logo stands for the agent in the header and beside the
   // welcome message; without one the agent's own logo does.
-  const avatarSrc = appearance.headerLogoPath ? `${getApiUrl()}${appearance.headerLogoPath}` : resolvedAgentLogoSrc
+  // An owner logo that fails to load (deleted, unreachable) falls back to the
+  // agent's own logo rather than a broken image.
+  const [ownerLogoFailed, setOwnerLogoFailed] = useState(false)
+  const ownerLogoSrc = appearance.headerLogoPath && !ownerLogoFailed
+    ? `${getApiUrl()}${appearance.headerLogoPath}`
+    : null
+  const avatarSrc = ownerLogoSrc ?? resolvedAgentLogoSrc
+  const handleAvatarError = ownerLogoSrc ? () => setOwnerLogoFailed(true) : undefined
   const headerColor = appearance.headerColor
   const headerStyle = headerColor
     ? { backgroundColor: headerColor, color: readableTextColor(headerColor) }
@@ -562,6 +569,7 @@ function PublicConversationContent({
                 src={avatarSrc}
                 alt={resolvedAgentName}
                 className="w-full h-full object-cover"
+                onError={handleAvatarError}
               />
             ) : (
               <div className="w-5 h-5 rounded-full bg-primary/20" />
@@ -570,7 +578,9 @@ function PublicConversationContent({
           <div>
             <h1 className="text-sm font-semibold">{resolvedAgentName}</h1>
             {showStatus ? (
-              <p className={headerStyle ? "text-xs opacity-80" : "text-xs text-muted-foreground"}>{statusText}</p>
+              // Full text color on an owner header: the contrast choice only
+              // just clears AA on a mid-tone color, with nothing to spare.
+              <p className={headerStyle ? "text-xs" : "text-xs text-muted-foreground"}>{statusText}</p>
             ) : (
               // On a header in the owner's color the error keeps the header's
               // text color, so it stays readable whatever the color is.
@@ -632,6 +642,7 @@ function PublicConversationContent({
             welcomeMessage={welcomeMessage}
             agentName={resolvedAgentName}
             avatarUrl={avatarSrc}
+            onAvatarError={handleAvatarError}
             prompts={suggestedPrompts}
             onSend={(message, files, config) => handleSend(message, config, files)}
             isSending={isBootstrappingTask || state.isProcessing}
@@ -684,7 +695,12 @@ function PublicConversationContent({
             onSend={handleSend}
             onProvidedVoiceConversation={voiceCallOffered ? openVoiceCall : undefined}
             leadingContent={chatStyle ? (
-              <WidgetWelcomeMessage text={welcomeMessage} agentName={resolvedAgentName} avatarUrl={avatarSrc} />
+              <WidgetWelcomeMessage
+                text={welcomeMessage}
+                agentName={resolvedAgentName}
+                avatarUrl={avatarSrc}
+                onAvatarError={handleAvatarError}
+              />
             ) : undefined}
           />
         )}

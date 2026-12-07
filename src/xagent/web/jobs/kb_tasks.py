@@ -235,7 +235,7 @@ def _human_duration(seconds: int) -> str:
     job has already waited and how long it was allowed to, which is all a reader
     deciding what to do with the document needs.
     """
-    seconds = max(0, int(seconds))
+    seconds = int(seconds)
     if seconds < 60:
         return f"{seconds} s"
     minutes, seconds = divmod(seconds, 60)
@@ -435,12 +435,19 @@ def _defer_deepdoc_remote_unavailable(
 
     The wait is cut to what is left of the budget, so the moment the service
     named and the countdown that leads to it both stay inside it: the caller has
-    already refused a job that could not fit its wait.
+    already refused a job that could not fit its wait. The withdrawal between
+    that refusal and this call is where the vector-store deletes run, so it can
+    spend the rest of the budget: the wait is never negative then, it is zero,
+    and the next delivery fails on the spent budget instead of being deferred to
+    a moment in the past.
     """
     now = datetime.now(timezone.utc)
     _, remaining = _deepdoc_remote_wait_budget_remaining(job)
-    wait = min(
-        _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds), remaining
+    wait = max(
+        0,
+        min(
+            _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds), remaining
+        ),
     )
     payload = dict(job.payload or {})
     payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt

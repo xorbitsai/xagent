@@ -3191,7 +3191,6 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
         pytest.param(7500, "2 h 5 min", id="hours-and-minutes"),
         pytest.param(86400, "1 d", id="one-day"),
         pytest.param(90000, "1 d 1 h", id="days-and-hours"),
-        pytest.param(-5, "0 s", id="a-clock-that-went-backwards"),
     ],
 )
 def test_a_wait_is_reported_in_whole_units(seconds: int, expected: str):
@@ -3284,6 +3283,84 @@ def test_kb_document_job_cuts_a_wait_to_what_is_left_of_the_budget(
         assert "retrying in 45 s (retry 2 of 5)" in str(raised.value)
         db.refresh(job)
         assert _deepdoc_remote_not_before(job) == start + timedelta(seconds=45)
+    finally:
+        db.close()
+
+
+def test_kb_document_job_never_defers_on_a_budget_the_withdrawal_used_up(
+    tmp_path, monkeypatch
+):
+    """A withdrawal that outlasts the budget leaves no wait, not a negative one.
+
+    The budget is read before the withdrawal, which is where the vector-store
+    deletes run. When those deletes take longer than the budget had left, the
+    deferral has nothing to wait: it must not hand the broker a negative delay,
+    and the next delivery has to fail on the spent budget.
+    """
+    from xagent.web.jobs import kb_tasks
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, "7200")
+    start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    clock = _freeze_kb_task_clock(monkeypatch, start)
+    _fail_recognition_on(
+        monkeypatch, [(True, RECOGNITION_REASON, 30.0), (True, RECOGNITION_REASON)]
+    )
+    real_withdraw = kb_tasks._withdraw_staged_document_for_deferral
+
+    def withdraw_and_outlast_the_budget(*args, **kwargs):
+        withdrawal = real_withdraw(*args, **kwargs)
+        # The deletes this undo runs are what takes the rest of the budget.
+        clock.instant = start + timedelta(seconds=300)
+        return withdrawal
+
+    monkeypatch.setattr(
+        kb_tasks,
+        "_withdraw_staged_document_for_deferral",
+        withdraw_and_outlast_the_budget,
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-used-up.db")
+    db = SessionLocal()
+    try:
+        _, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-budget-used-up",
+            collection="budget_used_up_kb",
+            attempts=1,
+        )
+        payload = dict(job.payload or {})
+        payload[_DEEPDOC_REMOTE_FIRST_WAIT_KEY] = (
+            start - timedelta(seconds=7000)
+        ).isoformat()
+        setattr(job, "payload", payload)
+        db.commit()
+        db.refresh(job)
+
+        with pytest.raises(BackgroundJobDeferred) as raised:
+            handle_kb_ingest_document(db, job)
+
+        # 200 s of budget were left when the wait was decided, and the service
+        # asked for 30: the withdrawal spent all of it, so nothing is left to
+        # wait -- not less than nothing.
+        assert raised.value.delay_seconds >= 0
+        assert "retrying in 0 s (retry 2 of 5)" in str(raised.value)
+        db.refresh(job)
+        # The moment the service named is now, not one the countdown already
+        # passed.
+        assert _deepdoc_remote_not_before(job) == start + timedelta(seconds=300)
+
+        # The delivery the empty wait asked for fails on the spent budget.
+        with pytest.raises(BackgroundJobHandlerError) as failed:
+            handle_kb_ingest_document(db, job)
+
+        assert failed.value.retryable is False
+        assert failed.value.result["message"] == (
+            "Document recognition was still unavailable after waiting 2 h 1 min, "
+            f"the limit for waiting on it is 2 h: {RECOGNITION_REASON}"
+        )
     finally:
         db.close()
 

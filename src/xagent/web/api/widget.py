@@ -650,26 +650,32 @@ WIDGET_APPEARANCE_MAX_AGE_SECONDS = 60
 @widget_router.get("/appearance", response_model=WidgetAppearance)
 def get_widget_appearance(
     http_request: Request,
-    widget_key: str = Query(..., max_length=512),
+    widget_key: Optional[str] = Query(default=None, max_length=512),
     db: Session = Depends(get_db),
 ) -> Any:
     """The owner-set look of a widget, for widget.js to style its launcher
     before the chat is first opened.
 
-    Keyed by the public widget key, like ``/embed-ticket``, and failing the
-    same way: an unknown key, a disabled widget and an unpublished agent or
-    inactive workforce all answer one 403. Only cosmetic fields are returned,
-    which every visitor of the embedding page sees anyway, so the embedding
-    origin is not checked here; ``/embed-ticket`` still checks it before any
-    chat access. Counted against the same per-IP and per-widget budget as
-    widget auth.
+    Keyed by the public widget key and refused like ``/embed-ticket``: a
+    missing key, an unknown key, a disabled widget, an unpublished agent or
+    inactive workforce, and an agent that requires a signed visitor all answer
+    403. Only cosmetic fields are returned, which every visitor of the
+    embedding page sees anyway, so the embedding origin is not checked here;
+    ``/embed-ticket`` still checks it before any chat access. widget.js reads
+    this on every page load, so it is limited per IP in a bucket of its own,
+    apart from the widget auth budget.
     """
-    if not get_share_rate_limiter().allow_widget_auth(
-        _widget_auth_rate_limit_entity_key(None, widget_key),
-        remote_ip_from_request(http_request),
+    if not get_share_rate_limiter().allow_widget_appearance(
+        remote_ip_from_request(http_request)
     ):
         raise HTTPException(status_code=429, detail="Too many requests")
+    if not widget_key or not widget_key.strip():
+        raise HTTPException(status_code=403, detail=WIDGET_KEY_REQUIRED_DETAIL)
     owner = _resolve_widget_owner_by_key(db, widget_key)
+    if owner.agent is not None and widget_requires_signed_visitor(
+        db, int(owner.agent.id)
+    ):
+        raise HTTPException(403, "Open this widget from its embedding application")
     appearance = widget_owner_appearance(
         db, agent=owner.agent, workforce=owner.workforce
     )

@@ -1230,7 +1230,7 @@ async def upload_workforce_widget_appearance_image(
     """Upload a PNG, JPEG or WebP image (at most 1 MB) for this workforce's
     widget."""
     data = await read_image_upload(file)
-    return upload_workforce_appearance_image(db, user, workforce_id, data)
+    return await upload_workforce_appearance_image(db, user, workforce_id, data)
 
 
 @router.post(

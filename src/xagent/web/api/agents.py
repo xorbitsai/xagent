@@ -1773,7 +1773,7 @@ async def upload_agent_widget_appearance_image(
 ) -> WidgetAppearanceImageResponse:
     """Upload a PNG, JPEG or WebP image (at most 1 MB) for this agent's widget."""
     data = await read_image_upload(file)
-    return upload_agent_appearance_image(db, current_user, agent_id, data)
+    return await upload_agent_appearance_image(db, current_user, agent_id, data)
 
 
 @router.post("/{agent_id}/logo", response_model=dict)

@@ -13,10 +13,13 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from xagent.web.api import widget as widget_api
 from xagent.web.models.agent import Agent, AgentStatus
 from xagent.web.models.deployment import Deployment, DeploymentOwnerType
+from xagent.web.services.share_rate_limit import reset_share_rate_limiter
 from xagent.web.services.widget_appearance import (
     MAX_IMAGE_BYTES,
+    MAX_OWNER_IMAGES,
     RETIRED_IMAGE_RETENTION_SECONDS,
     WELCOME_MESSAGE_MAX_LENGTH,
     WidgetAppearance,
@@ -133,6 +136,8 @@ def test_appearance_normalizes_values() -> None:
         {"header_logo_url": "/uploads/agent_logos/agent_1_abcd1234.png"},
         {"header_logo_url": "/uploads/widget_appearance/../user_1/x.png"},
         {"launcher_icon_url": f"/uploads/widget_appearance/agent_1_{'a' * 32}.svg"},
+        # ``$`` would accept a trailing newline; the whole value must match.
+        {"launcher_icon_url": f"/uploads/widget_appearance/agent_1_{'a' * 32}.png\n"},
         {"unknown": "x"},
     ],
 )
@@ -248,7 +253,8 @@ def test_a_save_reclaims_only_expired_images_nothing_names(uploads_dir: Path) ->
     renamed = client.put(path, headers=owner, json={"launcher_icon_url": replaced})
     assert renamed.status_code == 200, renamed.text
     _expire(uploads_dir, kept, replaced)
-    assert client.put(path, headers=owner, json={"launcher_icon_url": replaced})
+    resaved = client.put(path, headers=owner, json={"launcher_icon_url": replaced})
+    assert resaved.status_code == 200, resaved.text
     assert _image_file(uploads_dir, replaced).exists()
     # ``kept`` was retired by the save before, then expired: reclaimed now.
     assert not _image_file(uploads_dir, kept).exists()
@@ -381,7 +387,10 @@ def test_public_appearance_refuses_unusable_keys() -> None:
     unknown = client.get("/api/widget/appearance", params={"widget_key": "nope"})
     assert unknown.status_code == 403
     assert "cache-control" not in unknown.headers
-    assert client.get("/api/widget/appearance").status_code == 422
+    # Refused like /embed-ticket: a missing key is a 403 too.
+    assert client.get("/api/widget/appearance").status_code == 403
+    blank = client.get("/api/widget/appearance", params={"widget_key": " "})
+    assert blank.status_code == 403
 
     _set_agent(agent_id, widget_enabled=False)
     disabled = client.get("/api/widget/appearance", params={"widget_key": key})
@@ -491,3 +500,60 @@ def test_appearance_save_runs_in_its_own_session(entity, monkeypatch) -> None:
     saved = client.put(path, headers=headers, json={"header_color": "#123456"})
     assert saved.status_code == 200, saved.text
     assert client.get(path, headers=headers).json()["header_color"] == "#123456"
+
+
+def test_public_appearance_refuses_signed_visitor_agents(monkeypatch) -> None:
+    owner = _register("bob")
+    agent_id, key = _published_agent_with_widget(owner)
+    monkeypatch.setattr(
+        widget_api,
+        "widget_requires_signed_visitor",
+        lambda db, requested_id: requested_id == agent_id,
+    )
+    refused = client.get("/api/widget/appearance", params={"widget_key": key})
+    assert refused.status_code == 403, refused.text
+
+
+def test_public_appearance_has_its_own_rate_limit_bucket(monkeypatch) -> None:
+    owner = _register("bob")
+    _agent_id, key = _published_agent_with_widget(owner)
+    monkeypatch.setenv("XAGENT_WIDGET_AUTH_IP_RATE_LIMIT", "2/minute")
+    reset_share_rate_limiter()
+    try:
+        for _ in range(2):
+            ok = client.get("/api/widget/appearance", params={"widget_key": key})
+            assert ok.status_code == 200, ok.text
+        limited = client.get("/api/widget/appearance", params={"widget_key": key})
+        assert limited.status_code == 429, limited.text
+        # Page views did not spend the widget auth budget.
+        auth = client.post(
+            "/api/widget/auth", json={"guest_id": "g", "widget_key": key}
+        )
+        assert auth.status_code == 200, auth.text
+    finally:
+        monkeypatch.delenv("XAGENT_WIDGET_AUTH_IP_RATE_LIMIT")
+        reset_share_rate_limiter()
+
+
+def test_uploads_are_capped_and_reclaimed_per_owner(uploads_dir: Path) -> None:
+    owner = _register("bob")
+    agent_id = _new_agent(owner)
+    path = f"/api/agents/{agent_id}/widget-appearance"
+    urls = [_upload(path, owner).json()["url"] for _ in range(MAX_OWNER_IMAGES)]
+    assert len(set(urls)) == MAX_OWNER_IMAGES
+
+    capped = _upload(path, owner)
+    assert capped.status_code == 429, capped.text
+    # Another owner is not affected.
+    other = _upload(
+        f"/api/agents/{_new_agent(owner, 'Other')}/widget-appearance", owner
+    )
+    assert other.status_code == 200, other.text
+
+    # An upload reclaims this owner's expired unsaved files first.
+    _expire(uploads_dir, urls[0], urls[1])
+    accepted = _upload(path, owner)
+    assert accepted.status_code == 200, accepted.text
+    assert not _image_file(uploads_dir, urls[0]).exists()
+    assert not _image_file(uploads_dir, urls[1]).exists()
+    assert _image_file(uploads_dir, urls[2]).exists()

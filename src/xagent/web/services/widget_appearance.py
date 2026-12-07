@@ -11,22 +11,23 @@ message. So every value is validated twice, once when an owner saves it
 read back (:func:`load_appearance`, which drops a stored value that no longer
 validates instead of failing the visitor's request).
 
-Images are uploaded first (:func:`save_appearance_image`) and then named in the
+Images are uploaded first (``upload_*_appearance_image``) and then named in the
 appearance by the URL the upload returned. An appearance may only name an image
 uploaded for the same agent or workforce, and only one that exists.
 
-Image files are reclaimed only by a save, inside its write transaction, while
-the save holds the owner's write fence (the owner row's lock, and SQLite's
-single write lock): a file of this owner is deleted only when neither the
-stored appearance nor the new one names it, and it has not been touched for
+Image files are reclaimed by a save and by an upload, inside its write
+transaction, while it holds the owner's write fence (the owner row's lock, and
+SQLite's single write lock): a file of this owner is deleted only when neither
+the stored appearance nor the new one names it, and it has not been touched for
 :data:`RETIRED_IMAGE_RETENTION_SECONDS`. A save touches each image it stops
 naming, so a replaced image keeps being served while public caches may still
 hold an appearance that names it, and a fresh upload is never taken from an
-owner who has not saved it yet. Because a save checks the images it names
-under the same fence, it either sees a file that will survive the reclaim or
-is refused because the file is gone. A deleted agent or workforce has all its
-image files deleted once the delete is committed
-(:func:`delete_owner_images`).
+owner who has not saved it yet. Because a save checks the images it names under
+the same fence, it either sees a file that will survive the reclaim or is
+refused because the file is gone. An owner holds at most
+:data:`MAX_OWNER_IMAGES` files at once, counting retired and unsaved ones until
+they are reclaimed. A deleted agent or workforce has all its image files
+deleted once the delete is committed (:func:`delete_owner_images`).
 """
 
 from __future__ import annotations
@@ -71,13 +72,16 @@ IMAGE_DIR = "widget_appearance"
 # appearance response's cache lifetime, and long enough for an owner to save an
 # appearance after uploading its images.
 RETIRED_IMAGE_RETENTION_SECONDS = 60 * 60
+# Image files one agent or workforce may hold at once (named, retired and not
+# yet saved ones), so repeated uploads cannot grow the disk without bound.
+MAX_OWNER_IMAGES = 20
 
-_HEX_COLOR = re.compile(r"^#[0-9a-f]{6}$")
+_HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
 # The only image URLs an appearance may name: uploads made through
-# :func:`save_appearance_image`. The fixed shape also keeps the path inside the
+# :func:`_store_image`. The fixed shape also keeps the path inside the
 # image directory when it is resolved for deletion.
 _IMAGE_URL = re.compile(
-    rf"^/uploads/{IMAGE_DIR}/(agent|workforce)_(\d+)_[0-9a-f]{{32}}\.(png|jpg|webp)$"
+    rf"/uploads/{IMAGE_DIR}/(agent|workforce)_(\d+)_[0-9a-f]{{32}}\.(png|jpg|webp)"
 )
 _IMAGE_TYPES: tuple[tuple[str, bytes, int], ...] = (
     # (extension, magic bytes, offset of the magic bytes)
@@ -122,7 +126,7 @@ class WidgetAppearance(BaseModel):
         value = value.strip().lower()
         if not value:
             return None
-        if not _HEX_COLOR.match(value):
+        if not _HEX_COLOR.fullmatch(value):
             raise ValueError("must be a #rrggbb color")
         return value
 
@@ -131,7 +135,7 @@ class WidgetAppearance(BaseModel):
     def _image_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
-        if not _IMAGE_URL.match(value):
+        if not _IMAGE_URL.fullmatch(value):
             raise ValueError("must be an image uploaded for this widget")
         return value
 
@@ -203,13 +207,13 @@ async def read_image_upload(file: UploadFile) -> bytes:
 
 
 def _image_path(url: str) -> Path | None:
-    if not _IMAGE_URL.match(url):
+    if not _IMAGE_URL.fullmatch(url):
         return None
     return get_uploads_dir() / IMAGE_DIR / url.rsplit("/", 1)[1]
 
 
 def _owns_image(owner_type: OwnerType, owner_id: int, url: str) -> bool:
-    match = _IMAGE_URL.match(url)
+    match = _IMAGE_URL.fullmatch(url)
     return (
         match is not None
         and match.group(1) == owner_type
@@ -217,8 +221,8 @@ def _owns_image(owner_type: OwnerType, owner_id: int, url: str) -> bool:
     )
 
 
-def save_appearance_image(owner_type: OwnerType, owner_id: int, data: bytes) -> str:
-    """Store an uploaded PNG, JPEG or WebP image and return its URL.
+def _image_extension(data: bytes) -> str:
+    """The extension of an uploaded PNG, JPEG or WebP image, or a 4xx.
 
     The type is read from the file's own bytes, not from the name or the
     declared content type. SVG is not accepted: an SVG served from this origin
@@ -233,11 +237,7 @@ def save_appearance_image(owner_type: OwnerType, owner_id: int, data: bytes) -> 
         raise HTTPException(
             status_code=400, detail="The image must be a PNG, JPEG or WebP file"
         )
-    directory = get_uploads_dir() / IMAGE_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    filename = f"{owner_type}_{int(owner_id)}_{uuid.uuid4().hex}.{extension}"
-    (directory / filename).write_bytes(data)
-    return f"/uploads/{IMAGE_DIR}/{filename}"
+    return extension
 
 
 def _check_images(
@@ -303,6 +303,32 @@ def _reclaim_images(
             continue
         if expired:
             _unlink(path)
+
+
+def _store_image(
+    owner_type: OwnerType, owner_id: int, stored: WidgetAppearance, data: bytes
+) -> str:
+    """Write an upload for this owner and return its URL.
+
+    Must run inside a write transaction holding the owner's write fence, like
+    a save: it first reclaims this owner's expired unnamed files, then refuses
+    the upload while the owner already holds :data:`MAX_OWNER_IMAGES` files.
+    """
+    extension = _image_extension(data)
+    _reclaim_images(owner_type, owner_id, stored, stored)
+    if len(_owner_image_files(owner_type, owner_id)) >= MAX_OWNER_IMAGES:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Too many images were uploaded for this widget recently; "
+                "save the appearance or try again later"
+            ),
+        )
+    directory = get_uploads_dir() / IMAGE_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = f"{owner_type}_{int(owner_id)}_{uuid.uuid4().hex}.{extension}"
+    (directory / filename).write_bytes(data)
+    return f"/uploads/{IMAGE_DIR}/{filename}"
 
 
 def delete_owner_images(owner_type: OwnerType, owner_id: int) -> None:
@@ -381,16 +407,38 @@ async def put_agent_appearance(
     )
 
 
-def upload_agent_appearance_image(
+def _upload_agent_image(caller: OwnerCaller, agent_id: int, data: bytes) -> str:
+    with _write_session() as db:
+        agent = _owned_agent(db, caller.user_id, agent_id, for_update=True)
+        url = _store_image(
+            "agent", agent_id, load_appearance(agent.widget_appearance), data
+        )
+        db.commit()
+    return url
+
+
+async def upload_agent_appearance_image(
     db: Session, user: User, agent_id: int, data: bytes
 ) -> WidgetAppearanceImageResponse:
-    _owned_agent(db, int(cast(Any, user.id)), agent_id)
-    return WidgetAppearanceImageResponse(
-        url=save_appearance_image("agent", agent_id, data)
+    """Store an upload under the owner's write fence, in a worker-owned session
+    (see :func:`put_agent_appearance`)."""
+    caller = OwnerCaller.of(user)
+    release_request_connection(db)
+    url = await run_db_io_cancellation_safe(
+        lambda: _upload_agent_image(caller, agent_id, data)
     )
+    return WidgetAppearanceImageResponse(url=url)
 
 
 # ===== Workforces =====
+
+
+def _caller_user(db: Session, caller: OwnerCaller) -> User:
+    user = db.get(User, caller.user_id)
+    if user is None:
+        # Deleted since the login check read it.
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
 
 
 def _editable_workforce(db: Session, user: User, workforce_id: int) -> Workforce:
@@ -440,11 +488,7 @@ def _write_workforce_appearance(
     caller: OwnerCaller, workforce_id: int, appearance: WidgetAppearance
 ) -> WidgetAppearance:
     with _write_session() as db:
-        user = db.get(User, caller.user_id)
-        if user is None:
-            # Deleted since the login check read it.
-            raise HTTPException(status_code=404, detail="User not found")
-        _editable_workforce(db, user, workforce_id)
+        _editable_workforce(db, _caller_user(db, caller), workforce_id)
         deployment = _workforce_deployment(db, workforce_id, for_update=True)
         _check_images("workforce", workforce_id, appearance)
         stored = load_appearance(deployment.widget_appearance)
@@ -466,11 +510,28 @@ async def put_workforce_appearance(
     )
 
 
-def upload_workforce_appearance_image(
+def _upload_workforce_image(caller: OwnerCaller, workforce_id: int, data: bytes) -> str:
+    with _write_session() as db:
+        _editable_workforce(db, _caller_user(db, caller), workforce_id)
+        deployment = _workforce_deployment(db, workforce_id, for_update=True)
+        url = _store_image(
+            "workforce",
+            workforce_id,
+            load_appearance(deployment.widget_appearance),
+            data,
+        )
+        db.commit()
+    return url
+
+
+async def upload_workforce_appearance_image(
     db: Session, user: User, workforce_id: int, data: bytes
 ) -> WidgetAppearanceImageResponse:
-    _editable_workforce(db, user, workforce_id)
-    _workforce_deployment(db, workforce_id)
-    return WidgetAppearanceImageResponse(
-        url=save_appearance_image("workforce", workforce_id, data)
+    """Store an upload under the owner's write fence, in a worker-owned session
+    (see :func:`put_agent_appearance`)."""
+    caller = OwnerCaller.of(user)
+    release_request_connection(db)
+    url = await run_db_io_cancellation_safe(
+        lambda: _upload_workforce_image(caller, workforce_id, data)
     )
+    return WidgetAppearanceImageResponse(url=url)

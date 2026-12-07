@@ -111,6 +111,7 @@ _WIDGET_WS_TURN_IP_NAMESPACE = "widget-ws-turn-ip"
 _WIDGET_WS_CONNECT_IP_NAMESPACE = "widget-ws-connect-ip"
 _WIDGET_AUTH_ENTITY_NAMESPACE = "widget-auth"
 _WIDGET_AUTH_IP_NAMESPACE = "widget-auth-ip"
+_WIDGET_APPEARANCE_IP_NAMESPACE = "widget-appearance-ip"
 _WIDGET_TASK_CREATE_ENTITY_NAMESPACE = "widget-task-create"
 _WIDGET_TASK_CREATE_IP_NAMESPACE = "widget-task-create-ip"
 _RUN_SHARE_NAMESPACE = "share-run"
@@ -489,6 +490,22 @@ class ShareRateLimiter:
             self._widget_auth_entity_limit,
             _WIDGET_AUTH_ENTITY_NAMESPACE,
             entity_key,
+        )
+
+    @_fail_open
+    def allow_widget_appearance(self, remote_ip: str | None) -> bool:
+        """Count one public widget appearance read for an IP; False when
+        exceeded.
+
+        widget.js reads the appearance on every page load, so it has a bucket
+        of its own and only a per-IP one: charging the per-widget auth bucket
+        would let page views on a busy embed refuse the visitors who open the
+        chat. Uses the per-IP widget auth rate.
+        """
+        return self._limiter.hit(
+            self._widget_auth_ip_limit,
+            _WIDGET_APPEARANCE_IP_NAMESPACE,
+            remote_ip or "unknown",
         )
 
     @_fail_open

@@ -153,6 +153,10 @@ REASON_NOT_CONFIGURED = "document recognition is not configured"
 # Unlike every reason above, this one says nothing about the service: sending
 # the same document again would fail the same way.
 REASON_LOCAL_PROCESSING = "the recognition result could not be processed"
+# The document itself could not be read here, before anything was sent. That is
+# a failure on this side and not an answer from the service, and the same bytes
+# fail to read on every attempt.
+REASON_SOURCE_UNREADABLE = "the uploaded file could not be read"
 
 # The gateway's own code for "too many pages for one request". The 400 that
 # carries it deserves a reason of its own rather than the generic rejection.
@@ -809,10 +813,16 @@ def parse_document_remote(
             reason=REASON_UNUSABLE,
         ) from exc
     except OSError as exc:
-        # The source file itself: the crops are written by
-        # _normalize_elements_inner, which reports its own failures.
+        # Reading the source file: when it is opened, or while the multipart
+        # body streams it to the service. Nothing else here raises an OSError --
+        # the crops are written by _normalize_elements_inner, which reports its
+        # own failures, and the socket and TLS layers under httpx turn their
+        # OSErrors (ssl.SSLError included) into httpx.HTTPError. The same bytes
+        # fail to read on every attempt, so this one is not retried.
         raise DeepDocRemoteError(
-            f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
+            f"Remote DeepDoc could not read the source file: {exc}",
+            reason=REASON_SOURCE_UNREADABLE,
+            retryable=False,
         ) from exc
     except Exception as exc:
         # save_image is caller-supplied, so it may fail in ways this module

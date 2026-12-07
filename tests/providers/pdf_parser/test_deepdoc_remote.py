@@ -38,6 +38,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     PARSE_ENDPOINT,
     REASON_BUSY,
     REASON_LOCAL_PROCESSING,
+    REASON_SOURCE_UNREADABLE,
     REASON_TIMEOUT,
     REASON_TOO_MANY_PAGES,
     REASON_UNREACHABLE,
@@ -1098,14 +1099,22 @@ class TestParseDocumentRemoteFailures:
     def test_missing_source_file_raises_deepdoc_remote_error(
         self, tmp_path: Path
     ) -> None:
-        """An unreadable local file must fall back rather than raise OSError."""
-        with pytest.raises(DeepDocRemoteError):
+        """An unreadable local file must fall back rather than raise OSError.
+
+        Reading it again cannot succeed, so the failure is reported as one this
+        side could not get past rather than as a service answer worth retrying.
+        """
+        with pytest.raises(DeepDocRemoteError) as excinfo:
             parse_document_remote(
                 str(tmp_path / "does-not-exist.pdf"),
                 ext=".pdf",
                 save_image=RecordingSaveImage(),
                 _transport=json_transport(sample_payload()),
             )
+
+        assert excinfo.value.reason == REASON_SOURCE_UNREADABLE
+        assert excinfo.value.retryable is False
+        assert isinstance(excinfo.value.__cause__, FileNotFoundError)
 
     def test_unconfigured_url_raises_deepdoc_remote_error(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

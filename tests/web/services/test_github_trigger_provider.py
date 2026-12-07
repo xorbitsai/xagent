@@ -1394,3 +1394,29 @@ def test_stored_owner_key_can_be_resent_without_a_trusted_caller(
     )
     assert trigger.config["event_types"] == ["push"]
     assert trigger.config["resource_owner_key"] == OWNER_KEY
+
+
+def test_padded_owner_key_survives_an_untrusted_config_update(
+    db_session, owner, github
+):
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    padded = f"  {OWNER_KEY} "
+    trigger = _create_with_key(db_session, user, agent, member, padded, trusted=padded)
+    update_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_id=trigger.id,
+        updates={
+            "config": {
+                "repository": "Acme/Widgets",
+                "oauth_account_id": member.id,
+                "resource_owner_key": OWNER_KEY,
+                "event_types": ["push"],
+            }
+        },
+    )
+    assert trigger.config["event_types"] == ["push"]

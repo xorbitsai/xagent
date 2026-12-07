@@ -71,7 +71,11 @@ from .trigger_providers.schemas import (
     normalize_weekdays,
     parse_trigger_config,
 )
-from .user_oauth import get_scoped_user_oauth_account, is_ordinary_gmail
+from .user_oauth import (
+    get_scoped_user_oauth_account,
+    is_ordinary_gmail,
+    normalize_user_oauth_resource_owner_key,
+)
 from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
@@ -777,9 +781,20 @@ def _authorize_github_owner_key(
     same key as ``trusted_key``, or when it equals the key already stored on
     this trigger (a previously authorized binding being resent unchanged).
     """
-    if requested_key is None or requested_key == trusted_key:
+    if requested_key is None:
         return
-    stored = (existing_config or {}).get("resource_owner_key")
+    try:
+        trusted = normalize_user_oauth_resource_owner_key(trusted_key)
+    except ValueError:
+        trusted = None  # malformed trusted key vouches for nothing
+    if requested_key == trusted:
+        return
+    try:
+        stored = normalize_user_oauth_resource_owner_key(
+            (existing_config or {}).get("resource_owner_key")
+        )
+    except ValueError:
+        stored = None  # malformed stored value: fail closed
     if stored is not None and requested_key == stored:
         return
     raise TriggerServiceError("GitHub account not found")

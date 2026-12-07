@@ -2,10 +2,12 @@
 
 Two guarantees are covered here, both of which the host wiring depends on:
 
-* With an empty approval registry, a tool the loader wrapped is
-  observationally identical to the tool it wrapped -- name, description,
-  tags, metadata (including identity), schemas, sandbox flag and dispatch.
-  Nothing in production changes until a host registers a gate.
+* With an empty approval registry and no configured account identity, a tool
+  the loader wrapped is observationally identical to the tool it wrapped --
+  name, description, tags, metadata, schemas, sandbox flag and dispatch.
+  Nothing in production changes until a host registers a gate. The wrapper
+  adds one thing to metadata, the host-built account identity, and only when
+  the caller configured one for that source.
 * Every loader seam that materializes MCP tools carries the persisted
   connector identity the gate requires. A gated call whose wrapper has no
   ``ConnectorRef`` fails closed before dispatch, so a seam that drops it
@@ -419,24 +421,43 @@ async def test_gate_wrapper_forwards_a_configured_account_identity() -> None:
     assert (await _load_one_wrapped(_McpTarget())).metadata.account_identity is None
 
 
-def test_adapter_metadata_carries_the_account_identity() -> None:
-    """The identity is a first-class adapter/metadata field, not a later setattr."""
+@pytest.mark.asyncio
+async def test_sandbox_path_identity_reaches_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandbox loader's tools are gated with the host-built identity."""
 
-    from xagent.core.tools.adapters.vibe.mcp_adapter import _build_mcp_tool_adapter
+    from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 
     line = 'HubSpot — connected portal: "Acme" (ID 42)'
-    mcp_tool = SimpleNamespace(
-        name="search_contacts", description="", inputSchema={"type": "object"}
+    target = _McpTarget()
+
+    async def fake_load_sandboxed(
+        connection: Mapping[str, Any], sandbox: Any, tool_builder: Any
+    ) -> Any:
+        return SimpleNamespace(
+            tools=(target,), adapter_error_types=(), wrap_error_types=()
+        )
+
+    monkeypatch.setattr(
+        mcp_adapter_module, "load_sandboxed_mcp_tools", fake_load_sandboxed
+    )
+    monkeypatch.setattr(
+        mcp_adapter_module, "should_sandbox_mcp_connection", lambda _c: True
+    )
+    monkeypatch.setattr(
+        mcp_adapter_module, "ensure_sandbox_mcp_dependencies", AsyncMock()
     )
 
-    adapter = _build_mcp_tool_adapter(
-        "hubspot",
-        {"transport": "sse", "url": "https://example.invalid"},
-        mcp_tool,
-        account_identity=line,
+    result = await load_mcp_tools_as_agent_tools(
+        {"linkedin": {"transport": "stdio", "command": "x"}},
+        sandbox=object(),
+        account_identities={"linkedin": line},
     )
 
-    assert adapter.metadata.account_identity == line
+    assert len(result.tools) == 1
+    assert result.tools[0].target is target
+    assert result.tools[0].metadata.account_identity == line
 
 
 @pytest.mark.asyncio

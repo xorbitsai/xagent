@@ -1152,7 +1152,7 @@ async def test_connected_account_identity_is_shown_beside_its_source(
     await pattern.run(context=_ctx("Search my contacts."), tools=tools, llm=llm)
 
     prompt = _prompt_text(llm.calls[0])
-    assert line in prompt
+    assert f"hubspot: {line}" in prompt
     assert '"hubspot": ["hubspot_search_contacts"]' in prompt
 
 

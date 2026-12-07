@@ -486,6 +486,64 @@ def test_deleting_a_workforce_deletes_its_widget_images(uploads_dir: Path) -> No
     assert not _image_file(uploads_dir, url).exists()
 
 
+@pytest.mark.parametrize("deletion", ["agent", "workforce", "draft"])
+def test_owner_deletion_spares_a_new_owner_that_reuses_the_id(
+    deletion, uploads_dir: Path, monkeypatch
+) -> None:
+    """The images to delete are listed before the delete commits. A new owner
+    that reuses the id (SQLite reuses the highest rowid) and saves an image
+    between that commit and the cleanup keeps it."""
+    import xagent.web.api.agents as agents_api
+    import xagent.web.services.workforce_lifecycle as lifecycle
+
+    if deletion == "agent":
+        headers = _register("bob")
+        owner_id = _new_agent(headers)
+        prefix, module = "agent", agents_api
+        delete = lambda: client.delete(f"/api/agents/{owner_id}", headers=headers)  # noqa: E731
+        expected = 200
+    else:
+        headers = _admin_headers()
+        prefix, module = "workforce", lifecycle
+        if deletion == "workforce":
+            owner_id = _new_workforce("Reused workforce")
+            delete = lambda: client.delete(  # noqa: E731
+                f"/api/workforces/{owner_id}?permanent=true", headers=headers
+            )
+            expected = 200
+        else:
+            owner_id = _create_workforce("Reused draft", publish=False)
+            disabled = client.put(
+                f"/api/workforces/{owner_id}/widget",
+                headers=headers,
+                json={"widget_enabled": False, "allowed_domains": []},
+            )
+            assert disabled.status_code == 200, disabled.text
+            delete = lambda: client.post(  # noqa: E731
+                f"/api/workforces/{owner_id}/discard", headers=headers
+            )
+            expected = 204
+    path = f"/api/{prefix}s/{owner_id}/widget-appearance"
+    old = _upload(path, headers).json()["url"]
+
+    replacement = (
+        uploads_dir / "widget_appearance" / f"{prefix}_{owner_id}_{'f' * 32}.png"
+    )
+    original = module.delete_image_files
+
+    def cleanup_after_reuse(paths):
+        # The delete is committed: a new owner with the same id saves an image.
+        replacement.write_bytes(PNG)
+        original(paths)
+
+    monkeypatch.setattr(module, "delete_image_files", cleanup_after_reuse)
+
+    deleted = delete()
+    assert deleted.status_code == expected, deleted.text
+    assert not _image_file(uploads_dir, old).exists()
+    assert replacement.exists()
+
+
 @pytest.mark.parametrize("entity", ["agent", "workforce"])
 def test_appearance_save_runs_in_its_own_session(entity, monkeypatch) -> None:
     """The save returns the request's connection before writing in a session

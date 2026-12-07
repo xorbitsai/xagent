@@ -88,7 +88,7 @@ from ..services.message_metadata import displayed_message_clause
 from ..services.widget_appearance import (
     WidgetAppearance,
     WidgetAppearanceImageResponse,
-    delete_owner_images,
+    delete_image_files,
     get_agent_appearance,
     put_agent_appearance,
     read_image_upload,
@@ -1410,7 +1410,7 @@ def delete_agent(
                     agent_id,
                     exc_info=True,
                 )
-        delete_owner_images("agent", agent_id)
+        delete_image_files(result.appearance_images)
         logger.info(f"Deleted agent {agent_id} for user {current_user.id}")
         return {"message": "Agent deleted successfully"}
 

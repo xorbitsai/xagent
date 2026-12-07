@@ -27,7 +27,7 @@ the same fence, it either sees a file that will survive the reclaim or is
 refused because the file is gone. An owner holds at most
 :data:`MAX_OWNER_IMAGES` files at once, counting retired and unsaved ones until
 they are reclaimed. A deleted agent or workforce has all its image files
-deleted once the delete is committed (:func:`delete_owner_images`).
+deleted once the delete is committed (:func:`snapshot_owner_images`).
 """
 
 from __future__ import annotations
@@ -331,11 +331,19 @@ def _store_image(
     return f"/uploads/{IMAGE_DIR}/{filename}"
 
 
-def delete_owner_images(owner_type: OwnerType, owner_id: int) -> None:
-    """Delete every image file of a deleted agent or workforce; call after the
-    delete is committed. Failures are only logged."""
+def snapshot_owner_images(owner_type: OwnerType, owner_id: int) -> tuple[Path, ...]:
+    """The image files of an agent or workforce being deleted, to remove with
+    :func:`delete_image_files` once the delete is committed.
+
+    Call inside the deleting transaction, after the owner's row delete is
+    flushed: that write holds the owner's write fence, so every upload for this
+    owner has either committed its file already or will find the row gone. An
+    owner created after the commit can reuse the id (SQLite reuses the highest
+    rowid), so the files are listed now rather than after the commit, when a
+    rescan would also match the new owner's images. Failures are only logged.
+    """
     try:
-        paths = _owner_image_files(owner_type, owner_id)
+        return tuple(_owner_image_files(owner_type, owner_id))
     except Exception:
         logger.warning(
             "Could not list widget appearance images of %s %s",
@@ -343,7 +351,12 @@ def delete_owner_images(owner_type: OwnerType, owner_id: int) -> None:
             owner_id,
             exc_info=True,
         )
-        return
+        return ()
+
+
+def delete_image_files(paths: tuple[Path, ...]) -> None:
+    """Remove the files :func:`snapshot_owner_images` listed; call after the
+    delete is committed. Failures are only logged."""
     for path in paths:
         _unlink(path)
 

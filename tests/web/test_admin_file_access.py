@@ -883,18 +883,16 @@ class TestAdminFileAccess:
         )
 
         assert response.status_code == 404
+        assert response.json() == {"detail": "File not found"}
 
     def test_stream_ticket_cannot_bypass_ownership_check_for_legacy_file_id(
         self, test_db, temp_uploads_dir, monkeypatch
     ):
         # test_stream_ticket_cannot_bypass_file_ownership_check above only
-        # exercises the DB-record branch of preview_file's access check
-        # (_check_file_access via file_record); this covers the other
-        # branch -- a legacy file_id with no UploadedFile record at all,
-        # where ownership is instead enforced by comparing owner_user_id
-        # (derived from the filesystem path, via a Task-id lookup for a
-        # cross-user request -- see infer_user_id_from_legacy_path) against
-        # the requester.
+        # exercises the DB-record branch; this covers a legacy file_id with
+        # no UploadedFile record at all. _resolve_file_path refuses a path
+        # that leaves the caller's own uploads root, so the foreign file is
+        # reported exactly like a missing one.
         import xagent.web.api.legacy_file as legacy_file_module
 
         monkeypatch.setattr(
@@ -941,6 +939,7 @@ class TestAdminFileAccess:
         )
 
         assert response.status_code == 404
+        assert response.json() == {"detail": "File not found"}
 
     def test_stream_ticket_mint_and_redeem_for_slash_bearing_legacy_file_id(
         self, test_db, temp_uploads_dir, monkeypatch
@@ -2171,7 +2170,60 @@ def test_admin_still_reads_another_users_registered_file(
     assert response.content == b"owner bytes"
 
 
+def test_admin_delete_removes_another_users_registered_file(test_db, temp_uploads_dir):
+    admin, _owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    response = client.delete(
+        f"/api/files/{file.file_id}", headers=create_auth_headers(admin)
+    )
+    assert response.status_code == 200, response.text
+    assert not Path(str(file.storage_path)).exists()
+
+
+def test_admin_preview_pdf_reads_another_users_pptx(
+    test_db, temp_uploads_dir, monkeypatch, tmp_path
+):
+    admin, owner, _other, client, session, file = _setup(test_db, temp_uploads_dir)
+    deck = create_uploaded_file(
+        session,
+        temp_uploads_dir,
+        int(cast(Any, owner.id)),
+        int(cast(Any, file.task_id)),
+        "deck.pptx",
+        "PK",
+    )
+    pdf = tmp_path / "deck.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+
+    async def fake_convert(*_args, **_kwargs):
+        return pdf
+
+    monkeypatch.setattr(files_module, "_convert_pptx_to_pdf", fake_convert)
+    response = client.get(
+        f"/api/files/preview-pdf/{deck.file_id}", headers=create_auth_headers(admin)
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/pdf"
+
+
+def test_admin_stream_ticket_redeems_another_users_file(test_db, temp_uploads_dir):
+    admin, _owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    ticket = _stream_ticket(client, admin, str(file.file_id))
+    response = client.get(
+        f"/api/files/preview/{file.file_id}", params={"ticket": ticket}
+    )
+    assert response.status_code == 200, response.text
+    assert response.content == b"owner bytes"
+
+
 LEGACY_ROUTES = ["download", "preview", "preview-pdf", "delete", "stream-ticket"]
+
+
+@pytest.fixture
+def legacy_uploads(temp_uploads_dir, monkeypatch):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    return temp_uploads_dir
 
 
 def _legacy_request(client: TestClient, route: str, headers: dict, path: str):
@@ -2187,16 +2239,12 @@ def _legacy_request(client: TestClient, route: str, headers: dict, path: str):
 
 @pytest.mark.parametrize("route", LEGACY_ROUTES)
 def test_foreign_legacy_path_matches_missing_legacy_path(
-    test_db, temp_uploads_dir, monkeypatch, route
+    test_db, legacy_uploads, route
 ):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
-    # The caller's own uploads root must exist -- resolve_legacy_file_path
-    # scans it for a same-named file, which is what lets a ".." path reach
-    # another user's tree while owner_user_id stays the caller's own.
-    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    uploads = legacy_uploads
+    _admin, _owner, other, client, _session, file = _setup(test_db, uploads)
+    # The caller's own uploads root must exist for the path to resolve at all.
+    (uploads / f"user_{other.id}").mkdir()
     base = f"web_task_{file.task_id}/output"
     headers = create_auth_headers(other)
     for name in ("note.txt", "missing.txt"):
@@ -2207,50 +2255,64 @@ def test_foreign_legacy_path_matches_missing_legacy_path(
 
 @pytest.mark.parametrize("route", LEGACY_ROUTES)
 def test_foreign_legacy_traversal_matches_missing_legacy_path(
-    test_db, temp_uploads_dir, monkeypatch, route
+    test_db, legacy_uploads, route
 ):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
-    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    uploads = legacy_uploads
+    _admin, _owner, other, client, _session, file = _setup(test_db, uploads)
+    own_root = uploads / f"user_{other.id}"
+    own_root.mkdir()
+    # Same basename as the foreign request: a basename fallback would hand
+    # this file back for a ".." path whose target does not exist.
+    (own_root / "note.txt").write_text("caller bytes")
     base = f"../user_{file.user_id}/web_task_{file.task_id}/output"
+    paths = (
+        f"{base}/note.txt",  # foreign target exists
+        f"{base}/missing/note.txt",  # foreign target missing, same basename
+    )
     headers = create_auth_headers(other)
-    for name in ("note.txt", "missing.txt"):
-        response = _legacy_request(client, route, headers, f"{base}/{name}")
+    for path in paths:
+        response = _legacy_request(client, route, headers, path)
         assert response.status_code == 404
         assert response.json() == {"detail": "File not found"}
     assert Path(str(file.storage_path)).exists()
+    assert (own_root / "note.txt").read_text() == "caller bytes"
 
 
 @pytest.mark.parametrize("route", LEGACY_ROUTES)
 def test_absolute_legacy_path_matches_missing_absolute_path(
-    test_db, temp_uploads_dir, monkeypatch, tmp_path, route
+    test_db, legacy_uploads, tmp_path, route
 ):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    _admin, _owner, other, client, _session, _file = _setup(test_db, temp_uploads_dir)
-    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    uploads = legacy_uploads
+    _admin, _owner, other, client, _session, _file = _setup(test_db, uploads)
+    own_root = uploads / f"user_{other.id}"
+    own_root.mkdir()
+    (own_root / "outside.txt").write_text("caller bytes")
     outside = tmp_path / "outside.txt"
     outside.write_text("outside uploads")
     headers = create_auth_headers(other)
-    for path in (str(outside), str(tmp_path / "missing-outside.txt")):
+    paths = (
+        str(outside),  # foreign target exists
+        str(tmp_path / "missing" / "outside.txt"),  # missing, same basename
+    )
+    for path in paths:
         response = _legacy_request(client, route, headers, path)
         assert response.status_code == 404
         assert response.json() == {"detail": "File not found"}
     assert outside.exists()
+    assert (own_root / "outside.txt").read_text() == "caller bytes"
 
 
 @pytest.mark.parametrize("route", ["download", "delete"])
+@pytest.mark.parametrize("path_kind", ["relative", "absolute"])
 def test_non_admin_still_reaches_own_legacy_path(
-    test_db, temp_uploads_dir, monkeypatch, route
+    test_db, legacy_uploads, route, path_kind
 ):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    _admin, owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
-    path = f"web_task_{file.task_id}/output/note.txt"
+    uploads = legacy_uploads
+    _admin, owner, _other, client, _session, file = _setup(test_db, uploads)
+    if path_kind == "relative":
+        path = f"web_task_{file.task_id}/output/note.txt"
+    else:
+        path = str(file.storage_path)
     response = _legacy_request(client, route, create_auth_headers(owner), path)
     assert response.status_code == 200, response.text
     if route == "download":
@@ -2260,30 +2322,24 @@ def test_non_admin_still_reaches_own_legacy_path(
 
 
 @pytest.mark.parametrize("route", ["download", "delete"])
-def test_non_admin_still_reaches_own_absolute_path(
-    test_db, temp_uploads_dir, monkeypatch, route
-):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    _admin, owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
-    response = _legacy_request(
-        client, route, create_auth_headers(owner), str(file.storage_path)
-    )
+def test_non_admin_reaches_unregistered_own_legacy_file(test_db, legacy_uploads, route):
+    uploads = legacy_uploads
+    _admin, owner, _other, client, _session, file = _setup(test_db, uploads)
+    relative = f"web_task_{file.task_id}/output/unregistered.txt"
+    own = uploads / f"user_{owner.id}" / relative
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("unregistered bytes")
+    response = _legacy_request(client, route, create_auth_headers(owner), relative)
     assert response.status_code == 200, response.text
     if route == "download":
-        assert response.content == b"owner bytes"
+        assert response.content == b"unregistered bytes"
     else:
-        assert not Path(str(file.storage_path)).exists()
+        assert not own.exists()
 
 
-def test_admin_still_reads_another_users_legacy_path(
-    test_db, temp_uploads_dir, monkeypatch
-):
-    import xagent.web.api.legacy_file as legacy_file_module
-
-    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
-    admin, _owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+def test_admin_still_reads_another_users_legacy_path(test_db, legacy_uploads):
+    uploads = legacy_uploads
+    admin, _owner, _other, client, _session, file = _setup(test_db, uploads)
     path = quote(f"web_task_{file.task_id}/output/note.txt", safe="")
     response = client.get(
         f"/api/files/download/{path}", headers=create_auth_headers(admin)

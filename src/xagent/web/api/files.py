@@ -1312,7 +1312,7 @@ def _get_file_record(db: Session, file_id: str) -> UploadedFile:
 
 
 def _resolve_file_path(
-    db: Session, file_id_or_path: str, user_id: int
+    db: Session, file_id_or_path: str, user_id: int, is_admin: bool
 ) -> Tuple[Optional[UploadedFile], Path, int]:
     """
     Resolve file_id or legacy path to file record and actual path.
@@ -1326,12 +1326,15 @@ def _resolve_file_path(
         db: Database session
         file_id_or_path: Either a UUID file_id or a legacy file path
         user_id: Current user's ID for permission checks
+        is_admin: Whether the caller may reach other users' files
 
     Returns:
         Tuple of (file_record or None, file_path, owner_user_id)
 
     Raises:
-        HTTPException: If file is not found
+        HTTPException: If file is not found, or a non-admin's legacy path
+            resolves outside their own uploads root (reported as 404 so that
+            foreign files are indistinguishable from missing ones).
     """
     # If it's a valid UUID, try to find by file_id (new system)
     if is_valid_uuid(file_id_or_path):
@@ -1342,7 +1345,7 @@ def _resolve_file_path(
         )
         if file_record:
             owner_user_id = _file_user_id_value(file_record)
-            if owner_user_id != user_id and not _is_admin_user_by_id(db, user_id):
+            if owner_user_id != user_id and not is_admin:
                 raise HTTPException(status_code=404, detail="File not found")
             return (
                 file_record,
@@ -1354,10 +1357,11 @@ def _resolve_file_path(
     # First try to find in current user's directory
     file_path = resolve_legacy_file_path(file_id_or_path, user_id)
     owner_user_id = user_id
-    is_admin = _is_admin_user_by_id(db, user_id)
 
-    # If not found and user is admin, try to infer owner from path and search all users
-    if file_path is None:
+    # Only admins may resolve another user's legacy path; for anyone else the
+    # inferred owner would always be rejected below, so skip the lookup (and
+    # its cross-user filesystem scan) entirely.
+    if file_path is None and is_admin:
         # Try to infer the correct user_id from the path
         inferred_user_id = infer_user_id_from_legacy_path(db, file_id_or_path)
         if inferred_user_id is not None:
@@ -1365,8 +1369,8 @@ def _resolve_file_path(
             if file_path is not None:
                 owner_user_id = inferred_user_id
 
-        # If still not found and user is admin, try searching in all user directories
-        if file_path is None and is_admin:
+        # If still not found, try searching in all user directories
+        if file_path is None:
             result = resolve_legacy_file_path_cross_user(file_id_or_path)
             if result is not None:
                 file_path, owner_user_id = result
@@ -1374,13 +1378,12 @@ def _resolve_file_path(
     if file_path is None:
         raise HTTPException(status_code=404, detail="File not found")
 
-    # A foreign file must look missing: ".." and absolute paths resolve outside
-    # the caller's own uploads root while owner_user_id stays the caller's.
-    if not is_admin:
-        if not _is_under_uploads(file_path, user_id):
-            raise HTTPException(status_code=404, detail="File not found")
-        if owner_user_id != user_id:
-            raise HTTPException(status_code=404, detail="File not found")
+    # A foreign file must look missing: a legacy path that leaves the caller's
+    # own uploads root is refused exactly like a nonexistent one.
+    if not is_admin and (
+        not _is_under_uploads(file_path, user_id) or owner_user_id != user_id
+    ):
+        raise HTTPException(status_code=404, detail="File not found")
 
     # Try to find a matching database record (might exist for backfilled files)
     file_record = (
@@ -1390,14 +1393,6 @@ def _resolve_file_path(
     )
 
     return (file_record, file_path, owner_user_id)
-
-
-def _is_admin_user_by_id(db: Session, user_id: int) -> bool:
-    """Check if a user is admin by user ID."""
-    from ..models.user import User
-
-    user = db.query(User).filter(User.id == user_id).first()
-    return user is not None and getattr(user, "is_admin", False)
 
 
 def _check_file_access(file_record: UploadedFile, user: User) -> None:
@@ -1772,7 +1767,7 @@ async def download_file(
     db: Session = Depends(get_db),
 ) -> Any:
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions
@@ -1833,8 +1828,8 @@ async def download_file(
 # The ticket only proves "a recent Bearer-authenticated request minted this
 # for this exact file_id" — it resolves the *same* User the Bearer header
 # would, so it grants no privilege beyond what that user's own Bearer token
-# already grants, and _check_file_access/_is_admin_user below still enforce
-# ownership exactly as they do for the Bearer path. Binding the ticket to one
+# already grants, and _resolve_file_path below still enforces ownership
+# exactly as it does for the Bearer path. Binding the ticket to one
 # file_id means a leaked ticket can only be replayed against that one file,
 # not enumerated against others. Unlike a Bearer header, though, this
 # credential rides in a URL a media element loads directly — the frontend
@@ -2199,7 +2194,7 @@ async def preview_file(
     user, via_stream_ticket = auth
     cache_headers = _PUBLIC_PREVIEW_CACHE_HEADERS if via_stream_ticket else None
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions
@@ -2333,7 +2328,7 @@ async def preview_pptx_as_pdf(
     UX regression flagged in PR #542 review.
     """
     file_record, full_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Resolve the local .pptx path. If the file is backed by durable
@@ -2681,7 +2676,7 @@ async def delete_file(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     file_record, file_path, owner_user_id = _resolve_file_path(
-        db, file_id, _user_id_value(user)
+        db, file_id, _user_id_value(user), _is_admin_user(user)
     )
 
     # Check access permissions

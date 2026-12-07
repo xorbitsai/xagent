@@ -154,9 +154,11 @@ _HUBSPOT_TOOL_GUIDANCE = {
     "get_organization_details": (
         " Use this tool when the user asks which HubSpot account or portal "
         "this connection targets, or whether it is connected to the wrong "
-        "account. Answer from the portal name and ID it returns; do not infer "
-        "the account from other tool results or guess it. If it fails, tell "
-        "the user you could not verify the account instead of concluding one."
+        "account. Answer only from the account identity information it "
+        "actually returns, such as the account name or hub/portal ID; do not "
+        "infer the account from other tools' results. If it returns no such "
+        "information or the call fails, say you could not verify the account "
+        "instead of concluding one."
     ),
     "get_user_details": (
         " Use this tool to verify contact read access when a contact record tool "

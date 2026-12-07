@@ -30,9 +30,12 @@ an entity other than the one that tool call was scoped to. A same-named
 contact belonging to a different company, pulled in by a name search that was
 never scoped to the company being asked about, is a real production instance
 of this -- the fact (a deal's amount and stage) was real, only its reported
-owner was not. This is unconditional (unlike the tool-argument clause, it does
-not depend on ``can_call_tools``): the misattribution happens when the answer
-is composed, which occurs at every call site this module serves.
+owner was not. The same sentence also forbids claiming which external account,
+workspace, or portal a connector is connected to, or that it is connected to
+the wrong one, without a tool result establishing it. This is unconditional
+(unlike the tool-argument clause, it does not depend on ``can_call_tools``):
+the misattribution happens when the answer is composed, which occurs at every
+call site this module serves.
 """
 
 from __future__ import annotations
@@ -103,7 +106,8 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         confining unsourced content to a current request that explicitly asks
         for a template or sample. It also forbids reporting a genuinely
         sourced fact under an entity other than the one the tool call was
-        scoped to, regardless of ``can_call_tools``. When ``can_call_tools``
+        scoped to, and asserting a connector's account identity without a tool
+        result, regardless of ``can_call_tools``. When ``can_call_tools``
         is true it also forbids supplying a fact-carrying tool-call argument
         that no source provides, while leaving arguments the model is
         expected to compose untouched -- except for a fact value written
@@ -153,7 +157,12 @@ def grounding_rule(*, can_call_tools: bool = True) -> str:
         "it came from a tool call scoped to that entity's own id or name, "
         "not from a same-named or related record found while looking for "
         "something else; when it did not, report the fact under the record "
-        "it actually came from instead. "
+        "it actually came from instead. Likewise, state which external "
+        "account, workspace, or portal a connector is connected to, or that "
+        "it is connected to the wrong one, only when this conversation or a "
+        "tool result establishes it; if no tool can verify the account, or "
+        "verification fails, say you could not verify it and draw no "
+        "conclusion. "
     )
     source_evidence_rule = (
         " A citation or search snippet is not evidence that you inspected the "

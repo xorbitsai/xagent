@@ -65,7 +65,6 @@ def test_empty_inventory_is_a_fact_and_the_rules_are_static() -> None:
     assert "uploaded/pasted data" in TOOL_ACCESS_RULES
     assert "documentation or tool results" in TOOL_ACCESS_RULES
     assert "otherwise report the missing source" in TOOL_ACCESS_RULES
-    assert "could not verify it and draw no conclusion" in TOOL_ACCESS_RULES
 
 
 def test_unavailable_connector_is_not_described_as_authorized() -> None:
@@ -153,23 +152,14 @@ async def test_react_refreshes_inventory_after_waiting(
         assert '"crm": ["api_CRM_call"]' in prompt
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_connector_account_rule_reaches_the_model_in_both_modes(
-    deferred: bool,
-) -> None:
+def test_connector_account_rule_reaches_the_forced_answer() -> None:
     pattern = ReActPattern()
-    if deferred:
-        pattern._deferred_tool_names = {"hubspot_get_organization_details"}
-        pattern._deferred_order = ["hubspot_get_organization_details"]
-    pattern._connector_tool_sources = {"hubspot_get_organization_details": "hubspot"}
     context = ExecutionContext()
     context.add_user_message("Which HubSpot account am I connected to?")
-    system = pattern._messages_for_llm(
-        context,
-        has_tools=True,
-        tool_names=["hubspot_get_organization_details"],
+    prompt = pattern._messages_for_llm(
+        context, has_tools=True, force_final_answer=True, tool_names=["final_answer"]
     )[0]["content"]
-    assert "could not verify it and draw no conclusion" in system
+    assert "could not verify it and draw no conclusion" in prompt
 
 
 def test_forced_answer_does_not_advertise_connector_tools() -> None:

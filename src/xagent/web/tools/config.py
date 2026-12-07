@@ -6315,9 +6315,11 @@ class WebToolConfig(BaseToolConfig):
                     transport_config.update(
                         connection_to_transport_config(runtime_build.connection)
                     )
+                    account_identity = None
                     if self._user_id is not None:
                         from ..services.connector_identity import (
                             ensure_connector_identity,
+                            format_connector_identity,
                         )
 
                         identity_server_config = {
@@ -6327,7 +6329,7 @@ class WebToolConfig(BaseToolConfig):
                             "config": dict(transport_config),
                         }
                         try:
-                            await ensure_connector_identity(
+                            account_identity = await ensure_connector_identity(
                                 self.db,
                                 server,
                                 user_id=int(self._user_id),
@@ -6343,6 +6345,22 @@ class WebToolConfig(BaseToolConfig):
                                 getattr(server, "name", "<unknown>"),
                                 type(error).__name__,
                             )
+                    if account_identity:
+                        identity_app = (
+                            app_info
+                            if app_info is not None
+                            else get_app_for_mcp_server(self.db, server)
+                        )
+                        label = (
+                            str(identity_app.get("name"))
+                            if identity_app and identity_app.get("name")
+                            else str(server.name)
+                        )
+                        rendered_identity = format_connector_identity(
+                            label, account_identity
+                        )
+                        if rendered_identity:
+                            config["account_identity"] = rendered_identity
 
             task_headers = resolve_mcp_task_headers(
                 self.db,

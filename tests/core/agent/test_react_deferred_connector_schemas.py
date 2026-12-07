@@ -26,9 +26,19 @@ from xagent.core.agent.pattern.react import ReActPattern
 
 
 class ConnectorTool:
-    def __init__(self, name: str, source: str, *, fat: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        source: str,
+        *,
+        fat: bool = False,
+        account_identity: str | None = None,
+    ) -> None:
         self.metadata = SimpleNamespace(
-            name=name, description=f"{name} tool", source_server=source
+            name=name,
+            description=f"{name} tool",
+            source_server=source,
+            account_identity=account_identity,
         )
         self.name = name
         self.fat = fat
@@ -1125,3 +1135,31 @@ async def test_load_tools_refuses_an_ambiguous_case_insensitive_name() -> None:
     reply = context.get_messages_by_role("tool")[0].content
     assert "Unknown tool 'mcp_jira_search'" in reply
     assert "mcp_Jira_search" in reply and "mcp_JIRA_search" in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [False, True])
+async def test_connected_account_identity_is_shown_beside_its_source(
+    defer: bool,
+) -> None:
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    tools = [
+        PlainTool("get_current_time"),
+        ConnectorTool("hubspot_search_contacts", "hubspot", account_identity=line),
+    ]
+    llm = ScriptedLLM([{"content": "hi"}])
+    pattern = ReActPattern(max_iterations=3, defer_connector_schemas=defer)
+    await pattern.run(context=_ctx("Search my contacts."), tools=tools, llm=llm)
+
+    prompt = _prompt_text(llm.calls[0])
+    assert f"hubspot: {line}" in prompt
+    assert '"hubspot": ["hubspot_search_contacts"]' in prompt
+
+
+@pytest.mark.asyncio
+async def test_no_identity_line_without_a_connected_identity() -> None:
+    tools = [ConnectorTool("hubspot_search_contacts", "hubspot")]
+    llm = ScriptedLLM([{"content": "hi"}])
+    await _pattern().run(context=_ctx(), tools=tools, llm=llm)
+
+    assert "connected portal" not in _prompt_text(llm.calls[0])

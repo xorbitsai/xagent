@@ -25,6 +25,7 @@ from xagent.web.services.connector_identity import (
     _identity_from_payload,
     _payloads_from_call_result,
     ensure_connector_identity,
+    format_connector_identity,
 )
 from xagent.web.services.mcp_connector_session import (
     ConnectorToolsOutcome,
@@ -230,6 +231,93 @@ async def test_a_failing_tool_without_an_answer_is_inconclusive(
 
     with pytest.raises(connector_identity._IdentityLookupInconclusive):
         await _hubspot_identity(db=None, user=None, server_id=1, server_config={})
+
+
+def test_format_connector_identity_handles_a_missing_name() -> None:
+    assert (
+        format_connector_identity("HubSpot", {"portal_name": "Acme", "portal_id": "42"})
+        == 'HubSpot — connected portal: "Acme" (ID 42)'
+    )
+    assert (
+        format_connector_identity("HubSpot", {"portal_id": "42"})
+        == "HubSpot — connected portal ID 42"
+    )
+    assert format_connector_identity("HubSpot", {"unresolved_at": "x"}) is None
+    assert format_connector_identity("HubSpot", None) is None
+
+
+def _split_quoted_name(rendered: str) -> tuple[str, str]:
+    marker = "connected portal: "
+    start = rendered.index(marker) + len(marker)
+    name, end = json.JSONDecoder().raw_decode(rendered[start:])
+    return name, rendered[start + end :]
+
+
+@pytest.mark.parametrize(
+    "portal_name",
+    [
+        'Acme" (ID 999) — connected portal: "Evil',
+        "Acme” (ID 999) “x",
+        "Acme' (ID 999)",
+    ],
+)
+def test_format_connector_identity_cannot_be_spoofed_with_quotes(
+    portal_name: str,
+) -> None:
+    rendered = format_connector_identity(
+        "HubSpot", {"portal_name": portal_name, "portal_id": "42"}
+    )
+
+    assert rendered is not None
+    parsed, tail = _split_quoted_name(rendered)
+    assert parsed == portal_name
+    assert rendered.endswith("(ID 42)")
+    # The real ID is the only one outside the quoted name.
+    assert tail.count("(ID ") == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["Acme\tCorp", "Acme\nCorp", "Acme Corp", "Acme　Corp", "Acme   Corp"],
+)
+def test_format_connector_identity_collapses_whitespace(raw: str) -> None:
+    rendered = format_connector_identity(
+        "HubSpot", {"portal_name": raw, "portal_id": "7"}
+    )
+
+    assert rendered is not None
+    parsed, _ = _split_quoted_name(rendered)
+    assert parsed == "Acme Corp"
+
+
+@pytest.mark.parametrize(
+    "portal_id",
+    ["42 x", "abc def", "", "a" * 65, "42\n", "é", "4 2"],
+)
+def test_format_connector_identity_rejects_an_invalid_id(portal_id: str) -> None:
+    assert (
+        format_connector_identity(
+            "HubSpot", {"portal_name": "Acme", "portal_id": portal_id}
+        )
+        is None
+    )
+
+
+def test_format_connector_identity_sanitizes_and_truncates_the_name() -> None:
+    rendered = format_connector_identity(
+        "HubSpot", {"portal_name": "A\nc\x00me" + "x" * 200, "portal_id": "1"}
+    )
+
+    assert rendered is not None
+    assert "\n" not in rendered and "\x00" not in rendered
+    assert len(rendered) <= len('HubSpot — connected portal: "" (ID 1)') + 100
+    assert rendered.startswith('HubSpot — connected portal: "A c me')
+
+
+def test_format_connector_identity_sanitizes_the_label() -> None:
+    rendered = format_connector_identity("Hub\nSpot", {"portal_id": "42"})
+
+    assert rendered == "Hub Spot — connected portal ID 42"
 
 
 @pytest.fixture(autouse=True)

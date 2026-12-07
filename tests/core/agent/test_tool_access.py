@@ -8,6 +8,7 @@ import pytest
 from xagent.core.agent import ExecutionContext, ReActPattern
 from xagent.core.agent.tool_access import (
     TOOL_ACCESS_RULES,
+    connector_tool_facts,
     connector_tool_sources,
     tool_access_fact,
 )
@@ -74,6 +75,54 @@ def test_unavailable_connector_is_not_described_as_authorized() -> None:
     assert "does not prove that authorization or a request will succeed" in (
         TOOL_ACCESS_RULES
     )
+
+
+def _connector_tool(name: str, source: str, identity: str | None = None) -> Any:
+    return SimpleNamespace(
+        name=name,
+        metadata=SimpleNamespace(
+            name=name, source_server=source, account_identity=identity
+        ),
+    )
+
+
+def test_identity_line_is_keyed_by_source_and_only_for_sources_with_one() -> None:
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    tools = [
+        _connector_tool("h_search", "hubspot", line),
+        _connector_tool("j_search", "jira"),
+    ]
+    sources, identities = connector_tool_facts(tools)
+
+    assert identities == {"hubspot": line}
+    text = tool_access_fact(sources, ["h_search", "j_search"], identities)
+    assert f"hubspot: {line}" in text
+    assert "jira:" not in text
+
+
+def test_identity_for_a_source_not_in_the_inventory_is_not_shown() -> None:
+    tools = [_connector_tool("h_search", "hubspot", "HubSpot — signed in")]
+    sources, identities = connector_tool_facts(tools)
+
+    text = tool_access_fact(sources, ["api_call"], identities)
+
+    assert "hubspot:" not in text
+    assert "signed in" not in text
+
+
+def test_identity_lines_are_ordered_by_source() -> None:
+    tools = [
+        _connector_tool("z_search", "zeta", 'Zeta — connected portal: "Z" (ID 2)'),
+        _connector_tool("a_search", "alpha", 'Alpha — connected portal: "A" (ID 1)'),
+    ]
+    sources, identities = connector_tool_facts(tools)
+
+    text = tool_access_fact(sources, ["z_search", "a_search"], identities)
+
+    assert [line for line in text.splitlines() if "connected portal" in line] == [
+        'alpha: Alpha — connected portal: "A" (ID 1)',
+        'zeta: Zeta — connected portal: "Z" (ID 2)',
+    ]
 
 
 @pytest.mark.parametrize("names", [[], ["calculator"], ["final_answer"]])

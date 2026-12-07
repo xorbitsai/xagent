@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+import re
 from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
@@ -24,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 _RESOLUTION_TIMEOUT_SECONDS = 10.0
 _UNRESOLVED_RETRY_SECONDS = 3600
+_MAX_NAME_LENGTH = 100
+_PORTAL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Every HubSpot parsing rule lives here so a rule can be adjusted once a real
 # response sample is in hand. Only these exact keys count: a user-level
@@ -244,6 +248,34 @@ def _identity_record(record: Any, token_fp: str) -> Mapping[str, Any] | None:
     if not isinstance(record, Mapping) or record.get("token_fp") != token_fp:
         return None
     return record
+
+
+def _clean_text(value: Any, max_length: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    spaced = "".join(ch if ch.isprintable() else " " for ch in value)
+    collapsed = re.sub(r"\s+", " ", spaced)
+    cleaned = collapsed[:max_length].strip()
+    if not cleaned:
+        return None
+    return cleaned
+
+
+def format_connector_identity(
+    app_name: str, identity: Mapping[str, Any] | None
+) -> str | None:
+    """The one line shown beside a connector source, or ``None`` without an id."""
+    if not isinstance(identity, Mapping):
+        return None
+    portal_id = identity.get("portal_id")
+    if not isinstance(portal_id, str) or not _PORTAL_ID_PATTERN.fullmatch(portal_id):
+        return None
+    label = _clean_text(app_name, _MAX_NAME_LENGTH) or "Connector"
+    portal_name = _clean_text(identity.get("portal_name"), _MAX_NAME_LENGTH)
+    if portal_name:
+        name_literal = json.dumps(portal_name, ensure_ascii=False)
+        return f"{label} — connected portal: {name_literal} (ID {portal_id})"
+    return f"{label} — connected portal ID {portal_id}"
 
 
 def _is_positive(record: Any) -> bool:

@@ -1345,7 +1345,10 @@ def _rollback_failed_staged_document_ingestion_if_current(
     if _is_staged_document_generation_latest(db, payload):
         # No fence was needed, or it could not be taken while this run still
         # owns the target: roll back the rest as before and delete no row this
-        # run found.
+        # run found. This check is not fenced, and the row this run registered
+        # is still deleted by it under the shared id, so an admission that lands
+        # between the check and that deletion is handed the removal -- the
+        # fallback the fence replaced, not a fenced one.
         return _rollback_failed_staged_document_ingestion(
             db,
             payload,

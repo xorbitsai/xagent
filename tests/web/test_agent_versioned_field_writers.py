@@ -556,9 +556,11 @@ class _Scanner(ast.NodeVisitor):
     def _check_sql(self, value: str) -> bool:
         match = _SQL_TABLE[0].search(value) or _SQL_TABLE[1].search(value)
         if match:
+            # The patterns ignore case, so the captured name is compared
+            # case-insensitively too: ``UPDATE AGENT_VERSIONS`` is a version write.
             kind = (
                 "sql_version"
-                if match.group("table") == _VERSION_TABLE
+                if match.group("table").casefold() == _VERSION_TABLE
                 else "sql_agents"
             )
         elif _SQL_VERSION_DELETE.search(value):
@@ -775,6 +777,23 @@ def test_pairing_rule_rejects_an_unpaired_rewrite():
     assert check_pairing([(write, "other")], set())
 
 
+def test_pairing_accepts_a_scanned_migration_with_uppercase_history_table(tmp_path):
+    (tmp_path / "20991231_x.py").write_text(
+        "from alembic import op\n"
+        "def upgrade():\n"
+        "    op.execute(\"UPDATE agents SET skills = REPLACE(skills, 'a', 'b')\")\n"
+        "    op.execute(\n"
+        "        \"UPDATE AGENT_VERSIONS SET content = REPLACE(content, 'a', 'b')\"\n"
+        "    )\n"
+    )
+    hits = scan_tree(tmp_path)
+    assert len(hits) == 2
+    allowed = [
+        (key, "versions" if key[2] == "sql_version" else "paired") for key in hits
+    ]
+    assert not check_pairing(allowed, set())
+
+
 def test_exemption_covers_only_ancestors(tmp_path):
     def migration(name: str, body: str) -> None:
         (tmp_path / name).write_text(body)
@@ -835,6 +854,8 @@ sql_set_field :: def f(cur, t): cur.execute(f"update {t} set skills = ?")
 version_write :: def f(db): from sqlalchemy import delete; from xagent.web.models.agent_version import AgentVersion; db.execute(delete(AgentVersion))
 version_write :: def f(db): from xagent.web.models.agent_version import AgentVersion; db.add(AgentVersion(agent_id=1))
 sql_version :: def f(db): db.execute("UPDATE agent_versions SET content = NULL")
+sql_version :: def f(db): db.execute("UPDATE AGENT_VERSIONS SET content = NULL")
+sql_version :: def f(db): db.execute("Insert Into Agent_Versions (id) VALUES (1)")
 """
 
 

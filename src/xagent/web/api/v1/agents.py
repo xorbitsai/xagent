@@ -410,9 +410,11 @@ async def unpublish_agent(
 ) -> V1AgentDetail:
     """Unpublish an agent the key holder can manage, as the web app does.
 
-    The public chat widget, the share link, A2A, calls from other agents,
-    and workforces stop working with this agent from their next request.
-    Starting a task with a runtime key or a personal key is not affected.
+    The public chat widget, the share link, A2A, other agents and workforces
+    no longer take this agent into new work. Work they already started is not
+    stopped: a chat turn in progress finishes, and an agent or workforce run
+    that could call this agent when it started may still call it. Starting a
+    task with a runtime key or a personal key is not affected.
 
     A request that sends a body is accepted and the body is ignored. An agent
     that is not published is returned as it is and nothing is written. The

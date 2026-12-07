@@ -28,8 +28,9 @@ import {
 } from "@/lib/deployment-config"
 import { DeployAgentEmbedExtension } from "@/lib/deploy-agent-extension"
 import { AgentChannelOption, AgentChannelView } from "@/lib/agent-channel-extension"
-import { buildWidgetSnippet, fetchAgentWidgetKey, getAgentWidgetVoice, isValidAllowedDomain, normalizeAllowedDomain, rotateAgentWidgetKey, setAgentWidgetVoice, updateAgentWidgetConfig } from "@/lib/agent-widget-config"
+import { agentWidgetAppearanceApi, buildWidgetSnippet, fetchAgentWidgetKey, getAgentWidgetVoice, isValidAllowedDomain, normalizeAllowedDomain, rotateAgentWidgetKey, setAgentWidgetVoice, updateAgentWidgetConfig } from "@/lib/agent-widget-config"
 import { WidgetVoiceSetting } from "@/components/build/widget-voice-setting"
+import { WidgetAppearanceSetting } from "@/components/build/widget-appearance-setting"
 
 export interface Agent {
   id: number
@@ -656,6 +657,12 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
                     key={agentId}
                     load={() => getAgentWidgetVoice(agentId)}
                     save={(enabled) => setAgentWidgetVoice(agentId, enabled)}
+                  />
+                )}
+                {deployAgent?.widget_enabled && (
+                  <WidgetAppearanceSetting
+                    key={`appearance-${agentId}`}
+                    {...agentWidgetAppearanceApi(agentId)}
                   />
                 )}
                 <div className="space-y-2">

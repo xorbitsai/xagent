@@ -1,0 +1,315 @@
+/// <reference types="@testing-library/jest-dom/vitest" />
+import React from "react"
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+const apiRequestMock = vi.hoisted(() => vi.fn())
+const toastSuccessMock = vi.hoisted(() => vi.fn())
+const toastErrorMock = vi.hoisted(() => vi.fn())
+
+vi.mock("@/lib/api-wrapper", () => ({
+  apiRequest: apiRequestMock,
+}))
+
+vi.mock("@/lib/utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/utils")>()),
+  getApiUrl: () => "http://api.local",
+}))
+
+vi.mock("@/components/ui/sonner", () => ({
+  toast: { success: toastSuccessMock, error: toastErrorMock },
+}))
+
+vi.mock("@/contexts/i18n-context", () => ({
+  useI18n: () => ({
+    t: (key: string, vars?: Record<string, string | number>) =>
+      vars ? `${key}:${JSON.stringify(vars)}` : key,
+  }),
+}))
+
+import { translations } from "@/i18n/translations"
+import {
+  EMPTY_WIDGET_APPEARANCE,
+  agentWidgetAppearanceApi,
+  normalizeWidgetAppearance,
+  workforceWidgetAppearanceApi,
+  type WidgetAppearance,
+} from "@/lib/agent-widget-config"
+import { IMAGE_MAX_BYTES, WidgetAppearanceSetting } from "./widget-appearance-setting"
+
+const ICON = `/uploads/widget_appearance/agent_7_${"a".repeat(32)}.png`
+const LOGO = `/uploads/widget_appearance/agent_7_${"b".repeat(32)}.webp`
+
+const SAVED: WidgetAppearance = {
+  ...EMPTY_WIDGET_APPEARANCE,
+  welcome_message: "Hi from Acme",
+  launcher_color: "#112233",
+  header_color: "#1a2b3c",
+}
+
+function key(name: string) {
+  return `widget_appearance_setting.${name}`
+}
+
+function setup(overrides: {
+  load?: () => Promise<WidgetAppearance>
+  save?: (appearance: WidgetAppearance) => Promise<WidgetAppearance>
+  upload?: (file: File) => Promise<string>
+} = {}) {
+  const load = overrides.load ?? vi.fn(async () => SAVED)
+  const save = overrides.save ?? vi.fn(async (appearance: WidgetAppearance) => appearance)
+  const upload = overrides.upload ?? vi.fn(async () => ICON)
+  render(<WidgetAppearanceSetting load={load} save={save} upload={upload} />)
+  return { load, save, upload }
+}
+
+async function ready() {
+  return screen.findByLabelText(key("welcome_message"))
+}
+
+function saveButton() {
+  return screen.getByRole("button", { name: key("save") })
+}
+
+function image(name: string, type = "image/png", size = 10) {
+  const file = new File(["x"], name, { type })
+  Object.defineProperty(file, "size", { value: size })
+  return file
+}
+
+beforeEach(() => {
+  apiRequestMock.mockReset()
+  toastSuccessMock.mockReset()
+  toastErrorMock.mockReset()
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe("WidgetAppearanceSetting", () => {
+  it("has every string in both locales", () => {
+    const en = translations.en.widget_appearance_setting
+    const zh = translations.zh.widget_appearance_setting
+    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort())
+  })
+
+  it("shows the saved appearance and keeps Save off until something changes", async () => {
+    setup()
+
+    expect(await ready()).toHaveValue("Hi from Acme")
+    expect(screen.getByLabelText(key("launcher_color"))).toHaveValue("#112233")
+    expect(screen.getByLabelText(key("launcher_icon_color"))).toHaveValue("")
+    expect(screen.getByRole("switch", { name: key("launcher_pulse") })).toHaveAttribute("aria-checked", "true")
+    expect(saveButton()).toBeDisabled()
+    expect(screen.queryByText(key("unsaved"))).toBeNull()
+  })
+
+  it("saves the changed appearance and shows what the server returned", async () => {
+    const save = vi.fn(async (appearance: WidgetAppearance) => ({ ...appearance, header_color: "#000000" }))
+    setup({ save })
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("welcome_message")), { target: { value: "  Welcome!  " } })
+    fireEvent.change(screen.getByLabelText(key("launcher_icon_color")), { target: { value: "#ABCDEF" } })
+    fireEvent.click(screen.getByRole("switch", { name: key("launcher_pulse") }))
+    expect(screen.getByText(key("unsaved"))).toBeInTheDocument()
+    fireEvent.click(saveButton())
+
+    await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith(key("saved")))
+    expect(save).toHaveBeenCalledWith({
+      ...SAVED,
+      welcome_message: "Welcome!",
+      launcher_icon_color: "#abcdef",
+      launcher_animation: "none",
+    })
+    expect(screen.getByLabelText(key("header_color"))).toHaveValue("#000000")
+    expect(saveButton()).toBeDisabled()
+  })
+
+  it("blocks Save while a color is not a hex color", async () => {
+    setup()
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("header_color")), { target: { value: "red" } })
+
+    expect(screen.getByText(key("color_invalid"))).toBeInTheDocument()
+    expect(screen.getByLabelText(key("header_color"))).toHaveAttribute("aria-invalid", "true")
+    expect(saveButton()).toBeDisabled()
+  })
+
+  it("sets a color from the picker and clears it back to the default", async () => {
+    setup()
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("pick_color") + ':{"name":"' + key("header_color") + '"}'), {
+      target: { value: "#ff0000" },
+    })
+    expect(screen.getByLabelText(key("header_color"))).toHaveValue("#ff0000")
+
+    fireEvent.click(screen.getAllByRole("button", { name: key("use_default") })[1])
+    expect(screen.getByLabelText(key("header_color"))).toHaveValue("")
+  })
+
+  it("resets every field to the defaults, saved only on Save", async () => {
+    const { save } = setup()
+    await ready()
+
+    fireEvent.click(screen.getByRole("button", { name: key("reset") }))
+    expect(screen.getByLabelText(key("welcome_message"))).toHaveValue("")
+    expect(screen.getByRole("button", { name: key("reset") })).toBeDisabled()
+    expect(save).not.toHaveBeenCalled()
+
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(save).toHaveBeenCalledWith(EMPTY_WIDGET_APPEARANCE))
+  })
+
+  it("keeps the edits and reports the server's reason when saving fails", async () => {
+    setup({ save: vi.fn(async () => { throw new Error("launcher_color: invalid") }) })
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("welcome_message")), { target: { value: "New" } })
+    fireEvent.click(saveButton())
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith("launcher_color: invalid"))
+    expect(screen.getByLabelText(key("welcome_message"))).toHaveValue("New")
+    expect(saveButton()).toBeEnabled()
+  })
+
+  it("uploads a picked image, previews it and saves its path", async () => {
+    const upload = vi.fn(async () => ICON)
+    const { save } = setup({ upload })
+    await ready()
+
+    const file = image("icon.png")
+    fireEvent.change(screen.getByLabelText(key("launcher_icon")), { target: { files: [file] } })
+
+    await waitFor(() => expect(upload).toHaveBeenCalledWith(file))
+    await waitFor(() =>
+      expect(screen.getByTestId("preview-launcher").querySelector("img")).toHaveAttribute("src", `http://api.local${ICON}`),
+    )
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ ...SAVED, launcher_icon_url: ICON }))
+  })
+
+  it.each([
+    ["an SVG", image("logo.svg", "image/svg+xml"), "image_type"],
+    ["an image over 1 MB", image("big.png", "image/png", IMAGE_MAX_BYTES + 1), "image_too_large"],
+  ])("refuses %s before uploading it", async (_label, file, message) => {
+    const { upload } = setup()
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("header_logo")), { target: { files: [file] } })
+
+    expect(toastErrorMock).toHaveBeenCalledWith(key(message))
+    expect(upload).not.toHaveBeenCalled()
+  })
+
+  it("reports a failed upload and keeps the previous image", async () => {
+    setup({
+      load: vi.fn(async () => ({ ...SAVED, header_logo_url: LOGO })),
+      upload: vi.fn(async () => { throw new Error("Too many images") }),
+    })
+    await ready()
+
+    fireEvent.change(screen.getByLabelText(key("header_logo")), { target: { files: [image("logo.png")] } })
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith("Too many images"))
+    expect(screen.getByTestId("preview-header").querySelector("img")).toHaveAttribute("src", `http://api.local${LOGO}`)
+  })
+
+  it("removes an image", async () => {
+    const { save } = setup({ load: vi.fn(async () => ({ ...SAVED, header_logo_url: LOGO })) })
+    await ready()
+
+    fireEvent.click(screen.getByRole("button", { name: key("remove_image") }))
+    expect(screen.getByTestId("preview-header").querySelector("img")).toBeNull()
+    fireEvent.click(saveButton())
+    await waitFor(() => expect(save).toHaveBeenCalledWith(SAVED))
+  })
+
+  it("previews the colors, the welcome message and the default look", async () => {
+    setup({ load: vi.fn(async () => EMPTY_WIDGET_APPEARANCE) })
+    await ready()
+
+    expect(screen.getByTestId("preview-welcome")).toHaveTextContent("widgetChat.messages.welcome")
+    expect(screen.getByTestId("preview-header")).toHaveClass("bg-card")
+    expect(screen.getByTestId("preview-launcher").style.backgroundColor).toBe("rgb(0, 0, 0)")
+
+    fireEvent.change(screen.getByLabelText(key("welcome_message")), { target: { value: "Hello!" } })
+    fireEvent.change(screen.getByLabelText(key("header_color")), { target: { value: "#f5f5dc" } })
+    fireEvent.change(screen.getByLabelText(key("launcher_color")), { target: { value: "#2536e0" } })
+
+    expect(screen.getByTestId("preview-welcome")).toHaveTextContent("Hello!")
+    expect(screen.getByTestId("preview-header").style.color).toBe("rgb(0, 0, 0)")
+    expect(screen.getByTestId("preview-launcher").style.backgroundColor).toBe("rgb(37, 54, 224)")
+  })
+
+  it("offers a retry when loading fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const load = vi.fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(SAVED)
+    setup({ load })
+
+    fireEvent.click(await screen.findByRole("button", { name: key("retry") }))
+
+    expect(await ready()).toHaveValue("Hi from Acme")
+    expect(load).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("widget appearance API", () => {
+  it("normalizes missing and unexpected fields to the defaults", () => {
+    expect(normalizeWidgetAppearance(null)).toEqual(EMPTY_WIDGET_APPEARANCE)
+    expect(normalizeWidgetAppearance({ launcher_animation: "spin", header_color: 5, welcome_message: "" }))
+      .toEqual(EMPTY_WIDGET_APPEARANCE)
+    expect(normalizeWidgetAppearance({ launcher_animation: "none", header_logo_url: LOGO }))
+      .toEqual({ ...EMPTY_WIDGET_APPEARANCE, launcher_animation: "none", header_logo_url: LOGO })
+  })
+
+  it("reads, saves and uploads through the agent endpoints", async () => {
+    const api = agentWidgetAppearanceApi(7)
+    apiRequestMock.mockResolvedValueOnce(Response.json({ welcome_message: "Hi" }))
+    await expect(api.load()).resolves.toEqual({ ...EMPTY_WIDGET_APPEARANCE, welcome_message: "Hi" })
+    expect(apiRequestMock).toHaveBeenLastCalledWith("http://api.local/api/agents/7/widget-appearance")
+
+    apiRequestMock.mockResolvedValueOnce(Response.json(SAVED))
+    await expect(api.save(SAVED)).resolves.toEqual(SAVED)
+    expect(apiRequestMock).toHaveBeenLastCalledWith("http://api.local/api/agents/7/widget-appearance", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(SAVED),
+    })
+
+    const file = image("icon.png")
+    apiRequestMock.mockResolvedValueOnce(Response.json({ url: ICON }))
+    await expect(api.upload(file)).resolves.toBe(ICON)
+    const [url, init] = apiRequestMock.mock.lastCall!
+    expect(url).toBe("http://api.local/api/agents/7/widget-appearance/images")
+    expect(init.method).toBe("POST")
+    expect((init.body as FormData).get("file")).toBe(file)
+  })
+
+  it("uses the workforce endpoints for a workforce", async () => {
+    apiRequestMock.mockResolvedValueOnce(Response.json({}))
+    await workforceWidgetAppearanceApi(42).load()
+    expect(apiRequestMock).toHaveBeenLastCalledWith("http://api.local/api/workforces/42/widget-appearance")
+  })
+
+  it("surfaces the server's reason, or a fallback", async () => {
+    const api = agentWidgetAppearanceApi(7)
+    apiRequestMock.mockResolvedValueOnce(Response.json({ detail: "Workforce widget not enabled" }, { status: 404 }))
+    await expect(api.load()).rejects.toThrow("Workforce widget not enabled")
+
+    apiRequestMock.mockResolvedValueOnce(new Response("oops", { status: 500 }))
+    await expect(api.save(SAVED)).rejects.toThrow("Failed to save the widget appearance")
+
+    apiRequestMock.mockResolvedValueOnce(Response.json({ url: 3 }))
+    await expect(api.upload(image("icon.png"))).rejects.toThrow("Failed to upload the image")
+
+    apiRequestMock.mockResolvedValueOnce(Response.json({ detail: "Too many images" }, { status: 429 }))
+    await expect(api.upload(image("icon.png"))).rejects.toThrow("Too many images")
+  })
+})

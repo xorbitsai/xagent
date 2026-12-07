@@ -137,6 +137,9 @@ describe("DeployAgentDialog regional targets", () => {
           jsonResponse({ enabled: false, available: null, reason: null }),
         )
       }
+      if (url.endsWith("/api/agents/7/widget-appearance")) {
+        return Promise.resolve(jsonResponse({ welcome_message: "Hi from Acme" }))
+      }
       if (url.endsWith("/api/agents/7/share-link")) {
         return Promise.resolve(
           jsonResponse({
@@ -351,6 +354,26 @@ describe("DeployAgentDialog regional targets", () => {
     ).toBeTruthy()
   })
 
+  it("offers the agent's appearance settings in the embed view", async () => {
+    render(
+      <DeployAgentDialog
+        deployAgent={AGENT}
+        onClose={vi.fn()}
+        onUpdate={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByText("deploy_agent.options.embed.title"))
+    const slot = await screen.findByTestId("embed-extension")
+    const welcome = await screen.findByLabelText("widget_appearance_setting.welcome_message")
+
+    expect(welcome).toHaveValue("Hi from Acme")
+    expect(slot).toContainElement(welcome)
+    expect(apiRequestMock).toHaveBeenCalledWith(
+      "https://configured-api.example.test/api/agents/7/widget-appearance",
+    )
+  })
+
   it("shows neither the voice switch nor its snippet note when the widget is disabled", async () => {
     render(
       <DeployAgentDialog
@@ -372,6 +395,9 @@ describe("DeployAgentDialog regional targets", () => {
     ).not.toBeInTheDocument()
     expect(apiRequestMock).not.toHaveBeenCalledWith(
       expect.stringContaining("/widget-voice"),
+    )
+    expect(apiRequestMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("/widget-appearance"),
     )
   })
 

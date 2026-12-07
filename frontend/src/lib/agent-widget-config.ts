@@ -132,3 +132,104 @@ export async function setAgentWidgetVoice(
   }
   return response.json()
 }
+
+// The owner-set widget appearance (GET/PUT /api/{agents|workforces}/{id}/
+// widget-appearance). A null field means the widget's default.
+export type WidgetLauncherAnimation = "none" | "pulse"
+
+export interface WidgetAppearance {
+  welcome_message: string | null
+  launcher_color: string | null
+  launcher_icon_color: string | null
+  launcher_animation: WidgetLauncherAnimation | null
+  launcher_icon_url: string | null
+  header_color: string | null
+  header_logo_url: string | null
+}
+
+export const EMPTY_WIDGET_APPEARANCE: WidgetAppearance = {
+  welcome_message: null,
+  launcher_color: null,
+  launcher_icon_color: null,
+  launcher_animation: null,
+  launcher_icon_url: null,
+  header_color: null,
+  header_logo_url: null,
+}
+
+// Every field the server leaves out reads as its default.
+export function normalizeWidgetAppearance(raw: unknown): WidgetAppearance {
+  const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}
+  const text = (key: keyof WidgetAppearance) =>
+    typeof value[key] === "string" && value[key] ? value[key] as string : null
+  const animation = value.launcher_animation
+  return {
+    welcome_message: text("welcome_message"),
+    launcher_color: text("launcher_color"),
+    launcher_icon_color: text("launcher_icon_color"),
+    launcher_animation: animation === "none" || animation === "pulse" ? animation : null,
+    launcher_icon_url: text("launcher_icon_url"),
+    header_color: text("header_color"),
+    header_logo_url: text("header_logo_url"),
+  }
+}
+
+export async function readWidgetAppearance(
+  response: Response,
+  fallbackMessage: string,
+): Promise<WidgetAppearance> {
+  if (!response.ok) {
+    throw await parseAgentUpdateError(response, fallbackMessage)
+  }
+  return normalizeWidgetAppearance(await response.json())
+}
+
+export async function readWidgetAppearanceImage(
+  response: Response,
+  fallbackMessage: string,
+): Promise<string> {
+  if (!response.ok) {
+    throw await parseAgentUpdateError(response, fallbackMessage)
+  }
+  const data = await response.json()
+  if (typeof data?.url !== "string" || !data.url) {
+    throw new Error(fallbackMessage)
+  }
+  return data.url
+}
+
+function widgetAppearanceImageForm(file: File): FormData {
+  const form = new FormData()
+  form.append("file", file)
+  return form
+}
+
+export function widgetAppearanceApi(ownerPath: string) {
+  const base = `${getApiUrl()}/api/${ownerPath}/widget-appearance`
+  return {
+    load: async () =>
+      readWidgetAppearance(await apiRequest(base), "Failed to load the widget appearance"),
+    save: async (appearance: WidgetAppearance) =>
+      readWidgetAppearance(
+        await apiRequest(base, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(appearance),
+        }),
+        "Failed to save the widget appearance",
+      ),
+    upload: async (file: File) =>
+      readWidgetAppearanceImage(
+        await apiRequest(`${base}/images`, { method: "POST", body: widgetAppearanceImageForm(file) }),
+        "Failed to upload the image",
+      ),
+  }
+}
+
+export function agentWidgetAppearanceApi(agentId: number | string) {
+  return widgetAppearanceApi(`agents/${encodeURIComponent(String(agentId))}`)
+}
+
+export function workforceWidgetAppearanceApi(workforceId: number | string) {
+  return widgetAppearanceApi(`workforces/${encodeURIComponent(String(workforceId))}`)
+}

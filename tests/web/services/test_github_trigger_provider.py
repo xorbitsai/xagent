@@ -1235,7 +1235,8 @@ def test_teardown_ignores_a_same_repository_trigger_that_reused_the_id(
 OWNER_KEY = "toby:ws-1:member-1"
 
 
-def _create_with_key(db, user, agent, account, key, **extra):
+def _create_with_key(db, user, agent, account, key, trusted=..., **extra):
+    """Create as a trusted caller that vouches for ``key`` (default) or not."""
     return create_agent_trigger(
         db,
         user_id=user.id,
@@ -1247,6 +1248,7 @@ def _create_with_key(db, user, agent, account, key, **extra):
             "resource_owner_key": key,
             **extra,
         },
+        resource_owner_key=key if trusted is ... else trusted,
     )[0]
 
 
@@ -1352,3 +1354,43 @@ def test_unkeyed_trigger_never_reaches_an_owned_account(db_session, owner, githu
             config={"repository": "Acme/Widgets", "oauth_account_id": member.id},
         )
     assert github.calls == []
+
+
+def test_config_owner_key_needs_a_trusted_caller_to_vouch_for_it(
+    db_session, owner, github
+):
+    """A key typed into public trigger JSON is not authority to use that grant."""
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    for trusted in (None, "toby:ws-1:someone-else"):
+        with pytest.raises(TriggerServiceError):
+            _create_with_key(db_session, user, agent, member, OWNER_KEY, trusted)
+    assert github.calls == []
+
+
+def test_stored_owner_key_can_be_resent_without_a_trusted_caller(
+    db_session, owner, github
+):
+    user, agent = owner
+    member = _connect_github(
+        db_session, user, provider_user_id="2", resource_owner_key=OWNER_KEY
+    )
+    trigger = _create_with_key(db_session, user, agent, member, OWNER_KEY)
+    update_agent_trigger(
+        db_session,
+        user_id=user.id,
+        agent_id=agent.id,
+        trigger_id=trigger.id,
+        updates={
+            "config": {
+                "repository": "Acme/Widgets",
+                "oauth_account_id": member.id,
+                "resource_owner_key": OWNER_KEY,
+                "event_types": ["push"],
+            }
+        },
+    )
+    assert trigger.config["event_types"] == ["push"]
+    assert trigger.config["resource_owner_key"] == OWNER_KEY

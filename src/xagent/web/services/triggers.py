@@ -697,6 +697,7 @@ def _validate_config(
     trigger_type: str,
     config: dict[str, Any],
     existing_config: dict[str, Any] | None = None,
+    trusted_resource_owner_key: str | None = None,
 ) -> str | None:
     """Validate config against the typed schema; return the resource identity.
 
@@ -709,6 +710,11 @@ def _validate_config(
     ``existing_config`` (an update's previous stored config, absent on
     create) enables narrow backward-compat leniency for legacy scheduled
     configs — see ``_tolerate_legacy_timezone_field``.
+
+    ``trusted_resource_owner_key`` is the owner namespace the *caller* has
+    already authorized from server-side context (a member-scoped integration).
+    A ``resource_owner_key`` inside the user-supplied config is never an
+    authority by itself; see ``_authorize_github_owner_key``.
     """
     if not isinstance(config, dict):
         raise TriggerServiceError("config must be an object")
@@ -739,6 +745,11 @@ def _validate_config(
             oauth_account_id=getattr(typed, "oauth_account_id", None),
         )
     if trigger_type == TriggerType.GITHUB.value:
+        _authorize_github_owner_key(
+            typed.resource_owner_key,
+            trusted_key=trusted_resource_owner_key,
+            existing_config=existing_config,
+        )
         _resolve_github_account_id(
             db,
             user_id=user_id,
@@ -751,6 +762,27 @@ def _validate_config(
         # hook exists.
         return str(typed.repository).lower()
     return None
+
+
+def _authorize_github_owner_key(
+    requested_key: str | None,
+    *,
+    trusted_key: str | None,
+    existing_config: dict[str, Any] | None,
+) -> None:
+    """Accept a config's owner namespace only when something trusted vouches.
+
+    The key selects another namespace's OAuth grant, so JSON from a public
+    request cannot grant it. It is accepted when the calling service passed the
+    same key as ``trusted_key``, or when it equals the key already stored on
+    this trigger (a previously authorized binding being resent unchanged).
+    """
+    if requested_key is None or requested_key == trusted_key:
+        return
+    stored = (existing_config or {}).get("resource_owner_key")
+    if stored is not None and requested_key == stored:
+        return
+    raise TriggerServiceError("GitHub account not found")
 
 
 def _resolve_github_account_id(
@@ -1047,6 +1079,7 @@ def create_agent_trigger(
     prompt_template: str | None = None,
     secret: str | None = None,
     executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     agent = get_owned_agent(db, user_id=user_id, agent_id=agent_id)
     if agent is None:
@@ -1062,6 +1095,7 @@ def create_agent_trigger(
         prompt_template=prompt_template,
         secret=secret,
         executor=executor,
+        resource_owner_key=resource_owner_key,
     )
 
 
@@ -1077,6 +1111,7 @@ def create_workforce_trigger(
     prompt_template: str | None = None,
     secret: str | None = None,
     executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     """Create a workforce-owned trigger (workforce access checked by caller).
 
@@ -1099,6 +1134,7 @@ def create_workforce_trigger(
         prompt_template=prompt_template,
         secret=secret,
         executor=executor,
+        resource_owner_key=resource_owner_key,
     )
 
 
@@ -1115,6 +1151,7 @@ def _create_trigger(
     prompt_template: str | None = None,
     secret: str | None = None,
     executor: str | None = None,
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     if (agent_id is None) == (workforce_id is None):
         raise TriggerServiceError(
@@ -1130,6 +1167,7 @@ def _create_trigger(
         user_id=user_id,
         trigger_type=resolved_type,
         config=resolved_config,
+        trusted_resource_owner_key=resource_owner_key,
     )
 
     plain_secret: str | None = None
@@ -1183,13 +1221,20 @@ def update_agent_trigger(
     agent_id: int,
     trigger_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     trigger = get_owned_trigger(
         db, user_id=user_id, agent_id=agent_id, trigger_id=trigger_id
     )
     if trigger is None:
         raise TriggerNotFoundError("Trigger not found")
-    return _apply_trigger_updates(db, trigger, user_id=user_id, updates=updates)
+    return _apply_trigger_updates(
+        db,
+        trigger,
+        user_id=user_id,
+        updates=updates,
+        resource_owner_key=resource_owner_key,
+    )
 
 
 def update_workforce_trigger(
@@ -1199,6 +1244,7 @@ def update_workforce_trigger(
     workforce_id: int,
     trigger_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     """Update a workforce-owned trigger (workforce access checked by caller)."""
     trigger = get_workforce_trigger(
@@ -1206,7 +1252,13 @@ def update_workforce_trigger(
     )
     if trigger is None:
         raise TriggerNotFoundError("Trigger not found")
-    return _apply_trigger_updates(db, trigger, user_id=user_id, updates=updates)
+    return _apply_trigger_updates(
+        db,
+        trigger,
+        user_id=user_id,
+        updates=updates,
+        resource_owner_key=resource_owner_key,
+    )
 
 
 def _apply_trigger_updates(
@@ -1215,6 +1267,7 @@ def _apply_trigger_updates(
     *,
     user_id: int,
     updates: dict[str, Any],
+    resource_owner_key: str | None = None,
 ) -> tuple[AgentTrigger, str | None]:
     old_type = str(trigger.type)
     old_enabled = bool(trigger.enabled)
@@ -1238,6 +1291,7 @@ def _apply_trigger_updates(
             trigger_type=str(trigger.type),
             config=config,
             existing_config=old_config,
+            trusted_resource_owner_key=resource_owner_key,
         )
         setattr(trigger, "config", config)
         if (

@@ -3139,7 +3139,6 @@ async def _ensure_collection_access(
     collection_name: str,
     user: User,
     *,
-    hide_missing: bool = False,
     allow_create: bool = False,
     taken_name_is_conflict: Optional[bool] = None,
 ) -> None:
@@ -3147,21 +3146,20 @@ async def _ensure_collection_access(
 
     Rules:
     - Admin users always pass.
-    - If collection exists but is not visible to current user: raise 403, or 409
-      when the caller is naming a new collection (the name is merely taken -- it is
-      not an access violation). ``taken_name_is_conflict`` decides; it defaults to
+    - If the collection is not visible to the current user and the caller cannot
+      be naming a new one (``allow_create`` is False): raise 403. Foreign and
+      missing names answer identically, so the status code is not an existence
+      oracle.
+    - If the caller may be naming a new collection: the global listing decides.
+      A name no collection holds is allowed (first ingest / config); a name
+      another tenant holds is a 409 naming conflict, or a 403 when
+      ``taken_name_is_conflict`` is False. ``taken_name_is_conflict`` defaults to
       ``allow_create`` because most creating callers do carry a user-typed name.
       Pass it explicitly for a caller that accepts unknown names without asking
       for one -- there a foreign name really is an access attempt, and "pick a
       different name" is nonsense on a form with no name field.
-    - If collection does not exist globally: when ``allow_create`` is True, allow
-      (first ingest / config for a new collection name); otherwise raise 404, or
-      403 when ``hide_missing`` is True.
     - If ``list_collections`` returns ``status != "success"``, raise 503 (do not
       infer access from an empty list after a storage read failure).
-    - ``hide_missing`` wins over ``allow_create``: it short-circuits to 403 before
-      the global lookup, so a caller passing both never reaches the 409 branch.
-      No caller passes both today.
     """
     if bool(user.is_admin):
         return
@@ -3175,9 +3173,9 @@ async def _ensure_collection_access(
     if any(c.name == collection_name for c in visible.collections):
         return
 
-    # hide_missing=True masks existence details as 403, so a global listing adds
-    # no behavioral value on this path and only costs an extra storage call.
-    if hide_missing:
+    # A global listing would separate an existing foreign name from a missing one,
+    # so callers that are not naming a new collection stop here.
+    if not allow_create:
         raise HTTPException(
             status_code=403,
             detail=f"Access denied for collection: {collection_name}",
@@ -3189,11 +3187,7 @@ async def _ensure_collection_access(
         stage="list_all_collections_for_access_check",
     )
     if not any(c.name == collection_name for c in all_collections.collections):
-        if allow_create:
-            return
-        raise HTTPException(
-            status_code=404, detail=f"Collection not found: {collection_name}"
-        )
+        return
 
     name_is_being_picked = (
         allow_create if taken_name_is_conflict is None else taken_name_is_conflict
@@ -3235,7 +3229,7 @@ async def _ensure_collection_access_for_document_delete(
         return
 
     try:
-        await _ensure_collection_access(collection_name, user, hide_missing=True)
+        await _ensure_collection_access(collection_name, user)
     except HTTPException as exc:
         if exc.status_code != 403:
             raise
@@ -3363,7 +3357,7 @@ async def set_collection_rerank_model(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     normalized = (rerank_model_id or "").strip() or None
 
@@ -5166,7 +5160,7 @@ async def search(
             detail="embedding_model_id is required",
         )
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     # Build configuration from individual parameters
     config = SearchConfig(
@@ -6626,9 +6620,9 @@ async def check_documents_exist_api(
         # naming conflict. Only an existing collection's detail page calls it.
         # Trade-off: ``allow_create=True`` used to wave through any lag between
         # ``list_collections`` and the vector store, so a collection missing from
-        # the listing now answers 403 (present globally) or 404 (absent) instead
-        # of being allowed. The caller is fail-open -- it warns and uploads
-        # anyway -- so a missed duplicate warning is the whole cost.
+        # the listing now answers 403 instead of being allowed. The caller is
+        # fail-open -- it warns and uploads anyway -- so a missed duplicate
+        # warning is the whole cost.
         await _ensure_collection_access(safe_collection, _user)
 
         # Fetch document records through the API compatibility boundary.
@@ -7400,7 +7394,7 @@ async def rename_collection_api(
     )
 
     # Access control check
-    await _ensure_collection_access(safe_old_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_old_collection, _user)
     await ensure_collection_writable_async(safe_old_collection)
 
     # Validate that target collection doesn't exist or user has access
@@ -7686,7 +7680,7 @@ async def get_parse_result_api(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="read")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user)
 
     try:
         elements, actual_parse_hash = reconstruct_parse_result_from_db(

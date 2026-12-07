@@ -186,7 +186,7 @@ def test_validation_preserves_private_and_widget_authority(
         f"/api/files/preview/{file.file_id}?validation_only=true",
         headers=create_auth_headers(other),
     )
-    assert private.status_code == 403
+    assert private.status_code == 404
     public = client.get(
         f"/api/files/public/preview/{file.file_id}?validation_only=true"
     )
@@ -355,7 +355,7 @@ class TestAdminFileAccess:
             f"/api/files/download/{uploaded_file.file_id}", headers=user_headers
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_regular_user_cannot_get_signed_redirect_for_other_user_file(
         self, test_db, temp_uploads_dir, monkeypatch
@@ -416,7 +416,7 @@ class TestAdminFileAccess:
                 headers=user_headers,
                 follow_redirects=False,
             )
-            assert response.status_code == 403
+            assert response.status_code == 404
 
     def test_missing_file_id_returns_404(self, test_db, temp_uploads_dir):
         admin_user, regular_user, test_app, session = test_db
@@ -837,9 +837,9 @@ class TestAdminFileAccess:
         self, test_db, temp_uploads_dir
     ):
         # Minting a ticket never checks ownership -- it defers to the same
-        # _check_file_access the Bearer path enforces at redemption time. A
-        # ticket minted for a file the caller doesn't own must still 403
-        # rather than leak the file.
+        # access check the Bearer path enforces at redemption time. A ticket
+        # minted for a file the caller doesn't own must still 404 rather than
+        # leak the file, as if it did not exist.
         admin_user, regular_user, test_app, session = test_db
         del admin_user
         another_user = User(
@@ -882,7 +882,7 @@ class TestAdminFileAccess:
             f"/api/files/preview/{owners_file.file_id}", params={"ticket": ticket}
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_stream_ticket_cannot_bypass_ownership_check_for_legacy_file_id(
         self, test_db, temp_uploads_dir, monkeypatch
@@ -940,7 +940,7 @@ class TestAdminFileAccess:
             params={"ticket": ticket},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
     def test_stream_ticket_mint_and_redeem_for_slash_bearing_legacy_file_id(
         self, test_db, temp_uploads_dir, monkeypatch
@@ -2133,3 +2133,171 @@ def test_direct_two_argument_call_stays_unscoped():
     user = User(id=7, username="direct", password_hash="x", is_admin=False)
     result = asyncio.run(files_module.issue_preview_stream_ticket("some-file", user))
     assert result["path"].startswith("/api/files/preview/some-file?ticket=")
+
+
+# A foreign file and a missing one must be indistinguishable (issue #4161).
+MISSING_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+@pytest.mark.parametrize("route", ["download", "preview", "preview-pdf"])
+def test_foreign_registered_file_matches_missing_file(test_db, temp_uploads_dir, route):
+    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    headers = create_auth_headers(other)
+    foreign = client.get(f"/api/files/{route}/{file.file_id}", headers=headers)
+    missing = client.get(f"/api/files/{route}/{MISSING_UUID}", headers=headers)
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json() == {"detail": "File not found"}
+
+
+def test_foreign_registered_file_delete_matches_missing_file(test_db, temp_uploads_dir):
+    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    headers = create_auth_headers(other)
+    foreign = client.delete(f"/api/files/{file.file_id}", headers=headers)
+    missing = client.delete(f"/api/files/{MISSING_UUID}", headers=headers)
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json() == {"detail": "File not found"}
+    assert Path(str(file.storage_path)).exists()
+
+
+@pytest.mark.parametrize("route", ["download", "preview"])
+def test_admin_still_reads_another_users_registered_file(
+    test_db, temp_uploads_dir, route
+):
+    admin, _owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    response = client.get(
+        f"/api/files/{route}/{file.file_id}", headers=create_auth_headers(admin)
+    )
+    assert response.status_code == 200, response.text
+    assert response.content == b"owner bytes"
+
+
+LEGACY_ROUTES = ["download", "preview", "preview-pdf", "delete", "stream-ticket"]
+
+
+def _legacy_request(client: TestClient, route: str, headers: dict, path: str):
+    encoded = quote(path, safe="")
+    if route == "stream-ticket":
+        minted = client.get(f"/api/files/stream-tickets/{encoded}", headers=headers)
+        assert minted.status_code == 200, minted.text
+        return client.get(minted.json()["path"])
+    if route == "delete":
+        return client.delete(f"/api/files/{encoded}", headers=headers)
+    return client.get(f"/api/files/{route}/{encoded}", headers=headers)
+
+
+@pytest.mark.parametrize("route", LEGACY_ROUTES)
+def test_foreign_legacy_path_matches_missing_legacy_path(
+    test_db, temp_uploads_dir, monkeypatch, route
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    # The caller's own uploads root must exist -- resolve_legacy_file_path
+    # scans it for a same-named file, which is what lets a ".." path reach
+    # another user's tree while owner_user_id stays the caller's own.
+    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    base = f"web_task_{file.task_id}/output"
+    headers = create_auth_headers(other)
+    for name in ("note.txt", "missing.txt"):
+        response = _legacy_request(client, route, headers, f"{base}/{name}")
+        assert response.status_code == 404
+        assert response.json() == {"detail": "File not found"}
+
+
+@pytest.mark.parametrize("route", LEGACY_ROUTES)
+def test_foreign_legacy_traversal_matches_missing_legacy_path(
+    test_db, temp_uploads_dir, monkeypatch, route
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    base = f"../user_{file.user_id}/web_task_{file.task_id}/output"
+    headers = create_auth_headers(other)
+    for name in ("note.txt", "missing.txt"):
+        response = _legacy_request(client, route, headers, f"{base}/{name}")
+        assert response.status_code == 404
+        assert response.json() == {"detail": "File not found"}
+    assert Path(str(file.storage_path)).exists()
+
+
+@pytest.mark.parametrize("route", LEGACY_ROUTES)
+def test_absolute_legacy_path_matches_missing_absolute_path(
+    test_db, temp_uploads_dir, monkeypatch, tmp_path, route
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    _admin, _owner, other, client, _session, _file = _setup(test_db, temp_uploads_dir)
+    (temp_uploads_dir / f"user_{other.id}").mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside uploads")
+    headers = create_auth_headers(other)
+    for path in (str(outside), str(tmp_path / "missing-outside.txt")):
+        response = _legacy_request(client, route, headers, path)
+        assert response.status_code == 404
+        assert response.json() == {"detail": "File not found"}
+    assert outside.exists()
+
+
+@pytest.mark.parametrize("route", ["download", "delete"])
+def test_non_admin_still_reaches_own_legacy_path(
+    test_db, temp_uploads_dir, monkeypatch, route
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    _admin, owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    path = f"web_task_{file.task_id}/output/note.txt"
+    response = _legacy_request(client, route, create_auth_headers(owner), path)
+    assert response.status_code == 200, response.text
+    if route == "download":
+        assert response.content == b"owner bytes"
+    else:
+        assert not Path(str(file.storage_path)).exists()
+
+
+@pytest.mark.parametrize("route", ["download", "delete"])
+def test_non_admin_still_reaches_own_absolute_path(
+    test_db, temp_uploads_dir, monkeypatch, route
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    _admin, owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    response = _legacy_request(
+        client, route, create_auth_headers(owner), str(file.storage_path)
+    )
+    assert response.status_code == 200, response.text
+    if route == "download":
+        assert response.content == b"owner bytes"
+    else:
+        assert not Path(str(file.storage_path)).exists()
+
+
+def test_admin_still_reads_another_users_legacy_path(
+    test_db, temp_uploads_dir, monkeypatch
+):
+    import xagent.web.api.legacy_file as legacy_file_module
+
+    monkeypatch.setattr(legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir)
+    admin, _owner, _other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    path = quote(f"web_task_{file.task_id}/output/note.txt", safe="")
+    response = client.get(
+        f"/api/files/download/{path}", headers=create_auth_headers(admin)
+    )
+    assert response.status_code == 200, response.text
+    assert response.content == b"owner bytes"
+
+
+def test_unscoped_stream_ticket_mint_does_not_reveal_existence(
+    test_db, temp_uploads_dir
+):
+    _admin, _owner, other, client, _session, file = _setup(test_db, temp_uploads_dir)
+    headers = create_auth_headers(other)
+    foreign = client.get(f"/api/files/stream-tickets/{file.file_id}", headers=headers)
+    missing = client.get(f"/api/files/stream-tickets/{MISSING_UUID}", headers=headers)
+    assert foreign.status_code == missing.status_code == 200
+    assert set(foreign.json()) == set(missing.json()) == {"path"}

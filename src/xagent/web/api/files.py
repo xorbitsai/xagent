@@ -1341,16 +1341,20 @@ def _resolve_file_path(
             .first()
         )
         if file_record:
+            owner_user_id = _file_user_id_value(file_record)
+            if owner_user_id != user_id and not _is_admin_user_by_id(db, user_id):
+                raise HTTPException(status_code=404, detail="File not found")
             return (
                 file_record,
                 Path(str(file_record.storage_path)),
-                _file_user_id_value(file_record),
+                owner_user_id,
             )
 
     # For legacy paths, resolve from filesystem
     # First try to find in current user's directory
     file_path = resolve_legacy_file_path(file_id_or_path, user_id)
     owner_user_id = user_id
+    is_admin = _is_admin_user_by_id(db, user_id)
 
     # If not found and user is admin, try to infer owner from path and search all users
     if file_path is None:
@@ -1362,13 +1366,21 @@ def _resolve_file_path(
                 owner_user_id = inferred_user_id
 
         # If still not found and user is admin, try searching in all user directories
-        if file_path is None and _is_admin_user_by_id(db, user_id):
+        if file_path is None and is_admin:
             result = resolve_legacy_file_path_cross_user(file_id_or_path)
             if result is not None:
                 file_path, owner_user_id = result
 
     if file_path is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+    # A foreign file must look missing: ".." and absolute paths resolve outside
+    # the caller's own uploads root while owner_user_id stays the caller's.
+    if not is_admin:
+        if not _is_under_uploads(file_path, user_id):
+            raise HTTPException(status_code=404, detail="File not found")
+        if owner_user_id != user_id:
+            raise HTTPException(status_code=404, detail="File not found")
 
     # Try to find a matching database record (might exist for backfilled files)
     file_record = (
@@ -1774,9 +1786,6 @@ async def download_file(
             ),
         )
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         media_type = guess_media_type(file_name)
 
@@ -2266,9 +2275,6 @@ async def preview_file(
                 public_validation=via_stream_ticket,
             )
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         media_type = guess_media_type(file_name)
 
@@ -2357,8 +2363,6 @@ async def preview_pptx_as_pdf(
         else:
             _ensure_under_uploads(full_path, owner_user_id)
     else:
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = full_path.name
         _ensure_under_uploads(full_path, owner_user_id)
 
@@ -2685,9 +2689,6 @@ async def delete_file(
         _check_file_access(file_record, user)
         file_name = str(file_record.filename)
     else:
-        # For legacy files without records, check ownership
-        if owner_user_id != _user_id_value(user) and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="Access denied")
         file_name = file_path.name
 
     _ensure_under_uploads(file_path, owner_user_id)

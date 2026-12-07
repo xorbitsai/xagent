@@ -140,13 +140,25 @@ describe("widget launcher appearance", () => {
     expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
     expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
 
+    // The entrance finishes before the appearance arrives.
+    const ended = new Event("animationend")
+    Object.defineProperty(ended, "animationName", { value: "xagent-widget-fab-enter" })
+    fab().dispatchEvent(ended)
+    expect(fab()).toHaveClass("xagent-widget-fab-enter")
+
     vi.useRealTimers()
     resolve(Response.json({ launcher_color: "#ff0000", launcher_animation: "pulse" }))
     await settle()
 
     expect(fab().style.backgroundColor).toBe("rgb(255, 0, 0)")
     expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+    // The pulse rule lists the entrance again, so the enter class must still be
+    // there: its finished animation keeps its name in the list and does not
+    // restart (dropping the class would make the pulse replay the entrance).
     expect(fab()).toHaveClass("xagent-widget-fab-enter")
+    const css = document.querySelector("style")?.textContent ?? ""
+    expect(css).toMatch(/\.xagent-widget-fab-enter \{\s*animation: xagent-widget-fab-enter 0\.3s ease-out backwards;/)
+    expect(css).toMatch(/\.xagent-widget-fab-pulse \{\s*animation: xagent-widget-fab-enter 0\.3s ease-out backwards,/)
   })
 
   it("ignores values that do not pass its own checks", async () => {
@@ -242,23 +254,6 @@ describe("widget launcher appearance", () => {
     fab().click()
     expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
     expect(fab()).not.toHaveClass("xagent-widget-fab-enter")
-  })
-
-  it("drops each animation class once its animation has run", async () => {
-    appearanceFetch.mockReturnValueOnce(appearanceResponse({ launcher_animation: "pulse" }))
-    runWidget()
-    await settle()
-
-    const ended = (animationName: string) => {
-      const event = new Event("animationend")
-      Object.defineProperty(event, "animationName", { value: animationName })
-      fab().dispatchEvent(event)
-    }
-    ended("xagent-widget-fab-enter")
-    expect(fab()).not.toHaveClass("xagent-widget-fab-enter")
-    expect(fab()).toHaveClass("xagent-widget-fab-pulse")
-    ended("xagent-widget-fab-pulse")
-    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
   })
 
   it("reveals the launcher at once when the panel opens while the appearance loads", () => {

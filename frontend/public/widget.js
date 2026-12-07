@@ -539,6 +539,11 @@
       animation: xagent-widget-fab-enter 0.3s ease-out backwards;
     }
 
+    /* Repeats the entrance so adding the pulse keeps it: the enter class stays
+       on until the panel opens, so a pulse that arrives after the entrance
+       finds the same animation name already finished and does not replay it.
+       openPanel() drops both classes, so the mobile rule that hides the
+       launcher while the panel is open cannot replay them either. */
     .xagent-widget-fab-pulse {
       animation: xagent-widget-fab-enter 0.3s ease-out backwards,
         xagent-widget-fab-pulse 1.6s ease-out 0.5s 3;
@@ -1167,15 +1172,6 @@
   if (attributePulseColor) {
     fab.style.setProperty('--xagent-widget-pulse-color', attributePulseColor);
   }
-  // Each animation runs once: a launcher that is hidden and shown again (the
-  // mobile panel hides it while open) must not replay it.
-  fab.addEventListener('animationend', function (event) {
-    if (event.animationName === 'xagent-widget-fab-enter') {
-      fab.classList.remove('xagent-widget-fab-enter');
-    } else if (event.animationName === 'xagent-widget-fab-pulse') {
-      fab.classList.remove('xagent-widget-fab-pulse');
-    }
-  });
   showClosedIcon();
   // In the no-ready mobile states, this is the only dismiss control the
   // panel has at all -- an unlabeled icon-only button leaves a screen

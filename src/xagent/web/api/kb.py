@@ -3363,7 +3363,7 @@ async def set_collection_rerank_model(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
 
     normalized = (rerank_model_id or "").strip() or None
 
@@ -5166,7 +5166,7 @@ async def search(
             detail="embedding_model_id is required",
         )
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
 
     # Build configuration from individual parameters
     config = SearchConfig(
@@ -6626,10 +6626,10 @@ async def check_documents_exist_api(
         # naming conflict. Only an existing collection's detail page calls it.
         # Trade-off: ``allow_create=True`` used to wave through any lag between
         # ``list_collections`` and the vector store, so a collection missing from
-        # the listing now answers 403 (present globally) or 404 (absent) instead
-        # of being allowed. The caller is fail-open -- it warns and uploads
-        # anyway -- so a missed duplicate warning is the whole cost.
-        await _ensure_collection_access(safe_collection, _user)
+        # the listing now answers 403 instead of being allowed. The caller is
+        # fail-open -- it warns and uploads anyway -- so a missed duplicate
+        # warning is the whole cost.
+        await _ensure_collection_access(safe_collection, _user, hide_missing=True)
 
         # Fetch document records through the API compatibility boundary.
         records = list_document_records(
@@ -7400,7 +7400,7 @@ async def rename_collection_api(
     )
 
     # Access control check
-    await _ensure_collection_access(safe_old_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_old_collection, _user, hide_missing=True)
     await ensure_collection_writable_async(safe_old_collection)
 
     # Validate that target collection doesn't exist or user has access
@@ -7686,7 +7686,7 @@ async def get_parse_result_api(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="read")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=False)
+    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
 
     try:
         elements, actual_parse_hash = reconstruct_parse_result_from_db(

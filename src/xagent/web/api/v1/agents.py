@@ -366,6 +366,76 @@ async def update_agent(
     return _agent_detail(detail)
 
 
+@router.post("/{agent_id}/publish", response_model=V1AgentDetail)
+async def publish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Publish an agent the key holder can manage, as the web app does.
+
+    A published agent can be used through the public chat widget (when it is
+    enabled and the request's origin is allowed), the share link (when sharing
+    is on), A2A, by other agents that call it, in workforces, and by
+    integrations that require a published agent. Starting a task with a runtime
+    key or a personal key does not depend on this.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is already published is returned as it is: nothing is written and
+    ``published_at`` keeps its value. The response is the configuration read
+    again once the change is stored. It is 404 if the holder can no longer see
+    the agent by then, although the change is stored. A 500 may come after the
+    change was stored; sending the request again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=True,
+    )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
+@router.post("/{agent_id}/unpublish", response_model=V1AgentDetail)
+async def unpublish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Unpublish an agent the key holder can manage, as the web app does.
+
+    The public chat widget, the share link, A2A, calls from other agents,
+    workforces, and integrations that require a published agent stop working
+    with this agent from their next request. Starting a task with a runtime
+    key or a personal key is not affected, and neither is an integration
+    that was already set up with the agent.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is not published is returned as it is and nothing is written. The
+    response is the configuration read again once the change is stored. It is
+    404 if the holder can no longer see the agent by then, although the change
+    is stored. A 500 may come after the change was stored; sending the request
+    again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=False,
+    )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
 @router.get("/{agent_id}/assignable-models", response_model=list[V1ModelForAgent])
 async def list_agent_assignable_models(
     # ``agents.id`` is a 32-bit integer column.

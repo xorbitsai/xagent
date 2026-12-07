@@ -30,6 +30,7 @@ from ..models.agent import (
     AGENT_TEMPLATE_QUICK_ACCESS_UNIQUE_INDEX,
     Agent,
     AgentOrigin,
+    AgentStatus,
 )
 from ..models.agent_api_key import AgentApiKey
 from ..models.database import get_session_local, release_db_connection_if_clean
@@ -1305,6 +1306,16 @@ def _agent_response_snapshot(payload: dict[str, Any]) -> AgentResponseSnapshot:
     )
 
 
+def _agent_detail_snapshot(
+    db: Session, store: AgentStore, agent: Agent, user_id: int
+) -> AgentDetailSnapshot:
+    """The detached full configuration of ``agent`` as ``user_id`` sees it."""
+    return AgentDetailSnapshot(
+        agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
+        unresolved_models=unresolved_models(db, agent, user_id),
+    )
+
+
 def _runtime_key_snapshot(
     response: APIKeyGenerateResponse | None,
 ) -> RuntimeKeySnapshot | None:
@@ -1774,6 +1785,105 @@ class AgentManagementRuntime:
                 agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
                 unresolved_models=unresolved_models(db, agent, user_id),
             )
+
+    async def set_agent_published(
+        self,
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        published: bool,
+    ) -> AgentDetailSnapshot | None:
+        """Publish or unpublish an agent the user can manage.
+
+        :meth:`_set_agent_published_sync` has the contract.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._set_agent_published_sync(
+                user_id=user_id,
+                key_prefix=key_prefix,
+                agent_id=agent_id,
+                published=published,
+            )
+        )
+
+    @staticmethod
+    def _set_agent_published_sync(
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        published: bool,
+    ) -> AgentDetailSnapshot | None:
+        """Publish or unpublish through the write the web app uses, then read
+        the agent again.
+
+        ``None`` is returned when the user cannot manage the agent, and when
+        the read after the write finds nothing although the change is stored.
+
+        An agent already in the requested state is neither written nor logged;
+        the response is built from its row. Only ``published`` status counts
+        as published, so an ``archived`` agent is published by a publish
+        request and is left as it is by an unpublish request, which is what
+        :meth:`AgentStore.publish_agent` and :meth:`AgentStore.unpublish_agent`
+        do to it.
+
+        No row lock is taken. The write functions set only ``status`` and
+        ``published_at`` and take no lock, as the web app does not, so they
+        cannot overwrite another column a concurrent update writes. Two
+        concurrent opposite requests end with whichever commits last. On
+        SQLite the write lock is not taken first either, so a busy database
+        can fail the request.
+
+        A cancelled request does not stop this worker, so the log line is
+        written here. An exception from the write function may have come
+        before or after the commit, which cannot be told apart here, so it is
+        logged as an unknown outcome and re-raised. Retrying the same request
+        is safe: a change that was stored is already the requested state.
+        """
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            store = AgentStore(db)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            already = (agent.status == AgentStatus.PUBLISHED) == published
+            if not already:
+                try:
+                    written = (
+                        store.publish_agent(user_id, agent_id)
+                        if published
+                        else store.unpublish_agent(user_id, agent_id)
+                    )
+                except BaseException:
+                    logger.error(
+                        "personal key agent publish outcome unknown: "
+                        "key_prefix=%s user_id=%d agent_id=%d published=%s",
+                        key_prefix,
+                        user_id,
+                        agent_id,
+                        published,
+                    )
+                    raise
+                if written is None:
+                    return None
+                logger.info(
+                    "personal key agent publish: key_prefix=%s user_id=%d "
+                    "agent_id=%d published=%s",
+                    key_prefix,
+                    user_id,
+                    agent_id,
+                    published,
+                )
+            # A query does not overwrite the attributes of an object the
+            # session holds, so the session's copy is expired before the
+            # agent is read again with the same team scope.
+            db.expire(agent)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            return _agent_detail_snapshot(db, store, agent, user_id)
 
     async def list_usable_models(
         self, *, user_id: int

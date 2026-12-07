@@ -1361,9 +1361,12 @@ def _rollback_raised_staged_document_ingestion(
     from ..api.kb import _raised_ingestion_rollback_result
 
     file_id = payload.get("file_id")
-    try:
-        if not file_id or not _is_staged_document_generation_latest(db, payload):
-            return
+
+    def roll_back() -> None:
+        # Rebuilt under the fence: the listing says whether this run registered
+        # the shared document row, and that verdict decides whether the rollback
+        # deletes it. Listing outside the fence would let an admission land
+        # between the answer and the deletion it licenses.
         result = asyncio.run(
             _raised_ingestion_rollback_result(
                 collection_name=str(payload["collection"]),
@@ -1378,6 +1381,19 @@ def _rollback_raised_staged_document_ingestion(
         _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=KBApiOperationResult(result=result)
         )
+
+    try:
+        if not file_id:
+            return
+        with _staged_document_generation_lock(db, payload) as current:
+            if current:
+                roll_back()
+                return
+        # The fence could not be taken: the same fallback the terminal rollback
+        # takes. Roll back what this run raised from only while it still owns
+        # the target, and treat a superseded run as having nothing left to undo.
+        if _is_staged_document_generation_latest(db, payload):
+            roll_back()
     except BackgroundJobHandlerError:
         raise
     except Exception:

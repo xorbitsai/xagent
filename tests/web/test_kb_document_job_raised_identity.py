@@ -207,6 +207,105 @@ def test_last_attempt_raise_keeps_other_documents_of_the_collection(
     assert _collection_exists("coll")
 
 
+def test_the_raised_rollback_holds_an_admission_off_the_deletion_it_makes(
+    test_env, temp_uploads
+) -> None:
+    """The rollback of a raised last attempt is fenced like the other ones.
+
+    The row it deletes is the one every upload of the path stores under the same
+    deterministic document id, so the listing that says this run registered it
+    and the deletion it licenses are one step with admission: an upload of the
+    same path that admits while the deletion runs waits for it instead of
+    landing in the middle of it.
+    """
+    import threading
+
+    from xagent.web.models.background_job import BackgroundJobType
+    from xagent.web.services.background_jobs import create_background_job
+    from xagent.web.services.kb_ingest_targets import is_latest_kb_ingest_generation
+
+    seen: dict[str, Any] = {}
+    job_id = _submit(test_env, b"new")
+    payload = _payload(test_env, job_id)
+    newer_generation = "d4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4"
+    SessionLocal = test_env[3]
+    db = SessionLocal()
+    try:
+        # The job row the newer upload's admission points at.
+        newer = create_background_job(
+            db,
+            user_id=int(payload["user_id"]),
+            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
+            payload={"collection": payload["collection"]},
+        )
+        newer_job_id = str(newer.id)
+    finally:
+        db.close()
+
+    admission_started = threading.Event()
+    admission_landed = threading.Event()
+    admission_errors: list[BaseException] = []
+
+    def admit_the_newer_upload() -> None:
+        try:
+            admission_started.set()
+            with SessionLocal() as other:
+                admit_kb_ingest_target(
+                    other,
+                    user_id=int(payload["user_id"]),
+                    collection=str(payload["collection"]),
+                    target_path=str(payload["target_path"]),
+                    file_id=str(payload["file_id"]),
+                    generation_id=newer_generation,
+                    job_id=newer_job_id,
+                    file_sha256="1" * 64,
+                )
+        except BaseException as exc:  # noqa: BLE001 - reported to the test
+            admission_errors.append(exc)
+        finally:
+            admission_landed.set()
+
+    admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
+    held_off: list[bool] = []
+    real_delete_document = kb_module.delete_document
+
+    def admit_a_newer_upload_while_the_deletion_runs(*args, **kwargs):
+        admission.start()
+        # Waited for, so a thread that has not been scheduled yet is not read
+        # as an admission the fence held off.
+        assert admission_started.wait(30)
+        held_off.append(not admission_landed.wait(0.5))
+        return real_delete_document(*args, **kwargs)
+
+    with patch.object(
+        kb_module, "delete_document", admit_a_newer_upload_while_the_deletion_runs
+    ):
+        outcome = _run(test_env, job_id, _register_then_raise(seen))
+
+    _assert_original_error(outcome)
+    assert held_off == [True], "the newer upload landed during the deletion"
+    admission.join(timeout=30)
+    assert not admission.is_alive()
+    assert admission_errors == []
+    # The deletion ran under the fence and took this run's row with it.
+    assert _list_refs(payload["file_id"]) == []
+    target = dict(
+        user_id=int(payload["user_id"]),
+        collection=str(payload["collection"]),
+        target_path=str(payload["target_path"]),
+    )
+    db = SessionLocal()
+    try:
+        assert is_latest_kb_ingest_generation(
+            db, **target, generation_id=newer_generation
+        )
+        assert not is_latest_kb_ingest_generation(
+            db, **target, generation_id=str(payload["generation_id"])
+        )
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("registers_again", [True, False])
 def test_earlier_attempts_keep_the_document_for_the_retry(
     test_env, temp_uploads, registers_again

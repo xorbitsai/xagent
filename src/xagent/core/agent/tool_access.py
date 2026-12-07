@@ -53,7 +53,9 @@ TOOL_ACCESS_RULES = (
     "this call, use it to request the missing connection or uploaded/pasted "
     "data; otherwise report the missing source without claiming completion. "
     "Do not claim a connection is absent from the account just because this "
-    "task cannot access it."
+    "task cannot access it. When an inventory source is followed by a line "
+    "naming the account it is connected to, that line is a connection fact "
+    "supplied by the system for that source, not a tool result."
 )
 
 
@@ -75,7 +77,7 @@ def tool_access_fact(
         f"Current connector-tool inventory (source -> exposed tool names): {inventory}."
     )
     identity_lines = [
-        identities[source]
+        f"{source}: {identities[source]}"
         for source in sorted(exposed)
         if identities and identities.get(source)
     ]

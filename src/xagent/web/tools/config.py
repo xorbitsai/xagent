@@ -6345,7 +6345,6 @@ class WebToolConfig(BaseToolConfig):
                                 getattr(server, "name", "<unknown>"),
                                 type(error).__name__,
                             )
-                            account_identity = None
                     if account_identity:
                         identity_app = (
                             app_info

@@ -2433,7 +2433,6 @@ class MCPToolAdapter(AbstractBaseTool):
         visibility: Optional[ToolVisibility] = None,
         allow_users: Optional[List[str]] = None,
         source_server: Optional[str] = None,
-        account_identity: Optional[str] = None,
         workspace: Any | None = None,
         durable_upload_fields: tuple[str, ...] = (),
         durable_upload_own_file_id: bool = False,
@@ -2507,7 +2506,6 @@ class MCPToolAdapter(AbstractBaseTool):
         self._visibility = visibility or ToolVisibility.PRIVATE
         self._allow_users = allow_users
         self.source_server = source_server
-        self.account_identity = account_identity
         self.source_kind = CONNECTOR_TYPE_MCP
         self._workspace = workspace
         self._durable_upload_fields = durable_upload_fields
@@ -5348,7 +5346,6 @@ def _build_mcp_tool_adapter(
     workspace: Any | None = None,
     concurrency_safe: bool = False,
     concurrent_tools: Optional[List[str]] = None,
-    account_identity: str | None = None,
     signed_upload: SignedUploadBinding | None = None,
     signed_upload_link: SignedUploadLink | None = None,
 ) -> MCPToolAdapter:
@@ -5362,7 +5359,6 @@ def _build_mcp_tool_adapter(
         visibility=visibility,
         allow_users=allow_users,
         source_server=source_server,
-        account_identity=account_identity,
         workspace=workspace,
         durable_upload_fields=_durable_upload_fields(server_name, mcp_tool.name),
         durable_upload_own_file_id=_durable_upload_has_own_file_id(
@@ -5719,7 +5715,6 @@ async def _load_direct_mcp_tools(
     workspace: Any | None = None,
     recorder: "_TransportRecorder | None" = None,
     discovery_cache: bool = False,
-    account_identity: str | None = None,
 ) -> MCPLoadResult:
     """Load MCP tools directly on the host.
 
@@ -5948,7 +5943,6 @@ async def _load_direct_mcp_tools(
                     workspace=workspace,
                     concurrency_safe=concurrency_safe,
                     concurrent_tools=concurrent_tools,
-                    account_identity=account_identity,
                     signed_upload=bindings_by_tool.get(mcp_tool.name),
                     signed_upload_link=links_by_tool.get(mcp_tool.name),
                 )
@@ -6162,7 +6156,6 @@ async def load_mcp_tools_as_agent_tools(
                         workspace=workspace,
                         concurrency_safe=_concurrency_safe,
                         concurrent_tools=_concurrent_tools,
-                        account_identity=account_identity,
                     )
 
                 try:
@@ -6252,7 +6245,6 @@ async def load_mcp_tools_as_agent_tools(
                         workspace=workspace,
                         recorder=recorder,
                         discovery_cache=discovery_cache,
-                        account_identity=account_identity,
                     ),
                     timeout_seconds,
                     recorder=recorder,

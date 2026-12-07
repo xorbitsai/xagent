@@ -1399,10 +1399,8 @@ class ToolFactory:
                                     connector_ref=ToolFactory._mcp_connector_refs(
                                         {server_name: configs_by_name[server_name]}
                                     ).get(server_name),
-                                    account_identity=(
-                                        ToolFactory._mcp_account_identities(
-                                            {server_name: configs_by_name[server_name]}
-                                        ).get(server_name)
+                                    account_identity=configs_by_name[server_name].get(
+                                        "account_identity"
                                     ),
                                 )
                             )

@@ -271,6 +271,7 @@ async def test_delete_collection_hook_failure_prevents_physical_delete() -> None
             side_effect=RuntimeError("hook failed"),
         ),
         patch("xagent.web.api.kb._perform_kb_collection_delete") as physical_delete,
+        patch("xagent.web.api.kb._caller_owns_collection_storage", return_value=True),
     ):
         with pytest.raises(HTTPException) as exc_info:
             await delete_collection_api(
@@ -308,6 +309,7 @@ async def test_batch_delete_continues_after_hook_failure_without_double_counting
             "xagent.web.api.kb._perform_kb_collection_delete",
             return_value=success,
         ) as physical_delete,
+        patch("xagent.web.api.kb._caller_owns_collection_storage", return_value=True),
     ):
         result = await batch_delete_collections_api(
             body=BatchDeleteCollectionsRequest(collection_names=["first", "second"]),

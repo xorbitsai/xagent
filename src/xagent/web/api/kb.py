@@ -3139,7 +3139,7 @@ async def _ensure_collection_access(
     collection_name: str,
     user: User,
     *,
-    hide_missing: bool = False,
+    hide_missing: Optional[bool] = None,
     allow_create: bool = False,
     taken_name_is_conflict: Optional[bool] = None,
 ) -> None:
@@ -3155,14 +3155,18 @@ async def _ensure_collection_access(
       for one -- there a foreign name really is an access attempt, and "pick a
       different name" is nonsense on a form with no name field.
     - If collection does not exist globally: when ``allow_create`` is True, allow
-      (first ingest / config for a new collection name); otherwise raise 404, or
-      403 when ``hide_missing`` is True.
+      (first ingest / config for a new collection name); otherwise raise 403. The
+      default ``hide_missing`` fails closed (``None`` means ``not allow_create``);
+      pass ``hide_missing=False`` only for a caller that must surface 404
+      "Collection not found" instead.
     - If ``list_collections`` returns ``status != "success"``, raise 503 (do not
       infer access from an empty list after a storage read failure).
-    - ``hide_missing`` wins over ``allow_create``: it short-circuits to 403 before
-      the global lookup, so a caller passing both never reaches the 409 branch.
-      No caller passes both today.
+    - An explicit ``hide_missing=True`` wins over ``allow_create``: it
+      short-circuits to 403 before the global lookup, so a caller passing both
+      never reaches the 409 branch. No caller passes both today.
     """
+    if hide_missing is None:
+        hide_missing = not allow_create
     if bool(user.is_admin):
         return
 
@@ -6037,7 +6041,32 @@ def _get_collection_delete_mode(
     total_count, own_count = _get_collection_document_counts(
         collection_name, user_id, is_admin=False
     )
+    if (
+        total_count == 0
+        and own_count == 0
+        and not _caller_owns_collection_storage(collection_name, user_id)
+    ):
+        # Indistinguishable from a name the caller never had, so both must return
+        # the same 404; otherwise this reveals a name in use by someone else.
+        raise HTTPException(
+            status_code=404,
+            detail=f"Collection '{collection_name}' is not in your knowledge base list.",
+        )
     return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
+
+
+def _caller_owns_collection_storage(collection_name: str, user_id: int) -> bool:
+    """Config row or an own storage dir: evidence the name is the caller's own."""
+    if user_id in _get_api_compatibility_facade().list_collection_config_owner_ids(
+        collection_name
+    ):
+        return True
+    return get_upload_path(
+        "",
+        user_id=user_id,
+        collection=collection_name,
+        create_if_not_exists=False,
+    ).exists()
 
 
 def _get_document_record_owner_id(

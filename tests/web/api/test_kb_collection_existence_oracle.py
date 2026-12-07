@@ -7,12 +7,17 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from xagent.core.tools.core.RAG_tools.core.schemas import CollectionOperationResult
 from xagent.web.api import kb as kb_api
 from xagent.web.api.kb import kb_router
 from xagent.web.models.database import get_db
 
 FOREIGN = "foreign_collection"
 MISSING = "missing_collection"
+
+
+async def _noop():
+    return None
 
 
 def _user(is_admin: bool) -> SimpleNamespace:
@@ -33,7 +38,9 @@ def collection_listing(monkeypatch):
     monkeypatch.setattr(kb_api, "_list_collections_with_retry", _stub)
 
 
-def _client(user: SimpleNamespace) -> TestClient:
+def _client(
+    user: SimpleNamespace, *, raise_server_exceptions: bool = True
+) -> TestClient:
     def _override_db():
         yield MagicMock()
 
@@ -41,7 +48,7 @@ def _client(user: SimpleNamespace) -> TestClient:
     app.include_router(kb_router)
     app.dependency_overrides[kb_api.get_current_user] = lambda: user
     app.dependency_overrides[get_db] = _override_db
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _normalized_detail(response, name: str) -> str:
@@ -94,6 +101,16 @@ def test_foreign_and_missing_look_alike(collection_listing, send):
     assert _normalized_detail(foreign, FOREIGN) == _normalized_detail(missing, MISSING)
 
 
+@pytest.mark.parametrize("send", CASES)
+def test_own_visible_collection_is_not_forbidden(collection_listing, send, monkeypatch):
+    """Positive control: a short-circuit that 403s every name must not pass."""
+    monkeypatch.setattr(kb_api, "get_vector_index_store", lambda: MagicMock())
+    client = _client(_user(False), raise_server_exceptions=False)
+    own = send(client, "mine")
+
+    assert own.status_code != 403
+
+
 async def test_admin_access_check_unchanged(monkeypatch):
     async def _no_listing(**kwargs):
         raise AssertionError("admin access check must not list collections")
@@ -102,3 +119,123 @@ async def test_admin_access_check_unchanged(monkeypatch):
     admin = _user(True)
     await kb_api._ensure_collection_access(FOREIGN, admin, hide_missing=True)
     await kb_api._ensure_collection_access(MISSING, admin, hide_missing=True)
+
+
+def _patch_delete_seams(
+    monkeypatch, tmp_path, counts, config_owners, *, existing_dirs=()
+):
+    monkeypatch.setattr(
+        kb_api,
+        "_get_collection_document_counts",
+        lambda name, user_id, is_admin: counts.get(name, (0, 0)),
+    )
+    facade = SimpleNamespace(
+        list_collection_config_owner_ids=lambda name: set(
+            config_owners.get(name, set())
+        )
+    )
+    monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
+    monkeypatch.setattr(
+        kb_api,
+        "delete_collection_metadata_sync",
+        lambda **kwargs: {"config_rows": 0, "metadata_rows": 0},
+    )
+
+    def _upload_path(filename, *, user_id=None, collection=None, **_kwargs):
+        path = tmp_path / f"user_{user_id}" / str(collection)
+        if collection in existing_dirs:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    monkeypatch.setattr(kb_api, "get_upload_path", _upload_path)
+
+
+def test_delete_foreign_and_missing_look_alike(monkeypatch, tmp_path):
+    _patch_delete_seams(monkeypatch, tmp_path, {FOREIGN: (1, 0), MISSING: (0, 0)}, {})
+    client = _client(_user(False))
+
+    foreign = client.delete(f"/api/kb/collections/{FOREIGN}")
+    missing = client.delete(f"/api/kb/collections/{MISSING}")
+
+    assert foreign.status_code == missing.status_code == 404
+    assert _normalized_detail(foreign, FOREIGN) == _normalized_detail(missing, MISSING)
+
+
+def test_batch_delete_foreign_and_missing_look_alike(monkeypatch, tmp_path):
+    _patch_delete_seams(monkeypatch, tmp_path, {FOREIGN: (1, 0), MISSING: (0, 0)}, {})
+    client = _client(_user(False))
+
+    resp = client.post(
+        "/api/kb/collections/batch-delete",
+        json={"collection_names": [FOREIGN, MISSING]},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["deleted"] == []
+    errors = {item["name"]: item["error"] for item in body["failed"]}
+    assert set(errors) == {FOREIGN, MISSING}
+    assert errors[FOREIGN].replace(FOREIGN, "<name>") == errors[MISSING].replace(
+        MISSING, "<name>"
+    )
+
+
+def test_delete_mode_keeps_own_empty_collection_deletable(monkeypatch, tmp_path):
+    """Positive control: a name with no documents still deletes when it has our config."""
+    _patch_delete_seams(monkeypatch, tmp_path, {"mine": (0, 0)}, {"mine": {1}})
+
+    assert kb_api._get_collection_delete_mode("mine", 1, is_admin=False) == "full"
+
+
+def test_delete_foreign_config_owner_is_not_our_evidence(monkeypatch, tmp_path):
+    """A config row owned by someone else must not make the name deletable."""
+    _patch_delete_seams(
+        monkeypatch,
+        tmp_path,
+        {FOREIGN: (0, 0), MISSING: (0, 0)},
+        {FOREIGN: {2}},
+    )
+    client = _client(_user(False))
+
+    foreign = client.delete(f"/api/kb/collections/{FOREIGN}")
+    missing = client.delete(f"/api/kb/collections/{MISSING}")
+
+    assert foreign.status_code == missing.status_code == 404
+    assert _normalized_detail(foreign, FOREIGN) == _normalized_detail(missing, MISSING)
+
+
+def test_delete_own_storage_dir_without_documents_or_config(monkeypatch, tmp_path):
+    """Our own physical directory is enough evidence to take the full delete path."""
+    _patch_delete_seams(
+        monkeypatch,
+        tmp_path,
+        {"mine": (0, 0)},
+        {},
+        existing_dirs={"mine"},
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "_effective_knowledge_base_user",
+        lambda db, user, collection, action: (user, SimpleNamespace(storage_user_id=1)),
+    )
+    monkeypatch.setattr(
+        kb_api, "ensure_collection_writable_async", lambda name: _noop()
+    )
+    monkeypatch.setattr(kb_api, "notify_knowledge_base_deleted", lambda *a, **k: None)
+    monkeypatch.setattr(
+        kb_api,
+        "_perform_kb_collection_delete",
+        lambda *a, **k: CollectionOperationResult(
+            status="success",
+            collection="mine",
+            message="deleted",
+            warnings=[],
+            affected_documents=[],
+            deleted_counts={},
+        ),
+    )
+    client = _client(_user(False))
+
+    resp = client.delete("/api/kb/collections/mine")
+
+    assert resp.status_code == 200

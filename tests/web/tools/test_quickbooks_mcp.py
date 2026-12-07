@@ -245,14 +245,18 @@ def test_an_invoice_is_voided_with_the_void_operation(composio):
     assert call["body"] == {"Id": "145", "SyncToken": "3"}
 
 
-def test_a_payment_is_voided_by_including_void_on_a_sparse_update(composio):
+def test_a_payment_is_voided_by_a_sparse_update_including_void(composio):
     composio.answer(200, {"Payment": {"Id": "9"}})
 
     quickbooks.quickbooks_void_entity("Payment", "9", "1")
 
     (call,) = composio.calls
     assert call["endpoint"] == f"{BASE}/payment"
-    assert composio.query(call) == {"include": "void", "minorversion": "75"}
+    assert composio.query(call) == {
+        "operation": "update",
+        "include": "void",
+        "minorversion": "75",
+    }
     assert call["body"] == {"Id": "9", "SyncToken": "1", "sparse": True}
 
 

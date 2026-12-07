@@ -67,17 +67,17 @@ UPDATE = ToolAnnotations(destructiveHint=True, idempotentHint=True)
 # from adding path segments or a query string to the request path.
 _NAME_RE = re.compile(r"[A-Za-z]{1,64}")
 
-# How each voidable entity is voided. Invoice has a dedicated
-# ``operation=void``; the others are voided with ``include=void`` on a sparse
-# update body, the form Intuit's Java SDK sends (DataService.voidRequest).
+# How each voidable entity is voided, per Intuit's API reference: Invoice
+# has a dedicated ``operation=void``; Payment, SalesReceipt and BillPayment
+# are voided by a sparse update with ``include=void``.
 _VOID_QUERIES: dict[str, dict[str, str]] = {
     "invoice": {"operation": "void"},
-    "payment": {"include": "void"},
-    "salesreceipt": {"include": "void"},
-    "billpayment": {"include": "void"},
+    "payment": {"operation": "update", "include": "void"},
+    "salesreceipt": {"operation": "update", "include": "void"},
+    "billpayment": {"operation": "update", "include": "void"},
 }
-# The entities QuickBooks can email from its own templates: the ones Intuit's
-# Java SDK allows a send for (DataService.isSpecialEntity).
+# The entities QuickBooks can email from its own templates (each has a
+# ``/<id>/send`` operation in Intuit's API reference).
 _SENDABLE = frozenset(
     {
         "invoice",
@@ -231,7 +231,7 @@ def quickbooks_query(query: str) -> str:
       "SELECT COUNT(*) FROM Bill WHERE TxnDate >= '2026-01-01'"
     Results are paged: QuickBooks returns at most 100 rows unless the query
     ends with MAXRESULTS n (up to 1000); read further pages with
-    STARTPOSITION n (1-based), e.g. "... STARTPOSITION 101 MAXRESULTS 100".
+    STARTPOSITION n, e.g. "... STARTPOSITION 101 MAXRESULTS 100".
     Filters work on QuickBooks' filterable fields only, and string values
     are single-quoted.
     """
@@ -266,7 +266,7 @@ def quickbooks_get_report(
     Run a QuickBooks Online report.
 
     report_name: e.g. ProfitAndLoss, ProfitAndLossDetail, BalanceSheet,
-    CashFlow, TrialBalance, GeneralLedger, AgedReceivables,
+    CashFlow, TrialBalance (TrialBalanceFR for a France company), GeneralLedger, AgedReceivables,
     AgedReceivableDetail, AgedPayables, AgedPayableDetail, CustomerBalance,
     CustomerBalanceDetail, CustomerIncome, CustomerSales, VendorBalance,
     VendorBalanceDetail, VendorExpenses, ItemSales, ClassSales,
@@ -275,7 +275,9 @@ def quickbooks_get_report(
     {"start_date": "2026-01-01", "end_date": "2026-03-31",
     "accounting_method": "Accrual", "summarize_column_by": "Month"} or
     {"date_macro": "Last Fiscal Year"}, or {"customer": "<customer id>"}.
-    Without dates a report covers this fiscal year to date.
+    Pass either start_date and end_date or a date_macro (Today, This Month,
+    Last Month, This Fiscal Quarter, This Fiscal Year-to-date, Last Fiscal
+    Year, ...) so the period is the one asked for.
     """
 
     def call() -> str:

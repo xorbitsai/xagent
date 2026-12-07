@@ -64,7 +64,8 @@ function fromDraft(draft: Draft): WidgetAppearance {
     launcher_color: color(draft.launcher_color),
     launcher_icon_color: color(draft.launcher_icon_color),
     header_color: color(draft.header_color),
-    launcher_animation: draft.launcher_animation === "none" ? "none" : null,
+    // The widget pulses only for an explicit "pulse"; null keeps it still.
+    launcher_animation: draft.launcher_animation === "pulse" ? "pulse" : null,
     launcher_icon_url: draft.launcher_icon_url,
     header_logo_url: draft.header_logo_url,
   }
@@ -73,7 +74,7 @@ function fromDraft(draft: Draft): WidgetAppearance {
 function sameAppearance(a: WidgetAppearance, b: WidgetAppearance) {
   return (Object.keys(EMPTY_WIDGET_APPEARANCE) as (keyof WidgetAppearance)[])
     .every((key) => (key === "launcher_animation"
-      ? (a[key] === "none") === (b[key] === "none")
+      ? (a[key] === "pulse") === (b[key] === "pulse")
       : a[key] === b[key]))
 }
 
@@ -339,8 +340,8 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
               <Label htmlFor={`${id}-pulse`}>{t("widget_appearance_setting.launcher_pulse")}</Label>
               <Switch
                 id={`${id}-pulse`}
-                checked={draft.launcher_animation !== "none"}
-                onCheckedChange={(checked) => update({ launcher_animation: checked ? null : "none" })}
+                checked={draft.launcher_animation === "pulse"}
+                onCheckedChange={(checked) => update({ launcher_animation: checked ? "pulse" : null })}
                 disabled={busy}
               />
             </div>
@@ -399,7 +400,7 @@ export function WidgetAppearanceSetting({ load, save, upload }: WidgetAppearance
                 style={{
                   backgroundColor: launcherColor,
                   color: launcherIconColor,
-                  boxShadow: draft.launcher_animation !== "none" ? `0 0 0 6px ${launcherColor}33` : undefined,
+                  boxShadow: draft.launcher_animation === "pulse" ? `0 0 0 6px ${launcherColor}33` : undefined,
                 }}
                 data-testid="preview-launcher"
               >

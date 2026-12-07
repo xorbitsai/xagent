@@ -101,7 +101,8 @@ describe("WidgetAppearanceSetting", () => {
     expect(await ready()).toHaveValue("Hi from Acme")
     expect(screen.getByLabelText(key("launcher_color"))).toHaveValue("#112233")
     expect(screen.getByLabelText(key("launcher_icon_color"))).toHaveValue("")
-    expect(screen.getByRole("switch", { name: key("launcher_pulse") })).toHaveAttribute("aria-checked", "true")
+    // No saved choice: the widget does not pulse.
+    expect(screen.getByRole("switch", { name: key("launcher_pulse") })).toHaveAttribute("aria-checked", "false")
     expect(saveButton()).toBeDisabled()
     expect(screen.queryByText(key("unsaved"))).toBeNull()
   })
@@ -122,7 +123,7 @@ describe("WidgetAppearanceSetting", () => {
       ...SAVED,
       welcome_message: "Welcome!",
       launcher_icon_color: "#abcdef",
-      launcher_animation: "none",
+      launcher_animation: "pulse",
     })
     expect(screen.getByLabelText(key("header_color"))).toHaveValue("#000000")
     expect(saveButton()).toBeDisabled()
@@ -226,6 +227,18 @@ describe("WidgetAppearanceSetting", () => {
     fireEvent.click(screen.getByRole("button", { name: key("remove_image") }))
     expect(screen.getByTestId("preview-header").querySelector("img")).toBeNull()
     fireEvent.click(saveButton())
+    await waitFor(() => expect(save).toHaveBeenCalledWith(SAVED))
+  })
+
+  it("turns the pulse off again by saving no choice", async () => {
+    const { save } = setup({ load: vi.fn(async () => ({ ...SAVED, launcher_animation: "pulse" as const })) })
+    await ready()
+
+    const pulse = screen.getByRole("switch", { name: key("launcher_pulse") })
+    expect(pulse).toHaveAttribute("aria-checked", "true")
+    fireEvent.click(pulse)
+    fireEvent.click(saveButton())
+
     await waitFor(() => expect(save).toHaveBeenCalledWith(SAVED))
   })
 

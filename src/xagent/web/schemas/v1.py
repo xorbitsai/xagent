@@ -1510,8 +1510,8 @@ class DeleteTaskResponse(BaseModel):
     workspace_cleanup_pending: bool = Field(
         ...,
         description=(
-            "The task workspace or its parsed document cache is still on disk "
-            "and owed cleanup."
+            "The task workspace or its parsed document cache cleanup has not "
+            "been confirmed complete."
         ),
     )
     external_cleanup_pending: bool = Field(

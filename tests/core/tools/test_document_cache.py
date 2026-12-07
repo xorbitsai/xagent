@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -2017,6 +2018,98 @@ class TestWriteBackAfterDeletion:
         assert outcome == {"text": "kept text"}
         entry = expected_entry(workspace, b"report bytes", READ_FILE_CACHE_VARIANT)
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "kept text"
+
+
+class TestUnreadableSourceAfterParse:
+    """A source the write cannot probe skips the write, not the read.
+
+    ``Path.exists`` answers ``False`` for a file that is gone, but re-raises
+    ``PermissionError`` when a parent directory cannot be traversed: Python
+    3.12 ignores only ENOENT, ENOTDIR, EBADF and ELOOP. A permission change
+    or a volume going away between the parse and the write used to reach the
+    caller of a read that had already produced its text, and could replace
+    the parser's own ``ValueError``. Probing the source is cache work, like
+    the write it guards, so it is logged and dropped the same way.
+    """
+
+    def _mode_of(self, directory: Path) -> int:
+        return stat.S_IMODE(directory.stat().st_mode)
+
+    def test_a_source_that_cannot_be_probed_returns_its_text_and_stores_nothing(
+        self, tmp_path, cache_root, caplog
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        source_dir = path.parent
+        mode = self._mode_of(source_dir)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                source_dir.chmod(0o000)
+                return "text parsed before the directory went away"
+
+            return extract
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=document_cache.__name__):
+                outcome, release, thread = held_read(workspace, path, make_extract)
+                release.set()
+                thread.join(timeout=5)
+        finally:
+            source_dir.chmod(mode)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "text parsed before the directory went away"}
+        # The probe failed before the directory was created: no entry, not
+        # even an empty cache directory.
+        assert not cache_dir_for_workspace(workspace).exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if "Could not write document cache entry" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "PermissionError" in warnings[0].getMessage()
+
+    def test_a_source_that_cannot_be_probed_raises_the_parser_error_unchanged(
+        self, tmp_path, cache_root, caplog
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        source_dir = path.parent
+        mode = self._mode_of(source_dir)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                source_dir.chmod(0o000)
+                raise ValueError("this document could not be parsed")
+
+            return extract
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=document_cache.__name__):
+                outcome, release, thread = held_read(workspace, path, make_extract)
+                release.set()
+                thread.join(timeout=5)
+        finally:
+            source_dir.chmod(mode)
+
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), ValueError)
+        assert str(outcome["error"]) == "this document could not be parsed"
+        # The stored failure the ValueError would have produced is not written.
+        assert not cache_dir_for_workspace(workspace).exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if "Could not write document cache entry" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "PermissionError" in warnings[0].getMessage()
 
 
 def make_read_ops(tmp_path) -> WorkspaceFileOperations:

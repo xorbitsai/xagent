@@ -47,12 +47,19 @@ sibling task in the same scope may publish entries while the directory is
 being removed, so a directory can reappear afterwards holding what the tasks
 still reading there parse, and a file that appears in the middle of the
 removal can make it fail -- its caller reports the cleanup as failed and
-retries, which every deletion path here allows. The task being deleted does
-not put its own text back that way: a parse that finishes after the deletion
-finds the file the reader asked for gone -- every deletion path removes the
-workspace before the cache directory -- and a write whose file is gone stores
-nothing (:func:`_write_entry`), leaving only the instant between that check
-and the write outside it. A deletion of the uploaded files alone leaves the
+retries, which every deletion path here allows.
+
+A read still in flight when its task is deleted does not put the text of a
+deleted file back: a write stores nothing once the file it was given is
+missing (:func:`_write_entry`), and the deletions that remove a workspace
+remove it before the cache directory. What the check names is that file, not
+the task that started the read. A file outside the workspace that the
+deletion leaves in place -- an upload a knowledge base still holds, which
+the deletion detaches rather than deletes, or a file under an allowed
+external directory -- is still there, so its entry is written as usual: it
+holds the text of content that still exists, not of content that was
+deleted. For a file that is gone, the instant between the check and the
+write stays outside this. A deletion of the uploaded files alone leaves the
 workspace's copy of each file where it was, so reading that copy later is a
 new read and stores what it parses, which is what that deletion asks for.
 
@@ -266,19 +273,25 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     Another task in the same owner and scope may be reading throughout, and a
     read that misses writes its entry back, so the directory can be rebuilt
     while or after this runs; what it then holds is what those other tasks
-    parse. A task whose own deletion removed the directory does not rebuild it:
-    its parse still in flight finds the file it read gone, because the caller
-    removed the workspace first, and stores nothing -- only the instant between
-    that check and its write is outside it (see the module docstring). A
-    deletion of the uploaded files alone leaves the workspace's copy where it was,
-    and a later read of that copy stores its text again, which is what a
-    files-only deletion asks for. A removal can also fail with the directory
-    still where it was: a file published in the middle of it makes
-    ``shutil.rmtree`` end on a directory that is not empty, and a name it had
-    listed going away -- a writer renaming its temporary file onto the final
-    name, a write's own prune removing a sibling -- makes it fail on that name.
-    Both reach the caller, which reports the cleanup as failed and retries it,
-    and the retry removes whatever grew back.
+    parse. A read still in flight from the task whose deletion removed the
+    directory rebuilds it only if the file it was given is still there: one
+    inside a workspace the deletion removed is gone, and the write stores
+    nothing, while a file the deletion left in place -- inside a workspace it
+    kept, or outside one the deletion only unbound (an upload a knowledge
+    base still holds, a file under an allowed external directory) -- is still
+    there, and the entry written for it holds the text of content that still
+    exists (see the module docstring). The instant between that check and the
+    write stays outside this either way, and a deletion of the uploaded files
+    alone leaves the workspace's copy where it was, so a later read of that
+    copy stores its text again, which is what a files-only deletion asks for.
+
+    A removal can also fail with the directory still where it was: a file
+    published in the middle of it makes ``shutil.rmtree`` end on a directory
+    that is not empty, and a name it had listed going away -- a writer
+    renaming its temporary file onto the final name, a write's own prune
+    removing a sibling -- makes it fail on that name. Both reach the caller,
+    which reports the cleanup as failed and retries it, and the retry removes
+    whatever grew back.
 
     Args:
         owner_user_id: The workspace owner whose entries to delete.
@@ -412,11 +425,15 @@ def cached_extraction(
 
     A parse that finishes after the file it was asked for is gone stores
     nothing: the text is returned, or the ``ValueError`` raised, but no entry
-    is written. Every deletion path here removes the workspace before the
-    cache directory, so a source file that is no longer there was deleted
-    while this read ran -- with the workspace it lived in, or on its own --
-    and its text must not be put back on disk. What remains is the instant
-    between the check and the write.
+    is written. What is checked is that file, not the task this read belongs
+    to: a file outside the workspace that a deletion left in place -- an
+    upload a knowledge base still holds, a file under an allowed external
+    directory -- is still there, and its entry is written, holding the text
+    of content that still exists. A file inside a workspace the deletion
+    removed is the one that is gone, because such a path removes the
+    workspace before the cache directory, and its text must not be put back
+    on disk. What remains outside is the instant between the check and the
+    write.
 
     Args:
         workspace: The workspace the read runs for; it defines the cache
@@ -797,23 +814,31 @@ def _write_entry(
 ) -> None:
     """Store the entry unless its file is gone, it would expire, or the write fails.
 
-    A file that is no longer there was deleted while this read ran -- with the
-    workspace it lived in, which every deletion path removes before the cache
-    directory, or on its own -- so the entry would be the text of content
-    already deleted, and is not stored. The text or the parser's error this
-    read produced is unaffected; only the entry is skipped, and only the
-    instant between this check and the write is outside the guarantee. An
-    entry that would expire immediately is not stored either. A write that
-    fails for any reason -- a read-only directory, a full disk, a replace that
-    raises, a payload that cannot be serialized, a prune that fails -- is
-    logged and dropped: the text this call produced is already in hand, so a
-    cache that cannot be written costs the next read a parse, not this one.
+    What the existence check names is the file this read was given, not the
+    task that started the read. A file that is no longer there was deleted
+    while this read ran -- with the workspace it lived in, which the deletion
+    removed before the cache directory, or on its own -- so the entry would
+    be the text of content already deleted, and is not stored. A file outside
+    the workspace that the deletion left in place -- an upload a knowledge
+    base still holds, which the deletion detaches rather than deletes, or a
+    file under an allowed external directory -- is still there, and its entry
+    is stored: what it holds is text of content that still exists. The text
+    or the parser's error this read produced is unaffected; only the entry is
+    skipped, and only the instant between this check and the write is outside
+    the guarantee. A probe that raises is part of the write and treated like
+    one: logged and dropped, so a source whose permissions changed after the
+    parse cannot replace the text this read produced. An entry that would
+    expire immediately is not stored either. A write that fails for any
+    reason -- a read-only directory, a full disk, a replace that raises, a
+    payload that cannot be serialized, a prune that fails -- is logged and
+    dropped: the text this call produced is already in hand, so a cache that
+    cannot be written costs the next read a parse, not this one.
     """
-    if not source.exists():
-        return
     if _ttl_for(entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl) <= 0:
         return
     try:
+        if not source.exists():
+            return
         _store_entry(
             cache_dir,
             cache_path,

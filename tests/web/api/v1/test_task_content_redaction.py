@@ -10,6 +10,7 @@ a redacted task rather than failing on missing content.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
@@ -959,7 +960,10 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     asks the same resolver the same question, so a ``failed`` report would be
     retried forever. The owner's unscoped directory is cleared instead -- the
     fallback the full deletion degrades to -- and the scoped one is left to
-    its lifetime and the sweep, with a warning naming the task.
+    its lifetime and the sweep, with a warning naming the task. A files-only
+    deletion keeps the workspace, so the capture must not report the missing
+    scoped workspace as an ERROR that needs reconciliation: one warning about
+    where the cache went is the whole story.
     """
     agent_id, full_key = _create_agent_with_key()
     task_id = _settled_task(full_key, agent_id)
@@ -990,10 +994,16 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     assert not unscoped.exists()
     assert scoped.is_dir()
     assert f"Task {task_id} scope did not resolve" in caplog.text
-    assert any(
-        record.levelname == "WARNING" and "scope did not resolve" in record.getMessage()
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert errors == []
+    warnings = [
+        record
         for record in caplog.records
-    )
+        if record.levelname == "WARNING"
+        and "scope did not resolve" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
 
 
 def test_a_failed_cache_removal_reports_failed_and_a_rerun_finishes(

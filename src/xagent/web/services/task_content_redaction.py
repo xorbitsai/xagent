@@ -76,7 +76,6 @@ from .task_retention import retention_quiescent_condition
 from .task_workspace_cleanup import (
     WorkspaceCleanupTarget,
     capture_workspace_cleanup_target,
-    capture_workspace_cleanup_target_best_effort,
     remove_task_document_cache,
     unscoped_workspace_cleanup_target,
 )
@@ -361,24 +360,28 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
     the same whole-directory one -- but a scope that will not resolve does not
     fail the task. The files are already deleted at this point, and every
     re-run would resolve the scope the same way, so reporting ``failed`` would
-    leave the host retrying a deletion that can never finish. The capture is
-    therefore best effort, as it is before the task-level deletion commits, and
-    a scope that did not resolve degrades to the owner's unscoped directory --
-    what the full deletion falls back to -- with a warning naming the task. The
-    scoped directory is then left to its lifetime and the sweep; that is the
-    directory the warning reports as unreachable.
+    leave the host retrying a deletion that can never finish. A failure to
+    resolve is therefore caught here rather than through the best-effort
+    capture used before the task-level deletion commits: that one logs an
+    ERROR about a scoped workspace going missing, and this path keeps the
+    workspace. The warning records where the cache went instead, and the
+    owner's unscoped directory is cleared as the full deletion's fallback
+    does. The scoped directory is then left to its lifetime and the sweep;
+    that is the directory the warning reports as unreachable.
 
     A removal that raises still reaches the caller, which reports the task
     ``failed``: the directory is still there, and a re-run removes it.
     """
-    target = capture_workspace_cleanup_target_best_effort(
-        task_id, owner_id, prefer_active_scope=False
-    )
-    if target is None:
+    try:
+        target = capture_workspace_cleanup_target(
+            task_id, owner_id, prefer_active_scope=False
+        )
+    except Exception:
         logger.warning(
             "Task %s scope did not resolve; the scoped document cache is left "
             "to its lifetime and the sweep",
             task_id,
+            exc_info=True,
         )
         target = unscoped_workspace_cleanup_target(task_id, owner_id)
     remove_task_document_cache(target)

@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 _RESOLUTION_TIMEOUT_SECONDS = 10.0
 _UNRESOLVED_RETRY_SECONDS = 3600
+_MAX_ID_LENGTH = 64
+_MAX_NAME_LENGTH = 100
 
 # Every HubSpot parsing rule lives here so a rule can be adjusted once a real
 # response sample is in hand. Only these exact keys count: a user-level
@@ -244,6 +246,32 @@ def _identity_record(record: Any, token_fp: str) -> Mapping[str, Any] | None:
     if not isinstance(record, Mapping) or record.get("token_fp") != token_fp:
         return None
     return record
+
+
+def _clean_text(value: Any, max_length: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+    cleaned = cleaned.replace('"', "'")
+    if not cleaned:
+        return None
+    return cleaned[:max_length]
+
+
+def format_connector_identity(
+    app_name: str, identity: Mapping[str, Any] | None
+) -> str | None:
+    """The one line shown beside a connector source, or ``None`` without an id."""
+    if not isinstance(identity, Mapping):
+        return None
+    portal_id = _clean_text(identity.get("portal_id"), _MAX_ID_LENGTH)
+    if not portal_id:
+        return None
+    label = _clean_text(app_name, _MAX_NAME_LENGTH) or "Connector"
+    portal_name = _clean_text(identity.get("portal_name"), _MAX_NAME_LENGTH)
+    if portal_name:
+        return f'{label} — connected portal: "{portal_name}" (ID {portal_id})'
+    return f"{label} — connected portal ID {portal_id}"
 
 
 def _is_positive(record: Any) -> bool:

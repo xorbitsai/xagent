@@ -2036,4 +2036,6 @@ async def test_connector_identity_is_backfilled_from_the_runtime_grant(
     configs, _cfg = await _load_configs(db, user)
 
     assert seen == [(grant.id, "identity-token")]
-    assert "account_identity" not in configs[0]
+    assert configs[0]["account_identity"] == (
+        'HubSpot — connected portal: "Acme" (ID 42)'
+    )

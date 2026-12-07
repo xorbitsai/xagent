@@ -1168,6 +1168,18 @@ class ToolFactory:
             refs[server_name] = ConnectorRef("mcp", server_id)
         return refs
 
+    @staticmethod
+    def _mcp_account_identities(
+        configs_by_name: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        """Host-rendered account identity per MCP server name."""
+        return {
+            server_name: config["account_identity"]
+            for server_name, config in configs_by_name.items()
+            if isinstance(config.get("account_identity"), str)
+            and config["account_identity"]
+        }
+
     @classmethod
     def _unavailable_mcp_tools_from_load_failures(
         cls,
@@ -1387,6 +1399,11 @@ class ToolFactory:
                                     connector_ref=ToolFactory._mcp_connector_refs(
                                         {server_name: configs_by_name[server_name]}
                                     ).get(server_name),
+                                    account_identity=(
+                                        ToolFactory._mcp_account_identities(
+                                            {server_name: configs_by_name[server_name]}
+                                        ).get(server_name)
+                                    ),
                                 )
                             )
                         except ConnectorRuntimeError:
@@ -1413,6 +1430,9 @@ class ToolFactory:
                         load_result = await load_mcp_tools_as_agent_tools(
                             connections,
                             connector_refs=ToolFactory._mcp_connector_refs(
+                                configs_by_name
+                            ),
+                            account_identities=ToolFactory._mcp_account_identities(
                                 configs_by_name
                             ),
                             sandbox=sandbox,

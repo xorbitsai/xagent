@@ -92,6 +92,9 @@ class ToolMetadata(BaseModel):
     # Optional logical group used by generic agent-control heuristics that
     # should treat related tools as one repeated action stream.
     decision_group: Optional[str] = None
+    # Host-built account identity of this connector's authorization; opaque to
+    # core and shown only beside the source in the connector inventory.
+    account_identity: Optional[str] = None
     # Concurrent-execution semantics (consumed by the ReAct in-turn scheduler).
     # ``read_only`` is the stronger declaration: the tool is guaranteed not to
     # write the filesystem / DB / any shared state. ``concurrency_safe`` is the
@@ -203,6 +206,7 @@ class AbstractBaseTool(ABC, Tool):
             source_server=getattr(self, "source_server", None),
             source_kind=getattr(self, "source_kind", None),
             decision_group=getattr(self, "decision_group", None),
+            account_identity=getattr(self, "account_identity", None),
             read_only=getattr(self, "read_only", False),
             # read_only implies concurrency_safe; fall back to the explicit flag.
             concurrency_safe=(

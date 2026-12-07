@@ -2551,6 +2551,9 @@ def _upsert_mcp_oauth_grant(
     )
     setattr(grant, "status", "active")
     setattr(grant, "revoked_at", None)
+    # A reconnect may reach a different external account; the old identity
+    # must not survive this token write.
+    setattr(grant, "account_identity", None)
     setattr(
         grant,
         "metadata_json",

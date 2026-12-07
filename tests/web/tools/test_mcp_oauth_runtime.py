@@ -1993,3 +1993,47 @@ async def test_mcp_oauth_runtime_refresh_rejects_oversized_token_type_without_co
     assert decrypt_value(grant.access_token) == "expired-access-token"
     assert grant.scope == "records.read"
     assert grant.token_type == "Bearer"
+
+
+@pytest.mark.asyncio
+async def test_connector_identity_is_backfilled_from_the_runtime_grant(
+    db_session, monkeypatch
+) -> None:
+    db, user, _ = db_session
+    server = _add_mcp_oauth_server(db, user)
+    grant = _add_grant(
+        db,
+        server=server,
+        user=user,
+        resource_owner_key=f"xagent:user:{user.id}",
+        access_token="identity-token",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    monkeypatch.setattr(
+        "xagent.web.mcp_apps.get_app_for_mcp_server",
+        lambda _db, _server: {"id": "hubspot", "name": "HubSpot"},
+    )
+    seen: list[tuple[int, str | None]] = []
+
+    async def fake_ensure(
+        _db,
+        _server,
+        *,
+        user_id,
+        grant_id,
+        access_token,
+        server_config,
+        resource_owner_key=None,
+    ):
+        seen.append((grant_id, access_token))
+        return {"portal_name": "Acme", "portal_id": "42"}
+
+    monkeypatch.setattr(
+        "xagent.web.services.connector_identity.ensure_connector_identity",
+        fake_ensure,
+    )
+
+    configs, _cfg = await _load_configs(db, user)
+
+    assert seen == [(grant.id, "identity-token")]
+    assert "account_identity" not in configs[0]

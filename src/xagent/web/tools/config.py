@@ -6315,6 +6315,34 @@ class WebToolConfig(BaseToolConfig):
                     transport_config.update(
                         connection_to_transport_config(runtime_build.connection)
                     )
+                    if self._user_id is not None:
+                        from ..services.connector_identity import (
+                            ensure_connector_identity,
+                        )
+
+                        identity_server_config = {
+                            "id": int(server.id),
+                            "name": server.name,
+                            "transport": config["transport"],
+                            "config": dict(transport_config),
+                        }
+                        try:
+                            await ensure_connector_identity(
+                                self.db,
+                                server,
+                                user_id=int(self._user_id),
+                                grant_id=runtime_build.grant_id,
+                                access_token=runtime_build.access_token,
+                                server_config=identity_server_config,
+                                resource_owner_key=runtime_build.resource_owner_key,
+                            )
+                        except Exception as error:
+                            # Identity is cosmetic: never fail the run for it.
+                            logger.warning(
+                                "Connector identity lookup failed for '%s' with %s",
+                                getattr(server, "name", "<unknown>"),
+                                type(error).__name__,
+                            )
 
             task_headers = resolve_mcp_task_headers(
                 self.db,

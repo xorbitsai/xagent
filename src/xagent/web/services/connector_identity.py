@@ -18,6 +18,8 @@ from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
+from xagent.core.agent.result import tool_result_succeeded
+
 logger = logging.getLogger(__name__)
 
 _RESOLUTION_TIMEOUT_SECONDS = 10.0
@@ -142,6 +144,7 @@ async def _hubspot_identity(
         # this must not be cached as "no identity".
         raise _IdentityLookupInconclusive
     failure: Exception | None = None
+    failed = False
     for tool_name, rule in _HUBSPOT_TOOL_RULES.items():
         tool = find_tool(listing.load_result.tools, tool_name)
         if tool is None:
@@ -149,15 +152,19 @@ async def _hubspot_identity(
         try:
             raw = await tool.run_json_async({})
         except Exception as exc:
-            # A failed call tells us nothing about the account; another tool
-            # may still answer, but if none does this is not "no identity".
+            # A failed call proves nothing; a later tool may still answer.
             failure = failure or exc
+            failed = True
+            continue
+        # The adapter reports tool errors inline; such a call is a failure too.
+        if not tool_result_succeeded(raw):
+            failed = True
             continue
         for payload in _payloads_from_call_result(raw):
             identity = _identity_from_payload(payload, rule)
             if identity is not None:
                 return identity
-    if failure is not None:
+    if failed:
         raise _IdentityLookupInconclusive from failure
     return None
 

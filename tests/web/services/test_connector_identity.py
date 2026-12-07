@@ -91,6 +91,14 @@ def _call_result(payload: dict) -> dict:
     }
 
 
+def _error_result() -> dict:
+    return {
+        "content": [{"text": "tool call failed"}],
+        "structured_content": None,
+        "is_error": True,
+    }
+
+
 def test_organization_tool_reports_portal() -> None:
     assert _organization({"portalName": "Acme", "portalId": 42}) == {
         "portal_name": "Acme",
@@ -485,6 +493,147 @@ async def test_a_tool_failure_is_not_cached_as_no_identity(
 
     assert identity is None
     assert _stored(db_session, grant.id).account_identity is None
+
+
+@pytest.mark.asyncio
+async def test_an_error_envelope_without_a_fallback_is_not_cached(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _add_user(db_session)
+    server = _add_server(db_session)
+    grant = _add_grant(db_session, server=server, user=user)
+    listing = ConnectorToolsResult(
+        ConnectorToolsOutcome.OK,
+        server.id,
+        load_result=SimpleNamespace(
+            tools=[_Tool("get_organization_details", _error_result())]
+        ),
+    )
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.list_connector_tools",
+        AsyncMock(return_value=listing),
+    )
+
+    identity = await ensure_connector_identity(
+        db_session,
+        server,
+        user_id=user.id,
+        grant_id=grant.id,
+        access_token=TOKEN,
+        server_config={},
+        resource_owner_key=f"xagent:user:{user.id}",
+    )
+
+    assert identity is None
+    assert _stored(db_session, grant.id).account_identity is None
+
+
+@pytest.mark.asyncio
+async def test_an_error_envelope_with_an_erroring_fallback_is_not_cached(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _add_user(db_session)
+    server = _add_server(db_session)
+    grant = _add_grant(db_session, server=server, user=user)
+    listing = ConnectorToolsResult(
+        ConnectorToolsOutcome.OK,
+        server.id,
+        load_result=SimpleNamespace(
+            tools=[
+                _Tool("get_organization_details", _error_result()),
+                _Tool("get_user_details", _error_result()),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.list_connector_tools",
+        AsyncMock(return_value=listing),
+    )
+
+    identity = await ensure_connector_identity(
+        db_session,
+        server,
+        user_id=user.id,
+        grant_id=grant.id,
+        access_token=TOKEN,
+        server_config={},
+        resource_owner_key=f"xagent:user:{user.id}",
+    )
+
+    assert identity is None
+    assert _stored(db_session, grant.id).account_identity is None
+
+
+@pytest.mark.asyncio
+async def test_an_error_envelope_without_a_portal_id_is_not_cached(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _add_user(db_session)
+    server = _add_server(db_session)
+    grant = _add_grant(db_session, server=server, user=user)
+    listing = ConnectorToolsResult(
+        ConnectorToolsOutcome.OK,
+        server.id,
+        load_result=SimpleNamespace(
+            tools=[
+                _Tool("get_organization_details", _error_result()),
+                _Tool("get_user_details", _call_result({"userId": 9})),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.list_connector_tools",
+        AsyncMock(return_value=listing),
+    )
+
+    identity = await ensure_connector_identity(
+        db_session,
+        server,
+        user_id=user.id,
+        grant_id=grant.id,
+        access_token=TOKEN,
+        server_config={},
+        resource_owner_key=f"xagent:user:{user.id}",
+    )
+
+    assert identity is None
+    assert _stored(db_session, grant.id).account_identity is None
+
+
+@pytest.mark.asyncio
+async def test_an_error_envelope_still_yields_a_fallback_identity(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = _add_user(db_session)
+    server = _add_server(db_session)
+    grant = _add_grant(db_session, server=server, user=user)
+    listing = ConnectorToolsResult(
+        ConnectorToolsOutcome.OK,
+        server.id,
+        load_result=SimpleNamespace(
+            tools=[
+                _Tool("get_organization_details", _error_result()),
+                _Tool("get_user_details", _call_result({"hubId": 1})),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.list_connector_tools",
+        AsyncMock(return_value=listing),
+    )
+
+    identity = await ensure_connector_identity(
+        db_session,
+        server,
+        user_id=user.id,
+        grant_id=grant.id,
+        access_token=TOKEN,
+        server_config={},
+        resource_owner_key=f"xagent:user:{user.id}",
+    )
+
+    assert identity == {"portal_id": "1"}
+    assert _stored(db_session, grant.id).account_identity == _positive("1")
 
 
 @pytest.mark.asyncio

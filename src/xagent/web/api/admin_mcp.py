@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -104,6 +105,25 @@ class OAuthProviderResponse(OAuthProviderBase):
     id: int
 
 
+# A catalog app_id is printed verbatim in smoke-check output and log lines.
+# An id containing a newline or other control character can forge extra
+# output lines (issue #3270).  Restrict to lowercase letters, digits, ``-``
+# and ``_`` at write time so existing rows and responses are unaffected.
+_APP_ID_PATTERN = re.compile(r"^[a-z0-9_-]+\Z")
+
+
+def _validate_app_id(value: Optional[str]) -> Optional[str]:
+    """Reject an app_id that contains anything other than [a-z0-9_-]."""
+    if value is None:
+        return value
+    if not isinstance(value, str) or not _APP_ID_PATTERN.match(value):
+        raise ValueError(
+            "app_id must contain only lowercase letters, digits, "
+            "'-' and '_' (e.g. 'outlook', 'google-drive')"
+        )
+    return value
+
+
 class PublicMCPAppBase(BaseModel):
     app_id: str
     name: str
@@ -120,16 +140,27 @@ class PublicMCPAppBase(BaseModel):
     )
 
 
-class PublicMCPAppCreate(PublicMCPAppBase):
+class PublicMCPAppShape(PublicMCPAppBase):
+    """Write-side shape of a catalog app without app_id admission.
+
+    Holds the connect-shape rules (read-only tools and auth classification)
+    that merged state must satisfy on every edit. The app_id format check is
+    deliberately left out: it only gates *new* ids (``PublicMCPAppCreate`` and
+    ``PublicMCPAppUpdate``). Running it again on merged state would reject the
+    unchanged stored id of a supported app created before the rule existed
+    (e.g. ``LegacyApp``) and block its execution-configuration edits for good,
+    since custom ids are immutable and the editor never resends the id.
+    """
+
     _check_read_only_tools = field_validator("launch_config")(
         _validate_launch_config_read_only_tools
     )
 
-    # Validator lives on the write model only, not PublicMCPAppBase — otherwise
+    # Validator lives on the write models only, not PublicMCPAppBase — otherwise
     # PublicMCPAppResponse would inherit it and re-run on response serialization,
     # turning one legacy/partial DB row into a full-list 500 on read.
     @model_validator(mode="after")
-    def _enforce_auth_classification(self) -> "PublicMCPAppCreate":
+    def _enforce_auth_classification(self) -> "PublicMCPAppShape":
         # Reuse the single source of truth (classify_app_auth) rather than
         # re-deriving the rule here. Reject an entry that declares a partial
         # launch_config (either the key-based or the remote-OAuth shape) yet
@@ -161,12 +192,19 @@ class PublicMCPAppCreate(PublicMCPAppBase):
         return self
 
 
+class PublicMCPAppCreate(PublicMCPAppShape):
+    """Request body for admitting a new catalog app (and its new app_id)."""
+
+    _validate_app_id = field_validator("app_id")(_validate_app_id)
+
+
 class PublicMCPAppResponse(PublicMCPAppBase):
     id: int
     is_builtin: bool
 
 
 class PublicMCPAppUpdate(BaseModel):
+    _validate_app_id = field_validator("app_id")(_validate_app_id)
     _check_read_only_tools = field_validator("launch_config")(
         _validate_launch_config_read_only_tools
     )
@@ -271,15 +309,19 @@ def _public_mcp_app_response(app: PublicMCPApp) -> Dict[str, Any]:
 def _validate_public_mcp_app_values(
     values: Dict[str, Any], *, enforce_connect_shape: bool = True
 ) -> None:
-    # F4: PublicMCPAppCreate's _enforce_auth_classification rejects a
+    # F4: PublicMCPAppShape's _enforce_auth_classification rejects a
     # connect-shape that classifies as "unconnectable" (see that validator's
     # docstring). Applying it unconditionally on every edit would let a shape
     # rule added after a row was created (or a row otherwise grandfathered
     # in) permanently block that row's unrelated fields (e.g. icon) from ever
     # being edited again. Skip that one check — via PublicMCPAppBase, which
-    # PublicMCPAppCreate extends with no other override — when this edit
+    # PublicMCPAppShape extends with no other override — when this edit
     # doesn't touch the fields the shape check reads (transport/launch_config).
-    model = PublicMCPAppCreate if enforce_connect_shape else PublicMCPAppBase
+    #
+    # Merged state carries the *stored* app_id (custom ids are immutable and
+    # built-ins use the canonical one), so the new-id format rule must not run
+    # here: PublicMCPAppShape leaves it to the request models.
+    model = PublicMCPAppShape if enforce_connect_shape else PublicMCPAppBase
     try:
         model.model_validate(values)
     except ValidationError:
@@ -527,7 +569,10 @@ async def create_app(
 )
 async def update_app(
     app_id: int,
-    app: PublicMCPAppCreate,
+    # Full replacement carries the stored id verbatim. Admit it as shape only:
+    # the id is immutable, so a legacy id like "LegacyApp" must not fail the
+    # new-id format rule; a *different* id is rejected as immutable below.
+    app: PublicMCPAppShape,
     request: Request,
     db: Session = Depends(get_db),
     actor: User = Depends(verify_admin),

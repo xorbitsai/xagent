@@ -152,6 +152,16 @@ async def test_react_refreshes_inventory_after_waiting(
         assert '"crm": ["api_CRM_call"]' in prompt
 
 
+def test_connector_account_rule_reaches_the_forced_answer() -> None:
+    pattern = ReActPattern()
+    context = ExecutionContext()
+    context.add_user_message("Which HubSpot account am I connected to?")
+    prompt = pattern._messages_for_llm(
+        context, has_tools=True, force_final_answer=True, tool_names=["final_answer"]
+    )[0]["content"]
+    assert "could not verify it and draw no conclusion" in prompt
+
+
 def test_forced_answer_does_not_advertise_connector_tools() -> None:
     pattern = ReActPattern()
     pattern._connector_tool_sources = {"crm_read": "crm"}

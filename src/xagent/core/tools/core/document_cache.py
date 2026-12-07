@@ -44,10 +44,17 @@ another process replaces it with a fresh one, and remove the fresh entry too:
 the consequence is one parse on the next read, which is why the sweep takes no
 cross-process lock. A deletion has the same shape in the other direction: a
 sibling task in the same scope may publish entries while the directory is
-being removed, so a directory can reappear afterwards holding only what the
-tasks still running read, and a file that appears in the middle of the removal
-can make it fail -- its caller reports the cleanup as failed and retries,
-which every deletion path here allows.
+being removed, so a directory can reappear afterwards holding what the tasks
+still reading there parse, and a file that appears in the middle of the
+removal can make it fail -- its caller reports the cleanup as failed and
+retries, which every deletion path here allows. The task being deleted does
+not put its own text back that way: a parse that finishes after the deletion
+finds the file the reader asked for gone -- every deletion path removes the
+workspace before the cache directory -- and a write whose file is gone stores
+nothing (:func:`_write_entry`), leaving only the instant between that check
+and the write outside it. A deletion of the uploaded files alone leaves the
+workspace's copy of each file where it was, so reading that copy later is a
+new read and stores what it parses, which is what that deletion asks for.
 
 A read copies the file to a temporary snapshot that keeps its name, then hashes
 and parses that snapshot, so the text an entry holds always comes from the
@@ -258,14 +265,20 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
 
     Another task in the same owner and scope may be reading throughout, and a
     read that misses writes its entry back, so the directory can be rebuilt
-    while or after this runs; what it then holds is only what those still
-    running tasks read. A removal can also fail with the directory still where
-    it was: a file published in the middle of it makes ``shutil.rmtree`` end on
-    a directory that is not empty, and a name it had listed going away -- a
-    writer renaming its temporary file onto the final name, a write's own
-    prune removing a sibling -- makes it fail on that name. Both reach the
-    caller, which reports the cleanup as failed and retries it, and the retry
-    removes whatever grew back.
+    while or after this runs; what it then holds is what those other tasks
+    parse. A task whose own deletion removed the directory does not rebuild it:
+    its parse still in flight finds the file it read gone, because the caller
+    removed the workspace first, and stores nothing -- only the instant between
+    that check and its write is outside it (see the module docstring). A
+    deletion of the uploaded files alone leaves the workspace's copy where it was,
+    and a later read of that copy stores its text again, which is what a
+    files-only deletion asks for. A removal can also fail with the directory
+    still where it was: a file published in the middle of it makes
+    ``shutil.rmtree`` end on a directory that is not empty, and a name it had
+    listed going away -- a writer renaming its temporary file onto the final
+    name, a write's own prune removing a sibling -- makes it fail on that name.
+    Both reach the caller, which reports the cleanup as failed and retries it,
+    and the retry removes whatever grew back.
 
     Args:
         owner_user_id: The workspace owner whose entries to delete.
@@ -397,6 +410,14 @@ def cached_extraction(
     logged and dropped, leaving the text this call produced as the answer. Only
     ``Exception`` is caught, so an interrupt still propagates.
 
+    A parse that finishes after the file it was asked for is gone stores
+    nothing: the text is returned, or the ``ValueError`` raised, but no entry
+    is written. Every deletion path here removes the workspace before the
+    cache directory, so a source file that is no longer there was deleted
+    while this read ran -- with the workspace it lived in, or on its own --
+    and its text must not be put back on disk. What remains is the instant
+    between the check and the write.
+
     Args:
         workspace: The workspace the read runs for; it defines the cache
             scope. Distinct owners never share entries, and neither do
@@ -476,6 +497,7 @@ def cached_extraction(
                         cache_dir,
                         cache_path,
                         failure,
+                        source=source,
                         variant=variant,
                         sha256=sha256,
                         complete_ttl=complete_ttl,
@@ -491,6 +513,7 @@ def cached_extraction(
                 cache_dir,
                 cache_path,
                 entry,
+                source=source,
                 variant=variant,
                 sha256=sha256,
                 complete_ttl=complete_ttl,
@@ -766,19 +789,28 @@ def _write_entry(
     cache_path: Path,
     entry: _Entry,
     *,
+    source: Path,
     variant: str,
     sha256: str,
     complete_ttl: int,
     partial_ttl: int,
 ) -> None:
-    """Store the entry unless its lifetime is zero or the cache cannot be written.
+    """Store the entry unless its file is gone, it would expire, or the write fails.
 
-    An entry that would expire immediately is not stored at all. A write that
+    A file that is no longer there was deleted while this read ran -- with the
+    workspace it lived in, which every deletion path removes before the cache
+    directory, or on its own -- so the entry would be the text of content
+    already deleted, and is not stored. The text or the parser's error this
+    read produced is unaffected; only the entry is skipped, and only the
+    instant between this check and the write is outside the guarantee. An
+    entry that would expire immediately is not stored either. A write that
     fails for any reason -- a read-only directory, a full disk, a replace that
     raises, a payload that cannot be serialized, a prune that fails -- is
     logged and dropped: the text this call produced is already in hand, so a
     cache that cannot be written costs the next read a parse, not this one.
     """
+    if not source.exists():
+        return
     if _ttl_for(entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl) <= 0:
         return
     try:

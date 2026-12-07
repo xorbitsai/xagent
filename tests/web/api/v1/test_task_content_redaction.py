@@ -950,6 +950,52 @@ def test_files_only_deletion_clears_the_parsed_document_cache(_roots: Path) -> N
     assert workspace.exists()
 
 
+def test_files_only_deletion_survives_an_unresolvable_scope(
+    _roots: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A scope that will not resolve must not turn a finished deletion into ``failed``.
+
+    The files are already deleted when the cache is cleaned up, and a re-run
+    asks the same resolver the same question, so a ``failed`` report would be
+    retried forever. The owner's unscoped directory is cleared instead -- the
+    fallback the full deletion degrades to -- and the scoped one is left to
+    its lifetime and the sweep, with a warning naming the task.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    probe = _roots.parent / "probe"
+    scoped = _write_cached_document(
+        probe, name=f"scoped-{task_id}", owner_id=owner_id, scope_segments=("team-9",)
+    )
+    unscoped = _write_cached_document(
+        probe, name=f"unscoped-{task_id}", owner_id=owner_id
+    )
+
+    def unresolvable(_task_id: str) -> None:
+        raise RuntimeError("host workspace was removed")
+
+    register_scope_resolver(unresolvable)
+    try:
+        db = _direct_db_session()
+        try:
+            report = delete_task_content_files(db, [task_id])
+        finally:
+            db.close()
+    finally:
+        register_scope_resolver(None)
+
+    assert report == TaskFileDeletionReport(deleted=(task_id,))
+    assert not unscoped.exists()
+    assert scoped.is_dir()
+    assert f"Task {task_id} scope did not resolve" in caplog.text
+    assert any(
+        record.levelname == "WARNING" and "scope did not resolve" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_a_failed_cache_removal_reports_failed_and_a_rerun_finishes(
     _roots: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

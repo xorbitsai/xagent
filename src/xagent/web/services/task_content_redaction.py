@@ -76,7 +76,9 @@ from .task_retention import retention_quiescent_condition
 from .task_workspace_cleanup import (
     WorkspaceCleanupTarget,
     capture_workspace_cleanup_target,
+    capture_workspace_cleanup_target_best_effort,
     remove_task_document_cache,
+    unscoped_workspace_cleanup_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -324,10 +326,13 @@ class TaskFileDeletionReport:
     partially cleaned and must be re-run. A task whose files were deleted but
     whose parsed-document cache could not be removed afterwards is reported
     ``failed`` too: the uploads are already gone, so a re-run of the same call
-    has only the cache removal left to do. The cache removal covers the text
-    as it stood when the files went: the workspace's copy of a file is not
-    deleted with them, and a later read of that copy parses it again and
-    stores a fresh entry. ``busy`` and ``missing`` mean what they mean for
+    has only the cache removal left to do. A scope that could not be resolved
+    does not make a task ``failed``: the owner's unscoped cache directory is
+    cleared instead and the scoped one is left to its lifetime and the sweep,
+    with a warning naming the task. The cache removal covers the text as it
+    stood when the files went: the workspace's copy of a file is not deleted
+    with them, and a later read of that copy parses it again and stores a
+    fresh entry. ``busy`` and ``missing`` mean what they mean for
     :class:`TaskContentRedactionReport`.
     """
 
@@ -353,13 +358,29 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
 
     The scope is resolved now, off any activated turn, exactly as the content
     redaction resolves it (:func:`_release_task_runtime`), and the removal is
-    the same whole-directory one. Both steps raise to the caller, which
-    reports the task ``failed``: the files are already gone, so the re-run a
-    host does for that report is a cache removal and nothing else.
+    the same whole-directory one -- but a scope that will not resolve does not
+    fail the task. The files are already deleted at this point, and every
+    re-run would resolve the scope the same way, so reporting ``failed`` would
+    leave the host retrying a deletion that can never finish. The capture is
+    therefore best effort, as it is before the task-level deletion commits, and
+    a scope that did not resolve degrades to the owner's unscoped directory --
+    what the full deletion falls back to -- with a warning naming the task. The
+    scoped directory is then left to its lifetime and the sweep; that is the
+    directory the warning reports as unreachable.
+
+    A removal that raises still reaches the caller, which reports the task
+    ``failed``: the directory is still there, and a re-run removes it.
     """
-    target = capture_workspace_cleanup_target(
+    target = capture_workspace_cleanup_target_best_effort(
         task_id, owner_id, prefer_active_scope=False
     )
+    if target is None:
+        logger.warning(
+            "Task %s scope did not resolve; the scoped document cache is left "
+            "to its lifetime and the sweep",
+            task_id,
+        )
+        target = unscoped_workspace_cleanup_target(task_id, owner_id)
     remove_task_document_cache(target)
 
 
@@ -383,11 +404,14 @@ def delete_task_content_files(
     task's owner and scope is removed with them: it holds the text parsed out
     of the files being deleted. That removal runs after the commit and can
     fail, which is reported as ``failed`` -- see
-    :class:`TaskFileDeletionReport`. The workspace's copy of a file is not
-    deleted with it, so a later read of that copy parses it again and stores a
-    fresh entry: what this guarantees is that no text of the file is left in
-    the cache when it is deleted, not that the task's remaining copy is never
-    parsed again.
+    :class:`TaskFileDeletionReport`. A scope the resolver will not give is not
+    one of those failures: the owner's unscoped directory is cleared and the
+    scoped one is left to the sweep, because the files are already deleted and
+    a ``failed`` report would be re-run against the same stalled resolver
+    forever. The workspace's copy of a file is not deleted with it, so a later
+    read of that copy parses it again and stores a fresh entry: what this
+    guarantees is that no text of the file is left in the cache when it is
+    deleted, not that the task's remaining copy is never parsed again.
 
     Blocking (database, object storage and filesystem I/O); async callers
     run it in a worker thread.

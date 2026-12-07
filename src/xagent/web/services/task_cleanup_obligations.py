@@ -111,8 +111,9 @@ MAX_ERROR_LENGTH = 2000
 #: than discharged. See :func:`workspace_obligation`.
 SCOPE_UNRESOLVED_REASON = (
     "the task's execution scope could not be resolved before its rows were "
-    "deleted; the unscoped candidates were cleared, but a workspace under a "
-    "scope segment cannot be located and needs manual reconciliation"
+    "deleted; the unscoped candidates were cleared, but a workspace or "
+    "document cache directory under a scope segment cannot be located and "
+    "needs manual reconciliation"
 )
 
 
@@ -304,11 +305,7 @@ def workspace_target_from_obligation(
         task_id=obligation.task_id,
         owner_id=obligation.owner_id,
         base_dirs=tuple(str(base) for base in obligation.locator.get("base_dirs", ())),
-        scope_segments=(
-            None
-            if recorded_scope is None
-            else tuple(str(segment) for segment in recorded_scope)
-        ),
+        scope_segments=(None if recorded_scope is None else tuple(recorded_scope)),
     )
 
 

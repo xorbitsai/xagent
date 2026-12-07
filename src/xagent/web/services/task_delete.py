@@ -377,7 +377,7 @@ async def finish_task_deletion(
     workspace_pending = workspace_status is not None
     if workspace_pending:
         logger.error(
-            "Task %s was deleted with its workspace left on disk",
+            "Task %s was deleted with workspace or document cache cleanup still owed",
             snapshot.task_id,
         )
     return TaskDeleteOutcome(

@@ -1564,6 +1564,13 @@ class TestSnapshot:
     def test_a_snapshot_outlives_the_file_it_was_copied_from(
         self, tmp_path, cache_root
     ):
+        """The parse reads the snapshot, so a source that vanishes cannot skew it.
+
+        What the source does while the parse runs also decides whether its text
+        is stored: a file that is gone by the time the parse ends was deleted,
+        so nothing is written for it (``TestWriteBackAfterDeletion``). The text
+        still comes back, because it came from the snapshot.
+        """
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
         snapshots: list[Path] = []
@@ -1581,17 +1588,16 @@ class TestSnapshot:
         assert [snapshot.name for snapshot in snapshots] == ["report.pdf"]
         assert not snapshots[0].exists()
         entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
-        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == (
-            "text of version one"
-        )
-        # The same bytes reappearing under the same name hit that entry.
+        assert not entry.exists()
+        # The same bytes reappearing under the same name are parsed again.
         path.write_bytes(b"version one")
-        second = CountingExtract("unused")
+        second = CountingExtract("parsed again")
         assert (
             cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
-            == "text of version one"
+            == "parsed again"
         )
-        assert second.calls == []
+        assert len(second.calls) == 1
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "parsed again"
 
     def test_a_failure_names_the_file_that_was_read_not_the_snapshot(
         self, tmp_path, cache_root
@@ -1880,6 +1886,137 @@ class TestCacheConcurrency:
         )
 
         assert document_cache._locks == {}
+
+
+def held_read(workspace, path, make_extract):
+    """Start one read and hold it inside its extractor until released.
+
+    ``make_extract`` is given the two events and returns the extractor: it
+    signals the first when the parse is running and waits on the second before
+    it finishes, so the test can delete what the read needs while the parse is
+    still in flight. Returns the read's outcome (``{"text": ...}`` or
+    ``{"error": ...}``), the release event and the thread, which the test
+    releases and joins before looking at the outcome.
+    """
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def read() -> None:
+        try:
+            outcome["text"] = cached_extraction(
+                workspace,
+                path,
+                READ_FILE_CACHE_VARIANT,
+                make_extract(entered, release),
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    assert entered.wait(timeout=5)
+    return outcome, release, thread
+
+
+class TestWriteBackAfterDeletion:
+    """A parse that outlives its file's workspace stores nothing.
+
+    A deletion cannot stop a parse another thread is already running, so the
+    read that owns it can finish after the workspace and the cache directory
+    are gone. Its text is still what it returns, and a ``ValueError`` is still
+    what it raises; only the entry is dropped, because every deletion path
+    removes the workspace before the cache directory and a source file that is
+    no longer there means the text belongs to content already deleted.
+    """
+
+    def _workspace_with_a_sibling_entry(self, tmp_path):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9", "tasks", "12")
+        )
+        sibling = write_document(workspace, "sibling.pdf", b"sibling bytes")
+        cached_extraction(
+            workspace, sibling, READ_FILE_CACHE_VARIANT, CountingExtract("sibling")
+        )
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        return workspace, path
+
+    def test_a_parse_finishing_after_deletion_returns_its_text_and_stores_nothing(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                return "text of the deleted task's document"
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        # The deletion order: the workspace goes, then the cache directory the
+        # reads of this owner and scope share.
+        shutil.rmtree(workspace.workspace_dir)
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+        assert not cache_dir_for_workspace(workspace).exists()
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "text of the deleted task's document"}
+        # The finished parse did not recreate the directory.
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_failing_parse_finishing_after_deletion_raises_and_stores_nothing(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                raise ValueError("this document could not be parsed")
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        shutil.rmtree(workspace.workspace_dir)
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), ValueError)
+        assert str(outcome["error"]) == "this document could not be parsed"
+        # The stored failure the ValueError would have produced is not written.
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_parse_finishing_with_its_file_still_there_stores_its_text(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                return "kept text"
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "kept text"}
+        entry = expected_entry(workspace, b"report bytes", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "kept text"
 
 
 def make_read_ops(tmp_path) -> WorkspaceFileOperations:
@@ -2502,9 +2639,13 @@ class TestPeriodicSweep:
         assert not cache_dir.exists()
 
     def test_a_directory_removed_while_listed_is_skipped(
-        self, tmp_path, cache_root, clock, monkeypatch
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
     ):
-        """A deletion can remove a whole scope directory mid-sweep."""
+        """A deletion can remove a whole scope directory mid-sweep.
+
+        That is the deletion working, not the sweep failing: the directory is
+        skipped without a warning, and the sweep carries on with the rest.
+        """
         going = make_workspace(
             tmp_path, name="going", owner_user_id=7, scope_segments=("team-9",)
         )
@@ -2539,6 +2680,9 @@ class TestPeriodicSweep:
         prune_expired_documents()
 
         assert deleted == [going_dir.name]
+        # A directory a deletion removed is not something the sweep reports:
+        # no warning, so a deletion racing the sweep stays out of the logs.
+        assert "Could not sweep document cache directory" not in caplog.text
         # The directory that vanished cost only itself: the other scope was
         # still swept.
         assert not staying_entry.exists()

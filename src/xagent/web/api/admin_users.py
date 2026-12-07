@@ -653,7 +653,8 @@ async def delete_user(
 
     if pending:
         logger.error(
-            "User %s was deleted with %d of %d task workspace(s) left on disk",
+            "User %s was deleted with workspace or document cache cleanup "
+            "still owed for %d of %d task(s)",
             user_id,
             len(pending),
             len(workspace_targets),

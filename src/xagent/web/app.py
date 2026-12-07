@@ -1083,8 +1083,6 @@ async def run_document_cache_prune_loop(interval_seconds: float) -> None:
             continue
         try:
             await run_tracked(prune_expired_documents)
-        except asyncio.CancelledError:
-            raise
         except Exception:  # noqa: BLE001
             logger.exception("Document cache prune failed")
         await asyncio.sleep(interval_seconds)

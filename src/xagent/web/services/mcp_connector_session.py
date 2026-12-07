@@ -102,6 +102,7 @@ async def list_connector_tools(
     mcp_actor_execution_identity: MCPActorExecutionIdentity | None = None,
     connector_team_id: int | None = None,
     execution_scope: ExecutionScope | None = None,
+    server_config: dict[str, Any] | None = None,
 ) -> ConnectorToolsResult:
     """Start ``server_id`` for ``user`` as a task would and list its tools.
 
@@ -112,6 +113,11 @@ async def list_connector_tools(
     the connector ref, as at every other MCP materialization seam, so a gated
     call built from these tools can never fail closed for want of an
     identity.
+
+    ``server_config``, when given, is the caller's already-built task config:
+    the visibility lookup and config load are skipped, so the caller must have
+    validated that ``user`` may use ``server_id`` and that the config carries
+    no ``unavailable`` reason.
 
     The actor keywords are handed to ``WebToolConfig`` unchanged, so a
     builtin OAuth row reads the policy owner's credential, a remote
@@ -155,13 +161,18 @@ async def list_connector_tools(
     from ...core.tools.adapters.vibe.config import MCPConfigLoadError
 
     user_id = int(user.id)
-    server = find_visible_server(
-        db,
-        user_id=user_id,
-        server_id=server_id,
-        connector_team_id=connector_team_id,
-        mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
-    )
+    if server_config is not None:
+        from ..models.mcp import MCPServer
+
+        server = db.get(MCPServer, server_id)
+    else:
+        server = find_visible_server(
+            db,
+            user_id=user_id,
+            server_id=server_id,
+            connector_team_id=connector_team_id,
+            mcp_runtime_authorization_policy=mcp_runtime_authorization_policy,
+        )
     if server is None:
         return ConnectorToolsResult(ConnectorToolsOutcome.NOT_FOUND, server_id)
     server_name = server.name
@@ -182,7 +193,8 @@ async def list_connector_tools(
         execution_scope=execution_scope,
     )
     try:
-        server_config = await tool_config.load_mcp_server_config(server_id)
+        if server_config is None:
+            server_config = await tool_config.load_mcp_server_config(server_id)
     except MCPConfigLoadError:
         return result(
             ConnectorToolsOutcome.FAILED_TO_START, reason="config_load_failed"

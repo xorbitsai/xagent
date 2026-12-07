@@ -31,7 +31,7 @@ from xagent.web.connector_checks.declarations import (
 )
 from xagent.web.connector_checks.fixtures import FixtureMissing, FixtureRef
 from xagent.web.connector_checks.results import FailureClass
-from xagent.web.services.connector_probe import _single_json_object
+from xagent.web.services.connector_probe import single_json_object
 
 PASS = (None, None)
 
@@ -460,7 +460,7 @@ def test_json_text_takes_the_object_the_l3_probe_takes(content: Any) -> None:
         "not_a_json_object",
     )
 
-    assert rejected == (_single_json_object(content) is None)
+    assert rejected == (single_json_object(content) is None)
 
 
 def test_a_deeply_nested_text_is_not_json_rather_than_a_crash() -> None:

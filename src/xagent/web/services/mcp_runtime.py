@@ -146,6 +146,11 @@ class MCPRuntimeConnectionBuild:
 
     connection: dict[str, Any] | None
     diagnostic: dict[str, Any] | None = None
+    resource_owner_key: str | None = None
+    grant_id: int | None = None
+    # The exact bearer token this connection used, so identity caching can be
+    # bound to it; never logged or persisted in plaintext.
+    access_token: str | None = None
 
 
 class MCPTaskHeadersProvider(Protocol):
@@ -641,7 +646,12 @@ async def build_mcp_runtime_connection(
         connection, runtime_auth.access_token
     )
     connection.pop("auth", None)
-    return MCPRuntimeConnectionBuild(connection=connection)
+    return MCPRuntimeConnectionBuild(
+        connection=connection,
+        resource_owner_key=runtime_auth.resource_owner_key,
+        grant_id=runtime_auth.grant_id,
+        access_token=runtime_auth.access_token,
+    )
 
 
 def _diagnostic_required_scope(auth_config: dict[str, Any]) -> Any:

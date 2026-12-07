@@ -438,7 +438,7 @@ def evaluate_probe_result(
         return ConnectorProbeOutcome.PROBE_FAILED, "invalid_result"
     if raw.get("is_error"):
         return ConnectorProbeOutcome.PROBE_FAILED, "tool_error"
-    payload = _single_json_object(raw.get("content"))
+    payload = single_json_object(raw.get("content"))
     if payload is None:
         return ConnectorProbeOutcome.PROBE_ASSERTION_FAILED, "not_a_json_object"
     if "status" in payload:
@@ -451,7 +451,7 @@ def evaluate_probe_result(
     return ConnectorProbeOutcome.OK, None
 
 
-def _single_json_object(content: Any) -> dict[str, Any] | None:
+def single_json_object(content: Any) -> dict[str, Any] | None:
     if not isinstance(content, list) or len(content) != 1:
         return None
     item = content[0]

@@ -335,9 +335,11 @@ def _extract_error_detail(response: requests.Response) -> str | None:
     parameters = payload.get("parameters")
     if isinstance(parameters, dict):
         message = _NAMED_PLACEHOLDER_PATTERN.sub(
-            lambda m: _stringify_param(parameters[m.group(1)])
-            if m.group(1) in parameters
-            else m.group(0),
+            lambda m: (
+                _stringify_param(parameters[m.group(1)])
+                if m.group(1) in parameters
+                else m.group(0)
+            ),
             message,
         )
     elif isinstance(parameters, list):

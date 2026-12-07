@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +17,18 @@ from xagent.web.models.agent import Agent, AgentStatus
 from xagent.web.models.deployment import Deployment, DeploymentOwnerType
 from xagent.web.services.widget_appearance import (
     MAX_IMAGE_BYTES,
+    RETIRED_IMAGE_RETENTION_SECONDS,
     WELCOME_MESSAGE_MAX_LENGTH,
     WidgetAppearance,
     load_appearance,
 )
 
-from .conftest import _admin_headers, _direct_db_session, client
+from .conftest import (
+    _admin_headers,
+    _direct_db_session,
+    _install_one_slot_queue_pool,
+    client,
+)
 from .test_widget_voice_owner import (
     _new_agent,
     _new_workforce,
@@ -184,17 +192,16 @@ def test_agent_owner_sets_appearance_with_images(uploads_dir: Path) -> None:
     assert saved.json() == {**body, "launcher_color": "#ff0000"}
     assert client.get(path, headers=owner).json() == saved.json()
 
-    # Replacing an image deletes the one the appearance no longer names.
+    # A replaced image stays while cached appearances may still name it.
     new_icon_url = _upload(path, owner, WEBP).json()["url"]
     replaced = client.put(
         path, headers=owner, json={**body, "launcher_icon_url": new_icon_url}
     )
     assert replaced.status_code == 200, replaced.text
-    assert not _image_file(uploads_dir, icon_url).exists()
-    assert _image_file(uploads_dir, new_icon_url).exists()
-    assert _image_file(uploads_dir, logo_url).exists()
+    for url in (icon_url, new_icon_url, logo_url):
+        assert _image_file(uploads_dir, url).exists()
 
-    # An empty appearance stores NULL and drops every image.
+    # An empty appearance stores NULL.
     cleared = client.put(path, headers=owner, json={})
     assert cleared.status_code == 200, cleared.text
     db = _direct_db_session()
@@ -202,8 +209,53 @@ def test_agent_owner_sets_appearance_with_images(uploads_dir: Path) -> None:
         assert db.get(Agent, agent_id).widget_appearance is None
     finally:
         db.close()
-    assert not _image_file(uploads_dir, new_icon_url).exists()
-    assert not _image_file(uploads_dir, logo_url).exists()
+
+
+def _expire(uploads_dir: Path, *urls: str) -> None:
+    past = time.time() - RETIRED_IMAGE_RETENTION_SECONDS - 60
+    for url in urls:
+        os.utime(_image_file(uploads_dir, url), (past, past))
+
+
+def test_a_save_reclaims_only_expired_images_nothing_names(uploads_dir: Path) -> None:
+    owner = _register("bob")
+    agent_id = _new_agent(owner)
+    path = f"/api/agents/{agent_id}/widget-appearance"
+    kept = _upload(path, owner).json()["url"]
+    replaced = _upload(path, owner).json()["url"]
+    unsaved_old = _upload(path, owner).json()["url"]
+    unsaved_fresh = _upload(path, owner).json()["url"]
+    other_agent_id = _new_agent(owner, "Other")
+    other_owner_file = _upload(
+        f"/api/agents/{other_agent_id}/widget-appearance", owner
+    ).json()["url"]
+    body = {"header_logo_url": kept, "launcher_icon_url": replaced}
+    assert client.put(path, headers=owner, json=body).status_code == 200
+
+    # Retiring an image restarts its retention, even for an old upload.
+    _expire(uploads_dir, kept, replaced, unsaved_old, other_owner_file)
+    assert (
+        client.put(path, headers=owner, json={"header_logo_url": kept}).status_code
+        == 200
+    )
+    assert _image_file(uploads_dir, kept).exists()  # still named
+    assert _image_file(uploads_dir, replaced).exists()  # just retired
+    assert not _image_file(uploads_dir, unsaved_old).exists()  # expired, unnamed
+    assert _image_file(uploads_dir, unsaved_fresh).exists()  # not expired yet
+    assert _image_file(uploads_dir, other_owner_file).exists()  # another owner
+
+    # A save may name a retired image again; it is then kept for good.
+    renamed = client.put(path, headers=owner, json={"launcher_icon_url": replaced})
+    assert renamed.status_code == 200, renamed.text
+    _expire(uploads_dir, kept, replaced)
+    assert client.put(path, headers=owner, json={"launcher_icon_url": replaced})
+    assert _image_file(uploads_dir, replaced).exists()
+    # ``kept`` was retired by the save before, then expired: reclaimed now.
+    assert not _image_file(uploads_dir, kept).exists()
+
+    # Once reclaimed, an image can no longer be named.
+    gone = client.put(path, headers=owner, json={"header_logo_url": kept})
+    assert gone.status_code == 400, gone.text
 
 
 def test_agent_appearance_only_names_its_own_uploaded_images() -> None:
@@ -372,6 +424,42 @@ def test_deleting_an_agent_deletes_its_widget_images(uploads_dir: Path) -> None:
     assert not _image_file(uploads_dir, url).exists()
 
 
+def test_discarding_a_draft_deletes_its_widget_settings_and_images(
+    uploads_dir: Path,
+) -> None:
+    admin = _admin_headers()
+    workforce_id = _create_workforce("Discarded draft", publish=False)
+    # A draft may have a (disabled) widget deployment and save an appearance.
+    disabled = client.put(
+        f"/api/workforces/{workforce_id}/widget",
+        headers=admin,
+        json={"widget_enabled": False, "allowed_domains": []},
+    )
+    assert disabled.status_code == 200, disabled.text
+    path = f"/api/workforces/{workforce_id}/widget-appearance"
+    url = _upload(path, admin).json()["url"]
+    unsaved = _upload(path, admin).json()["url"]
+    saved = client.put(path, headers=admin, json={"header_logo_url": url})
+    assert saved.status_code == 200, saved.text
+
+    discarded = client.post(f"/api/workforces/{workforce_id}/discard", headers=admin)
+    assert discarded.status_code == 204, discarded.text
+    db = _direct_db_session()
+    try:
+        assert (
+            db.query(Deployment)
+            .filter_by(
+                owner_type=DeploymentOwnerType.WORKFORCE.value, owner_id=workforce_id
+            )
+            .first()
+            is None
+        )
+    finally:
+        db.close()
+    assert not _image_file(uploads_dir, url).exists()
+    assert not _image_file(uploads_dir, unsaved).exists()
+
+
 def test_deleting_a_workforce_deletes_its_widget_images(uploads_dir: Path) -> None:
     admin = _admin_headers()
     workforce_id = _new_workforce("Deleted workforce")
@@ -387,3 +475,19 @@ def test_deleting_a_workforce_deletes_its_widget_images(uploads_dir: Path) -> No
     )
     assert deleted.status_code == 200, deleted.text
     assert not _image_file(uploads_dir, url).exists()
+
+
+@pytest.mark.parametrize("entity", ["agent", "workforce"])
+def test_appearance_save_runs_in_its_own_session(entity, monkeypatch) -> None:
+    """The save returns the request's connection before writing in a session
+    of its own: with a one-connection pool, holding both would time out."""
+    if entity == "agent":
+        headers = _register("bob")
+        path = f"/api/agents/{_new_agent(headers)}/widget-appearance"
+    else:
+        headers = _admin_headers()
+        path = f"/api/workforces/{_new_workforce('Pool workforce')}/widget-appearance"
+    _install_one_slot_queue_pool(monkeypatch)
+    saved = client.put(path, headers=headers, json={"header_color": "#123456"})
+    assert saved.status_code == 200, saved.text
+    assert client.get(path, headers=headers).json()["header_color"] == "#123456"

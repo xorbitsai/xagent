@@ -88,7 +88,7 @@ from ..services.message_metadata import displayed_message_clause
 from ..services.widget_appearance import (
     WidgetAppearance,
     WidgetAppearanceImageResponse,
-    delete_appearance_images,
+    delete_owner_images,
     get_agent_appearance,
     put_agent_appearance,
     read_image_upload,
@@ -1410,7 +1410,7 @@ def delete_agent(
                     agent_id,
                     exc_info=True,
                 )
-        delete_appearance_images(result.widget_image_urls)
+        delete_owner_images("agent", agent_id)
         logger.info(f"Deleted agent {agent_id} for user {current_user.id}")
         return {"message": "Agent deleted successfully"}
 
@@ -1758,7 +1758,7 @@ async def put_agent_widget_appearance(
     Fields left out or ``null`` return to the widget's defaults. Images must
     first be uploaded through ``POST .../widget-appearance/images``.
     """
-    return put_agent_appearance(db, current_user, agent_id, request)
+    return await put_agent_appearance(db, current_user, agent_id, request)
 
 
 @router.post(

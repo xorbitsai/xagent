@@ -1214,7 +1214,7 @@ async def put_workforce_widget_appearance(
     The widget must already have a deployment row (this never creates one).
     Fields left out or ``null`` return to the widget's defaults.
     """
-    return put_workforce_appearance(db, user, workforce_id, request)
+    return await put_workforce_appearance(db, user, workforce_id, request)
 
 
 @router.post(

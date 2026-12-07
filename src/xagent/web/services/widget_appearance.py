@@ -13,17 +13,31 @@ validates instead of failing the visitor's request).
 
 Images are uploaded first (:func:`save_appearance_image`) and then named in the
 appearance by the URL the upload returned. An appearance may only name an image
-uploaded for the same agent or workforce, and only one that exists. An upload
-that is never saved into an appearance stays on disk, like an agent logo that
-is replaced before the agent is saved.
+uploaded for the same agent or workforce, and only one that exists.
+
+Image files are reclaimed only by a save, inside its write transaction, while
+the save holds the owner's write fence (the owner row's lock, and SQLite's
+single write lock): a file of this owner is deleted only when neither the
+stored appearance nor the new one names it, and it has not been touched for
+:data:`RETIRED_IMAGE_RETENTION_SECONDS`. A save touches each image it stops
+naming, so a replaced image keeps being served while public caches may still
+hold an appearance that names it, and a fresh upload is never taken from an
+owner who has not saved it yet. Because a save checks the images it names
+under the same fence, it either sees a file that will survive the reclaim or
+is refused because the file is gone. A deleted agent or workforce has all its
+image files deleted once the delete is committed
+(:func:`delete_owner_images`).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
+import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -32,13 +46,18 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from ...config import get_uploads_dir
+from ...db.sqlite import begin_sqlite_write_transaction
 from ..models.agent import Agent
+from ..models.database import get_session_local
 from ..models.deployment import Deployment, DeploymentOwnerType
 from ..models.user import User
 from ..models.workforce import Workforce
 from .agent_store import AgentStore
 from .agent_team_scope import get_agent_team_scope
+from .db_runtime import run_db_io_cancellation_safe
 from .deployments import get_deployment
+from .widget_voice import release_request_connection
+from .widget_voice_switch import OwnerCaller
 from .workforce_access import can_edit_workforce
 
 logger = logging.getLogger(__name__)
@@ -48,6 +67,10 @@ OwnerType = Literal["agent", "workforce"]
 WELCOME_MESSAGE_MAX_LENGTH = 500
 MAX_IMAGE_BYTES = 1024 * 1024
 IMAGE_DIR = "widget_appearance"
+# How long an image no appearance names is kept: well past the public
+# appearance response's cache lifetime, and long enough for an owner to save an
+# appearance after uploading its images.
+RETIRED_IMAGE_RETENTION_SECONDS = 60 * 60
 
 _HEX_COLOR = re.compile(r"^#[0-9a-f]{6}$")
 # The only image URLs an appearance may name: uploads made through
@@ -233,34 +256,89 @@ def _check_images(
             )
 
 
-def appearance_image_urls(raw: object) -> frozenset[str]:
-    """The images a stored appearance names, read before its row is deleted so
-    they can be deleted with :func:`delete_appearance_images` once the delete
-    is committed."""
-    return frozenset(load_appearance(raw).image_urls())
+def _owner_image_files(owner_type: OwnerType, owner_id: int) -> list[Path]:
+    directory = get_uploads_dir() / IMAGE_DIR
+    if not directory.is_dir():
+        return []
+    return [
+        path
+        for path in directory.glob(f"{owner_type}_{int(owner_id)}_*")
+        if _owns_image(owner_type, owner_id, f"/uploads/{IMAGE_DIR}/{path.name}")
+    ]
 
 
-def delete_appearance_images(urls: Iterable[str]) -> None:
-    """Delete images no appearance names any longer; failures are only
-    logged."""
-    for url in urls:
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not delete widget appearance image %s", path.name)
+
+
+def _reclaim_images(
+    owner_type: OwnerType,
+    owner_id: int,
+    stored: WidgetAppearance,
+    saved: WidgetAppearance,
+) -> None:
+    """Retire the images a save stops naming and delete this owner's expired
+    unnamed files.
+
+    Must run inside the save's write transaction, holding the owner's write
+    fence. A file either appearance names is never deleted, so a failed commit
+    leaves nothing it names missing.
+    """
+    for url in stored.image_urls() - saved.image_urls():
         path = _image_path(url)
-        if path is None:
+        if path is not None and path.is_file():
+            # Start its retention now, not at its upload time.
+            os.utime(path)
+    named = stored.image_urls() | saved.image_urls()
+    cutoff = time.time() - RETIRED_IMAGE_RETENTION_SECONDS
+    for path in _owner_image_files(owner_type, owner_id):
+        if f"/uploads/{IMAGE_DIR}/{path.name}" in named:
             continue
         try:
-            path.unlink(missing_ok=True)
+            expired = path.stat().st_mtime < cutoff
         except OSError:
-            logger.warning("Could not delete widget appearance image %s", url)
+            continue
+        if expired:
+            _unlink(path)
+
+
+def delete_owner_images(owner_type: OwnerType, owner_id: int) -> None:
+    """Delete every image file of a deleted agent or workforce; call after the
+    delete is committed. Failures are only logged."""
+    try:
+        paths = _owner_image_files(owner_type, owner_id)
+    except Exception:
+        logger.warning(
+            "Could not list widget appearance images of %s %s",
+            owner_type,
+            owner_id,
+            exc_info=True,
+        )
+        return
+    for path in paths:
+        _unlink(path)
+
+
+@contextmanager
+def _write_session() -> Iterator[Session]:
+    """A session whose first statement takes SQLite's write lock (a no-op on
+    other databases, where the owner row lock is the fence). Closed however it
+    ends, waiting for the lock included."""
+    with get_session_local()() as db:
+        begin_sqlite_write_transaction(db)
+        yield db
 
 
 # ===== Agents =====
 
 
 def _owned_agent(
-    db: Session, user: User, agent_id: int, *, for_update: bool = False
+    db: Session, user_id: int, agent_id: int, *, for_update: bool = False
 ) -> Agent:
-    """The agent if ``user`` may edit it (the agent editing rule), else 404."""
-    user_id = int(cast(Any, user.id))
+    """The agent if the user may edit it (the agent editing rule), else 404."""
     agent = AgentStore(db).get_owned_agent(
         user_id,
         agent_id,
@@ -273,25 +351,40 @@ def _owned_agent(
 
 
 def get_agent_appearance(db: Session, user: User, agent_id: int) -> WidgetAppearance:
-    return load_appearance(_owned_agent(db, user, agent_id).widget_appearance)
+    agent = _owned_agent(db, int(cast(Any, user.id)), agent_id)
+    return load_appearance(agent.widget_appearance)
 
 
-def put_agent_appearance(
+def _write_agent_appearance(
+    caller: OwnerCaller, agent_id: int, appearance: WidgetAppearance
+) -> WidgetAppearance:
+    with _write_session() as db:
+        agent = _owned_agent(db, caller.user_id, agent_id, for_update=True)
+        _check_images("agent", agent_id, appearance)
+        stored = load_appearance(agent.widget_appearance)
+        cast(Any, agent).widget_appearance = _stored_value(appearance)
+        _reclaim_images("agent", agent_id, stored, appearance)
+        db.commit()
+    return appearance
+
+
+async def put_agent_appearance(
     db: Session, user: User, agent_id: int, appearance: WidgetAppearance
 ) -> WidgetAppearance:
-    agent = _owned_agent(db, user, agent_id, for_update=True)
-    _check_images("agent", agent_id, appearance)
-    previous = load_appearance(agent.widget_appearance)
-    cast(Any, agent).widget_appearance = _stored_value(appearance)
-    db.commit()
-    delete_appearance_images(previous.image_urls() - appearance.image_urls())
-    return appearance
+    """Replace the appearance in a worker-owned write session, after returning
+    the request session's connection (the write waits for SQLite's write lock,
+    which must not hold the event loop or the request's connection)."""
+    caller = OwnerCaller.of(user)
+    release_request_connection(db)
+    return await run_db_io_cancellation_safe(
+        lambda: _write_agent_appearance(caller, agent_id, appearance)
+    )
 
 
 def upload_agent_appearance_image(
     db: Session, user: User, agent_id: int, data: bytes
 ) -> WidgetAppearanceImageResponse:
-    _owned_agent(db, user, agent_id)
+    _owned_agent(db, int(cast(Any, user.id)), agent_id)
     return WidgetAppearanceImageResponse(
         url=save_appearance_image("agent", agent_id, data)
     )
@@ -343,17 +436,34 @@ def get_workforce_appearance(
     return load_appearance(deployment.widget_appearance)
 
 
-def put_workforce_appearance(
+def _write_workforce_appearance(
+    caller: OwnerCaller, workforce_id: int, appearance: WidgetAppearance
+) -> WidgetAppearance:
+    with _write_session() as db:
+        user = db.get(User, caller.user_id)
+        if user is None:
+            # Deleted since the login check read it.
+            raise HTTPException(status_code=404, detail="User not found")
+        _editable_workforce(db, user, workforce_id)
+        deployment = _workforce_deployment(db, workforce_id, for_update=True)
+        _check_images("workforce", workforce_id, appearance)
+        stored = load_appearance(deployment.widget_appearance)
+        cast(Any, deployment).widget_appearance = _stored_value(appearance)
+        _reclaim_images("workforce", workforce_id, stored, appearance)
+        db.commit()
+    return appearance
+
+
+async def put_workforce_appearance(
     db: Session, user: User, workforce_id: int, appearance: WidgetAppearance
 ) -> WidgetAppearance:
-    _editable_workforce(db, user, workforce_id)
-    deployment = _workforce_deployment(db, workforce_id, for_update=True)
-    _check_images("workforce", workforce_id, appearance)
-    previous = load_appearance(deployment.widget_appearance)
-    cast(Any, deployment).widget_appearance = _stored_value(appearance)
-    db.commit()
-    delete_appearance_images(previous.image_urls() - appearance.image_urls())
-    return appearance
+    """Replace the appearance in a worker-owned write session (see
+    :func:`put_agent_appearance`)."""
+    caller = OwnerCaller.of(user)
+    release_request_connection(db)
+    return await run_db_io_cancellation_safe(
+        lambda: _write_workforce_appearance(caller, workforce_id, appearance)
+    )
 
 
 def upload_workforce_appearance_image(

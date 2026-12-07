@@ -1665,9 +1665,11 @@ async def google_slides_get_slide_thumbnail(
         # Other tools call the synchronous SDK directly. Offload this tool's
         # SDK operations so its async entry does not block other downloads.
         presentation = await asyncio.to_thread(
-            lambda: service.presentations()
-            .get(presentationId=pres_id, fields="slides.objectId")
-            .execute()
+            lambda: (
+                service.presentations()
+                .get(presentationId=pres_id, fields="slides.objectId")
+                .execute()
+            )
         )
         opened = True
         object_ids = [slide["objectId"] for slide in presentation.get("slides", [])]
@@ -1688,15 +1690,17 @@ async def google_slides_get_slide_thumbnail(
             target_slide_id = slide_id
 
         thumbnail = await asyncio.to_thread(
-            lambda: service.presentations()
-            .pages()
-            .getThumbnail(
-                presentationId=pres_id,
-                pageObjectId=target_slide_id,
-                thumbnailProperties_mimeType="PNG",
-                thumbnailProperties_thumbnailSize=size,
+            lambda: (
+                service.presentations()
+                .pages()
+                .getThumbnail(
+                    presentationId=pres_id,
+                    pageObjectId=target_slide_id,
+                    thumbnailProperties_mimeType="PNG",
+                    thumbnailProperties_thumbnailSize=size,
+                )
+                .execute()
             )
-            .execute()
         )
         content_url = thumbnail.get("contentUrl")
         if not content_url:

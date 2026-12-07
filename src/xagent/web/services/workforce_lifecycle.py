@@ -22,7 +22,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
-from .widget_appearance import appearance_image_urls, delete_appearance_images
+from .widget_appearance import delete_owner_images
 from .workforce_access import can_edit_workforce
 from .workforce_runtime import (
     WorkforceRunPauseTarget,
@@ -207,6 +207,13 @@ def discard_draft_workforce(
         trigger_teardowns = collect_github_trigger_teardowns(
             db, workforce_id=workforce_id
         )
+        # Deployment has no FK to the workforce (see the permanent delete
+        # below), so it is deleted explicitly; otherwise a later workforce
+        # that reuses this id would read its widget settings.
+        db.query(Deployment).filter(
+            Deployment.owner_type == DeploymentOwnerType.WORKFORCE.value,
+            Deployment.owner_id == workforce_id,
+        ).delete(synchronize_session=False)
         db.delete(workforce)
         db.flush()
 
@@ -222,6 +229,7 @@ def discard_draft_workforce(
         db.rollback()
         raise
 
+    delete_owner_images("workforce", workforce_id)
     if trigger_teardowns:
         try:
             unregister_deleted_trigger_bindings(trigger_teardowns)
@@ -362,16 +370,10 @@ def delete_workforce_permanently(
         # FK at all (owner_type/owner_id is a polymorphic pointer, not a
         # real foreign key to workforces.id), so it still needs an explicit
         # delete here.
-        deployment_filter = (
+        db.query(Deployment).filter(
             Deployment.owner_type == DeploymentOwnerType.WORKFORCE.value,
             Deployment.owner_id == workforce_id,
-        )
-        widget_image_urls = appearance_image_urls(
-            db.query(Deployment.widget_appearance).filter(*deployment_filter).scalar()
-        )
-        db.query(Deployment).filter(*deployment_filter).delete(
-            synchronize_session=False
-        )
+        ).delete(synchronize_session=False)
 
         # workers/runs/builder_messages/triggers all carry
         # passive_deletes=True (models/workforce.py) precisely so this does
@@ -395,7 +397,7 @@ def delete_workforce_permanently(
         db.rollback()
         raise
 
-    delete_appearance_images(widget_image_urls)
+    delete_owner_images("workforce", workforce_id)
     if deleted_manager_identity is not None:
         try:
             invalidate_agent_cache(*deleted_manager_identity)

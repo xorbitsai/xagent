@@ -29,12 +29,11 @@ _UNRESOLVED_RETRY_SECONDS = 3600
 _MAX_NAME_LENGTH = 100
 _PORTAL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# Every HubSpot parsing rule lives here so a rule can be adjusted once a real
-# response sample is in hand. Only these exact keys count: a user-level
-# ``account.id``/``accountName`` is never a portal.
+# Keys follow live mcp.hubspot.com responses, where ``accountId`` is the portal
+# (Hub) ID. Only these exact keys count: ``userId``/``ownerId`` never do.
 _HUBSPOT_TOOL_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "get_organization_details": {
-        "id_keys": ("portalid", "hubid", "portal_id", "hub_id"),
+        "id_keys": ("portalid", "hubid", "accountid", "portal_id", "hub_id"),
         "name_keys": (
             "portalname",
             "hubname",
@@ -45,10 +44,16 @@ _HUBSPOT_TOOL_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "company_name",
             "account_name",
         ),
-        "containers": ("organization", "account", "portal", "hub"),
+        "containers": (
+            "accountinformation",
+            "organization",
+            "account",
+            "portal",
+            "hub",
+        ),
     },
     "get_user_details": {
-        "id_keys": ("portalid", "hubid", "portal_id", "hub_id"),
+        "id_keys": ("portalid", "hubid", "accountid", "portal_id", "hub_id"),
         "name_keys": (),
         "containers": ("organization", "account", "portal", "hub"),
     },

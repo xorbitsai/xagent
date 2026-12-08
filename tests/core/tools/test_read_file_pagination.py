@@ -7,6 +7,8 @@ is redirected into the test's own directory so no cache entry lands outside it.
 
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -824,6 +826,43 @@ class TestPaginationRecognition:
             ExecutionContext(), metadata
         )[-1]["content"]
         assert "paging through a list" in prompt
+
+
+class TestResolvingAReadPath:
+    """The short wait for a file that appeared just after it was resolved."""
+
+    def test_a_file_that_appears_during_the_wait_is_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        operations = WorkspaceFileOperations(TaskWorkspace("task-late", str(tmp_path)))
+        late = tmp_path / "task-late" / "input" / "late.txt"
+        monkeypatch.setattr(
+            WorkspaceFileOperations,
+            "_resolve_path_with_search",
+            lambda self, selector: late,
+        )
+        writer = threading.Thread(
+            target=lambda: (time.sleep(0.05), late.write_text("late content"))
+        )
+        writer.start()
+        try:
+            assert operations.read_file("late.txt") == "late content"
+        finally:
+            writer.join()
+
+    def test_a_file_that_never_appears_names_the_searched_directories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        operations = WorkspaceFileOperations(TaskWorkspace("task-ghost", str(tmp_path)))
+        ghost = tmp_path / "task-ghost" / "input" / "ghost.txt"
+        monkeypatch.setattr(
+            WorkspaceFileOperations,
+            "_resolve_path_with_search",
+            lambda self, selector: ghost,
+        )
+
+        with pytest.raises(FileNotFoundError, match="retry attempts: 3"):
+            operations.read_file("ghost.txt")
 
 
 class TestTextLayerFallback:

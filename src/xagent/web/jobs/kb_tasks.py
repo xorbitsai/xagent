@@ -289,17 +289,19 @@ def _deepdoc_remote_unwaitable_message(
     hinted = result.retry_after_seconds
     if hinted is not None and math.ceil(hinted) > remaining:
         asked = math.ceil(hinted)
+        asked_text, left_text = _human_duration(asked), _human_duration(remaining)
+        limit_text = _human_duration(limit)
         # Whole units only: 86 401 s and 86 400 s both read as "1 d", which
-        # would say the service asked for exactly what is left. Seconds are the
-        # one rendering that keeps the longer of the two visibly longer.
-        if _human_duration(asked) == _human_duration(remaining):
+        # would say the service asked for exactly what is left, and a limit of
+        # 86 401 s would read as shorter than the 86 401 s left of it. Seconds
+        # are the one rendering that keeps the three apart.
+        if asked_text == left_text:
             asked_text, left_text = f"{asked} s", f"{remaining} s"
-        else:
-            asked_text, left_text = _human_duration(asked), _human_duration(remaining)
+            limit_text = f"{limit} s"
         return (
             "Document recognition asked to wait "
             f"{asked_text}, longer than the {left_text} left of the "
-            f"{_human_duration(limit)} limit for waiting on it "
+            f"{limit_text} limit for waiting on it "
             f"(waited {_human_duration(waited)} so far): "
             f"{deepdoc_remote_unavailable_reason(result)}"
         )

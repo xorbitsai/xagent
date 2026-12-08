@@ -2,12 +2,9 @@ import React from "react"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-// Pasting into the instructions editor must drop only pasted text when the
-// result would exceed the limit: the clipboard text is clipped to the room left
-// after removing the replaced selection, and any overflow the measurement
-// missed is trimmed from the inserted text, so the user's existing text is
-// never removed. It must tell the user, once per action, how many characters
-// were dropped.
+// Instructions have no length limit. Pasting must insert the whole clipboard
+// text in place of the selection, typing must never be cut, and the character
+// count under the editor must follow the content.
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const toastWarningMock = vi.hoisted(() => vi.fn())
@@ -121,7 +118,6 @@ vi.mock("@/components/build/build-file-preview-sheet", () => ({
 import { AgentBuilder } from "./agent-builder"
 
 const AGENT_ID = "7"
-const MAX = 10000
 
 function agentResponse(instructions: string) {
   return {
@@ -204,24 +200,14 @@ function placeCaret(editor: HTMLElement, offset: number) {
   selection.addRange(range)
 }
 
-function expectSingleTruncationToast(dropped: number) {
-  expect(toastWarningMock).toHaveBeenCalledTimes(1)
-  expect(toastWarningMock.mock.calls[0][0]).toBe(
-    `builds.configForm.instructions.truncatedToast:${JSON.stringify({
-      max: MAX.toLocaleString(),
-      dropped: dropped.toLocaleString(),
-    })}`
-  )
-}
-
 function paste(editor: HTMLElement, text: string) {
   fireEvent.paste(editor, { clipboardData: { getData: () => text } })
 }
 
-const banner = () =>
+const counter = (count: number) =>
   screen.queryByText(
-    `builds.configForm.instructions.maxLengthExceeded:${JSON.stringify({
-      max: MAX.toLocaleString(),
+    `builds.configForm.instructions.charCount:${JSON.stringify({
+      count: count.toLocaleString(),
     })}`
   )
 
@@ -237,145 +223,69 @@ afterEach(() => {
 })
 
 describe("AgentBuilder instructions paste", () => {
-  it("keeps the whole pasted text when it replaces a selection and fits the limit", async () => {
+  it("inserts a long paste in full when it replaces a selection", async () => {
     const editor = await renderWithInstructions("a".repeat(5112))
     selectAll(editor)
 
-    paste(editor, "b".repeat(6164))
+    paste(editor, "b".repeat(50000))
 
-    expect(editor.textContent).toBe("b".repeat(6164))
-    expect(banner()).toBeNull()
+    expect(editor.textContent).toBe("b".repeat(50000))
+    expect(counter(50000)).toBeInTheDocument()
     expect(toastWarningMock).not.toHaveBeenCalled()
   })
 
-  it("truncates an over-limit paste to the limit and reports how much was dropped", async () => {
-    const editor = await renderWithInstructions("a".repeat(5112))
-    selectAll(editor)
-
-    paste(editor, "b".repeat(12000))
-
-    expect(editor.textContent).toBe("b".repeat(MAX))
-    expect(banner()).toBeInTheDocument()
-    expectSingleTruncationToast(2000)
-  })
-
-  it("replaces a full editor when pasting over a selection", async () => {
-    const editor = await renderWithInstructions("a".repeat(MAX))
-    selectAll(editor)
-
-    paste(editor, "short prompt")
-
-    expect(editor.textContent).toBe("short prompt")
-    expect(banner()).toBeNull()
-    expect(toastWarningMock).not.toHaveBeenCalled()
-  })
-
-  it("clips a paste at a mid-document caret and keeps the existing trailing text", async () => {
+  it("inserts a long paste in full at a mid-document caret and keeps the existing text", async () => {
     const editor = await renderWithInstructions("x".repeat(1000) + "y".repeat(8000))
     placeCaret(editor, 1000)
 
-    paste(editor, "b".repeat(3000))
+    paste(editor, "b".repeat(30000))
 
-    expect(editor.textContent).toBe("x".repeat(1000) + "b".repeat(1000) + "y".repeat(8000))
-    expect(banner()).toBeInTheDocument()
-    expectSingleTruncationToast(2000)
+    expect(editor.textContent).toBe("x".repeat(1000) + "b".repeat(30000) + "y".repeat(8000))
+    expect(counter(39000)).toBeInTheDocument()
+    const selection = window.getSelection()!
+    expect(selection.isCollapsed).toBe(true)
+    expect(selection.anchorNode).toBe(editor)
+    // Caret sits right after the inserted text node, before the "y" text.
+    expect(editor.childNodes[selection.anchorOffset]?.textContent).toBe("y".repeat(8000))
   })
 
-  it("clips a paste at the end caret to the room left", async () => {
-    const editor = await renderWithInstructions("x".repeat(9000))
-    placeCaret(editor, 9000)
-
-    paste(editor, "b".repeat(3000))
-
-    expect(editor.textContent).toBe("x".repeat(9000) + "b".repeat(1000))
-    expectSingleTruncationToast(2000)
-  })
-
-  it("clips a paste when the editor has no selection range", async () => {
+  it("appends a paste when the editor has no selection range", async () => {
     const editor = await renderWithInstructions("x".repeat(9000))
     editor.focus()
     window.getSelection()!.removeAllRanges()
     expect(window.getSelection()!.rangeCount).toBe(0)
 
-    paste(editor, "b".repeat(3000))
+    paste(editor, "b".repeat(20000))
 
-    expect(editor.textContent).toBe("x".repeat(9000) + "b".repeat(1000))
-    expectSingleTruncationToast(2000)
+    expect(editor.textContent).toBe("x".repeat(9000) + "b".repeat(20000))
+    expect(counter(29000)).toBeInTheDocument()
   })
 
-  it("inserts nothing when pasting into a full editor at a mid-document caret", async () => {
-    const editor = await renderWithInstructions("a".repeat(MAX))
-    placeCaret(editor, 5000)
-
-    paste(editor, "bbbbb")
-
-    expect(editor.textContent).toBe("a".repeat(MAX))
-    expectSingleTruncationToast(5)
-  })
-
-  it("shows one toast with the total when a paste lands in content that was already over the limit", async () => {
-    const editor = await renderWithInstructions("a".repeat(MAX + 5))
-    placeCaret(editor, 5000)
-
-    paste(editor, "bbb")
-
-    expect(editor.textContent).toBe("a".repeat(MAX))
-    expectSingleTruncationToast(8)
-  })
-
-  it("trims a paste that un-collapses line breaks instead of cutting the existing text", async () => {
-    const existing = "x\n\n\n" + "y".repeat(MAX - 4)
-    const editor = await renderWithInstructions(existing, "x" + "y".repeat(MAX - 4))
-    // Children: "x", <br>, <br>, <br>, "yyy…". The serializer counts the three
-    // breaks as two, so the measured length is MAX - 1 and the room is 1.
-    expect(Array.from(editor.childNodes).map((node) => node.nodeName)).toEqual([
-      "#text",
-      "BR",
-      "BR",
-      "BR",
-      "#text",
-    ])
+  it("keeps every line of a multi-line paste as line breaks", async () => {
+    const editor = await renderWithInstructions("")
     editor.focus()
-    const range = document.createRange()
-    range.setStart(editor, 3) // between the second and third <br>
-    range.collapse(true)
-    const selection = window.getSelection()!
-    selection.removeAllRanges()
-    selection.addRange(range)
 
-    paste(editor, "b")
+    paste(editor, "first\r\nsecond\nthird")
 
-    expect(editor.textContent).toBe("x" + "y".repeat(MAX - 4))
-    expect(editor.querySelectorAll("br")).toHaveLength(3)
-    expect(banner()).toBeNull()
-    expectSingleTruncationToast(1)
-    expect(window.getSelection()!.anchorNode).toBe(editor)
-    expect(window.getSelection()!.anchorOffset).toBe(3)
+    expect(editor.textContent).toBe("firstsecondthird")
+    expect(editor.querySelectorAll("br")).toHaveLength(2)
+    expect(counter("first\nsecond\nthird".length)).toBeInTheDocument()
   })
 
-  it("trims only the overflow from a multi-line paste inside a run of line breaks", async () => {
-    const editor = await renderWithInstructions("x\n\n\n" + "y".repeat(MAX - 8), "x" + "y".repeat(MAX - 8))
-    editor.focus()
-    const range = document.createRange()
-    range.setStart(editor, 3) // between the second and third <br>
-    range.collapse(true)
-    const selection = window.getSelection()!
-    selection.removeAllRanges()
-    selection.addRange(range)
-
-    paste(editor, "bb\ncc")
-
-    expect(editor.textContent).toBe("xbbc" + "y".repeat(MAX - 8))
-    expectSingleTruncationToast(1)
-  })
-
-  it("truncates typing past the limit and toasts once", async () => {
-    const editor = await renderWithInstructions("a".repeat(MAX))
-    editor.textContent = "a".repeat(MAX) + "z"
+  it("does not cut typed content that is longer than the old 10,000 character limit", async () => {
+    const editor = await renderWithInstructions("a".repeat(10000))
+    editor.textContent = "a".repeat(10001)
 
     fireEvent.input(editor)
 
-    expect(editor.textContent).toBe("a".repeat(MAX))
-    expectSingleTruncationToast(1)
+    expect(editor.textContent).toBe("a".repeat(10001))
+    expect(counter(10001)).toBeInTheDocument()
+    expect(toastWarningMock).not.toHaveBeenCalled()
+  })
+
+  it("shows the character count of the saved instructions when the agent loads", async () => {
+    await renderWithInstructions("a".repeat(15000))
+
+    expect(counter(15000)).toBeInTheDocument()
   })
 })

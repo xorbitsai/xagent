@@ -179,7 +179,7 @@ describe("AgentFlowView", () => {
   })
 })
 
-describe("AgentFlowView instructions popover limit", () => {
+describe("AgentFlowView instructions popover", () => {
   function openPopover() {
     fireEvent.click(screen.getByText("builds.editor.flow.agent.edit"))
     const textarea = document.querySelector("textarea") as HTMLTextAreaElement
@@ -187,27 +187,16 @@ describe("AgentFlowView instructions popover limit", () => {
     return textarea
   }
 
-  it("saves a draft within the limit unchanged", () => {
-    const props = makeProps({ maxInstructionsLength: 20 })
+  it("shows the draft's character count and saves a long draft unchanged", () => {
+    const props = makeProps()
     render(<AgentFlowView {...props} />)
 
-    fireEvent.change(openPopover(), { target: { value: "x".repeat(20) } })
+    fireEvent.change(openPopover(), { target: { value: "x".repeat(25000) } })
     expect(screen.getByText("builds.editor.flow.instructionsPopover.charCount")).toBeInTheDocument()
-    fireEvent.click(screen.getByText("builds.editor.flow.instructionsPopover.save"))
-
-    expect(props.onInstructionsChange).toHaveBeenCalledWith("x".repeat(20))
-  })
-
-  it("blocks saving an over-limit draft instead of truncating it", () => {
-    const props = makeProps({ maxInstructionsLength: 20 })
-    render(<AgentFlowView {...props} />)
-
-    fireEvent.change(openPopover(), { target: { value: "x".repeat(21) } })
-
-    expect(screen.getByText("builds.editor.flow.instructionsPopover.overLimit")).toBeInTheDocument()
     const save = screen.getByText("builds.editor.flow.instructionsPopover.save").closest("button")!
-    expect(save).toBeDisabled()
+    expect(save).not.toBeDisabled()
     fireEvent.click(save)
-    expect(props.onInstructionsChange).not.toHaveBeenCalled()
+
+    expect(props.onInstructionsChange).toHaveBeenCalledWith("x".repeat(25000))
   })
 })

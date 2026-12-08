@@ -3416,16 +3416,39 @@ def test_kb_document_job_gives_up_when_the_recognition_budget_is_spent(
         db.close()
 
 
+@pytest.mark.parametrize(
+    ("hinted", "expected"),
+    [
+        pytest.param(
+            7 * 24 * 60 * 60.0,
+            "Document recognition asked to wait 7 d, longer than the 1 d left of "
+            "the 1 d limit for waiting on it (waited 0 s so far): ",
+            id="a-week",
+        ),
+        pytest.param(
+            86401.0,
+            "Document recognition asked to wait 86401 s, longer than the 86400 s "
+            "left of the 1 d limit for waiting on it (waited 0 s so far): ",
+            id="one-second-past-the-whole-limit",
+        ),
+    ],
+)
 def test_kb_document_job_fails_at_once_when_the_wait_exceeds_the_budget(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, hinted, expected
 ):
-    """A wait the service asks for beyond the budget is never deferred on."""
+    """A wait the service asks for beyond the budget is never deferred on.
+
+    The message names the limit as well as what is left. The second case asks
+    for one second more than the whole default budget: in whole units both
+    durations would read "1 d", so this one falls back to seconds, where the
+    two stay distinguishable.
+    """
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
     start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
     _freeze_kb_task_clock(monkeypatch, start)
-    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON, 7 * 24 * 60 * 60.0)])
+    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON, hinted)])
     withdrawal = MagicMock()
     monkeypatch.setattr(
         "xagent.web.jobs.kb_tasks._withdraw_staged_document_for_deferral", withdrawal
@@ -3447,11 +3470,7 @@ def test_kb_document_job_fails_at_once_when_the_wait_exceeds_the_budget(
             handle_kb_ingest_document(db, job)
 
         assert raised.value.retryable is False
-        assert raised.value.result["message"] == (
-            "Document recognition asked to wait 7 d, longer than the 1 d left of "
-            "the limit for waiting on it (waited 0 s so far): "
-            f"{RECOGNITION_REASON}"
-        )
+        assert raised.value.result["message"] == f"{expected}{RECOGNITION_REASON}"
         # Nothing was withdrawn for a wait that was never going to happen.
         assert not withdrawal.called
         assert _listed_document_ids("budget_hint_kb", int(user.id)) == []

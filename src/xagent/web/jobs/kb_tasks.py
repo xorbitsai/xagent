@@ -278,19 +278,28 @@ def _deepdoc_remote_unwaitable_message(
     both are what a reader needs to decide whether to retry it later.
     """
     waited, remaining = _deepdoc_remote_wait_budget_remaining(job)
+    limit = get_kb_deepdoc_retry_budget_seconds()
     if remaining <= 0:
         return (
             "Document recognition was still unavailable after waiting "
             f"{_human_duration(waited)}, the limit for waiting on it is "
-            f"{_human_duration(get_kb_deepdoc_retry_budget_seconds())}: "
+            f"{_human_duration(limit)}: "
             f"{deepdoc_remote_unavailable_reason(result)}"
         )
     hinted = result.retry_after_seconds
     if hinted is not None and math.ceil(hinted) > remaining:
+        asked = math.ceil(hinted)
+        # Whole units only: 86 401 s and 86 400 s both read as "1 d", which
+        # would say the service asked for exactly what is left. Seconds are the
+        # one rendering that keeps the longer of the two visibly longer.
+        if _human_duration(asked) == _human_duration(remaining):
+            asked_text, left_text = f"{asked} s", f"{remaining} s"
+        else:
+            asked_text, left_text = _human_duration(asked), _human_duration(remaining)
         return (
             "Document recognition asked to wait "
-            f"{_human_duration(math.ceil(hinted))}, longer than the "
-            f"{_human_duration(remaining)} left of the limit for waiting on it "
+            f"{asked_text}, longer than the {left_text} left of the "
+            f"{_human_duration(limit)} limit for waiting on it "
             f"(waited {_human_duration(waited)} so far): "
             f"{deepdoc_remote_unavailable_reason(result)}"
         )

@@ -1558,7 +1558,15 @@ async def _rollback_failed_cloud_ingestion(
     embedding_model_id: Optional[str] = None,
     delete_found_document: bool = False,
     document_deleted: bool = False,
+    commit: bool = True,
 ) -> None:
+    """Compensate a failed cloud or staged ingest, in that order.
+
+    ``commit`` false leaves the transaction open for the caller to finish: the
+    staged job must clean the metadata of a collection it created before the
+    commit that ends the target row's lock, the fence that holds admissions off
+    for the whole rollback.
+    """
     user_id = int(user.id)
     file_record_id = str(file_record.file_id) if file_record is not None else None
     vector_store = get_vector_index_store()
@@ -1635,7 +1643,8 @@ async def _rollback_failed_cloud_ingestion(
         )
         if outcome.error is not None:
             raise outcome.error
-        db.commit()
+        if commit:
+            db.commit()
         _restore_ingest_file_backup(
             file_path=file_path,
             backup_path=file_backup_path,

@@ -1337,6 +1337,10 @@ def _rollback_failed_staged_document_ingestion(
                     embedding_model_id=embedding_model_id,
                     delete_found_document=delete_found_document,
                     document_deleted=document_deleted,
+                    # The caller finishes the transaction: the cleanup of a
+                    # collection this run created belongs before the commit that
+                    # ends it, and with it the fence the rollback holds.
+                    commit=False,
                 )
             ),
         )
@@ -1366,9 +1370,15 @@ def _rollback_failed_staged_document_ingestion_if_current(
     created, doc_id = _ingested_document_identity(result)
 
     def roll_back(delete_found_document: bool) -> KBApiOperationResult[Any]:
-        """Roll back and clean the new collection up, in one fence: the cleanup
-        reads whether the collection holds documents before deleting its config
-        by name, and a caller would run it only after this fence was released.
+        """Roll back and clean the new collection up, in one transaction.
+
+        The cleanup reads whether the collection holds documents before deleting
+        its config by name, so it belongs before the commit that ends this
+        transaction: on PostgreSQL the target row's lock -- the fence that holds
+        admissions off for the whole rollback -- is released by that commit, and
+        a cleanup after it would let a new upload of the path publish in between
+        and then delete the config it saved. On SQLite the fence is the path's
+        file lock, which covers the whole block either way.
         """
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db,
@@ -1385,6 +1395,7 @@ def _rollback_failed_staged_document_ingestion_if_current(
             context=cleanup_context,
             successful_documents=successful_documents,
         )
+        db.commit()
         return rollback_api_result
 
     # The fence guards what an upload of the same path admitted here could come
@@ -1456,14 +1467,19 @@ def _rollback_raised_staged_document_ingestion(
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=KBApiOperationResult(result=result)
         )
-        # In the same fence as the rollback: the cleanup reads whether the
-        # collection holds documents before deleting its config by name.
+        # In the same transaction as the rollback, before the commit that ends
+        # it: the cleanup reads whether the collection holds documents before
+        # deleting its config by name, and that commit is what releases the
+        # fence -- on PostgreSQL the target row's lock, which holds admissions
+        # off for the whole rollback. On SQLite the fence is the path's file
+        # lock, which covers the whole block either way.
         _cleanup_failed_job_collection_metadata_after_api_ingest(
             db,
             payload,
             api_result=rollback_api_result,
             context=context,
         )
+        db.commit()
 
     try:
         if not file_id:

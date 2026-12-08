@@ -4897,41 +4897,66 @@ def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
         db.close()
 
 
-@pytest.mark.parametrize("failure", ["error-result", "publish-failure"])
+@pytest.mark.parametrize(
+    "failure", ["error-result", "publish-failure", "raised-result"]
+)
 def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_deletes(
-    tmp_path, monkeypatch, failure: str
+    tmp_path, monkeypatch, staged_ingest_sessions, failure: str
 ):
-    """The collection metadata a failed run deletes goes inside the fence too.
+    """The collection metadata a failed run deletes goes inside its fence.
 
     The cleanup reads whether the new collection is empty before deleting its
-    metadata by name, so an upload admitted between the two would lose its
-    config; a newer upload of the same path waits on the fence here instead.
+    metadata by name, so an upload of the same path admitted between the two
+    would lose the config it saved. The newer generation admits *and publishes*
+    in its own thread here: this run's cleanup either holds it off -- with the
+    target row's lock on PostgreSQL, the path's file lock on SQLite -- or, with
+    nothing fencing the delete, lets it publish first and then deletes the
+    config the final listing misses. All three terminal exits are covered: an
+    error result, a publish failure, and the last attempt of a run that raised.
     """
+    from contextlib import contextmanager
+
     from xagent.web.api import kb as kb_api
     from xagent.web.jobs import kb_tasks as kb_tasks_module
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
     collection, file_id = "fenced_metadata_kb", "c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1"
-    if failure == "error-result":
-        owner, attribute = document_ingestion, "register_document"
+    if failure == "raised-result":
         message = "vector store is unreachable"
+        real_run = kb_tasks_module.run_document_ingestion
+        failed_runs: list[bool] = []
+
+        def fail_the_first_run(**kwargs):
+            if not failed_runs:
+                failed_runs.append(True)
+                raise RuntimeError(message)
+            return real_run(**kwargs)
+
+        monkeypatch.setattr(
+            kb_tasks_module, "run_document_ingestion", fail_the_first_run
+        )
     else:
-        owner, attribute = kb_api, "_upsert_uploaded_file_record"
-        message = "uploaded file store is unreachable"
-    real = getattr(owner, attribute)
+        if failure == "publish-failure":
+            owner, attribute = kb_api, "_upsert_uploaded_file_record"
+            message = "uploaded file store is unreachable"
+        else:
+            owner, attribute = document_ingestion, "register_document"
+            message = "vector store is unreachable"
+        real = getattr(owner, attribute)
 
-    def fail_once(*_args, **_kwargs):
-        monkeypatch.setattr(owner, attribute, real)
-        raise RuntimeError(message)
+        def fail_once(*_args, **_kwargs):
+            monkeypatch.setattr(owner, attribute, real)
+            raise RuntimeError(message)
 
-    monkeypatch.setattr(owner, attribute, fail_once)
+        monkeypatch.setattr(owner, attribute, fail_once)
 
-    SessionLocal = _init_test_db(tmp_path / "kb-fenced-metadata.db")
+    SessionLocal = staged_ingest_sessions
     # Both are context managers: a failure before either was assigned would
     # otherwise surface as an UnboundLocalError from the cleanup, hiding the
     # error that caused it, and the session would be left open.
     with SessionLocal() as db, ThreadPoolExecutor(max_workers=1) as pool:
+        row_locks = db.get_bind().dialect.name != "sqlite"
         common = dict(
             collection=collection,
             file_id=file_id,
@@ -4949,6 +4974,10 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
             admit=True,
             **common,
         )
+        if failure == "raised-result":
+            job.attempts = 1
+            job.max_attempts = 1
+            db.commit()
         _, newer_job, _, _ = _staged_document_job(
             db,
             tmp_path,
@@ -4958,21 +4987,50 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
             staged_dir="stage-newer",
             **common,
         )
-        # The admission runs in its own thread: read off the job here.
+        # The upload runs in its own thread: read its admission off the job.
         newer_payload = dict(newer_job.payload or {})
         newer_job_id = str(newer_job.id)
         newer_admission = {
             key: str(newer_payload[key])
             for key in ("collection", "target_path", "file_id", "generation_id")
         } | {"user_id": int(newer_payload["user_id"]), "job_id": newer_job_id}
-        admission: Future[None] | None = None
+        published = threading.Event()
+        newer_result: dict = {}
 
-        def admit_the_newer_upload() -> None:
-            with SessionLocal() as other:
-                admit_kb_ingest_target(other, file_sha256="1" * 64, **newer_admission)
+        def upload_and_publish_the_newer_generation() -> None:
+            with SessionLocal() as newer_db:
+                admit_kb_ingest_target(
+                    newer_db, file_sha256="1" * 64, **newer_admission
+                )
+                newer_result.update(
+                    handle_kb_ingest_document(
+                        newer_db, newer_db.get(BackgroundJob, newer_job_id)
+                    )
+                )
+            published.set()
+
+        # The transaction that took the row lock, read at the fence's own
+        # answer. A query of its own afterwards starts a new one, so only this
+        # object says whether the fence is still held.
+        fenced_transactions: list = []
+        real_generation_lock = kb_tasks_module._staged_document_generation_lock
+
+        @contextmanager
+        def record_the_fencing_transaction(session, fence_payload):
+            with real_generation_lock(session, fence_payload) as held:
+                if held and session.get_bind().dialect.name != "sqlite":
+                    fenced_transactions.append(session.get_transaction())
+                yield held
+
+        monkeypatch.setattr(
+            kb_tasks_module,
+            "_staged_document_generation_lock",
+            record_the_fencing_transaction,
+        )
 
         in_metadata_cleanup: list[bool] = []
         probes: list[bool] = []
+        transaction_probes: list[bool] = []
         cleanup_name = "_cleanup_failed_job_collection_metadata_after_api_ingest"
         real_cleanup = getattr(kb_tasks_module, cleanup_name)
 
@@ -4982,38 +5040,63 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
 
         monkeypatch.setattr(kb_tasks_module, cleanup_name, cleanup_with_the_flag)
         real_delete = KBApiCompatibilityFacade.delete_collection_metadata
+        upload: Future[None] | None = None
 
-        async def observe_the_cleanup_delete(self, *args, **kwargs):
-            nonlocal admission
-            if in_metadata_cleanup and admission is None:
-                # The fence really is held here, and an upload waits on it.
-                probes.append(_the_admission_lock_is_held(file_id))
-                admission = pool.submit(admit_the_newer_upload)
+        async def publish_the_newer_generation_when_nothing_holds_it_off(
+            self, *args, **kwargs
+        ):
+            nonlocal upload
+            if in_metadata_cleanup and upload is None:
+                # A real probe of the fence this path's uploads wait on: the
+                # target's row lock, or the file lock on SQLite.
+                held = (
+                    _the_target_row_lock_is_held(SessionLocal, newer_payload)
+                    if row_locks
+                    else _the_admission_lock_is_held(file_id)
+                )
+                probes.append(held)
+                upload = pool.submit(upload_and_publish_the_newer_generation)
+                if not held:
+                    # Nothing holds the upload off, so it publishes before this
+                    # delete -- the order the final config assertion catches.
+                    assert published.wait(30)
+                if row_locks:
+                    transaction = db.get_transaction()
+                    transaction_probes.append(
+                        len(fenced_transactions) == 1
+                        and transaction is fenced_transactions[0]
+                        and transaction.is_active
+                    )
             return await real_delete(self, *args, **kwargs)
 
         monkeypatch.setattr(
             KBApiCompatibilityFacade,
             "delete_collection_metadata",
-            observe_the_cleanup_delete,
+            publish_the_newer_generation_when_nothing_holds_it_off,
         )
 
-        with pytest.raises(BackgroundJobHandlerError) as raised:
+        with pytest.raises(RuntimeError) as raised:
             handle_kb_ingest_document(db, job)
 
         assert "Failed to fully roll back" not in str(raised.value)
-        assert probes == [True]
-        # It waited for the fence, then admitted; an error lands here.
-        assert admission is not None and admission.result(timeout=30) is None
-        with SessionLocal() as newer_db:
-            result = handle_kb_ingest_document(
-                newer_db, newer_db.get(BackgroundJob, newer_job_id)
-            )
-
-        assert result["status"] == "success"
-        assert _listed_document_ids(collection, int(user.id)) == [result["doc_id"]]
+        # The newer upload really published, and its config survived this run's
+        # cleanup -- the state the fence is there to keep.
+        assert upload is not None
+        upload.result(timeout=30)
+        assert newer_result["status"] == "success"
+        assert _listed_document_ids(collection, int(user.id)) == [
+            newer_result["doc_id"]
+        ]
         listing = asyncio.run(list_collections(user_id=int(user.id), is_admin=False))
-        published = [entry for entry in listing.collections if entry.name == collection]
-        assert [bool(entry.ingestion_config) for entry in published] == [True]
+        configs = [
+            bool(entry.ingestion_config)
+            for entry in listing.collections
+            if entry.name == collection
+        ]
+        assert configs == [True]
+        assert probes == [True], "the cleanup ran without the fence"
+        if row_locks:
+            assert transaction_probes == [True], "the fence was gone too early"
 
 
 @pytest.mark.parametrize("last_attempt", [True, False], ids=["last-attempt", "a-retry"])

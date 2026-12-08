@@ -210,12 +210,13 @@ def test_delete_collection_removes_only_current_user_docs_when_name_is_shared(
     mock_physical.assert_called_once()
 
 
-def test_delete_collection_removes_stale_config_without_deleting_other_users_docs(
-    app_with_kb, mock_user
-):
+def test_delete_collection_stale_config_stays_tenant_scoped(app_with_kb, mock_user):
     """A stale list entry deletes through the tenant path without touching documents."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
+    mock_metadata_store.delete_collection_metadata = AsyncMock(
+        return_value={"config_rows": 0, "metadata_rows": 0}
+    )
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
@@ -254,6 +255,7 @@ def test_delete_collection_removes_stale_config_without_deleting_other_users_doc
     )
     mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
+    mock_metadata_store.delete_collection_metadata.assert_not_called()
 
 
 def test_batch_delete_stale_config_collection_stays_tenant_scoped(
@@ -262,6 +264,9 @@ def test_batch_delete_stale_config_collection_stays_tenant_scoped(
     """Batch delete sends a no-owned-docs name through the tenant path."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
+    mock_metadata_store.delete_collection_metadata = AsyncMock(
+        return_value={"config_rows": 0, "metadata_rows": 0}
+    )
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
@@ -304,6 +309,7 @@ def test_batch_delete_stale_config_collection_stays_tenant_scoped(
     )
     mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
+    mock_metadata_store.delete_collection_metadata.assert_not_called()
 
 
 def test_batch_delete_deletes_owned_collection(app_with_kb, mock_user):

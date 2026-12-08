@@ -1156,9 +1156,21 @@ class KBCoordinator:
                         # tenant's config row to preserve tenant isolation.
                         await handle.delete_collection_config(tenant_only=True)
                 else:
-                    # Tenant callers never read cross-tenant counts; their config
-                    # cleanup is scoped to their own row by construction.
-                    await handle.delete_collection_config(tenant_only=True)
+                    # Zero config rows does not mean the collection is empty: other
+                    # tenants' documents may outlive it. Gate on a global document scan.
+                    try:
+                        remaining_docs = await run_blocking(
+                            handle.list_collection_documents,
+                            user_id=None,
+                            is_admin=True,
+                            max_results=1,
+                        )
+                    except (RagCoreException, OSError):
+                        remaining_docs = ["unknown"]
+                    await handle.delete_collection_config(
+                        tenant_only=True,
+                        delete_orphaned_metadata=not remaining_docs,
+                    )
             except Exception as cfg_exc:  # noqa: BLE001 - best-effort
                 warnings.append(
                     f"Failed to delete collection config for {collection!r}: {cfg_exc}"

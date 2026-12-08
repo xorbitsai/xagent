@@ -1,8 +1,9 @@
 """A non-admin must not learn whether another user's collection name exists.
 
 Reads and writes answer a foreign name and a missing name identically. Deleting
-must follow the same rule and stay scoped to the caller's own rows, never
-reading global document counts.
+must follow the same rule and stay scoped to the caller's own rows. Deciding
+whether shared metadata is orphaned may scan globally, but only as a side
+effect: the responses stay identical.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from xagent.core.tools.core.RAG_tools.core.schemas import CollectionOperationResult
 from xagent.web.api import kb as kb_api
-from xagent.web.api.kb import get_current_user, kb_router
+from xagent.web.api.kb import kb_router
 from xagent.web.models.database import get_db
 
 FOREIGN = "foreign_collection"
@@ -146,12 +147,24 @@ def _ok_delete(name: str, user_id=None, is_admin: bool = False):
     )
 
 
+def _global_records(collection_name=None, user_id=None, is_admin=False, **_):
+    """Other user's name holds documents; a missing name holds nothing."""
+    if is_admin and user_id is None and collection_name == FOREIGN:
+        return [
+            SimpleNamespace(user_id=2, file_id=f"file-{i}", doc_id=f"doc-{i}")
+            for i in range(3)
+        ]
+    return []
+
+
 @contextmanager
 def _delete_pipeline():
     """Patch the web-layer delete pipeline and expose its mocks."""
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as get_store,
-        patch("xagent.web.api.kb.list_document_records", return_value=[]),
+        patch(
+            "xagent.web.api.kb.list_document_records", side_effect=_global_records
+        ) as list_records,
         patch(
             "xagent.web.api.kb.delete_collection", side_effect=_ok_delete
         ) as delete_collection,
@@ -163,7 +176,7 @@ def _delete_pipeline():
         ) as delete_config,
     ):
         store = MagicMock()
-        store.list_document_records.return_value = []
+        store.list_document_records.side_effect = _global_records
 
         def _global_counts(names, user_id=None, is_admin=False):
             if is_admin:
@@ -177,6 +190,7 @@ def _delete_pipeline():
         )
         yield SimpleNamespace(
             store=store,
+            list_records=list_records,
             delete_collection=delete_collection,
             physical=physical,
             delete_config=delete_config,

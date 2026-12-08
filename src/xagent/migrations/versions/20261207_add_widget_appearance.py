@@ -8,7 +8,7 @@ Each table and column is checked before it is touched, so the upgrade does
 nothing for a missing table and skips a column that already exists.
 
 Revision ID: 20261207_add_widget_appearance
-Revises: 20261203_enable_chargebee
+Revises: 20261207_seed_quickbooks
 Create Date: 2026-12-07
 
 """
@@ -19,7 +19,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261207_add_widget_appearance"
-down_revision: str | None = "20261203_enable_chargebee"
+down_revision: str | None = "20261207_seed_quickbooks"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

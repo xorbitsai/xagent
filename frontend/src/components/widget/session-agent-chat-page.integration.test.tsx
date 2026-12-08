@@ -1745,6 +1745,26 @@ describe("SessionAgentChatPage file attachments", () => {
           expect(chatFrames(socket)[2]).toMatchObject({ message: "B", delivery: "send_now", client_message_id: id })
         })
 
+        // Timers and Date.now() read different clocks, so the pause's timer can
+        // fire while Date.now() is still short of the retry time.
+        it("is sent into the turn again when the pause's timer fires before the clock reaches it", async () => {
+          const { socket, id } = await sendBNow()
+          returned(socket, id, "not_started")
+          // Let the acknowledgement settle so the pause's timer is set.
+          await act(async () => {})
+          // The lag is large enough that a timer running late under load still
+          // fires before the lagging clock reaches the retry time, and small
+          // enough that the re-armed retry lands well inside the wait below.
+          const realNow = Date.now.bind(Date)
+          const lagging = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 400)
+          try {
+            await waitFor(() => expect(chatFrames(socket)).toHaveLength(3), { timeout: 3000 })
+          } finally {
+            lagging.mockRestore()
+          }
+          expect(chatFrames(socket)[2]).toMatchObject({ message: "B", delivery: "send_now", client_message_id: id })
+        })
+
         it("goes out under a new id when the server withdrew it", async () => {
           const { socket, id } = await sendBNow()
           returned(socket, id, "not_applied")

@@ -45,6 +45,7 @@ from xagent.web import jwt_codec as jwt
 from xagent.web.api.a2a import router as a2a_router
 from xagent.web.api.admin_widget_voice import router as admin_widget_voice_router
 from xagent.web.api.agent_api_keys import router as agent_api_keys_router
+from xagent.web.api.agents import operations_router as agent_operations_router
 from xagent.web.api.agents import router as agents_router
 from xagent.web.api.auth import auth_router
 from xagent.web.api.conversation_logs import router as conversation_logs_router
@@ -91,6 +92,7 @@ app_for_tests.include_router(me_router)
 app_for_tests.include_router(personal_api_keys_router)
 app_for_tests.include_router(conversation_logs_router)
 app_for_tests.include_router(agents_router)
+app_for_tests.include_router(agent_operations_router)
 app_for_tests.include_router(agent_api_keys_router)
 app_for_tests.include_router(a2a_router)
 app_for_tests.include_router(workforces_router)

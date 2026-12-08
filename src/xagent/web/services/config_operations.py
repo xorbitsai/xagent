@@ -1,4 +1,4 @@
-"""Write ``config_operations`` rows for agents.
+"""Write and read ``config_operations`` rows for agents.
 
 :func:`record_agent_operation` is the single writer. It runs in the caller's
 transaction and never commits or catches: when the row cannot be written the
@@ -22,18 +22,24 @@ agent's version number after the call (``rename``, ``avatar`` and
 written by the promote, demote, publish, unpublish and delete functions
 have no version number (``version_no`` NULL), including a ``visibility``
 row written by ``promote_agent_to_team``.
+
+Readers: :func:`list_agent_operations` lists one agent's rows (the caller
+checks that the agent's detail is readable); :func:`list_team_agent_operations`
+lists, for a team admin, every agent row recorded under the admin's current
+team.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
 from ..models.agent import Agent
 from ..models.config_operation import ConfigOperation
+from .agent_team_scope import AgentTeamScope
 
 if TYPE_CHECKING:
     from .agent_versions import ConfigActor
@@ -138,3 +144,42 @@ def record_ownership_change(
         team_id=int(team_id) if team_id is not None else previous_team_id,
         changed_fields=changed,
     )
+
+
+def list_agent_operations(
+    db: Session, agent_id: int, *, page: int, size: int
+) -> list[dict[str, Any]]:
+    """Operation rows of one agent, newest first. The caller checks access."""
+    query = select(_OPERATIONS).where(
+        _OPERATIONS.c.target_type == AGENT_TARGET,
+        _OPERATIONS.c.agent_id == int(agent_id),
+    )
+    return _fetch(db, query, page, size)
+
+
+def list_team_agent_operations(
+    db: Session, scope: AgentTeamScope, *, page: int, size: int
+) -> list[dict[str, Any]]:
+    """Agent operation rows recorded under ``scope.team_id``, newest first.
+
+    A row's ``team_id`` is the agent's team when the action happened, so the
+    list keeps an agent's team history whatever became of the agent: deleted
+    (``agent_id`` NULL) or made personal (the ``demote_personal`` row is
+    recorded under the team it left; later actions on the personal agent
+    have no team and are not listed). Personal agents' rows are never
+    listed. The caller checks that ``scope`` is a team admin's.
+    """
+    query = select(_OPERATIONS).where(
+        _OPERATIONS.c.target_type == AGENT_TARGET,
+        _OPERATIONS.c.team_id == scope.team_id,
+    )
+    return _fetch(db, query, page, size)
+
+
+def _fetch(db: Session, query: Any, page: int, size: int) -> list[dict[str, Any]]:
+    query = (
+        query.order_by(_OPERATIONS.c.created_at.desc(), _OPERATIONS.c.id.desc())
+        .limit(size)
+        .offset((page - 1) * size)
+    )
+    return [dict(row) for row in db.execute(query).mappings()]

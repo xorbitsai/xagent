@@ -76,6 +76,7 @@ from .api.admin_memory_embedding_authority import (
 from .api.admin_users import router as admin_users_router
 from .api.admin_widget_voice import router as admin_widget_voice_router
 from .api.agent_api_keys import router as agent_api_keys_router
+from .api.agents import operations_router as agent_operations_router
 from .api.agents import router as agents_router
 from .api.auth import auth_router
 from .api.channel import router as channel_router
@@ -2207,6 +2208,7 @@ app.include_router(skill_hub_router)
 app.include_router(system_router)
 app.include_router(templates_router)
 app.include_router(agents_router)
+app.include_router(agent_operations_router)
 app.include_router(agent_api_keys_router)
 app.include_router(a2a_router)
 app.include_router(triggers_router)

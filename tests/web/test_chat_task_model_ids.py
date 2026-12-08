@@ -1907,6 +1907,7 @@ def test_task_create_allows_policy_visible_published_agent(
         db.close()
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_delete_task_removes_trace_blobs_and_task_owned_rows(test_db, user1_headers):
     from xagent.web.models.chat_message import TaskChatMessage
     from xagent.web.models.database import get_db
@@ -2137,6 +2138,7 @@ def test_task_runtime_unknown_extension_error_does_not_disclose_registry(
     assert "private-provider-name" not in response.text
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_task_runtime_extension_create_metadata_and_delete_lifecycle(
     test_db,
     user1_headers,
@@ -2238,6 +2240,7 @@ def test_task_runtime_extension_create_metadata_and_delete_lifecycle(
         (RuntimeError("database unavailable"), 500, "Internal server error"),
     ],
 )
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_task_runtime_metadata_maps_provider_error_status(
     test_db,
     user1_headers,
@@ -2406,6 +2409,7 @@ def test_task_runtime_extension_compensation_failure_preserves_client_error(
         unregister_task_extension("test_runtime")
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_create_task_records_runtime_extension_bindings_for_deletion(
     test_db,
     user1_headers,
@@ -2485,6 +2489,7 @@ def test_delete_task_reports_concurrent_disappearance(
     assert response.json()["detail"] == "Task no longer exists"
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_delete_task_core_failure_is_retry_safe_for_idempotent_provider(
     test_db,
     user1_headers,

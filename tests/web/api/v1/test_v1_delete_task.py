@@ -79,6 +79,7 @@ def _workspace_root(tmp_path, monkeypatch) -> Iterator[Path]:
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
     register_scope_resolver(None)
     set_execution_scope_snapshot_loader(load_task_execution_scope_snapshot)

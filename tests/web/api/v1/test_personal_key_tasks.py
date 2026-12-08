@@ -404,6 +404,7 @@ ALLOWED = {
 
 @pytest.mark.parametrize("reachable", [True, False], ids=["in_team", "removed"])
 @pytest.mark.parametrize("route", list(ALLOWED))
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_personal_key_write_routes_recheck_agent_visibility(
     world, route, reachable
 ) -> None:
@@ -665,6 +666,7 @@ def _agent_key_usage(prefix: str) -> tuple:
         db.close()
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 def test_personal_key_usage_never_touches_agent_key_counters(world, caplog) -> None:
     agent_id = world.agents["own"]
     agent_key = _agent_key(world.headers["admin"], agent_id)

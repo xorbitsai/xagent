@@ -279,6 +279,7 @@ REMOTE_MCP_SERVER_POLICY_COLUMNS: tuple[str, ...] = (
     "concurrency_safe",
     "concurrent_tools",
     "allow_delegated_authorization",
+    "allowed_tools",
 )
 _REMOTE_MCP_SERVER_LIFECYCLE_DEFAULTS: dict[str, tuple[Any, ...]] = {
     "managed": (None, "external"),
@@ -306,6 +307,7 @@ MCP_SERVERS_TABLE = sa.table(
     sa.column("concurrency_safe", sa.Boolean),
     sa.column("concurrent_tools", sa.JSON),
     sa.column("allow_delegated_authorization", sa.Boolean),
+    sa.column("allowed_tools", sa.JSON),
     sa.column("managed", sa.String),
     sa.column("restart_policy", sa.String),
 )

@@ -1,0 +1,208 @@
+"""Owner tool allowlist for custom MCP servers, and tool listing on test."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from xagent.core.tools.adapters.vibe.mcp_adapter import MCPLoadResult
+from xagent.web.api import mcp as mcp_module
+from xagent.web.models.mcp import MCPServer, UserMCPServer
+from xagent.web.models.user import User
+
+from .conftest import _admin_headers, _direct_db_session, _register_second_user, client
+
+pytestmark = pytest.mark.usefixtures("_test_db")
+
+URL = "https://mcp.example.test/mcp"
+NAME = "my-own-server"
+
+
+def _create(headers: dict[str, str], **fields: Any):
+    body: dict[str, Any] = {
+        "name": NAME,
+        "transport": "streamable_http",
+        "config": {"url": URL},
+    }
+    body.update(fields)
+    return client.post("/api/mcp/servers", json=body, headers=headers)
+
+
+def _create_ok(headers: dict[str, str], **fields: Any) -> int:
+    resp = _create(headers, **fields)
+    assert resp.status_code == 201, resp.text
+    return int(resp.json()["id"])
+
+
+def _stored(server_id: int) -> Any:
+    db = _direct_db_session()
+    try:
+        return db.query(MCPServer).filter(MCPServer.id == server_id).one().allowed_tools
+    finally:
+        db.close()
+
+
+def _put(headers, server_id, tools):
+    return client.put(
+        f"/api/mcp/servers/{server_id}/allowed-tools",
+        json={"allowed_tools": tools},
+        headers=headers,
+    )
+
+
+def test_create_without_allowed_tools_stores_none():
+    headers = _admin_headers()
+    server_id = _create_ok(headers)
+    assert _stored(server_id) is None
+    listed = client.get(f"/api/mcp/servers/{server_id}", headers=headers).json()
+    assert listed["allowed_tools"] is None
+
+
+def test_created_server_is_personal_and_not_shared():
+    headers = _admin_headers()
+    server_id = _create_ok(headers, allowed_tools=["a", "b", "a"])
+    db = _direct_db_session()
+    try:
+        links = (
+            db.query(UserMCPServer)
+            .filter(UserMCPServer.mcpserver_id == server_id)
+            .all()
+        )
+        assert len(links) == 1
+        assert links[0].is_owner is True
+        assert links[0].user_id == db.query(User).one().id
+    finally:
+        db.close()
+    assert _stored(server_id) == ["a", "b"]
+
+
+def test_set_and_clear_allowed_tools():
+    headers = _admin_headers()
+    server_id = _create_ok(headers)
+
+    resp = _put(headers, server_id, ["read_one", "read_two"])
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["allowed_tools"] == ["read_one", "read_two"]
+    assert _stored(server_id) == ["read_one", "read_two"]
+
+    resp = client.delete(f"/api/mcp/servers/{server_id}/allowed-tools", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["allowed_tools"] is None
+    assert _stored(server_id) is None
+
+
+@pytest.mark.parametrize(
+    "tools", [[], [""], ["  "], ["ok", 3], "tool", None, ["x" * 257]]
+)
+def test_invalid_allowed_tools_are_rejected(tools):
+    headers = _admin_headers()
+    server_id = _create_ok(headers, allowed_tools=["keep"])
+    assert _put(headers, server_id, tools).status_code == 422
+    assert _stored(server_id) == ["keep"]
+
+
+def test_empty_allowlist_says_to_pick_a_tool():
+    headers = _admin_headers()
+    server_id = _create_ok(headers)
+    resp = _put(headers, server_id, [])
+    assert "Select at least one tool" in resp.text
+    assert _create(headers, name="other", allowed_tools=[]).status_code == 422
+
+
+def test_non_owner_cannot_change_or_clear():
+    owner = _admin_headers()
+    server_id = _create_ok(owner, allowed_tools=["keep"])
+    other = _register_second_user()
+    db = _direct_db_session()
+    try:
+        bob = db.query(User).filter(User.username == "bob").one()
+        db.add(
+            UserMCPServer(
+                user_id=bob.id, mcpserver_id=server_id, is_owner=False, is_active=True
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    assert _put(other, server_id, ["evil"]).status_code == 403
+    assert (
+        client.delete(
+            f"/api/mcp/servers/{server_id}/allowed-tools", headers=other
+        ).status_code
+        == 403
+    )
+    assert _stored(server_id) == ["keep"]
+
+
+def test_unlinked_user_gets_404_and_nothing_changes():
+    owner = _admin_headers()
+    server_id = _create_ok(owner, allowed_tools=["keep"])
+    other = _register_second_user()
+    assert _put(other, server_id, ["evil"]).status_code == 404
+    assert (
+        client.delete(
+            f"/api/mcp/servers/{server_id}/allowed-tools", headers=other
+        ).status_code
+        == 404
+    )
+    assert _stored(server_id) == ["keep"]
+
+
+def test_generic_update_cannot_touch_allowed_tools():
+    headers = _admin_headers()
+    server_id = _create_ok(headers, allowed_tools=["keep"])
+    client.put(
+        f"/api/mcp/servers/{server_id}",
+        json={"description": "x", "allowed_tools": ["evil"]},
+        headers=headers,
+    )
+    assert _stored(server_id) == ["keep"]
+
+
+def _raw_tool(name: str, description: Any, annotations: Any):
+    from xagent.core.tools.adapters.vibe.mcp_adapter import classify_write_hint
+
+    return SimpleNamespace(
+        mcp_tool=SimpleNamespace(name=name, description=description),
+        write_hint=classify_write_hint(annotations),
+    )
+
+
+@pytest.mark.asyncio
+async def test_connection_test_lists_each_tool_with_its_hint(monkeypatch):
+    tools = (
+        _raw_tool("get_item", "Fetch one", {"readOnlyHint": True}),
+        _raw_tool("drop_item", "Delete", {"destructiveHint": True}),
+        _raw_tool("mystery", None, None),
+        _raw_tool("both", "x" * 5000, {"readOnlyHint": True, "destructiveHint": True}),
+    )
+
+    async def fake_load(connection):
+        return MCPLoadResult(tools=tools, loaded_servers=("test",), failures=())
+
+    monkeypatch.setattr(mcp_module, "_load_mcp_connection_test_tools", fake_load)
+    response = await mcp_module.test_mcp_connection(
+        mcp_module.MCPConnectionTest(
+            name="remote", transport="sse", config={"url": URL}
+        )
+    )
+
+    assert response.success is True
+    assert response.details["tool_count"] == 4
+    listed = {t["name"]: t for t in response.details["tools"]}
+    assert listed["get_item"] == {
+        "name": "get_item",
+        "description": "Fetch one",
+        "read_only_hint": True,
+    }
+    assert listed["drop_item"]["read_only_hint"] is False
+    assert listed["mystery"] == {
+        "name": "mystery",
+        "description": "",
+        "read_only_hint": False,
+    }
+    assert listed["both"]["read_only_hint"] is False
+    assert len(listed["both"]["description"]) == 1000

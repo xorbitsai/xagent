@@ -38,7 +38,7 @@ import httpx
 import idna
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import String
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import literal, text
@@ -67,6 +67,7 @@ from ...core.tools.adapters.vibe.signed_upload import (
     SIGNED_UPLOAD_TRANSPORTS,
     signed_upload_settings_error,
 )
+from ...core.tools.adapters.vibe.mcp_tool_allowlist import is_valid_read_only_tools
 from ...core.tools.core.mcp.data_config import MCPServerConfig
 from ...core.tools.core.mcp.manager.db import DatabaseMCPServerManager
 from ...core.tools.core.mcp.model import MASKED_SECRET_VALUE, SENSITIVE_AUTH_FIELDS
@@ -199,6 +200,35 @@ _SIGNED_UPLOADS_FIELD_DESCRIPTION = (
 
 
 # Pydantic models for API
+_MAX_ALLOWED_TOOLS = 500
+_MAX_ALLOWED_TOOL_NAME_LENGTH = 256
+_ALLOWED_TOOLS_DESCRIPTION = (
+    "Raw MCP tool names the model may use on this server. Only these tools are "
+    "loaded; every other tool the server lists is dropped. Not a read-only "
+    "guarantee: it is exactly the set the owner chose."
+)
+_MAX_TEST_TOOL_DESCRIPTION_LENGTH = 1000
+
+
+def _validate_allowed_tools_value(value: Optional[list[str]]) -> Optional[list[str]]:
+    """Normalise a client-supplied allowlist; ``None`` means "not set".
+
+    An empty list is refused rather than stored: it would load no tools, and a
+    user who wants none should not connect the server.
+    """
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("Select at least one tool")
+    if not is_valid_read_only_tools(value):
+        raise ValueError("allowed_tools must be a list of non-blank tool names")
+    if len(value) > _MAX_ALLOWED_TOOLS or any(
+        len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH for name in value
+    ):
+        raise ValueError("allowed_tools is too large")
+    return list(dict.fromkeys(value))
+
+
 class MCPServerCreate(BaseModel):
     """Request model for creating MCP server."""
 
@@ -223,6 +253,23 @@ class MCPServerCreate(BaseModel):
     )
     allow_delegated_authorization: bool = Field(
         False, description="Allow runtime Authorization header binding"
+    )
+    allowed_tools: Optional[list[str]] = Field(
+        None, description=_ALLOWED_TOOLS_DESCRIPTION
+    )
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
+    )
+
+
+class MCPServerAllowedToolsUpdate(BaseModel):
+    """Request model for setting a server's allowed tools."""
+
+    allowed_tools: list[str] = Field(..., description=_ALLOWED_TOOLS_DESCRIPTION)
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
     )
 
 
@@ -303,6 +350,9 @@ class MCPServerResponse(BaseModel):
     signed_uploads: Optional[Any]
     signed_uploads_error: Optional[str]
     allow_delegated_authorization: bool
+    # The owner's tool allowlist as stored; None means every tool is loaded.
+    # Typed loosely so a malformed stored value cannot fail the response.
+    allowed_tools: Optional[Any] = None
     can_edit_global: bool
     transport_display: str
     created_at: Optional[str]
@@ -3151,6 +3201,7 @@ def _db_server_to_response(
         signed_uploads=stored_signed_uploads,
         signed_uploads_error=signed_uploads_error,
         allow_delegated_authorization=bool(server.allow_delegated_authorization),
+        allowed_tools=getattr(server, "allowed_tools", None),
         can_edit_global=_check_mcp_permission(user_mcp, is_admin, require="edit"),
         transport_display=server.transport_display,
         created_at=_format_optional_datetime(server.created_at),
@@ -5491,8 +5542,11 @@ def create_mcp_server(
         orm_server.allow_delegated_authorization = (
             server_data.allow_delegated_authorization
         )
+        orm_server.allowed_tools = server_data.allowed_tools
 
         # Create user-server association. The creator owns the global config.
+        # Only the creator is linked: a server made here is personal and is
+        # not shared with any team or other user.
         from xagent.core.utils.encryption import encrypt_env_dict
 
         encrypted_user_env = None
@@ -6870,8 +6924,103 @@ async def get_mcp_server_logs(
         )
 
 
+def _describe_connection_test_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
+    """Raw name, description and ``readOnlyHint`` of each tool a test listed.
+
+    ``read_only_hint`` is what the server claims, an untrusted hint: it is for
+    pre-selecting a checkbox, never for deciding what a tool may do.
+    """
+    from ...core.tools.adapters.vibe.mcp_adapter import MCPWriteHint
+
+    described: list[dict[str, Any]] = []
+    for tool in tools:
+        raw = getattr(tool, "mcp_tool", None)
+        name = getattr(raw, "name", None)
+        if not isinstance(name, str) or not name:
+            continue
+        description = getattr(raw, "description", None)
+        described.append(
+            {
+                "name": name,
+                "description": (
+                    description[:_MAX_TEST_TOOL_DESCRIPTION_LENGTH]
+                    if isinstance(description, str)
+                    else ""
+                ),
+                "read_only_hint": getattr(tool, "write_hint", None)
+                is MCPWriteHint.READ_ONLY,
+            }
+        )
+    return described
+
+
 _TESTABLE_REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 _MCP_CONNECTION_TEST_FOLLOW_REDIRECTS = True
+
+
+def _owned_server_for_allowed_tools(
+    db: Session, user: User, server_id: int
+) -> tuple[UserMCPServer, MCPServer]:
+    """The server when ``user`` owns it; 404 if not linked, 403 if not the owner.
+
+    Ownership alone decides: an admin does not bypass it, and the shared
+    catalog rows, which have no owner, can never be changed here.
+    """
+    result = (
+        db.query(UserMCPServer, MCPServer)
+        .join(MCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
+        .filter(UserMCPServer.user_id == user.id, MCPServer.id == server_id)
+        .first()
+    )
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    if not result[0].is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the server owner can change the allowed tools",
+        )
+    return result[0], result[1]
+
+
+def _write_allowed_tools(
+    db: Session, user: User, server_id: int, value: Optional[list[str]]
+) -> MCPServerResponse:
+    user_mcp, server = _owned_server_for_allowed_tools(db, user, server_id)
+    cast(Any, server).allowed_tools = value
+    db.commit()
+    db.refresh(server)
+    db.refresh(user_mcp)
+    return _db_server_to_response(
+        server,
+        user_mcp,
+        DatabaseMCPServerManager(db),
+        is_admin=getattr(user, "is_admin", False),
+    )
+
+
+@mcp_router.put("/servers/{server_id}/allowed-tools", response_model=MCPServerResponse)
+def set_mcp_server_allowed_tools(
+    server_id: int,
+    body: MCPServerAllowedToolsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Set the tools the model may use on a server the caller owns."""
+    return _write_allowed_tools(db, current_user, server_id, body.allowed_tools)
+
+
+@mcp_router.delete(
+    "/servers/{server_id}/allowed-tools", response_model=MCPServerResponse
+)
+def clear_mcp_server_allowed_tools(
+    server_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Remove the allowlist so every tool the server lists is loaded again."""
+    return _write_allowed_tools(db, current_user, server_id, None)
 
 
 @mcp_router.post(
@@ -6930,6 +7079,9 @@ async def test_mcp_connection(
 
         projection = _project_mcp_tool_load_result(load_result)
         details: dict[str, Any] = {"tool_count": len(projection.tools)}
+        described_tools = _describe_connection_test_tools(projection.tools)
+        if described_tools:
+            details["tools"] = described_tools
         if projection.failures:
             details["failures"] = list(projection.failures)
         if projection.tools:

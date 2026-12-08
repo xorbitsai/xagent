@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/contexts/i18n-context", () => ({
-  useI18n: () => ({ t: (key: string) => key }),
+  useI18n: () => ({
+    t: (key: string, vars?: Record<string, string | number>) =>
+      vars ? `${key}:${JSON.stringify(vars)}` : key,
+  }),
 }))
 
 import { AgentFlowView, type AgentFlowViewProps } from "./agent-flow-view"
@@ -192,7 +195,13 @@ describe("AgentFlowView instructions popover", () => {
     render(<AgentFlowView {...props} />)
 
     fireEvent.change(openPopover(), { target: { value: "x".repeat(25000) } })
-    expect(screen.getByText("builds.editor.flow.instructionsPopover.charCount")).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        `builds.editor.flow.instructionsPopover.charCount:${JSON.stringify({
+          count: (25000).toLocaleString(),
+        })}`
+      )
+    ).toBeInTheDocument()
     const save = screen.getByText("builds.editor.flow.instructionsPopover.save").closest("button")!
     expect(save).not.toBeDisabled()
     fireEvent.click(save)

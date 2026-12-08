@@ -288,4 +288,26 @@ describe("AgentBuilder instructions paste", () => {
 
     expect(counter(15000)).toBeInTheDocument()
   })
+
+  it("sends pasted instructions longer than the old 10,000 character limit to the backend in full on update", async () => {
+    const editor = await renderWithInstructions("a".repeat(5112))
+    selectAll(editor)
+    paste(editor, "b".repeat(50000))
+
+    const putCalls = () =>
+      apiRequestMock.mock.calls.filter(([, options]) => options?.method === "PUT")
+    const update = screen.getByRole("button", { name: "builds.editor.header.update" })
+    await waitFor(() => expect(update).toBeEnabled())
+    expect(putCalls()).toHaveLength(0)
+    fireEvent.click(update)
+
+    await waitFor(() => expect(putCalls()).toHaveLength(1))
+    const [url, options] = putCalls()[0]
+    expect(url).toBe(`http://api.local/api/agents/${AGENT_ID}`)
+    const { instructions } = JSON.parse(options.body)
+    // Length first, so a reintroduced cap fails with a short message instead
+    // of a diff of two 50,000 character strings.
+    expect(instructions).toHaveLength(50000)
+    expect(instructions).toBe("b".repeat(50000))
+  })
 })

@@ -220,8 +220,15 @@ def _validate_allowed_tools_value(value: Optional[list[str]]) -> Optional[list[s
         return None
     if not value:
         raise ValueError("Select at least one tool")
-    if not is_valid_read_only_tools(value):
-        raise ValueError("allowed_tools must be a list of non-blank tool names")
+    # The loader matches names exactly, so a name with edge whitespace would be
+    # stored and never match; reject it rather than rewrite a legitimate name.
+    if not is_valid_read_only_tools(value) or any(
+        name != name.strip() for name in value
+    ):
+        raise ValueError(
+            "allowed_tools must be a list of non-blank tool names without "
+            "leading or trailing whitespace"
+        )
     if len(value) > _MAX_ALLOWED_TOOLS or any(
         len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH for name in value
     ):
@@ -4694,6 +4701,7 @@ def _server_has_policy_beyond_catalog_identity(server: MCPServer) -> bool:
             "runtime_input_schema",
             "runtime_bindings",
             "signed_uploads",
+            "allowed_tools",
         )
     ):
         return True
@@ -5524,6 +5532,13 @@ def create_mcp_server(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=folded_name_conflict_detail(server_data.name),
             )
+
+        if server_data.allowed_tools is not None and isinstance(config.auth, Mapping):
+            if "app_id" in config.auth or "builtin_provenance" in config.auth:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="allowed_tools cannot be set on a catalog app connection",
+                )
 
         # Add server using manager
         manager.add_server(config)
@@ -6934,9 +6949,17 @@ def _describe_connection_test_tools(tools: Sequence[Any]) -> list[dict[str, Any]
 
     described: list[dict[str, Any]] = []
     for tool in tools:
+        if len(described) >= _MAX_ALLOWED_TOOLS:
+            break
         raw = getattr(tool, "mcp_tool", None)
         name = getattr(raw, "name", None)
-        if not isinstance(name, str) or not name:
+        # A name the save endpoint would refuse cannot be offered for picking.
+        if (
+            not isinstance(name, str)
+            or not name
+            or name != name.strip()
+            or len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH
+        ):
             continue
         description = getattr(raw, "description", None)
         described.append(

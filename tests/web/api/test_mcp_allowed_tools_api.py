@@ -154,11 +154,12 @@ def test_unlinked_user_gets_404_and_nothing_changes():
 def test_generic_update_cannot_touch_allowed_tools():
     headers = _admin_headers()
     server_id = _create_ok(headers, allowed_tools=["keep"])
-    client.put(
+    resp = client.put(
         f"/api/mcp/servers/{server_id}",
         json={"description": "x", "allowed_tools": ["evil"]},
         headers=headers,
     )
+    assert resp.status_code == 200, resp.text
     assert _stored(server_id) == ["keep"]
 
 
@@ -276,8 +277,9 @@ def test_server_named_like_a_catalog_app_is_refused():
     assert _put(headers, server_id, ["x"]).status_code == 403
 
 
-def test_owner_revoked_before_the_write_cannot_commit(monkeypatch):
-    """The link is re-read after the definition lock: a revoked owner is refused."""
+def test_server_whose_owner_set_is_emptied_before_the_write_is_refused(monkeypatch):
+    """The owner set is re-queried inside the custom-server check (the link
+    re-read after the lock is covered by the PostgreSQL race tests)."""
     headers = _admin_headers()
     server_id = _create_ok(headers, allowed_tools=["keep"])
     real = mcp_module._is_positively_custom_server
@@ -291,3 +293,73 @@ def test_owner_revoked_before_the_write_cannot_commit(monkeypatch):
     monkeypatch.setattr(mcp_module, "_is_positively_custom_server", revoke_then_check)
     assert _put(headers, server_id, ["x"]).status_code == 403
     assert _stored(server_id) == ["keep"]
+
+
+def test_admin_who_is_not_the_owner_is_refused():
+    admin = _admin_headers()
+    other = _register_second_user()
+    server_id = _create_ok(other, name="bobs-server", allowed_tools=["keep"])
+    db = _direct_db_session()
+    try:
+        admin_id = db.query(User).filter(User.is_admin.is_(True)).one().id
+        db.add(
+            UserMCPServer(
+                user_id=admin_id, mcpserver_id=server_id, is_owner=False, is_active=True
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    assert _put(admin, server_id, ["x"]).status_code == 403
+    assert (
+        client.delete(
+            f"/api/mcp/servers/{server_id}/allowed-tools", headers=admin
+        ).status_code
+        == 403
+    )
+    assert _stored(server_id) == ["keep"]
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [[" search"], ["search "], ["ok", ""], ["x" * 257], [f"t{i}" for i in range(501)]],
+)
+def test_create_and_set_reject_unusable_names_and_oversize_lists(tools):
+    headers = _admin_headers()
+    assert _create(headers, allowed_tools=tools).status_code == 422
+    server_id = _create_ok(headers, name="plain")
+    assert _put(headers, server_id, tools).status_code == 422
+    assert _stored(server_id) is None
+
+
+@pytest.mark.parametrize(
+    "auth", [{"app_id": "github"}, {"builtin_provenance": {"registry": "xagent"}}]
+)
+def test_create_with_a_catalog_identity_cannot_carry_a_list(auth):
+    headers = _admin_headers()
+    resp = _create(headers, config={"url": URL, "auth": auth}, allowed_tools=["a"])
+    assert resp.status_code == 400, resp.text
+
+
+def test_listing_skips_unsavable_names_and_caps_the_count():
+    tools = [_raw_tool("x" * 257, "d", None), _raw_tool(" padded", "d", None)]
+    tools += [_raw_tool(f"t{i}", "d", None) for i in range(600)]
+    described = mcp_module._describe_connection_test_tools(tools)
+    assert len(described) == 500
+    assert described[0]["name"] == "t0"
+
+
+@pytest.mark.asyncio
+async def test_connection_test_omits_tools_when_nothing_can_be_described(monkeypatch):
+    async def fake_load(connection):
+        return MCPLoadResult(
+            tools=(SimpleNamespace(),), loaded_servers=("test",), failures=()
+        )
+
+    monkeypatch.setattr(mcp_module, "_load_mcp_connection_test_tools", fake_load)
+    response = await mcp_module.test_mcp_connection(
+        mcp_module.MCPConnectionTest(
+            name="remote", transport="sse", config={"url": URL}
+        )
+    )
+    assert "tools" not in response.details

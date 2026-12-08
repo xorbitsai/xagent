@@ -1322,13 +1322,15 @@ def _rollback_failed_staged_document_ingestion_if_current(
     from ..api.kb import _ingested_document_identity
 
     created, doc_id = _ingested_document_identity(result)
-    # The deterministic id is shared with every upload of the path: the verdict
-    # that the row this run found is a placeholder and the deletion it licenses
-    # are one step with admission, as in the wait's withdrawal, and so is the
-    # row a run registered. An admission landing between either step would hand
-    # the newer upload's document row, and its status, to the deletion. A result
-    # with no document registered has no such row, so it needs no fence.
-    if doc_id:
+    # The document id is derived from ``file_id``, so the uploads that share
+    # this row share this id: the verdict that the row this run found is a
+    # placeholder and the deletion it licenses are one step with admission, as
+    # in the wait's withdrawal, and so is the row a run registered. An
+    # admission landing between either step would hand the newer upload's
+    # document row, and its status, to the deletion. A result with no document
+    # registered has no such row, and one whose row the withdrawal already
+    # deleted has it no longer: neither needs the fence.
+    if doc_id and not document_deleted:
         with _staged_document_generation_lock(db, payload) as current:
             if current:
                 return _rollback_failed_staged_document_ingestion(
@@ -1343,12 +1345,13 @@ def _rollback_failed_staged_document_ingestion_if_current(
                     document_deleted=document_deleted,
                 )
     if _is_staged_document_generation_latest(db, payload):
-        # No fence was needed, or it could not be taken while this run still
-        # owns the target: roll back the rest as before and delete no row this
-        # run found. This check is not fenced, and the row this run registered
-        # is still deleted by it under the shared id, so an admission that lands
-        # between the check and that deletion is handed the removal -- the
-        # fallback the fence replaced, not a fenced one.
+        # No fence was needed -- there is no row under the shared id to guard,
+        # or the withdrawal already deleted it and nothing here reads or writes
+        # it again -- or the fence could not be taken while this run still owns
+        # the target. In the latter case the row this run registered is still
+        # deleted by the rollback below under the shared id, so an admission
+        # that lands between the check and that deletion is handed the removal;
+        # that is the fallback the fence replaced, not a fenced one.
         return _rollback_failed_staged_document_ingestion(
             db,
             payload,

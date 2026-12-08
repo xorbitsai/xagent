@@ -4999,6 +4999,8 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
     reports the recognition failure and the terminal rollback finishes the rest
     -- but a second deletion of the row that is already gone would answer
     "not found" and turn the whole report into "Failed to fully roll back".
+    The row being gone also means there is nothing left for the fence to guard,
+    so the terminal rollback must not queue behind the admission lock for it.
     """
 
     _prepare_real_ingest(tmp_path, monkeypatch)
@@ -5006,6 +5008,18 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
 
     from xagent.web.api import kb as kb_api_module
+    from xagent.web.jobs import kb_tasks as kb_tasks_module
+
+    fences: list[str] = []
+    real_fence = kb_tasks_module._staged_document_generation_lock
+
+    def record_fence(session, fence_payload):
+        fences.append(fence_payload["collection"])
+        return real_fence(session, fence_payload)
+
+    monkeypatch.setattr(
+        kb_tasks_module, "_staged_document_generation_lock", record_fence
+    )
 
     real_cleanup = kb_api_module._cleanup_collection_metadata_after_failed_ingest
 
@@ -5042,6 +5056,9 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
             RECOGNITION_REASON
         )
         assert "Failed to fully roll back" not in str(raised.value)
+        # One entry, from the withdrawal's own deletion: the terminal rollback
+        # took no fence, because there was no row left to guard.
+        assert fences == ["withdrawn_twice_kb"]
         # The document the withdrawal removed stays removed, the rest of the
         # rollback still ran, and the upload's staged file is gone.
         assert _listed_document_ids("withdrawn_twice_kb", int(user.id)) == []

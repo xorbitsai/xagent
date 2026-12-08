@@ -20,6 +20,7 @@ the whole task configuration travels as one JSON ``kwargs`` form field, and
 
 import base64
 import binascii
+import builtins
 import json
 import logging
 import re
@@ -594,6 +595,20 @@ def error_transport(exc: Exception) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+def uploading_transport(payload: Any) -> httpx.MockTransport:
+    """Return a transport that reads the upload before answering ``payload``.
+
+    A body only reaches the file the client streams once it is read, so a
+    handler that never reads it never touches the source.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request.read()
+        return httpx.Response(200, json=payload, request=request)
+
+    return httpx.MockTransport(handler)
+
+
 def raw_transport(
     body: bytes, *, status_code: int = 200, content_type: str = "application/json"
 ) -> httpx.MockTransport:
@@ -1142,7 +1157,56 @@ class TestParseDocumentRemoteFailures:
                 _transport=json_transport(sample_payload()),
             )
 
-        assert excinfo.value.reason != REASON_SOURCE_UNREADABLE
+        assert excinfo.value.reason == REASON_UNUSABLE
+        assert excinfo.value.retryable is True
+
+    def test_a_source_read_that_fails_mid_upload_is_not_a_source_file_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A read that fails while the body streams falls back, and is retried.
+
+        The file opens, so this side got the source; the bytes stop coming once
+        the upload reads it. Only opening the file says the uploaded file could
+        not be read -- a read that fails says nothing about the document, the
+        same as a client that cannot be built.
+        """
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        real_open = builtins.open
+
+        class UnreadableHandle:
+            """A file that opens and then fails once the upload reads it."""
+
+            def __init__(self, handle: Any) -> None:
+                self._handle = handle
+
+            def read(self, *_args: Any) -> bytes:
+                raise OSError(5, "Input/output error")
+
+            def __enter__(self) -> "UnreadableHandle":
+                return self
+
+            def __exit__(self, *_exc_info: Any) -> None:
+                self._handle.close()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._handle, name)
+
+        def open_the_source(path: Any, *args: Any, **kwargs: Any) -> Any:
+            handle = real_open(path, *args, **kwargs)
+            return UnreadableHandle(handle) if str(path) == str(source) else handle
+
+        monkeypatch.setattr(builtins, "open", open_the_source)
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=uploading_transport(sample_payload()),
+            )
+
+        assert excinfo.value.reason == REASON_UNUSABLE
         assert excinfo.value.retryable is True
 
     def test_unconfigured_url_raises_deepdoc_remote_error(

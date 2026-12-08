@@ -1445,7 +1445,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/51/0b/c0f53a14317b304e2
 
 [[package]]
 name = "deepdoc-lib"
-version = "0.2.5"
+version = "0.2.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -1489,9 +1489,9 @@ dependencies = [
     { name = "xpinyin" },
     { name = "zai-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/36/2e/e3593e2f61071d22190370b4323c722acf2d1e792c9d32bda7656cade156/deepdoc_lib-0.2.5.tar.gz", hash = "sha256:1f7ba788ff0566fbd9cdbe14945589fa72424cf82398fb5797beb7acb852376a", size = 4659036, upload-time = "2026-11-09T07:12:43.693Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/7e/d4270ed1a98f1806c020569e7cbe976b50f6449347f0c763556eeb615f66/deepdoc_lib-0.2.6.tar.gz", hash = "sha256:d250e2f3dc46987e239e6784bb5e11a81a9fa3ef7011b0bc261cf0c6d96a6707", size = 4659170, upload-time = "2026-12-07T11:57:15.81Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/cf/e6e8ed72d1e4cec4f22e59ad03295d07d96089d1506962888a8fca89c2ae/deepdoc_lib-0.2.5-py3-none-any.whl", hash = "sha256:ccb6587dab899a229017939a070fbb7b2334781bd7b52fefc3843a0252351e16", size = 4676027, upload-time = "2026-11-09T07:12:41.696Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/91/c28d2b37eec06f33ac11258f3f4987a886440e819d8f65d09c7ccaa7ae6e/deepdoc_lib-0.2.6-py3-none-any.whl", hash = "sha256:56c8cc0549b1d94b03264c5486bc9635b242f78f7376cb49fdbbae81bcff01d8", size = 4676234, upload-time = "2026-12-07T11:57:14.229Z" },
 ]
 
 [[package]]
@@ -8699,7 +8699,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "curl-cffi", marker = "extra == 'all'", specifier = ">=0.14.0" },
     { name = "curl-cffi", marker = "extra == 'waf-crawl'", specifier = ">=0.14.0" },
-    { name = "deepdoc-lib", specifier = "==0.2.5" },
+    { name = "deepdoc-lib", specifier = "==0.2.6" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "docker", specifier = ">=7.2.0" },
     { name = "docling", marker = "extra == 'ai-document'", specifier = ">=2.140.0" },

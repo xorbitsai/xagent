@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { MAX_INITIAL_MESSAGE_LENGTH, type WidgetParentMessageType } from "@/lib/widget-parent-message"
 
-import { evaluateWidgetScript, widgetScript } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, stubWidgetFetch, widgetScript } from "@/test-utils/widget-script"
 
 const HOST = "https://chat.example"
 
@@ -73,7 +73,7 @@ describe("widget chrome", () => {
     document.body.innerHTML = ""
     localStorage.clear()
     localStorage.setItem("xagent_guest_id", "guest-fixed")
-    vi.stubGlobal("fetch", fetchMock)
+    stubWidgetFetch(vi.stubGlobal, fetchMock)
     fetchMock.mockReset()
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticket: "t", agent_id: 1 }), {
       status: 200,

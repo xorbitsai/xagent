@@ -811,6 +811,34 @@ describe("TaskConversationPanel", () => {
     expect(tinted.style.getPropertyValue("--agent-accent")).toBe("rgb(17 78 184)")
   })
 
+  it("holds the leading content back while the history loads", () => {
+    appState.messages = []
+    appState.isHistoryLoading = true
+
+    render(<TaskConversationPanel mode="page" leadingContent={<p data-testid="leading">Welcome</p>} />)
+
+    expect(screen.getByText("common.loading")).toBeInTheDocument()
+    expect(screen.queryByTestId("leading")).not.toBeInTheDocument()
+  })
+
+  it("draws the leading content above the first message once the history has loaded", () => {
+    appState.isHistoryLoading = false
+    appState.messages = [{
+      id: "user-1",
+      role: "user",
+      content: "Find flights",
+      timestamp: "2026-08-07T07:00:00Z",
+    }]
+
+    render(<TaskConversationPanel mode="page" leadingContent={<p data-testid="leading">Welcome</p>} />)
+
+    const leading = screen.getByTestId("leading")
+    const firstMessage = screen.getByTestId("chat-message")
+    expect(
+      leading.compareDocumentPosition(firstMessage) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
   it("keeps the theme colors when the agent's avatar has no color of its own", () => {
     const { container } = render(
       <TaskConversationPanel mode="page" agent={{ name: "Maya", avatar: "/avatars/maya.png" }} />,

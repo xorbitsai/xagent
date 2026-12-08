@@ -73,6 +73,12 @@ vi.mock("@/components/chat/ChatStartScreen", () => ({
     <Composer where="start" open={props.voiceConversationSource === "provided" ? props.onVoiceConversation : undefined} />
   ),
 }))
+vi.mock("@/components/widget/widget-chat-start", () => ({
+  WidgetChatStartScreen: (props: { onVoiceConversation?: () => void }) => (
+    <Composer where="start" open={props.onVoiceConversation} />
+  ),
+  WidgetWelcomeMessage: () => null,
+}))
 vi.mock("@/components/task/task-conversation-panel", () => ({
   TaskConversationPanel: (props: Opener) => <Composer where="panel" open={props.onProvidedVoiceConversation} />,
 }))

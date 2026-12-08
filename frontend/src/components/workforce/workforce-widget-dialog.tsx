@@ -19,7 +19,7 @@ import {
   resolveDeploymentOrigin,
   type DeploymentConfig,
 } from "@/lib/deployment-config"
-import { buildWidgetSnippet, isValidAllowedDomain, normalizeAllowedDomain } from "@/lib/agent-widget-config"
+import { buildWidgetSnippet, isValidAllowedDomain, normalizeAllowedDomain, workforceWidgetAppearanceApi } from "@/lib/agent-widget-config"
 import {
   getWorkforceWidgetConfig,
   getWorkforceWidgetVoice,
@@ -28,6 +28,7 @@ import {
   updateWorkforceWidgetConfig,
 } from "@/lib/workforces-api"
 import { WidgetVoiceSetting } from "@/components/build/widget-voice-setting"
+import { WidgetAppearanceSetting } from "@/components/build/widget-appearance-setting"
 import type { WorkforceSummary, WorkforceWidgetConfig } from "@/types/workforce"
 
 interface WorkforceWidgetDialogProps {
@@ -293,6 +294,15 @@ export function WorkforceWidgetDialog({ workforce, open, onClose }: WorkforceWid
                 key={workforce.id}
                 load={() => getWorkforceWidgetVoice(workforce.id)}
                 save={(enabled) => setWorkforceWidgetVoice(workforce.id, enabled)}
+              />
+            )}
+
+            {widgetEnabled && workforce && (
+              <WidgetAppearanceSetting
+                key={`appearance-${workforce.id}`}
+                // The workforce widget shows the workforce's name and no logo of its own.
+                agentName={workforce.name}
+                {...workforceWidgetAppearanceApi(workforce.id)}
               />
             )}
 

@@ -6403,9 +6403,19 @@ class WebToolConfig(BaseToolConfig):
             getattr(server, "concurrent_tools", None) or []
         )
         try:
-            transport_config.update(
-                self._catalog_read_only_tools(server, resolved_catalog_app)
+            catalog_allowlist = self._catalog_read_only_tools(
+                server, resolved_catalog_app
             )
+            transport_config.update(catalog_allowlist)
+            # The owner's own allowlist applies only where no catalog app
+            # declares one, so it can never replace or widen a declared list.
+            # A non-null stored value is passed raw: the loader parses it and
+            # fails closed on a malformed one.
+            owner_allowed_tools = getattr(server, "allowed_tools", None)
+            if "read_only_tools" not in catalog_allowlist and (
+                owner_allowed_tools is not None
+            ):
+                transport_config["read_only_tools"] = owner_allowed_tools
         except _CatalogIdentityUnresolved:
             logger.warning(
                 "MCP server '%s' claims a catalog identity that does not resolve",

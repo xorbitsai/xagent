@@ -60,6 +60,7 @@ from ..services.task_interaction_service import (
     task_is_owned_by_public_principal,
 )
 from ..services.task_runtime import sanitize_client_agent_config
+from ..services.widget_appearance import WidgetAppearance
 from ..services.workforce_runs import create_workforce_run
 from ..utils.db_timezone import format_datetime_for_api
 from ..websocket_credentials import (
@@ -124,6 +125,9 @@ class PublicChatAuthResponse(BaseModel):
     # whose entity has the voice switch on and whose deployment's voice models
     # resolve for the owner sees True; share links never do.
     voice_enabled: bool = False
+    # The owner-set look of an embedded widget. Set for widget guests only;
+    # share links leave it unset.
+    appearance: WidgetAppearance | None = None
 
 
 @dataclass(frozen=True)

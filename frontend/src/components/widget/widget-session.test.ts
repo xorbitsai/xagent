@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { useWidgetSession, WS_CLOSE_RECONNECT_JITTER_MAX_MS } from "./use-widget-session"
-import { evaluateWidgetScript, openWidget } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, openWidget, stubWidgetFetch } from "@/test-utils/widget-script"
 
 export const HOST = "https://chat.example"
 export const GRANT = "eyJhbGciOiJIUzI1NiJ9.grant-one.sig"
@@ -168,7 +168,7 @@ describe("widget session mode", () => {
     localStorage.clear()
     // The grant dedupe registry lives on window and survives between tests in a file.
     Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__xagentWidgetGrants")
-    vi.stubGlobal("fetch", fetchMock)
+    stubWidgetFetch(vi.stubGlobal, fetchMock)
     fetchMock.mockReset()
 
     windowListeners = []

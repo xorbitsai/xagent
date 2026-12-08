@@ -54,6 +54,9 @@ def create_mcp_server_table(Base: Type[Any]) -> Type[Any]:
         runtime_bindings = Column(JSON, nullable=True)
         # Signed-upload settings (a JSON list); NULL and [] both mean none.
         signed_uploads = Column(JSON(none_as_null=True), nullable=True)
+        # Raw MCP tool names the owner allows the model to use, enforced by the
+        # loader (see mcp_tool_allowlist). NULL = no owner allowlist.
+        allowed_tools = Column(JSON(none_as_null=True), nullable=True)
         allow_delegated_authorization = Column(
             Boolean, nullable=False, default=False, server_default="0"
         )

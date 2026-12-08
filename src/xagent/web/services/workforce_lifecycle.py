@@ -22,6 +22,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
+from .widget_appearance import delete_image_files, snapshot_owner_images
 from .workforce_access import can_edit_workforce
 from .workforce_runtime import (
     WorkforceRunPauseTarget,
@@ -206,8 +207,17 @@ def discard_draft_workforce(
         trigger_teardowns = collect_github_trigger_teardowns(
             db, workforce_id=workforce_id
         )
+        # Deployment has no FK to the workforce (see the permanent delete
+        # below), so it is deleted explicitly; otherwise a later workforce
+        # that reuses this id would read its widget settings.
+        db.query(Deployment).filter(
+            Deployment.owner_type == DeploymentOwnerType.WORKFORCE.value,
+            Deployment.owner_id == workforce_id,
+        ).delete(synchronize_session=False)
         db.delete(workforce)
         db.flush()
+        # Listed before the commit: see snapshot_owner_images.
+        appearance_images = snapshot_owner_images("workforce", workforce_id)
 
         if generated_manager is not None:
             deleted_manager_identity = (
@@ -221,6 +231,7 @@ def discard_draft_workforce(
         db.rollback()
         raise
 
+    delete_image_files(appearance_images)
     if trigger_teardowns:
         try:
             unregister_deleted_trigger_bindings(trigger_teardowns)
@@ -375,6 +386,8 @@ def delete_workforce_permanently(
         # discard_draft_workforce's identical db.delete(workforce) does.
         db.delete(workforce)
         db.flush()
+        # Listed before the commit: see snapshot_owner_images.
+        appearance_images = snapshot_owner_images("workforce", workforce_id)
 
         if generated_manager is not None and manager_deletable:
             deleted_manager_identity = (
@@ -388,6 +401,7 @@ def delete_workforce_permanently(
         db.rollback()
         raise
 
+    delete_image_files(appearance_images)
     if deleted_manager_identity is not None:
         try:
             invalidate_agent_cache(*deleted_manager_identity)

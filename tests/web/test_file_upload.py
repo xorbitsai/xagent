@@ -2171,6 +2171,39 @@ class TestDeleteFileClearsDocumentCache:
         assert not unscoped.exists()
         assert scoped.is_file()
 
+    def test_a_task_without_scope_segments_removes_the_entries_once(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        scope_resolver,
+        monkeypatch,
+    ):
+        """The unscoped directory is both candidates when the task has no scope."""
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 unscoped task"
+        file_id = _upload_pdf(client, auth_headers, "same-scope.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        real_remove = files_module.remove_cached_document
+        asked: list[tuple[str, ...]] = []
+
+        def spy(owner_user_id, scope_segments, sha256):
+            asked.append(tuple(scope_segments))
+            return real_remove(owner_user_id, scope_segments, sha256)
+
+        monkeypatch.setattr(files_module, "remove_cached_document", spy)
+        scope_resolver(lambda _task_key: ExecutionScope())
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert asked == [()]
+        assert not entry.exists()
+
     @pytest.mark.parametrize(
         "scope_error",
         [

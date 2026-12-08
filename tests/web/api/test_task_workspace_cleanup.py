@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests.shared.execution_scope import register_scope_resolver
+from xagent.config import get_uploads_dir
 from xagent.core import workspace as workspace_module
 from xagent.core.execution_scope import (
     ExecutionScope,
@@ -141,6 +142,50 @@ def test_capturing_for_another_task_ignores_the_activated_scope(tmp_path, monkey
 
     assert any("someone-elses" in base for base in borrowed.base_dirs)
     assert not any("someone-elses" in base for base in own.base_dirs)
+
+
+def test_capturing_without_an_owner_names_the_legacy_uploads_root(
+    tmp_path, monkeypatch
+):
+    """No owner means no scope and one candidate: the uploads root.
+
+    The owner is optional because the capture has callers that do not know it
+    -- a runtime removed without one, a caller that passes only a task id. The
+    workspace then cannot be spelled with a user segment, so the legacy root
+    is the only place left to look, and the scope is empty rather than
+    unknown: nothing was resolved to know.
+    """
+    monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(tmp_path / "uploads"))
+    register_scope_resolver(
+        lambda task_id: ExecutionScope(workspace_segments=("from-resolver",))
+    )
+    set_execution_scope_snapshot_loader(None)
+
+    target = capture_workspace_cleanup_target(TASK_ID)
+
+    assert target.owner_id is None
+    assert target.base_dirs == (str(get_uploads_dir()),)
+    assert target.scope_segments == ()
+
+
+def test_removing_a_runtime_without_an_owner_removes_the_workspace(
+    tmp_path, monkeypatch
+):
+    """The eviction path keeps working when it is told no owner.
+
+    ``remove_agent`` takes the owner as an optional argument and falls back to
+    the owners it remembers, and a task it has never cached leaves both empty.
+    The workspace still has to go: this is the last step of a deletion whose
+    directory would otherwise survive with nothing left to find it by.
+    """
+    monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(tmp_path / "uploads"))
+    register_scope_resolver(None)
+    set_execution_scope_snapshot_loader(None)
+    workspace = _make_workspace(tmp_path / "uploads")
+
+    assert AgentServiceManager().remove_agent(TASK_ID) is True
+
+    assert not workspace.exists()
 
 
 def test_removal_tolerates_a_concurrent_remover(tmp_path, monkeypatch):

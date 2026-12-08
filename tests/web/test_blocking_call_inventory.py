@@ -183,9 +183,10 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "web/services/mcp_oauth.py": (1, NETWORK),
     "web/services/task_coordinator_runtime.py": (2, EXEC),
     "web/services/task_delete.py": (
-        5,
+        6,
         "Task deletion, called by the delete routes (api/chat.py, "
-        "api/v1/tasks.py): " + HTTP,
+        "api/v1/tasks.py), including the workspace and parsed-document "
+        "cache removals that follow the commit: " + HTTP,
     ),
     "web/services/task_event_trace_handler.py": (
         3,

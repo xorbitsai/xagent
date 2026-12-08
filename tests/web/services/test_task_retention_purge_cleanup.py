@@ -18,6 +18,12 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.web.services.task_database_shared import engine as engine_fixture
+from xagent.core.tools.core.document_cache import (
+    READ_FILE_CACHE_VARIANT,
+    cache_dir_for_workspace,
+    cached_extraction,
+)
+from xagent.core.workspace import TaskWorkspace
 from xagent.web.models.database import Base
 from xagent.web.models.task import Task, TaskStatus
 from xagent.web.models.user import User
@@ -56,6 +62,13 @@ def _environment(tmp_path, monkeypatch) -> Path:
     uploads.mkdir()
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
+    # The parsed-document cache would otherwise write under a developer's own
+    # storage root; its lifetimes are pinned so a write is never skipped.
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
+    monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv(
+        "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+    )
     return uploads
 
 
@@ -120,6 +133,20 @@ def _make_workspace(uploads: Path, owner_id: int, task_id: int) -> Path:
     return workspace
 
 
+def _write_cached_document(uploads: Path, owner_id: int, task_id: int) -> Path:
+    """Cache one parsed document the way an unscoped task's read does."""
+    workspace = TaskWorkspace(
+        f"probe-{task_id}", str(uploads.parent / "probe" / f"probe-{task_id}")
+    )
+    workspace.owner_user_id = owner_id
+    document = workspace.input_dir / "report.pdf"
+    document.write_bytes(b"%PDF-1.4 cached bytes")
+    cached_extraction(
+        workspace, document, READ_FILE_CACHE_VARIANT, lambda _path: "parsed text"
+    )
+    return cache_dir_for_workspace(workspace)
+
+
 def _purge(sessions, task_id: int, *, dry_run: bool = False) -> RetentionPurgeAction:
     with sessions() as db:
         return purge_task(
@@ -171,12 +198,16 @@ async def test_the_retry_driver_releases_what_the_purge_recorded(
         agent_config=agent_config_with_task_extension_bindings({}, ["purge_sandbox"]),
     )
     workspace = _make_workspace(_environment, owner_id, task_id)
+    cache_dir = _write_cached_document(_environment, owner_id, task_id)
     _purge(sessions, task_id)
+    # The purge only records; the workspace and the cache are still there.
+    assert cache_dir.is_dir()
 
     report = await run_cleanup_obligation_batch(sessions, now=NOW)
 
     assert report.completed == 2
     assert not workspace.exists()
+    assert not cache_dir.exists()
     assert provider.deleted == [task_id]
     assert _owed(sessions) == []
 

@@ -181,6 +181,7 @@ async def test_admin_user_search_treats_wildcards_as_literal_text():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_storage_root")
 async def test_admin_user_delete_runs_runtime_cleanup_before_task_delete():
     _admin_headers()
     _register_second_user("runtime-user", "runtimepass1")
@@ -267,6 +268,7 @@ async def test_admin_user_delete_preserves_user_when_runtime_cleanup_fails():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_storage_root")
 async def test_admin_user_delete_skips_runtime_cleanup_without_providers(
     monkeypatch,
 ):
@@ -316,6 +318,7 @@ async def test_admin_user_delete_skips_runtime_cleanup_without_providers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_storage_root")
 async def test_admin_user_delete_cleans_task_created_during_runtime_cleanup():
     _admin_headers()
     _register_second_user("racy-runtime-user", "runtimepass1")
@@ -377,6 +380,7 @@ async def test_admin_user_delete_cleans_task_created_during_runtime_cleanup():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_storage_root")
 async def test_admin_user_delete_pages_runtime_cleanup(monkeypatch):
     import xagent.web.api.admin_users as admin_users_module
 

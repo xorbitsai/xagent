@@ -7,6 +7,7 @@ import logging
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Generic, Literal, TypeVar, cast
 
@@ -80,6 +81,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
+from .widget_appearance import snapshot_owner_images
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -543,6 +545,8 @@ class _AgentWorkforceReferenceSnapshot:
 @dataclass(frozen=True)
 class AgentDeleteResult:
     logo_url: str | None
+    # The widget appearance images to remove now that the delete is committed.
+    appearance_images: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -784,6 +788,7 @@ class AgentManagementService:
         trigger_teardowns = collect_github_trigger_teardowns(self.db, agent_id=agent_id)
         try:
             self.store.stage_delete_agent(agent)
+            appearance_images = snapshot_owner_images("agent", agent_id)
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
@@ -817,7 +822,7 @@ class AgentManagementService:
                 agent_id,
                 exc_info=True,
             )
-        return AgentDeleteResult(logo_url=logo_url)
+        return AgentDeleteResult(logo_url=logo_url, appearance_images=appearance_images)
 
     async def validate_knowledge_bases(
         self,

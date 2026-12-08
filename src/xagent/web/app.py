@@ -2039,7 +2039,9 @@ _BLOCKED_UPLOAD_EXTENSIONS = frozenset(
         ".rss",
     }
 )
-_PUBLIC_UPLOAD_PREFIX = "agent_logos/"
+# Directories of the legacy public mount: agent logos, and the images an owner
+# uploads for the embedded widget's appearance (shown on customer pages).
+_PUBLIC_UPLOAD_DIRS = frozenset({"agent_logos", "widget_appearance"})
 
 
 def _blocked_upload_extension(path: str) -> bool:
@@ -2050,19 +2052,21 @@ def _blocked_upload_extension(path: str) -> bool:
 
 
 def _is_public_upload_path(path: str) -> bool:
-    """Only agent logos are safe to expose through the legacy static mount."""
+    """Only agent logos and widget appearance images are safe to expose through
+    the legacy static mount."""
     path = path.replace(os.sep, "/")
     parts = path.split("/")
     return (
         len(parts) == 2
-        and path.startswith(_PUBLIC_UPLOAD_PREFIX)
+        and parts[0] in _PUBLIC_UPLOAD_DIRS
         and parts[1] not in {"", ".", ".."}
         and "\\" not in path
     )
 
 
 class SafeUploadsStaticFiles(StaticFiles):
-    """Serve only non-active agent logos from the legacy public mount.
+    """Serve only non-active agent logos and widget appearance images from the
+    legacy public mount.
 
     User files live below the same storage root but must be served through the
     authenticated file API, which enforces ownership and public-share tokens.

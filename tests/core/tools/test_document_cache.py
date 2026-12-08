@@ -2020,6 +2020,10 @@ class TestWriteBackAfterDeletion:
         assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "kept text"
 
 
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root ignores mode bits",
+)
 class TestUnreadableSourceAfterParse:
     """A source the write cannot probe skips the write, not the read.
 

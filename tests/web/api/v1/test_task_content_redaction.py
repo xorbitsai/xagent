@@ -19,10 +19,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm.exc import NoResultFound
 
 from tests.shared.auth_database import auth_db_override
 from tests.shared.execution_scope import register_scope_resolver
-from xagent.core.execution_scope import set_execution_scope_snapshot_loader
+from xagent.core.execution_scope import (
+    ExecutionScope,
+    set_execution_scope_snapshot_loader,
+)
 from xagent.core.file_storage.factory import (
     get_unscoped_file_storage,
     get_user_file_storage,
@@ -951,19 +956,32 @@ def test_files_only_deletion_clears_the_parsed_document_cache(_roots: Path) -> N
     assert workspace.exists()
 
 
+@pytest.mark.parametrize(
+    "unresolvable_error",
+    [
+        RuntimeError("host workspace was removed"),
+        NoResultFound("No row was found when one was required"),
+    ],
+    ids=["runtime-error", "orm-no-result-found"],
+)
 def test_files_only_deletion_survives_an_unresolvable_scope(
-    _roots: Path, caplog: pytest.LogCaptureFixture
+    _roots: Path,
+    caplog: pytest.LogCaptureFixture,
+    unresolvable_error: Exception,
 ) -> None:
     """A scope that will not resolve must not turn a finished deletion into ``failed``.
 
     The files are already deleted when the cache is cleaned up, and a re-run
     asks the same resolver the same question, so a ``failed`` report would be
-    retried forever. The owner's unscoped directory is cleared instead -- the
-    fallback the full deletion degrades to -- and the scoped one is left to
-    its lifetime and the sweep, with a warning naming the task. A files-only
-    deletion keeps the workspace, so the capture must not report the missing
-    scoped workspace as an ERROR that needs reconciliation: one warning about
-    where the cache went is the whole story.
+    retried forever -- whether the resolver rejects with a plain error or an
+    ORM query of a workspace row that is gone raises ``NoResultFound``, which
+    is a SQLAlchemy error but not one the database driver reports. The owner's
+    unscoped directory is cleared instead -- the fallback the full deletion
+    degrades to -- and the scoped one is left to its lifetime and the sweep,
+    with a warning naming the task. A files-only deletion keeps the workspace,
+    so the capture must not report the missing scoped workspace as an ERROR
+    that needs reconciliation: one warning about where the cache went is the
+    whole story.
     """
     agent_id, full_key = _create_agent_with_key()
     task_id = _settled_task(full_key, agent_id)
@@ -978,7 +996,7 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     )
 
     def unresolvable(_task_id: str) -> None:
-        raise RuntimeError("host workspace was removed")
+        raise unresolvable_error
 
     register_scope_resolver(unresolvable)
     try:
@@ -1004,6 +1022,58 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     ]
     assert len(warnings) == 1
     assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
+
+
+def test_a_retryable_scope_database_error_reports_failed_and_a_rerun_clears_it(
+    _roots: Path,
+) -> None:
+    """A database failure while resolving the scope is retried, not read as gone.
+
+    A locked database says nothing about whether the scope will ever resolve:
+    the next attempt can succeed, as this resolver's does. Reporting
+    ``deleted`` would leave the scoped directory on disk while the host is
+    told there is nothing left to do; the task is reported ``failed``
+    instead, and the re-run removes the directory.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    scoped = _write_cached_document(
+        _roots.parent / "probe",
+        name=f"scoped-{task_id}",
+        owner_id=owner_id,
+        scope_segments=("team-9",),
+    )
+    resolved: list[str] = []
+
+    def flaky_resolver(task_key: str) -> ExecutionScope:
+        resolved.append(task_key)
+        if len(resolved) == 1:
+            raise OperationalError(
+                "SELECT tasks.agent_config FROM tasks WHERE tasks.id = 1",
+                {},
+                Exception("database is locked"),
+            )
+        return ExecutionScope(
+            sandbox_key_suffix="team-9", workspace_segments=("team-9",)
+        )
+
+    register_scope_resolver(flaky_resolver)
+    try:
+        db = _direct_db_session()
+        try:
+            first = delete_task_content_files(db, [task_id])
+            assert first == TaskFileDeletionReport(failed=(task_id,))
+            assert scoped.is_dir()
+            second = delete_task_content_files(db, [task_id])
+        finally:
+            db.close()
+    finally:
+        register_scope_resolver(None)
+
+    assert second == TaskFileDeletionReport(deleted=(task_id,))
+    assert not scoped.exists()
 
 
 def test_a_failed_cache_removal_reports_failed_and_a_rerun_finishes(

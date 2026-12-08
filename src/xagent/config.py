@@ -4152,9 +4152,10 @@ def get_read_file_document_cache_ttl_seconds() -> int:
     hour old, a fixed bound the sweep applies whatever these settings are.
 
     ``0`` disables the cache for new reads: ``read_file`` parses the document
-    on every call and writes nothing. Entries an earlier lifetime wrote are
-    removed by the next sweep, not by this setting. Invalid values and
-    negative numbers fall back to the default.
+    on every call and writes nothing. Existing entries become eligible for the
+    hourly sweep once their file age reaches the longer of the two configured
+    lifetimes; this setting does not remove them. Invalid values and negative
+    numbers fall back to the default.
 
     Returns:
         Complete-result lifetime in seconds (>= 0).

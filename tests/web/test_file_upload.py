@@ -2073,6 +2073,19 @@ def _spy_on_content_sha256(monkeypatch) -> list[Path]:
     return hashed
 
 
+def _spy_on_local_sha256(monkeypatch) -> list[Path]:
+    """Record every local file a delete hashed for the cache, and hash it as usual."""
+    hashed: list[Path] = []
+    real_local_sha256 = files_module._document_cache_local_sha256
+
+    def record_hash(*args):
+        hashed.append(args[0])
+        return real_local_sha256(*args)
+
+    monkeypatch.setattr(files_module, "_document_cache_local_sha256", record_hash)
+    return hashed
+
+
 def _cache_warnings(caplog, needle: str) -> list[logging.LogRecord]:
     """The warnings this module logged whose message contains ``needle``."""
     return [
@@ -2134,14 +2147,7 @@ class TestDeleteFileClearsDocumentCache:
             _cache_entry(admin_user.id, ("team-9",), other_sha256),
         ]
         assert all(entry.is_file() for entry in removed)
-        hashed: list[Path] = []
-        real_local_sha256 = files_module._document_cache_local_sha256
-
-        def record_hash(*args):
-            hashed.append(args[0])
-            return real_local_sha256(*args)
-
-        monkeypatch.setattr(files_module, "_document_cache_local_sha256", record_hash)
+        hashed = _spy_on_local_sha256(monkeypatch)
         resolved_keys: list[str] = []
 
         def resolver(task_key: str) -> ExecutionScope:
@@ -2442,6 +2448,63 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert hashed == [local_path]
         assert not scoped.exists()
+
+    @pytest.mark.parametrize(
+        "probe_error",
+        [
+            PermissionError("probe refused"),
+            RuntimeError("no home directory"),
+        ],
+        ids=["directory-not-searchable", "storage-root-unresolvable"],
+    )
+    def test_a_probe_that_cannot_answer_still_hashes_the_file(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        caplog,
+        monkeypatch,
+        probe_error,
+    ):
+        """A probe that cannot answer says nothing about what is in the directory.
+
+        Not answering is not the same as answering that there is no entry, so
+        the file is hashed as it would be without the probe, and its entry goes.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 probe cannot answer"
+        file_id = _upload_pdf(client, auth_headers, "unprobed.pdf", content)
+        _make_legacy_row(test_app, file_id)
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        assert local_path.is_file()
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert entry.is_file()
+        hashed = _spy_on_content_sha256(monkeypatch)
+        real_cache_dir_for_scope = files_module.cache_dir_for_scope
+        probe_calls: list[tuple[str, ...]] = []
+
+        def fail_the_probe(owner_user_id, scope_segments):
+            probe_calls.append(tuple(scope_segments))
+            if len(probe_calls) == 1:
+                raise probe_error
+            return real_cache_dir_for_scope(owner_user_id, scope_segments)
+
+        monkeypatch.setattr(files_module, "cache_dir_for_scope", fail_the_probe)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        assert hashed == [local_path]
+        assert not entry.exists()
+        assert _cache_warnings(caplog, "Could not hash the local file") == []
+        assert (
+            _cache_warnings(caplog, "Could not remove the document cache entries") == []
+        )
 
     def test_a_file_without_a_task_clears_only_the_unscoped_directory(
         self,
@@ -3163,14 +3226,7 @@ class TestDeleteFileClearsDocumentCache:
         Path(str(_file_row(test_app, file_id).storage_path)).unlink()
         entry = _cache_entry(admin_user.id, (), digest)
         assert entry.is_file()
-        hashed: list[Path] = []
-        real_local_sha256 = files_module._document_cache_local_sha256
-
-        def record_hash(*args):
-            hashed.append(args[0])
-            return real_local_sha256(*args)
-
-        monkeypatch.setattr(files_module, "_document_cache_local_sha256", record_hash)
+        hashed = _spy_on_local_sha256(monkeypatch)
 
         response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
 

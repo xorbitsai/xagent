@@ -2771,11 +2771,11 @@ class TestSingleDocumentRemoval:
     ):
         """Only entries go; the directory and the temporary files stay.
 
-        An empty directory is the sweep's to remove, and a temporary file a
-        killed write left behind is removed by its own age -- whether it is the
-        dot-prefixed name a write uses or one that starts with the digest but
-        is not an entry -- so a removal that leaves both alone must not raise
-        and must not take them.
+        An empty directory is the sweep's to remove, and a dot-prefixed
+        temporary file a write left behind is removed by that sweep by its own
+        age. A name that starts with the digest but is not a ``.json`` entry is
+        not this removal's to take either, so a removal that leaves all of them
+        alone must not raise and must not take them.
         """
         workspace = make_workspace(
             tmp_path, owner_user_id=7, scope_segments=("team-9",)

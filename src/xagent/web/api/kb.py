@@ -3112,10 +3112,10 @@ def _collection_name_unavailable_detail(
     """Name-conflict wording that does not confirm another tenant owns the name.
 
     States the fact, and only adds "pick another name" when the caller knows the
-    user just supplied one. `_ensure_collection_access` cannot know: it raises
-    this both while a name is being chosen and while an existing collection is
-    being written to, from requests the server cannot tell apart, and the advice
-    is useless on a screen with no name field. Rename can know -- the new name is
+    user just supplied one. `_ensure_collection_access` cannot know: ingest may
+    either create a new collection or write to an existing name, and the request
+    looks the same either way, so "pick another name" is wrong advice when the
+    user meant to write to an existing one. Rename can know -- the new name is
     in the request -- so it passes ``advise_rename=True``.
     """
     detail = f"Knowledge base name unavailable: {collection_name}."
@@ -3189,8 +3189,8 @@ async def _ensure_collection_access(
     # compares names case-sensitively. Two concurrent creates of the same name
     # can therefore both pass it and collide in the storage layer instead of
     # getting a clean 409, and "Test" and "test" count as different names. Both
-    # predate this branch: it makes the message friendlier, it is not an
-    # authoritative uniqueness check.
+    # are pre-existing: this 409 only makes the message friendlier for
+    # `allow_create` callers, it is not an authoritative uniqueness check.
     raise HTTPException(
         status_code=409,
         detail=_collection_name_unavailable_detail(collection_name),
@@ -3278,9 +3278,8 @@ async def save_collection_config(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    # The settings panel only opens for a collection the caller already sees,
-    # and the body carries no name field, so an unknown name is not one being
-    # chosen. Refuse it like a foreign name: the status must not tell them apart.
+    # The panel only opens for a collection the caller can see, so an unknown
+    # name is not being chosen: refuse it like a foreign one, same status, no oracle.
     await _ensure_collection_access(safe_collection, _user)
 
     config_json = config.model_dump_json(exclude_unset=True)

@@ -138,3 +138,16 @@ async def test_admin_access_check_unchanged(monkeypatch):
     admin = _user(True)
     await kb_api._ensure_collection_access(FOREIGN, admin)
     await kb_api._ensure_collection_access(MISSING, admin)
+
+
+def test_admin_save_config_unchanged(monkeypatch):
+    """Positive control: an admin still saves config for an unseen name."""
+    facade = SimpleNamespace(save_collection_config=AsyncMock())
+    monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
+
+    response = _client(_user(True)).post(
+        f"/api/kb/collections/{MISSING}/config", json={}
+    )
+
+    assert response.status_code == 200
+    facade.save_collection_config.assert_awaited_once()

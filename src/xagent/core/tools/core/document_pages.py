@@ -162,13 +162,16 @@ class HeldDocument:
 
     ``sha256`` is of the file's bytes as they were before the text was
     extracted, so text taken from one version of a file is never continued past
-    a change to it. ``delivered`` holds the ``(start, end)`` of every page
-    handed to the model from this text, which is what a page header's coverage
-    counts -- characters delivered, not characters still in context.
+    a change to it. ``complete`` is False for a PDF's embedded text layer, read
+    because recognition was unavailable. ``delivered`` holds the
+    ``(start, end)`` of every page handed to the model from this text, which is
+    what a page header's coverage counts -- characters delivered, not
+    characters still in context.
     """
 
     text: str
     sha256: str
+    complete: bool = True
     delivered: list[tuple[int, int]] = field(default_factory=list)
 
 
@@ -201,34 +204,43 @@ class DocumentPageHold:
                 self._documents.move_to_end(path)
             return held
 
-    def put(self, path: str, sha256: str, text: str) -> HeldDocument:
+    def put(
+        self, path: str, sha256: str, text: str, *, complete: bool = True
+    ) -> HeldDocument:
         """Hold ``text`` as the text of ``path``'s bytes with this ``sha256``.
 
         The same text of the same bytes keeps the entry already held, with the
         pages delivered from it: a first read made again, or two first reads at
-        once, then count their pages against one record.
+        once, then count their pages against one record. Nor does a text layer
+        replace a full parse of the same bytes, which a first read running
+        alongside one that recognised the file can bring back.
         """
         with self._lock:
             held = self._documents.get(path)
-            if held is None or held.sha256 != sha256 or held.text != text:
-                held = HeldDocument(text=text, sha256=sha256)
+            if (
+                held is None
+                or held.sha256 != sha256
+                or (held.text != text and (complete or not held.complete))
+            ):
+                held = HeldDocument(text=text, sha256=sha256, complete=complete)
             self._documents[path] = held
             self._documents.move_to_end(path)
             if len(self._documents) > self.MAX_DOCUMENTS:
                 self._documents.popitem(last=False)
         return held
 
-    def record(self, held: HeldDocument, start: int, end: int) -> int:
-        """Record a delivered page and return the characters delivered so far."""
+    def record(self, held: HeldDocument, start: int, end: int) -> tuple[int, int]:
+        """Record a delivered page and return what its header counts.
+
+        Returns the characters delivered so far and the characters after the
+        page not delivered yet, both taken under one lock so that a page read
+        alongside another never mixes the two moments.
+        """
         with self._lock:
             held.delivered.append((start, end))
-            return _covered_chars(held.delivered)
-
-    def unseen(self, held: HeldDocument, start: int) -> int:
-        """Return the characters from ``start`` on not delivered yet."""
-        with self._lock:
-            after = [(max(lo, start), hi) for lo, hi in held.delivered if hi > start]
-        return len(held.text) - start - _covered_chars(after)
+            after = [(max(lo, end), hi) for lo, hi in held.delivered if hi > end]
+            delivered = _covered_chars(held.delivered)
+        return delivered, len(held.text) - end - _covered_chars(after)
 
 
 def _covered_chars(ranges: list[tuple[int, int]]) -> int:

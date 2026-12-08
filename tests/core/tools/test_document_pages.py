@@ -336,32 +336,47 @@ class TestDocumentPageHold:
         assert other is not first
         assert hold.get("/ws/report.pdf") is other
 
-    def test_unseen_counts_what_follows_and_was_never_delivered(self) -> None:
-        """Pages already delivered after a position are not counted as unseen."""
+    def test_a_text_layer_does_not_replace_a_full_parse_of_the_same_bytes(
+        self,
+    ) -> None:
+        """A full parse outranks a text layer; a text layer gives way to one."""
+        hold = DocumentPageHold()
+        full = hold.put("/ws/a.pdf", "sha-one", "recognised text")
+        layer = hold.put("/ws/a.pdf", "sha-one", "text layer", complete=False)
+        partial = hold.put("/ws/b.pdf", "sha-two", "text layer", complete=False)
+        recognised = hold.put("/ws/b.pdf", "sha-two", "recognised text")
+
+        assert layer is full
+        assert hold.get("/ws/a.pdf") is full
+        assert recognised is not partial
+        assert recognised.complete
+        assert hold.get("/ws/b.pdf") is recognised
+
+    def test_a_page_counts_what_follows_it_and_was_never_delivered(self) -> None:
+        """Pages already delivered after a page are not counted as unseen."""
         hold = DocumentPageHold()
         held = hold.put("/ws/report.pdf", "sha-one", "x" * 100)
-        hold.record(held, 0, 20)
-        hold.record(held, 40, 60)
 
-        assert hold.unseen(held, 20) == 60
-        assert hold.unseen(held, 50) == 40
-        assert hold.unseen(held, 100) == 0
+        assert hold.record(held, 0, 20) == (20, 80)
+        assert hold.record(held, 40, 60) == (40, 40)
+        assert hold.record(held, 0, 20) == (40, 60)
+        assert hold.record(held, 50, 100) == (80, 0)
 
     def test_delivered_characters_do_not_double_count(self) -> None:
         """Overlapping and out-of-order pages count their characters once."""
         hold = DocumentPageHold()
         held = hold.put("/ws/report.pdf", "sha", "text")
 
-        assert hold.record(held, 100, 200) == 100
-        assert hold.record(held, 0, 100) == 200
-        assert hold.record(held, 150, 250) == 250
-        assert hold.record(held, 300, 350) == 300
+        assert hold.record(held, 100, 200)[0] == 100
+        assert hold.record(held, 0, 100)[0] == 200
+        assert hold.record(held, 150, 250)[0] == 250
+        assert hold.record(held, 300, 350)[0] == 300
 
     def test_an_empty_page_counts_nothing(self) -> None:
         hold = DocumentPageHold()
         held = hold.put("/ws/report.pdf", "sha", "text")
 
-        assert hold.record(held, 10, 10) == 0
+        assert hold.record(held, 10, 10)[0] == 0
 
     def test_concurrent_pages_are_each_counted_once(self) -> None:
         """Every page recorded from another thread lands exactly once."""
@@ -373,7 +388,7 @@ class TestDocumentPageHold:
 
         def deliver(index: int) -> None:
             barrier.wait()
-            recorded = hold.record(held, index * 100, index * 100 + 100)
+            recorded, _ = hold.record(held, index * 100, index * 100 + 100)
             with counts_lock:
                 counts.append(recorded)
 

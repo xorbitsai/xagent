@@ -149,8 +149,11 @@ async def read_file_tool(
 
 def page_footer(page: str) -> str | None:
     """A page's footer line, which only a page before the last one has."""
+    if "next_offset: none" in page.split("\n", 1)[0]:
+        return None
     last_line = page.rsplit("\n", 1)[-1]
-    return last_line if last_line.startswith(FOOTER_START.lstrip("\n")) else None
+    assert last_line.startswith(FOOTER_START.lstrip("\n")), last_line[:200]
+    return last_line
 
 
 def next_offset(page: str) -> int | None:
@@ -845,7 +848,7 @@ class TestLimits:
         tool = await read_file_tool(tmp_path, "task-nooffset", max_output_length=1_500)
 
         for name, offset in (("report.md", 100), ("notes.txt", 10)):
-            with pytest.raises(ValueError, match="returns files whole"):
+            with pytest.raises(ValueError, match="does not page documents"):
                 await tool.run_json_async({"file_path": name, "offset": offset})
 
         assert recognition.calls == 0
@@ -1187,6 +1190,7 @@ class TestTextLayerFallback:
     ) -> None:
         """Held text-layer text does not outlast the cache's retry of recognition."""
         pymupdf = pytest.importorskip("pymupdf")
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "600")
         document = tmp_path / "task-retry" / "input" / "report.pdf"
         document.parent.mkdir(parents=True)
         write_text_pdf(pymupdf, document, pages=1)

@@ -163,9 +163,10 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 # Only the page limit can reach this with an offset: an offset
                 # next to a line range is refused before the path is resolved.
                 raise ValueError(
-                    "read_file: this deployment returns files whole rather than "
-                    "in pages, so offset does not apply. Drop offset to read the "
-                    "whole file."
+                    "read_file: this deployment does not page documents, so "
+                    "offset does not apply. Drop offset to read the file, or use "
+                    "start_line/end_line to read part of it if the whole of it is "
+                    "cut short."
                 )
             return self.inner.read_file(file_path, encoding, start_line, end_line)
 
@@ -200,7 +201,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
 
         start = offset or 0
         end = page_end(text, start, self._page_budget)
-        delivered = self._held_documents.record(held, start, end)
+        delivered, unseen = self._held_documents.record(held, start, end)
         return format_page(
             text[start:end],
             start,
@@ -208,10 +209,10 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             total,
             self._page_budget,
             delivered=delivered,
-            unseen=self._held_documents.unseen(held, end),
+            unseen=unseen,
             # The note at offset 0 is where a text-layer read names what it
             # could not read; only the pages after it need the reminder.
-            incomplete=start > 0 and _is_text_layer(resolved_path, text),
+            incomplete=start > 0 and not held.complete,
         )
 
     def _held_text(self, resolved_path: Path, offset: int | None) -> HeldDocument:
@@ -229,16 +230,13 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         if offset and held is None:
             raise ValueError(self._continue_refused(resolved_path, None))
         sha256 = _source_sha256(resolved_path)
-        if (
-            held is not None
-            and held.sha256 == sha256
-            and (offset or not _is_text_layer(resolved_path, held.text))
-        ):
+        if held is not None and held.sha256 == sha256 and (offset or held.complete):
             return held
         if offset:
             raise ValueError(self._continue_refused(resolved_path, held))
+        text = self.inner.document_text(resolved_path)
         return self._held_documents.put(
-            path, sha256, self.inner.document_text(resolved_path)
+            path, sha256, text, complete=not _is_text_layer(resolved_path, text)
         )
 
     @staticmethod
@@ -247,8 +245,8 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         if held is None:
             return (
                 f"read_file: no text of {resolved_path.name} is held to continue "
-                "from: this run has not read it, or documents read since have "
-                "taken its place. Call read_file "
+                "from: it has not been read page by page here, or documents read "
+                "since have taken its place. Call read_file "
                 "without offset to read from the start; while the text of this "
                 "file is still in the disk cache, that read reuses it instead of "
                 "parsing the file again."

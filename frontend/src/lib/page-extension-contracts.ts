@@ -121,28 +121,40 @@ export interface AgentChannelAgent {
   status: string
 }
 
-// Extra deployment channel (for example a chat integration) offered by the
-// agent chat header and the Deploy dialog. The OSS default renders nothing.
+// Extra deployment channels (for example chat integrations) offered by the
+// agent chat header and the Deploy dialog. One extension may offer several
+// channels and identifies each by a key of its own choosing (for example
+// "slack"); the host only passes the key through. The OSS default renders
+// nothing.
 export interface AgentChannelExtensionProps {
   agent: AgentChannelAgent
 }
 
-// Header action rendered next to Routines; `onOpen` opens the Deploy dialog
-// directly on the channel view.
+// Opens the Deploy dialog on the channel view for `channel`. The bare form
+// stays valid so `onClick={onOpen}` keeps working: the host treats a
+// non-string argument, such as a click event, as no key.
+export interface AgentChannelOpen {
+  (): void
+  (channel: string): void
+}
+
+// Header action rendered next to Routines.
 export interface AgentChannelHeaderActionProps extends AgentChannelExtensionProps {
-  onOpen: () => void
+  onOpen: AgentChannelOpen
 }
 export type AgentChannelHeaderActionComponent =
   ComponentType<AgentChannelHeaderActionProps>
 
-// Option card rendered first in the Deploy dialog's options grid.
+// Option card(s) rendered first in the Deploy dialog's options grid.
 export interface AgentChannelOptionProps extends AgentChannelExtensionProps {
-  onOpen: () => void
+  onOpen: AgentChannelOpen
 }
 export type AgentChannelOptionComponent = ComponentType<AgentChannelOptionProps>
 
 // Full replacement for the Deploy dialog's `DialogContent` while the channel
 // view is active. Contract:
+// - render the view for `channel`, the key it was opened with (undefined when
+//   opened without one);
 // - render its own `DialogContent` (or portal/overlay/content equivalent);
 // - include a `DialogTitle` and `DialogDescription`, so Radix does not warn and
 //   screen readers get a dialog name;
@@ -150,6 +162,7 @@ export type AgentChannelOptionComponent = ComponentType<AgentChannelOptionProps>
 // - own any deployment-config error UI it needs: the dialog's default
 //   `DeploymentConfigErrorAlert` is not rendered in this view.
 export interface AgentChannelViewProps extends AgentChannelExtensionProps {
+  channel?: string
   onBack: () => void
   onClose: () => void
 }
@@ -160,9 +173,10 @@ export type AgentChannelViewComponent = ComponentType<AgentChannelViewProps>
 export type AgentDeployView = "options" | "channel" | "embed" | "api" | "share" | "webhook"
 
 // Section rendered inside the agent profile dialog (the phone-sized entry to
-// deployment options). `onOpenDeploy` closes the profile and opens `view`.
+// deployment options). `onOpenDeploy` closes the profile and opens `view`;
+// for the "channel" view, `channel` names which channel to open.
 export interface AgentChannelProfileSectionProps extends AgentChannelExtensionProps {
-  onOpenDeploy: (view: AgentDeployView) => void
+  onOpenDeploy: (view: AgentDeployView, channel?: string) => void
 }
 export type AgentChannelProfileSectionComponent =
   ComponentType<AgentChannelProfileSectionProps>

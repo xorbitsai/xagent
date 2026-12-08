@@ -31,18 +31,24 @@ vi.mock("@/components/build/agent-triggers-dialog", () => ({
   AgentTriggersDialog: ({ open }: { open: boolean }) => <div data-testid="triggers-dialog" data-open={String(open)} />,
 }))
 vi.mock("@/components/build/deploy-agent-dialog", () => ({
-  DeployAgentDialog: (props: { initialView?: string }) => {
+  DeployAgentDialog: (props: { initialView?: string; initialChannel?: string }) => {
     mocks.deployProps(props)
-    return <div data-testid="deploy-dialog" data-view={props.initialView} />
+    return <div data-testid="deploy-dialog" data-view={props.initialView} data-channel={props.initialChannel ?? "none"} />
   },
 }))
 vi.mock("@/lib/agent-channel-extension", () => ({
-  AgentChannelHeaderAction: ({ agent, onOpen }: { agent: { name: string; status: string }; onOpen: () => void }) => (
-    <button type="button" onClick={onOpen}>{`channel-action ${agent.name} ${agent.status}`}</button>
+  // The bare button hands onOpen a click event, as an extension written before
+  // channel keys does with `onClick={onOpen}`.
+  AgentChannelHeaderAction: ({ agent, onOpen }: { agent: { name: string; status: string }; onOpen: (channel?: unknown) => void }) => (
+    <>
+      <button type="button" onClick={onOpen}>{`channel-action ${agent.name} ${agent.status}`}</button>
+      <button type="button" onClick={() => onOpen("teams")}>channel-action-teams</button>
+    </>
   ),
-  AgentChannelProfileSection: ({ onOpenDeploy }: { onOpenDeploy: (view: string) => void }) => (
+  AgentChannelProfileSection: ({ onOpenDeploy }: { onOpenDeploy: (view: string, channel?: string) => void }) => (
     <>
       <button type="button" onClick={() => onOpenDeploy("embed")}>profile-embed</button>
+      <button type="button" onClick={() => onOpenDeploy("channel", "teams")}>profile-teams</button>
       <button type="button" onClick={() => onOpenDeploy("webhook")}>profile-webhook</button>
     </>
   ),
@@ -328,6 +334,14 @@ describe("Agent profile editing", () => {
       render(<AgentChatHeader agentId={7} name="Ben" />)
       fireEvent.click(await screen.findByText("channel-action Ben published"))
       expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "channel")
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-channel", "none")
+    })
+
+    it("opens the dialog on the channel the action names", async () => {
+      render(<AgentChatHeader agentId={7} name="Ben" />)
+      fireEvent.click(await screen.findByText("channel-action-teams"))
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "channel")
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-channel", "teams")
     })
 
     it("shows Builder settings in the header instead of the more-options menu", async () => {
@@ -342,11 +356,12 @@ describe("Agent profile editing", () => {
 
     it("resets to the options view when Deploy is chosen from the menu after the channel view", async () => {
       render(<AgentChatHeader agentId={7} name="Ben" />)
-      fireEvent.click(await screen.findByText("channel-action Ben published"))
+      fireEvent.click(await screen.findByText("channel-action-teams"))
       expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "channel")
       fireEvent.click(screen.getByRole("button", { name: /More options for/ }))
       fireEvent.click(screen.getByRole("button", { name: "Deploy" }))
       expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "options")
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-channel", "none")
     })
 
     it("opens the Deploy dialog on the chosen view from the profile section and closes the profile", async () => {
@@ -355,6 +370,14 @@ describe("Agent profile editing", () => {
       fireEvent.click(screen.getByRole("button", { name: "profile-embed" }))
       expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "embed")
       expect(screen.queryByLabelText("Standing rules")).not.toBeInTheDocument()
+    })
+
+    it("opens the Deploy dialog on the channel the profile section names", async () => {
+      render(<AgentChatHeader agentId={7} name="Ben" />)
+      await openProfile()
+      fireEvent.click(screen.getByRole("button", { name: "profile-teams" }))
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-view", "channel")
+      expect(screen.getByTestId("deploy-dialog")).toHaveAttribute("data-channel", "teams")
     })
 
     it("opens routines, not the Deploy dialog, for the webhook view", async () => {

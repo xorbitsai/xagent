@@ -129,6 +129,7 @@ from ..services.uploaded_file_store import (
     register_local_uploads_sync,
     upload_path_is_registered_sync,
 )
+from ..services.writer_workers import run_tracked, run_tracked_to_completion
 from .auth import create_access_token
 from .legacy_file import (
     infer_user_id_from_legacy_path,
@@ -2885,7 +2886,7 @@ async def delete_file(
         # upload route does; the session re-acquires one when the row is next
         # read.
         release_db_connection_if_clean(db)
-        document_cache_sha256 = await asyncio.to_thread(
+        document_cache_sha256 = await run_tracked(
             _document_cache_local_sha256,
             file_path,
             document_cache_subject,
@@ -2945,23 +2946,19 @@ async def delete_file(
     # -- still exists and stores what it parses, and the instant between that
     # check and the write stays outside this.
     #
-    # The file and its row are already deleted, so the removal is settled
-    # before a cancellation of this request is propagated: a request cancelled
-    # while it waits for a worker would otherwise drop the removal, and the
-    # text would stay on disk for its whole lifetime.
+    # It deletes files under the shared storage root, so it runs as a tracked
+    # writer and to completion: the file and its row are already deleted, so a
+    # request cancelled while it waits for the worker settles the removal first
+    # and raises the cancellation after it, and the text does not stay on disk
+    # for its whole lifetime.
     if document_cache_sha256 is not None:
-        worker = asyncio.create_task(
-            asyncio.to_thread(
-                _remove_document_cache_entries,
-                document_cache_subject,
-                document_cache_owner_user_id,
-                document_cache_task_id,
-                document_cache_sha256,
-            )
+        await run_tracked_to_completion(
+            _remove_document_cache_entries,
+            document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
+            document_cache_sha256,
         )
-        _, cancellation = await await_task_settlement(worker)
-        if cancellation is not None:
-            raise cancellation
 
     return {
         "success": True,

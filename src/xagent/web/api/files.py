@@ -34,6 +34,7 @@ from ...config import (
     get_file_delivery_redirect_enabled,
     get_file_delivery_signed_url_ttl_seconds,
     get_file_stream_ticket_ttl_seconds,
+    get_read_file_document_cache_ttl_seconds,
     get_storage_root,
     get_uploads_dir,
 )
@@ -2696,7 +2697,12 @@ def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
     return f"file {file_id}"
 
 
-def _document_cache_local_sha256(file_path: Path, subject: str) -> Optional[str]:
+def _document_cache_local_sha256(
+    file_path: Path,
+    subject: str,
+    owner_user_id: int,
+    task_id: Optional[int],
+) -> Optional[str]:
     """Hash the local file a delete is about to remove, in a worker thread.
 
     This is the fallback for a record from before checksums and for a legacy
@@ -2704,22 +2710,43 @@ def _document_cache_local_sha256(file_path: Path, subject: str) -> Optional[str]
     so it runs off the event loop and only after the connection the row was
     read through has been returned.
 
-    Hashing is cache work, so a local file that cannot be read does not fail
-    the delete -- this request could delete these files before it looked for
-    their entries, and it still can. All the failure costs is the ability to
-    name the entries here: they are left to their lifetime and the sweep. A
-    file that is not there names nothing either, and is no failure: there is
-    nothing left to hash.
+    The hash names the entries a delete clears, so it is skipped when there is
+    nothing for it to name: a cache that is off stores nothing a read would
+    find, and a directory that is not there holds no entry. A file that belongs
+    to a task may have been read under that task's scope, which is only known
+    once the scope resolves, so such a file is judged by the cache root those
+    scope directories live under rather than by the unscoped one.
+
+    Hashing is cache work, so a probe that cannot answer -- a directory that
+    cannot be searched, a storage root that cannot be resolved -- is taken as
+    no answer at all, and a local file that cannot be read does not fail the
+    delete either. All either costs is the ability to name the entries here,
+    and a file that is not there names nothing: there is nothing left to hash.
 
     Args:
         file_path: The local file to hash.
         subject: The upload as a warning names it.
+        owner_user_id: The owner whose cache directories the reads wrote to.
+        task_id: The file's task, or None when it belongs to none.
 
     Returns:
-        The digest, or None when the local file cannot be hashed -- not there,
-        or not readable. Nothing names the entries then, so they are left to
-        their lifetime and the sweep.
+        The digest, or None when the cache holds nothing to name for these
+        bytes or the local file cannot be hashed -- not there, or not readable.
     """
+    if get_read_file_document_cache_ttl_seconds() <= 0:
+        return None
+    try:
+        # Both directories come from the cache itself, so no private path name
+        # is spelled out here.
+        probe = cache_dir_for_scope(owner_user_id, ())
+        if task_id is not None:
+            probe = probe.parent
+        if not probe.is_dir():
+            return None
+    except (OSError, RuntimeError):
+        # A directory that cannot be probed says nothing about what is in it,
+        # so the file is hashed as it would be without the probe.
+        pass
     try:
         # ``is_file`` is inside the guard with the hash: a missing file is
         # False, but a directory that cannot be traversed or a volume error
@@ -2870,6 +2897,8 @@ async def delete_file(
             _document_cache_local_sha256,
             file_path,
             document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
         )
         # Returning the connection rolled the session back, which expired the
         # row, and another request may have deleted it while this one waited on

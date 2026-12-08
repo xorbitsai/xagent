@@ -2066,6 +2066,19 @@ def _cache_entry(
     return entry
 
 
+def _spy_on_content_sha256(monkeypatch) -> list[Path]:
+    """Record every local file hashed for the cache, and hash it as usual."""
+    hashed: list[Path] = []
+    real_content_sha256 = files_module.content_sha256
+
+    def record_hash(path):
+        hashed.append(path)
+        return real_content_sha256(path)
+
+    monkeypatch.setattr(files_module, "content_sha256", record_hash)
+    return hashed
+
+
 class TestDeleteFileClearsDocumentCache:
     """Deleting one upload takes the text read_file cached for it along."""
 
@@ -2338,6 +2351,118 @@ class TestDeleteFileClearsDocumentCache:
         assert not legacy_path.exists()
         assert not removed.exists()
         assert kept.is_file()
+
+    def test_a_disabled_cache_is_not_hashed_for(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """A cache that is off stores nothing a read would find.
+
+        Readers write no entry while the cache is off, and one written before
+        it was turned off is bounded by the sweep, so the file is not walked
+        for it.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 cache turned off"
+        file_id = _upload_pdf(client, auth_headers, "turned-off.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        hashed = _spy_on_content_sha256(monkeypatch)
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        assert hashed == []
+        assert entry.is_file()
+
+    def test_a_file_with_no_cache_directory_is_not_hashed_for(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """The unscoped directory is the only one this delete would clear.
+
+        No read ever wrote an entry for this owner, so no directory holds one
+        for these bytes and there is nothing to walk the file for.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 cache directory never written"
+        file_id = _upload_pdf(client, auth_headers, "never-written.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        assert not cache_dir_for_scope(admin_user.id, ()).exists()
+        hashed = _spy_on_content_sha256(monkeypatch)
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        assert hashed == []
+
+    def test_a_task_file_is_hashed_for_even_with_no_unscoped_directory(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """A task's file may have been read under that task's scope.
+
+        The unscoped directory being absent says nothing about the scoped one,
+        which is only known once the scope resolves, so the file is hashed and
+        the entry its bytes name there goes.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 scoped bytes only"
+        file_id = _upload_pdf(client, auth_headers, "scoped-bytes.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+            task_id=task_id,
+        )
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        scoped = _cache_entry(
+            admin_user.id, ("team-9",), hashlib.sha256(content).hexdigest()
+        )
+        assert not cache_dir_for_scope(admin_user.id, ()).exists()
+        hashed = _spy_on_content_sha256(monkeypatch)
+        register_scope_resolver(
+            lambda _task_key: ExecutionScope(workspace_segments=("team-9",))
+        )
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert hashed == [local_path]
+        assert not scoped.exists()
 
     def test_a_file_without_a_task_clears_only_the_unscoped_directory(
         self,
@@ -2756,6 +2881,7 @@ class TestDeleteFileClearsDocumentCache:
         """A legacy route id is the file's path, so the warning cannot repeat it."""
         import xagent.web.api.legacy_file as legacy_file_module
 
+        admin_user, _ = test_db
         monkeypatch.setattr(
             legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir
         )
@@ -2763,6 +2889,7 @@ class TestDeleteFileClearsDocumentCache:
         legacy_path = temp_uploads_dir / "user_1" / "legacy.pdf"
         legacy_path.parent.mkdir(parents=True)
         legacy_path.write_bytes(content)
+        _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
 
         def refuse(*args, **kwargs):
             raise OSError("cache volume is read-only")

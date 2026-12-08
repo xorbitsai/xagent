@@ -202,14 +202,17 @@ def hold_kb_ingest_generation(
 
     The barrier is the target's row lock where the database has one. SQLite
     ignores ``SELECT ... FOR UPDATE``, so there the barrier is the admission
-    lock of this path's file (``_hold_admission_fence``): every upload of the
-    path computes the same ``file_id`` and so admits under the same lock, which
-    is why the block only needs to read the target -- no admission can be
-    half-committed while it holds it. That read's transaction is ended before
-    the block starts, so the deletes the caller runs inside it hold no SQLite
-    write lock: one slow vector-store delete no longer stops every other writer
-    in the application. A newer upload of the path waits for the block instead,
-    and is refused as busy past the lock's 15 s timeout.
+    lock of this path's file (``_hold_admission_fence``): the document id is
+    derived from ``file_id``, so an upload that shares the row this block acts
+    on shares this ``file_id`` and admits under the same lock -- one that was
+    given a new ``file_id``, as a cleanup claim gives it, also lands on a
+    different row. That is why the block only needs to read the target: no
+    admission under this lock can be half-committed while it holds it. That
+    read's transaction is ended before the block starts, so the deletes the
+    caller runs inside it hold no SQLite write lock: one slow vector-store
+    delete no longer stops every other writer in the application. A newer
+    upload of the path waits for the block instead, and is refused as busy past
+    the lock's 15 s timeout.
 
     Without a barrier the block yields False rather than the unread answer: a
     caller that could not fence admissions off must not act on an answer it

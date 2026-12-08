@@ -306,9 +306,9 @@ def _staged_document_generation_lock(
     ``_is_staged_document_generation_latest`` answers the same question and
     ends the transaction it read under, which is all a caller that only looks
     needs. A caller that deletes by the answer needs the answer to keep holding
-    while it deletes: the deterministic document id is shared with every upload
-    of this path, so an admission that lands in between takes the same row and
-    hands this run's deletion to the newer upload's data.
+    while it deletes: the document id is derived from ``file_id``, so an
+    admission that shares this row shares this ``file_id`` and would take it,
+    handing this run's deletion to the newer upload's data.
     ``hold_kb_ingest_generation`` holds admissions off for the whole block --
     the target's row lock where the database has one, the admission lock of
     this path's file on SQLite -- and answers False when it cannot. That lock
@@ -348,8 +348,8 @@ def _withdraw_staged_document_for_deferral(
 ) -> _StagedDocumentWithdrawal:
     """Undo what this run stored, before the job waits.
 
-    The row a run registered must not outlive it: the next upload of the same
-    path gets the same deterministic document id back and would inherit this
+    The row a run registered must not outlive it: the next upload that reuses
+    this ``file_id`` gets the same document id back and would inherit this
     job's empty row instead of registering its own, and a wait that ends in the
     collection-migration give-up deletes only the staged file, which would
     leave a failed document whose source was never published. Only a document
@@ -365,9 +365,11 @@ def _withdraw_staged_document_for_deferral(
     give-up ends the job after the staged file alone was removed. The terminal
     rollback clears that status the same way.
 
-    Ownership comes first, for both: the row is not this run's private row, as
-    every upload of the path stores its document under the same id. A newer
-    upload admitted while this run parsed owns whatever is stored there now, so
+    Ownership comes first, for both: the row is not this run's private row --
+    the document id is derived from ``file_id``, so an upload that shares this
+    row shares this ``file_id``, while one given a new ``file_id`` stores its
+    document under a different id and never reaches this row. A newer upload
+    admitted while this run parsed owns whatever is stored there now, so
     the withdrawal asks what the terminal rollback asks -- whether this run's
     generation still owns the target -- and holds the target's row lock where the
     database has one, and this path's admission lock on SQLite, until the
@@ -401,13 +403,10 @@ def _withdraw_staged_document_for_deferral(
                 # Reached only when the deletion, if this run had one to make,
                 # finished: _rollback_ingested_document raises otherwise.
                 document_deleted = bool(created)
-        elif not _is_staged_document_generation_latest(db, payload):
-            # Nothing was stored under the shared id, so there is nothing an
-            # admission could inherit; only a newer upload owning the target
-            # still ends this run without waiting.
-            return _StagedDocumentWithdrawal(False, False)
         # A collection this upload created is empty again, so its metadata goes
         # under the same rule the terminal rollback uses: new and empty only.
+        # That rule also ends a run a newer upload has superseded, whether or
+        # not it registered a document.
         may_wait = _cleanup_failed_staged_job_collection_metadata_if_current(
             db,
             payload,

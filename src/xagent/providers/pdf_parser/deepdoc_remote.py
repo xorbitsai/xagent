@@ -497,11 +497,12 @@ def _post_pdf(
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.
-        DeepDocRemoteError: If the credential exchange is refused.
+        DeepDocRemoteError: If the credential exchange is refused, or the
+            source file cannot be opened.
         ValueError: If remote mode is unconfigured, the extension is not
             ``.pdf``, ``zoomin`` is out of range, or the body is not a JSON
             object.
-        OSError: If a file path cannot be read.
+        OSError: If reading the source fails while the body streams.
     """
     base_url = get_deepdoc_xinference_url()
     if base_url is None:
@@ -793,9 +794,10 @@ def parse_document_remote(
         )
         elements = _normalize_elements(payload, save_image)
     except DeepDocRemoteError:
-        # Classified where it happened -- the credential exchange, or a source
-        # file that could not be opened -- and already logged its own status,
-        # code and message.
+        # Classified where it happened: a credential exchange that was refused
+        # logged its own status, code and message, while a source file that
+        # could not be opened has no status or code and was not logged there.
+        # The outer parser logs the exception either way.
         raise
     except httpx.HTTPStatusError as exc:
         reason, detail, retryable, retry_after = _report_http_error(exc.response)

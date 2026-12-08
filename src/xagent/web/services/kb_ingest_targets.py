@@ -211,8 +211,9 @@ def hold_kb_ingest_generation(
     read's transaction is ended before the block starts, so the deletes the
     caller runs inside it hold no SQLite write lock: one slow vector-store
     delete no longer stops every other writer in the application. A newer
-    upload of the path waits for the block instead, and is refused as busy past
-    the lock's 15 s timeout.
+    upload that reuses this ``file_id`` waits for the block instead, and is
+    refused as busy past the lock's 15 s timeout; on SQLite the lock is the
+    file's, so an upload given a new ``file_id`` does not queue behind it.
 
     Without a barrier the block yields False rather than the unread answer: a
     caller that could not fence admissions off must not act on an answer it

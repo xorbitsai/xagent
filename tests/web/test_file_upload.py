@@ -2087,6 +2087,38 @@ class TestDeleteFileClearsDocumentCache:
         assert not removed.exists()
         assert kept.is_file()
 
+    def test_a_record_with_neither_a_checksum_nor_its_bytes_clears_nothing(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+    ):
+        """An old row whose local file is already gone names no entry.
+
+        Nothing is left to hash and the record carries no checksum, so the
+        entries the file was read into stay where they are for the sweep.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 bytes already gone"
+        file_id = _upload_pdf(client, auth_headers, "gone.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        local_path.unlink()
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert entry.is_file()
+
     def test_a_legacy_path_without_a_record_is_located_by_the_local_file(
         self,
         client,

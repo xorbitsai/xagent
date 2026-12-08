@@ -2743,7 +2743,10 @@ def _remove_document_cache_entries(
                 exc_info=True,
             )
         else:
-            scopes.append(target.scope_segments or ())
+            # A fresh capture always records the scope as a tuple; only a
+            # target read back from a removal obligation carries None, and
+            # this is not one of those.
+            scopes.append(cast(tuple[str, ...], target.scope_segments))
     try:
         for scope_segments in dict.fromkeys(scopes):
             remove_cached_document(owner_user_id, scope_segments, sha256)

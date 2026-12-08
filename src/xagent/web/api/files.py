@@ -2728,17 +2728,17 @@ def _remove_document_cache_entries(
     and never its name or path, and what it left is removed by the sweep.
     """
     scopes: list[tuple[str, ...]] = [()]
-    task_id = None if file_record is None else file_record.task_id
-    if task_id is not None:
+    file_task_id = getattr(file_record, "task_id") if file_record else None
+    if file_task_id is not None:
         try:
             target = capture_workspace_cleanup_target(
-                task_id, owner_user_id, prefer_active_scope=False
+                int(file_task_id), owner_user_id, prefer_active_scope=False
             )
         except Exception:
             logger.warning(
                 "Task %s scope did not resolve; the document cache entries of "
                 "file %s in that scope are left to their lifetime and the sweep",
-                task_id,
+                file_task_id,
                 file_id,
                 exc_info=True,
             )

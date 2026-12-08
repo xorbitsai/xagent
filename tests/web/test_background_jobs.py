@@ -4797,6 +4797,273 @@ def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
         db.close()
 
 
+@pytest.mark.parametrize("failure", ["error-result", "publish-failure"])
+def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_deletes(
+    tmp_path, monkeypatch, failure: str
+):
+    """The collection metadata a failed run deletes goes inside the fence too.
+
+    Collection compensation reads whether this run's new collection is empty
+    and then deletes its metadata by name. Left outside the fence, an upload
+    admitted between the two publishes into the collection and this run deletes
+    the config it saved, while the document and the collection name stay: the
+    loss is silent. This fixes the order. A newer upload of the same path is
+    already waiting on the fence when the cleanup runs (probed for real, not
+    timed), it lands only after the cleanup, and its own publish then keeps its
+    documents and its config.
+
+    Both terminal entries that clean the collection up are covered: a failed
+    ingest, and a successful one whose published file record cannot be stored.
+    """
+    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
+        KBApiCompatibilityFacade,
+    )
+    from xagent.web.api import kb as kb_api
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    collection = "fenced_metadata_kb"
+    file_id = "c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1"
+    if failure == "error-result":
+        real_register = document_ingestion.register_document
+
+        def register_once_then_restore(**_kwargs):
+            monkeypatch.setattr(document_ingestion, "register_document", real_register)
+            raise RuntimeError("vector store is unreachable")
+
+        monkeypatch.setattr(
+            document_ingestion, "register_document", register_once_then_restore
+        )
+    else:
+        real_upsert = kb_api._upsert_uploaded_file_record
+
+        def upsert_once_then_restore(_db, **_kwargs):
+            monkeypatch.setattr(kb_api, "_upsert_uploaded_file_record", real_upsert)
+            raise RuntimeError("uploaded file store is unreachable")
+
+        monkeypatch.setattr(
+            kb_api, "_upsert_uploaded_file_record", upsert_once_then_restore
+        )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-fenced-metadata.db")
+    db = SessionLocal()
+    try:
+        user, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-fenced-metadata",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"first upload",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2",
+            admit=True,
+        )
+        _, newer_job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"second upload",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3",
+            staged_dir="stage-newer",
+        )
+        # Read off the job here: the admission runs in its own thread, which
+        # must not touch an ORM instance this session owns.
+        newer_payload = dict(newer_job.payload or {})
+        newer_job_id = str(newer_job.id)
+        newer_admission = {
+            "user_id": int(newer_payload["user_id"]),
+            "collection": str(newer_payload["collection"]),
+            "target_path": str(newer_payload["target_path"]),
+            "file_id": str(newer_payload["file_id"]),
+            "generation_id": str(newer_payload["generation_id"]),
+            "job_id": newer_job_id,
+        }
+        admission_started = threading.Event()
+        admission_errors: list[BaseException] = []
+        order: list[str] = []
+
+        def admit_the_newer_upload() -> None:
+            try:
+                admission_started.set()
+                with SessionLocal() as other:
+                    admit_kb_ingest_target(
+                        other, file_sha256="1" * 64, **newer_admission
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                admission_errors.append(exc)
+            else:
+                order.append("admitted")
+
+        admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
+        in_metadata_cleanup: list[bool] = []
+        probes: list[bool] = []
+        real_metadata_cleanup = kb_api._cleanup_collection_metadata_after_failed_ingest
+
+        async def cleanup_with_the_flag(**kwargs):
+            in_metadata_cleanup.append(True)
+            try:
+                return await real_metadata_cleanup(**kwargs)
+            finally:
+                in_metadata_cleanup.pop()
+
+        monkeypatch.setattr(
+            kb_api,
+            "_cleanup_collection_metadata_after_failed_ingest",
+            cleanup_with_the_flag,
+        )
+        real_delete_collection_metadata = (
+            KBApiCompatibilityFacade.delete_collection_metadata
+        )
+        observed: list[bool] = []
+
+        async def observe_the_delete(self, *args, **kwargs):
+            first = bool(in_metadata_cleanup) and not observed
+            if first:
+                observed.append(True)
+                # The fence really is held here, and the upload waits on it.
+                probes.append(_the_admission_lock_is_held(file_id))
+                admission.start()
+                # Waited for, so a thread that has not been scheduled yet is not
+                # read as an admission the fence held off.
+                assert admission_started.wait(30)
+            result = await real_delete_collection_metadata(self, *args, **kwargs)
+            if first:
+                order.append("cleaned")
+            return result
+
+        monkeypatch.setattr(
+            KBApiCompatibilityFacade, "delete_collection_metadata", observe_the_delete
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert "Failed to fully roll back" not in str(raised.value)
+        # The cleanup ran under the fence, so the waiting upload landed only
+        # after it and the metadata it published is still there.
+        assert probes == [True]
+        admission.join(timeout=30)
+        assert not admission.is_alive()
+        assert admission_errors == []
+        assert order == ["cleaned", "admitted"]
+
+        with SessionLocal() as newer_db:
+            newer = newer_db.get(BackgroundJob, newer_job_id)
+            result = handle_kb_ingest_document(newer_db, newer)
+
+        assert result["status"] == "success"
+        assert _listed_document_ids(collection, int(user.id)) == [result["doc_id"]]
+        listing = asyncio.run(list_collections(user_id=int(user.id), is_admin=False))
+        configs = {entry.name: entry.ingestion_config for entry in listing.collections}
+        assert configs[collection] is not None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("last_attempt", [True, False], ids=["last-attempt", "a-retry"])
+def test_kb_document_job_cleans_a_new_collection_up_inside_the_fence_on_a_raise(
+    tmp_path, monkeypatch, last_attempt: bool
+):
+    """The exception exit cleans a new collection up under the fence too.
+
+    A raised ingest on its last attempt rolls back and cleans the metadata in
+    one fence. An earlier attempt rolls nothing back, so the cleanup takes the
+    fence itself: it reads whether the collection holds documents and then
+    deletes the metadata by name, and an admission landing between the two would
+    lose the config it publishes.
+    """
+    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
+        KBApiCompatibilityFacade,
+    )
+    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
+        update_collection_stats_sync,
+    )
+    from xagent.web.api import kb as kb_api
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+
+    def refuse_the_ingest(**_kwargs):
+        raise RuntimeError("vector store is unreachable")
+
+    monkeypatch.setattr(
+        "xagent.web.jobs.kb_tasks.run_document_ingestion", refuse_the_ingest
+    )
+
+    collection = "raised_fenced_metadata_kb"
+    file_id = "d1d1d1d1-d1d1-41d1-81d1-d1d1d1d1d1d1"
+    SessionLocal = _init_test_db(tmp_path / "kb-raised-fenced-metadata.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-raised-fenced-metadata",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"raised upload",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="d2d2d2d2-d2d2-42d2-82d2-d2d2d2d2d2d2",
+            admit=True,
+        )
+        job.attempts = 1 if last_attempt else 0
+        job.max_attempts = 1 if last_attempt else 2
+        db.commit()
+        # The collection the run failed in exists and is empty.
+        update_collection_stats_sync(collection_name=collection)
+
+        probes: list[bool] = []
+        in_metadata_cleanup: list[bool] = []
+        real_metadata_cleanup = kb_api._cleanup_collection_metadata_after_failed_ingest
+
+        async def cleanup_with_the_flag(**kwargs):
+            in_metadata_cleanup.append(True)
+            try:
+                return await real_metadata_cleanup(**kwargs)
+            finally:
+                in_metadata_cleanup.pop()
+
+        monkeypatch.setattr(
+            kb_api,
+            "_cleanup_collection_metadata_after_failed_ingest",
+            cleanup_with_the_flag,
+        )
+        real_delete_collection_metadata = (
+            KBApiCompatibilityFacade.delete_collection_metadata
+        )
+
+        async def observe_the_delete(self, *args, **kwargs):
+            if in_metadata_cleanup:
+                probes.append(_the_admission_lock_is_held(file_id))
+            return await real_delete_collection_metadata(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            KBApiCompatibilityFacade, "delete_collection_metadata", observe_the_delete
+        )
+
+        with pytest.raises(RuntimeError, match="vector store is unreachable"):
+            handle_kb_ingest_document(db, job)
+
+        assert probes == [True]
+        assert staged_file.exists() is (not last_attempt)
+        assert _collection_metadata(collection) is None
+    finally:
+        db.close()
+
+
 def test_kb_document_job_does_not_wait_when_it_lost_the_target_without_storing(
     tmp_path, monkeypatch
 ):

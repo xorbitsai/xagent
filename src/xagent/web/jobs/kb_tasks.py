@@ -319,7 +319,10 @@ def _staged_document_generation_lock(
     needs. A caller that deletes by the answer needs the answer to keep holding
     while it deletes: the document id is derived from ``file_id``, so an
     admission that shares this row shares this ``file_id`` and would take it,
-    handing this run's deletion to the newer upload's data.
+    handing this run's deletion to the newer upload's data. The metadata
+    cleanup of a collection this run created needs it for the same reason: it
+    reads whether the collection is empty and then deletes its metadata by
+    name.
     ``hold_kb_ingest_generation`` holds admissions off for the whole block --
     the target's row lock where the database has one, the admission lock of
     this path's file on SQLite -- and answers False when it cannot. That lock
@@ -793,13 +796,19 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         refused = isinstance(exc, StandaloneUsageRefused)
         if refused or int(job.attempts or 0) >= int(job.max_attempts or 1):
             # Last attempt only: a retry re-registers the same doc_id and reuses
-            # its parse, chunk and embedding rows.
+            # its parse, chunk and embedding rows. The rollback ends with the
+            # metadata cleanup of a collection this run created, in the same
+            # fence: an admission landing between that cleanup's emptiness read
+            # and its delete would lose the config it published.
             _rollback_raised_staged_document_ingestion(db, payload, exc)
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document ingest exception",
-        )
+        else:
+            # Nothing is rolled back here, so the cleanup of a collection this
+            # run created takes the fence itself.
+            _cleanup_failed_staged_job_collection_metadata_if_current(
+                db,
+                payload,
+                context="background staged document ingest exception",
+            )
         if refused:
             raise BackgroundJobHandlerError(str(exc), retryable=False) from exc
         raise
@@ -856,6 +865,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             result,
             api_result=api_result,
             document_deleted=document_deleted,
+            cleanup_context="background staged document ingest",
         )
         if rollback_api_result is False:
             _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -864,13 +874,6 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background stale staged document ingest",
             )
             return _superseded_staged_document_result(payload)
-        api_result = rollback_api_result
-        _cleanup_failed_job_collection_metadata_after_api_ingest(
-            db,
-            payload,
-            api_result=api_result,
-            context="background staged document ingest",
-        )
         raise BackgroundJobHandlerError(
             result_payload["message"],
             result=result_payload,
@@ -899,6 +902,8 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             payload,
             result,
             api_result=api_result,
+            cleanup_context="background staged document publish",
+            successful_documents=0,
         )
         if rollback_api_result is False:
             _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -907,14 +912,6 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background stale staged document publish rollback",
             )
             return _superseded_staged_document_result(payload)
-        api_result = rollback_api_result
-        _cleanup_failed_job_collection_metadata_after_api_ingest(
-            db,
-            payload,
-            api_result=api_result,
-            context="background staged document publish",
-            successful_documents=0,
-        )
         raise BackgroundJobHandlerError(
             f"Document ingestion succeeded but publishing uploaded file failed: {exc}",
             result=result_payload,
@@ -1207,15 +1204,36 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
     *,
     context: str,
 ) -> bool:
+    """Delete a new collection's metadata only while this run owns the target.
+
+    The cleanup reads whether the collection holds documents and then deletes
+    its metadata by name, and an admission landing between the two would publish
+    into it and lose the config it saved. A collection this run created is
+    therefore cleaned up inside the fence, whose answer decides it; one that was
+    there before skips the fence, where the cleanup is a no-op. A run a newer
+    upload has already superseded returns before waiting for it, and one that
+    cannot take it falls back to the ownership read alone, the same fallback the
+    terminal rollback takes.
+    """
     if not _is_staged_document_generation_latest(db, payload):
-        logger.info(
-            "Skipping collection metadata cleanup for superseded KB ingest generation: "
-            "%s/user_%s generation=%s",
-            payload.get("collection"),
-            payload.get("user_id"),
-            payload.get("generation_id"),
-        )
+        _log_superseded_collection_cleanup(payload)
         return False
+
+    if not _collection_existed_before(payload):
+        with _staged_document_generation_lock(db, payload) as current:
+            if current:
+                _cleanup_failed_job_collection_metadata(
+                    db,
+                    payload,
+                    context=context,
+                )
+                return True
+        # Either the fence could not be taken, or it answered that a newer
+        # upload took the target over while this run waited for it. The
+        # ownership read alone decides, as in the terminal rollback.
+        if not _is_staged_document_generation_latest(db, payload):
+            _log_superseded_collection_cleanup(payload)
+            return False
 
     _cleanup_failed_job_collection_metadata(
         db,
@@ -1223,6 +1241,16 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
         context=context,
     )
     return True
+
+
+def _log_superseded_collection_cleanup(payload: dict[str, Any]) -> None:
+    logger.info(
+        "Skipping collection metadata cleanup for superseded KB ingest generation: "
+        "%s/user_%s generation=%s",
+        payload.get("collection"),
+        payload.get("user_id"),
+        payload.get("generation_id"),
+    )
 
 
 def _is_superseded_ingestion_result(result: IngestionResult) -> bool:
@@ -1348,11 +1376,39 @@ def _rollback_failed_staged_document_ingestion_if_current(
     result: IngestionResult,
     *,
     api_result: KBApiOperationResult[Any],
+    cleanup_context: str,
     document_deleted: bool = False,
+    successful_documents: int | None = None,
 ) -> KBApiOperationResult[Any] | Literal[False]:
     from ..api.kb import _ingested_document_identity
 
     created, doc_id = _ingested_document_identity(result)
+
+    def roll_back(delete_found_document: bool) -> KBApiOperationResult[Any]:
+        """Roll back and clean the new collection's metadata up, in one fence.
+
+        The cleanup reads whether the collection holds documents and then
+        deletes its metadata by name. Left to the caller it would run after this
+        fence was released, and an admission landing there could publish into
+        the collection and have this run delete the config it saved.
+        """
+        rollback_api_result = _rollback_failed_staged_document_ingestion(
+            db,
+            payload,
+            result,
+            api_result=api_result,
+            delete_found_document=delete_found_document,
+            document_deleted=document_deleted,
+        )
+        _cleanup_failed_job_collection_metadata_after_api_ingest(
+            db,
+            payload,
+            api_result=rollback_api_result,
+            context=cleanup_context,
+            successful_documents=successful_documents,
+        )
+        return rollback_api_result
+
     # The fence guards what an upload of the same path admitted here could come
     # to own. The document id is derived from ``file_id``, so the uploads that
     # share this row share this id: the verdict that the row this run found is
@@ -1361,26 +1417,23 @@ def _rollback_failed_staged_document_ingestion_if_current(
     # admission landing between either step would hand the newer upload's
     # document row, and its status, to the deletion. It also guards the
     # collection: collection compensation reads whether this run's new
-    # collection is empty and then deletes every document it finds, and an
-    # admission landing between the two leaves its published document in a
-    # collection that delete takes away. A result with no document registered
-    # has no such row, and one whose row the withdrawal already deleted has it
-    # no longer: those need the fence only for the collection, so a run whose
-    # collection was there before this one takes none.
+    # collection is empty and then deletes every document it finds, and the
+    # metadata cleanup that follows does the same before deleting the
+    # collection's config by name; an admission landing between either pair
+    # leaves its published document, or its config, in a collection this run
+    # removes. A result with no document registered has no such row, and one
+    # whose row the withdrawal already deleted has it no longer: those need the
+    # fence only for the collection, so a run whose collection was there before
+    # this one takes none.
     if (doc_id and not document_deleted) or not _collection_existed_before(payload):
         with _staged_document_generation_lock(db, payload) as current:
             if current:
-                return _rollback_failed_staged_document_ingestion(
-                    db,
-                    payload,
-                    result,
-                    api_result=api_result,
+                return roll_back(
                     delete_found_document=bool(
                         doc_id
                         and not created
                         and _staged_document_found_is_a_placeholder(db, payload, doc_id)
-                    ),
-                    document_deleted=document_deleted,
+                    )
                 )
     if _is_staged_document_generation_latest(db, payload):
         # No fence was taken: there is no row under the shared id to guard and
@@ -1391,13 +1444,7 @@ def _rollback_failed_staged_document_ingestion_if_current(
         # rollback below under the shared id, so an admission that lands between
         # the check and that deletion is handed the removal; that is the
         # fallback the fence replaced, not a fenced one.
-        return _rollback_failed_staged_document_ingestion(
-            db,
-            payload,
-            result,
-            api_result=api_result,
-            document_deleted=document_deleted,
-        )
+        return roll_back(delete_found_document=False)
     _cleanup_staged_document_input(payload)
     return False
 
@@ -1410,6 +1457,7 @@ def _rollback_raised_staged_document_ingestion(
     from ..api.kb import _raised_ingestion_rollback_result
 
     file_id = payload.get("file_id")
+    context = "background staged document ingest exception"
 
     def roll_back() -> None:
         # Rebuilt under the fence: the listing says whether this run registered
@@ -1427,12 +1475,30 @@ def _rollback_raised_staged_document_ingestion(
                 message=str(exc),
             )
         ).model_copy(update={"file_id": str(file_id)})
-        _rollback_failed_staged_document_ingestion(
+        rollback_api_result = _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=KBApiOperationResult(result=result)
+        )
+        # The rollback and the metadata cleanup of a collection this run created
+        # are one step with admission: the cleanup reads whether the collection
+        # holds documents and then deletes the config by name, and an admission
+        # landing between the two would lose the config it publishes.
+        _cleanup_failed_job_collection_metadata_after_api_ingest(
+            db,
+            payload,
+            api_result=rollback_api_result,
+            context=context,
         )
 
     try:
         if not file_id:
+            # No file id to rebuild the document identity from, so there is
+            # nothing to roll back; the collection this run created still loses
+            # its metadata under the fence every such cleanup now takes.
+            _cleanup_failed_staged_job_collection_metadata_if_current(
+                db,
+                payload,
+                context=context,
+            )
             return
         with _staged_document_generation_lock(db, payload) as current:
             if current:

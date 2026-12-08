@@ -200,7 +200,7 @@ def hold_kb_ingest_generation(
     collection: str,
     target_path: str,
     generation_id: str | None,
-    file_id: str,
+    file_id: str | None,
 ) -> Iterator[bool]:
     """Answer whether this generation owns the target, holding admission off.
 
@@ -226,6 +226,11 @@ def hold_kb_ingest_generation(
     refused as busy past the lock's 15 s timeout; on SQLite the lock is the
     file's, so an upload given a new ``file_id`` does not queue behind it.
 
+    ``file_id`` is only the file lock's key: the row lock names the target by
+    who owns it and where it is, so a payload that names no file id keeps its
+    fence where the database has row locks, and answers False only on SQLite,
+    where there is no lock to take.
+
     Without a barrier the block yields False rather than the unread answer: a
     caller that could not fence admissions off must not act on an answer it
     would need the fence for.
@@ -243,7 +248,7 @@ def hold_kb_ingest_generation(
             db.rollback()
         return
 
-    if not release_db_connection_if_clean(db):
+    if not file_id or not release_db_connection_if_clean(db):
         yield False
         return
 

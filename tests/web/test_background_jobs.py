@@ -2864,6 +2864,85 @@ def _the_admission_lock_is_held(file_id: str) -> bool:
     return False
 
 
+def _the_target_row_lock_is_held(sessions, payload) -> bool:
+    """Ask, without waiting, whether another transaction holds the target's row.
+
+    ``SELECT ... FOR UPDATE NOWAIT`` asks the same lock the fence takes; the
+    server refuses it at once while a live transaction holds the row, which is
+    what the fence's own read does with a plain ``FOR UPDATE``.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    from xagent.web.models.kb_ingest_target import KBIngestTarget
+
+    with sessions() as probe:
+        try:
+            (
+                probe.query(KBIngestTarget)
+                .filter(
+                    KBIngestTarget.user_id == int(payload["user_id"]),
+                    KBIngestTarget.collection == str(payload["collection"]),
+                    KBIngestTarget.target_path == str(payload["target_path"]),
+                )
+                .with_for_update(nowait=True)
+                .first()
+            )
+        except OperationalError as exc:
+            # 55P03: lock_not_available, the row is held right now.
+            assert getattr(exc.orig, "pgcode", None) == "55P03", exc
+            return True
+        finally:
+            probe.rollback()
+        return False
+
+
+@pytest.fixture(
+    params=["sqlite", pytest.param("postgresql", marks=pytest.mark.postgresql)]
+)
+def staged_ingest_sessions(request, tmp_path):
+    """A session factory for a staged ingest job, on either kind of database.
+
+    SQLite has no row locks, so the fence there is the admission lock of the
+    path's file and no connection can see it; PostgreSQL takes the target row's
+    lock for the whole block, which is what the same flow has to be run against
+    to see the lock at all. Skips the PostgreSQL parameter without a server.
+    """
+    from contextlib import ExitStack
+
+    from sqlalchemy.orm import sessionmaker
+
+    from tests.shared.postgres_disposable import disposable_database_factory
+    from xagent.web.models import database
+    from xagent.web.models.database import Base, get_engine, get_session_local
+    from xagent.web.services.kb_reference_protection import (
+        install_file_reference_validator,
+    )
+
+    previous = database._SessionLocal, database._engine
+    stack = ExitStack()
+    engine = None
+    try:
+        if request.param == "sqlite":
+            sessions = _init_test_db(tmp_path / "staged-ingest.db")
+            engine = get_engine()
+        else:
+            make = stack.enter_context(disposable_database_factory("kb_staged_ingest"))
+            engine = make(request.param)
+            database._engine = engine
+            database._SessionLocal = sessionmaker(bind=engine, autoflush=False)
+            # configure_db installs it for the SQLite branch; the session it
+            # validates through is the one installed just above.
+            install_file_reference_validator()
+            Base.metadata.create_all(engine)
+            sessions = get_session_local()
+        yield sessions
+    finally:
+        if engine is not None:
+            engine.dispose()
+        database._SessionLocal, database._engine = previous
+        stack.close()
+
+
 def _staged_document_job(
     db,
     tmp_path,
@@ -5328,14 +5407,19 @@ def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
 
 
 def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, staged_ingest_sessions
 ):
     """A generation-stamped payload without a file id still reports its error.
 
-    The admission lock is the path's file, so such a payload cannot take it: the
-    rollback falls back to the ownership read, and the user sees the pipeline's
-    error, not a ``KeyError`` that would leave the staged file behind.
+    On SQLite the admission lock is the path's file, so such a payload cannot
+    take it and the rollback falls back to the ownership read. A database with
+    row locks needs no file id for the fence -- the row is the target's own -- so
+    there the rollback cleans up under the lock, with the ownership verdict read
+    inside it. Either way the user sees the pipeline's error, not a ``KeyError``
+    that would leave the staged file behind.
     """
+    from xagent.web.api import kb as kb_api
+
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
 
@@ -5344,9 +5428,25 @@ def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
 
     monkeypatch.setattr(document_ingestion, "register_document", refuse_to_register)
     collection = "no_file_id_kb"
-    SessionLocal = _init_test_db(tmp_path / "kb-no-file-id.db")
-    db = SessionLocal()
-    try:
+    SessionLocal = staged_ingest_sessions
+    with SessionLocal() as db:
+        row_locks = db.get_bind().dialect.name != "sqlite"
+        fenced: list[bool] = []
+        real_delete_collection = kb_api.delete_collection
+
+        def look_at_the_fence(*args, **kwargs):
+            # The fence a payload without a file id can still take: the target
+            # row's lock, asked of another connection without waiting. SQLite
+            # has only the file lock this payload cannot name.
+            fenced.append(
+                _the_target_row_lock_is_held(SessionLocal, payload)
+                if row_locks
+                else _the_admission_lock_is_held(file_id)
+            )
+            return real_delete_collection(*args, **kwargs)
+
+        monkeypatch.setattr(kb_api, "delete_collection", look_at_the_fence)
+
         user, job, staged_file, _ = _staged_document_job(
             db,
             tmp_path,
@@ -5358,18 +5458,20 @@ def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
             admit=True,
         )
         payload = dict(job.payload or {})
-        payload.pop("file_id")
+        file_id = str(payload.pop("file_id"))
         setattr(job, "payload", payload)
         db.commit()
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
+        # The original error, and with it the ownership verdict the rollback
+        # needed: a fence that answered False reports the run as superseded.
         assert "vector store is unreachable" in str(raised.value)
+        assert "Failed to fully roll back" not in str(raised.value)
         assert not staged_file.exists()
         assert _listed_document_ids(collection, int(user.id)) == []
         assert _collection_metadata(collection) is None
-    finally:
-        db.close()
+        assert fenced == [row_locks]
 
 
 @pytest.mark.parametrize("cannot_withdraw", ["no-barrier", "deletion-fails"])

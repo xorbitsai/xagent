@@ -327,23 +327,21 @@ def _staged_document_generation_lock(
     is the one ``guard_ingest_admission`` takes around a whole admission, so
     the block sits between two admissions rather than inside one.
 
-    A payload that names a generation but no file id answers False: the
-    callers' fallback re-reads the ownership instead.
+    A payload that names a generation but no file id keeps the fence where the
+    database has row locks, which name the target without one; on SQLite it
+    answers False, and the callers' fallback re-reads the ownership instead.
     """
     if not _has_generation_gate(payload):
         yield True
         return
     file_id = payload.get("file_id")
-    if not file_id:
-        yield False
-        return
     with hold_kb_ingest_generation(
         db,
         user_id=int(payload["user_id"]),
         collection=str(payload["collection"]),
         target_path=str(payload["target_path"]),
         generation_id=str(payload["generation_id"]),
-        file_id=str(file_id),
+        file_id=str(file_id) if file_id else None,
     ) as current:
         yield current
 

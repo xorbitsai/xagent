@@ -2792,6 +2792,40 @@ class TestSingleDocumentRemoval:
         assert entry.parent.is_dir()
         assert temp_file.is_file()
 
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root lists a directory whatever its mode",
+    )
+    def test_a_directory_that_cannot_be_listed_raises(self, tmp_path, cache_root):
+        """The directory is listed here, so a listing that fails is reported.
+
+        ``Path.glob`` answers a directory it cannot enumerate as an empty one,
+        and the entry that is there would outlive the removal without a word.
+        A directory that cannot be read back is not an empty one, so the
+        failure reaches the caller that reports it.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"unlistable bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        entry = expected_entry(workspace, b"unlistable bytes", READ_FILE_CACHE_VARIANT)
+        cache_dir = entry.parent
+        assert entry.is_file()
+
+        cache_dir.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError):
+                remove_cached_document(
+                    7, ("team-9",), hashlib.sha256(b"unlistable bytes").hexdigest()
+                )
+        finally:
+            cache_dir.chmod(0o700)
+
+        assert entry.is_file()
+
 
 class TestPeriodicSweep:
     """The sweep that bounds how long text no read returns to stays on disk."""

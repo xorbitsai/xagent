@@ -52,7 +52,9 @@ sibling task in the same scope may publish entries while the directory is
 being removed, so a directory can reappear afterwards holding what the tasks
 still reading there parse, and a file that appears in the middle of the
 removal can make it fail -- its caller reports the cleanup as failed and
-retries, which every deletion path here allows.
+retries, which every deletion path that removes a whole directory allows. A
+single upload's deletion is not one of those: it reports no failed removal and
+has nothing to re-run, so what it leaves behind is left to the sweep.
 
 A read still in flight when its task is deleted does not put a deleted
 file's text back: a write stores nothing once the path it was given is gone
@@ -298,9 +300,8 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     that is not empty, and a name it had listed going away -- a writer
     renaming its temporary file onto the final name, a write's own prune
     removing a sibling, a single upload's deletion removing an entry -- makes
-    it fail on that name. Both reach the caller,
-    which reports the cleanup as failed and retries it, and the retry removes
-    whatever grew back.
+    it fail on that name. Both reach the caller, which reports the cleanup as
+    failed and retries it, and the retry removes whatever grew back.
 
     Args:
         owner_user_id: The workspace owner whose entries to delete.
@@ -334,11 +335,11 @@ def remove_cached_document(
     This is the single-file half of :func:`remove_cached_documents`. An entry
     is named by the sha256 of the bytes it was parsed from, so a document's
     entries are the names in the scope directory that start with that digest,
-    whatever the format and variant each of them is for. Because the name is
+    whatever the suffix and variant each of them is for. Because the name is
     addressed by content rather than by file, a second file in the same owner
-    and scope holding the same bytes in the same format has its entry removed
-    along with this one, and its next read parses the document again -- the
-    same outcome as that read's entry being missing.
+    and scope holding the same bytes has its entry removed along with this
+    one, whatever that file's own suffix and variant, and its next read parses
+    the document again -- the same outcome as that read's entry being missing.
 
     The directory itself stays, even when this leaves it empty: the sweep
     removes an empty one, and another task of the scope may be writing to it
@@ -346,6 +347,12 @@ def remove_cached_document(
     this call's to remove either; the sweep removes those by their own age.
     Nothing here takes a key's lock, so a read running now can publish its
     entry while or after this runs, and what it publishes is what it parses.
+
+    The names are listed here rather than matched with ``Path.glob``, which
+    answers a directory it cannot enumerate as an empty one and hides the
+    failure from the caller: an entry that is there would then outlive the
+    removal without a warning. A directory that is not there holds no entry
+    and is a success.
 
     Args:
         owner_user_id: The owner whose scope directory to remove entries from.
@@ -355,13 +362,23 @@ def remove_cached_document(
             of every entry name that belongs to it.
 
     Raises:
-        OSError: from removing a matching entry -- a read-only directory, an
-            entry that cannot be unlinked. A scope directory that is not there
-            holds no entry to remove and does not raise.
+        OSError: from listing the scope directory or removing a matching entry
+            -- a directory that cannot be enumerated, a read-only directory,
+            an entry that cannot be unlinked. A scope directory that is not
+            there does not raise.
     """
     cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
-    for entry in cache_dir.glob(f"{sha256}-*.json"):
-        entry.unlink(missing_ok=True)
+    try:
+        names = [entry.name for entry in cache_dir.iterdir()]
+    except FileNotFoundError:
+        # Nothing was ever written under this owner and scope, or a sweep or
+        # another deletion removed the directory first: the outcome asked for
+        # is the one on disk.
+        return
+    prefix = f"{sha256}-"
+    for name in names:
+        if name.startswith(prefix) and name.endswith(".json"):
+            (cache_dir / name).unlink(missing_ok=True)
 
 
 def prune_expired_documents() -> None:

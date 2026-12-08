@@ -43,7 +43,10 @@ from ...core.execution_scope import resolve_execution_scope
 from ...core.file_storage import get_user_file_storage, normalize_storage_key
 from ...core.tools.adapters.vibe.file_tool import read_file
 from ...core.tools.core import pptx_conversion
-from ...core.tools.core.document_cache import remove_cached_document
+from ...core.tools.core.document_cache import (
+    cache_dir_for_scope,
+    remove_cached_document,
+)
 from ...core.tools.core.file_analysis import collect_pptx_slide_blocks
 from ...core.utils.svg import rasterize_svg_bytes
 from ...core.workspace import scoped_user_root
@@ -2677,16 +2680,17 @@ def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
     """Name the upload a cache warning is about, without its path.
 
     A record's ``file_id`` is a UUID and points at nothing on disk, so it can
-    be written as it stands. A legacy route id *is* the deleted file's path,
-    so a request without a record names no identifier at all.
+    be written as it stands. A row from before UUIDs may carry the file's own
+    name as its id, and a legacy route id *is* the deleted file's path, so
+    neither is written: both name the upload the same way instead.
     """
-    if file_record is None:
+    if file_record is None or not is_valid_uuid(str(file_record.file_id)):
         return "a legacy upload"
     return f"file {file_record.file_id}"
 
 
 def _document_cache_sha256(
-    file_record: Optional[UploadedFile], file_path: Path
+    checksum: Optional[str], file_path: Path, subject: str
 ) -> Optional[str]:
     """Return the sha256 that names the deleted file's document cache entries.
 
@@ -2695,13 +2699,23 @@ def _document_cache_sha256(
     reached durable storage carries the verified checksum of those bytes, and
     that is used as it stands. A record from before checksums and a legacy path
     with no record at all fall back to hashing the local file here: a streamed
-    read of the whole file, done synchronously in the request that is deleting
-    it, and only those older files reach it.
+    read of the whole file, run in a worker thread so the request that is
+    deleting it keeps its event loop serving, and only those older files reach
+    it.
 
     Hashing is cache work, so a local file that cannot be read does not fail
     the delete -- this request could delete these files before it looked for
     their entries, and it still can. All the failure costs is the ability to
-    name the entries here: they are left to their lifetime and the sweep.
+    name the entries here: they are left to their lifetime and the sweep. A
+    file that is not there names nothing either, and is no failure: there is
+    nothing left to hash.
+
+    Args:
+        checksum: The record's stored checksum, or None for a legacy path with
+            no record.
+        file_path: The local file, hashed only when the checksum names no
+            digest.
+        subject: The upload as a warning names it.
 
     Returns:
         The digest, or None when the record has no usable checksum and the
@@ -2709,19 +2723,22 @@ def _document_cache_sha256(
         names the entries then, so they are left to their lifetime and the
         sweep.
     """
-    if file_record is not None:
-        checksum = _checksum_to_sha256_hex(str(file_record.checksum or ""))
-        if checksum is not None:
-            return checksum
-    if not file_path.is_file():
-        return None
+    if checksum is not None:
+        digest = _checksum_to_sha256_hex(checksum)
+        if digest is not None:
+            return digest
     try:
+        # ``is_file`` is inside the guard with the hash: a missing file is
+        # False, but a directory that cannot be traversed or a volume error
+        # raises, and either would fail the delete.
+        if not file_path.is_file():
+            return None
         return _sha256_file(file_path)
     except OSError:
         logger.warning(
             "Could not hash the local file of %s for the document cache; its "
             "entries are left to their lifetime and the sweep",
-            _document_cache_log_subject(file_record),
+            subject,
         )
         return None
 
@@ -2738,13 +2755,16 @@ def _remove_document_cache_entries(
     else's file, and it was that owner's reads that wrote the entries. Its reads
     ran under the owner's unscoped directory or, when the file belongs to a
     task, under that task's scope, so both are cleared -- with the same scope
-    capture the other deletion paths use. The two can name one directory, and
-    then the entries are removed once.
+    capture the other deletion paths use. Two candidate scopes can name one
+    directory: a host that scopes its tasks with the trailing per-task segment
+    gets that segment dropped, so the directory is visited once, not once per
+    scope.
 
-    ``subject`` names the upload in the warnings: the record's file id, or a
-    phrase for a legacy path, whose route id is the file's path. ``task_id`` is
-    read off the row before it is deleted and passed in, so nothing here reads
-    an object that is already gone.
+    ``subject`` names the upload in the warnings: the record's file id when it
+    is a UUID, or the same phrase for a legacy path and for a row from before
+    UUIDs, whose id can be the file's name. ``task_id`` is read off the row
+    before it is deleted and passed in, so nothing here reads an object that is
+    already gone.
 
     A scope that will not resolve does not reach the caller: the file and its
     row are already deleted, so a retry finds nothing and answers 404, and
@@ -2783,7 +2803,12 @@ def _remove_document_cache_entries(
             # target read back from a removal obligation carries None, and
             # this is not one of those.
             scopes.append(cast(tuple[str, ...], target.scope_segments))
-    for scope_segments in dict.fromkeys(scopes):
+    cleared: set[Path] = set()
+    for scope_segments in scopes:
+        scope_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+        if scope_dir in cleared:
+            continue
+        cleared.add(scope_dir)
         try:
             remove_cached_document(owner_user_id, scope_segments, sha256)
         except Exception as exc:
@@ -2816,13 +2841,28 @@ async def delete_file(
     legacy_cache_source = file_path.resolve() if file_record is None else None
     # The document cache entries are addressed by content and live under the
     # file owner's scopes, so the digest, the task whose scope holds them and
-    # the name a warning uses are all taken before anything is deleted.
-    document_cache_sha256 = _document_cache_sha256(file_record, file_path)
+    # the name a warning uses are all taken before anything is deleted. The
+    # cache owner is the row's when there is one: a row can outlive a move of
+    # its file under another user's directory, and it is the row's owner whose
+    # reads the entries belong to. Every path check above stays with the
+    # directory's owner.
+    document_cache_owner_user_id = (
+        _file_user_id_value(file_record) if file_record is not None else owner_user_id
+    )
+    document_cache_checksum = (
+        str(file_record.checksum or "") if file_record is not None else None
+    )
     document_cache_subject = _document_cache_log_subject(file_record)
     document_cache_task_id = (
         int(file_record.task_id)
         if file_record is not None and file_record.task_id is not None
         else None
+    )
+    document_cache_sha256 = await asyncio.to_thread(
+        _document_cache_sha256,
+        document_cache_checksum,
+        file_path,
+        document_cache_subject,
     )
 
     if file_record:
@@ -2875,14 +2915,14 @@ async def delete_file(
     # Runs after the source file is gone, so a read that asks for this upload
     # path and has not reached the write's check yet cannot publish its entry
     # back (``document_cache._write_entry`` stores nothing once the path it was
-    # given is gone). A path the deletion leaves in place -- a workspace copy,
-    # an upload a knowledge base still holds -- still exists and stores what it
-    # parses, and the instant between that check and the write stays outside
-    # this.
+    # given is gone). A path the deletion leaves in place -- a workspace copy
+    # -- still exists and stores what it parses, and the instant between that
+    # check and the write stays outside this.
     if document_cache_sha256 is not None:
-        _remove_document_cache_entries(
+        await asyncio.to_thread(
+            _remove_document_cache_entries,
             document_cache_subject,
-            owner_user_id,
+            document_cache_owner_user_id,
             document_cache_task_id,
             document_cache_sha256,
         )

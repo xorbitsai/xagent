@@ -1930,11 +1930,8 @@ def document_cache_root(tmp_path, monkeypatch):
 
 @pytest.fixture
 def scope_resolver():
-    """Install one execution-scope resolver for this test and clear it after."""
-    try:
-        yield register_scope_resolver
-    finally:
-        register_scope_resolver(None)
+    """The resolver installer, reset by the autouse fixture after each test."""
+    yield register_scope_resolver
 
 
 def _upload_pdf(
@@ -2083,12 +2080,16 @@ class TestDeleteFileClearsDocumentCache:
         A file read for its task was cached under that task's scope, and one
         read outside any scope under the owner's unscoped directory. The
         deleted file's text is in both; another document's entry stays in both.
+        The local copy is gone before the delete, as it is in a deployment
+        whose uploads live only in durable storage, so the checksum is the only
+        thing that can name these entries.
         """
         admin_user, test_app = test_db
         content = b"%PDF-1.4 durable document"
         file_id = _upload_pdf(client, auth_headers, "durable.pdf", content)
         task_id = _task_for(test_app, admin_user.id)
         _set_file_row(test_app, file_id, task_id=task_id)
+        Path(str(_file_row(test_app, file_id).storage_path)).unlink()
         sha256 = hashlib.sha256(content).hexdigest()
         other_sha256 = hashlib.sha256(b"another document").hexdigest()
         removed = [
@@ -2269,6 +2270,46 @@ class TestDeleteFileClearsDocumentCache:
         assert asked == [()]
         assert not entry.exists()
 
+    def test_a_host_scope_that_names_one_directory_is_cleared_once(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        scope_resolver,
+        monkeypatch,
+    ):
+        """A per-task scope and the unscoped one can name the same directory.
+
+        A host that scopes its tasks with the trailing per-task segment gets
+        that segment dropped from the cache path, so the directory is visited
+        once rather than once per candidate scope.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 per-task scope"
+        file_id = _upload_pdf(client, auth_headers, "per-task-scope.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        real_remove = files_module.remove_cached_document
+        asked: list[tuple[str, ...]] = []
+
+        def spy(owner_user_id, scope_segments, sha256):
+            asked.append(tuple(scope_segments))
+            return real_remove(owner_user_id, scope_segments, sha256)
+
+        monkeypatch.setattr(files_module, "remove_cached_document", spy)
+        scope_resolver(
+            lambda _task_key: ExecutionScope(workspace_segments=("tasks", str(task_id)))
+        )
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert asked == [()]
+        assert not entry.exists()
+
     @pytest.mark.parametrize(
         "scope_error",
         [
@@ -2404,7 +2445,8 @@ class TestDeleteFileClearsDocumentCache:
         assert not entry.exists()
 
     @pytest.mark.skipif(
-        os.geteuid() == 0, reason="root reads a mode-000 file regardless"
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root reads a mode-000 file regardless",
     )
     def test_an_unreadable_local_file_still_lets_the_delete_through(
         self,
@@ -2456,6 +2498,64 @@ class TestDeleteFileClearsDocumentCache:
         assert "unreadable.pdf" not in caplog.text
         assert str(local_path) not in caplog.text
 
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root stats a file whatever its directory's mode",
+    )
+    def test_a_local_file_whose_directory_cannot_be_searched_still_goes(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        caplog,
+    ):
+        """Probing the file is cache work too.
+
+        The row carries no checksum and its directory denies the search bit,
+        so even ``stat`` of the local file raises. The file's row goes anyway,
+        and the warning says so without the file's name or path.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 directory without search permission"
+        file_id = _upload_pdf(client, auth_headers, "unsearchable.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert local_path.is_file()
+        directory = local_path.parent
+        directory.chmod(0o600)
+        caplog.clear()
+        try:
+            with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+                response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+        finally:
+            directory.chmod(0o700)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        # The digest could not be taken, so the entry stays for the sweep.
+        assert entry.is_file()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "Could not hash the local file" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        # The local unlink fails on the same directory, and that warning is the
+        # pre-existing one that names the path; this one names no file.
+        assert "unsearchable.pdf" not in warnings[0].getMessage()
+        assert str(local_path) not in warnings[0].getMessage()
+
     def test_a_legacy_cache_failure_warning_names_no_path(
         self,
         client,
@@ -2499,6 +2599,71 @@ class TestDeleteFileClearsDocumentCache:
         assert "a legacy upload" in warnings[0].getMessage()
         assert "legacy.pdf" not in caplog.text
         assert str(legacy_path) not in caplog.text
+
+    def test_a_row_from_before_uuids_names_no_id_in_the_warning(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+        caplog,
+    ):
+        """A row from before UUIDs may carry the file's own name as its id.
+
+        That id names a file on disk just as the path does, so it is not
+        written: the warning names the upload the way it names a legacy path
+        with no record, and that phrase names no file.
+        """
+        import xagent.web.api.legacy_file as legacy_file_module
+
+        monkeypatch.setattr(
+            legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir
+        )
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 historical row id"
+        path = temp_uploads_dir / f"user_{admin_user.id}" / "historical.pdf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        db = next(test_app.dependency_overrides[get_db]())
+        try:
+            db.add(
+                UploadedFile(
+                    file_id="historical.pdf",
+                    user_id=int(admin_user.id),
+                    filename="historical.pdf",
+                    storage_path=str(path),
+                    storage_status="legacy",
+                    file_size=len(content),
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+        _cache_entry(int(admin_user.id), (), hashlib.sha256(content).hexdigest())
+
+        def refuse(*args, **kwargs):
+            raise OSError("cache volume is read-only")
+
+        monkeypatch.setattr(files_module, "remove_cached_document", refuse)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete("/api/files/historical.pdf", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not path.exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "Could not remove the document cache entries" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "a legacy upload" in warnings[0].getMessage()
+        assert "historical.pdf" not in caplog.text
 
     def test_one_failing_directory_does_not_skip_the_next(
         self,
@@ -2555,6 +2720,52 @@ class TestDeleteFileClearsDocumentCache:
         assert len(warnings) == 1
         assert file_id in warnings[0].getMessage()
 
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root lists a directory whatever its mode",
+    )
+    def test_a_cache_directory_that_cannot_be_listed_is_reported(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        caplog,
+    ):
+        """A directory that cannot be listed is not an empty one.
+
+        The entry is still there and the removal cannot see it. That reaches
+        the warning like any other failed removal, and the delete is answered
+        200 with the entry left to the sweep.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 unlistable cache directory"
+        file_id = _upload_pdf(client, auth_headers, "unlistable.pdf", content)
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert entry.is_file()
+        cache_dir = entry.parent
+        cache_dir.chmod(0o300)
+        caplog.clear()
+        try:
+            with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+                response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+        finally:
+            cache_dir.chmod(0o700)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        assert entry.is_file()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "Could not remove the document cache entries" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "PermissionError" in warnings[0].getMessage()
+
     @pytest.mark.parametrize("shape", ["sha256-prefix", "base64"])
     def test_a_checksum_in_another_shape_names_the_same_entries(
         self,
@@ -2568,7 +2779,8 @@ class TestDeleteFileClearsDocumentCache:
         """A stored checksum can carry a prefix or arrive base64-encoded.
 
         Both are the same digest once normalized, and the entry is named by the
-        lowercase hex, so neither shape may leave it behind.
+        lowercase hex, so neither shape may leave it behind. The local copy is
+        gone before the delete, so only the checksum can name the entry.
         """
         admin_user, test_app = test_db
         content = b"%PDF-1.4 checksum shapes"
@@ -2579,6 +2791,7 @@ class TestDeleteFileClearsDocumentCache:
         else:
             checksum = base64.b64encode(bytes.fromhex(digest)).decode("ascii")
         _set_file_row(test_app, file_id, checksum=checksum)
+        Path(str(_file_row(test_app, file_id).storage_path)).unlink()
         entry = _cache_entry(admin_user.id, (), digest)
         assert entry.is_file()
 
@@ -2642,6 +2855,51 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert not theirs.exists()
         assert mine.is_file()
+
+    def test_a_row_whose_file_sits_under_another_user_clears_its_own_entries(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """The row's owner wrote the entries, not the directory's owner.
+
+        A row can outlive a move of its file under another user's directory,
+        which is how some historical layouts look. An admin deleting that file
+        by its old path clears the entries of the user the row belongs to, and
+        not the same digest under the directory's owner.
+        """
+        import xagent.web.api.legacy_file as legacy_file_module
+
+        monkeypatch.setattr(
+            legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir
+        )
+        admin_user, test_app = test_db
+        dir_owner = _add_user(test_app, "cache-directory-owner")
+        row_owner = _add_user(test_app, "cache-row-owner")
+        content = b"%PDF-1.4 row of one owner, directory of another"
+        file_id = _uploaded_file_for(
+            test_app, int(row_owner.id), temp_uploads_dir, "row-owner.pdf", content
+        )
+        moved = temp_uploads_dir / f"user_{dir_owner.id}" / "row-owner.pdf"
+        moved.parent.mkdir(parents=True, exist_ok=True)
+        Path(str(_file_row(test_app, file_id).storage_path)).rename(moved)
+        _set_file_row(test_app, file_id, storage_path=str(moved))
+        sha256 = hashlib.sha256(content).hexdigest()
+        rows = _cache_entry(int(row_owner.id), (), sha256)
+        directories = _cache_entry(int(dir_owner.id), (), sha256)
+        assert rows.is_file()
+        assert directories.is_file()
+
+        response = client.delete("/api/files/row-owner.pdf", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not moved.exists()
+        assert not rows.exists()
+        assert directories.is_file()
 
 
 class TestFileUploadIntegration:

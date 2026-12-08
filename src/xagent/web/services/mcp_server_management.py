@@ -224,10 +224,16 @@ def resolve_holder_connector(
     answer 404 for both. The link is ``None`` for a connector seen only
     through the holder's team.
 
-    When the application installed a direct-id access hook, that hook alone
-    decides whether the team shares the connector, as it does for the web
-    detail route. Without one the team half of the list hook decides, which
-    is the same set the list route returns.
+    For a connector the holder does not link: when the application installed
+    a direct-id access hook, that hook alone decides whether the holder can
+    see it through the team, as it does for the web detail route. Without one
+    the team half of the list hook decides, which is the same set the list
+    route returns. Neither hook is asked about a connector the holder links.
+
+    The access hook decides only whether a connector can be seen by id.
+    ``shared_with_team`` for a linked connector comes from the list hook
+    alone, so where only an access hook is installed every linked connector
+    reads false.
     """
     # Imported here for the reason given in ``_load_holder``.
     from ..api.v1.errors import V1ApiError, V1ErrorCode
@@ -715,6 +721,13 @@ def _project_mcp_server(
     )
 
 
+def _team_shared_mcp_ids(db: Any, user_id: int) -> frozenset[int]:
+    """The MCP half of the team list hook's answer. A failing hook propagates."""
+    return frozenset(
+        int(server_id) for server_id in visible_team_connector_ids(db, user_id)["mcp"]
+    )
+
+
 def _project_rows(
     db: Any,
     user: User,
@@ -724,10 +737,11 @@ def _project_rows(
 ) -> list[V1McpServer]:
     """Project rows into the SDK view.
 
-    ``team_shared_mcp_ids`` is the MCP half of the team list hook's answer. A
-    caller that already holds it passes it in; otherwise the hook is called
-    once, and only when a row carries the holder's link (a team-only row is
-    shared by definition). A failing hook propagates.
+    ``team_shared_mcp_ids`` is the MCP half of the team list hook's answer. The
+    list passes the answer it listed with, and an update or a switch passes the
+    answer it asked for before writing. Otherwise the hook is called once, and
+    only when a row carries the holder's link (a team-only row is shared by
+    definition). A failing hook propagates.
     """
     # Only built-in OAuth connectors read the holder's account summaries.
     oauth_accounts = (
@@ -760,10 +774,7 @@ def _project_rows(
     if team_shared_mcp_ids is not None:
         shared_ids = team_shared_mcp_ids
     elif any(link is not None for _server, link in rows):
-        shared_ids = frozenset(
-            int(server_id)
-            for server_id in visible_team_connector_ids(db, int(user.id))["mcp"]
-        )
+        shared_ids = _team_shared_mcp_ids(db, int(user.id))
     else:
         shared_ids = frozenset()
     return [
@@ -828,7 +839,9 @@ class McpServerManagementRuntime:
         """Create a connector the holder owns and return it as the holder sees it.
 
         The web function commits before the projection runs, so a projection
-        failure answers 500 with the connector already created.
+        failure answers 500 with the connector already created. The team list
+        hook is asked only by the projection: the connector has no id to ask
+        about before the web function creates it.
         """
 
         def run() -> V1McpServer:
@@ -893,7 +906,9 @@ class McpServerManagementRuntime:
         """Switch the holder's own link on or off and return the connector.
 
         Only ``is_active`` is sent to the web function, so the shared
-        definition is neither locked nor written.
+        definition is neither locked nor written. Whether the team shares the
+        connector is asked before the web function runs, so a failing team
+        hook answers 500 with the switch unchanged.
         """
         # Imported here for the reason given in ``_load_holder``.
         from ..api.v1.errors import V1ApiError, V1ErrorCode
@@ -902,6 +917,10 @@ class McpServerManagementRuntime:
             with get_session_local()() as db:
                 user = _load_holder(db, user_id)
                 _resolve_changeable(db, user_id, server_id)
+                # Asked before the web function, so a failing team hook answers
+                # 500 with nothing written. The answer is read by connector id,
+                # which the switch does not change.
+                team_shared_mcp_ids = _team_shared_mcp_ids(db, user_id)
                 update_mcp_server(
                     server_id,
                     MCPServerUpdate(is_active=enabled),
@@ -914,12 +933,14 @@ class McpServerManagementRuntime:
                     # holder's link is gone only if it was deleted in between,
                     # even when the team still shares the connector.
                     raise V1ApiError(V1ErrorCode.CONNECTOR_NOT_FOUND, 404)
-                # Logged before the projection, which can still fail after the
-                # write has committed.
+                # Logged before the projection, whose own reads can still fail
+                # after the write has committed.
                 _log_write(
                     "enable" if enabled else "disable", key_prefix, user_id, server_id
                 )
-                projected = _project_rows(db, user, [row])[0]
+                projected = _project_rows(
+                    db, user, [row], team_shared_mcp_ids=team_shared_mcp_ids
+                )[0]
             return projected
 
         return await run_db_io_cancellation_safe(run)
@@ -940,9 +961,14 @@ class McpServerManagementRuntime:
         change, so a connector the holder may not change answers before a bad
         body does. A holder who may not edit the shared configuration answers
         403 for any non-empty body, before the web function runs and without a
-        write line. A body with no field changes nothing. The web function
-        commits before the projection runs, so a projection failure answers 500
-        with the change stored.
+        write line. A body with no field changes nothing. Whether the team
+        shares the connector is asked once, after every refusal that needs no
+        lock and before the definition row lock and the web function, so a
+        failing team hook answers 500 with nothing stored, for an empty body
+        too. A refusal made under the lock or by the web function comes after
+        that call. The web function commits before the projection runs, so a
+        failure of the projection's own reads answers 500 with the change
+        stored.
         """
         # Imported here for the reason given in ``_load_holder``.
         from ..api.v1.errors import V1ApiError, V1ErrorCode
@@ -978,6 +1004,12 @@ class McpServerManagementRuntime:
                         details={"reason": "not_permitted"},
                     )
                 validate(request)
+                # Asked here, after every refusal that needs no lock and before
+                # the definition row lock and the web function, so a failing
+                # team hook answers 500 with nothing stored and no hook runs
+                # under the lock. The answer is read by connector id, which the
+                # update does not change.
+                team_shared_mcp_ids = _team_shared_mcp_ids(db, user_id)
                 shown: tuple[MCPServer, UserMCPServer | None] = (server, link)
                 if sent:
                     if sent & {"url", "auth"}:
@@ -997,10 +1029,12 @@ class McpServerManagementRuntime:
                         # even when the team still shares the connector.
                         raise V1ApiError(V1ErrorCode.CONNECTOR_NOT_FOUND, 404)
                     shown = resolved
-                    # Logged before the projection, which can still fail after
-                    # the write has committed.
+                    # Logged before the projection, whose own reads can still
+                    # fail after the write has committed.
                     _log_write("update", key_prefix, user_id, server_id)
-                projected = _project_rows(db, user, [shown])[0]
+                projected = _project_rows(
+                    db, user, [shown], team_shared_mcp_ids=team_shared_mcp_ids
+                )[0]
             return projected
 
         return await run_db_io_cancellation_safe(run)

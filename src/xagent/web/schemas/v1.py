@@ -1021,9 +1021,8 @@ class V1McpServer(BaseModel):
     shared_with_team: bool = Field(
         ...,
         description=(
-            "Whether the key holder's team shares this connector, as the team "
-            "list hook answers. True whenever access is 'team'. Always false on "
-            "a deployment without teams, where connectors cannot be shared."
+            "Whether the key holder's team shares this connector. True whenever "
+            "access is 'team'. Always false on a deployment without teams."
         ),
     )
     kind: str = Field(

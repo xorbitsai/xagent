@@ -625,22 +625,33 @@ def test_patch_takes_the_definition_lock_only_for_url_or_auth(world, monkeypatch
 # ===== the web code is not asked to judge team sharing =====
 
 
-def test_patch_consults_team_sharing_only_after_the_write(world):
-    seen: list[str] = []
+def test_patch_consults_team_sharing_before_the_write(world, monkeypatch):
+    events: list[str] = []
+    real_lock = Query.with_for_update
+
+    def lock(self, *args, **kwargs):
+        if self.column_descriptions[0]["entity"] is MCPServer:
+            events.append("lock")
+        return real_lock(self, *args, **kwargs)
 
     def hook(db, _user_id):
-        seen.append(db.query(MCPServer.url).filter_by(id=world.server_id).scalar())
+        url = db.query(MCPServer.url).filter_by(id=world.server_id).scalar()
+        events.append(f"hook:{url}")
         return {"mcp": set(), "custom_api": set()}
 
+    monkeypatch.setattr(Query, "with_for_update", lock)
     connector_team_scope.set_connector_team_hooks(visibility=hook)
 
     resp = _patch(world.bob, world.server_id, {"url": MOVED_URL})
 
-    # The single call is the response asking whether the team shares the
-    # connector, made after the update stored the new URL; the update itself
-    # asks nothing.
+    # The single call is made with the old URL still stored and before the
+    # definition row lock is taken; the response reuses its answer, and the
+    # update itself asks nothing.
     assert resp.status_code == 200, resp.text
-    assert seen == [MOVED_URL]
+    assert resp.json()["shared_with_team"] is False
+    assert [e for e in events if e != "lock"] == [f"hook:{CONNECTOR_URL}"]
+    assert events[0] == f"hook:{CONNECTOR_URL}"
+    assert "lock" in events
     stored = _stored(world.server_id)
     assert stored.url == MOVED_URL
     assert stored.auth["type"] == "mcp_oauth"

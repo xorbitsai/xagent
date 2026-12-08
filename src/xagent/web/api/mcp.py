@@ -63,11 +63,11 @@ from ...core.tools.adapters.vibe.connector_runtime import (
     ConnectorRuntimeError,
     validate_runtime_config_declaration,
 )
+from ...core.tools.adapters.vibe.mcp_tool_allowlist import is_valid_read_only_tools
 from ...core.tools.adapters.vibe.signed_upload import (
     SIGNED_UPLOAD_TRANSPORTS,
     signed_upload_settings_error,
 )
-from ...core.tools.adapters.vibe.mcp_tool_allowlist import is_valid_read_only_tools
 from ...core.tools.core.mcp.data_config import MCPServerConfig
 from ...core.tools.core.mcp.manager.db import DatabaseMCPServerManager
 from ...core.tools.core.mcp.model import MASKED_SECRET_VALUE, SENSITIVE_AUTH_FIELDS

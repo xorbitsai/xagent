@@ -4631,6 +4631,160 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
         db.close()
 
 
+@pytest.mark.parametrize(
+    "withdrawn", [False, True], ids=["nothing-stored", "withdrawal-removed-it"]
+)
+def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
+    tmp_path, monkeypatch, withdrawn: bool
+):
+    """A rollback that may delete this run's new collection fences admission.
+
+    Collection compensation reads whether the collection is empty and then
+    deletes every document it finds, and the two are not one step: an upload of
+    the same path admitted between them publishes into a collection those
+    deletes take away, and its own task reports a document the listing no
+    longer has. The fence covers that delete too, and only for a collection
+    this run created -- one that was there before is never deleted.
+
+    Both entries that leave nothing under the shared id are covered: a run that
+    failed before it registered a document, and one whose withdrawal already
+    removed it.
+    """
+    from xagent.core.tools.core.RAG_tools.file.register_document import (
+        register_document,
+    )
+    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
+        update_collection_stats_sync,
+    )
+    from xagent.web.api import kb as kb_api
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    if withdrawn:
+        from xagent.web.jobs import kb_tasks as kb_tasks_module
+
+        _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+        real_cleanup = kb_tasks_module._cleanup_failed_job_collection_metadata
+
+        def fail_the_step_after_the_deletion(session, cleanup_payload, *, context):
+            if context == "background staged document recognition wait":
+                raise RuntimeError("collection metadata store is unreachable")
+            real_cleanup(session, cleanup_payload, context=context)
+
+        monkeypatch.setattr(
+            kb_tasks_module,
+            "_cleanup_failed_job_collection_metadata",
+            fail_the_step_after_the_deletion,
+        )
+    else:
+
+        def refuse_to_register(**_kwargs):
+            raise RuntimeError("vector store is unreachable")
+
+        monkeypatch.setattr(document_ingestion, "register_document", refuse_to_register)
+
+    collection = "sqlite_fenced_collection_kb"
+    file_id = "71717171-7171-4171-8171-717171717171"
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-collection-lock.db")
+    db = SessionLocal()
+    try:
+        user, job, _, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-collection-lock",
+            collection=collection,
+            file_id=file_id,
+            generation_id="72727272-7272-4272-8272-727272727272",
+            collection_existed_before=False,
+            document_existed_before=False,
+            admit=True,
+        )
+        _, newer_job, newer_staged, _ = _staged_document_job(
+            db,
+            tmp_path,
+            user=user,
+            collection=collection,
+            file_id=file_id,
+            generation_id="73737373-7373-4373-8373-737373737373",
+            collection_existed_before=False,
+            document_existed_before=False,
+            staged_dir="stage-newer",
+        )
+        # Read off the job here: the admission runs in its own thread, which
+        # must not touch an ORM instance this session owns.
+        newer_payload = dict(newer_job.payload or {})
+        newer_admission = {
+            "user_id": int(newer_payload["user_id"]),
+            "collection": str(newer_payload["collection"]),
+            "target_path": str(newer_payload["target_path"]),
+            "file_id": str(newer_payload["file_id"]),
+            "generation_id": str(newer_payload["generation_id"]),
+            "job_id": str(newer_job.id),
+        }
+        admission_started = threading.Event()
+        admission_landed = threading.Event()
+        admission_errors: list[BaseException] = []
+
+        def admit_the_newer_upload() -> None:
+            try:
+                admission_started.set()
+                with SessionLocal() as other:
+                    admit_kb_ingest_target(
+                        other, file_sha256="1" * 64, **newer_admission
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                admission_errors.append(exc)
+            finally:
+                admission_landed.set()
+
+        admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
+        held_off: list[bool] = []
+        real_delete_collection = kb_api.delete_collection
+
+        def admit_a_newer_upload_while_the_delete_runs(*args, **kwargs):
+            admission.start()
+            # Waited for, so a thread that has not been scheduled yet is not
+            # read as an admission the fence held off.
+            assert admission_started.wait(30)
+            held_off.append(not admission_landed.wait(0.5))
+            return real_delete_collection(*args, **kwargs)
+
+        monkeypatch.setattr(
+            kb_api, "delete_collection", admit_a_newer_upload_while_the_delete_runs
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert held_off == [True], "the newer upload landed during the delete"
+        assert "Failed to fully roll back" not in str(raised.value)
+        assert collection not in _listed_collection_names(int(user.id))
+        # It waited for the delete and the rest of the rollback, and only then
+        # landed, with its own generation.
+        admission.join(timeout=30)
+        assert not admission.is_alive()
+        assert admission_errors == []
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(target_file),
+            generation_id=str(newer_payload["generation_id"]),
+        )
+        # With the rollback finished, the next generation registers its document
+        # in the collection it took over, and the listing shows it.
+        update_collection_stats_sync(collection_name=collection)
+        registered = register_document(
+            collection=collection,
+            source_path=str(newer_staged),
+            file_id=file_id,
+            user_id=int(user.id),
+        )
+        assert _listed_document_ids(collection, int(user.id)) == [registered["doc_id"]]
+    finally:
+        db.close()
+
+
 def test_kb_document_job_does_not_wait_when_it_lost_the_target_without_storing(
     tmp_path, monkeypatch
 ):
@@ -5008,25 +5162,32 @@ def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
         db.close()
 
 
+@pytest.mark.parametrize(
+    ("collection_existed_before", "fences_taken"),
+    [(False, 2), (True, 1)],
+    ids=["a-new-collection", "a-collection-that-was-there"],
+)
 def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, collection_existed_before: bool, fences_taken: int
 ):
     """A withdrawal that removed the document is not asked to remove it twice.
 
-    The wait's withdrawal deletes the row this run registered and then clears a
-    newly created, now empty collection. When that second step fails, the run
-    reports the recognition failure and the terminal rollback finishes the rest
-    -- but a second deletion of the row that is already gone would answer
-    "not found" and turn the whole report into "Failed to fully roll back".
-    The row being gone also means there is nothing left for the fence to guard,
-    so the terminal rollback must not queue behind the admission lock for it.
+    The wait's withdrawal deletes the row this run registered and then clears
+    the collection. When that second step fails, the run reports the recognition
+    failure and the terminal rollback finishes the rest -- but a second deletion
+    of the row that is already gone would answer "not found" and turn the whole
+    report into "Failed to fully roll back".
+
+    The row being gone leaves the fence one thing to guard: the collection this
+    run created, which collection compensation reads as empty before deleting.
+    A run whose collection was there before this one has nothing left to guard,
+    so its terminal rollback does not queue behind the admission lock.
     """
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
 
-    from xagent.web.api import kb as kb_api_module
     from xagent.web.jobs import kb_tasks as kb_tasks_module
 
     fences: list[str] = []
@@ -5040,17 +5201,17 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
         kb_tasks_module, "_staged_document_generation_lock", record_fence
     )
 
-    real_cleanup = kb_api_module._cleanup_collection_metadata_after_failed_ingest
+    real_cleanup = kb_tasks_module._cleanup_failed_job_collection_metadata
 
-    async def refuse_the_cleanup_the_wait_runs(**kwargs):
-        if kwargs["context"] == "background staged document recognition wait":
+    def fail_the_step_after_the_deletion(session, cleanup_payload, *, context):
+        if context == "background staged document recognition wait":
             raise RuntimeError("collection metadata store is unreachable")
-        await real_cleanup(**kwargs)
+        real_cleanup(session, cleanup_payload, context=context)
 
     monkeypatch.setattr(
-        kb_api_module,
-        "_cleanup_collection_metadata_after_failed_ingest",
-        refuse_the_cleanup_the_wait_runs,
+        kb_tasks_module,
+        "_cleanup_failed_job_collection_metadata",
+        fail_the_step_after_the_deletion,
     )
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdrawn-twice.db")
@@ -5061,7 +5222,7 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
             tmp_path,
             username="kb-recognition-withdrawn-twice",
             collection="withdrawn_twice_kb",
-            collection_existed_before=False,
+            collection_existed_before=collection_existed_before,
             document_existed_before=False,
             generation_id="51515151-5151-4151-8151-515151515151",
             admit=True,
@@ -5075,13 +5236,18 @@ def test_kb_document_job_does_not_roll_back_a_document_the_withdrawal_removed(
             RECOGNITION_REASON
         )
         assert "Failed to fully roll back" not in str(raised.value)
-        # One entry, from the withdrawal's own deletion: the terminal rollback
-        # took no fence, because there was no row left to guard.
-        assert fences == ["withdrawn_twice_kb"]
+        # The withdrawal takes the one fence around its own deletion. A
+        # collection this run created makes the terminal rollback take a second
+        # one for the delete it may still make.
+        assert fences == ["withdrawn_twice_kb"] * fences_taken
         # The document the withdrawal removed stays removed, the rest of the
         # rollback still ran, and the upload's staged file is gone.
         assert _listed_document_ids("withdrawn_twice_kb", int(user.id)) == []
-        assert _collection_metadata("withdrawn_twice_kb") is None
+        # A collection the run created is gone with its metadata; the one that
+        # was there before is kept.
+        assert (_collection_metadata("withdrawn_twice_kb") is None) is (
+            not collection_existed_before
+        )
         assert not staged_file.exists()
         assert not target_file.exists()
         db.refresh(job)

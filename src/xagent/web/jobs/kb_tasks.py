@@ -380,10 +380,11 @@ def _withdraw_staged_document_for_deferral(
     document under a different id and never reaches this row. A newer upload
     admitted while this run parsed owns whatever is stored there now, so
     the withdrawal asks what the terminal rollback asks -- whether this run's
-    generation still owns the target -- and holds the target's row lock where the
-    database has one, and this path's admission lock on SQLite, until the
-    deletion and the status clear are done, so no admission can land between
-    that answer and them.
+    generation still owns the target -- and holds the fence the terminal
+    rollback holds: the target's row lock where the database has one, and this
+    path's admission lock on SQLite. The deletion and the status clear, and the
+    metadata cleanup of a collection this upload created, all happen inside it,
+    so no admission can land between that answer and them.
 
     Returns whether the job may wait, along with whether the document this run
     registered is already gone: when a step after the deletion fails, the
@@ -394,24 +395,36 @@ def _withdraw_staged_document_for_deferral(
 
     created, doc_id = _ingested_document_identity(result)
     document_deleted = False
+    context = "background staged document recognition wait"
     try:
-        if doc_id:
-            # A row, or the status of a row, under the shared document id: an
-            # admission landing between the answer and the deletion would hand
-            # the newer upload's document to it, so both stay in one fence.
+        if doc_id or not _collection_existed_before(payload):
+            # Stays in one fence with admission: a row, or the status of a row,
+            # under the shared document id, and the metadata of a collection
+            # this upload created, which the cleanup reads as empty before it
+            # deletes -- an admission landing between either answer and the step
+            # it licenses hands the newer upload's document, or its collection,
+            # to them. The fence's own answer is the ownership answer, and no
+            # admission sharing this target can land while it holds, so the
+            # cleanup acts on that answer instead of asking again: the block
+            # keeps the transaction open where the database has row locks, and
+            # asking needs a clean one.
             with _staged_document_generation_lock(db, payload) as current:
                 if not current:
                     return _StagedDocumentWithdrawal(False, False)
-                _rollback_ingested_document(
-                    collection_name=str(payload["collection"]),
-                    result=result,
-                    user_id=int(payload["user_id"]),
-                    is_admin=bool(payload.get("is_admin", False)),
-                    label="recognition wait",
-                )
-                # Reached only when the deletion, if this run had one to make,
-                # finished: _rollback_ingested_document raises otherwise.
-                document_deleted = bool(created)
+                if doc_id:
+                    _rollback_ingested_document(
+                        collection_name=str(payload["collection"]),
+                        result=result,
+                        user_id=int(payload["user_id"]),
+                        is_admin=bool(payload.get("is_admin", False)),
+                        label="recognition wait",
+                    )
+                    # Reached only when the deletion, if this run had one to
+                    # make, finished: _rollback_ingested_document raises
+                    # otherwise.
+                    document_deleted = bool(created)
+                _cleanup_failed_job_collection_metadata(db, payload, context=context)
+                return _StagedDocumentWithdrawal(True, document_deleted)
         # A collection this upload created is empty again, so its metadata goes
         # under the same rule the terminal rollback uses: new and empty only.
         # That rule also ends a run a newer upload has superseded, whether or
@@ -419,7 +432,7 @@ def _withdraw_staged_document_for_deferral(
         may_wait = _cleanup_failed_staged_job_collection_metadata_if_current(
             db,
             payload,
-            context="background staged document recognition wait",
+            context=context,
         )
         return _StagedDocumentWithdrawal(may_wait, document_deleted)
     except Exception as exc:  # noqa: BLE001
@@ -1330,15 +1343,21 @@ def _rollback_failed_staged_document_ingestion_if_current(
     from ..api.kb import _ingested_document_identity
 
     created, doc_id = _ingested_document_identity(result)
-    # The document id is derived from ``file_id``, so the uploads that share
-    # this row share this id: the verdict that the row this run found is a
-    # placeholder and the deletion it licenses are one step with admission, as
+    # The fence guards what an upload of the same path admitted here could come
+    # to own. The document id is derived from ``file_id``, so the uploads that
+    # share this row share this id: the verdict that the row this run found is
+    # a placeholder and the deletion it licenses are one step with admission, as
     # in the wait's withdrawal, and so is the row a run registered. An
     # admission landing between either step would hand the newer upload's
-    # document row, and its status, to the deletion. A result with no document
-    # registered has no such row, and one whose row the withdrawal already
-    # deleted has it no longer: neither needs the fence.
-    if doc_id and not document_deleted:
+    # document row, and its status, to the deletion. It also guards the
+    # collection: collection compensation reads whether this run's new
+    # collection is empty and then deletes every document it finds, and an
+    # admission landing between the two leaves its published document in a
+    # collection that delete takes away. A result with no document registered
+    # has no such row, and one whose row the withdrawal already deleted has it
+    # no longer: those need the fence only for the collection, so a run whose
+    # collection was there before this one takes none.
+    if (doc_id and not document_deleted) or not _collection_existed_before(payload):
         with _staged_document_generation_lock(db, payload) as current:
             if current:
                 return _rollback_failed_staged_document_ingestion(
@@ -1347,19 +1366,21 @@ def _rollback_failed_staged_document_ingestion_if_current(
                     result,
                     api_result=api_result,
                     delete_found_document=bool(
-                        not created
+                        doc_id
+                        and not created
                         and _staged_document_found_is_a_placeholder(db, payload, doc_id)
                     ),
                     document_deleted=document_deleted,
                 )
     if _is_staged_document_generation_latest(db, payload):
-        # No fence was needed -- there is no row under the shared id to guard,
-        # or the withdrawal already deleted it and nothing here reads or writes
-        # it again -- or the fence could not be taken while this run still owns
-        # the target. In the latter case the row this run registered is still
-        # deleted by the rollback below under the shared id, so an admission
-        # that lands between the check and that deletion is handed the removal;
-        # that is the fallback the fence replaced, not a fenced one.
+        # No fence was taken: there is no row under the shared id to guard and
+        # no collection this run created for the rollback below to delete, so
+        # nothing here reads or writes what an admission could own -- or the
+        # fence could not be taken while this run still owns the target. In the
+        # latter case the row this run registered is still deleted by the
+        # rollback below under the shared id, so an admission that lands between
+        # the check and that deletion is handed the removal; that is the
+        # fallback the fence replaced, not a fenced one.
         return _rollback_failed_staged_document_ingestion(
             db,
             payload,

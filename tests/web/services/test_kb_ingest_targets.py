@@ -298,7 +298,9 @@ class TestAReleaseThatRunsIntoAnAdmission:
     SQLite has no row lock, so only their commit order separates a release from
     an admission of the same target. Each runs in its own thread, and a
     ``before_cursor_execute`` hook fixes that order: the release writes either
-    between the admission's read and its write, or after it commits.
+    between the admission's read and its write, or after it commits. Both orders
+    hold the release's read to what it can see at its own write: the release
+    never decides on a row the admission has already changed.
     """
 
     @pytest.mark.parametrize(
@@ -325,8 +327,8 @@ class TestAReleaseThatRunsIntoAnAdmission:
             payload={"collection": "kb"},
         )
         SessionLocal = get_session_local()
-        admission_read, release_done, admission_done = (
-            threading.Event() for _ in range(3)
+        admission_read, release_at_update, release_done, admission_done = (
+            threading.Event() for _ in range(4)
         )
         released: list[bool] = []
         errors: list[BaseException] = []
@@ -377,12 +379,21 @@ class TestAReleaseThatRunsIntoAnAdmission:
             if threading.current_thread() is admission_thread:
                 # Its ownership read has finished; the release may write now.
                 admission_read.set()
-                if release_first:
-                    assert release_done.wait(30)
-            elif release_first:
-                assert admission_read.wait(30)
+                if not release_first:
+                    # The release writes only after the read it decided on, so
+                    # reaching its write here pins that read before this one: a
+                    # release that read the row later, and then wrote by primary
+                    # key, would be allowed to delete the newer generation.
+                    assert release_at_update.wait(30)
+                    return
+                assert release_done.wait(30)
             else:
-                assert admission_done.wait(30)
+                # The release is between its read and its write.
+                release_at_update.set()
+                if release_first:
+                    assert admission_read.wait(30)
+                else:
+                    assert admission_done.wait(30)
 
         engine = db.get_bind()
         event.listen(engine, "before_cursor_execute", before_cursor_execute)

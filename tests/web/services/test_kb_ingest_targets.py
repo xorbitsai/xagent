@@ -109,7 +109,10 @@ class TestTheRowLockPath:
         """The hold's own read is what takes the lock, not just a helper.
 
         SQLite drops the clause when it compiles, so this asserts on the ORM
-        statement the hold executed, compiled as PostgreSQL would.
+        statement the hold executed, compiled as PostgreSQL would. The three
+        columns are in the projection too, so only their equality conditions --
+        with the values the hold was asked for -- show that the read is
+        filtered at all.
         """
         _store_target(db, generation_id=GENERATION)
         _pretend_the_database_has_row_locks(db, monkeypatch)
@@ -124,11 +127,17 @@ class TestTheRowLockPath:
             assert current is True
 
         assert len(executed) == 1
-        compiled = str(executed[0].compile(dialect=postgresql.dialect()))
-        assert "FOR UPDATE" in compiled
-        assert "kb_ingest_targets.user_id" in compiled
-        assert "kb_ingest_targets.collection" in compiled
-        assert "kb_ingest_targets.target_path" in compiled
+        dialect = postgresql.dialect()
+        assert "FOR UPDATE" in str(executed[0].compile(dialect=dialect))
+        assert executed[0].whereclause is not None
+        where = str(
+            executed[0].whereclause.compile(
+                dialect=dialect, compile_kwargs={"literal_binds": True}
+            )
+        )
+        assert "kb_ingest_targets.user_id = 1" in where
+        assert "kb_ingest_targets.collection = 'kb'" in where
+        assert "kb_ingest_targets.target_path = 'doc.pdf'" in where
 
     def test_the_transaction_stays_open_for_the_block(
         self, db: Session, monkeypatch: pytest.MonkeyPatch

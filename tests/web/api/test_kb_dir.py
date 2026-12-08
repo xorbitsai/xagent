@@ -1247,12 +1247,32 @@ def test_save_collection_config_normalizes_padded_collection_name(
 
     from unittest.mock import AsyncMock, MagicMock
 
+    from xagent.core.tools.core.RAG_tools.core.schemas import (
+        CollectionInfo,
+        ListCollectionsResult,
+    )
+
     mock_store = MagicMock()
     mock_store.save_collection_config = AsyncMock()
 
-    with patch(
-        "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
-        return_value=mock_store,
+    visible = ListCollectionsResult(
+        status="success",
+        collections=[CollectionInfo(name="team notes", documents=1, document_names=[])],
+        total_count=1,
+        message="ok",
+        warnings=[],
+    )
+
+    with (
+        patch(
+            "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
+            return_value=mock_store,
+        ),
+        patch(
+            "xagent.web.api.kb._list_collections_with_retry",
+            new_callable=AsyncMock,
+            return_value=visible,
+        ),
     ):
         response = client.post(
             "/api/kb/collections/%20%20team%20notes%20%20/config",
@@ -1401,55 +1421,6 @@ async def test_ensure_collection_access_allows_a_name_no_collection_holds():
         await _ensure_collection_access("brand-new-name", user, allow_create=True)
 
     assert mock_list.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_ensure_collection_access_denies_a_taken_name_without_naming_intent():
-    """``taken_name_is_conflict=False`` keeps a taken name a denial, not a conflict.
-
-    This is the combination ``save_collection_config`` uses -- it accepts a name
-    with no collection behind it, but its body carries no name field, so a
-    foreign name is an access attempt rather than someone picking a name. Only
-    covered end to end otherwise, while the branching lives here.
-    """
-    from fastapi import HTTPException
-
-    from xagent.core.tools.core.RAG_tools.core.schemas import (
-        CollectionInfo,
-        ListCollectionsResult,
-    )
-    from xagent.web.api.kb import _ensure_collection_access
-
-    user = MagicMock()
-    user.id = 1
-    user.is_admin = False
-
-    def _listing(*names: str) -> ListCollectionsResult:
-        return ListCollectionsResult(
-            status="success",
-            collections=[
-                CollectionInfo(name=n, documents=1, document_names=[]) for n in names
-            ],
-            total_count=len(names),
-            message="ok",
-            warnings=[],
-        )
-
-    with patch(
-        "xagent.web.api.kb._list_collections_with_retry",
-        new_callable=AsyncMock,
-        side_effect=[_listing(), _listing("someone-elses")],
-    ):
-        with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access(
-                "someone-elses",
-                user,
-                allow_create=True,
-                taken_name_is_conflict=False,
-            )
-
-    assert exc_info.value.status_code == 403
-    assert "Access denied for collection" in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio

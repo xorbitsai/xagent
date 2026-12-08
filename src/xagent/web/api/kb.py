@@ -3140,7 +3140,6 @@ async def _ensure_collection_access(
     user: User,
     *,
     allow_create: bool = False,
-    taken_name_is_conflict: Optional[bool] = None,
 ) -> None:
     """Enforce collection-level access semantics for KB APIs.
 
@@ -3151,13 +3150,8 @@ async def _ensure_collection_access(
       missing names answer identically, so the status code is not an existence
       oracle.
     - If the caller may be naming a new collection: the global listing decides.
-      A name no collection holds is allowed (first ingest / config); a name
-      another tenant holds is a 409 naming conflict, or a 403 when
-      ``taken_name_is_conflict`` is False. ``taken_name_is_conflict`` defaults to
-      ``allow_create`` because most creating callers do carry a user-typed name.
-      Pass it explicitly for a caller that accepts unknown names without asking
-      for one -- there a foreign name really is an access attempt, and "pick a
-      different name" is nonsense on a form with no name field.
+      A name no collection holds is allowed (first ingest); a name another
+      tenant holds is a 409 naming conflict.
     - If ``list_collections`` returns ``status != "success"``, raise 503 (do not
       infer access from an empty list after a storage read failure).
     """
@@ -3189,26 +3183,17 @@ async def _ensure_collection_access(
     if not any(c.name == collection_name for c in all_collections.collections):
         return
 
-    name_is_being_picked = (
-        allow_create if taken_name_is_conflict is None else taken_name_is_conflict
-    )
-    if name_is_being_picked:
-        # The caller wants to create this name, not reach someone else's collection:
-        # that is a naming conflict (409), not an access violation (403).
-        # NOTE: the existence check above is an unlocked read-then-branch, and it
-        # compares names case-sensitively. Two concurrent creates of the same name
-        # can therefore both pass it and collide in the storage layer instead of
-        # getting a clean 409, and "Test" and "test" count as different names. Both
-        # predate this branch: it makes the message friendlier, it is not an
-        # authoritative uniqueness check.
-        raise HTTPException(
-            status_code=409,
-            detail=_collection_name_unavailable_detail(collection_name),
-        )
-
+    # The caller wants to create this name, not reach someone else's collection:
+    # that is a naming conflict (409), not an access violation (403).
+    # NOTE: the existence check above is an unlocked read-then-branch, and it
+    # compares names case-sensitively. Two concurrent creates of the same name
+    # can therefore both pass it and collide in the storage layer instead of
+    # getting a clean 409, and "Test" and "test" count as different names. Both
+    # predate this branch: it makes the message friendlier, it is not an
+    # authoritative uniqueness check.
     raise HTTPException(
-        status_code=403,
-        detail=f"Access denied for collection: {collection_name}",
+        status_code=409,
+        detail=_collection_name_unavailable_detail(collection_name),
     )
 
 
@@ -3293,12 +3278,10 @@ async def save_collection_config(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    # Accepts a name with no collection yet (settings are seeded before any
-    # ingest), but the body is an ``IngestionConfig`` -- no name field, so a
-    # foreign name here is an access attempt, not someone picking a name.
-    await _ensure_collection_access(
-        safe_collection, _user, allow_create=True, taken_name_is_conflict=False
-    )
+    # The settings panel only opens for a collection the caller already sees,
+    # and the body carries no name field, so an unknown name is not one being
+    # chosen. Refuse it like a foreign name: the status must not tell them apart.
+    await _ensure_collection_access(safe_collection, _user)
 
     config_json = config.model_dump_json(exclude_unset=True)
 

@@ -413,9 +413,21 @@ class TestKBUpdateOperations:
         self,
         client: TestClient,
         auth_headers: dict[str, str],
+        sample_crud_files: tuple[dict[str, str], str],
     ) -> None:
         """Test updating collection configuration."""
+        files, temp_dir = sample_crud_files
         collection_name = "e2e_update_config"
+
+        # Config saves do not create the collection, so ingest one first.
+        with open(files["document1.txt"], "rb") as f:
+            ingest_response = client.post(
+                "/api/kb/ingest",
+                files={"file": ("document1.txt", f, "text/plain")},
+                data={"collection": collection_name},
+                headers=auth_headers,
+            )
+        assert ingest_response.status_code == 200, http_detail(ingest_response)
 
         # Save collection config
         save_response = client.post(

@@ -31,6 +31,7 @@ from .agent_versions import (
     _record_agent_created,
     apply_agent_change,
 )
+from .config_operations import record_agent_operation, record_ownership_change
 
 # Single source of truth for the widget embed credential; re-exported here so
 # existing ``from ..services.agent_store import new_widget_key`` callers keep
@@ -44,6 +45,9 @@ from .hot_path_cache import (
     invalidate_agent_cache,
 )
 
+# ``status`` written through ``update_agent_fields`` records no ``publish`` or
+# ``unpublish`` operation; publishing and unpublishing go through ``publish_agent``
+# and ``unpublish_agent``.
 _AGENT_UPDATE_FIELDS = {
     "name",
     "description",
@@ -171,6 +175,10 @@ def clean_prompt_context_fields(value: Any) -> list[dict[str, Any]]:
     except ValidationError:
         return []
     return [dict(item) for item in validated]
+
+
+def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
+    return actor if actor is not None else ConfigActor.unspecified()
 
 
 class AgentStore:
@@ -604,12 +612,16 @@ class AgentStore:
         scope: Any,
         *,
         visibility: str = "team",
+        actor: ConfigActor | None = None,
     ) -> Agent | None:
         """Make a personal agent team-owned, gated on shared connectors.
 
         Validates that every connector the agent selects is already shared
         with ``scope.team_id`` (raising :class:`UnsharedConnectorsError` with
-        the offenders otherwise), then stamps ``team_id`` + ``visibility``.
+        the offenders otherwise), then stamps ``team_id`` + ``visibility`` and
+        records the operation (attributed to ``actor``, ``unspecified`` when
+        omitted) in the same commit. On a failure from there on the session
+        is rolled back before the exception propagates.
         """
         team_scope = get_agent_team_scope(self.db, user_id)
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
@@ -640,15 +652,35 @@ class AgentStore:
         )
         if unshared_kbs:
             raise UnsharedKnowledgeBasesError(unshared_kbs)
-        agent.team_id = scope.team_id
-        agent.visibility = visibility  # type: ignore[assignment]
-        self.db.commit()
+        previous_team_id = cast("int | None", agent.team_id)
+        previous_visibility = cast("str | None", agent.visibility)
+        try:
+            agent.team_id = scope.team_id
+            agent.visibility = visibility  # type: ignore[assignment]
+            record_ownership_change(
+                self.db,
+                agent,
+                previous_team_id=previous_team_id,
+                previous_visibility=previous_visibility,
+                actor=_actor_or_unspecified(actor),
+            )
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
 
-    def demote_agent_to_personal(self, user_id: int, agent_id: int) -> Agent | None:
-        """Revert a team agent to personal (team_id NULL)."""
+    def demote_agent_to_personal(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Revert a team agent to personal (team_id NULL).
+
+        The operation is recorded (attributed to ``actor``, ``unspecified``
+        when omitted) in the same commit; on a failure there the session is
+        rolled back before the exception propagates.
+        """
         team_scope = get_agent_team_scope(self.db, user_id)
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
         if agent is None:
@@ -662,14 +694,42 @@ class AgentStore:
             raise PermissionError(
                 "Only a team admin or the agent creator can make it personal"
             )
-        agent.team_id = None  # type: ignore[assignment]
-        # Reset to the default so a restrictive value (e.g. "admins") cannot
-        # survive on a personal agent, where the visibility control is hidden.
-        agent.visibility = "team"  # type: ignore[assignment]
-        self.db.commit()
+        previous_team_id = cast("int | None", agent.team_id)
+        previous_visibility = cast("str | None", agent.visibility)
+        try:
+            agent.team_id = None  # type: ignore[assignment]
+            # Reset to the default so a restrictive value (e.g. "admins")
+            # cannot survive on a personal agent, where the visibility control
+            # is hidden.
+            agent.visibility = "team"  # type: ignore[assignment]
+            record_ownership_change(
+                self.db,
+                agent,
+                previous_team_id=previous_team_id,
+                previous_visibility=previous_visibility,
+                actor=_actor_or_unspecified(actor),
+            )
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
+
+    def _record_status_change(
+        self, agent: Agent, action: str, actor: ConfigActor | None
+    ) -> None:
+        record_agent_operation(
+            self.db,
+            action=action,
+            actor=_actor_or_unspecified(actor),
+            agent_id=int(agent.id),
+            target_name=str(agent.name),
+            owner_user_id=int(agent.user_id),
+            team_id=cast("int | None", agent.team_id),
+            changed_fields=["status"],
+        )
 
     def stage_delete_agent(self, agent: Agent) -> None:
         """Stage the Agent aggregate deletion without committing or caching."""
@@ -683,7 +743,16 @@ class AgentStore:
         self.db.delete(agent)
         self.db.flush()
 
-    def publish_agent(self, user_id: int, agent_id: int) -> Agent | None:
+    def publish_agent(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Publish an agent ``user_id`` may manage and record ``publish``.
+
+        The operation is attributed to ``actor`` (``unspecified`` when
+        omitted) and committed with the status; on a failure there the
+        session is rolled back before the exception propagates. An agent
+        already published is returned unchanged, with no operation.
+        """
         team_scope = get_agent_team_scope(self.db, user_id)
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
         if agent is None:
@@ -691,14 +760,26 @@ class AgentStore:
         if agent.status == AgentStatus.PUBLISHED:
             return agent
 
-        agent.status = AgentStatus.PUBLISHED
-        agent.published_at = datetime.now(timezone.utc)  # type: ignore[assignment]
-        self.db.commit()
+        try:
+            agent.status = AgentStatus.PUBLISHED
+            agent.published_at = datetime.now(timezone.utc)  # type: ignore[assignment]
+            self._record_status_change(agent, "publish", actor)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
 
-    def unpublish_agent(self, user_id: int, agent_id: int) -> Agent | None:
+    def unpublish_agent(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Unpublish an agent ``user_id`` may manage and record ``unpublish``.
+
+        Same transaction and failure handling as :meth:`publish_agent`. An
+        agent that is not published is returned unchanged, with no operation.
+        """
         team_scope = get_agent_team_scope(self.db, user_id)
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
         if agent is None:
@@ -706,9 +787,14 @@ class AgentStore:
         if agent.status != AgentStatus.PUBLISHED:
             return agent
 
-        agent.status = AgentStatus.DRAFT
-        agent.published_at = None  # type: ignore[assignment]
-        self.db.commit()
+        try:
+            agent.status = AgentStatus.DRAFT
+            agent.published_at = None  # type: ignore[assignment]
+            self._record_status_change(agent, "unpublish", actor)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent

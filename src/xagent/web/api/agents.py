@@ -1345,7 +1345,11 @@ async def promote_agent_to_team(
             raise HTTPException(status_code=400, detail="No team to promote into")
         visibility = (body or PromoteTeamRequest()).visibility
         agent = store.promote_agent_to_team(
-            user_id, agent_id, scope, visibility=visibility
+            user_id,
+            agent_id,
+            scope,
+            visibility=visibility,
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1372,7 +1376,10 @@ async def demote_agent_to_personal(
     """Revert a team agent back to personal ownership."""
     try:
         store = AgentStore(db)
-        agent = store.demote_agent_to_personal(int(current_user.id), agent_id)
+        user_id = int(current_user.id)
+        agent = store.demote_agent_to_personal(
+            user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+        )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
@@ -1397,6 +1404,7 @@ def delete_agent(
         result = AgentManagementService(db).delete_agent(
             actor=current_user,
             agent_id=agent_id,
+            config_actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if result is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1468,7 +1476,13 @@ async def publish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.publish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.publish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Published agent {agent_id} for user {current_user.id}")
         return PublishResponse(
@@ -1504,7 +1518,13 @@ async def unpublish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.unpublish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.unpublish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Unpublished agent {agent_id} for user {current_user.id}")
         return PublishResponse(

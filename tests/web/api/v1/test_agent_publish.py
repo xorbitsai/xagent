@@ -20,6 +20,7 @@ from tests.shared.postgres_disposable import disposable_database_factory
 from xagent.web import models as _all_models  # noqa: F401  (registers every table)
 from xagent.web.api.widget import _resolve_widget_agent_by_key
 from xagent.web.models.agent import Agent, AgentStatus
+from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 from xagent.web.models.user import User
 from xagent.web.services import agent_management
@@ -92,6 +93,31 @@ _TRANSITIONS = [
 ]
 
 
+def _operations(agent_id: int) -> list[tuple[str, str, int | None, str | None, str]]:
+    """``(action, actor_kind, actor_user_id, actor_key_prefix, actor_source)``
+    of the agent's operation rows, oldest first."""
+    db = _direct_db_session()
+    try:
+        rows = (
+            db.query(ConfigOperation)
+            .filter(ConfigOperation.agent_id == agent_id)
+            .order_by(ConfigOperation.id)
+            .all()
+        )
+        return [
+            (
+                row.action,
+                row.actor_kind,
+                row.actor_user_id,
+                row.actor_key_prefix,
+                row.actor_source,
+            )
+            for row in rows
+        ]
+    finally:
+        db.close()
+
+
 def _utc(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
@@ -141,6 +167,10 @@ def test_publish_unpublish_transitions(caplog, status, action, changes):
         assert [r.args for r in logged] == [
             (holder.prefix, holder.user_id, agent_id, published)
         ]
+    # The operation row names the key holder and the key, not "unspecified".
+    assert _operations(agent_id) == (
+        [(action, "api_key", holder.user_id, holder.prefix, "v1")] if changes else []
+    )
     assert _records(caplog, UNKNOWN_LOG) == []
 
 

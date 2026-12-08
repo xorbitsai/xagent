@@ -12,6 +12,9 @@ inserted directly) gets its first row the first time
 base in the agent row and in every version row the same way, without
 recording a new version.
 
+The first two also write the ``config_operations`` rows of the change
+(``xagent.web.services.config_operations``) in the same transaction.
+
 None of these functions commits or rolls back the caller's transaction.
 ``AgentStore.update_agent_fields`` is the committing wrapper used by the
 product's save paths.
@@ -51,6 +54,7 @@ from ..models.agent import Agent, AgentOrigin
 from ..models.agent_version import AgentVersion
 from ..models.database import root_transaction_end_count
 from .agent_team_scope import owned_agent_clause
+from .config_operations import record_agent_operation
 
 logger = logging.getLogger(__name__)
 
@@ -391,7 +395,8 @@ def _record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> N
     row. ``agent`` must already be flushed in ``db`` (it has an id);
     otherwise ``ValueError``. Unflushed changes to its versioned fields raise
     :class:`PendingVersionedChange`. The version's content is the eight
-    versioned fields as stored in the row, read back from the database.
+    versioned fields as stored in the row, read back from the database. A
+    ``create`` operation row attributed to ``actor`` is written with it.
 
     Never commits or rolls back: the version belongs to the transaction that
     inserts the agent. Any exception propagates, and the caller must roll
@@ -410,6 +415,25 @@ def _record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> N
             kind=_CREATE_VERSION_KIND,
             actor=actor,
             content=_read_versioned_fields(db, agent_id),
+        )
+        target = (
+            db.execute(
+                select(_AGENTS.c.name, _AGENTS.c.user_id, _AGENTS.c.team_id).where(
+                    _AGENTS.c.id == agent_id
+                )
+            )
+            .mappings()
+            .one()
+        )
+        record_agent_operation(
+            db,
+            action="create",
+            actor=actor,
+            agent_id=agent_id,
+            target_name=target["name"],
+            owner_user_id=target["user_id"],
+            team_id=target["team_id"],
+            version_no=1,
         )
 
 
@@ -443,6 +467,73 @@ def _ensure_row_matches_version_one(db: Session, agent_id: int) -> None:
         raise VersionOneMismatch(
             f"agent {agent_id} changed {', '.join(changed)} "
             "after version 1 was recorded"
+        )
+
+
+# Unversioned fields whose change is an operation of its own, recorded
+# whether or not the call also produced a version.
+_FIELD_OPERATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("rename", ("name", "description")),
+    ("avatar", ("logo_url",)),
+    ("visibility", ("visibility",)),
+)
+
+
+def _record_change_operations(
+    db: Session,
+    *,
+    row: Mapping[str, Any],
+    pending: Mapping[str, Any],
+    actor: ConfigActor,
+    version_no: int,
+    untracked_version_no: int | None,
+    versioned: bool,
+) -> None:
+    """Operation rows of one ``apply_agent_change`` call, in its savepoint.
+
+    In order: ``untracked_detected`` (the baseline check recorded an
+    ``untracked`` version; attributed like that version), ``save`` or
+    ``system_rewrite`` (a version was recorded), then one row per entry of
+    ``_FIELD_OPERATIONS`` whose fields changed. Every row carries the agent's
+    name, owner and team after the call; ``rename`` carries the name before
+    it in ``previous_name`` only when the name changed.
+    """
+    after = {**row, **pending}
+    common = {
+        "agent_id": int(row["id"]),
+        "target_name": after["name"],
+        "owner_user_id": after["user_id"],
+        "team_id": after["team_id"],
+    }
+    if untracked_version_no is not None:
+        record_agent_operation(
+            db,
+            action="untracked_detected",
+            actor=_BASELINE_ACTOR,
+            version_no=untracked_version_no,
+            **common,
+        )
+    if versioned:
+        record_agent_operation(
+            db,
+            action="system_rewrite" if actor.kind == "system" else "save",
+            actor=actor,
+            version_no=version_no,
+            changed_fields=[field for field in VERSIONED_FIELDS if field in pending],
+            **common,
+        )
+    for action, fields in _FIELD_OPERATIONS:
+        changed = [field for field in fields if field in pending]
+        if not changed:
+            continue
+        record_agent_operation(
+            db,
+            action=action,
+            actor=actor,
+            version_no=version_no,
+            changed_fields=changed,
+            previous_name=row["name"] if "name" in changed else None,
+            **common,
         )
 
 
@@ -486,7 +577,9 @@ def apply_agent_change(
        its newest version differs from it (``untracked``); one ``UPDATE``
        writes the remaining change, and none is issued when nothing is left
        (so ``updated_at`` keeps its value); a new version is recorded when a
-       versioned field changed. The savepoint holds only these statements.
+       versioned field changed; the operation rows of the call are written
+       (``_record_change_operations``). The savepoint holds only these
+       statements.
        A database error rolls back the savepoint only, then propagates.
     7. Expire ``updated_at`` on the session's agent object when it wrote.
 
@@ -556,6 +649,7 @@ def apply_agent_change(
                 actor=_BASELINE_ACTOR,
                 content=stored,
             )
+        untracked_version_no = version_no if baseline_kind == "untracked" else None
         if pending:
             db.execute(
                 update(Agent)
@@ -573,6 +667,15 @@ def apply_agent_change(
                 actor=actor,
                 content={**stored, **{field: pending[field] for field in changed}},
             )
+        _record_change_operations(
+            db,
+            row=row,
+            pending=pending,
+            actor=actor,
+            version_no=version_no,
+            untracked_version_no=untracked_version_no,
+            versioned=bool(changed),
+        )
     obj = db.identity_map.get(identity_key(Agent, agent_id))
     if obj is not None and pending:
         db.expire(obj, ["updated_at"])

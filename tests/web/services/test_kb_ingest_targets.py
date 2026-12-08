@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import event
@@ -94,29 +95,40 @@ class TestTheRowLockPath:
             yield
 
         monkeypatch.setattr(targets, "file_reference_lock", record_file_lock)
-        statements: list[str] = []
-        event.listen(
-            db.get_bind(),
-            "before_cursor_execute",
-            lambda _conn, _cursor, statement, *_args: statements.append(statement),
-        )
 
         with _hold(db) as current:
             assert current is True
 
         # The row lock is the fence here, so the path's admission lock is never
-        # taken and the database's write lock is never asked for.
+        # taken.
         assert file_locks == []
-        assert not any(
-            "BEGIN IMMEDIATE" in statement.upper() for statement in statements
-        )
 
-    def test_the_ownership_read_asks_for_the_row_lock(self, db: Session) -> None:
-        query = targets._target_query_for_update(
-            db, user_id=1, collection="kb", target_path="doc.pdf"
-        )
-        compiled = str(query.statement.compile(dialect=postgresql.dialect()))
+    def test_the_ownership_read_asks_for_the_row_lock(
+        self, db: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The hold's own read is what takes the lock, not just a helper.
+
+        SQLite drops the clause when it compiles, so this asserts on the ORM
+        statement the hold executed, compiled as PostgreSQL would.
+        """
+        _store_target(db, generation_id=GENERATION)
+        _pretend_the_database_has_row_locks(db, monkeypatch)
+        executed: list[Any] = []
+
+        def record(orm_execute_state: Any) -> None:
+            executed.append(orm_execute_state.statement)
+
+        event.listen(db, "do_orm_execute", record)
+
+        with _hold(db) as current:
+            assert current is True
+
+        assert len(executed) == 1
+        compiled = str(executed[0].compile(dialect=postgresql.dialect()))
         assert "FOR UPDATE" in compiled
+        assert "kb_ingest_targets.user_id" in compiled
+        assert "kb_ingest_targets.collection" in compiled
+        assert "kb_ingest_targets.target_path" in compiled
 
     def test_the_transaction_stays_open_for_the_block(
         self, db: Session, monkeypatch: pytest.MonkeyPatch

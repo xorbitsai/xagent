@@ -205,7 +205,7 @@ def test_delete_collection_removes_only_current_user_docs_when_name_is_shared(
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
     mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
+        "test_collection", mock_user.id, False, require_writable=False
     )
     mock_physical.assert_called_once()
 
@@ -251,7 +251,7 @@ def test_delete_collection_stale_config_stays_tenant_scoped(app_with_kb, mock_us
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
     mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
+        "test_collection", mock_user.id, False, require_writable=False
     )
     mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
@@ -305,7 +305,7 @@ def test_batch_delete_stale_config_collection_stays_tenant_scoped(
     assert resp.json()["deleted"] == ["test_collection"]
     assert resp.json()["failed"] == []
     mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
+        "test_collection", mock_user.id, False, require_writable=False
     )
     mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
@@ -354,7 +354,7 @@ def test_batch_delete_deletes_owned_collection(app_with_kb, mock_user):
     assert resp.json()["deleted"] == ["test_collection"]
     mock_delete_config.assert_not_called()
     mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
+        "test_collection", mock_user.id, False, require_writable=False
     )
     mock_metadata_store.delete_collection.assert_not_called()
 
@@ -401,7 +401,7 @@ def test_batch_delete_deletes_only_current_user_docs_for_shared_name(
     assert body["deleted"] == ["test_collection"]
     assert body["failed"] == []
     mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
+        "test_collection", mock_user.id, False, require_writable=False
     )
     mock_physical.assert_called_once()
     mock_metadata_store.delete_collection.assert_not_called()

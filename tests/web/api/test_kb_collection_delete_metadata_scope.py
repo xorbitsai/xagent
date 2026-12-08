@@ -15,7 +15,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from typing import Iterator
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -302,3 +302,226 @@ def test_delete_leaves_other_users_ingest_state_and_uploaded_files(
         assert [row.filename for row in other_files] == ["user_2.txt"]
     finally:
         db.close()
+
+
+def _freeze(collection: str) -> None:
+    from xagent.core.tools.core.RAG_tools.management.migration_state import (
+        FROZEN,
+        CollectionMigrationState,
+        write_migration_state,
+    )
+
+    write_migration_state(collection, CollectionMigrationState(state=FROZEN))
+
+
+def _seed_ingest_target(client: TestClient, collection: str, user_id: int) -> None:
+    db = client.app.state.session_factory()
+    try:
+        db.add(
+            KBIngestTarget(
+                user_id=user_id,
+                collection=collection,
+                target_path=f"/uploads/user_{user_id}/a.txt",
+                file_id=str(uuid.uuid4()),
+                latest_file_sha256="",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _active_ingest_targets(client: TestClient, collection: str) -> dict[int, object]:
+    db = client.app.state.session_factory()
+    try:
+        return {
+            int(row.user_id): row
+            for row in db.query(KBIngestTarget).filter_by(collection=collection)
+            if row.deleted_at is None
+        }
+    finally:
+        db.close()
+
+
+def test_frozen_foreign_delete_matches_missing_name(client: TestClient) -> None:
+    """A foreign collection's freeze row must not change the caller's response."""
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+
+    other = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert other.status_code == missing.status_code == 200
+    assert _normalized(other, SHARED) == _normalized(missing, MISSING)
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+
+
+def test_frozen_foreign_batch_delete_matches_missing_name(client: TestClient) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+
+    other = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert other.status_code == missing.status_code == 200
+    assert other.json()["deleted"] == [SHARED]
+    assert missing.json()["deleted"] == [MISSING]
+    assert _normalized(other, SHARED) == _normalized(missing, MISSING)
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+
+
+def test_frozen_foreign_name_still_clears_the_callers_stale_config(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    _freeze(SHARED)
+
+    response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 200
+    assert _config_owner_ids(SHARED) == set()
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+
+
+def test_frozen_foreign_name_still_clears_the_callers_stale_config_in_batch(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    _freeze(SHARED)
+
+    response = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == [SHARED]
+    assert response.json()["failed"] == []
+    assert _config_owner_ids(SHARED) == set()
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+
+
+def test_owned_data_delete_is_refused_while_frozen(client: TestClient) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=1)
+    _seed_metadata(SHARED)
+    _seed_ingest_target(client, SHARED, user_id=1)
+    _freeze(SHARED)
+
+    response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "kb_collection_migrating"
+    assert _document_count(SHARED) == 1
+    assert list(_active_ingest_targets(client, SHARED)) == [1]
+
+
+def test_owned_data_batch_delete_is_refused_while_frozen(client: TestClient) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=1)
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+
+    response = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == []
+    assert [(item["name"], item["code"]) for item in response.json()["failed"]] == [
+        (SHARED, "kb_collection_migrating")
+    ]
+    assert _document_count(SHARED) == 1
+
+
+def test_failed_scope_probe_keeps_the_freeze_fence(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+
+    with patch(
+        "xagent.web.api.kb._collection_has_caller_owned_state",
+        side_effect=RuntimeError("scope probe failed"),
+    ):
+        response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "kb_collection_migrating"
+
+
+def _fail_config_delete() -> patch:
+    from xagent.core.tools.core.RAG_tools.kb.collection_handle import (
+        LanceDBCollectionHandle,
+    )
+
+    return patch.object(
+        LanceDBCollectionHandle,
+        "delete_collection_config",
+        new=AsyncMock(side_effect=RuntimeError("config write failed")),
+    )
+
+
+def test_failed_stale_config_cleanup_is_not_reported_as_success(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _fail_config_delete():
+        response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "error"
+    assert _config_owner_ids(SHARED) == {1}
+    assert _document_count(SHARED) == 1
+
+
+def test_failed_stale_config_cleanup_lists_the_name_as_failed_in_batch(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _fail_config_delete():
+        response = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == []
+    assert [item["name"] for item in response.json()["failed"]] == [SHARED]
+    assert _config_owner_ids(SHARED) == {1}
+    assert _document_count(SHARED) == 1
+
+
+def test_successful_stale_config_cleanup_is_a_success(client: TestClient) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    assert single.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _config_owner_ids(SHARED) == set()
+
+    _seed_config(SHARED, user_id=1)
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    assert batch.status_code == 200
+    assert batch.json()["deleted"] == [SHARED]
+    assert batch.json()["failed"] == []
+    assert _config_owner_ids(SHARED) == set()
+    assert _document_count(SHARED) == 1

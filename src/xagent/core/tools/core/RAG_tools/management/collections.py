@@ -1240,12 +1240,14 @@ def delete_collection(
     collection: str,
     user_id: Optional[int] = None,
     is_admin: bool = False,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """Delete a collection through the coordinator facade."""
     return _get_management_facade().delete_collection(
         collection=collection,
         user_id=user_id,
         is_admin=is_admin,
+        require_writable=require_writable,
     )
 
 

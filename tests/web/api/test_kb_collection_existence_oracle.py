@@ -136,7 +136,7 @@ async def test_admin_access_check_unchanged(monkeypatch):
     await kb_api._ensure_collection_access(MISSING, admin)
 
 
-def _ok_delete(name: str, user_id=None, is_admin: bool = False):
+def _ok_delete(name: str, user_id=None, is_admin: bool = False, **_):
     return CollectionOperationResult(
         status="success",
         collection=name,
@@ -168,6 +168,10 @@ def _delete_pipeline():
         patch(
             "xagent.web.api.kb.delete_collection", side_effect=_ok_delete
         ) as delete_collection,
+        patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=False,
+        ),
         patch("xagent.web.api.kb.delete_collection_physical_dir") as physical,
         patch("xagent.web.api.kb.delete_collection_uploaded_files", return_value=0),
         patch(
@@ -234,7 +238,9 @@ def test_single_delete_touches_only_the_callers_scope(
         response = non_admin_client.delete(f"/api/kb/collections/{FOREIGN}")
 
     assert response.status_code == 200
-    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, False)
+    mocks.delete_collection.assert_called_once_with(
+        FOREIGN, 1, False, require_writable=False
+    )
     assert mocks.physical.call_args_list
     for call in mocks.physical.call_args_list:
         assert call.kwargs["user_id"] == 1
@@ -269,7 +275,9 @@ def test_batch_delete_never_reads_global_counts_and_stays_in_caller_scope(
         )
 
     mocks.store.count_documents_grouped_by_collection.assert_not_called()
-    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, False)
+    mocks.delete_collection.assert_called_once_with(
+        FOREIGN, 1, False, require_writable=False
+    )
     mocks.delete_config.assert_not_called()
 
 
@@ -280,4 +288,6 @@ def test_admin_delete_still_deletes_globally() -> None:
         response = client.delete(f"/api/kb/collections/{FOREIGN}")
 
     assert response.status_code == 200
-    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, True)
+    mocks.delete_collection.assert_called_once_with(
+        FOREIGN, 1, True, require_writable=True
+    )

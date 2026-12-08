@@ -934,6 +934,10 @@ async def test_delete_collection_route_maps_migration_freeze_to_409() -> None:
             return_value=(user, access),
         ),
         patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=True,
+        ),
+        patch(
             "xagent.web.api.kb.ensure_collection_writable_async",
             new=AsyncMock(side_effect=_migration_error()),
         ),
@@ -964,6 +968,10 @@ async def test_batch_delete_frozen_collection_is_per_item_failure_and_continues(
         patch(
             "xagent.web.api.kb._effective_knowledge_base_user",
             return_value=(user, access),
+        ),
+        patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=True,
         ),
         patch(
             "xagent.web.api.kb._perform_kb_collection_delete",
@@ -1061,7 +1069,7 @@ async def test_delete_route_admission_covers_the_core_guard() -> None:
     user, db, access = _migration_mocks()
     success = CollectionOperationResult(collection="kb", status="success", message="")
 
-    def _perform(name: str, *args: object) -> object:
+    def _perform(name: str, *args: object, **kwargs: object) -> object:
         # Freeze lands after the route admitted, before the core guard.
         _freeze_state(name)
         state_module.ensure_collection_writable(name)
@@ -1098,7 +1106,7 @@ async def test_batch_delete_route_admission_covers_the_core_guard() -> None:
     user, db, access = _migration_mocks()
     success = CollectionOperationResult(collection="kb", status="success", message="")
 
-    def _perform(name: str, *args: object) -> object:
+    def _perform(name: str, *args: object, **kwargs: object) -> object:
         _freeze_state(name)
         state_module.ensure_collection_writable(name)
         return success
@@ -1366,6 +1374,10 @@ async def test_non_admin_full_delete_of_a_frozen_collection_is_refused() -> None
             "xagent.web.api.kb._effective_knowledge_base_user",
             return_value=(user, access),
         ),
+        patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=True,
+        ),
         patch("xagent.web.api.kb.notify_knowledge_base_deleted") as notify,
         patch("xagent.web.api.kb._perform_kb_collection_delete") as perform,
     ):
@@ -1397,6 +1409,10 @@ async def test_frozen_delete_checks_before_tombstones(route: str) -> None:
         patch(
             "xagent.web.api.kb._effective_knowledge_base_user",
             return_value=(user, access),
+        ),
+        patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=True,
         ),
         patch("xagent.web.api.kb.notify_knowledge_base_deleted"),
         patch(
@@ -1431,9 +1447,15 @@ async def test_batch_delete_marks_a_migration_refusal_with_its_code() -> None:
 
     user, db, access = _migration_mocks()
     _freeze_state("frozen")
-    with patch(
-        "xagent.web.api.kb._effective_knowledge_base_user",
-        return_value=(user, access),
+    with (
+        patch(
+            "xagent.web.api.kb._effective_knowledge_base_user",
+            return_value=(user, access),
+        ),
+        patch(
+            "xagent.web.api.kb._collection_has_caller_owned_state",
+            return_value=True,
+        ),
     ):
         result = await batch_delete_collections_api(
             body=BatchDeleteCollectionsRequest(collection_names=["frozen"]),

@@ -139,6 +139,7 @@ from ..models.background_job import (
     BackgroundJobType,
 )
 from ..models.database import get_db, get_session_local
+from ..models.kb_ingest_target import KBIngestTarget
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
@@ -512,12 +513,14 @@ def delete_collection(
     collection: str,
     user_id: Optional[int] = None,
     is_admin: bool = False,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """API compatibility wrapper for collection deletion."""
     return _get_api_compatibility_facade().delete_collection(
         collection=collection,
         user_id=user_id,
         is_admin=is_admin,
+        require_writable=require_writable,
     )
 
 
@@ -6158,11 +6161,75 @@ def _cleanup_collection_config_if_no_owned_documents(
     return cleanup_counts
 
 
+def _collection_has_caller_owned_state(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether a non-admin delete would mutate anything this caller owns.
+
+    Config rows are excluded: clearing a stale list entry touches no collection
+    data, and the migration fence protects data-plane writes, not visibility rows.
+    """
+    if list_document_records(
+        collection_name=collection_name, user_id=user_id, is_admin=False
+    ):
+        return True
+    active_target = (
+        db.query(KBIngestTarget.id)
+        .filter(
+            KBIngestTarget.user_id == user_id,
+            KBIngestTarget.collection == collection_name,
+            KBIngestTarget.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if active_target is not None:
+        return True
+    if user_id in list_collection_uploaded_file_owner_ids(
+        db, collection_name=collection_name
+    ):
+        return True
+    collection_dir = get_upload_path(
+        "", user_id=user_id, collection=collection_name, create_if_not_exists=False
+    )
+    try:
+        return collection_dir.is_dir() and any(collection_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to inspect caller storage for {collection_name!r}: {exc}"
+        ) from exc
+
+
+def _delete_requires_global_writable(
+    db: Session, collection_name: str, user: Optional[Any]
+) -> bool:
+    """Whether the global migration fence applies to this non-admin delete.
+
+    Only a delete that touches no caller-owned state may skip it; otherwise a
+    foreign name's freeze row would change the response. A caller-scope probe
+    that fails keeps the fence.
+    """
+    if user is not None and bool(getattr(user, "is_admin", False)):
+        return True
+    if user is None:
+        return True
+    try:
+        return _collection_has_caller_owned_state(db, collection_name, int(user.id))
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning(
+            "Failed to establish delete scope for %s; keeping the migration fence",
+            collection_name,
+            exc_info=True,
+        )
+        return True
+
+
 def _perform_kb_collection_delete(
     collection_name: str,
     user_id: int,
     is_admin: bool,
     db: Session,
+    *,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """Delete one KB collection through the same pipeline as the single API."""
     try:
@@ -6173,7 +6240,8 @@ def _perform_kb_collection_delete(
                 status_code=422, detail=f"Invalid collection name: {str(e)}"
             ) from e
 
-        ensure_collection_writable(safe_collection)
+        if require_writable:
+            ensure_collection_writable(safe_collection)
 
         mutation_scope = _resolve_collection_mutation_scope(
             collection_name=safe_collection,
@@ -6188,7 +6256,12 @@ def _perform_kb_collection_delete(
                 collection=safe_collection,
             )
 
-        result = delete_collection(safe_collection, user_id, is_admin)
+        result = delete_collection(
+            safe_collection,
+            user_id,
+            is_admin,
+            require_writable=require_writable,
+        )
 
         physical_cleanup_by_owner = {}
         # An error result deleted no document, so nothing under the directory moves.
@@ -6316,13 +6389,16 @@ async def delete_collection_api(
     _user, access = _effective_knowledge_base_user(
         db, _user, safe_collection, action="delete"
     )
-    await ensure_collection_writable_async(safe_collection)
+    require_writable = _delete_requires_global_writable(db, safe_collection, _user)
+    if require_writable:
+        await ensure_collection_writable_async(safe_collection)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
         safe_collection,
         int(_user.id),
         bool(_user.is_admin),
         db,
+        require_writable=require_writable,
     )
     if result.status in ("success", "partial_success"):
         db.commit()
@@ -6370,14 +6446,19 @@ async def batch_delete_collections_api(
                 effective_user, access = _effective_knowledge_base_user(
                     db, _user, safe_name, action="delete"
                 )
+                require_writable = _delete_requires_global_writable(
+                    db, safe_name, effective_user
+                )
                 async with pending_collection_async(safe_name):
-                    await ensure_collection_writable_async(safe_name)
+                    if require_writable:
+                        await ensure_collection_writable_async(safe_name)
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
                         safe_name,
                         int(effective_user.id),
                         bool(effective_user.is_admin),
                         db,
+                        require_writable=require_writable,
                     )
                 if result.status in ("success", "partial_success"):
                     db.commit()

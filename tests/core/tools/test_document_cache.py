@@ -10,6 +10,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -24,8 +26,11 @@ import xagent.core.tools.core.document_cache as document_cache
 import xagent.core.tools.core.workspace_file_tool as workspace_file_tool
 from xagent.core.tools.core.document_cache import (
     READ_FILE_CACHE_VARIANT,
+    cache_dir_for_scope,
     cache_dir_for_workspace,
     cached_extraction,
+    prune_expired_documents,
+    remove_cached_documents,
 )
 from xagent.core.tools.core.workspace_file_tool import (
     ExtractedDocument,
@@ -1560,6 +1565,13 @@ class TestSnapshot:
     def test_a_snapshot_outlives_the_file_it_was_copied_from(
         self, tmp_path, cache_root
     ):
+        """The parse reads the snapshot, so a source that vanishes cannot skew it.
+
+        What the source does while the parse runs also decides whether its text
+        is stored: a file that is gone by the time the parse ends was deleted,
+        so nothing is written for it (``TestWriteBackAfterDeletion``). The text
+        still comes back, because it came from the snapshot.
+        """
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"version one")
         snapshots: list[Path] = []
@@ -1577,17 +1589,16 @@ class TestSnapshot:
         assert [snapshot.name for snapshot in snapshots] == ["report.pdf"]
         assert not snapshots[0].exists()
         entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
-        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == (
-            "text of version one"
-        )
-        # The same bytes reappearing under the same name hit that entry.
+        assert not entry.exists()
+        # The same bytes reappearing under the same name are parsed again.
         path.write_bytes(b"version one")
-        second = CountingExtract("unused")
+        second = CountingExtract("parsed again")
         assert (
             cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, second)
-            == "text of version one"
+            == "parsed again"
         )
-        assert second.calls == []
+        assert len(second.calls) == 1
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "parsed again"
 
     def test_a_failure_names_the_file_that_was_read_not_the_snapshot(
         self, tmp_path, cache_root
@@ -1876,6 +1887,233 @@ class TestCacheConcurrency:
         )
 
         assert document_cache._locks == {}
+
+
+def held_read(workspace, path, make_extract):
+    """Start one read and hold it inside its extractor until released.
+
+    ``make_extract`` is given the two events and returns the extractor: it
+    signals the first when the parse is running and waits on the second before
+    it finishes, so the test can delete what the read needs while the parse is
+    still in flight. Returns the read's outcome (``{"text": ...}`` or
+    ``{"error": ...}``), the release event and the thread, which the test
+    releases and joins before looking at the outcome.
+    """
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def read() -> None:
+        try:
+            outcome["text"] = cached_extraction(
+                workspace,
+                path,
+                READ_FILE_CACHE_VARIANT,
+                make_extract(entered, release),
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    assert entered.wait(timeout=5)
+    return outcome, release, thread
+
+
+class TestWriteBackAfterDeletion:
+    """A parse that outlives its file's workspace stores nothing.
+
+    A deletion cannot stop a parse another thread is already running, so the
+    read that owns it can finish after the workspace and the cache directory
+    are gone. Its text is still what it returns, and a ``ValueError`` is still
+    what it raises; only the entry is dropped, because every deletion path
+    removes the workspace before the cache directory and a source file that is
+    no longer there means the text belongs to content already deleted.
+    """
+
+    def _workspace_with_a_sibling_entry(self, tmp_path):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9", "tasks", "12")
+        )
+        sibling = write_document(workspace, "sibling.pdf", b"sibling bytes")
+        cached_extraction(
+            workspace, sibling, READ_FILE_CACHE_VARIANT, CountingExtract("sibling")
+        )
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        return workspace, path
+
+    def test_a_parse_finishing_after_deletion_returns_its_text_and_stores_nothing(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                return "text of the deleted task's document"
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        # The deletion order: the workspace goes, then the cache directory the
+        # reads of this owner and scope share.
+        shutil.rmtree(workspace.workspace_dir)
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+        assert not cache_dir_for_workspace(workspace).exists()
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "text of the deleted task's document"}
+        # The finished parse did not recreate the directory.
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_failing_parse_finishing_after_deletion_raises_and_stores_nothing(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                raise ValueError("this document could not be parsed")
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        shutil.rmtree(workspace.workspace_dir)
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), ValueError)
+        assert str(outcome["error"]) == "this document could not be parsed"
+        # The stored failure the ValueError would have produced is not written.
+        assert not cache_dir_for_workspace(workspace).exists()
+
+    def test_a_parse_finishing_with_its_file_still_there_stores_its_text(
+        self, tmp_path, cache_root
+    ):
+        workspace, path = self._workspace_with_a_sibling_entry(tmp_path)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                return "kept text"
+
+            return extract
+
+        outcome, release, thread = held_read(workspace, path, make_extract)
+
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "kept text"}
+        entry = expected_entry(workspace, b"report bytes", READ_FILE_CACHE_VARIANT)
+        assert json.loads(entry.read_text(encoding="utf-8"))["text"] == "kept text"
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root ignores mode bits",
+)
+class TestUnreadableSourceAfterParse:
+    """A source the write cannot probe skips the write, not the read.
+
+    ``Path.exists`` answers ``False`` for a file that is gone, but re-raises
+    ``PermissionError`` when a parent directory cannot be traversed: Python
+    3.12 ignores only ENOENT, ENOTDIR, EBADF and ELOOP. A permission change
+    or a volume going away between the parse and the write used to reach the
+    caller of a read that had already produced its text, and could replace
+    the parser's own ``ValueError``. Probing the source is cache work, like
+    the write it guards, so it is logged and dropped the same way.
+    """
+
+    def _mode_of(self, directory: Path) -> int:
+        return stat.S_IMODE(directory.stat().st_mode)
+
+    def test_a_source_that_cannot_be_probed_returns_its_text_and_stores_nothing(
+        self, tmp_path, cache_root, caplog
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        source_dir = path.parent
+        mode = self._mode_of(source_dir)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                source_dir.chmod(0o000)
+                return "text parsed before the directory went away"
+
+            return extract
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=document_cache.__name__):
+                outcome, release, thread = held_read(workspace, path, make_extract)
+                release.set()
+                thread.join(timeout=5)
+        finally:
+            source_dir.chmod(mode)
+
+        assert not thread.is_alive()
+        assert outcome == {"text": "text parsed before the directory went away"}
+        # The probe failed before the directory was created: no entry, not
+        # even an empty cache directory.
+        assert not cache_dir_for_workspace(workspace).exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if "Could not write document cache entry" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "PermissionError" in warnings[0].getMessage()
+
+    def test_a_source_that_cannot_be_probed_raises_the_parser_error_unchanged(
+        self, tmp_path, cache_root, caplog
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"report bytes")
+        source_dir = path.parent
+        mode = self._mode_of(source_dir)
+
+        def make_extract(entered, release):
+            def extract(_snapshot: str) -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                source_dir.chmod(0o000)
+                raise ValueError("this document could not be parsed")
+
+            return extract
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=document_cache.__name__):
+                outcome, release, thread = held_read(workspace, path, make_extract)
+                release.set()
+                thread.join(timeout=5)
+        finally:
+            source_dir.chmod(mode)
+
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), ValueError)
+        assert str(outcome["error"]) == "this document could not be parsed"
+        # The stored failure the ValueError would have produced is not written.
+        assert not cache_dir_for_workspace(workspace).exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if "Could not write document cache entry" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "PermissionError" in warnings[0].getMessage()
 
 
 def make_read_ops(tmp_path) -> WorkspaceFileOperations:
@@ -2277,3 +2515,398 @@ class TestReadFileIntegration:
         else:
             assert str(again.value) == f"cannot parse {source}"
             assert len(calls) == 2
+
+
+def age_on_disk(path: Path, *, now: float, seconds: float) -> None:
+    """Stamp ``path`` as if it had been written ``seconds`` before ``now``."""
+    stamp = now - seconds
+    os.utime(path, (stamp, stamp))
+
+
+class TestScopeDirectory:
+    """The directory a deletion names is the directory a read wrote."""
+
+    def test_a_trailing_task_segment_names_the_directory_reads_wrote(
+        self, tmp_path, cache_root
+    ):
+        workspace = make_workspace(
+            tmp_path,
+            owner_user_id=7,
+            scope_segments=("team-9", "tasks", "12"),
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+
+        written = cache_dir_for_workspace(workspace)
+        assert written == cache_dir_for_scope(7, ("team-9",))
+        assert written == cache_dir_for_scope(7, ("team-9", "tasks", "12"))
+        assert written == expected_scope_dir(
+            cache_root, owner_user_id=7, scope_segments=("team-9",)
+        )
+        assert written.is_dir()
+
+        remove_cached_documents(7, ("team-9", "tasks", "12"))
+
+        assert not written.exists()
+
+    def test_removing_a_scope_leaves_other_scopes_and_owners_alone(
+        self, tmp_path, cache_root
+    ):
+        mine = make_workspace(
+            tmp_path, name="mine", owner_user_id=7, scope_segments=("team-9",)
+        )
+        other_scope = make_workspace(
+            tmp_path, name="other-scope", owner_user_id=7, scope_segments=("team-8",)
+        )
+        other_owner = make_workspace(
+            tmp_path, name="other-owner", owner_user_id=8, scope_segments=("team-9",)
+        )
+        for workspace in (mine, other_scope, other_owner):
+            path = write_document(workspace, "report.pdf", b"bytes")
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+        removed = cache_dir_for_workspace(mine)
+        untouched = [
+            cache_dir_for_workspace(other_scope),
+            cache_dir_for_workspace(other_owner),
+        ]
+        assert removed.is_dir() and all(directory.is_dir() for directory in untouched)
+
+        remove_cached_documents(7, ("team-9",))
+
+        assert not removed.exists()
+        assert [
+            sorted(entry.name for entry in directory.iterdir())
+            for directory in untouched
+        ] == [
+            [entry_name(b"bytes")],
+            [entry_name(b"bytes")],
+        ]
+
+    def test_removing_a_scope_that_was_never_written_is_a_success(self, cache_root):
+        remove_cached_documents(7, ("team-9",))
+
+        assert not expected_scope_dir(
+            cache_root, owner_user_id=7, scope_segments=("team-9",)
+        ).exists()
+
+    def test_a_directory_the_other_deletion_removed_first_is_a_success(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        """Two deletions of one owner and scope can name the same directory.
+
+        Scope directories are shared by every task of an owner and scope, so
+        two deletions -- two tasks of that scope at once, a retry meeting the
+        attempt before it -- both name one directory. Whichever runs second
+        finds it gone and has nothing left to do: no writer and no new entry
+        are involved, so reporting a cleanup failure would be wrong.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        cache_dir = cache_dir_for_workspace(workspace)
+        assert cache_dir.is_dir()
+        real_rmtree = shutil.rmtree
+
+        def removed_by_the_other_deletion(directory, *args, **kwargs):
+            # Stands in for the deletion that wins the race between this call
+            # naming the directory and removing it: the directory really goes,
+            # and this call meets the gap it left.
+            real_rmtree(directory, *args, **kwargs)
+            raise FileNotFoundError(2, "No such file or directory", str(directory))
+
+        monkeypatch.setattr(
+            document_cache.shutil, "rmtree", removed_by_the_other_deletion
+        )
+
+        remove_cached_documents(7, ("team-9",))
+
+        assert not cache_dir.exists()
+
+    def test_a_listed_name_going_away_while_the_directory_stays_raises(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        """A removal that lost one name did not finish, and says so.
+
+        A writer renames its temporary file onto the entry's final name, and a
+        write's prune removes a sibling: either takes a name away after the
+        removal listed it. The directory is still there, holding what the
+        removal did not reach, so the cleanup failed and its caller has to
+        report it and retry.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        for name, payload in (("pair", b"one"), ("pair2", b"two")):
+            path = write_document(workspace, f"{name}.pdf", payload)
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract(name)
+            )
+        cache_dir = cache_dir_for_workspace(workspace)
+        gone, kept = sorted(cache_dir.iterdir())
+
+        def lose_one_listed_name(directory, *args, **kwargs):
+            gone.unlink()
+            raise FileNotFoundError(2, "No such file or directory", str(gone))
+
+        monkeypatch.setattr(document_cache.shutil, "rmtree", lose_one_listed_name)
+
+        with pytest.raises(FileNotFoundError):
+            remove_cached_documents(7, ("team-9",))
+
+        assert cache_dir.is_dir()
+        assert kept.is_file()
+
+    def test_a_failed_removal_reaches_the_caller(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+
+        def refuse(*args, **kwargs):
+            raise PermissionError("cache volume is read-only")
+
+        monkeypatch.setattr(document_cache.shutil, "rmtree", refuse)
+
+        with pytest.raises(PermissionError, match="read-only"):
+            remove_cached_documents(7, ("team-9",))
+        assert cache_dir_for_workspace(workspace).is_dir()
+
+
+class TestPeriodicSweep:
+    """The sweep that bounds how long text no read returns to stays on disk."""
+
+    def test_expired_entries_and_temp_files_go_and_fresh_ones_stay(
+        self, tmp_path, cache_root, clock
+    ):
+        expired = make_workspace(
+            tmp_path, name="expired", owner_user_id=7, scope_segments=("team-9",)
+        )
+        expired_path = write_document(expired, "old.pdf", b"old bytes")
+        cached_extraction(
+            expired, expired_path, READ_FILE_CACHE_VARIANT, CountingExtract("old")
+        )
+        fresh = make_workspace(
+            tmp_path, name="fresh", owner_user_id=7, scope_segments=("team-8",)
+        )
+        fresh_path = write_document(fresh, "new.pdf", b"new bytes")
+        cached_extraction(
+            fresh, fresh_path, READ_FILE_CACHE_VARIANT, CountingExtract("new")
+        )
+        expired_entry = expected_entry(expired, b"old bytes", READ_FILE_CACHE_VARIANT)
+        fresh_entry = expected_entry(fresh, b"new bytes", READ_FILE_CACHE_VARIANT)
+        stale_temp = expired_entry.parent / f".{expired_entry.name}.dead.tmp"
+        stale_temp.write_text("{}", encoding="utf-8")
+        live_temp = fresh_entry.parent / f".{fresh_entry.name}.live.tmp"
+        live_temp.write_text("{}", encoding="utf-8")
+        age_on_disk(expired_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        age_on_disk(stale_temp, now=clock.now, seconds=2 * 60 * 60)
+        age_on_disk(fresh_entry, now=clock.now, seconds=60)
+        age_on_disk(live_temp, now=clock.now, seconds=60)
+
+        prune_expired_documents()
+
+        assert not expired_entry.exists()
+        assert not stale_temp.exists()
+        assert fresh_entry.is_file()
+        assert live_temp.is_file()
+        # Emptied scope directories go with their last entry; one that still
+        # holds a fresh entry stays.
+        assert not expired_entry.parent.exists()
+        assert fresh_entry.parent.is_dir()
+
+    def test_a_missing_cache_root_is_not_an_error(self, cache_root, clock):
+        cache_dir = cache_root / "cache" / "read_file_documents"
+        assert not cache_dir.exists()
+
+        prune_expired_documents()
+
+        assert not cache_dir.exists()
+
+    def test_a_directory_removed_while_listed_is_skipped(
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
+    ):
+        """A deletion can remove a whole scope directory mid-sweep.
+
+        That is the deletion working, not the sweep failing: the directory is
+        skipped without a warning, and the sweep carries on with the rest.
+        """
+        going = make_workspace(
+            tmp_path, name="going", owner_user_id=7, scope_segments=("team-9",)
+        )
+        going_path = write_document(going, "going.pdf", b"going bytes")
+        cached_extraction(
+            going, going_path, READ_FILE_CACHE_VARIANT, CountingExtract("going")
+        )
+        staying = make_workspace(
+            tmp_path, name="staying", owner_user_id=7, scope_segments=("team-8",)
+        )
+        staying_path = write_document(staying, "staying.pdf", b"staying bytes")
+        cached_extraction(
+            staying, staying_path, READ_FILE_CACHE_VARIANT, CountingExtract("staying")
+        )
+        going_dir = cache_dir_for_workspace(going)
+        staying_entry = expected_entry(
+            staying, b"staying bytes", READ_FILE_CACHE_VARIANT
+        )
+        age_on_disk(staying_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+
+        real_prune = document_cache._prune_expired
+        deleted: list[str] = []
+
+        def remove_when_listed(cache_dir, **kwargs):
+            if cache_dir.name == going_dir.name:
+                deleted.append(cache_dir.name)
+                shutil.rmtree(cache_dir)
+            real_prune(cache_dir, **kwargs)
+
+        monkeypatch.setattr(document_cache, "_prune_expired", remove_when_listed)
+
+        prune_expired_documents()
+
+        assert deleted == [going_dir.name]
+        # A directory a deletion removed is not something the sweep reports:
+        # no warning, so a deletion racing the sweep stays out of the logs.
+        assert "Could not sweep document cache directory" not in caplog.text
+        # The directory that vanished cost only itself: the other scope was
+        # still swept.
+        assert not staying_entry.exists()
+
+    def test_turning_the_cache_off_leaves_old_entries_to_the_sweep(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", "0")
+        age_on_disk(entry, now=clock.now, seconds=1)
+
+        assert (
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("again")
+            )
+            == "again"
+        )
+        assert entry.is_file()
+
+        prune_expired_documents()
+
+        assert not entry.exists()
+
+    def test_a_directory_that_cannot_be_listed_does_not_end_the_sweep(
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
+    ):
+        """A scope directory this process cannot read costs only itself.
+
+        Permissions can change between deployments -- a volume created by
+        another uid, a release that runs as a different user -- and a
+        directory that cannot be listed used to end the sweep at that point on
+        every pass. The listing order is stable, so every directory behind it
+        would never be swept and its text would outlive any bound.
+        """
+        scopes = [("team-9",), ("team-8",), ("team-7",)]
+        entries = []
+        for index, scope in enumerate(scopes):
+            workspace = make_workspace(
+                tmp_path,
+                name=f"scope-{index}",
+                owner_user_id=7,
+                scope_segments=scope,
+            )
+            path = write_document(workspace, "report.pdf", b"bytes")
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+            entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+            age_on_disk(entry, now=clock.now, seconds=7 * DAY_SECONDS)
+            entries.append(entry)
+        cache_root_dir = cache_root / "cache" / "read_file_documents"
+        blocked = list(cache_root_dir.iterdir())[0]
+        blocked_entry = next(entry for entry in entries if entry.parent == blocked)
+        real_prune = document_cache._prune_expired
+
+        def cannot_list_one(cache_dir, **kwargs):
+            if cache_dir.name == blocked.name:
+                raise PermissionError("cache directory cannot be listed")
+            real_prune(cache_dir, **kwargs)
+
+        monkeypatch.setattr(document_cache, "_prune_expired", cannot_list_one)
+
+        prune_expired_documents()
+
+        # The directory that could not be listed was left alone, and the
+        # directories behind it were swept as usual.
+        assert blocked_entry.is_file()
+        for entry in entries:
+            if entry is not blocked_entry:
+                assert not entry.exists()
+        assert f"{blocked.name} (PermissionError)" in caplog.text
+        assert caplog.text.count("Could not sweep document cache directory") == 1
+
+    def test_a_directory_that_cannot_be_removed_is_logged_and_the_rest_are_swept(
+        self, tmp_path, cache_root, clock, monkeypatch, caplog
+    ):
+        """A directory that refuses removal must not end the sweep either.
+
+        A read-only mount or an ownership change makes ``rmdir`` of an emptied
+        scope directory fail. The entries in it were already removed, so there
+        is nothing to report to the caller and nothing to retry here: the
+        sweep logs which directory it could not finish and carries on with the
+        ones behind it.
+        """
+        kept = make_workspace(
+            tmp_path, name="kept", owner_user_id=7, scope_segments=("team-9",)
+        )
+        kept_path = write_document(kept, "kept.pdf", b"kept bytes")
+        cached_extraction(
+            kept, kept_path, READ_FILE_CACHE_VARIANT, CountingExtract("kept")
+        )
+        swept = make_workspace(
+            tmp_path, name="swept", owner_user_id=7, scope_segments=("team-8",)
+        )
+        swept_path = write_document(swept, "swept.pdf", b"swept bytes")
+        cached_extraction(
+            swept, swept_path, READ_FILE_CACHE_VARIANT, CountingExtract("swept")
+        )
+        kept_entry = expected_entry(kept, b"kept bytes", READ_FILE_CACHE_VARIANT)
+        swept_entry = expected_entry(swept, b"swept bytes", READ_FILE_CACHE_VARIANT)
+        age_on_disk(kept_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        age_on_disk(swept_entry, now=clock.now, seconds=7 * DAY_SECONDS)
+        blocked = kept_entry.parent
+        real_rmdir = Path.rmdir
+
+        def refuse_one(directory, *args, **kwargs):
+            if directory.name == blocked.name:
+                raise PermissionError("cache volume is read-only")
+            return real_rmdir(directory, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "rmdir", refuse_one)
+
+        prune_expired_documents()
+
+        # The entry was swept before the directory removal failed, and the
+        # other scope was swept in full.
+        assert not kept_entry.exists()
+        assert blocked.is_dir()
+        assert not swept_entry.exists()
+        assert not swept_entry.parent.exists()
+        assert f"{blocked.name} (PermissionError)" in caplog.text
+        assert caplog.text.count("Could not sweep document cache directory") == 1

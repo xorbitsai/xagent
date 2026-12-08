@@ -1582,17 +1582,24 @@ class DeleteTaskResponse(BaseModel):
     """``DELETE /v1/chat/tasks/{task_id}`` -> 200 response.
 
     The rows are gone when this is returned. The two flags say whether the
-    workspace or any other external resource (runtime-extension state, a
-    workspace that could not be removed) is still owed to the retry driver.
+    workspace or its parsed-document cache, or any other external resource
+    (runtime-extension state), is still owed to the retry driver.
     """
 
     task_id: int = Field(..., description="The deleted task's id.")
     workspace_cleanup_pending: bool = Field(
-        ..., description="The task workspace is still on disk and owed cleanup."
+        ...,
+        description=(
+            "The task workspace or its parsed document cache cleanup has not "
+            "been confirmed complete."
+        ),
     )
     external_cleanup_pending: bool = Field(
         ...,
-        description="The workspace or runtime-extension state is still owed cleanup.",
+        description=(
+            "The workspace, its parsed document cache, or runtime-extension "
+            "state is still owed cleanup."
+        ),
     )
 
 

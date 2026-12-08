@@ -4175,9 +4175,21 @@ def get_read_file_document_cache_ttl_seconds() -> int:
         1. XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS environment variable
         2. Default ``604800`` seconds (7 days)
 
-    ``0`` disables the cache entirely: ``read_file`` parses the document on
-    every call and writes nothing. Invalid values and negative numbers fall
-    back to the default.
+    The entries themselves are removed earlier than this when the task that
+    read them is deleted: deleting a task, redacting its content or deleting
+    only its files all remove the cache directory of the task's owner and
+    execution scope. What no deletion reaches is swept: a loop that runs
+    about once an hour deletes entries older than the longer of this lifetime
+    and the partial one, so document text stays on disk at most that much
+    plus roughly one sweep interval. A temporary file a killed write left
+    behind is not measured against either lifetime: it goes once it is an
+    hour old, a fixed bound the sweep applies whatever these settings are.
+
+    ``0`` disables the cache for new reads: ``read_file`` parses the document
+    on every call and writes nothing. Existing entries become eligible for the
+    hourly sweep once their file age reaches the longer of the two configured
+    lifetimes; this setting does not remove them. Invalid values and negative
+    numbers fall back to the default.
 
     Returns:
         Complete-result lifetime in seconds (>= 0).
@@ -4197,8 +4209,11 @@ def get_read_file_document_cache_partial_ttl_seconds() -> int:
 
     During this window the same content is served (or fails) from the cache
     instead of being parsed again. ``0`` stores neither a partial result nor a
-    failure, so every read parses again. Invalid values and negative numbers
-    fall back to the default.
+    failure, so every read parses again. Deleting the task removes these
+    entries with the rest of its scope's cache; ones a deletion does not
+    reach are removed by the hourly sweep once they are older than the longer
+    of the two lifetimes, not after this one. Invalid values and negative
+    numbers fall back to the default.
 
     Returns:
         Partial-result lifetime in seconds (>= 0).

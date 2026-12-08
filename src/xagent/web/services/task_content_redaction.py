@@ -30,9 +30,11 @@ Per task, in order
    and reports it ``failed``; the stored files it had already deleted stay
    deleted, so a ``failed`` task is partially cleaned and must be re-run.
 2. After the commit, the read caches are invalidated, the ephemeral
-   connector values dropped, the cached agent runtime evicted and the
-   workspace directory removed -- unless a turn that started after the
-   commit already owns the runtime (see :func:`_release_task_runtime`).
+   connector values dropped, the cached agent runtime evicted, and the
+   workspace directory and the parsed-document cache removed -- unless a turn
+   that started after the commit already owns the runtime (see
+   :func:`_release_task_runtime`). The document cache is keyed by owner and
+   scope rather than by runtime, so it is removed either way.
 
 Eviction is process-local. ``remove_agent`` drops the agent this process
 has cached; a host running several agent worker processes must evict the
@@ -62,6 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal, TypeVar, cast
 
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..models.task import Task
@@ -74,6 +77,8 @@ from .task_retention import retention_quiescent_condition
 from .task_workspace_cleanup import (
     WorkspaceCleanupTarget,
     capture_workspace_cleanup_target,
+    remove_task_document_cache,
+    unscoped_workspace_cleanup_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,13 +92,14 @@ class TaskContentRedactionReport:
 
     ``redacted`` includes tasks that were already redacted: the content is
     gone either way. ``cleanup_failed`` tasks had their rows redacted and
-    committed, but removing the workspace or cached runtime raised, or was
-    skipped because a later turn already owns the runtime; re-run the
-    redaction for them once they settle; any other process's cached agent
-    is never evicted here (see the module docstring). ``failed`` tasks raised
-    in their row redaction and were rolled back, but the stored files deleted
-    before the failure stay deleted: they are partially cleaned, their file
-    rows may name missing bytes, and they must be re-run.
+    committed, but removing the workspace, the parsed-document cache or the
+    cached runtime raised, or was skipped because a later turn already owns
+    the runtime; re-run the redaction for them once they settle; any other
+    process's cached agent is never evicted here (see the module docstring).
+    ``failed`` tasks raised in their row redaction and were rolled back, but
+    the stored files deleted before the failure stay deleted: they are
+    partially cleaned, their file rows may name missing bytes, and they must
+    be re-run.
     ``busy`` tasks are not settled and were left untouched -- see the module
     docstring for the states the host must cancel first; ``missing`` ones do
     not exist.
@@ -178,7 +184,7 @@ def _redact_rows(db: Session, task: Task, *, now: datetime) -> _RedactedRuntime:
 
 
 def _release_task_runtime(task_id: int, runtime: _RedactedRuntime) -> bool:
-    """Drop the in-memory state and the workspace of a redacted task.
+    """Drop the in-memory state, the workspace and the read cache of a task.
 
     ``remove_agent`` evicts this process's cached agent -- which still holds
     the conversation in memory -- and removes the workspace through it, or
@@ -189,6 +195,12 @@ def _release_task_runtime(task_id: int, runtime: _RedactedRuntime) -> bool:
     under it. That skip returns ``False``: the workspace still holds
     pre-redaction files and nothing else removes them, so the caller must
     re-run the redaction once that turn settles.
+
+    The parsed-document cache is removed next, from the same target: it lives
+    outside the workspace and holds the text of the files the redaction just
+    removed, so it is content the redaction owes. It is removed even when the
+    eviction was fenced off -- the directory is keyed by owner and scope, not
+    by runtime, and a later turn that still reads there simply parses again.
 
     A scope that will not resolve raises rather than degrading to the
     unscoped candidates: a redaction that cannot find the workspace must not
@@ -225,7 +237,9 @@ def _release_task_runtime(task_id: int, runtime: _RedactedRuntime) -> bool:
         # the task is reported ``cleanup_failed``.
         evict(None)
         raise
-    return evict(target)
+    released = evict(target)
+    remove_task_document_cache(target)
+    return released
 
 
 def redact_task_content(
@@ -309,14 +323,88 @@ class TaskFileDeletionReport:
     ``deleted`` tasks have no uploaded files left bound to them (including
     tasks that had none). ``failed`` tasks raised and were rolled back, but
     the stored files deleted before the failure stay deleted: they are
-    partially cleaned and must be re-run. ``busy`` and ``missing`` mean what
-    they mean for :class:`TaskContentRedactionReport`.
+    partially cleaned and must be re-run. A task whose files were deleted but
+    whose parsed-document cache could not be removed afterwards is reported
+    ``failed`` too, and so is one whose scope lookup ended on a database
+    driver error: the uploads are already gone, so a re-run of the same call
+    has only the cache removal left to do. A scope the resolver will not give
+    at all -- a workspace it reports gone, a persisted scope that does not
+    decode -- does not make a task ``failed``: the owner's unscoped cache
+    directory is cleared instead, the scoped one is left to its lifetime and
+    the sweep, and a warning names the task. Where the scope resolved, the
+    removal takes the text as it stood when the files went: the workspace's
+    copy of a file is not deleted with them, and a later read of that copy
+    parses it again and stores a fresh entry. ``busy`` and ``missing`` mean
+    what they mean for :class:`TaskContentRedactionReport`.
     """
 
     deleted: tuple[int, ...] = ()
     failed: tuple[int, ...] = ()
     busy: tuple[int, ...] = ()
     missing: tuple[int, ...] = ()
+
+
+def _delete_files(db: Session, task: Task) -> int:
+    """Delete one locked task's uploaded files; return its owner id.
+
+    The owner is what the post-commit cache cleanup names the directory by,
+    and it is read here, under the row lock, rather than from a second read
+    after the commit.
+    """
+    delete_task_files(db, task)
+    return int(task.user_id)
+
+
+def _remove_document_cache(task_id: int, owner_id: int) -> None:
+    """Remove the owner-and-scope directory the task's reads were cached in.
+
+    The scope is resolved now, off any activated turn, exactly as the content
+    redaction resolves it (:func:`_release_task_runtime`), and the removal is
+    the same whole-directory one -- but a scope that will not resolve does not
+    fail the task. The files are already deleted at this point, and a scope
+    that cannot be resolved -- a resolver that reports the workspace gone, a
+    persisted scope that does not decode -- answers the same way on every
+    re-run, so reporting ``failed`` would leave the host retrying a deletion
+    that can never finish. A failure to resolve is therefore caught here
+    rather than through the best-effort capture used before the task-level
+    deletion commits: that one logs an ERROR about a scoped workspace going
+    missing, and this path keeps the workspace. The warning records where the
+    cache went instead, and the owner's unscoped directory is cleared as the
+    full deletion's fallback does. The scoped directory is then left to its
+    lifetime and the sweep; that is the directory the warning reports as
+    unreachable.
+
+    A database error is not that case, but only one the driver raises: the
+    scope snapshot is read through its own session, and a driver failure
+    there (:class:`sqlalchemy.exc.DBAPIError` -- a locked database, a dropped
+    connection) can succeed on the next attempt, so it is raised for the
+    caller to report ``failed`` -- the host re-runs the deletion and the cache
+    is removed then. Every other error reads as a scope that will not
+    resolve: an ORM result-shape error such as the ``NoResultFound`` a host
+    resolver's ``.one()`` raises for a workspace row that is gone answers the
+    same way on every re-run, so it takes the fallback above and reports
+    ``deleted``. A database error a host resolver raises outside SQLAlchemy
+    is not retried either, for the same reason: only one raised through
+    SQLAlchemy reaches the caller as ``failed``.
+
+    A removal that raises still reaches the caller, which reports the task
+    ``failed``: the directory is still there, and a re-run removes it.
+    """
+    try:
+        target = capture_workspace_cleanup_target(
+            task_id, owner_id, prefer_active_scope=False
+        )
+    except DBAPIError:
+        raise
+    except Exception:
+        logger.warning(
+            "Task %s scope did not resolve; the scoped document cache is left "
+            "to its lifetime and the sweep",
+            task_id,
+            exc_info=True,
+        )
+        target = unscoped_workspace_cleanup_target(task_id, owner_id)
+    remove_task_document_cache(target)
 
 
 def delete_task_content_files(
@@ -335,7 +423,20 @@ def delete_task_content_files(
     The transcript, trace, task columns, cached agent and workspace
     directory are untouched -- the task keeps talking about files it no
     longer has, which is what a files-only deletion asks for. Read caches
-    are invalidated after each commit.
+    are invalidated after each commit, and the parsed-document cache of the
+    task's owner and scope is removed with them: it holds the text parsed out
+    of the files being deleted. That removal runs after the commit and can
+    fail, which is reported as ``failed`` -- see
+    :class:`TaskFileDeletionReport`; a database driver error while resolving
+    the scope is reported the same way, and a re-run finishes the removal. A
+    scope the resolver will not give at all is not one of those failures: the
+    owner's unscoped directory is cleared and the scoped one is left to the
+    sweep, because the files are already deleted and a ``failed`` report
+    would be re-run against the same stalled resolver forever. The
+    workspace's copy of a file is not deleted with it, so a later read of
+    that copy parses it again and stores a fresh entry: where the scope
+    resolved, no text of the file is left in the cache when it is deleted,
+    though the task's remaining copy can still be parsed again.
 
     Blocking (database, object storage and filesystem I/O); async callers
     run it in a worker thread.
@@ -349,7 +450,7 @@ def delete_task_content_files(
     for task_id in dict.fromkeys(task_ids):
         try:
             outcome = _run_on_quiescent_task(
-                db, task_id, lambda task: delete_task_files(db, task), now=now
+                db, task_id, lambda task: _delete_files(db, task), now=now
             )
         except Exception:
             logger.exception(
@@ -362,8 +463,18 @@ def delete_task_content_files(
                 busy.append(task_id)
             case "missing":
                 missing.append(task_id)
-            case None:
+            case int() as owner_id:
                 invalidate_task_cache(task_id)
+                try:
+                    _remove_document_cache(task_id, owner_id)
+                except Exception:
+                    logger.exception(
+                        "Task %s files were deleted but its document cache "
+                        "could not be removed; re-run the deletion",
+                        task_id,
+                    )
+                    failed.append(task_id)
+                    continue
                 deleted.append(task_id)
     return TaskFileDeletionReport(
         deleted=tuple(deleted),

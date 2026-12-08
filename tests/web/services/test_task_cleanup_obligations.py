@@ -46,6 +46,7 @@ def _uploads_root(tmp_path, monkeypatch) -> Path:
     uploads.mkdir()
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
     return uploads
 
 
@@ -60,7 +61,10 @@ def _workspace_target(
     base: Path, task_id: int, owner_id: int = 7
 ) -> WorkspaceCleanupTarget:
     return WorkspaceCleanupTarget(
-        task_id=task_id, owner_id=owner_id, base_dirs=(str(base),)
+        task_id=task_id,
+        owner_id=owner_id,
+        base_dirs=(str(base),),
+        scope_segments=(),
     )
 
 
@@ -918,3 +922,77 @@ async def test_the_loop_does_not_hot_loop_when_every_claim_fails(
         )
 
     assert sleeps == [1000.0]
+
+
+def _cached_document_directory(owner_id: int, scope_segments: tuple[str, ...]) -> Path:
+    """A cache directory the sweep and the deletions would both name."""
+    from xagent.core.tools.core.document_cache import cache_dir_for_scope
+
+    cache_dir = cache_dir_for_scope(owner_id, scope_segments)
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "entry.json").write_text("{}", encoding="utf-8")
+    return cache_dir
+
+
+@pytest.mark.asyncio
+async def test_the_driver_removes_the_cache_directory_the_locator_names(
+    sessions, tmp_path
+) -> None:
+    """A workspace obligation now releases the parsed-document cache too."""
+    base = tmp_path / "user_7"
+    workspace = _make_workspace(base, 68)
+    cache_dir = _cached_document_directory(7, ("team-5",))
+    _record(
+        sessions,
+        workspace_obligation(
+            WorkspaceCleanupTarget(
+                task_id=68,
+                owner_id=7,
+                base_dirs=(str(base),),
+                scope_segments=("team-5",),
+            )
+        ),
+    )
+
+    report = await run_cleanup_obligation_batch(sessions, now=NOW)
+
+    assert report.completed == 1
+    assert not workspace.exists()
+    assert not cache_dir.exists()
+    with sessions() as db:
+        assert list_cleanup_obligations(db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_locator_recorded_without_a_scope_leaves_the_cache_alone(
+    sessions, tmp_path
+) -> None:
+    """An obligation written before the locator carried ``scope_segments``.
+
+    The workspace is named by the candidates it does hold, so it is removed
+    and the obligation discharged; which cache directory belonged to that
+    task cannot be recovered, so none is touched and nothing fails.
+    """
+    from xagent.web.services.task_cleanup_obligations import CleanupObligation
+
+    base = tmp_path / "user_7"
+    workspace = _make_workspace(base, 69)
+    cache_dir = _cached_document_directory(7, ())
+    _record(
+        sessions,
+        CleanupObligation(
+            task_id=69,
+            owner_id=7,
+            kind=CleanupResourceKind.WORKSPACE,
+            key="",
+            locator={"base_dirs": [str(base)], "scope_resolved": True},
+        ),
+    )
+
+    report = await run_cleanup_obligation_batch(sessions, now=NOW)
+
+    assert report.completed == 1
+    assert not workspace.exists()
+    assert cache_dir.is_dir()
+    with sessions() as db:
+        assert list_cleanup_obligations(db) == []

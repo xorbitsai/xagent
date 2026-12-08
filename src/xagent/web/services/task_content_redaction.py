@@ -64,6 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal, TypeVar, cast
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..models.task import Task
@@ -358,16 +359,24 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
     The scope is resolved now, off any activated turn, exactly as the content
     redaction resolves it (:func:`_release_task_runtime`), and the removal is
     the same whole-directory one -- but a scope that will not resolve does not
-    fail the task. The files are already deleted at this point, and every
-    re-run would resolve the scope the same way, so reporting ``failed`` would
-    leave the host retrying a deletion that can never finish. A failure to
-    resolve is therefore caught here rather than through the best-effort
-    capture used before the task-level deletion commits: that one logs an
-    ERROR about a scoped workspace going missing, and this path keeps the
-    workspace. The warning records where the cache went instead, and the
-    owner's unscoped directory is cleared as the full deletion's fallback
-    does. The scoped directory is then left to its lifetime and the sweep;
-    that is the directory the warning reports as unreachable.
+    fail the task. The files are already deleted at this point, and a scope
+    that cannot be resolved -- a resolver that reports the workspace gone, a
+    persisted scope that does not decode -- answers the same way on every
+    re-run, so reporting ``failed`` would leave the host retrying a deletion
+    that can never finish. A failure to resolve is therefore caught here
+    rather than through the best-effort capture used before the task-level
+    deletion commits: that one logs an ERROR about a scoped workspace going
+    missing, and this path keeps the workspace. The warning records where the
+    cache went instead, and the owner's unscoped directory is cleared as the
+    full deletion's fallback does. The scoped directory is then left to its
+    lifetime and the sweep; that is the directory the warning reports as
+    unreachable.
+
+    A database error while resolving is not that case: the scope snapshot is
+    read through its own session, and a failure there (a locked SQLite
+    database, a dropped connection) can succeed on the next attempt, so it is
+    raised for the caller to report ``failed`` -- the host re-runs the
+    deletion and the cache is removed then.
 
     A removal that raises still reaches the caller, which reports the task
     ``failed``: the directory is still there, and a re-run removes it.
@@ -376,6 +385,8 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
         target = capture_workspace_cleanup_target(
             task_id, owner_id, prefer_active_scope=False
         )
+    except SQLAlchemyError:
+        raise
     except Exception:
         logger.warning(
             "Task %s scope did not resolve; the scoped document cache is left "

@@ -19,10 +19,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from tests.shared.auth_database import auth_db_override
 from tests.shared.execution_scope import register_scope_resolver
-from xagent.core.execution_scope import set_execution_scope_snapshot_loader
+from xagent.core.execution_scope import (
+    ExecutionScope,
+    set_execution_scope_snapshot_loader,
+)
 from xagent.core.file_storage.factory import (
     get_unscoped_file_storage,
     get_user_file_storage,
@@ -1004,6 +1008,58 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     ]
     assert len(warnings) == 1
     assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
+
+
+def test_a_retryable_scope_database_error_reports_failed_and_a_rerun_clears_it(
+    _roots: Path,
+) -> None:
+    """A database failure while resolving the scope is retried, not read as gone.
+
+    A locked database says nothing about whether the scope will ever resolve:
+    the next attempt can succeed, as this resolver's does. Reporting
+    ``deleted`` would leave the scoped directory on disk while the host is
+    told there is nothing left to do; the task is reported ``failed``
+    instead, and the re-run removes the directory.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    scoped = _write_cached_document(
+        _roots.parent / "probe",
+        name=f"scoped-{task_id}",
+        owner_id=owner_id,
+        scope_segments=("team-9",),
+    )
+    resolved: list[str] = []
+
+    def flaky_resolver(task_key: str) -> ExecutionScope:
+        resolved.append(task_key)
+        if len(resolved) == 1:
+            raise OperationalError(
+                "SELECT tasks.agent_config FROM tasks WHERE tasks.id = 1",
+                {},
+                Exception("database is locked"),
+            )
+        return ExecutionScope(
+            sandbox_key_suffix="team-9", workspace_segments=("team-9",)
+        )
+
+    register_scope_resolver(flaky_resolver)
+    try:
+        db = _direct_db_session()
+        try:
+            first = delete_task_content_files(db, [task_id])
+            assert first == TaskFileDeletionReport(failed=(task_id,))
+            assert scoped.is_dir()
+            second = delete_task_content_files(db, [task_id])
+        finally:
+            db.close()
+    finally:
+        register_scope_resolver(None)
+
+    assert second == TaskFileDeletionReport(deleted=(task_id,))
+    assert not scoped.exists()
 
 
 def test_a_failed_cache_removal_reports_failed_and_a_rerun_finishes(

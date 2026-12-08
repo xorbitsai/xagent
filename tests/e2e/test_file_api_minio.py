@@ -738,7 +738,8 @@ def test_file_routes_reject_cross_user_access_and_keep_minio_object(
             ("DELETE", f"/api/files/{file_id}"),
         ]:
             response = app.client.request(method, path, headers=other_headers)
-            assert response.status_code == 403
+            assert response.status_code == 404
+            assert response.json() == {"detail": "File not found"}
 
         assert minio_storage.exists(storage_key)
         assert minio_storage.object_bytes(storage_key) == b"source from minio\n"

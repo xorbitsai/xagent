@@ -602,3 +602,49 @@ def test_admin_models_accept_a_list_or_no_declaration():
     PublicMCPAppCreate(**base, launch_config={**launch, "read_only_tools": []})
     PublicMCPAppUpdate(launch_config={**launch, "read_only_tools": ["q"]})
     PublicMCPAppUpdate(launch_config=None)
+
+
+def _custom_server(allowed_tools: Any = None, **extra: Any):
+    from xagent.web.models.mcp import MCPServer
+
+    return MCPServer(
+        id=11,
+        name="my-own-server",
+        managed="external",
+        transport="streamable_http",
+        url="https://mcp.example.test/mcp",
+        allowed_tools=allowed_tools,
+        **extra,
+    )
+
+
+def _build_custom(db, server):
+    return asyncio.run(
+        _cfg(db)._build_mcp_server_config(
+            server=server, user_env_by_id={}, shared_env_by_id={}, env_source_by_id={}
+        )
+    )["config"]
+
+
+def test_owner_allowlist_reaches_the_connection_of_a_custom_server(catalog_db):
+    built = _build_custom(catalog_db, _custom_server(["a", "b"]))
+    assert built["read_only_tools"] == ["a", "b"]
+
+
+def test_custom_server_without_allowlist_is_unfiltered(catalog_db):
+    assert "read_only_tools" not in _build_custom(catalog_db, _custom_server(None))
+
+
+@pytest.mark.parametrize("stored", [[], "a", [1], ["a", " "], {"a": 1}])
+def test_malformed_stored_owner_allowlist_fails_closed(catalog_db, stored):
+    built = _build_custom(catalog_db, _custom_server(stored))
+    assert built["read_only_tools"] == stored
+    assert read_only_tool_names(built) == frozenset()
+
+
+def test_owner_allowlist_never_replaces_a_catalog_declaration(catalog_db):
+    from xagent.web.api.mcp import _ensure_catalog_app_server
+
+    server, _ = _ensure_catalog_app_server(catalog_db, "cosmos")
+    server.allowed_tools = ["query_items", "delete_everything"]
+    assert _build_custom(catalog_db, server)["read_only_tools"] == ["query_items"]

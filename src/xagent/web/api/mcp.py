@@ -15,7 +15,7 @@ import re
 import secrets
 import shlex
 import weakref
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -38,7 +38,7 @@ import httpx
 import idna
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import String
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import literal, text
@@ -63,6 +63,7 @@ from ...core.tools.adapters.vibe.connector_runtime import (
     ConnectorRuntimeError,
     validate_runtime_config_declaration,
 )
+from ...core.tools.adapters.vibe.mcp_tool_allowlist import is_valid_read_only_tools
 from ...core.tools.adapters.vibe.signed_upload import (
     SIGNED_UPLOAD_TRANSPORTS,
     signed_upload_settings_error,
@@ -199,6 +200,42 @@ _SIGNED_UPLOADS_FIELD_DESCRIPTION = (
 
 
 # Pydantic models for API
+_MAX_ALLOWED_TOOLS = 500
+_MAX_ALLOWED_TOOL_NAME_LENGTH = 256
+_ALLOWED_TOOLS_DESCRIPTION = (
+    "Raw MCP tool names the model may use on this server. Only these tools are "
+    "loaded; every other tool the server lists is dropped. Not a read-only "
+    "guarantee: it is exactly the set the owner chose."
+)
+_MAX_TEST_TOOL_DESCRIPTION_LENGTH = 1000
+
+
+def _validate_allowed_tools_value(value: Optional[list[str]]) -> Optional[list[str]]:
+    """Normalise a client-supplied allowlist; ``None`` means "not set".
+
+    An empty list is refused rather than stored: it would load no tools, and a
+    user who wants none should not connect the server.
+    """
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("Select at least one tool")
+    # The loader matches names exactly, so a name with edge whitespace would be
+    # stored and never match; reject it rather than rewrite a legitimate name.
+    if not is_valid_read_only_tools(value) or any(
+        name != name.strip() for name in value
+    ):
+        raise ValueError(
+            "allowed_tools must be a list of non-blank tool names without "
+            "leading or trailing whitespace"
+        )
+    if len(value) > _MAX_ALLOWED_TOOLS or any(
+        len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH for name in value
+    ):
+        raise ValueError("allowed_tools is too large")
+    return list(dict.fromkeys(value))
+
+
 class MCPServerCreate(BaseModel):
     """Request model for creating MCP server."""
 
@@ -223,6 +260,23 @@ class MCPServerCreate(BaseModel):
     )
     allow_delegated_authorization: bool = Field(
         False, description="Allow runtime Authorization header binding"
+    )
+    allowed_tools: Optional[list[str]] = Field(
+        None, description=_ALLOWED_TOOLS_DESCRIPTION
+    )
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
+    )
+
+
+class MCPServerAllowedToolsUpdate(BaseModel):
+    """Request model for setting a server's allowed tools."""
+
+    allowed_tools: list[str] = Field(..., description=_ALLOWED_TOOLS_DESCRIPTION)
+
+    _check_allowed_tools = field_validator("allowed_tools")(
+        _validate_allowed_tools_value
     )
 
 
@@ -303,6 +357,9 @@ class MCPServerResponse(BaseModel):
     signed_uploads: Optional[Any]
     signed_uploads_error: Optional[str]
     allow_delegated_authorization: bool
+    # The owner's tool allowlist as stored; None means every tool is loaded.
+    # Typed loosely so a malformed stored value cannot fail the response.
+    allowed_tools: Optional[Any] = None
     can_edit_global: bool
     transport_display: str
     created_at: Optional[str]
@@ -2551,6 +2608,9 @@ def _upsert_mcp_oauth_grant(
     )
     setattr(grant, "status", "active")
     setattr(grant, "revoked_at", None)
+    # A reconnect may reach a different external account; the old identity
+    # must not survive this token write.
+    setattr(grant, "account_identity", None)
     setattr(
         grant,
         "metadata_json",
@@ -3148,6 +3208,7 @@ def _db_server_to_response(
         signed_uploads=stored_signed_uploads,
         signed_uploads_error=signed_uploads_error,
         allow_delegated_authorization=bool(server.allow_delegated_authorization),
+        allowed_tools=getattr(server, "allowed_tools", None),
         can_edit_global=_check_mcp_permission(user_mcp, is_admin, require="edit"),
         transport_display=server.transport_display,
         created_at=_format_optional_datetime(server.created_at),
@@ -4640,6 +4701,7 @@ def _server_has_policy_beyond_catalog_identity(server: MCPServer) -> bool:
             "runtime_input_schema",
             "runtime_bindings",
             "signed_uploads",
+            "allowed_tools",
         )
     ):
         return True
@@ -5471,6 +5533,13 @@ def create_mcp_server(
                 detail=folded_name_conflict_detail(server_data.name),
             )
 
+        if server_data.allowed_tools is not None and isinstance(config.auth, Mapping):
+            if "app_id" in config.auth or "builtin_provenance" in config.auth:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="allowed_tools cannot be set on a catalog app connection",
+                )
+
         # Add server using manager
         manager.add_server(config)
 
@@ -5488,8 +5557,11 @@ def create_mcp_server(
         orm_server.allow_delegated_authorization = (
             server_data.allow_delegated_authorization
         )
+        orm_server.allowed_tools = server_data.allowed_tools
 
         # Create user-server association. The creator owns the global config.
+        # Only the creator is linked: a server made here is personal and is
+        # not shared with any team or other user.
         from xagent.core.utils.encryption import encrypt_env_dict
 
         encrypted_user_env = None
@@ -6867,8 +6939,159 @@ async def get_mcp_server_logs(
         )
 
 
+def _describe_connection_test_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
+    """Raw name, description and ``readOnlyHint`` of each tool a test listed.
+
+    ``read_only_hint`` is what the server claims, an untrusted hint: it is for
+    pre-selecting a checkbox, never for deciding what a tool may do.
+    """
+    from ...core.tools.adapters.vibe.mcp_adapter import MCPWriteHint
+
+    described: list[dict[str, Any]] = []
+    for tool in tools:
+        if len(described) >= _MAX_ALLOWED_TOOLS:
+            break
+        raw = getattr(tool, "mcp_tool", None)
+        name = getattr(raw, "name", None)
+        # A name the save endpoint would refuse cannot be offered for picking.
+        if (
+            not isinstance(name, str)
+            or not name
+            or name != name.strip()
+            or len(name) > _MAX_ALLOWED_TOOL_NAME_LENGTH
+        ):
+            continue
+        description = getattr(raw, "description", None)
+        described.append(
+            {
+                "name": name,
+                "description": (
+                    description[:_MAX_TEST_TOOL_DESCRIPTION_LENGTH]
+                    if isinstance(description, str)
+                    else ""
+                ),
+                "read_only_hint": getattr(tool, "write_hint", None)
+                is MCPWriteHint.READ_ONLY,
+            }
+        )
+    return described
+
+
 _TESTABLE_REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 _MCP_CONNECTION_TEST_FOLLOW_REDIRECTS = True
+
+
+def _is_positively_custom_server(
+    db: Session, server: MCPServer, owner_user_id: int
+) -> bool:
+    """Whether ``server`` is one user's own custom definition.
+
+    ``is_owner`` alone is not enough: the OAuth callback gives every user who
+    connects a shared app an ``is_owner`` link to the same definition. A custom
+    server has exactly one owner link (the caller's), claims no catalog or
+    built-in identity, and its name matches no catalog or built-in app.
+    """
+    auth = getattr(server, "auth", None)
+    if isinstance(auth, Mapping) and ("app_id" in auth or "builtin_provenance" in auth):
+        return False
+    if _is_reserved_catalog_name(db, server.name):
+        return False
+    if get_app_for_mcp_server(db, server) is not None:
+        return False
+    owner_ids = [
+        row[0]
+        for row in db.query(UserMCPServer.user_id)
+        .filter(
+            UserMCPServer.mcpserver_id == server.id,
+            UserMCPServer.is_owner.is_(True),
+        )
+        .all()
+    ]
+    return owner_ids == [owner_user_id]
+
+
+def _write_allowed_tools(
+    db: Session, user: User, server_id: int, value: Optional[list[str]]
+) -> MCPServerResponse:
+    """Set or clear the list for a custom server the caller exclusively owns.
+
+    404 when the caller has no link, 403 when the link is not an owner link or
+    the server is not a positively identified custom server (admins get no
+    bypass). The definition row is locked first and ownership is re-read after
+    the wait, so an owner removed while this request waited cannot commit.
+    """
+    link = (
+        db.query(UserMCPServer.id)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .first()
+    )
+    if link is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    server = (
+        db.query(MCPServer)
+        .filter(MCPServer.id == server_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    user_mcp = (
+        db.query(UserMCPServer)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .populate_existing()
+        .first()
+    )
+    if server is None or user_mcp is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    if not user_mcp.is_owner or not _is_positively_custom_server(
+        db, server, int(user.id)
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the owner of a custom server can change the allowed tools",
+        )
+    cast(Any, server).allowed_tools = value
+    db.commit()
+    db.refresh(server)
+    db.refresh(user_mcp)
+    return _db_server_to_response(
+        server,
+        user_mcp,
+        DatabaseMCPServerManager(db),
+        is_admin=getattr(user, "is_admin", False),
+    )
+
+
+@mcp_router.put("/servers/{server_id}/allowed-tools", response_model=MCPServerResponse)
+def set_mcp_server_allowed_tools(
+    server_id: int,
+    body: MCPServerAllowedToolsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Set the tools the model may use on a server the caller owns."""
+    return _write_allowed_tools(db, current_user, server_id, body.allowed_tools)
+
+
+@mcp_router.delete(
+    "/servers/{server_id}/allowed-tools", response_model=MCPServerResponse
+)
+def clear_mcp_server_allowed_tools(
+    server_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MCPServerResponse:
+    """Remove the allowlist so every tool the server lists is loaded again."""
+    return _write_allowed_tools(db, current_user, server_id, None)
 
 
 @mcp_router.post(
@@ -6927,6 +7150,9 @@ async def test_mcp_connection(
 
         projection = _project_mcp_tool_load_result(load_result)
         details: dict[str, Any] = {"tool_count": len(projection.tools)}
+        described_tools = _describe_connection_test_tools(projection.tools)
+        if described_tools:
+            details["tools"] = described_tools
         if projection.failures:
             details["failures"] = list(projection.failures)
         if projection.tools:

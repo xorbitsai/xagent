@@ -182,6 +182,9 @@ class MCPOAuthGrant(Base):  # type: ignore
     token_type = Column(String(50), nullable=False, default="Bearer")
     status = Column(String(50), nullable=False, default="active")
     metadata_json = Column("metadata", JSON, nullable=True)
+    # Host-resolved identity of the external account this grant authorizes.
+    # Kept apart from metadata_json, which token responses replace wholesale.
+    account_identity = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

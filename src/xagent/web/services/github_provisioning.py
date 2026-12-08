@@ -66,14 +66,22 @@ def join_binding(repository: str, hook_id: int) -> str:
 
 
 def resolve_github_account(
-    db: Session, *, user_id: int, oauth_account_id: int
+    db: Session,
+    *,
+    user_id: int,
+    oauth_account_id: int,
+    resource_owner_key: str | None = None,
 ) -> UserOAuth:
-    """Return the owner's ordinary GitHub grant, or raise with a safe message."""
+    """Return the GitHub grant in one owner namespace, or raise a safe message.
+
+    ``resource_owner_key=None`` is the ordinary namespace; a key selects only
+    accounts carrying exactly that key. There is no cross-namespace fallback.
+    """
     account = get_scoped_user_oauth_account(
         db,
         user_id=int(user_id),
         account_id=int(oauth_account_id),
-        resource_owner_key=None,
+        resource_owner_key=resource_owner_key,
     )
     if account is None or account.provider != GITHUB_OAUTH_PROVIDER:
         raise GithubProvisioningError(GITHUB_NO_ACCOUNT_ERROR)

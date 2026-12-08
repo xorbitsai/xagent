@@ -377,6 +377,13 @@ def _app_to_dict(app: "PublicMCPApp | CatalogRow") -> Dict[str, Any]:
         from .composio_auth import composio_app
 
         visible = visible and composio_app("google", "gmail") is not None
+    # QuickBooks connects through Composio only: where its Composio settings
+    # are not configured a connect is refused, so the tile stays hidden. Those
+    # settings are what roll it out to a deployment.
+    if app.app_id == "quickbooks":
+        from .composio_apps import COMPOSIO_APPS, composio_config_present
+
+        visible = visible and composio_config_present(COMPOSIO_APPS["quickbooks"])
 
     app_dict: Dict[str, Any] = {
         "id": app.app_id,
@@ -660,6 +667,7 @@ _CANONICAL_EMPTY_SERVER_FIELDS = (
     "runtime_input_schema",
     "runtime_bindings",
     "signed_uploads",
+    "allowed_tools",
     "docker_url",
     "docker_image",
     "docker_environment",

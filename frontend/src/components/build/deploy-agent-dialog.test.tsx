@@ -13,7 +13,8 @@ vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
 }))
 
-vi.mock("@/lib/utils", () => ({
+vi.mock("@/lib/utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/utils")>()),
   cn: (...values: Array<string | false | null | undefined>) =>
     values.filter(Boolean).join(" "),
   getApiUrl: () => "https://configured-api.example.test",
@@ -61,19 +62,26 @@ vi.mock("@/lib/deploy-agent-extension", () => ({
 }))
 
 vi.mock("@/lib/agent-channel-extension", () => ({
-  AgentChannelOption: ({ agent, onOpen }: { agent: { name: string }; onOpen: () => void }) => (
-    <button type="button" onClick={onOpen}>{`channel-option ${agent.name}`}</button>
+  // The bare button hands onOpen a click event, as an extension written before
+  // channel keys does with `onClick={onOpen}`.
+  AgentChannelOption: ({ agent, onOpen }: { agent: { name: string }; onOpen: (channel?: unknown) => void }) => (
+    <>
+      <button type="button" onClick={onOpen}>{`channel-option ${agent.name}`}</button>
+      <button type="button" onClick={() => onOpen("teams")}>channel-option-teams</button>
+    </>
   ),
   AgentChannelView: ({
     agent,
+    channel,
     onBack,
     onClose,
   }: {
     agent: { name: string }
+    channel?: string
     onBack: () => void
     onClose: () => void
   }) => (
-    <div data-testid="channel-view">
+    <div data-testid="channel-view" data-channel={channel ?? "none"}>
       {agent.name}
       <button type="button" onClick={onBack}>channel-back</button>
       <button type="button" onClick={onClose}>channel-close</button>
@@ -136,6 +144,9 @@ describe("DeployAgentDialog regional targets", () => {
         return Promise.resolve(
           jsonResponse({ enabled: false, available: null, reason: null }),
         )
+      }
+      if (url.endsWith("/api/agents/7/widget-appearance")) {
+        return Promise.resolve(jsonResponse({ welcome_message: "Hi from Acme" }))
       }
       if (url.endsWith("/api/agents/7/share-link")) {
         return Promise.resolve(
@@ -351,6 +362,32 @@ describe("DeployAgentDialog regional targets", () => {
     ).toBeTruthy()
   })
 
+  it("offers the agent's appearance settings in the embed view", async () => {
+    render(
+      <DeployAgentDialog
+        deployAgent={{ ...AGENT, logo_url: "/uploads/agent_logos/agent_7.png" }}
+        onClose={vi.fn()}
+        onUpdate={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByText("deploy_agent.options.embed.title"))
+    const slot = await screen.findByTestId("embed-extension")
+    const welcome = await screen.findByLabelText("widget_appearance_setting.welcome_message")
+    // The preview shows the agent as the widget does.
+    expect(screen.getByTestId("preview-agent-name")).toHaveTextContent("Regional agent")
+    expect(screen.getByTestId("preview-header").querySelector("img")).toHaveAttribute(
+      "src",
+      "https://configured-api.example.test/uploads/agent_logos/agent_7.png",
+    )
+
+    expect(welcome).toHaveValue("Hi from Acme")
+    expect(slot).toContainElement(welcome)
+    expect(apiRequestMock).toHaveBeenCalledWith(
+      "https://configured-api.example.test/api/agents/7/widget-appearance",
+    )
+  })
+
   it("shows neither the voice switch nor its snippet note when the widget is disabled", async () => {
     render(
       <DeployAgentDialog
@@ -372,6 +409,9 @@ describe("DeployAgentDialog regional targets", () => {
     ).not.toBeInTheDocument()
     expect(apiRequestMock).not.toHaveBeenCalledWith(
       expect.stringContaining("/widget-voice"),
+    )
+    expect(apiRequestMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("/widget-appearance"),
     )
   })
 
@@ -479,6 +519,20 @@ describe("DeployAgentDialog regional targets", () => {
       fireEvent.click(screen.getByText("channel-back"))
       expect(screen.queryByTestId("channel-view")).not.toBeInTheDocument()
       expect(screen.getByText("deploy_agent.options.embed.title")).toBeInTheDocument()
+    })
+
+    it("passes the option's channel key to the view and clears it on back", () => {
+      renderDialog()
+      fireEvent.click(screen.getByText("channel-option-teams"))
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "teams")
+      fireEvent.click(screen.getByText("channel-back"))
+      fireEvent.click(screen.getByText("channel-option Regional agent"))
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "none")
+    })
+
+    it("opens the view for initialChannel", () => {
+      renderDialog({ initialView: "channel", initialChannel: "teams" })
+      expect(screen.getByTestId("channel-view")).toHaveAttribute("data-channel", "teams")
     })
 
     it("closes through the view's onClose", () => {

@@ -1756,6 +1756,35 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
             },
         },
         {
+            "app_id": "quickbooks",
+            "name": "QuickBooks",
+            "description": "Connect to QuickBooks Online to query customers, vendors, invoices, bills, payments and other records, run reports such as profit and loss, balance sheet and aged receivables, and create, update, void, delete or email records with confirmation.",
+            "icon": "https://www.google.com/s2/favicons?domain=quickbooks.intuit.com&sz=128",
+            "transport": "oauth",
+            # Composio-only: there is no oauth_providers row for this
+            # provider. Every connect goes through Composio's managed
+            # QuickBooks app (composio_apps.COMPOSIO_APPS["quickbooks"]),
+            # which grants the one Accounting scope below.
+            "provider_name": "quickbooks",
+            "category": "Accounting",
+            "oauth_scopes": ["com.intuit.quickbooks.accounting"],
+            # Visible, but the catalog shows it only where its Composio
+            # settings are configured (mcp_apps): setting
+            # COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID is what rolls it out.
+            "is_visible_in_connector": True,
+            # No env_mapping: a Composio grant launches with Composio's ids
+            # instead (tools.config._composio_grant_env).
+            "launch_config": {
+                "command": "python",
+                "args": ["-m", "xagent.web.tools.mcp.quickbooks"],
+                "builtin_provenance": {
+                    "registry": "xagent",
+                    "app_id": "quickbooks",
+                    "version": 1,
+                },
+            },
+        },
+        {
             "app_id": "salesforce",
             "name": "Salesforce",
             "description": "Connect to Salesforce to query and manage records (accounts, contacts, leads, opportunities, and custom objects) with SOQL/SOSL, and browse object schemas.",

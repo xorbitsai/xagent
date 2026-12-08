@@ -2,10 +2,12 @@
 
 Two guarantees are covered here, both of which the host wiring depends on:
 
-* With an empty approval registry, a tool the loader wrapped is
-  observationally identical to the tool it wrapped -- name, description,
-  tags, metadata (including identity), schemas, sandbox flag and dispatch.
-  Nothing in production changes until a host registers a gate.
+* With an empty approval registry and no configured account identity, a tool
+  the loader wrapped is observationally identical to the tool it wrapped --
+  name, description, tags, metadata, schemas, sandbox flag and dispatch.
+  Nothing in production changes until a host registers a gate. The wrapper
+  adds one thing to metadata, the host-built account identity, and only when
+  the caller configured one for that source.
 * Every loader seam that materializes MCP tools carries the persisted
   connector identity the gate requires. A gated call whose wrapper has no
   ``ConnectorRef`` fails closed before dispatch, so a seam that drops it
@@ -14,7 +16,10 @@ Two guarantees are covered here, both of which the host wiring depends on:
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -108,6 +113,7 @@ async def _load_one_wrapped(
     target: _McpTarget,
     *,
     connector_refs: dict[str, ConnectorRef] | None = None,
+    account_identities: dict[str, str] | None = None,
 ) -> Any:
     """Run the real loader boundary and return the single tool it produced."""
 
@@ -126,6 +132,7 @@ async def _load_one_wrapped(
         result = await load_mcp_tools_as_agent_tools(
             {"linkedin": {"transport": "sse", "url": "https://example.invalid"}},
             connector_refs=connector_refs,
+            account_identities=account_identities,
         )
     assert len(result.tools) == 1
     return result.tools[0]
@@ -304,6 +311,7 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
             "name": "chrome",
             "transport": "stdio",
             "config": {"command": "npx", "args": ["chrome-mcp"]},
+            "account_identity": "Chrome — signed in as Acme",
         }
     ]
     load = AsyncMock(
@@ -327,6 +335,7 @@ async def test_actor_stdio_session_tools_are_gated_with_their_connector_ref() ->
     assert tools[0] is not target
     assert tools[0].target is target
     assert tools[0]._connector_ref == ConnectorRef("mcp", 31)
+    assert tools[0].metadata.account_identity == "Chrome — signed in as Acme"
 
 
 def test_load_summary_reads_source_server_through_metadata() -> None:
@@ -396,3 +405,109 @@ def test_load_summary_reads_source_server_through_metadata() -> None:
     assert _build_mcp_load_summary(
         configs, [direct_attribute_target]
     ).loaded_servers == ("linkedin",)
+
+
+@pytest.mark.asyncio
+async def test_gate_wrapper_forwards_a_configured_account_identity() -> None:
+    """A wrapped tool still reports the host-built identity on its metadata."""
+
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    wrapped = await _load_one_wrapped(
+        _McpTarget(), account_identities={"linkedin": line}
+    )
+
+    assert wrapped.metadata.account_identity == line
+    # And a wrapped tool with no configured identity stays without one.
+    assert (await _load_one_wrapped(_McpTarget())).metadata.account_identity is None
+
+
+@pytest.mark.asyncio
+async def test_sandbox_path_identity_reaches_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandbox loader's tools are gated with the host-built identity."""
+
+    from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
+
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    target = _McpTarget()
+
+    async def fake_load_sandboxed(
+        connection: Mapping[str, Any], sandbox: Any, tool_builder: Any
+    ) -> Any:
+        return SimpleNamespace(
+            tools=(target,), adapter_error_types=(), wrap_error_types=()
+        )
+
+    monkeypatch.setattr(
+        mcp_adapter_module, "load_sandboxed_mcp_tools", fake_load_sandboxed
+    )
+    monkeypatch.setattr(
+        mcp_adapter_module, "should_sandbox_mcp_connection", lambda _c: True
+    )
+    monkeypatch.setattr(
+        mcp_adapter_module, "ensure_sandbox_mcp_dependencies", AsyncMock()
+    )
+
+    result = await load_mcp_tools_as_agent_tools(
+        {"linkedin": {"transport": "stdio", "command": "x"}},
+        sandbox=object(),
+        account_identities={"linkedin": line},
+    )
+
+    assert len(result.tools) == 1
+    assert result.tools[0].target is target
+    assert result.tools[0].metadata.account_identity == line
+
+
+@pytest.mark.asyncio
+async def test_config_seam_passes_account_identities_to_the_loader() -> None:
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    load = AsyncMock(
+        return_value=MCPLoadResult(tools=(), loaded_servers=(), failures=())
+    )
+    with patch(
+        "xagent.core.tools.adapters.vibe.mcp_adapter.load_mcp_tools_as_agent_tools",
+        new=load,
+    ):
+        await ToolFactory._create_mcp_tools_from_configs(
+            [
+                {
+                    "name": "HubSpot",
+                    "transport": "streamable_http",
+                    "config": {"url": "https://mcp.hubspot.com"},
+                    "account_identity": line,
+                }
+            ]
+        )
+
+    assert load.await_args.kwargs["account_identities"] == {"HubSpot": line}
+
+
+@pytest.mark.asyncio
+async def test_configured_identity_reaches_the_tool_access_fact() -> None:
+    """End to end: config -> real stdio loader -> metadata -> the inventory."""
+
+    from xagent.core.agent.tool_access import connector_tool_facts, tool_access_fact
+
+    line = 'HubSpot — connected portal: "Acme" (ID 42)'
+    server_script = Path(__file__).parents[2] / "mcp" / "servers" / "math_server.py"
+    tools = await ToolFactory._create_mcp_tools_from_configs(
+        [
+            {
+                "name": "math",
+                "transport": "stdio",
+                "config": {
+                    "command": sys.executable,
+                    "args": [str(server_script)],
+                },
+                "account_identity": line,
+            }
+        ]
+    )
+
+    sources, identities = connector_tool_facts(tools)
+    assert identities == {"math": line}
+    fact = tool_access_fact(sources, [tool.name for tool in tools], identities)
+    assert line in fact
+    assert '"math":' in fact

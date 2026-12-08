@@ -853,9 +853,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         target: AbstractBaseTool,
         *,
         connector_ref: ConnectorRef | None,
+        account_identity: str | None = None,
     ) -> None:
         self._target = target
         self._connector_ref = connector_ref
+        self._account_identity = account_identity
 
     @property
     def target(self) -> AbstractBaseTool:
@@ -876,8 +878,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
     @property
     def metadata(self) -> ToolMetadata:
         metadata = self._target.metadata
+        update: dict[str, Any] = {}
+        if self._account_identity and not metadata.account_identity:
+            update["account_identity"] = self._account_identity
         if not _has_registrations():
-            return metadata
+            return metadata.model_copy(update=update) if update else metadata
         # ReAct fans one user response out to every interaction paused in a
         # concurrent batch, so two gated calls batched together can both be
         # settled by a single approval. A tool that can pause for approval
@@ -897,7 +902,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # when a tool declares no explicit value) so forcing it to False buys
         # no safety, while lying about a read-only tool's nature would
         # mis-describe every wrapped MCP tool to any future consumer.
-        return metadata.model_copy(update={"concurrency_safe": False})
+        return metadata.model_copy(update={**update, "concurrency_safe": False})
 
     @property
     def is_sandboxed(self) -> bool:
@@ -1210,8 +1215,12 @@ def gate_mcp_tools(
     *,
     connection: Mapping[str, Any] | None = None,
     connector_ref: ConnectorRef | None = None,
+    account_identity: str | None = None,
 ) -> list[AbstractBaseTool]:
     """Wrap tools where direct and sandboxed MCP transports converge."""
 
     ref = connector_ref or _connector_ref(connection or {})
-    return [MCPApprovalGateTool(tool, connector_ref=ref) for tool in tools]
+    return [
+        MCPApprovalGateTool(tool, connector_ref=ref, account_identity=account_identity)
+        for tool in tools
+    ]

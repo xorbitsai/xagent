@@ -35,6 +35,7 @@ def test_shutdown_loop_inventory_is_classified() -> None:
     singleton = {
         "stop_task_command_dispatcher",  # lease-owned work remains claimable
         "stop_orphan_upload_gc_task",
+        "stop_document_cache_prune_task",
         "stop_composio_reconcile_task",
         "stop_composio_missing_account_task",
         "stop_retention_purge_task",
@@ -59,6 +60,7 @@ def test_every_registered_singleton_loop_has_a_tick_fence_and_wakeup() -> None:
         run_task_lease_recovery_loop,
         run_task_auto_resume_loop,
         run_orphan_upload_gc_loop,
+        app.run_document_cache_prune_loop,
         run_uploaded_file_compensation_recovery_loop,
         run_cleanup_obligation_loop,
         run_retention_purge_loop,

@@ -7,16 +7,31 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
-def connector_tool_sources(tools: Sequence[Any]) -> dict[str, str]:
+def connector_tool_facts(
+    tools: Sequence[Any],
+) -> tuple[dict[str, str], dict[str, str]]:
     """Read public origin metadata, never account configuration or credentials."""
     sources: dict[str, str] = {}
+    identities: dict[str, str] = {}
     for tool in tools:
         metadata = getattr(tool, "metadata", None)
         name = getattr(metadata, "name", None) or getattr(tool, "name", None)
         source = getattr(metadata, "source_server", None)
+        identity = getattr(metadata, "account_identity", None)
         if isinstance(name, str) and isinstance(source, str) and source:
             sources[name] = source
-    return sources
+        if (
+            isinstance(source, str)
+            and source
+            and isinstance(identity, str)
+            and identity
+        ):
+            identities[source] = identity
+    return sources, identities
+
+
+def connector_tool_sources(tools: Sequence[Any]) -> dict[str, str]:
+    return connector_tool_facts(tools)[0]
 
 
 # Static: the rules for reading the connector-tool inventory. The inventory
@@ -38,11 +53,17 @@ TOOL_ACCESS_RULES = (
     "this call, use it to request the missing connection or uploaded/pasted "
     "data; otherwise report the missing source without claiming completion. "
     "Do not claim a connection is absent from the account just because this "
-    "task cannot access it."
+    "task cannot access it. When an inventory source is followed by a line "
+    "naming the account it is connected to, that line is a connection fact "
+    "supplied by the system for that source, not a tool result."
 )
 
 
-def tool_access_fact(sources: Mapping[str, str], tool_names: Sequence[str]) -> str:
+def tool_access_fact(
+    sources: Mapping[str, str],
+    tool_names: Sequence[str],
+    identities: Mapping[str, str] | None = None,
+) -> str:
     """Render current exposure as a fact, without claiming authorization."""
     exposed: dict[str, list[str]] = {}
     for name in tool_names:
@@ -52,6 +73,14 @@ def tool_access_fact(sources: Mapping[str, str], tool_names: Sequence[str]) -> s
     if not exposed and not generic_http:
         return ""
     inventory = json.dumps(exposed, ensure_ascii=True, sort_keys=True)
-    return (
+    fact = (
         f"Current connector-tool inventory (source -> exposed tool names): {inventory}."
     )
+    identity_lines = [
+        f"{source}: {identities[source]}"
+        for source in sorted(exposed)
+        if identities and identities.get(source)
+    ]
+    if identity_lines:
+        fact = f"{fact}\n" + "\n".join(identity_lines)
+    return fact

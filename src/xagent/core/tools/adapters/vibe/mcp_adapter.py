@@ -151,6 +151,15 @@ _HUBSPOT_TOOL_GUIDANCE = {
         "property value or to conclude that contact records are inaccessible. "
         "After resolving the internal property name, call search_crm_objects."
     ),
+    "get_organization_details": (
+        " Use this tool when the user asks which HubSpot account or portal "
+        "this connection targets, or whether it is connected to the wrong "
+        "account. Answer only from the account identity information it "
+        "actually returns, such as the account name or hub/portal ID; do not "
+        "infer the account from other tools' results. If it returns no such "
+        "information or the call fails, say you could not verify the account "
+        "instead of concluding one."
+    ),
     "get_user_details": (
         " Use this tool to verify contact read access when a contact record tool "
         "is unavailable or rejects a lookup. Report only the access status this "
@@ -6063,6 +6072,7 @@ async def load_mcp_tools_as_agent_tools(
     connection_map: Dict[str, Connection],
     *,
     connector_refs: Mapping[str, ConnectorRef] | None = None,
+    account_identities: Mapping[str, str] | None = None,
     name_prefix: str = "mcp_",
     visibility: Optional[ToolVisibility] = None,
     allow_users: Optional[List[str]] = None,
@@ -6077,6 +6087,8 @@ async def load_mcp_tools_as_agent_tools(
         connector_refs: Trusted persisted connector identities keyed by server
             name. These stay outside transport mappings so sandbox guests never
             receive host authorization identity.
+        account_identities: Host-built account identity lines keyed by server
+            name. Also kept outside transport mappings, for the same reason.
         name_prefix: Prefix for tool names (default: "mcp_")
         visibility: Tool visibility setting
         allow_users: List of allowed user IDs
@@ -6108,6 +6120,7 @@ async def load_mcp_tools_as_agent_tools(
         agent_tools: list[AbstractBaseTool] = []
         loaded_servers: list[str] = []
         failures: list[MCPServerLoadFailure] = []
+        account_identity = (account_identities or {}).get(server_name)
         try:
             logger.info(f"Loading tools from MCP server: {server_name}")
             sandbox_required = should_sandbox_mcp_connection(connection)
@@ -6246,6 +6259,7 @@ async def load_mcp_tools_as_agent_tools(
                     server_tools,
                     connection=connection,
                     connector_ref=(connector_refs or {}).get(server_name),
+                    account_identity=account_identity,
                 )
             )
             if server_tools:

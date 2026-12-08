@@ -28,8 +28,9 @@ import {
 } from "@/lib/deployment-config"
 import { DeployAgentEmbedExtension } from "@/lib/deploy-agent-extension"
 import { AgentChannelOption, AgentChannelView } from "@/lib/agent-channel-extension"
-import { buildWidgetSnippet, fetchAgentWidgetKey, getAgentWidgetVoice, isValidAllowedDomain, normalizeAllowedDomain, rotateAgentWidgetKey, setAgentWidgetVoice, updateAgentWidgetConfig } from "@/lib/agent-widget-config"
+import { agentWidgetAppearanceApi, buildWidgetSnippet, fetchAgentWidgetKey, getAgentWidgetVoice, isValidAllowedDomain, normalizeAllowedDomain, rotateAgentWidgetKey, setAgentWidgetVoice, updateAgentWidgetConfig } from "@/lib/agent-widget-config"
 import { WidgetVoiceSetting } from "@/components/build/widget-voice-setting"
+import { WidgetAppearanceSetting } from "@/components/build/widget-appearance-setting"
 
 export interface Agent {
   id: number
@@ -66,14 +67,18 @@ interface DeployAgentDialogProps {
   // so this dialog never nests its own Radix Dialog.
   onManageApiKey?: () => void
   onManageTriggers?: () => void
-  // "channel" opens the extension channel view (see lib/agent-channel-extension).
-  // Read on mount only: an always-mounted caller changing it later has no effect.
+  // "channel" opens the extension channel view (see lib/agent-channel-extension)
+  // for `initialChannel`, the extension's channel key.
+  // Both are read on mount only: an always-mounted caller changing them later
+  // has no effect.
   initialView?: "options" | "channel" | "embed" | "api" | "share"
+  initialChannel?: string
 }
 
-export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiKey, onManageTriggers, initialView = "options" }: DeployAgentDialogProps) {
+export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiKey, onManageTriggers, initialView = "options", initialChannel }: DeployAgentDialogProps) {
   const { t } = useI18n()
   const [activeView, setActiveView] = useState<"options" | "embed" | "api" | "share" | "channel">(initialView)
+  const [activeChannel, setActiveChannel] = useState<string | undefined>(initialChannel)
   const [apiTab, setApiTab] = useState<ApiSnippetTab>("curl")
   const [copiedSnippet, setCopiedSnippet] = useState(false)
   const [copiedShareLink, setCopiedShareLink] = useState(false)
@@ -421,6 +426,7 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
       // Reset state when closing
       setTimeout(() => {
         setActiveView("options")
+        setActiveChannel(undefined)
         setApiTab("curl")
       }, 300)
     }
@@ -482,7 +488,8 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
       {activeView === "channel" && deployAgent ? (
         <AgentChannelView
           agent={deployAgent}
-          onBack={() => setActiveView("options")}
+          channel={activeChannel}
+          onBack={() => { setActiveView("options"); setActiveChannel(undefined) }}
           onClose={() => handleOpenChange(false)}
         />
       ) : (
@@ -505,7 +512,10 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
                 {deployAgent && (
                   <AgentChannelOption
                     agent={deployAgent}
-                    onOpen={() => setActiveView("channel")}
+                    onOpen={(channel?: unknown) => {
+                      setActiveChannel(typeof channel === "string" ? channel : undefined)
+                      setActiveView("channel")
+                    }}
                   />
                 )}
                 {deploymentOptions.map((option) => (
@@ -656,6 +666,14 @@ export function DeployAgentDialog({ deployAgent, onClose, onUpdate, onManageApiK
                     key={agentId}
                     load={() => getAgentWidgetVoice(agentId)}
                     save={(enabled) => setAgentWidgetVoice(agentId, enabled)}
+                  />
+                )}
+                {deployAgent?.widget_enabled && (
+                  <WidgetAppearanceSetting
+                    key={`appearance-${agentId}`}
+                    agentName={deployAgent.name}
+                    agentLogoUrl={deployAgent.logo_url}
+                    {...agentWidgetAppearanceApi(agentId)}
                   />
                 )}
                 <div className="space-y-2">

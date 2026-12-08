@@ -1293,7 +1293,7 @@ def test_kb_search_normalizes_padded_collection_name(test_env, temp_uploads):
             used_rerank=False,
         )
 
-    async def _capture_access_check(collection, _user, hide_missing=True):
+    async def _capture_access_check(collection, _user, **_kwargs):
         # Fail immediately if the unsanitized collection name is passed
         assert collection == "team notes", (
             f"Expected sanitized 'team notes', got '{collection}'"
@@ -1324,8 +1324,8 @@ def test_kb_search_normalizes_padded_collection_name(test_env, temp_uploads):
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_access_hide_missing_uses_single_visible_listing():
-    """hide_missing=True should not trigger a second global list_collections call."""
+async def test_ensure_collection_access_denial_uses_single_visible_listing():
+    """A non-creating caller is denied without a second global list_collections call."""
     from fastapi import HTTPException
 
     from xagent.core.tools.core.RAG_tools.core.schemas import ListCollectionsResult
@@ -1349,42 +1349,11 @@ async def test_ensure_collection_access_hide_missing_uses_single_visible_listing
         return_value=visible_only,
     ) as mock_list:
         with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access(
-                "missing-or-forbidden", user, hide_missing=True
-            )
+            await _ensure_collection_access("missing-or-forbidden", user)
 
     assert exc_info.value.status_code == 403
     assert "Access denied for collection" in str(exc_info.value.detail)
     mock_list.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_ensure_collection_access_returns_404_when_collection_absent_globally():
-    """When collection metadata does not exist globally, access check should return 404."""
-    from types import SimpleNamespace
-
-    from fastapi import HTTPException
-
-    from xagent.web.api.kb import _ensure_collection_access
-
-    user = MagicMock()
-    user.id = 1
-    user.is_admin = False
-
-    visible = SimpleNamespace(collections=[])
-    all_collections = SimpleNamespace(collections=[])
-
-    with patch(
-        "xagent.web.api.kb._list_collections_with_retry",
-        new_callable=AsyncMock,
-        side_effect=[visible, all_collections],
-    ) as mock_list:
-        with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access("team-a", user, hide_missing=False)
-
-    assert exc_info.value.status_code == 404
-    assert "Collection not found" in str(exc_info.value.detail)
-    assert mock_list.await_count == 2
 
 
 def test_rename_collision_detail_keeps_the_owner_id_out_of_the_response():
@@ -1518,8 +1487,8 @@ async def test_ensure_collection_access_returns_409_when_creating_taken_name():
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_access_keeps_403_when_reaching_others_collection():
-    """Without allow_create the caller targets an existing collection: still 403."""
+async def test_ensure_collection_access_hides_a_foreign_name_without_global_lookup():
+    """Without allow_create, another tenant's name answers 403 like a missing one."""
     from types import SimpleNamespace
 
     from fastapi import HTTPException
@@ -1531,18 +1500,18 @@ async def test_ensure_collection_access_keeps_403_when_reaching_others_collectio
     user.is_admin = False
 
     visible = SimpleNamespace(collections=[])
-    all_collections = SimpleNamespace(collections=[SimpleNamespace(name="test")])
 
     with patch(
         "xagent.web.api.kb._list_collections_with_retry",
         new_callable=AsyncMock,
-        side_effect=[visible, all_collections],
-    ):
+        return_value=visible,
+    ) as mock_list:
         with pytest.raises(HTTPException) as exc_info:
-            await _ensure_collection_access("test", user, hide_missing=False)
+            await _ensure_collection_access("test", user)
 
     assert exc_info.value.status_code == 403
     assert "Access denied for collection: test" in str(exc_info.value.detail)
+    mock_list.assert_awaited_once()
 
 
 def test_kb_delete_physical_cleanup_failure_preserves_uploaded_file_records(

@@ -2284,6 +2284,29 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
             in_place_edits=("zoho_desk_update_ticket",),
         ),
     ),
+    "quickbooks": ConnectorChecks(
+        "quickbooks",
+        # The L3 probe reads the connected company, which covers that tool.
+        # The rest waits for a live company (ITDEV-1136).
+        reads=(_declared_l3("quickbooks"),),
+        exemptions=_exemptions(
+            issue=_TIER_2,
+            reads=(
+                "quickbooks_query",
+                "quickbooks_get_entity",
+                "quickbooks_get_report",
+            ),
+            writes=(
+                "quickbooks_create_entity",
+                "quickbooks_delete_entity",
+                "quickbooks_send_entity",
+            ),
+            in_place_edits=(
+                "quickbooks_update_entity",
+                "quickbooks_void_entity",
+            ),
+        ),
+    ),
     "cosmos": ConnectorChecks(
         "cosmos",
         reads=(

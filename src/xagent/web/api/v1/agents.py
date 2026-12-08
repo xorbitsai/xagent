@@ -1,6 +1,6 @@
 """SDK management endpoints for user-owned agents."""
 
-from typing import Any
+from typing import Any, assert_never
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 
@@ -30,6 +30,7 @@ from ...services.agent_management import (
     AgentConnectorsSnapshot,
     AgentCreateSpec,
     AgentDetailSnapshot,
+    AgentListLimitError,
     AgentManagementRuntime,
     AgentResponseSnapshot,
     AgentSummarySnapshot,
@@ -322,10 +323,11 @@ async def update_agent(
         get_user_from_personal_key
     ),
 ) -> V1AgentDetail:
-    """Change the name, description, instructions, execution mode or model
-    slots of an agent.
+    """Change the name, description, instructions, execution mode, model
+    slots, suggested prompts or prompt context fields of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
+    ``suggested_prompts`` and ``prompt_context_fields`` are replaced as a whole.
     The response is the configuration after the change, read again once it is
     stored. It is 404 if the holder can no longer see the agent by then,
     although the change is stored.
@@ -333,6 +335,13 @@ async def update_agent(
     user, key = authed
     _reject_null_fields(request)
     changes = request.model_dump(exclude_unset=True)
+    if request.prompt_context_fields is not None:
+        # Stored in the shape POST /v1/agents and the web app store, every
+        # key present: exclude_unset above would drop a declaration's unset
+        # description.
+        changes["prompt_context_fields"] = [
+            declaration.model_dump() for declaration in request.prompt_context_fields
+        ]
     if changes.get("models") == {}:
         # Naming no slot changes nothing, as an empty body does.
         del changes["models"]
@@ -350,6 +359,20 @@ async def update_agent(
             f"{e.field} can be at most {e.limit} characters unless it is no "
             f"longer than the stored {e.field}.",
         )
+    except AgentListLimitError as e:
+        if e.kind == "count":
+            message = (
+                f"{e.field} can have at most {e.limit} entries unless it has "
+                f"no more than the stored {e.field}."
+            )
+        elif e.kind == "item_length":
+            message = (
+                f"A new entry of {e.field} must be 1 to {e.limit} characters "
+                "long and not only whitespace."
+            )
+        else:
+            assert_never(e.kind)
+        raise V1ApiError(V1ErrorCode.INVALID_INPUT, 400, message)
     except DuplicateAgentNameError:
         raise V1ApiError(
             V1ErrorCode.INVALID_INPUT, 400, "Agent with this name already exists."
@@ -361,6 +384,75 @@ async def update_agent(
             _unusable_models_message(e.rejections),
             details={"models": e.rejections},
         )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
+@router.post("/{agent_id}/publish", response_model=V1AgentDetail)
+async def publish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Publish an agent the key holder can manage, as the web app does.
+
+    A published agent can be used through the public chat widget (when it is
+    enabled and the request's origin is allowed), the share link (when sharing
+    is on), A2A, by other agents that call it, and in workforces. Starting a task with a
+    runtime key or a personal key does not depend on this.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is already published is returned as it is: nothing is written and
+    ``published_at`` keeps its value. The response is the configuration read
+    again once the change is stored. It is 404 if the holder can no longer see
+    the agent by then, although the change is stored. A 500 may come after the
+    change was stored; sending the request again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=True,
+    )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
+@router.post("/{agent_id}/unpublish", response_model=V1AgentDetail)
+async def unpublish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Unpublish an agent the key holder can manage, as the web app does.
+
+    The public chat widget, the share link, A2A, other agents and workforces
+    no longer take this agent into new work. Work they already started is not
+    stopped: a chat turn in progress finishes, and an agent or workforce run
+    that could call this agent when it started may still call it. Starting a
+    task with a runtime key or a personal key is not affected.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is not published is returned as it is and nothing is written. The
+    response is the configuration read again once the change is stored. It is
+    404 if the holder can no longer see the agent by then, although the change
+    is stored. A 500 may come after the change was stored; sending the request
+    again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=False,
+    )
     if detail is None:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
     return _agent_detail(detail)

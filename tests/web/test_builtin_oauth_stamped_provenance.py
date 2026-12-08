@@ -50,8 +50,10 @@ STAMPED_BUILTIN_OAUTH_APPS = {
     "sharepoint": "microsoft",
     "whatsapp": "meta",
 }
-# Stamped too, but hidden until verified, so the actor paths refuse them.
-HIDDEN_STAMPED_BUILTIN_OAUTH_APPS = {"zendesk", "shopify", "zoho-desk"}
+# Stamped too, but hidden, so the actor paths refuse them: hidden until
+# verified, or (QuickBooks) shown only where its Composio settings are
+# configured, which they are not here.
+HIDDEN_STAMPED_BUILTIN_OAUTH_APPS = {"zendesk", "shopify", "zoho-desk", "quickbooks"}
 
 
 @pytest.fixture

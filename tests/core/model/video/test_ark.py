@@ -371,6 +371,8 @@ def test_operator_approval_cannot_unlock_metadata_addresses(monkeypatch):
 
 
 def test_env_configured_base_url_is_checked_too(monkeypatch):
+    # The constructor reads this variable first; an inherited value must not win.
+    monkeypatch.delenv("VOLCENGINE_ARK_BASE_URL", raising=False)
     monkeypatch.setenv("ARK_BASE_URL", "http://10.0.0.1/api/v3")
 
     model = ArkVideoModel(api_key="test-key")

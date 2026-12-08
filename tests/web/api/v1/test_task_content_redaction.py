@@ -10,6 +10,7 @@ a redacted task rather than failing on missing content.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
@@ -18,14 +19,25 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm.exc import NoResultFound
 
 from tests.shared.auth_database import auth_db_override
 from tests.shared.execution_scope import register_scope_resolver
-from xagent.core.execution_scope import set_execution_scope_snapshot_loader
+from xagent.core.execution_scope import (
+    ExecutionScope,
+    set_execution_scope_snapshot_loader,
+)
 from xagent.core.file_storage.factory import (
     get_unscoped_file_storage,
     get_user_file_storage,
 )
+from xagent.core.tools.core.document_cache import (
+    READ_FILE_CACHE_VARIANT,
+    cache_dir_for_workspace,
+    cached_extraction,
+)
+from xagent.core.workspace import TaskWorkspace
 from xagent.web.api.chat import chat_router
 from xagent.web.models.auth_database import get_auth_db
 from xagent.web.models.chat_message import TaskChatMessage
@@ -128,6 +140,13 @@ def _roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("XAGENT_EXTERNAL_UPLOAD_DIRS", "")
     monkeypatch.setenv("XAGENT_FILE_STORAGE_URI", (tmp_path / "objects").as_uri())
+    # The parsed-document cache would otherwise write under a developer's own
+    # storage root; its lifetimes are pinned so a write is never skipped.
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
+    monkeypatch.delenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv(
+        "XAGENT_READ_FILE_DOCUMENT_CACHE_PARTIAL_TTL_SECONDS", raising=False
+    )
     get_unscoped_file_storage.cache_clear()
     register_scope_resolver(None)
     set_execution_scope_snapshot_loader(load_task_execution_scope_snapshot)
@@ -163,6 +182,37 @@ def _settled_task(full_key: str, agent_id: int) -> int:
     finally:
         db.close()
     return task_id
+
+
+def _owner_id(task_id: int) -> int:
+    db = _direct_db_session()
+    try:
+        return int(db.query(Task.user_id).filter(Task.id == task_id).one()[0])
+    finally:
+        db.close()
+
+
+def _write_cached_document(
+    base: Path,
+    *,
+    name: str,
+    owner_id: int,
+    scope_segments: tuple[str, ...] = (),
+) -> Path:
+    """Cache one parsed document the way a read does; return its directory.
+
+    The workspace is built from the same owner and scope a task's reads run
+    under, and written through ``cached_extraction`` rather than by hand, so
+    the directory returned is exactly the one the deletion side has to name.
+    """
+    workspace = TaskWorkspace(name, str(base / name), scope_segments=scope_segments)
+    workspace.owner_user_id = owner_id
+    document = workspace.input_dir / "report.pdf"
+    document.write_bytes(b"%PDF-1.4 cached bytes")
+    cached_extraction(
+        workspace, document, READ_FILE_CACHE_VARIANT, lambda _path: "parsed text"
+    )
+    return cache_dir_for_workspace(workspace)
 
 
 def _seed_content(task_id: int, uploads: Path) -> tuple[str, Path, Path]:
@@ -433,6 +483,60 @@ def test_redaction_is_idempotent(_roots: Path) -> None:
         assert task.updated_at.replace(tzinfo=UTC) == UPDATED_AT
     finally:
         db.close()
+
+
+def test_redaction_clears_the_parsed_document_cache_of_the_tasks_scope(
+    _roots: Path,
+) -> None:
+    """The cache holds the text parsed out of the files the redaction removes.
+
+    The workspace goes either way; what this pins is the second directory, the
+    one outside the workspace, whose name only the owner and scope can give.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    probe = _roots.parent / "probe"
+    cache_dir = _write_cached_document(
+        probe, name=f"probe-{task_id}", owner_id=owner_id
+    )
+    other_scope = _write_cached_document(
+        probe,
+        name=f"other-scope-{task_id}",
+        owner_id=owner_id,
+        scope_segments=("team-9",),
+    )
+    other_owner = _write_cached_document(
+        probe, name=f"other-owner-{task_id}", owner_id=owner_id + 1
+    )
+
+    assert _redact([task_id]) == TaskContentRedactionReport(redacted=(task_id,))
+
+    assert not cache_dir.exists()
+    assert other_scope.is_dir()
+    assert other_owner.is_dir()
+
+
+def test_a_failed_cache_removal_reports_cleanup_failed(
+    _roots: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows are already redacted, so the cleanup is what failed."""
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _, _, workspace = _seed_content(task_id, _roots)
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise PermissionError("cache volume is read-only")
+
+    monkeypatch.setattr(task_content_redaction, "remove_task_document_cache", refuse)
+
+    report = _redact([task_id])
+
+    assert report == TaskContentRedactionReport(cleanup_failed=(task_id,))
+    # The workspace eviction ran before the failing step.
+    assert not workspace.exists()
+    assert set(_content_counts(task_id).values()) == {0}
 
 
 def test_a_cleanup_failure_is_reported_and_the_batch_continues(
@@ -825,3 +929,184 @@ def test_files_only_deletion_removes_files_and_keeps_the_conversation(
         assert len(_file_ids(busy_id)) == 1
     finally:
         db.close()
+
+
+def test_files_only_deletion_clears_the_parsed_document_cache(_roots: Path) -> None:
+    """Deleting the files must not leave the text parsed out of them.
+
+    The conversation and the workspace stay; the cache does not, because what
+    it holds is the content of the files that were just deleted.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _, _, workspace = _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    cache_dir = _write_cached_document(
+        _roots.parent / "probe", name=f"probe-{task_id}", owner_id=owner_id
+    )
+
+    db = _direct_db_session()
+    try:
+        report = delete_task_content_files(db, [task_id])
+    finally:
+        db.close()
+
+    assert report == TaskFileDeletionReport(deleted=(task_id,))
+    assert not cache_dir.exists()
+    assert workspace.exists()
+
+
+@pytest.mark.parametrize(
+    "unresolvable_error",
+    [
+        RuntimeError("host workspace was removed"),
+        NoResultFound("No row was found when one was required"),
+    ],
+    ids=["runtime-error", "orm-no-result-found"],
+)
+def test_files_only_deletion_survives_an_unresolvable_scope(
+    _roots: Path,
+    caplog: pytest.LogCaptureFixture,
+    unresolvable_error: Exception,
+) -> None:
+    """A scope that will not resolve must not turn a finished deletion into ``failed``.
+
+    The files are already deleted when the cache is cleaned up, and a re-run
+    asks the same resolver the same question, so a ``failed`` report would be
+    retried forever -- whether the resolver rejects with a plain error or an
+    ORM query of a workspace row that is gone raises ``NoResultFound``, which
+    is a SQLAlchemy error but not one the database driver reports. The owner's
+    unscoped directory is cleared instead -- the fallback the full deletion
+    degrades to -- and the scoped one is left to its lifetime and the sweep,
+    with a warning naming the task. A files-only deletion keeps the workspace,
+    so the capture must not report the missing scoped workspace as an ERROR
+    that needs reconciliation: one warning about where the cache went is the
+    whole story.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    probe = _roots.parent / "probe"
+    scoped = _write_cached_document(
+        probe, name=f"scoped-{task_id}", owner_id=owner_id, scope_segments=("team-9",)
+    )
+    unscoped = _write_cached_document(
+        probe, name=f"unscoped-{task_id}", owner_id=owner_id
+    )
+
+    def unresolvable(_task_id: str) -> None:
+        raise unresolvable_error
+
+    register_scope_resolver(unresolvable)
+    try:
+        db = _direct_db_session()
+        try:
+            report = delete_task_content_files(db, [task_id])
+        finally:
+            db.close()
+    finally:
+        register_scope_resolver(None)
+
+    assert report == TaskFileDeletionReport(deleted=(task_id,))
+    assert not unscoped.exists()
+    assert scoped.is_dir()
+    assert f"Task {task_id} scope did not resolve" in caplog.text
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert errors == []
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and "scope did not resolve" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
+
+
+def test_a_retryable_scope_database_error_reports_failed_and_a_rerun_clears_it(
+    _roots: Path,
+) -> None:
+    """A database failure while resolving the scope is retried, not read as gone.
+
+    A locked database says nothing about whether the scope will ever resolve:
+    the next attempt can succeed, as this resolver's does. Reporting
+    ``deleted`` would leave the scoped directory on disk while the host is
+    told there is nothing left to do; the task is reported ``failed``
+    instead, and the re-run removes the directory.
+    """
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    owner_id = _owner_id(task_id)
+    scoped = _write_cached_document(
+        _roots.parent / "probe",
+        name=f"scoped-{task_id}",
+        owner_id=owner_id,
+        scope_segments=("team-9",),
+    )
+    resolved: list[str] = []
+
+    def flaky_resolver(task_key: str) -> ExecutionScope:
+        resolved.append(task_key)
+        if len(resolved) == 1:
+            raise OperationalError(
+                "SELECT tasks.agent_config FROM tasks WHERE tasks.id = 1",
+                {},
+                Exception("database is locked"),
+            )
+        return ExecutionScope(
+            sandbox_key_suffix="team-9", workspace_segments=("team-9",)
+        )
+
+    register_scope_resolver(flaky_resolver)
+    try:
+        db = _direct_db_session()
+        try:
+            first = delete_task_content_files(db, [task_id])
+            assert first == TaskFileDeletionReport(failed=(task_id,))
+            assert scoped.is_dir()
+            second = delete_task_content_files(db, [task_id])
+        finally:
+            db.close()
+    finally:
+        register_scope_resolver(None)
+
+    assert second == TaskFileDeletionReport(deleted=(task_id,))
+    assert not scoped.exists()
+
+
+def test_a_failed_cache_removal_reports_failed_and_a_rerun_finishes(
+    _roots: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host re-runs ``failed``; only the cache removal is left by then."""
+    agent_id, full_key = _create_agent_with_key()
+    task_id = _settled_task(full_key, agent_id)
+    _seed_content(task_id, _roots)
+    cache_dir = _write_cached_document(
+        _roots.parent / "probe", name=f"probe-{task_id}", owner_id=_owner_id(task_id)
+    )
+    real_remove = task_content_redaction.remove_task_document_cache
+    attempts: list[int] = []
+
+    def flaky_remove(target: Any) -> None:
+        attempts.append(target.task_id)
+        if len(attempts) == 1:
+            raise PermissionError("cache volume is read-only")
+        real_remove(target)
+
+    monkeypatch.setattr(
+        task_content_redaction, "remove_task_document_cache", flaky_remove
+    )
+
+    db = _direct_db_session()
+    try:
+        first = delete_task_content_files(db, [task_id])
+        assert first == TaskFileDeletionReport(failed=(task_id,))
+        assert cache_dir.is_dir()
+        second = delete_task_content_files(db, [task_id])
+    finally:
+        db.close()
+
+    assert second == TaskFileDeletionReport(deleted=(task_id,))
+    assert not cache_dir.exists()

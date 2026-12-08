@@ -80,6 +80,7 @@ ERROR_ENVELOPE_SERVER_MODULES = frozenset(
         "planner",
         "posthog",
         "powerpoint",
+        "quickbooks",
         "salesforce",
         "sharepoint",
         "shopify",

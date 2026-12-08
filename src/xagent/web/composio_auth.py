@@ -2,15 +2,17 @@
 
 While our own app approvals are pending, a connector can use Composio's app
 instead: Facebook and Instagram (``meta`` provider), Gmail and Google Drive
-(``google`` provider), and Salesforce. Each app in
+(``google`` provider), and Salesforce. QuickBooks has no native client at
+all and connects only this way. Each app in
 ``COMPOSIO_APPS`` names its own provider and has its own switch (for example
 ``XAGENT_FACEBOOK_AUTH_BACKEND``; set to ``composio``) and selects this flow
 for its new connects only; Meta Ads and WhatsApp share the ``meta`` provider
 and stay native, as do the other Google apps. Each app reads its identity its
 own way; Composio's Instagram toolkit uses Instagram Login, so its identity
 comes from ``graph.instagram.com``, Gmail and Drive read Google's OIDC
-``sub``, and Salesforce reads the userinfo on the org's own host, taken from
-the connected account.
+``sub``, Salesforce reads the userinfo on the org's own host, taken from
+the connected account, and QuickBooks reads the CompanyInfo of the company
+(realm) the connected account names and is keyed by that realm.
 
 The browser makes three trips, all to one shared callback URL whatever the
 app's provider (``shared_callback_url``: ``XAGENT_COMPOSIO_CALLBACK_URL``, or
@@ -351,8 +353,9 @@ def _identity_host_invalid_page(app_id: str) -> HTMLResponse:
         return _reject("composio_rejected").response
     return _page(
         f"{app.label} wasn't connected",
-        f"The {app.label} account Composio returned doesn't name an address "
-        f"this app can use, so {app.label} wasn't connected.",
+        f"The {app.label} account Composio returned doesn't name "
+        f"{app.identity_host_noun} this app can use, so {app.label} wasn't "
+        "connected.",
         f"Close this window, select Connect again, and {app.identity_host_help}",
         status_code=400,
     )
@@ -774,12 +777,22 @@ def fetch_provider_user_id(
             "parameters": [
                 {"name": name, "value": value, "type": "query"}
                 for name, value in app.identity_params
+            ]
+            + [
+                {"name": name, "value": value, "type": "header"}
+                for name, value in app.identity_headers
             ],
         },
     )
     data = payload.get("data") if isinstance(payload, dict) else None
     upstream_status = payload.get("status") if isinstance(payload, dict) else None
-    provider_user_id = data.get(app.identity_field) if isinstance(data, dict) else None
+    provider_user_id: object = None
+    if isinstance(data, dict):
+        provider_user_id = (
+            data.get(app.identity_field)
+            if isinstance(app.identity_field, str)
+            else app.identity_field(data, account)
+        )
     if (
         not 200 <= status < 300
         or type(upstream_status) is not int

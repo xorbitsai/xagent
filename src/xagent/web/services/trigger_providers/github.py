@@ -138,6 +138,20 @@ def _text(value: object) -> str | None:
     return str(value)[:_TEXT_LIMIT]
 
 
+def _timestamp(value: object) -> str | int | float | None:
+    """A GitHub timestamp: ISO-8601 text, or epoch seconds (push ``repository``).
+
+    Anything else in an untrusted payload is dropped rather than coerced.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return value[:_TEXT_LIMIT]
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
 def _user(value: object) -> dict[str, Any] | None:
     if not isinstance(value, dict) or not value.get("login"):
         return None
@@ -160,6 +174,10 @@ def _pull_request(value: object) -> dict[str, Any] | None:
         "base_ref": base.get("ref"),
         "head_ref": head.get("ref"),
         "body": _text(value.get("body")),
+        "created_at": _timestamp(value.get("created_at")),
+        "closed_at": _timestamp(value.get("closed_at")),
+        "updated_at": _timestamp(value.get("updated_at")),
+        "merged_at": _timestamp(value.get("merged_at")),
     }
 
 
@@ -179,6 +197,9 @@ def _issue(value: object) -> dict[str, Any] | None:
         ],
         "is_pull_request": "pull_request" in value,
         "body": _text(value.get("body")),
+        "created_at": _timestamp(value.get("created_at")),
+        "closed_at": _timestamp(value.get("closed_at")),
+        "updated_at": _timestamp(value.get("updated_at")),
     }
 
 
@@ -235,6 +256,7 @@ def normalize_github_event(
             "full_name": full_name,
             "url": repo.get("html_url"),
             "private": repo.get("private"),
+            "default_branch": _text(repo.get("default_branch")),
         },
         "sender": _user(payload.get("sender")),
     }
@@ -250,6 +272,7 @@ def normalize_github_event(
         body["review"] = _comment_like(payload.get("review"))
     elif event == "push":
         head_commit = payload.get("head_commit")
+        body["repository"]["pushed_at"] = _timestamp(repo.get("pushed_at"))
         pusher = payload.get("pusher")
         all_commits = payload.get("commits")
         body.update(
@@ -262,7 +285,10 @@ def normalize_github_event(
                 "deleted": payload.get("deleted"),
                 "forced": payload.get("forced"),
                 "pusher": pusher.get("name") if isinstance(pusher, dict) else None,
-                "head_commit": _commits([head_commit])[0]
+                "head_commit": {
+                    **_commits([head_commit])[0],
+                    "timestamp": _timestamp(head_commit.get("timestamp")),
+                }
                 if isinstance(head_commit, dict)
                 else None,
                 "commit_count": len(all_commits)
@@ -400,6 +426,7 @@ class GithubProvider:
                     db,
                     user_id=identity.user_id,
                     oauth_account_id=current.oauth_account_id,
+                    resource_owner_key=current.resource_owner_key,
                 )
                 # Refresh commits, which also ends the row lock: reload after.
                 token = await ensure_fresh_token(db, account)
@@ -498,9 +525,9 @@ class GithubProvider:
         if not callback_id:
             return  # never had a callback URL, so no hook can point at it
         try:
-            account_id = self.validate_config(
-                config if isinstance(config, dict) else {}
-            ).oauth_account_id
+            stored = self.validate_config(config if isinstance(config, dict) else {})
+            account_id = stored.oauth_account_id
+            owner_key = stored.resource_owner_key
         except TriggerConfigError:
             logger.warning(
                 "GitHub trigger %s has no usable account in its config; "
@@ -511,7 +538,10 @@ class GithubProvider:
             return
         try:
             account = resolve_github_account(
-                db, user_id=user_id, oauth_account_id=account_id
+                db,
+                user_id=user_id,
+                oauth_account_id=account_id,
+                resource_owner_key=owner_key,
             )
             # Refresh commits, so it runs before the row lock is taken.
             token = await ensure_fresh_token(db, account)

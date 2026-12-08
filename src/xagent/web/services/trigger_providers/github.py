@@ -176,6 +176,7 @@ def _pull_request(value: object) -> dict[str, Any] | None:
         "body": _text(value.get("body")),
         "created_at": _timestamp(value.get("created_at")),
         "closed_at": _timestamp(value.get("closed_at")),
+        "updated_at": _timestamp(value.get("updated_at")),
         "merged_at": _timestamp(value.get("merged_at")),
     }
 
@@ -198,6 +199,7 @@ def _issue(value: object) -> dict[str, Any] | None:
         "body": _text(value.get("body")),
         "created_at": _timestamp(value.get("created_at")),
         "closed_at": _timestamp(value.get("closed_at")),
+        "updated_at": _timestamp(value.get("updated_at")),
     }
 
 

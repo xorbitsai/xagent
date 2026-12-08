@@ -34,6 +34,7 @@ def _issue(**extra: Any) -> dict[str, Any]:
         "body": "text",
         "created_at": "2026-12-01T10:00:00Z",
         "closed_at": None,
+        "updated_at": "2026-12-01T10:05:00Z",
         **extra,
     }
 
@@ -53,6 +54,7 @@ def _pr(**extra: Any) -> dict[str, Any]:
         "created_at": "2026-12-01T10:00:00Z",
         "closed_at": "2026-12-02T11:00:00Z",
         "merged_at": "2026-12-02T11:00:00Z",
+        "updated_at": "2026-12-02T11:00:01Z",
         **extra,
     }
 
@@ -90,6 +92,7 @@ def test_issue_opened_keeps_created_at_and_null_closed_at() -> None:
     assert "pushed_at" not in body["repository"]
     assert body["issue"]["created_at"] == "2026-12-01T10:00:00Z"
     assert body["issue"]["closed_at"] is None
+    assert body["issue"]["updated_at"] == "2026-12-01T10:05:00Z"
 
 
 def test_issue_closed_keeps_closed_at() -> None:
@@ -119,9 +122,10 @@ def test_pull_request_merged_keeps_all_timestamps() -> None:
     assert pr["created_at"] == "2026-12-01T10:00:00Z"
     assert pr["closed_at"] == "2026-12-02T11:00:00Z"
     assert pr["merged_at"] == "2026-12-02T11:00:00Z"
+    assert pr["updated_at"] == "2026-12-02T11:00:01Z"
 
 
-def test_pull_request_review_and_open_pr_carry_null_merge_fields() -> None:
+def test_open_pull_request_carries_null_merge_fields() -> None:
     pr = _pr(state="open", merged=False, closed_at=None, merged_at=None)
     body = _normalize(
         "pull_request",
@@ -136,6 +140,7 @@ def test_timestamps_absent_from_payload_become_none() -> None:
     body = _normalize("pull_request", {"action": "opened", "pull_request": bare_pr})
     assert body["pull_request"]["created_at"] is None
     assert body["pull_request"]["merged_at"] is None
+    assert body["pull_request"]["updated_at"] is None
     assert body["repository"]["default_branch"] is None
 
 
@@ -160,6 +165,12 @@ def test_push_without_head_commit_or_pushed_at() -> None:
     body = _normalize("push", payload)
     assert body["head_commit"] is None
     assert body["repository"]["pushed_at"] is None
+
+
+def test_push_without_head_commit_keeps_numeric_pushed_at() -> None:
+    body = _normalize("push", _push(head_commit=None, deleted=True))
+    assert body["head_commit"] is None
+    assert body["repository"]["pushed_at"] == 1764672000
 
 
 @pytest.mark.parametrize("event", ["create", "delete"])

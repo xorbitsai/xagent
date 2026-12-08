@@ -43,6 +43,7 @@ from ...core.execution_scope import resolve_execution_scope
 from ...core.file_storage import get_user_file_storage, normalize_storage_key
 from ...core.tools.adapters.vibe.file_tool import read_file
 from ...core.tools.core import pptx_conversion
+from ...core.tools.core.document_cache import remove_cached_document
 from ...core.tools.core.file_analysis import collect_pptx_slide_blocks
 from ...core.utils.svg import rasterize_svg_bytes
 from ...core.workspace import scoped_user_root
@@ -102,10 +103,13 @@ from ..services.managed_file_ref import (
     DurableStorageOperationError,
     ManagedFileRef,
     UploadedFileLocalPathRecord,
+    _checksum_to_sha256_hex,
+    _sha256_file,
     guess_media_type,
     log_durable_storage_fault,
 )
 from ..services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+from ..services.task_workspace_cleanup import capture_workspace_cleanup_target
 from ..services.uploaded_file_cleanup_publication import (
     FilePublicationUnavailable,
     async_managed_copy,
@@ -2669,6 +2673,88 @@ async def backfill_files(
         raise HTTPException(status_code=500, detail=f"Backfill failed: {str(e)}") from e
 
 
+def _document_cache_sha256(
+    file_record: Optional[UploadedFile], file_path: Path
+) -> Optional[str]:
+    """Return the sha256 that names the deleted file's document cache entries.
+
+    Entries are addressed by the content they were parsed from, so the digest
+    has to be taken while the file is still there. A record whose upload
+    reached durable storage carries the verified checksum of those bytes, and
+    that is used as it stands. A record from before checksums and a legacy path
+    with no record at all fall back to hashing the local file here, on the
+    request that is deleting it -- the same synchronous file work that request
+    already does, and only those older files reach it.
+
+    Returns:
+        The digest, or None when the record has no usable checksum and the
+        local file is not there to hash: nothing names the entries, so they are
+        left to their lifetime and the sweep.
+    """
+    if file_record is not None:
+        checksum = _checksum_to_sha256_hex(str(file_record.checksum or ""))
+        if checksum is not None:
+            return checksum
+    if not file_path.is_file():
+        return None
+    return _sha256_file(file_path)
+
+
+def _remove_document_cache_entries(
+    file_id: str,
+    file_record: Optional[UploadedFile],
+    owner_user_id: int,
+    sha256: str,
+) -> None:
+    """Delete the entries that hold a deleted file's text.
+
+    The owner is the file's, not the caller's: an admin may be deleting someone
+    else's file, and it was that owner's reads that wrote the entries. Its reads
+    ran under the owner's unscoped directory or, when the file belongs to a
+    task, under that task's scope, so both are cleared -- with the same scope
+    capture the other deletion paths use. The two can name one directory, and
+    then the entries are removed once.
+
+    A scope that will not resolve does not reach the caller: the file and its
+    row are already deleted, so a retry finds nothing and answers 404, and
+    raising would report a deletion that did happen as a failure. The unscoped
+    directory is cleared instead and the scoped one is left to its lifetime and
+    the sweep, with a warning naming the task. That covers every error,
+    including a database driver error -- unlike the files-only task deletion,
+    which reports one and leaves the host a re-run to finish with; a synchronous
+    delete request has no such re-run.
+
+    A removal that fails is handled the same way: the warning names the file id
+    and never its name or path, and what it left is removed by the sweep.
+    """
+    scopes: list[tuple[str, ...]] = [()]
+    task_id = None if file_record is None else file_record.task_id
+    if task_id is not None:
+        try:
+            target = capture_workspace_cleanup_target(
+                task_id, owner_user_id, prefer_active_scope=False
+            )
+        except Exception:
+            logger.warning(
+                "Task %s scope did not resolve; the document cache entries of "
+                "file %s in that scope are left to their lifetime and the sweep",
+                task_id,
+                file_id,
+                exc_info=True,
+            )
+        else:
+            scopes.append(target.scope_segments or ())
+    try:
+        for scope_segments in dict.fromkeys(scopes):
+            remove_cached_document(owner_user_id, scope_segments, sha256)
+    except Exception as exc:
+        logger.warning(
+            "Could not remove the document cache entries of file %s (%s)",
+            file_id,
+            type(exc).__name__,
+        )
+
+
 @file_router.delete("/{file_id:path}")
 async def delete_file(
     file_id: str,
@@ -2688,6 +2774,9 @@ async def delete_file(
 
     _ensure_under_uploads(file_path, owner_user_id)
     legacy_cache_source = file_path.resolve() if file_record is None else None
+    # The document cache entry is addressed by content, so the digest that
+    # names it is taken before anything is deleted.
+    document_cache_sha256 = _document_cache_sha256(file_record, file_path)
 
     if file_record:
         storage_key = str(file_record.storage_key or "")
@@ -2735,6 +2824,14 @@ async def delete_file(
     else:
         assert legacy_cache_source is not None
         delete_legacy_preview_caches(legacy_cache_source)
+
+    # Runs after the source file is gone, so a read still parsing it cannot
+    # publish its entry back (``document_cache._write_entry`` stores nothing
+    # once the path it was given is gone).
+    if document_cache_sha256 is not None:
+        _remove_document_cache_entries(
+            file_id, file_record, owner_user_id, document_cache_sha256
+        )
 
     return {
         "success": True,

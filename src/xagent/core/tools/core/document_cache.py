@@ -29,7 +29,12 @@ whose uploaded files are deleted all remove the whole owner-and-scope
 directory their reads wrote to. The cache is not inside the workspace -- it is
 shared by every task of that scope -- so it is removed by the deletion paths
 themselves, from the same owner and scope they captured
-(:func:`remove_cached_documents`). What no deletion reaches is bounded in
+(:func:`remove_cached_documents`). Deleting one uploaded file removes the
+entries holding that file's content instead, from the file owner's unscoped
+directory and from the scope of the task the file belongs to
+(:func:`remove_cached_document`); an entry read in another scope, and one
+written by a host that scopes its tasks while the file belongs to none, is
+left to its lifetime and the sweep. What no deletion reaches is bounded in
 time: a sweep the web application runs about once an hour removes entries
 older than the longer of the two lifetimes and the abandoned temporary files a
 killed write left behind (:func:`prune_expired_documents`), so document text
@@ -318,6 +323,44 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
         # One of the names the removal listed went away while it ran, and the
         # directory itself is still there: the removal did not finish.
         raise
+
+
+def remove_cached_document(
+    owner_user_id: int, scope_segments: Sequence[str], sha256: str
+) -> None:
+    """Delete every entry holding one document's text from one scope.
+
+    This is the single-file half of :func:`remove_cached_documents`. An entry
+    is named by the sha256 of the bytes it was parsed from, so a document's
+    entries are the names in the scope directory that start with that digest,
+    whatever the format and variant each of them is for. Because the name is
+    addressed by content rather than by file, a second file in the same owner
+    and scope holding the same bytes in the same format has its entry removed
+    along with this one, and its next read parses the document again -- the
+    same outcome as that read's entry being missing.
+
+    The directory itself stays, even when this leaves it empty: the sweep
+    removes an empty one, and another task of the scope may be writing to it
+    in the same instant. Temporary files a killed write left behind are not
+    this call's to remove either; the sweep removes those by their own age.
+    Nothing here takes a key's lock, so a read running now can publish its
+    entry while or after this runs, and what it publishes is what it parses.
+
+    Args:
+        owner_user_id: The owner whose scope directory to remove entries from.
+        scope_segments: The execution scope's ``workspace_segments``, with or
+            without the trailing per-task segment.
+        sha256: Lowercase hex digest of the document's bytes -- the first field
+            of every entry name that belongs to it.
+
+    Raises:
+        OSError: from removing a matching entry -- a read-only directory, an
+            entry that cannot be unlinked. A scope directory that is not there
+            holds no entry to remove and does not raise.
+    """
+    cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+    for entry in cache_dir.glob(f"{sha256}-*.json"):
+        entry.unlink(missing_ok=True)
 
 
 def prune_expired_documents() -> None:

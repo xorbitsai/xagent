@@ -30,6 +30,7 @@ from xagent.core.tools.core.document_cache import (
     cache_dir_for_workspace,
     cached_extraction,
     prune_expired_documents,
+    remove_cached_document,
     remove_cached_documents,
 )
 from xagent.core.tools.core.workspace_file_tool import (
@@ -2683,6 +2684,113 @@ class TestScopeDirectory:
         with pytest.raises(PermissionError, match="read-only"):
             remove_cached_documents(7, ("team-9",))
         assert cache_dir_for_workspace(workspace).is_dir()
+
+
+class TestSingleDocumentRemoval:
+    """Removing the entries of one deleted upload, and nothing else."""
+
+    def test_every_entry_of_the_document_goes_and_another_document_stays(
+        self, tmp_path, cache_root
+    ):
+        """One digest, two formats: both entries name the same content.
+
+        The format is part of the key, so a document read as a ``.pdf`` and as
+        a ``.csv`` has two entries under one digest. Both are the deleted
+        file's text, and another document's entry is not.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        payload = b"same bytes"
+        for name in ("report.pdf", "report.csv"):
+            path = write_document(workspace, name, payload)
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+        other = write_document(workspace, "other.pdf", b"another document")
+        cached_extraction(
+            workspace, other, READ_FILE_CACHE_VARIANT, CountingExtract("other")
+        )
+        removed = [
+            expected_entry(workspace, payload, READ_FILE_CACHE_VARIANT, suffix)
+            for suffix in (".pdf", ".csv")
+        ]
+        kept = expected_entry(workspace, b"another document", READ_FILE_CACHE_VARIANT)
+        assert all(entry.is_file() for entry in removed)
+        assert kept.is_file()
+
+        # The task's own scope names the same directory as the shared one.
+        remove_cached_document(
+            7, ("team-9", "tasks", "12"), hashlib.sha256(payload).hexdigest()
+        )
+
+        assert not any(entry.exists() for entry in removed)
+        assert kept.is_file()
+        assert cache_dir_for_workspace(workspace).is_dir()
+
+    def test_another_scope_and_another_owner_keep_their_entry(
+        self, tmp_path, cache_root
+    ):
+        payload = b"shared bytes"
+        mine = make_workspace(
+            tmp_path, name="mine", owner_user_id=7, scope_segments=("team-9",)
+        )
+        other_scope = make_workspace(
+            tmp_path, name="other-scope", owner_user_id=7, scope_segments=("team-8",)
+        )
+        other_owner = make_workspace(
+            tmp_path, name="other-owner", owner_user_id=8, scope_segments=("team-9",)
+        )
+        for workspace in (mine, other_scope, other_owner):
+            path = write_document(workspace, "report.pdf", payload)
+            cached_extraction(
+                workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+            )
+        removed = expected_entry(mine, payload, READ_FILE_CACHE_VARIANT)
+        untouched = [
+            expected_entry(other_scope, payload, READ_FILE_CACHE_VARIANT),
+            expected_entry(other_owner, payload, READ_FILE_CACHE_VARIANT),
+        ]
+        assert removed.is_file()
+        assert all(entry.is_file() for entry in untouched)
+
+        remove_cached_document(7, ("team-9",), hashlib.sha256(payload).hexdigest())
+
+        assert not removed.exists()
+        assert all(entry.is_file() for entry in untouched)
+
+    def test_a_scope_directory_that_was_never_written_is_a_success(self, cache_root):
+        remove_cached_document(7, ("team-9",), hashlib.sha256(b"never").hexdigest())
+
+        assert not expected_scope_dir(
+            cache_root, owner_user_id=7, scope_segments=("team-9",)
+        ).exists()
+
+    def test_the_empty_directory_and_the_temporary_files_stay(
+        self, tmp_path, cache_root
+    ):
+        """Only names starting with the digest go; the sweep keeps the rest.
+
+        An empty directory is the sweep's to remove, and a temporary file a
+        killed write left behind is removed by its own age, so a removal that
+        leaves both alone must not raise and must not take them.
+        """
+        workspace = make_workspace(
+            tmp_path, owner_user_id=7, scope_segments=("team-9",)
+        )
+        path = write_document(workspace, "report.pdf", b"bytes")
+        cached_extraction(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
+        )
+        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        temp_file = entry.parent / f".{entry.name}.dead.tmp"
+        temp_file.write_text("{}", encoding="utf-8")
+
+        remove_cached_document(7, ("team-9",), hashlib.sha256(b"bytes").hexdigest())
+
+        assert not entry.exists()
+        assert entry.parent.is_dir()
+        assert temp_file.is_file()
 
 
 class TestPeriodicSweep:

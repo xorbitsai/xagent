@@ -1,5 +1,7 @@
 """Test file upload API functionality - Fixed for multi-tenant architecture"""
 
+import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -10,14 +12,23 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
+import xagent.web.api.files as files_module
+from tests.shared.execution_scope import register_scope_resolver
+from xagent.core.execution_scope import ExecutionScope
 from xagent.core.file_storage.factory import get_unscoped_file_storage
+from xagent.core.tools.core.document_cache import (
+    READ_FILE_CACHE_VARIANT,
+    cache_dir_for_scope,
+)
 from xagent.web.api.auth import hash_password
 from xagent.web.api.files import _content_disposition_header, file_router
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from xagent.web.models import database as database_module
 from xagent.web.models.database import Base, get_db
+from xagent.web.models.task import Task
 from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.services.managed_file_ref import DURABLE_FAULT_LOG_PREFIX
@@ -1908,6 +1919,359 @@ class TestFileManagement:
         else:
             # If upload failed, skip test
             pytest.skip("Upload failed, skipping list after deletion test")
+
+
+@pytest.fixture
+def document_cache_root(tmp_path, monkeypatch):
+    """Point the parsed-document cache at this test's own storage root."""
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
+
+
+@pytest.fixture
+def scope_resolver():
+    """Install one execution-scope resolver for this test and clear it after."""
+    try:
+        yield register_scope_resolver
+    finally:
+        register_scope_resolver(None)
+
+
+def _upload_pdf(
+    client: TestClient, headers: dict, filename: str, content: bytes
+) -> str:
+    """Upload one file through the API and return its file id."""
+    response = client.post(
+        "/api/files/upload",
+        files={"file": (filename, content, "application/pdf")},
+        data={"task_type": "general"},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["file_id"]
+
+
+def _file_row(test_app: FastAPI, file_id: str) -> UploadedFile:
+    """Read one row inside a session and detach it with its values loaded."""
+    db = next(test_app.dependency_overrides[get_db]())
+    try:
+        record = db.query(UploadedFile).filter(UploadedFile.file_id == file_id).one()
+        db.expunge(record)
+        return record
+    finally:
+        db.close()
+
+
+def _set_file_row(test_app: FastAPI, file_id: str, **values) -> None:
+    """Overwrite columns of one row, the way an older upload's row looks."""
+    db = next(test_app.dependency_overrides[get_db]())
+    try:
+        db.query(UploadedFile).filter(UploadedFile.file_id == file_id).update(values)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _task_for(test_app: FastAPI, user_id: int) -> int:
+    """Create one task row for ``user_id`` and return its id."""
+    db = next(test_app.dependency_overrides[get_db]())
+    try:
+        task = Task(user_id=user_id, title="document cache", description="cache test")
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        return int(task.id)
+    finally:
+        db.close()
+
+
+def _cache_entry(
+    owner_user_id: int,
+    scope_segments: tuple[str, ...],
+    sha256: str,
+    suffix: str = ".pdf",
+) -> Path:
+    """Write one entry under the name a read of those bytes gives it."""
+    entry = (
+        cache_dir_for_scope(owner_user_id, scope_segments)
+        / f"{sha256}-{READ_FILE_CACHE_VARIANT}-{suffix.lstrip('.')}.json"
+    )
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "variant": READ_FILE_CACHE_VARIANT,
+                "sha256": sha256,
+                "complete": True,
+                "text": "parsed text",
+                "error": None,
+                "created_at": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return entry
+
+
+class TestDeleteFileClearsDocumentCache:
+    """Deleting one upload takes the text read_file cached for it along."""
+
+    def test_a_durable_file_clears_the_entries_its_checksum_names(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        scope_resolver,
+    ):
+        """The verified checksum names the entries; both of its directories go.
+
+        A file read for its task was cached under that task's scope, and one
+        read outside any scope under the owner's unscoped directory. The
+        deleted file's text is in both; another document's entry stays in both.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 durable document"
+        file_id = _upload_pdf(client, auth_headers, "durable.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        sha256 = hashlib.sha256(content).hexdigest()
+        other_sha256 = hashlib.sha256(b"another document").hexdigest()
+        removed = [
+            _cache_entry(admin_user.id, (), sha256),
+            _cache_entry(admin_user.id, ("team-9",), sha256),
+        ]
+        kept = [
+            _cache_entry(admin_user.id, (), other_sha256),
+            _cache_entry(admin_user.id, ("team-9",), other_sha256),
+        ]
+        scope_resolver(lambda _task_key: ExecutionScope(workspace_segments=("team-9",)))
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not any(entry.exists() for entry in removed)
+        assert all(entry.is_file() for entry in kept)
+
+    def test_a_record_without_a_checksum_is_located_by_the_local_file(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+    ):
+        """An upload from before checksums is hashed here, before the unlink."""
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 local bytes only"
+        file_id = _upload_pdf(client, auth_headers, "local-only.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        assert local_path.is_file()
+        removed = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        kept = _cache_entry(
+            admin_user.id, (), hashlib.sha256(b"another document").hexdigest()
+        )
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not local_path.exists()
+        assert not removed.exists()
+        assert kept.is_file()
+
+    def test_a_legacy_path_without_a_record_is_located_by_the_local_file(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        import xagent.web.api.legacy_file as legacy_file_module
+
+        monkeypatch.setattr(
+            legacy_file_module, "get_uploads_dir", lambda: temp_uploads_dir
+        )
+        admin_user, _ = test_db
+        content = b"%PDF-1.4 legacy document"
+        legacy_path = temp_uploads_dir / "user_1" / "legacy.pdf"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_bytes(content)
+        removed = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        kept = _cache_entry(
+            admin_user.id, (), hashlib.sha256(b"another document").hexdigest()
+        )
+
+        response = client.delete("/api/files/legacy.pdf", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not legacy_path.exists()
+        assert not removed.exists()
+        assert kept.is_file()
+
+    def test_a_file_without_a_task_clears_only_the_unscoped_directory(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+    ):
+        admin_user, _ = test_db
+        content = b"%PDF-1.4 untasked document"
+        file_id = _upload_pdf(client, auth_headers, "untasked.pdf", content)
+        sha256 = hashlib.sha256(content).hexdigest()
+        unscoped = _cache_entry(admin_user.id, (), sha256)
+        scoped = _cache_entry(admin_user.id, ("team-9",), sha256)
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not unscoped.exists()
+        assert scoped.is_file()
+
+    @pytest.mark.parametrize(
+        "scope_error",
+        [
+            RuntimeError("host workspace was removed"),
+            OperationalError(
+                "SELECT tasks.agent_config FROM tasks WHERE tasks.id = 1",
+                {},
+                Exception("database is locked"),
+            ),
+        ],
+        ids=["runtime-error", "driver-error"],
+    )
+    def test_an_unresolvable_scope_clears_the_unscoped_directory_only(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        scope_resolver,
+        caplog,
+        scope_error,
+    ):
+        """The file and its row are already gone, so no scope error is a 500.
+
+        A retry of the request answers 404 and the host has no re-run of its
+        own, so a scope that will not resolve -- a plain error or the database
+        driver's own -- leaves a warning naming the task, clears the owner's
+        unscoped directory, and leaves the scoped one to the sweep.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 scoped document"
+        file_id = _upload_pdf(client, auth_headers, "scoped.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        sha256 = hashlib.sha256(content).hexdigest()
+        unscoped = _cache_entry(admin_user.id, (), sha256)
+        scoped = _cache_entry(admin_user.id, ("team-9",), sha256)
+
+        def unresolvable(_task_key: str):
+            raise scope_error
+
+        scope_resolver(unresolvable)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not unscoped.exists()
+        assert scoped.is_file()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "scope did not resolve" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
+
+    def test_a_failing_cache_removal_still_deletes_the_file(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+        caplog,
+    ):
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 cache removal fails"
+        file_id = _upload_pdf(client, auth_headers, "unremovable.pdf", content)
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+
+        def refuse(*args, **kwargs):
+            raise OSError("cache volume is read-only")
+
+        monkeypatch.setattr(files_module, "remove_cached_document", refuse)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not local_path.exists()
+        # The sweep is what removes it now, and the warning does not say which
+        # file left it there.
+        assert entry.is_file()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "Could not remove the document cache entries" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert file_id in warnings[0].getMessage()
+        assert "unremovable.pdf" not in caplog.text
+        assert str(local_path) not in caplog.text
+
+    def test_the_entry_is_removed_after_the_local_file_is_gone(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """Removing the text first would let a read in flight write it back."""
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 removal ordering"
+        file_id = _upload_pdf(client, auth_headers, "ordered.pdf", content)
+        local_path = Path(str(_file_row(test_app, file_id).storage_path))
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert local_path.is_file()
+        seen: list[bool] = []
+        real_remove = files_module.remove_cached_document
+
+        def spy(*args, **kwargs):
+            seen.append(local_path.exists())
+            return real_remove(*args, **kwargs)
+
+        monkeypatch.setattr(files_module, "remove_cached_document", spy)
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert seen == [False]
+        assert not entry.exists()
 
 
 class TestFileUploadIntegration:

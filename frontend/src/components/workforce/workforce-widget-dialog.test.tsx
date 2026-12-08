@@ -33,6 +33,18 @@ vi.mock("@/lib/workforces-api", () => ({
   updateWorkforceWidgetConfig: vi.fn(),
 }))
 
+// The appearance form loads through apiRequest itself; its own suite covers
+// it, so here it only records what the dialog hands it.
+const appearanceProps = vi.hoisted(() => ({
+  current: null as null | { agentName: string; agentLogoUrl?: string | null; load: () => Promise<unknown> },
+}))
+vi.mock("@/components/build/widget-appearance-setting", () => ({
+  WidgetAppearanceSetting: (props: NonNullable<typeof appearanceProps.current>) => {
+    appearanceProps.current = props
+    return <div data-testid="widget-appearance-setting" />
+  },
+}))
+
 vi.mock("@/lib/browser-location", () => ({
   getBrowserLocationOrigin: () => "https://cloud.example.test",
 }))
@@ -59,6 +71,7 @@ const WORKFORCE = {
 
 describe("WorkforceWidgetDialog", () => {
   beforeEach(() => {
+    appearanceProps.current = null
     __resetDeploymentConfigCache()
     apiRequestMock.mockReset()
     apiRequestMock.mockResolvedValue(
@@ -228,6 +241,26 @@ describe("WorkforceWidgetDialog", () => {
     expect(setWorkforceWidgetVoiceMock).toHaveBeenCalledWith(42, true)
   })
 
+  it("offers the appearance settings for the workforce while the widget is enabled", async () => {
+    render(
+      <WorkforceWidgetDialog
+        workforce={WORKFORCE}
+        open
+        onClose={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByTestId("widget-appearance-setting")).toBeInTheDocument()
+    // The workforce widget shows the workforce's name and no logo.
+    expect(appearanceProps.current?.agentName).toBe("Regional Workforce")
+    expect(appearanceProps.current?.agentLogoUrl).toBeUndefined()
+    apiRequestMock.mockResolvedValueOnce(Response.json({ header_color: "#123456" }))
+    await expect(appearanceProps.current?.load()).resolves.toMatchObject({ header_color: "#123456" })
+    expect(apiRequestMock).toHaveBeenLastCalledWith(
+      expect.stringMatching(/\/api\/workforces\/42\/widget-appearance$/),
+    )
+  })
+
   it("shows neither the voice switch nor its snippet note when the widget is disabled", async () => {
     getWorkforceWidgetConfigMock.mockResolvedValue({
       workforce_id: 42,
@@ -252,6 +285,7 @@ describe("WorkforceWidgetDialog", () => {
       screen.queryByText("widget_voice_setting.opt_out_note"),
     ).not.toBeInTheDocument()
     expect(getWorkforceWidgetVoiceMock).not.toHaveBeenCalled()
+    expect(screen.queryByTestId("widget-appearance-setting")).not.toBeInTheDocument()
   })
 
   it("shows neither the voice switch nor its snippet note for a workforce that is not active", async () => {

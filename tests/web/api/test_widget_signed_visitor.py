@@ -11,6 +11,7 @@ from starlette.requests import Request
 from xagent.web import jwt_codec
 from xagent.web.api import public_chat_access, widget
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
+from xagent.web.services import widget_appearance
 from xagent.web.services.task_runtime import sanitize_client_agent_config
 
 
@@ -25,6 +26,7 @@ def visitor_widget(monkeypatch):
         logo_url=None,
         description=None,
         suggested_prompts=[],
+        widget_appearance=None,
     )
     workforce = SimpleNamespace(
         id=9, owner_user_id=8, name="Workforce", description=None
@@ -46,6 +48,9 @@ def visitor_widget(monkeypatch):
     monkeypatch.setattr(
         public_chat_access, "ensure_widget_agent_available", MagicMock()
     )
+    # The mocked db answers every query with the owner; the workforce has no
+    # deployment row, so its widget keeps the default appearance.
+    monkeypatch.setattr(widget_appearance, "get_deployment", lambda *_a: None)
     db = MagicMock()
     db.get_bind.return_value.dialect.name = "sqlite"
     db.query.return_value.filter.return_value.first.return_value = owner

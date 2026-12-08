@@ -1,7 +1,7 @@
 import { createHash, webcrypto } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { evaluateWidgetScript, openWidget, widgetScript } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, openWidget, stubWidgetFetch, widgetScript } from "@/test-utils/widget-script"
 
 function guestStorageKeys() {
   return Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)).sort()
@@ -47,7 +47,7 @@ describe("widget bootstrap", () => {
     // ref-count expando into the next test via the shared element.
     delete (document.documentElement as unknown as Record<string, unknown>).__xagentScrollLockV2
     localStorage.setItem("xagent_guest_id", "guest-fixed")
-    vi.stubGlobal("fetch", fetchMock)
+    stubWidgetFetch(vi.stubGlobal, fetchMock)
     fetchMock.mockReset()
   })
 

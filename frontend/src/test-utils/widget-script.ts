@@ -35,3 +35,22 @@ export function openWidget(root: ParentNode = document) {
   if (!fab) throw new Error("widget button not mounted")
   fab.click()
 }
+
+type FetchLike = (url: string, init?: RequestInit) => unknown
+
+export function isWidgetAppearanceRequest(url: unknown) {
+  return String(url).includes("/api/widget/appearance")
+}
+
+// A widget-key embed asks for its launcher appearance as soon as it loads.
+// Tests stub fetch with this so that request goes to `appearanceFetch`
+// (by default: no saved appearance) and never takes a value queued on
+// `fetchMock` for a later request such as the embed ticket.
+export function stubWidgetFetch(
+  stubGlobal: (name: string, value: unknown) => unknown,
+  fetchMock: FetchLike,
+  appearanceFetch: FetchLike = () => Promise.resolve(new Response(null, { status: 404 })),
+) {
+  stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    isWidgetAppearanceRequest(url) ? appearanceFetch(url, init) : fetchMock(url, init))
+}

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Generic, Literal, TypeVar, cast
 
@@ -41,6 +43,8 @@ from ..schemas.agent_api_key import APIKeyGenerateResponse
 from ..schemas.v1 import (
     V1_AGENT_DESCRIPTION_MAX_CHARS,
     V1_AGENT_INSTRUCTIONS_MAX_CHARS,
+    V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS,
+    V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS,
 )
 from ..services.agent_store import (
     AgentStore,
@@ -77,6 +81,7 @@ from .triggers import (
     collect_github_trigger_teardowns,
     unregister_deleted_trigger_bindings,
 )
+from .widget_appearance import snapshot_owner_images
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -109,6 +114,27 @@ class AgentTextTooLongError(ValueError):
         super().__init__(field)
         self.field = field
         self.limit = limit
+
+
+AgentListLimitKind = Literal["count", "item_length"]
+
+
+class AgentListLimitError(ValueError):
+    """Raised when a list field would grow past its limit, or take an entry
+    that is not allowed.
+
+    ``field`` names the list field. ``kind`` is ``"count"`` when the list has
+    more than ``limit`` entries and more than the stored list, and
+    ``"item_length"`` when an entry that is new to the list is empty, only
+    whitespace, or longer than ``limit`` characters. An entry the stored list
+    already holds is never refused.
+    """
+
+    def __init__(self, field: str, limit: int, kind: AgentListLimitKind) -> None:
+        super().__init__(f"{field}: {kind}")
+        self.field = field
+        self.limit = limit
+        self.kind: AgentListLimitKind = kind
 
 
 class ModelSlotsUnusableError(ValueError):
@@ -519,6 +545,8 @@ class _AgentWorkforceReferenceSnapshot:
 @dataclass(frozen=True)
 class AgentDeleteResult:
     logo_url: str | None
+    # The widget appearance images to remove now that the delete is committed.
+    appearance_images: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -760,6 +788,7 @@ class AgentManagementService:
         trigger_teardowns = collect_github_trigger_teardowns(self.db, agent_id=agent_id)
         try:
             self.store.stage_delete_agent(agent)
+            appearance_images = snapshot_owner_images("agent", agent_id)
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
@@ -793,7 +822,7 @@ class AgentManagementService:
                 agent_id,
                 exc_info=True,
             )
-        return AgentDeleteResult(logo_url=logo_url)
+        return AgentDeleteResult(logo_url=logo_url, appearance_images=appearance_images)
 
     async def validate_knowledge_bases(
         self,
@@ -1210,6 +1239,41 @@ _UPDATE_TEXT_LIMITS = (
 _MAX_MODEL_PK = 2**31 - 1
 
 
+def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
+    """Refuse a ``suggested_prompts`` list that adds an unusable entry or grows
+    past the limit.
+
+    The stored value is read as ``GET /v1/agents/{agent_id}`` reads it
+    (``ensure_list(stored) or []``): a stored list of one entry that holds a
+    whole list as text counts as that list's entries, a stored string counts
+    as the list it parses to or as one entry, an entry that is not a string
+    counts as its string form, and any other value that is not a list counts
+    as empty. So a list sent back as GET returned it adds no entry.
+
+    An entry is new when the request holds it more often than that list does
+    (counted per exact string), so copying a stored entry that is not allowed
+    does not get it past the check. A new entry is refused when it is empty or
+    only whitespace, or longer than the limit as sent. Stored entries are kept
+    as they are.
+    """
+    # Read as GET /v1/agents/{agent_id} reads it, so a list sent back as GET
+    # returned it adds no entry.
+    stored_list = ensure_list(stored) or []
+    remaining = Counter(stored_list)
+    for item in requested:
+        if remaining[item] > 0:
+            remaining[item] -= 1
+            continue
+        if not item.strip() or len(item) > V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS:
+            raise AgentListLimitError(
+                "suggested_prompts", V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS, "item_length"
+            )
+    if len(requested) > max(V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, len(stored_list)):
+        raise AgentListLimitError(
+            "suggested_prompts", V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, "count"
+        )
+
+
 def unresolved_models(db: Session, agent: Agent, user_id: int) -> tuple[str, ...]:
     """Slots of *agent* whose model *user_id* cannot be confirmed to resolve.
 
@@ -1614,11 +1678,12 @@ class AgentManagementRuntime:
         agent_id: int,
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
-        """Change the name, description, instructions, execution mode or model
-        slots of an agent.
+        """Change the name, description, instructions, execution mode, model
+        slots, suggested prompts or prompt context fields of an agent.
 
-        Raises :class:`AgentTextTooLongError`, :class:`DuplicateAgentNameError`
-        or :class:`ModelSlotsUnusableError` when a change is refused;
+        Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
+        :class:`DuplicateAgentNameError` or :class:`ModelSlotsUnusableError`
+        when a change is refused;
         :meth:`_update_agent_sync` has the contract.
         """
         return await run_db_io_cancellation_safe(
@@ -1654,6 +1719,13 @@ class AgentManagementRuntime:
         compared as ``update_agent_fields`` compares it (:func:`_same_stored`),
         and nothing is written, cleared from the cache or logged when none
         does.
+
+        ``suggested_prompts`` and ``prompt_context_fields`` are replaced as a
+        whole. A ``suggested_prompts`` that differs from the stored list is
+        checked after the text lengths and before the name
+        (:func:`_check_suggested_prompts`): only entries new to the list are
+        checked, and a refusal raises :class:`AgentListLimitError` with
+        nothing written.
 
         ``changes["models"]`` maps only the slots the request named to a model
         id or ``None``. Those that differ from the stored slots
@@ -1724,6 +1796,10 @@ class AgentManagementRuntime:
                     stored_length = len(getattr(agent, field) or "")
                     if len(updates[field]) > max(limit, stored_length):
                         raise AgentTextTooLongError(field, limit)
+                if "suggested_prompts" in updates:
+                    _check_suggested_prompts(
+                        agent.suggested_prompts, updates["suggested_prompts"]
+                    )
                 if "name" in updates and store.agent_name_exists(
                     user_id,
                     updates["name"],

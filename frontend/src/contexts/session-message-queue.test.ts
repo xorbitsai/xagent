@@ -10,6 +10,7 @@ import {
   decideComposerSubmit,
   isAwaitingAnswer,
   isBusyRefusal,
+  nextSendNowRetryAt,
   transitionMessageQueue,
   type InsertState,
   type LiveInputReturnReason,
@@ -258,6 +259,22 @@ describe("transitionMessageQueue", () => {
     ["a question the server said must be answered", state(waiting(2, true), [A], { version: 2, status: "waiting_for_user" }), true],
   ])("isAwaitingAnswer: %s", (_name, from, expected) => {
     expect(isAwaitingAnswer(from)).toBe(expected)
+  })
+})
+
+describe("nextSendNowRetryAt", () => {
+  it("is the earliest retry among messages waiting to be tried again", () => {
+    expect(nextSendNowRetryAt([])).toBeUndefined()
+    expect(nextSendNowRetryAt([
+      item("a", 1),
+      ins("b", 2, { inFlight: false, retryAt: 3_000 }),
+      ins("c", 3, { inFlight: false, retryAt: 2_000 }),
+    ])).toBe(2_000)
+  })
+
+  it("leaves out a retry whose earlier request still waits for its answer", () => {
+    expect(nextSendNowRetryAt([ins("a", 1, { inFlight: true, retryAt: 2_000 })])).toBeUndefined()
+    expect(nextSendNowRetryAt([ins("a", 1, { inFlight: false, confirmed: true })])).toBeUndefined()
   })
 })
 

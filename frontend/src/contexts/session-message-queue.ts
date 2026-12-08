@@ -307,6 +307,17 @@ function toRetryLater(item: QueuedMessage, now: number, clearInFlight: boolean):
   }
 }
 
+// When the earliest "not started yet" retry falls due; undefined when no
+// message waits to be tried again.
+export function nextSendNowRetryAt(items: readonly QueuedMessage[]): number | undefined {
+  let due: number | undefined
+  for (const { status, insert } of items) {
+    if (status !== "inserting" || !insert || insert.inFlight || insert.retryAt === undefined) continue
+    if (due === undefined || insert.retryAt < due) due = insert.retryAt
+  }
+  return due
+}
+
 // Leaving the sending phase with a failed message stops the queue: a message
 // sent into the running turn failed while another message was being sent.
 function holdIfFailedItems(result: { next: MessageQueueState; effect: MessageQueueEffect }) {

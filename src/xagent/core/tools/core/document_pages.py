@@ -165,9 +165,10 @@ class DocumentPageHold:
     task, and the table goes with it. However long it lives, a page is cut from
     the extraction the first page came from -- no disk cache entry can expire, be
     replaced or fail to be written underneath it -- for as long as the file still
-    hashes to the bytes that were extracted: a file rewritten in between is
-    extracted again instead of being continued. ``MAX_DOCUMENTS`` documents are
-    kept, the least recently used one dropping out first.
+    hashes to the bytes that were extracted: a file rewritten in between is not
+    continued, and reading it from the start extracts it again.
+    ``MAX_DOCUMENTS`` documents are kept, the least recently used one dropping
+    out first.
     """
 
     MAX_DOCUMENTS = 4

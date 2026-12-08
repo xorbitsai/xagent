@@ -5,7 +5,7 @@ import {
   listenForWidgetExpandState,
 } from "@/lib/widget-parent-message"
 
-import { evaluateWidgetScript, widgetScript } from "@/test-utils/widget-script"
+import { evaluateWidgetScript, stubWidgetFetch, widgetScript } from "@/test-utils/widget-script"
 
 const HOST = "https://chat.example"
 const GRANT = "eyJhbGciOiJIUzI1NiJ9.open-grant.sig"
@@ -153,7 +153,7 @@ describe("XagentWidget.open", () => {
     fetchMock.mockImplementation((url: string) => String(url).includes("embed-ticket")
       ? Promise.resolve(new Response(JSON.stringify({ ticket: "t", agent_id: 1 }), { status: 200 }))
       : new Promise(() => {}))
-    vi.stubGlobal("fetch", fetchMock)
+    stubWidgetFetch(vi.stubGlobal, fetchMock)
     warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     vi.spyOn(console, "error").mockImplementation(() => {})
   })

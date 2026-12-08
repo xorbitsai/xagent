@@ -519,6 +519,61 @@
       fill: currentColor;
     }
 
+    /* An owner-set launcher icon fills the round button. */
+    .xagent-widget-fab img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      object-fit: cover;
+    }
+
+    /* Held invisible (still laid out, so the page does not shift) while the
+       owner-set appearance loads, so visitors never see the default colors
+       flash first; revealLauncher() ends it. */
+    .xagent-widget-fab-pending {
+      visibility: hidden;
+    }
+
+    .xagent-widget-fab-enter {
+      animation: xagent-widget-fab-enter 0.3s ease-out backwards;
+    }
+
+    /* Repeats the entrance so adding the pulse keeps it: the enter class stays
+       on until the panel opens, so a pulse that arrives after the entrance
+       finds the same animation name already finished and does not replay it.
+       openPanel() drops both classes, so the mobile rule that hides the
+       launcher while the panel is open cannot replay them either. */
+    .xagent-widget-fab-pulse {
+      animation: xagent-widget-fab-enter 0.3s ease-out backwards,
+        xagent-widget-fab-pulse 1.6s ease-out 0.5s 3;
+    }
+
+    @keyframes xagent-widget-fab-enter {
+      from {
+        opacity: 0;
+        transform: scale(0.6);
+      }
+    }
+
+    @keyframes xagent-widget-fab-pulse {
+      0% {
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15),
+          0 0 0 0 var(--xagent-widget-pulse-color, rgba(0, 0, 0, 0.35));
+      }
+      70%,
+      100% {
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15), 0 0 0 14px rgba(0, 0, 0, 0);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .xagent-widget-fab-enter,
+      .xagent-widget-fab-pulse {
+        animation: none;
+      }
+    }
+
     .xagent-widget-panel {
       /* Pin the box model so the resize drag's width math (which reads
          computed CSS width) can't drift from the host page's own
@@ -995,7 +1050,129 @@
   // Minimize icon SVG (shown while the panel is open)
   var minimizeIcon = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z"/></svg>';
 
-  fab.innerHTML = chatIcon;
+  // Owner-set launcher appearance (GET /api/widget/appearance), applied over
+  // the data-button-color / data-icon-color attributes and the defaults: an
+  // owner's saved value wins, so changing it in the dashboard needs no embed
+  // code change. Every value is checked again here before it is used.
+  var LAUNCHER_APPEARANCE_TIMEOUT_MS = 1500;
+  var HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+  var LAUNCHER_ICON_PATH =
+    /^\/uploads\/widget_appearance\/(agent|workforce)_\d+_[0-9a-f]{32}\.(png|jpg|webp)$/;
+  var SHORT_HEX_COLOR = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
+  var launcherIconSrc = null;
+  // Only an owner's explicit "pulse" turns the pulse on, so embeds without a
+  // saved choice (and the session and token channels) look as before.
+  var launcherPulse = false;
+  var launcherRevealed = false;
+
+  function showClosedIcon() {
+    if (!launcherIconSrc) {
+      fab.innerHTML = chatIcon;
+      return;
+    }
+    var img = document.createElement('img');
+    img.src = launcherIconSrc;
+    img.alt = '';
+    // A broken image must not leave a blank button behind, now or on any
+    // later close.
+    img.onerror = function () {
+      launcherIconSrc = null;
+      if (fab.contains(img)) fab.innerHTML = chatIcon;
+    };
+    fab.innerHTML = '';
+    fab.appendChild(img);
+  }
+
+  // The pulse ring in the launcher color: #rgb and #rrggbb directly, any other
+  // CSS color (a data-button-color such as "red" or "rgb(...)") through
+  // color-mix where the browser has it; otherwise the stylesheet's gray.
+  function pulseColor(color) {
+    var value = (color || '').trim();
+    var short = SHORT_HEX_COLOR.exec(value);
+    if (short) {
+      value = '#' + short[1] + short[1] + short[2] + short[2] + short[3] + short[3];
+    }
+    if (HEX_COLOR.test(value)) {
+      var rgb = parseInt(value.slice(1), 16);
+      return 'rgba(' + ((rgb >> 16) & 255) + ', ' + ((rgb >> 8) & 255) + ', ' +
+        (rgb & 255) + ', 0.45)';
+    }
+    var mixed = 'color-mix(in srgb, ' + value + ' 45%, transparent)';
+    var canCheck = window.CSS && typeof window.CSS.supports === 'function';
+    if (value && canCheck && window.CSS.supports('color', value) &&
+        window.CSS.supports('color', mixed)) {
+      return mixed;
+    }
+    return null;
+  }
+
+  function setLauncherPulse(enabled) {
+    launcherPulse = enabled;
+    if (launcherRevealed) {
+      fab.classList.toggle('xagent-widget-fab-pulse', enabled && !hasOpened);
+    }
+  }
+
+  function applyLauncherAppearance(appearance) {
+    if (!appearance || typeof appearance !== 'object') return;
+    if (HEX_COLOR.test(appearance.launcher_color || '')) {
+      fab.style.backgroundColor = appearance.launcher_color;
+      fab.style.setProperty('--xagent-widget-pulse-color', pulseColor(appearance.launcher_color));
+    }
+    if (HEX_COLOR.test(appearance.launcher_icon_color || '')) {
+      fab.style.color = appearance.launcher_icon_color;
+    }
+    if (LAUNCHER_ICON_PATH.test(appearance.launcher_icon_url || '')) {
+      launcherIconSrc = host + appearance.launcher_icon_url;
+      if (!isOpen) showClosedIcon();
+    }
+    setLauncherPulse(appearance.launcher_animation === 'pulse');
+  }
+
+  function revealLauncher() {
+    if (launcherRevealed) return;
+    launcherRevealed = true;
+    fab.classList.remove('xagent-widget-fab-pending');
+    fab.classList.add('xagent-widget-fab-enter');
+    setLauncherPulse(launcherPulse);
+  }
+
+  // Reveals the launcher once the appearance is applied, or after
+  // LAUNCHER_APPEARANCE_TIMEOUT_MS with what it has; an appearance that
+  // arrives later is still applied. A failed request keeps the attribute
+  // colors and the defaults.
+  function loadLauncherAppearance(widgetKey) {
+    fab.classList.add('xagent-widget-fab-pending');
+    var timer = setTimeout(revealLauncher, LAUNCHER_APPEARANCE_TIMEOUT_MS);
+    var request;
+    try {
+      request = fetch(
+        host + '/api/widget/appearance?widget_key=' + encodeURIComponent(widgetKey),
+        { credentials: 'omit' }
+      );
+    } catch (err) {
+      request = Promise.reject(err);
+    }
+    Promise.resolve(request)
+      .then(function (response) {
+        return response && response.ok ? response.json() : null;
+      })
+      .then(function (appearance) {
+        if (!torndown) applyLauncherAppearance(appearance);
+      }, function () {
+        // Keep the attribute colors and the defaults.
+      })
+      .then(function () {
+        clearTimeout(timer);
+        revealLauncher();
+      });
+  }
+
+  var attributePulseColor = pulseColor(scriptTag.getAttribute('data-button-color'));
+  if (attributePulseColor) {
+    fab.style.setProperty('--xagent-widget-pulse-color', attributePulseColor);
+  }
+  showClosedIcon();
   // In the no-ready mobile states, this is the only dismiss control the
   // panel has at all -- an unlabeled icon-only button leaves a screen
   // reader user with no way to know what it does. Kept in sync with the
@@ -1112,6 +1289,9 @@
   // resulting size to the iframe only when the attribute asked to expand.
   // Later opens keep whatever size was last set.
   function openPanel() {
+    // The launcher is the minimize control: an open while the appearance is
+    // still loading must not leave it hidden.
+    revealLauncher();
     var expandedOnFirstOpen = false;
     if (!initialSizeApplied) {
       initialSizeApplied = true;
@@ -1124,6 +1304,10 @@
     isOpen = true;
     hasOpened = true;
     panel.classList.add('open');
+    // The pulse only invites the first open, and the entrance has done its
+    // job by now.
+    fab.classList.remove('xagent-widget-fab-pulse');
+    fab.classList.remove('xagent-widget-fab-enter');
     fab.innerHTML = minimizeIcon;
     fab.setAttribute('aria-label', 'Minimize chat');
     applyScrollLock();
@@ -1135,7 +1319,7 @@
   function closePanel() {
     isOpen = false;
     panel.classList.remove('open');
-    fab.innerHTML = chatIcon;
+    showClosedIcon();
     fab.setAttribute('aria-label', 'Open chat');
     applyScrollLock();
   }
@@ -1191,6 +1375,16 @@
   container.appendChild(panel);
   container.appendChild(fab);
   document.body.appendChild(container);
+
+  // Only a widget-key embed has an owner whose appearance can be read before
+  // the first open; the session and legacy token channels keep the attribute
+  // colors and the defaults.
+  var appearanceWidgetKey = mode.guest ? scriptTag.getAttribute('data-widget-key') : null;
+  if (appearanceWidgetKey) {
+    loadLauncherAppearance(appearanceWidgetKey);
+  } else {
+    revealLauncher();
+  }
 
   // Armed only after container is actually in the tree: subtree: true is
   // needed because "direct child of body" alone only catches container's

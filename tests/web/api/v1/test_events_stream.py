@@ -983,6 +983,7 @@ async def test_watchdog_missing_task_row_closes_with_task_deleted():
     assert sink.queue.get_nowait() == (es.error_frame("task_deleted"), True)
 
 
+@pytest.mark.usefixtures("isolated_storage_root")
 async def test_real_delete_route_closes_stream_with_task_deleted():
     """Same ``task_deleted`` close path as the test above, but the row
     disappears through the real production delete route

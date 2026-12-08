@@ -1,11 +1,24 @@
 """Keep real password hashing inexpensive in ordinary web tests."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import bcrypt
 import pytest
 
 from xagent.web.api import auth as auth_api
+
+
+@pytest.fixture
+def isolated_storage_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the storage root at a temporary directory.
+
+    Deleting a task, deleting an account or deleting only a task's files
+    removes the document cache directory of the task's owner under the storage
+    root, so a test that runs one of those paths has to own that root instead
+    of touching the real one.
+    """
+    monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
 
 
 @pytest.fixture(autouse=True)

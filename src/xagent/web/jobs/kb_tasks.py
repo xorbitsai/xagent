@@ -435,19 +435,16 @@ def _withdraw_staged_document_for_deferral(
                     # Reached only when the deletion, if this run had one to
                     # make, finished: _rollback_ingested_document raises
                     # otherwise.
-                    document_deleted = bool(created)
+                    document_deleted = created
                 _cleanup_failed_job_collection_metadata(db, payload, context=context)
                 return _StagedDocumentWithdrawal(True, document_deleted)
-        # A collection this upload created is empty again, so its metadata goes
-        # under the same rule the terminal rollback uses: new and empty only.
-        # That rule also ends a run a newer upload has superseded, whether or
-        # not it registered a document.
-        may_wait = _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context=context,
+        # No document under the shared id, and the collection was there before
+        # this run: nothing this run may clean up is left, so the ownership
+        # answer alone decides whether it may wait.
+        return _StagedDocumentWithdrawal(
+            _is_staged_document_generation_latest(db, payload),
+            document_deleted,
         )
-        return _StagedDocumentWithdrawal(may_wait, document_deleted)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Could not withdraw the document of the KB ingest job for "

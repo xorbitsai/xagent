@@ -19,6 +19,8 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import BooleanClauseList
 
 from xagent.web.models.kb_ingest_target import KBIngestTarget
 from xagent.web.services import kb_ingest_targets as targets
@@ -131,7 +133,12 @@ class TestTheRowLockPath:
         assert len(executed) == 1
         dialect = postgresql.dialect()
         assert "FOR UPDATE" in str(executed[0].compile(dialect=dialect))
-        assert executed[0].whereclause is not None
+        where_clause = executed[0].whereclause
+        assert isinstance(where_clause, BooleanClauseList)
+        # The three equalities are joined with AND: an OR would match every
+        # other target the three columns could name.
+        assert where_clause.operator is operators.and_
+        assert len(where_clause.clauses) == 3
         where = str(
             executed[0].whereclause.compile(
                 dialect=dialect, compile_kwargs={"literal_binds": True}

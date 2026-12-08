@@ -794,10 +794,8 @@ def parse_document_remote(
         )
         elements = _normalize_elements(payload, save_image)
     except DeepDocRemoteError:
-        # Classified where it happened: a credential exchange that was refused
-        # logged its own status, code and message, while a source file that
-        # could not be opened has no status or code and was not logged there.
-        # The outer parser logs the exception either way.
+        # Already classified where it happened, by whichever step raised it.
+        # The outer parser records the exception.
         raise
     except httpx.HTTPStatusError as exc:
         reason, detail, retryable, retry_after = _report_http_error(exc.response)

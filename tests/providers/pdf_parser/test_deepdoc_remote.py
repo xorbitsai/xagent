@@ -595,20 +595,6 @@ def error_transport(exc: Exception) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
-def uploading_transport(payload: Any) -> httpx.MockTransport:
-    """Return a transport that reads the upload before answering ``payload``.
-
-    A body only reaches the file the client streams once it is read, so a
-    handler that never reads it never touches the source.
-    """
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        request.read()
-        return httpx.Response(200, json=payload, request=request)
-
-    return httpx.MockTransport(handler)
-
-
 def raw_transport(
     body: bytes, *, status_code: int = 200, content_type: str = "application/json"
 ) -> httpx.MockTransport:
@@ -1203,11 +1189,13 @@ class TestParseDocumentRemoteFailures:
                 str(source),
                 ext=".pdf",
                 save_image=RecordingSaveImage(),
-                _transport=uploading_transport(sample_payload()),
+                _transport=json_transport(sample_payload()),
             )
 
         assert excinfo.value.reason == REASON_UNUSABLE
         assert excinfo.value.retryable is True
+        # The read that failed is what the answer came from, not a lookalike.
+        assert isinstance(excinfo.value.__cause__, OSError)
 
     def test_unconfigured_url_raises_deepdoc_remote_error(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

@@ -1,14 +1,24 @@
-"""A non-admin must not learn whether another user's collection name exists."""
+"""A non-admin must not learn whether another user's collection name exists.
 
+Reads and writes answer a foreign name and a missing name identically. Deleting
+must follow the same rule and stay scoped to the caller's own rows, never
+reading global document counts.
+"""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from xagent.core.tools.core.RAG_tools.core.schemas import CollectionOperationResult
 from xagent.web.api import kb as kb_api
-from xagent.web.api.kb import kb_router
+from xagent.web.api.kb import get_current_user, kb_router
 from xagent.web.models.database import get_db
 
 FOREIGN = "foreign_collection"
@@ -36,12 +46,15 @@ def collection_listing(monkeypatch):
 def _client(
     user: SimpleNamespace, *, raise_server_exceptions: bool = True
 ) -> TestClient:
+    def _override_user():
+        return user
+
     def _override_db():
         yield MagicMock()
 
     app = FastAPI()
     app.include_router(kb_router)
-    app.dependency_overrides[kb_api.get_current_user] = lambda: user
+    app.dependency_overrides[kb_api.get_current_user] = _override_user
     app.dependency_overrides[get_db] = _override_db
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
@@ -120,3 +133,137 @@ async def test_admin_access_check_unchanged(monkeypatch):
     admin = _user(True)
     await kb_api._ensure_collection_access(FOREIGN, admin)
     await kb_api._ensure_collection_access(MISSING, admin)
+
+
+def _ok_delete(name: str, user_id=None, is_admin: bool = False):
+    return CollectionOperationResult(
+        status="success",
+        collection=name,
+        message=f"Collection {name!r} deleted successfully.",
+        warnings=[],
+        affected_documents=[],
+        deleted_counts={},
+    )
+
+
+@contextmanager
+def _delete_pipeline():
+    """Patch the web-layer delete pipeline and expose its mocks."""
+    with (
+        patch("xagent.web.api.kb.get_vector_index_store") as get_store,
+        patch("xagent.web.api.kb.list_document_records", return_value=[]),
+        patch(
+            "xagent.web.api.kb.delete_collection", side_effect=_ok_delete
+        ) as delete_collection,
+        patch("xagent.web.api.kb.delete_collection_physical_dir") as physical,
+        patch("xagent.web.api.kb.delete_collection_uploaded_files", return_value=0),
+        patch(
+            "xagent.web.api.kb.delete_collection_metadata_sync",
+            return_value={"config_rows": 0, "metadata_rows": 0},
+        ) as delete_config,
+    ):
+        store = MagicMock()
+        store.list_document_records.return_value = []
+
+        def _global_counts(names, user_id=None, is_admin=False):
+            if is_admin:
+                return {FOREIGN: 5}
+            return {}
+
+        store.count_documents_grouped_by_collection.side_effect = _global_counts
+        get_store.return_value = store
+        physical.return_value = SimpleNamespace(
+            status="not_found", error=None, collection_dir=None
+        )
+        yield SimpleNamespace(
+            store=store,
+            delete_collection=delete_collection,
+            physical=physical,
+            delete_config=delete_config,
+        )
+
+
+def _normalized_body(response, name: str):
+    body = json.loads(json.dumps(response.json()).replace(name, "<collection>"))
+    return response.status_code, body
+
+
+@pytest.fixture
+def non_admin_client() -> TestClient:
+    return _client(_user(False))
+
+
+def test_single_delete_response_is_identical_for_other_users_and_missing_names(
+    non_admin_client: TestClient,
+) -> None:
+    with _delete_pipeline():
+        other_user = non_admin_client.delete(f"/api/kb/collections/{FOREIGN}")
+        missing = non_admin_client.delete(f"/api/kb/collections/{MISSING}")
+
+    assert other_user.status_code == 200
+    assert _normalized_body(other_user, FOREIGN) == _normalized_body(missing, MISSING)
+
+
+def test_single_delete_never_reads_global_document_counts(
+    non_admin_client: TestClient,
+) -> None:
+    with _delete_pipeline() as mocks:
+        non_admin_client.delete(f"/api/kb/collections/{FOREIGN}")
+
+    mocks.store.count_documents_grouped_by_collection.assert_not_called()
+
+
+def test_single_delete_touches_only_the_callers_scope(
+    non_admin_client: TestClient,
+) -> None:
+    with _delete_pipeline() as mocks:
+        response = non_admin_client.delete(f"/api/kb/collections/{FOREIGN}")
+
+    assert response.status_code == 200
+    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, False)
+    assert mocks.physical.call_args_list
+    for call in mocks.physical.call_args_list:
+        assert call.kwargs["user_id"] == 1
+    mocks.delete_config.assert_not_called()
+
+
+def test_batch_delete_response_is_identical_for_other_users_and_missing_names(
+    non_admin_client: TestClient,
+) -> None:
+    with _delete_pipeline():
+        other_user = non_admin_client.post(
+            "/api/kb/collections/batch-delete",
+            json={"collection_names": [FOREIGN]},
+        )
+        missing = non_admin_client.post(
+            "/api/kb/collections/batch-delete",
+            json={"collection_names": [MISSING]},
+        )
+
+    assert other_user.status_code == 200
+    assert other_user.json()["deleted"] == [FOREIGN]
+    assert _normalized_body(other_user, FOREIGN) == _normalized_body(missing, MISSING)
+
+
+def test_batch_delete_never_reads_global_counts_and_stays_in_caller_scope(
+    non_admin_client: TestClient,
+) -> None:
+    with _delete_pipeline() as mocks:
+        non_admin_client.post(
+            "/api/kb/collections/batch-delete",
+            json={"collection_names": [FOREIGN]},
+        )
+
+    mocks.store.count_documents_grouped_by_collection.assert_not_called()
+    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, False)
+    mocks.delete_config.assert_not_called()
+
+
+def test_admin_delete_still_deletes_globally() -> None:
+    client = _client(_user(True))
+
+    with _delete_pipeline() as mocks:
+        response = client.delete(f"/api/kb/collections/{FOREIGN}")
+
+    assert response.status_code == 200
+    mocks.delete_collection.assert_called_once_with(FOREIGN, 1, True)

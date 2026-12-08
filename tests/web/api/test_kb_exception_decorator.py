@@ -1249,54 +1249,6 @@ async def test_rename_route_authorizes_before_the_freeze_check() -> None:
     assert exc_info.value.status_code == 403
 
 
-@pytest.mark.asyncio
-async def test_config_only_delete_of_a_frozen_name_keeps_its_404() -> None:
-    """Another tenant's documents make this delete config-only, so its 404 wins over 409."""
-    from unittest.mock import MagicMock, patch
-
-    from xagent.core.tools.core.RAG_tools.management.migration_state import (
-        clear_migration_state,
-    )
-    from xagent.web.api.kb import delete_collection_api
-
-    user, db, access = _migration_mocks()
-    user.is_admin = False
-    user.id = 2
-    vector_store = MagicMock()
-    vector_store.count_documents_grouped_by_collection.side_effect = [
-        {"guessed": 1},
-        {"guessed": 0},
-        {"guessed": 1},
-        {"guessed": 0},
-    ]
-    _freeze_state("guessed")
-    try:
-        with (
-            patch(
-                "xagent.web.api.kb._effective_knowledge_base_user",
-                return_value=(user, access),
-            ),
-            patch(
-                "xagent.web.api.kb.get_vector_index_store",
-                return_value=vector_store,
-            ),
-            patch(
-                "xagent.web.api.kb.delete_collection_metadata_sync",
-                return_value={"config_rows": 0, "metadata_rows": 0},
-            ),
-            patch("xagent.web.api.kb.notify_knowledge_base_deleted"),
-        ):
-            with pytest.raises(HTTPException) as exc_info:
-                await delete_collection_api(
-                    collection_name="guessed", _user=user, db=db
-                )
-    finally:
-        clear_migration_state("guessed")
-
-    assert exc_info.value.status_code == 404
-    assert "knowledge base list" in str(exc_info.value.detail)
-
-
 def _rename_route_patches(facade: object, physical: object) -> list[object]:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock, patch
@@ -1414,7 +1366,6 @@ async def test_non_admin_full_delete_of_a_frozen_collection_is_refused() -> None
             "xagent.web.api.kb._effective_knowledge_base_user",
             return_value=(user, access),
         ),
-        patch("xagent.web.api.kb._get_collection_delete_mode", return_value="full"),
         patch("xagent.web.api.kb.notify_knowledge_base_deleted") as notify,
         patch("xagent.web.api.kb._perform_kb_collection_delete") as perform,
     ):
@@ -1429,9 +1380,7 @@ async def test_non_admin_full_delete_of_a_frozen_collection_is_refused() -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["single", "batch"])
-async def test_delete_that_turns_full_after_the_snapshot_checks_before_tombstones(
-    route: str,
-) -> None:
+async def test_frozen_delete_checks_before_tombstones(route: str) -> None:
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -1448,11 +1397,6 @@ async def test_delete_that_turns_full_after_the_snapshot_checks_before_tombstone
         patch(
             "xagent.web.api.kb._effective_knowledge_base_user",
             return_value=(user, access),
-        ),
-        # The route sees config-only; an admitted ingest lands before the helper re-reads.
-        patch(
-            "xagent.web.api.kb._get_collection_delete_mode",
-            side_effect=["config_only", "full"],
         ),
         patch("xagent.web.api.kb.notify_knowledge_base_deleted"),
         patch(

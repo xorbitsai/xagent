@@ -1139,20 +1139,25 @@ class KBCoordinator:
             # Skip config cleanup when the data-plane delete failed — removing
             # config while data rows remain would lose the user's KB state.
             try:
-                remaining = await run_blocking(
-                    handle.count_documents,
-                    user_id=None,
-                    is_admin=True,
-                )
-            except (RagCoreException, OSError):
-                remaining = 1
-            try:
-                if is_admin and remaining == 0:
-                    # Admin caller + collection fully empty: remove all tenant rows.
-                    await handle.delete_collection_config()
+                if is_admin:
+                    try:
+                        remaining = await run_blocking(
+                            handle.count_documents,
+                            user_id=None,
+                            is_admin=True,
+                        )
+                    except (RagCoreException, OSError):
+                        remaining = 1
+                    if remaining == 0:
+                        # Admin caller + collection fully empty: remove all tenant rows.
+                        await handle.delete_collection_config()
+                    else:
+                        # Other tenants still have data: only remove the current
+                        # tenant's config row to preserve tenant isolation.
+                        await handle.delete_collection_config(tenant_only=True)
                 else:
-                    # Non-admin caller, or other tenants still have data: only remove
-                    # the current tenant's config row to preserve tenant isolation.
+                    # Tenant callers never read cross-tenant counts; their config
+                    # cleanup is scoped to their own row by construction.
                     await handle.delete_collection_config(tenant_only=True)
             except Exception as cfg_exc:  # noqa: BLE001 - best-effort
                 warnings.append(

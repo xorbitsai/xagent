@@ -187,53 +187,6 @@ def test_delete_collection_removes_only_current_user_docs_when_name_is_shared(
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        # Simulate total_count=5 and own_count=3 for the same collection.
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 5},
-            {"test_collection": 3},
-            {"test_collection": 5},
-            {"test_collection": 3},
-        ]
-        mock_store.list_document_records.side_effect = [[], []]
-        mock_delete_collection.return_value = CollectionOperationResult(
-            status="success",
-            collection="test_collection",
-            message="deleted",
-            affected_documents=[],
-            deleted_counts={},
-        )
-        mock_physical.return_value = MagicMock(
-            status="not_found", error=None, collection_dir=None
-        )
-
-        client = TestClient(app_with_kb)
-        resp = client.delete("/api/kb/collections/test_collection")
-
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "success"
-    mock_delete_collection.assert_called_once_with(
-        "test_collection", mock_user.id, False
-    )
-
-
-def test_delete_collection_rechecks_permission_before_full_delete(
-    app_with_kb, mock_user
-):
-    """Single delete rechecks live state but mixed ownership still deletes only own docs."""
-    with (
-        patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
-        patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
-        patch("xagent.web.api.kb.delete_collection_physical_dir") as mock_physical,
-        patch("xagent.web.api.kb.delete_collection_uploaded_files", return_value=0),
-    ):
-        mock_store = MagicMock()
-        mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 2},
-            {"test_collection": 1},
-            {"test_collection": 2},
-            {"test_collection": 1},
-        ]
         mock_store.list_document_records.side_effect = [[], []]
         mock_delete_collection.return_value = CollectionOperationResult(
             status="success",
@@ -260,7 +213,7 @@ def test_delete_collection_rechecks_permission_before_full_delete(
 def test_delete_collection_removes_stale_config_without_deleting_other_users_docs(
     app_with_kb, mock_user
 ):
-    """Config-only stale entries should be removable without touching documents."""
+    """A stale list entry deletes through the tenant path without touching documents."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
 
@@ -279,35 +232,34 @@ def test_delete_collection_removes_stale_config_without_deleting_other_users_doc
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 0},
-        ]
+        mock_store.list_document_records.return_value = []
+        mock_delete_collection.return_value = CollectionOperationResult(
+            status="success",
+            collection="test_collection",
+            message="deleted",
+            affected_documents=[],
+            deleted_counts={},
+        )
+        mock_physical.return_value = MagicMock(
+            status="not_found", error=None, collection_dir=None
+        )
 
         client = TestClient(app_with_kb)
         resp = client.delete("/api/kb/collections/test_collection")
 
     assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "success"
-    assert "knowledge base list" in data["message"]
-    assert data["deleted_counts"] == {"config_rows": 1, "metadata_rows": 0}
-    mock_delete_config.assert_called_once_with(
-        collection_name="test_collection",
-        user_id=mock_user.id,
-        is_admin=False,
-        delete_orphaned_metadata=False,
+    assert resp.json()["status"] == "success"
+    mock_delete_collection.assert_called_once_with(
+        "test_collection", mock_user.id, False
     )
-    mock_delete_collection.assert_not_called()
-    mock_physical.assert_not_called()
-    # config_only path must not delete global metadata used by other users.
+    mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
 
 
-def test_batch_delete_allows_config_only_stale_collection(app_with_kb, mock_user):
-    """Batch preflight should pass own_count=0 stale config entries to cleanup."""
+def test_batch_delete_stale_config_collection_stays_tenant_scoped(
+    app_with_kb, mock_user
+):
+    """Batch delete sends a no-owned-docs name through the tenant path."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
 
@@ -315,9 +267,10 @@ def test_batch_delete_allows_config_only_stale_collection(app_with_kb, mock_user
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
         patch(
             "xagent.web.api.kb.delete_collection_metadata_sync",
-            return_value={"config_rows": 1, "metadata_rows": 0},
-        ),
+        ) as mock_delete_config,
         patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
+        patch("xagent.web.api.kb.delete_collection_physical_dir") as mock_physical,
+        patch("xagent.web.api.kb.delete_collection_uploaded_files", return_value=0),
         patch(
             "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
             return_value=mock_metadata_store,
@@ -325,14 +278,17 @@ def test_batch_delete_allows_config_only_stale_collection(app_with_kb, mock_user
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        # Preflight makes a single batched call per filter (totals/owns), then
-        # the delete path rechecks live mode before mutating config.
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 0},
-        ]
+        mock_store.list_document_records.return_value = []
+        mock_delete_collection.return_value = CollectionOperationResult(
+            status="success",
+            collection="test_collection",
+            message="deleted",
+            affected_documents=[],
+            deleted_counts={},
+        )
+        mock_physical.return_value = MagicMock(
+            status="not_found", error=None, collection_dir=None
+        )
 
         client = TestClient(app_with_kb)
         resp = client.post(
@@ -343,12 +299,15 @@ def test_batch_delete_allows_config_only_stale_collection(app_with_kb, mock_user
     assert resp.status_code == 200
     assert resp.json()["deleted"] == ["test_collection"]
     assert resp.json()["failed"] == []
-    mock_delete_collection.assert_not_called()
+    mock_delete_collection.assert_called_once_with(
+        "test_collection", mock_user.id, False
+    )
+    mock_delete_config.assert_not_called()
     mock_metadata_store.delete_collection.assert_not_called()
 
 
-def test_batch_config_only_preflight_can_become_full_delete(app_with_kb, mock_user):
-    """A stale config-only preflight must not hide a newly owned collection."""
+def test_batch_delete_deletes_owned_collection(app_with_kb, mock_user):
+    """Batch delete runs the tenant path for a collection the caller owns."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
 
@@ -367,12 +326,6 @@ def test_batch_config_only_preflight_can_become_full_delete(app_with_kb, mock_us
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 1},
-        ]
         mock_store.list_document_records.side_effect = [[], []]
         mock_delete_collection.return_value = CollectionOperationResult(
             status="success",
@@ -400,10 +353,10 @@ def test_batch_config_only_preflight_can_become_full_delete(app_with_kb, mock_us
     mock_metadata_store.delete_collection.assert_not_called()
 
 
-def test_batch_delete_rechecks_and_deletes_only_current_user_docs_for_shared_name(
+def test_batch_delete_deletes_only_current_user_docs_for_shared_name(
     app_with_kb, mock_user
 ):
-    """A stale batch preflight rechecks, then tenant-scoped delete handles mixed ownership."""
+    """Tenant-scoped batch delete handles mixed ownership."""
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
 
@@ -419,12 +372,6 @@ def test_batch_delete_rechecks_and_deletes_only_current_user_docs_for_shared_nam
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 1},
-            {"test_collection": 2},
-            {"test_collection": 1},
-        ]
         mock_store.list_document_records.side_effect = [[], []]
         mock_delete_collection.return_value = CollectionOperationResult(
             status="success",
@@ -454,70 +401,18 @@ def test_batch_delete_rechecks_and_deletes_only_current_user_docs_for_shared_nam
     mock_metadata_store.delete_collection.assert_not_called()
 
 
-def test_delete_collection_returns_not_found_when_user_config_already_cleaned(
-    app_with_kb, mock_user
-):
-    """Config-only cleanup must require a real user config row."""
-    mock_metadata_store = MagicMock()
-    mock_metadata_store.delete_collection = AsyncMock(return_value=None)
-
+def test_batch_delete_reports_data_layer_failure_per_item(app_with_kb, mock_user):
+    """A failing delete is reported for that name without aborting the batch."""
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
-        patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
-        patch("xagent.web.api.kb.delete_collection_physical_dir") as mock_physical,
         patch(
-            "xagent.web.api.kb.delete_collection_metadata_sync",
-            return_value={"config_rows": 0, "metadata_rows": 0},
-        ),
-        patch(
-            "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
-            return_value=mock_metadata_store,
+            "xagent.web.api.kb.delete_collection",
+            side_effect=HTTPException(status_code=500, detail="data plane down"),
         ),
     ):
         mock_store = MagicMock()
         mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 0},
-        ]
-
-        client = TestClient(app_with_kb)
-        resp = client.delete("/api/kb/collections/test_collection")
-
-    assert resp.status_code == 404
-    assert "not in your knowledge base list" in resp.json()["detail"]
-    mock_delete_collection.assert_not_called()
-    mock_physical.assert_not_called()
-    mock_metadata_store.delete_collection.assert_not_called()
-
-
-def test_batch_delete_fails_when_config_only_row_is_absent(app_with_kb, mock_user):
-    """Batch config-only cleanup should not report success without user config."""
-    mock_metadata_store = MagicMock()
-    mock_metadata_store.delete_collection = AsyncMock(return_value=None)
-
-    with (
-        patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
-        patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
-        patch(
-            "xagent.web.api.kb.delete_collection_metadata_sync",
-            return_value={"config_rows": 0, "metadata_rows": 0},
-        ),
-        patch(
-            "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
-            return_value=mock_metadata_store,
-        ),
-    ):
-        mock_store = MagicMock()
-        mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 0},
-        ]
+        mock_store.list_document_records.return_value = []
 
         client = TestClient(app_with_kb)
         resp = client.post(
@@ -530,52 +425,7 @@ def test_batch_delete_fails_when_config_only_row_is_absent(app_with_kb, mock_use
     assert body["deleted"] == []
     assert len(body["failed"]) == 1
     assert body["failed"][0]["name"] == "test_collection"
-    assert "not in your knowledge base list" in body["failed"][0]["error"]
-    mock_delete_collection.assert_not_called()
-    mock_metadata_store.delete_collection.assert_not_called()
-
-
-def test_batch_delete_marks_config_cleanup_failure_as_failed(app_with_kb, mock_user):
-    """When _remove_user_collection_config raises in config_only path, item should fail."""
-    mock_metadata_store = MagicMock()
-    mock_metadata_store.delete_collection = AsyncMock(return_value=None)
-
-    with (
-        patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
-        patch(
-            "xagent.web.api.kb.delete_collection_metadata_sync",
-            side_effect=RuntimeError("metadata store down"),
-        ),
-        patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
-        patch(
-            "xagent.core.tools.core.RAG_tools.storage.factory.get_metadata_store",
-            return_value=mock_metadata_store,
-        ),
-    ):
-        mock_store = MagicMock()
-        mock_get_vector_store.return_value = mock_store
-        mock_store.count_documents_grouped_by_collection.side_effect = [
-            {"test_collection": 1},
-            {"test_collection": 0},
-            {"test_collection": 1},
-            {"test_collection": 0},
-        ]
-
-        client = TestClient(app_with_kb)
-        resp = client.post(
-            "/api/kb/collections/batch-delete",
-            json={"collection_names": ["test_collection"]},
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["deleted"] == []
-    assert len(body["failed"]) == 1
-    failed_item = body["failed"][0]
-    assert failed_item["name"] == "test_collection"
-    assert "Failed to delete collection configuration" in failed_item["error"]
-    mock_delete_collection.assert_not_called()
-    mock_metadata_store.delete_collection.assert_not_called()
+    assert "data plane down" in body["failed"][0]["error"]
 
 
 def test_delete_collection_allowed_for_admin_with_other_users_docs(

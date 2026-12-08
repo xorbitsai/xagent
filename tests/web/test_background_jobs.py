@@ -5052,15 +5052,21 @@ def test_a_failed_ownership_read_ends_the_write_transaction(tmp_path, monkeypatc
         assert not db.in_transaction()
 
 
+@pytest.mark.parametrize(
+    ("collection_existed_before", "fenced"),
+    [(True, False), (False, True)],
+    ids=["a-collection-that-was-there", "a-new-collection"],
+)
 def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, collection_existed_before: bool, fenced: bool
 ):
     """Nothing under the shared document id means no admission can inherit it.
 
     A run that failed before it registered a document leaves no row and no
     status behind, so there is nothing an admission of the same path could take
     over and no reason to hold its lock: the run still checks that it owns the
-    target before rolling the rest back.
+    target before rolling the rest back. The one thing it can still delete is
+    the collection it created, and that read and delete do need the fence.
     """
     from xagent.web.services import kb_ingest_targets as targets
 
@@ -5078,6 +5084,7 @@ def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
             tmp_path,
             username="kb-recognition-nothing-stored",
             collection="nothing_stored_kb",
+            collection_existed_before=collection_existed_before,
             generation_id="81818181-8181-4181-8181-818181818181",
             admit=True,
         )
@@ -5096,9 +5103,9 @@ def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
-        # Still the owner, rolled back without a fence: it had nothing to
-        # remove under the id an admission would inherit.
-        assert not fence.called
+        # Still the owner, rolled back without a fence unless there is a
+        # collection this run created for the rollback to delete.
+        assert fence.called is fenced
         assert raised.value.result["message"] == (
             f"Document recognition failed for this document: {RECOGNITION_REASON}"
         )

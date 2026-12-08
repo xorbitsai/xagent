@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -860,3 +861,74 @@ def test_the_scope_a_new_grant_must_cover_to_replace_others(auth, selected_scope
     server = SimpleNamespace(auth=auth)
 
     assert mcp_api._mcp_oauth_selected_scope(server) == selected_scope
+
+
+@pytest.mark.asyncio
+async def test_callback_stores_a_grant_without_resolving_an_identity(
+    db_session, monkeypatch
+) -> None:
+    db, user = db_session
+    server = _add_server(db, user, AUTH)
+    client = _add_client(db, server)
+    _add_flow(db, server=server, user=user, client=client, state="state-identity")
+    _token_response(monkeypatch, ISSUED_TOKENS)
+    resolve = AsyncMock()
+    ensure = AsyncMock()
+    monkeypatch.setattr(
+        "xagent.web.services.connector_identity._resolve_identity", resolve
+    )
+    monkeypatch.setattr(
+        "xagent.web.services.connector_identity.ensure_connector_identity", ensure
+    )
+
+    response = await mcp_oauth_callback(_callback_request("state-identity"), db)
+
+    assert "mcp_oauth_error" not in _redirect_query(response)
+    db.expire_all()
+    stored = db.query(MCPOAuthGrant).order_by(MCPOAuthGrant.id.desc()).first()
+    assert stored is not None
+    assert stored.account_identity is None
+    resolve.assert_not_awaited()
+    ensure.assert_not_awaited()
+
+
+def test_upsert_clears_the_previous_identity_on_reconnect(db_session) -> None:
+    db, user = db_session
+    server = _add_server(db, user, AUTH)
+    client = _add_client(db, server)
+    lookup_hash = mcp_api.mcp_oauth_grant_lookup_hash(
+        server.id, user.id, OWNER, client.id, ISSUER, MCP_URL, FULL
+    )
+    grant = MCPOAuthGrant(
+        mcp_server_id=server.id,
+        user_id=user.id,
+        mcp_oauth_client_id=client.id,
+        lookup_hash=lookup_hash,
+        resource_owner_key=OWNER,
+        issuer=ISSUER,
+        resource=MCP_URL,
+        scope=FULL,
+        access_token=mcp_api.encrypt_value("earlier-access-token"),
+        refresh_token=mcp_api.encrypt_value("earlier-refresh-token"),
+        token_type="Bearer",
+        status="active",
+        account_identity={"portal_name": "Old", "portal_id": "1"},
+    )
+    db.add(grant)
+    db.commit()
+    flow_state = SimpleNamespace(
+        mcp_server_id=server.id,
+        user_id=user.id,
+        mcp_oauth_client_id=client.id,
+        resource_owner_key=OWNER,
+        issuer=ISSUER,
+        resource=MCP_URL,
+        scope=FULL,
+    )
+
+    updated = mcp_api._upsert_mcp_oauth_grant(
+        db, flow_state=flow_state, token_data=ISSUED_TOKENS
+    )
+
+    assert updated.id == grant.id
+    assert updated.account_identity is None

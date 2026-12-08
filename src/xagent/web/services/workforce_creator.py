@@ -21,6 +21,7 @@ from ..models.workforce import Workforce, WorkforceBuilderMessage
 from ..user_isolated_memory import UserContext
 from .agent_access import list_accessible_published_agents
 from .agent_store import AgentStore
+from .agent_versions import ConfigActor
 from .client_error_messages import input_review_error_code
 from .execution_budget import budget_policy_provider
 from .hot_path_cache import invalidate_agent_cache
@@ -185,6 +186,7 @@ def _create_staged_agent(
             status=AgentStatus.PUBLISHED,
             widget_enabled=False,
             allowed_domains=[],
+            actor=ConfigActor.user(user_id, entry_point="workforce_prompt"),
         )
 
     if is_manager:
@@ -372,6 +374,7 @@ async def _get_or_create_quick_access_worker_agent(
                     widget_enabled=False,
                     allowed_domains=[],
                     template_id=template_id,
+                    actor=ConfigActor.user(user_id, entry_point="workforce_template"),
                 )
             return agent
         except IntegrityError as exc:
@@ -498,6 +501,7 @@ async def create_workforce_from_template(
             status=AgentStatus.PUBLISHED,
             widget_enabled=False,
             allowed_domains=[],
+            actor=ConfigActor.user(owner_user_id, entry_point="workforce_template"),
         )
 
         workforce_description = normalize_text(

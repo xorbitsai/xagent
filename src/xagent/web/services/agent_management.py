@@ -30,6 +30,7 @@ from ..models.agent import (
     AGENT_TEMPLATE_QUICK_ACCESS_UNIQUE_INDEX,
     Agent,
     AgentOrigin,
+    AgentStatus,
 )
 from ..models.agent_api_key import AgentApiKey
 from ..models.database import get_session_local, release_db_connection_if_clean
@@ -835,6 +836,7 @@ class AgentManagementService:
         prompt_context_fields: list[dict[str, Any]] | None = None,
         generate_runtime_key: bool = True,
         template_id: str | None = None,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Sole external create entry point: validate KBs (async) then
         run the transactional create. Every public create path
@@ -861,6 +863,7 @@ class AgentManagementService:
             prompt_context_fields=prompt_context_fields,
             generate_runtime_key=generate_runtime_key,
             template_id=template_id,
+            actor=actor,
         )
 
     def create_agent_with_optional_key(
@@ -881,6 +884,7 @@ class AgentManagementService:
         runtime_key_candidate: ApiKeyCandidate | None = None,
         template_id: str | None = None,
         origin: str = AgentOrigin.USER.value,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Create an agent and (optionally) its first runtime key in a
         single transaction. Internal transaction executor: assumes
@@ -891,7 +895,8 @@ class AgentManagementService:
         Committing the agent and its first key separately would leave a
         persisted agent behind if the key step fails, so a client retry
         would hit duplicate-name even though the create appeared to
-        fail. This method stages both writes (flush, no commit) and
+        fail. This method stages both writes (flush, no commit; the agent
+        insert also stages its version 1, attributed to ``actor``) and
         commits once at the boundary, rolling back atomically on any
         failure.
 
@@ -913,11 +918,14 @@ class AgentManagementService:
         (scoped to ``origin=template_quick_access``), similarly turns an
         insert into ``TemplateQuickAccessRaceError`` below -- see
         ``AgentManagementService._resolve_agent_from_template_sync``. The
-        only remaining IntegrityError source is the runtime key's
-        ``key_prefix`` unique constraint (the ``uq_agent_api_keys_agent_active``
-        partial index that used to also live here was dropped for multi-key
-        support -- an agent may hold more than one active key now), handled
-        separately inside ``complete_runtime_key_delivery``.
+        insert of the agent's version 1 can raise IntegrityError on the
+        ``agent_versions`` (agent_id, version_no) unique constraint; it
+        matches neither translation and propagates. The other source is the
+        runtime key's ``key_prefix`` unique constraint (the
+        ``uq_agent_api_keys_agent_active`` partial index that used to also
+        live here was dropped for multi-key support -- an agent may hold more
+        than one active key now), handled separately inside
+        ``complete_runtime_key_delivery``.
 
         Delivery contract: once a runtime-key receipt exists, an ambiguous
         commit result or post-commit response failure is wrapped in
@@ -945,6 +953,7 @@ class AgentManagementService:
                 prompt_context_fields=prompt_context_fields or [],
                 template_id=template_id,
                 origin=origin,
+                actor=actor,
             )
         except IntegrityError as exc:
             self.db.rollback()
@@ -1025,6 +1034,7 @@ class AgentManagementService:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         generate_runtime_key: bool = True,
+        actor: ConfigActor | None = None,
     ) -> tuple[Agent, APIKeyGenerateResponse | None]:
         """Resolve a template (async I/O) then create the agent through
         :meth:`create_agent`, so KB validation and the single commit
@@ -1053,6 +1063,7 @@ class AgentManagementService:
             user_id=user_id,
             is_admin=is_admin,
             generate_runtime_key=generate_runtime_key,
+            actor=actor,
             name=final_name,
             description=final_description,
             template_id=template_id,
@@ -1292,6 +1303,16 @@ def _agent_response_snapshot(payload: dict[str, Any]) -> AgentResponseSnapshot:
         share_enabled=bool(payload["share_enabled"]),
         share_updated_at=cast("str | None", payload.get("share_updated_at")),
         template_id=cast("str | None", payload.get("template_id")),
+    )
+
+
+def _agent_detail_snapshot(
+    db: Session, store: AgentStore, agent: Agent, user_id: int
+) -> AgentDetailSnapshot:
+    """The detached full configuration of ``agent`` as ``user_id`` sees it."""
+    return AgentDetailSnapshot(
+        agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
+        unresolved_models=unresolved_models(db, agent, user_id),
     )
 
 
@@ -1764,6 +1785,105 @@ class AgentManagementRuntime:
                 agent=_agent_response_snapshot(store.agent_to_response_dict(agent)),
                 unresolved_models=unresolved_models(db, agent, user_id),
             )
+
+    async def set_agent_published(
+        self,
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        published: bool,
+    ) -> AgentDetailSnapshot | None:
+        """Publish or unpublish an agent the user can manage.
+
+        :meth:`_set_agent_published_sync` has the contract.
+        """
+        return await run_db_io_cancellation_safe(
+            lambda: self._set_agent_published_sync(
+                user_id=user_id,
+                key_prefix=key_prefix,
+                agent_id=agent_id,
+                published=published,
+            )
+        )
+
+    @staticmethod
+    def _set_agent_published_sync(
+        *,
+        user_id: int,
+        key_prefix: str,
+        agent_id: int,
+        published: bool,
+    ) -> AgentDetailSnapshot | None:
+        """Publish or unpublish through the write the web app uses, then read
+        the agent again.
+
+        ``None`` is returned when the user cannot manage the agent, and when
+        the read after the write finds nothing although the change is stored.
+
+        An agent already in the requested state is neither written nor logged;
+        the response is built from its row. Only ``published`` status counts
+        as published, so an ``archived`` agent is published by a publish
+        request and is left as it is by an unpublish request, which is what
+        :meth:`AgentStore.publish_agent` and :meth:`AgentStore.unpublish_agent`
+        do to it.
+
+        No row lock is taken. The write functions set only ``status`` and
+        ``published_at`` and take no lock, as the web app does not, so they
+        cannot overwrite another column a concurrent update writes. Two
+        concurrent opposite requests end with whichever commits last. On
+        SQLite the write lock is not taken first either, so a busy database
+        can fail the request.
+
+        A cancelled request does not stop this worker, so the log line is
+        written here. An exception from the write function may have come
+        before or after the commit, which cannot be told apart here, so it is
+        logged as an unknown outcome and re-raised. Retrying the same request
+        is safe: a change that was stored is already the requested state.
+        """
+        SessionLocal = get_session_local()
+        with SessionLocal() as db:
+            team_scope = get_agent_team_scope(db, user_id)
+            store = AgentStore(db)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            already = (agent.status == AgentStatus.PUBLISHED) == published
+            if not already:
+                try:
+                    written = (
+                        store.publish_agent(user_id, agent_id)
+                        if published
+                        else store.unpublish_agent(user_id, agent_id)
+                    )
+                except BaseException:
+                    logger.error(
+                        "personal key agent publish outcome unknown: "
+                        "key_prefix=%s user_id=%d agent_id=%d published=%s",
+                        key_prefix,
+                        user_id,
+                        agent_id,
+                        published,
+                    )
+                    raise
+                if written is None:
+                    return None
+                logger.info(
+                    "personal key agent publish: key_prefix=%s user_id=%d "
+                    "agent_id=%d published=%s",
+                    key_prefix,
+                    user_id,
+                    agent_id,
+                    published,
+                )
+            # A query does not overwrite the attributes of an object the
+            # session holds, so the session's copy is expired before the
+            # agent is read again with the same team scope.
+            db.expire(agent)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            return _agent_detail_snapshot(db, store, agent, user_id)
 
     async def list_usable_models(
         self, *, user_id: int
@@ -2311,6 +2431,7 @@ class AgentManagementRuntime:
         user_id: int,
         is_admin: bool,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> AgentCreateSnapshot:
         await _validate_agent_knowledge_bases(
             knowledge_bases=spec.knowledge_bases,
@@ -2322,6 +2443,7 @@ class AgentManagementRuntime:
             lambda: self._create_agent_with_retry_sync(
                 user_id=user_id,
                 spec=spec,
+                actor=actor,
             )
         )
         assert result is not None
@@ -2332,6 +2454,7 @@ class AgentManagementRuntime:
         *,
         user_id: int,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> _RuntimeKeyDeliveryOutcome[AgentCreateSnapshot]:
         attempts = PREFIX_COLLISION_RETRIES if spec.generate_runtime_key else 1
         for attempt in range(attempts):
@@ -2364,6 +2487,7 @@ class AgentManagementRuntime:
                     generate_runtime_key=spec.generate_runtime_key,
                     runtime_key_candidate=candidate,
                     template_id=spec.template_id,
+                    actor=actor,
                 )
                 agent_snapshot = _agent_response_snapshot(
                     service.store.agent_to_response_dict(agent)
@@ -2477,6 +2601,7 @@ class AgentManagementRuntime:
         tool_categories: list[str] | None,
         suggested_prompts: list[str] | None,
         generate_runtime_key: bool,
+        actor: ConfigActor | None = None,
     ) -> AgentCreateSnapshot:
         spec = await self._spec_from_template(
             template_id=template_id,
@@ -2495,6 +2620,7 @@ class AgentManagementRuntime:
             user_id=user_id,
             is_admin=is_admin,
             spec=spec,
+            actor=actor,
         )
 
     async def resolve_agent_from_template(
@@ -2504,6 +2630,7 @@ class AgentManagementRuntime:
         is_admin: bool,
         template_id: str,
         name: str | None = None,
+        actor: ConfigActor | None = None,
     ) -> tuple[AgentResponseSnapshot, bool]:
         """Atomic server-side get-or-create keyed on (user_id, template_id,
         origin=template_quick_access).
@@ -2562,6 +2689,7 @@ class AgentManagementRuntime:
                 user_id=user_id,
                 template_id=template_id,
                 spec=spec,
+                actor=actor,
             )
         )
 
@@ -2571,6 +2699,7 @@ class AgentManagementRuntime:
         user_id: int,
         template_id: str,
         spec: AgentCreateSpec,
+        actor: ConfigActor | None = None,
     ) -> tuple[AgentResponseSnapshot, bool]:
         SessionLocal = get_session_local()
         with SessionLocal() as db:
@@ -2641,6 +2770,7 @@ class AgentManagementRuntime:
                         generate_runtime_key=False,
                         template_id=template_id,
                         origin=AgentOrigin.TEMPLATE_QUICK_ACCESS.value,
+                        actor=actor,
                     )
                 except (DuplicateAgentNameError, TemplateQuickAccessRaceError) as exc:
                     # A concurrent request inserted between our select and our

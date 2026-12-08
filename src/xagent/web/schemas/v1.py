@@ -544,13 +544,14 @@ class V1AgentUpdateRequest(BaseModel):
     execution_mode: Optional[V1AgentExecutionMode] = Field(
         default=None,
         description=(
-            "How a task of this agent works: 'flash' answers in one model "
-            "call, 'balanced' reasons and calls tools step by step, 'think' "
-            "plans the steps first and then runs them, and 'auto' lets the "
-            "model choose. Any other value, a different case included, "
-            "returns 422. A new task uses the new mode at once; a task that "
-            "already runs can keep the previous mode while its cached agent "
-            "runtime is alive."
+            "How a task of this agent works: 'flash' is a short path for "
+            "simple tasks that can still call tools, 'balanced' reasons and "
+            "calls tools step by step, 'think' plans the steps first and then "
+            "runs them, and 'auto' lets the model choose between answering "
+            "directly, working step by step and planning first. Any other "
+            "value, a different case included, returns 422. A new task uses "
+            "the new mode at once; a task that already runs can keep the "
+            "previous mode while its cached agent runtime is alive."
         ),
     )
     models: Optional[V1AgentModelSlots] = Field(

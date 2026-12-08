@@ -45,6 +45,7 @@ from ...services.agent_management import (
     TemplateNotFoundError,
     WorkforceTemplateNotSupportedError,
 )
+from ...services.agent_versions import ConfigActor
 from ...services.api_keys import (
     AgentKeyMetadata,
     AgentKeyRevocation,
@@ -143,11 +144,12 @@ async def create_agent(
         get_user_from_personal_key
     ),
 ) -> V1AgentCreateResponse:
-    user, _key = authed
+    user, key = authed
     try:
         result = await AgentManagementRuntime().create_agent(
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
+            actor=ConfigActor.api_key(int(user.id), key.key_prefix),
             spec=AgentCreateSpec.from_values(
                 name=request.name,
                 description=request.description,
@@ -200,7 +202,7 @@ async def create_agent_from_template(
         get_user_from_personal_key
     ),
 ) -> V1AgentCreateResponse:
-    user, _key = authed
+    user, key = authed
     template_manager = getattr(fastapi_request.app.state, "template_manager", None)
     try:
         result = await AgentManagementRuntime(
@@ -208,6 +210,7 @@ async def create_agent_from_template(
         ).create_agent_from_template(
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
+            actor=ConfigActor.api_key(int(user.id), key.key_prefix),
             template_id=request.template_id,
             name=request.name,
             description=request.description,
@@ -358,6 +361,75 @@ async def update_agent(
             _unusable_models_message(e.rejections),
             details={"models": e.rejections},
         )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
+@router.post("/{agent_id}/publish", response_model=V1AgentDetail)
+async def publish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Publish an agent the key holder can manage, as the web app does.
+
+    A published agent can be used through the public chat widget (when it is
+    enabled and the request's origin is allowed), the share link (when sharing
+    is on), A2A, by other agents that call it, and in workforces. Starting a task with a
+    runtime key or a personal key does not depend on this.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is already published is returned as it is: nothing is written and
+    ``published_at`` keeps its value. The response is the configuration read
+    again once the change is stored. It is 404 if the holder can no longer see
+    the agent by then, although the change is stored. A 500 may come after the
+    change was stored; sending the request again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=True,
+    )
+    if detail is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return _agent_detail(detail)
+
+
+@router.post("/{agent_id}/unpublish", response_model=V1AgentDetail)
+async def unpublish_agent(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> V1AgentDetail:
+    """Unpublish an agent the key holder can manage, as the web app does.
+
+    The public chat widget, the share link, A2A, other agents and workforces
+    no longer take this agent into new work. Work they already started is not
+    stopped: a chat turn in progress finishes, and an agent or workforce run
+    that could call this agent when it started may still call it. Starting a
+    task with a runtime key or a personal key is not affected.
+
+    A request that sends a body is accepted and the body is ignored. An agent
+    that is not published is returned as it is and nothing is written. The
+    response is the configuration read again once the change is stored. It is
+    404 if the holder can no longer see the agent by then, although the change
+    is stored. A 500 may come after the change was stored; sending the request
+    again is safe.
+    """
+    user, key = authed
+    detail = await AgentManagementRuntime().set_agent_published(
+        user_id=int(user.id),
+        key_prefix=key.key_prefix,
+        agent_id=agent_id,
+        published=False,
+    )
     if detail is None:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
     return _agent_detail(detail)

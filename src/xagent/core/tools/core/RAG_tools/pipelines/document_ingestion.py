@@ -15,6 +15,9 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional,
 from xagent.core.model.chat.token_context import call_with_own_usage, get_token_usage
 from xagent.core.model.embedding.base import BaseEmbedding
 from xagent.core.model.model import EmbeddingModelConfig
+from xagent.providers.pdf_parser.deepdoc_remote import (
+    DeepDocRemoteUnavailableError,
+)
 
 from ..chunk.chunk_document import chunk_document
 from ..core.config import (
@@ -31,6 +34,7 @@ from ..core.exceptions import (
     VectorValidationError,
 )
 from ..core.schemas import (
+    DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE,
     ChunkEmbeddingData,
     ChunkForEmbedding,
     ChunkStrategy,
@@ -41,6 +45,7 @@ from ..core.schemas import (
     IngestionResult,
     IngestionStepResult,
     ParseDocumentResponse,
+    deepdoc_remote_unavailable_message,
 )
 from ..file.register_document import register_document
 from ..management.collection_manager import (
@@ -1072,6 +1077,24 @@ def resolve_ingestion_model_ids(
     return (model_id,) if model_id else ()
 
 
+def _find_remote_unavailable_error(
+    exc: Exception,
+) -> Optional[DeepDocRemoteUnavailableError]:
+    """Return the recognition-outage error buried in ``exc``'s chain, if any.
+
+    Every layer between the parser and this handler wraps: the parser reports a
+    ``RuntimeError``, the parse step a ``DocumentValidationError``. Chained
+    exceptions keep their cause, so the original is still reachable -- and only
+    the original knows whether waiting would help.
+    """
+    current: Optional[BaseException] = exc
+    while current is not None:
+        if isinstance(current, DeepDocRemoteUnavailableError):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _handle_ingestion_error(
     exc: Exception,
     collection: str,
@@ -1084,6 +1107,7 @@ def _handle_ingestion_error(
     vector_count: int,
     warnings: List[str],
     user_id: Optional[int] = None,
+    commit_gate: Optional[Callable[[], None]] = None,
 ) -> IngestionResult:
     """Unify error handling for the ingestion pipeline."""
     logger.exception(
@@ -1091,14 +1115,51 @@ def _handle_ingestion_error(
     )
 
     status = "partial" if completed_steps else "error"
-    _record_ingestion_status(
-        collection,
-        doc_id,
-        status=DocumentProcessingStatus.FAILED,
-        message=str(exc),
-        parse_hash=parse_hash,
-        user_id=user_id,
-    )
+    gate_refused = False
+    if commit_gate is not None:
+        # The document id is shared by every upload of the path, so a run that
+        # lost the target would write its failure onto the newer upload's
+        # document. Ask the same gate every write asks and let it refuse: a
+        # caller without one has no generation to check and writes as before.
+        # A refusal, or an error while asking, leaves the status unwritten
+        # instead of replacing this result with an exception of its own: the
+        # caller decides from the result whether to wait and what to roll back,
+        # and a run that lost the target is ended there by its own generation
+        # check.
+        try:
+            commit_gate()
+        except Exception as gate_error:
+            gate_refused = True
+            logger.warning(
+                "Not recording the failure of document %s: the commit gate "
+                "refused it: %s",
+                doc_id,
+                gate_error,
+            )
+    if not gate_refused:
+        _record_ingestion_status(
+            collection,
+            doc_id,
+            status=DocumentProcessingStatus.FAILED,
+            message=str(exc),
+            parse_hash=parse_hash,
+            user_id=user_id,
+        )
+
+    # The wrapped error is reported by class, in one clean sentence: the
+    # exception chain above spells out the file path and whatever the provider
+    # answered, and this message reaches the API response and the model.
+    remote_unavailable = _find_remote_unavailable_error(exc)
+    if remote_unavailable is None:
+        error_code = None
+        message = str(exc)
+        retryable = None
+        retry_after_seconds = None
+    else:
+        error_code = DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE
+        message = deepdoc_remote_unavailable_message(remote_unavailable.reason)
+        retryable = remote_unavailable.retryable
+        retry_after_seconds = remote_unavailable.retry_after_seconds
 
     return IngestionResult(
         status=status,
@@ -1109,8 +1170,11 @@ def _handle_ingestion_error(
         vector_count=vector_count if status == "partial" else 0,
         completed_steps=completed_steps,
         failed_step=current_step,
-        message=str(exc),
+        message=message,
         warnings=warnings,
+        error_code=error_code,
+        retryable=retryable,
+        retry_after_seconds=retry_after_seconds,
     )
 
 
@@ -1756,6 +1820,7 @@ def _process_document_impl(
             vector_count=vector_count,
             warnings=warnings,
             user_id=user_id,
+            commit_gate=commit_gate,
         )
 
     finally:

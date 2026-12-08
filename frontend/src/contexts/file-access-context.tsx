@@ -49,8 +49,14 @@ export interface FileAccessPolicy {
    * without headers (for example an HTML preview's subresources), by adding a
    * short-lived, file-bound ticket. Absent when the builders' URLs already
    * load as is. Rejects for URLs this policy did not build.
+   *
+   * `scopeFileId` names the document the URL is embedded in. A signed-in
+   * policy then asks the server to mint the ticket only if the URL's file
+   * belongs to that document's owner, so untrusted HTML cannot obtain
+   * tickets for other users' files. Guest policies ignore it: a guest
+   * ticket is already bound to the guest's task.
    */
-  authorizeBrowserUrl?: (url: string) => Promise<string>
+  authorizeBrowserUrl?: (url: string, options?: { scopeFileId?: string }) => Promise<string>
 }
 
 const encodeFileId = (fileId: string) => encodeURIComponent(fileId)
@@ -108,7 +114,7 @@ const ticketEntry = (ticket: string, lifetimeMs: number): TicketEntry => {
  * whose refreshAt is already past is never reused.
  */
 const createTicketCache = (
-  readTicket: (fileId: string, signal: AbortSignal) => Promise<TicketEntry>,
+  readTicket: (fileId: string, scopeFileId: string | undefined, signal: AbortSignal) => Promise<TicketEntry>,
 ) => {
   const tickets = new Map<string, Promise<TicketEntry>>()
   // When each settled mint stops being reused, keyed by its cache promise.
@@ -119,13 +125,13 @@ const createTicketCache = (
   // entry for the life of the cache, so it would grow with every file visited.
   const pruneStaleTickets = () => {
     const now = Date.now()
-    for (const [fileId, cached] of tickets) {
+    for (const [key, cached] of tickets) {
       const refreshAt = settledRefreshAt.get(cached)
-      if (refreshAt !== undefined && refreshAt <= now) tickets.delete(fileId)
+      if (refreshAt !== undefined && refreshAt <= now) tickets.delete(key)
     }
   }
 
-  const fetchTicket = async (fileId: string): Promise<TicketEntry> => {
+  const fetchTicket = async (fileId: string, scopeFileId?: string): Promise<TicketEntry> => {
     // A hung mint would otherwise stall every load for this file behind the
     // cached pending promise. The deadline covers the whole mint -- headers,
     // body and validation -- not just the request: aborting cancels a real
@@ -140,21 +146,24 @@ const createTicketCache = (
       }, STREAM_TICKET_MINT_TIMEOUT_MS)
     })
     try {
-      return await Promise.race([readTicket(fileId, controller.signal), deadline])
+      return await Promise.race([readTicket(fileId, scopeFileId, controller.signal), deadline])
     } finally {
       clearTimeout(timeout)
     }
   }
 
-  return async (fileId: string): Promise<string> => {
+  return async (fileId: string, scopeFileId?: string): Promise<string> => {
     pruneStaleTickets()
-    const cached = tickets.get(fileId)
+    // A ticket minted for one scope is never reused for another: the server
+    // authorizes the (scope, file) pair when it mints.
+    const key = scopeFileId ? JSON.stringify([scopeFileId, fileId]) : fileId
+    const cached = tickets.get(key)
     if (cached) {
       const entry = await cached.catch(() => null)
       if (entry && entry.refreshAt > Date.now()) return entry.ticket
-      const current = tickets.get(fileId)
+      const current = tickets.get(key)
       if (current === cached) {
-        tickets.delete(fileId)
+        tickets.delete(key)
       } else if (current) {
         // A concurrent caller already replaced this stale entry with its own
         // mint: share that one (without re-checking it) instead of minting
@@ -162,8 +171,8 @@ const createTicketCache = (
         return (await current).ticket
       }
     }
-    const pending = fetchTicket(fileId)
-    tickets.set(fileId, pending)
+    const pending = fetchTicket(fileId, scopeFileId)
+    tickets.set(key, pending)
     try {
       // A just-minted ticket is returned as is, never re-checked against
       // refreshAt: that check is only for reuse, so no TTL can make this loop.
@@ -171,7 +180,7 @@ const createTicketCache = (
       settledRefreshAt.set(pending, entry.refreshAt)
       return entry.ticket
     } catch (error) {
-      if (tickets.get(fileId) === pending) tickets.delete(fileId)
+      if (tickets.get(key) === pending) tickets.delete(key)
       throw error
     }
   }
@@ -181,12 +190,13 @@ const createTicketCache = (
  * URL absolute or relative as given. Rejects for any other URL. */
 const authorizeWithTicket = async (
   url: string,
-  mintTicket: (fileId: string) => Promise<string>,
+  mintTicket: (fileId: string, scopeFileId?: string) => Promise<string>,
+  scopeFileId?: string,
 ): Promise<string> => {
   const resolved = resolveAgainstPage(url)
   const match = isPublicFileRoute(url) ? PUBLIC_FILE_ROUTE.exec(resolved.pathname) : null
   if (!match) throw new Error("Not a public file URL")
-  const ticket = await mintTicket(decodeURIComponent(match[1]))
+  const ticket = await mintTicket(decodeURIComponent(match[1]), scopeFileId)
   resolved.searchParams.set("ticket", ticket)
   return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)
     ? resolved.toString()
@@ -212,9 +222,14 @@ const jwtLifetimeMs = (ticket: string): number | null => {
 // Mint a signed-in stream ticket and return its validated `path`. Callers
 // take the ticket from this path only, so a deployment that wraps the mint
 // endpoint and re-signs the ticket keeps working.
-const fetchStreamTicketPath = async (fileId: string, signal?: AbortSignal): Promise<string> => {
+const fetchStreamTicketPath = async (
+  fileId: string,
+  signal?: AbortSignal,
+  scopeFileId?: string,
+): Promise<string> => {
+  const query = scopeFileId ? `?scope_file_id=${encodeURIComponent(scopeFileId)}` : ""
   const response = await apiRequest(
-    buildUrl(`${FILES_API_PREFIX}/stream-tickets/${encodeFileId(fileId)}`),
+    buildUrl(`${FILES_API_PREFIX}/stream-tickets/${encodeFileId(fileId)}${query}`),
     { signal },
   )
   if (!response.ok) {
@@ -262,8 +277,12 @@ const fetchStreamTicketPath = async (fileId: string, signal?: AbortSignal): Prom
   return path
 }
 
-const readStreamTicket = async (fileId: string, signal: AbortSignal): Promise<TicketEntry> => {
-  const path = await fetchStreamTicketPath(fileId, signal)
+const readStreamTicket = async (
+  fileId: string,
+  scopeFileId: string | undefined,
+  signal: AbortSignal,
+): Promise<TicketEntry> => {
+  const path = await fetchStreamTicketPath(fileId, signal, scopeFileId)
   const ticket = new URL(path, "http://localhost").searchParams.get("ticket")
   if (!ticket || !TICKET_SHAPE.test(ticket)) {
     throw new Error("Stream ticket response has an unexpected shape")
@@ -275,13 +294,13 @@ const readStreamTicket = async (fileId: string, signal: AbortSignal): Promise<Ti
 
 // Tickets belong to the signed-in session that minted them: a different login
 // in the same page gets a fresh cache, and the previous one is dropped.
-let streamTicketCache: { sessionId: string | null; mint: (fileId: string) => Promise<string> } | null = null
-const mintStreamTicket = (fileId: string): Promise<string> => {
+let streamTicketCache: { sessionId: string | null; mint: (fileId: string, scopeFileId?: string) => Promise<string> } | null = null
+const mintStreamTicket = (fileId: string, scopeFileId?: string): Promise<string> => {
   const sessionId = readAuthSessionSnapshot().sessionId
   if (!streamTicketCache || streamTicketCache.sessionId !== sessionId) {
     streamTicketCache = { sessionId, mint: createTicketCache(readStreamTicket) }
   }
-  return streamTicketCache.mint(fileId)
+  return streamTicketCache.mint(fileId, scopeFileId)
 }
 
 // Exported so tests unrelated to streaming-ticket mechanics can spread this
@@ -330,7 +349,8 @@ export const defaultFileAccessPolicy: FileAccessPolicy = {
   // The public routes need a credential a browser-loaded URL cannot carry as
   // a header; add a file-bound ticket at click/load time. Never persist the
   // result in an href.
-  authorizeBrowserUrl: (url) => authorizeWithTicket(url, mintStreamTicket),
+  authorizeBrowserUrl: (url, options) =>
+    authorizeWithTicket(url, mintStreamTicket, options?.scopeFileId),
 }
 
 const FileAccessContext = createContext<FileAccessPolicy>(defaultFileAccessPolicy)
@@ -380,7 +400,11 @@ export function createPublicFileAccessPolicy(accessToken: string): FileAccessPol
     return fetch(url, { ...options, headers, credentials: "same-origin" })
   }
 
-  const readTicket = async (fileId: string, signal: AbortSignal): Promise<TicketEntry> => {
+  const readTicket = async (
+    fileId: string,
+    _scopeFileId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<TicketEntry> => {
     const response = await request(
       buildUrl(`${FILES_API_PREFIX}/public/tickets/${encodeFileId(fileId)}`),
       { method: "POST", signal },

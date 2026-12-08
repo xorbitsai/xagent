@@ -237,7 +237,11 @@ async def _create_knowledge_base_from_file_impl(
             async_ensure_uploaded_file_local_path,
             log_durable_storage_fault,
         )
-        from ...core.RAG_tools.core.schemas import IngestionConfig
+        from ...core.RAG_tools.core.schemas import (
+            DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE,
+            IngestionConfig,
+            deepdoc_remote_unavailable_reason,
+        )
         from ...core.RAG_tools.pipelines.document_ingestion import (
             run_document_ingestion,
         )
@@ -399,7 +403,9 @@ async def _create_knowledge_base_from_file_impl(
             # ``result.message`` is deliberately not interpolated, for the same
             # reason as the arms above: it carries whatever the failing step
             # raised, which can embed the source path, and this string reaches
-            # the model. The step name is enough to act on.
+            # the model. The step name is enough to act on -- except for
+            # recognition being unavailable, whose reason is the one thing the
+            # model can act on and is written to carry no path.
             #
             # The two counts answer different questions. ``documents_left`` is
             # what the collection now holds, and with no rollback on this path a
@@ -407,9 +413,12 @@ async def _create_knowledge_base_from_file_impl(
             # ``ingested_count`` is the files that were imported whole.
             documents_left += result.produced_documents
             if result.status != "success" or not result.produced_documents:
+                reason = ""
+                if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
+                    reason = f": {deepdoc_remote_unavailable_reason(result)}"
                 errors.append(
                     f"Failed to ingest {record.filename} "
-                    f"(failed at step {result.failed_step})"
+                    f"(failed at step {result.failed_step}){reason}"
                 )
                 if result.produced_documents:
                     if result.chunk_count:

@@ -507,6 +507,50 @@ async def test_a_server_without_the_users_active_link_is_not_found(
 
 
 @pytest.mark.asyncio
+async def test_a_supplied_config_skips_visibility_and_load(db_users, monkeypatch):
+    db, user, other_user = db_users
+    server = _connect_plain_stdio(db, other_user)
+    loader = _Loader()
+    monkeypatch.setattr(LOADER, loader)
+
+    def _unexpected(*_args, **_kwargs):
+        raise AssertionError("the suppliable path must not query visibility")
+
+    async def _unexpected_load(*_args, **_kwargs):
+        raise AssertionError("the suppliable path must not load a config")
+
+    monkeypatch.setattr(
+        "xagent.web.services.mcp_connector_session.find_visible_server", _unexpected
+    )
+    monkeypatch.setattr(WebToolConfig, "load_mcp_server_config", _unexpected_load)
+    server_config = {
+        "id": server.id,
+        "name": server.name,
+        "transport": "stdio",
+        "config": {
+            "command": "python",
+            "args": ["-m", "custom_server", "--flag"],
+            "env": {"CUSTOM_SETTING": "on"},
+        },
+    }
+
+    result = await list_connector_tools(
+        db,
+        user=user,
+        server_id=server.id,
+        name_prefix="mcp_",
+        server_config=server_config,
+    )
+
+    assert result.outcome is ConnectorToolsOutcome.OK
+    ((connections, _kwargs),) = loader.calls
+    assert set(connections) == {server.name}
+    assert connections[server.name]["command"] == "python"
+    assert connections[server.name]["args"] == ["-m", "custom_server", "--flag"]
+    assert connections[server.name]["env"]["CUSTOM_SETTING"] == "on"
+
+
+@pytest.mark.asyncio
 async def test_builtin_oauth_connector_without_a_grant_is_not_connected(
     db_users, monkeypatch
 ):

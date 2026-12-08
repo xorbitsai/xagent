@@ -75,10 +75,10 @@ describe("FileViewer HTML preview", () => {
   it("signs managed-file assets with a signed-in stream ticket under the default policy", async () => {
     apiConfig.origin = ""
     vi.stubEnv("NEXT_PUBLIC_XAGENT_HTML_PREVIEW_ORIGIN", "https://preview.example.test")
-    const mint = vi.fn(async (url: string) => ({
-      ok: true,
-      json: async () => ({ path: `/api/files/preview/${url.split("/").pop()}?ticket=st-${url.split("/").pop()}` }),
-    }))
+    const mint = vi.fn(async (url: string) => {
+      const id = url.split("/").pop()!.split("?")[0]
+      return { ok: true, json: async () => ({ path: `/api/files/preview/${id}?ticket=st-${id}` }) }
+    })
     apiRequestMock.mockImplementation(mint)
     rtlRender(<FileAccessProvider policy={defaultFileAccessPolicy}>
       <FileViewer fileName="signed.html" fileId="html-id"
@@ -97,6 +97,12 @@ describe("FileViewer HTML preview", () => {
     })
     expect(html).toContain(`/api/files/public/preview/image-id?ticket=st-image-id`)
     expect(html).toContain(`/api/files/public/preview/html-id?relative_path=.%2Fstyle.css&amp;ticket=st-html-id`)
+    // Every reference in the document is minted scoped to the document itself.
+    const mintedUrls = mint.mock.calls.map(([url]) => url).sort()
+    expect(mintedUrls).toEqual([
+      "/api/files/stream-tickets/html-id?scope_file_id=html-id",
+      "/api/files/stream-tickets/image-id?scope_file_id=html-id",
+    ])
   })
 
   it("signs public managed-file assets with a file ticket, never the guest token", async () => {

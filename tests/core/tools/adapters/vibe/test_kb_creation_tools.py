@@ -24,6 +24,7 @@ from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionResult,
     IngestionStepResult,
     WebIngestionResult,
+    deepdoc_remote_unavailable_message,
 )
 from xagent.core.tools.core.RAG_tools.kb import KBCoordinator
 from xagent.core.tools.core.RAG_tools.kb.operation_compatibility import (
@@ -1284,7 +1285,7 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("failed_step", "chunk_count", "vector_count", "pending_zero", "kept"),
+    ("failed_step", "chunk_count", "vector_count", "pending_zero", "kept", "outage"),
     [
         (
             "parse_document",
@@ -1292,6 +1293,7 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
             0,
             False,
             "a document with no new content for report.pdf",
+            False,
         ),
         (
             "compute_embeddings",
@@ -1299,6 +1301,7 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
             0,
             False,
             "an incomplete import of report.pdf (stopped at step compute_embeddings",
+            False,
         ),
         (
             "write_vectors_to_db",
@@ -1307,6 +1310,7 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
             False,
             "an incomplete import of report.pdf (all 2 chunk(s) and their vectors "
             "were written, but the final commit (step write_vectors_to_db)",
+            False,
         ),
         (
             # A re-import whose chunks all have their vectors already: the read
@@ -1318,11 +1322,30 @@ async def test_create_kb_from_file_publishes_a_partial_it_did_not_roll_back(
             True,
             "an incomplete import of report.pdf (all 2 chunk(s) and their vectors "
             "were written, but the final commit (step write_vectors_to_db)",
+            False,
         ),
+        (
+            # The remote recognition service is unavailable: the run stops at
+            # parsing, before any chunk is written, and the reply carries the
+            # reason that failure names in place of the parser's own text.
+            "parse_document",
+            0,
+            0,
+            False,
+            "a document with no new content for report.pdf",
+            True,
+        ),
+    ],
+    ids=[
+        "parse-failure",
+        "embedding-failure",
+        "commit-failure",
+        "re-import-commit-failure",
+        "recognition-outage",
     ],
 )
 async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
-    tmp_path, failed_step, chunk_count, vector_count, pending_zero, kept
+    tmp_path, failed_step, chunk_count, vector_count, pending_zero, kept, outage: bool
 ):
     """A failed run still registers the document, so ``produced_documents`` is 1.
 
@@ -1331,7 +1354,8 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
     gets when the remote service is unavailable. The document is in the
     collection and the agent path does not roll it back, so the collection is
     published while the reply says the import failed and calls the leftover
-    document out.
+    document out. When the run names an unavailable recognition service, the
+    reply appends that reason alone, never the parser's own text.
 
     What it calls that document has to be what the run left: a parse failure
     leaves nothing to read, an embedding failure leaves the chunks it had
@@ -1364,7 +1388,7 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
         completed_steps.append(
             _ingestion_step("read_chunks_for_embedding", total_count=2, pending_count=0)
         )
-    parse_failed = IngestionResult(
+    failed = dict(
         status="partial",
         doc_id="doc-1",
         parse_hash=None,
@@ -1373,12 +1397,26 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
         vector_count=vector_count,
         completed_steps=completed_steps,
         failed_step=failed_step,
-        # The failing step's own text can carry the source path, which is why
-        # the tool must not interpolate it into what the model reads.
-        message=f"{failed_step} failed with deepdoc: /srv/uploads/report.pdf",
         warnings=[],
         file_id="file-1",
     )
+    if outage:
+        parse_failed = IngestionResult(
+            **failed,
+            message=deepdoc_remote_unavailable_message(
+                "the document recognition service is busy"
+            ),
+            error_code="deepdoc_remote_unavailable",
+            retryable=True,
+            retry_after_seconds=30.0,
+        )
+    else:
+        parse_failed = IngestionResult(
+            **failed,
+            # The failing step's own text can carry the source path, which is
+            # why the tool must not interpolate it into what the model reads.
+            message=f"{failed_step} failed with deepdoc: /srv/uploads/report.pdf",
+        )
     assert parse_failed.produced_documents == 1
 
     service = MagicMock()
@@ -1438,6 +1476,14 @@ async def test_create_kb_from_file_parse_failure_is_not_reported_as_success(
             assert (
                 "searching it may find nothing or only part of it" in result["message"]
             )
+    if outage:
+        # The step name is followed by the reason the run named and nothing
+        # else from the failing step, and the reply carries no path.
+        assert (
+            "(failed at step parse_document): "
+            "the document recognition service is busy. " in result["message"]
+        )
+        assert str(tmp_path) not in result["message"]
     service.publish_collection.assert_awaited_once()
     service.cleanup_failed_collection.assert_not_awaited()
 

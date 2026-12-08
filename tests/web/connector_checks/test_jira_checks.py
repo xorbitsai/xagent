@@ -200,6 +200,7 @@ _TOOLS = (
     "jira_get_current_user",
     "jira_list_projects",
     "jira_list_fields",
+    "jira_get_project_options",
     "jira_search_issues",
     "jira_get_issue",
     "jira_create_issue",
@@ -297,6 +298,7 @@ def test_jira_checks_the_tools_that_carry_its_calls() -> None:
     assert sorted(exemption.tool for exemption in checks.exemptions) == [
         "jira_add_attachment",
         "jira_add_comment",
+        "jira_get_project_options",
         "jira_list_projects",
         "jira_list_transitions",
         "jira_search_users",

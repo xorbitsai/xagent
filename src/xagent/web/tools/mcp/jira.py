@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, NamedTuple
@@ -2513,6 +2514,242 @@ def jira_get_issue(
         return _error(safe_message)
 
 
+def _names_error(names: list[str], field_name: str) -> str | None:
+    """Return an _error(...) payload if any name is empty or padded, else
+    None -- like _clean_text_error, for a list of names (components)."""
+    for name in names:
+        if err := _clean_text_error(name, field_name):
+            return err
+    return None
+
+
+class _TransitionOutcomeUnknown(RuntimeError):
+    """The transition request got no definite answer from Jira (a timeout,
+    a dropped connection, a 5xx), so the issue may or may not have moved.
+    """
+
+
+def _transition_target(transition: dict[str, Any]) -> str:
+    return str(_as_dict(transition.get("to")).get("name") or "")
+
+
+def _describe_transition(transition: dict[str, Any]) -> str:
+    target = _transition_target(transition)
+    name = str(transition.get("name"))
+    return f"{name} -> {target}" if target else name
+
+
+def _current_status(cloud_id: str, issue_key: str) -> str | None:
+    """The issue's status name, or None when it cannot be read."""
+    try:
+        result = _request(
+            "GET", cloud_id, _issue_path(issue_key), params={"fields": "status"}
+        )
+    except Exception:
+        return None
+    name = _as_dict(_as_dict(_as_dict(result).get("fields")).get("status")).get("name")
+    return name if isinstance(name, str) and name else None
+
+
+def _move_to_status(cloud_id: str, issue_key: str, status: str) -> str | None:
+    """Put the issue in `status`, moving it only when the way there is
+    unambiguous. Returns the status name it is now in, or None when a
+    transition was applied whose destination Jira does not say.
+
+    - Already in `status` (case-insensitive): nothing is POSTed, so the
+      transition's post-functions do not run again. (If the current status
+      cannot be read, this is not known, and a transition into the same
+      status may still be applied.)
+    - Exactly one transition leads to `status` (its ``to.name``): applied.
+      Users ask for a status ("Scheduled") while the workflow can name the
+      transition anything ("Plan it").
+    - Several lead there (e.g. "Done" and "Won't Do", both into "Closed"
+      with different resolutions): nothing is applied; the error lists
+      them so the caller can choose by name.
+    - None leads there: a transition merely *named* like the status is
+      used only when Jira gives no destination for it (no ``to``) and it
+      is the only one; a named transition that leads elsewhere is never
+      applied.
+
+    Raises when the issue cannot be put in `status`, naming the candidates
+    or the available transitions ("name -> status") and the current
+    status; raises _TransitionOutcomeUnknown when the transition request
+    got no definite answer (no response, or a 5xx).
+    """
+    needle = status.strip().casefold()
+    current = _current_status(cloud_id, issue_key)
+    if current is not None and current.casefold() == needle:
+        return current
+    result = _request("GET", cloud_id, _issue_path(issue_key, "/transitions"))
+    if not isinstance(result, dict):
+        raise RuntimeError("Unexpected response format from Jira transitions API")
+    transitions = [t for t in result.get("transitions") or [] if isinstance(t, dict)]
+    available = ", ".join(_describe_transition(t) for t in transitions) or "none"
+    candidates = [t for t in transitions if _transition_target(t).casefold() == needle]
+    if not candidates:
+        candidates = [
+            t
+            for t in transitions
+            if not _transition_target(t)
+            and str(t.get("name") or "").casefold() == needle
+        ]
+    if len(candidates) > 1:
+        listed = ", ".join(_describe_transition(t) for t in candidates)
+        raise RuntimeError(
+            f"several transitions reach '{status}' ({listed}); none was applied"
+        )
+    if not candidates:
+        raise RuntimeError(
+            f"no transition from its current status ({current or 'unknown'}) "
+            f"reaches '{status}' (available: {available})"
+        )
+    match = candidates[0]
+    transition_id = match.get("id")
+    if transition_id is None or (
+        isinstance(transition_id, str)
+        and (not transition_id or transition_id.strip() != transition_id)
+    ):
+        raise RuntimeError("the matching transition is missing a valid 'id'")
+    try:
+        _request(
+            "POST",
+            cloud_id,
+            _issue_path(issue_key, "/transitions"),
+            json_data={"transition": {"id": transition_id}},
+        )
+    except JiraHTTPError as e:
+        # A 4xx is Jira refusing the transition. A 5xx can come from a
+        # gateway after the transition was applied, so like a timeout it
+        # leaves the outcome unknown.
+        if e.status_code < 500:
+            raise
+        raise _TransitionOutcomeUnknown(str(e)) from e
+    except Exception as e:
+        raise _TransitionOutcomeUnknown(str(e)) from e
+    return _transition_target(match) or None
+
+
+def _status_move_fields(
+    cloud_id: str, issue_key: str, status: str, *, just_created: bool
+) -> dict[str, str]:
+    """The result fields for moving issue_key to `status` (see
+    _move_to_status): status_set, or status_note when the destination is
+    unknown, or status_error when it was not moved or may not have been.
+    just_created says the issue was created by this call, which the error
+    then says first; otherwise nothing about the issue is assumed (the key
+    may be wrong).
+    """
+    try:
+        moved_to = _move_to_status(cloud_id, issue_key, status)
+    except _TransitionOutcomeUnknown as e:
+        logger.warning(f"Moving Jira issue {issue_key} to '{status}': outcome unknown")
+        unknown = (
+            f"whether {issue_key} moved to '{status}' is unknown: Jira gave no "
+            f"definite answer ({_safe_text(e).rstrip('.')}). Check its status "
+            "with jira_get_issue before trying again."
+        )
+        return {
+            "status_error": f"The issue was created, but {unknown}"
+            if just_created
+            else unknown[0].upper() + unknown[1:]
+        }
+    except Exception as e:
+        logger.warning(f"Moving Jira issue {issue_key} to '{status}' failed")
+        not_moved = (
+            f"{issue_key} was not moved to '{status}': "
+            f"{_safe_text(e).rstrip('.')}. To move it, pick a transition from "
+            "jira_list_transitions and pass its name to jira_transition_issue."
+        )
+        return {
+            "status_error": (
+                f"The issue was created, but {not_moved}" if just_created else not_moved
+            )
+        }
+    if moved_to is None:
+        return {
+            "status_note": (
+                f"The transition named '{status}' was applied, but Jira does not "
+                "say which status it leads to. Check the issue's status with "
+                "jira_get_issue before telling the user."
+            )
+        }
+    return {"status_set": moved_to}
+
+
+@mcp.tool()
+def jira_get_project_options(project_key: str, cloud_id: str = "") -> str:
+    """
+    List what a project accepts when creating or updating an issue: its
+    components, and the statuses its issue types' workflows have --
+    grouped as workflows, each listing the issue types that share one set
+    of statuses. Use the component names with jira_create_issue /
+    jira_update_issue, and a status name with jira_create_issue's status or
+    jira_transition_issue's status.
+    project_key: the project's key (e.g. "ENG"), from jira_list_projects.
+    A project with too many components or workflows to fit the output
+    limit gets the first ones, with truncated true.
+    """
+    try:
+        max_output_length = get_tool_max_output_length()
+        cloud_id = _resolve_cloud_id(cloud_id)
+        project = _path_segment(project_key)
+        raw_components = _request(
+            "GET", cloud_id, f"/rest/api/2/project/{project}/components"
+        )
+        raw_types = _request("GET", cloud_id, f"/rest/api/2/project/{project}/statuses")
+        if not isinstance(raw_components, list) or not isinstance(raw_types, list):
+            return _error("Unexpected response format from Jira project API")
+        components = [
+            {"id": c.get("id"), "name": c.get("name")}
+            for c in raw_components
+            if isinstance(c, dict)
+        ]
+        # Issue types usually share a workflow, so each set of statuses is
+        # listed once with the types that use it.
+        workflows: list[dict[str, Any]] = []
+        by_statuses: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for t in raw_types:
+            if not isinstance(t, dict):
+                continue
+            statuses = tuple(
+                st.get("name") for st in t.get("statuses") or [] if isinstance(st, dict)
+            )
+            if statuses not in by_statuses:
+                by_statuses[statuses] = {"issue_types": [], "statuses": list(statuses)}
+                workflows.append(by_statuses[statuses])
+            by_statuses[statuses]["issue_types"].append(t.get("name"))
+
+        def response_for(component_count: int, workflow_count: int) -> str:
+            truncated = component_count < len(components) or workflow_count < len(
+                workflows
+            )
+            return _success(
+                project_key=project_key,
+                components=components[:component_count],
+                workflows=workflows[:workflow_count],
+                truncated=truncated,
+            )
+
+        # Like jira_list_fields: halve until it fits rather than return a
+        # response the output filter would cut mid-JSON. Components go
+        # first; the workflows are what a status is chosen from.
+        component_count, workflow_count = len(components), len(workflows)
+        response = response_for(component_count, workflow_count)
+        while len(response) > max_output_length and component_count > 0:
+            component_count //= 2
+            response = response_for(component_count, workflow_count)
+        while len(response) > max_output_length and workflow_count > 0:
+            workflow_count //= 2
+            response = response_for(component_count, workflow_count)
+        return response
+    except Exception as e:
+        safe_message = _safe_text(e)
+        logger.error(
+            f"Error listing options for Jira project {project_key}: {safe_message}"
+        )
+        return _error(safe_message)
+
+
 #: Which issues jira_create_issue compares against: the project's open ones
 #: (not in a Done status), however old. A user repeating a request should be
 #: pointed to the issue still tracking it whenever they ask again, while a
@@ -2537,11 +2774,48 @@ def _normalized_summary(value: Any) -> str:
     return " ".join(str(value or "").split()).casefold()
 
 
+#: A summary counts as similar to an open issue's when every meaningful
+#: word of the shorter one (counted in meaningful words, at least this many)
+#: appears in the other: a retry that trimmed or extended the title ("... - 5
+#: duplicate ITDEV-1544 to 1547 tickets raised by Toby" -> "... - duplicate
+#: ITDEV tickets raised by Toby"). Titles that swap a word -- another
+#: platform, date, week, version or person ("Weekly report 2026-12-04" /
+#: "... 2026-12-11") -- are usually created as usual, and so are titles too
+#: short to tell ("Update the docs"). Words are compared as a set, so a
+#: repeated word counts once: "Weekly report 2026-12-12" is {weekly, report,
+#: 2026, 12}, contained in "... 2026-12-05", and is flagged. A reworded
+#: title is not caught. Words are runs
+#: of letters and digits, so a title in a language written without spaces
+#: (Chinese, Japanese) is mostly one or two words and only an equal summary
+#: matches. A similar match is only flagged: the model compares descriptions
+#: and decides.
+SIMILAR_SUMMARY_MIN_WORDS = 3
+#: Words left out when comparing summaries: they carry no meaning of their
+#: own, so sharing them says nothing about two titles being the same issue.
+_SUMMARY_FILLER_WORDS = frozenset(
+    "a an the and or of to in on for with by at from is are be as it this that".split()
+)
+
+
+def _summary_words(value: Any) -> set[str]:
+    words = re.findall(r"\w+", str(value or "").casefold())
+    return {word for word in words if word not in _SUMMARY_FILLER_WORDS}
+
+
+def _similar_summaries(a: set[str], b: set[str]) -> bool:
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= SIMILAR_SUMMARY_MIN_WORDS and shorter <= longer
+
+
 def _open_issue_with_summary(
     cloud_id: str, project_key: str, summary: str
-) -> dict[str, Any] | None:
+) -> tuple[str, dict[str, Any]] | None:
     """The newest open issue in project_key (DUPLICATE_SCOPE_JQL) whose
-    summary equals `summary` ignoring case and runs of whitespace, or None.
+    summary matches `summary`, as ("duplicate", issue), or None.
+
+    An equal summary (ignoring case and runs of whitespace) wins over a
+    newer similar one (see SIMILAR_SUMMARY_MIN_WORDS), which is returned as
+    ("possible_duplicate", issue).
 
     Summaries are compared here rather than with a JQL `summary ~` clause:
     that is a fuzzy text search whose reserved characters (- : ? and more)
@@ -2559,12 +2833,22 @@ def _open_issue_with_summary(
         allow_retry=False,
     )
     wanted = _normalized_summary(summary)
+    wanted_words = _summary_words(summary)
+    match: tuple[str, dict[str, Any]] | None = None
     for issue in issues:
         if _normalized_summary(issue.get("summary")) == wanted:
-            found = {key: value for key, value in issue.items() if value is not None}
-            found.update(_description_excerpt(cloud_id, found.get("key")))
-            return found
-    return None
+            match = ("duplicate", issue)
+            break
+        if match is None and _similar_summaries(
+            wanted_words, _summary_words(issue.get("summary"))
+        ):
+            match = ("possible_duplicate", issue)
+    if match is None:
+        return None
+    kind, issue = match
+    found = {key: value for key, value in issue.items() if value is not None}
+    found.update(_description_excerpt(cloud_id, found.get("key")))
+    return kind, found
 
 
 #: How much of a matching issue's description the duplicate result shows:
@@ -2634,6 +2918,8 @@ def jira_create_issue(
     assignee_account_id: str = "",
     priority: str = "",
     labels: list[str] | None = None,
+    components: list[str] | None = None,
+    status: str = "",
     allow_duplicate: bool = False,
 ) -> str:
     """
@@ -2652,15 +2938,28 @@ def jira_create_issue(
     be one of the site's configured priorities.
     labels: optional labels to set on the new issue (e.g. ["MVP"]). Each
     label must be a single word -- Jira rejects spaces, so use "-" or "_".
+    components: optional component names (e.g. ["Backend"]), each one of the
+    project's components as jira_get_project_options lists them.
+    status: optional status to move the new issue to right after creating it
+    (e.g. "Scheduled"), one of the statuses jira_get_project_options lists
+    for the issue type. Jira creates every issue in its workflow's first
+    status, so this is a second step, taken only when exactly one
+    transition leads there (as jira_transition_issue's status does). On
+    success status_set is the issue's status; status_note says when Jira
+    does not report where the applied transition leads. Otherwise the
+    issue is still created and status_error says why, listing the
+    transitions to choose from with jira_transition_issue.
     allow_duplicate: before creating, the project's newest 100 open issues
-    are checked for one with the same summary; if there is one, nothing is created and
-    status "duplicate" returns that issue, with its status, when it was
-    created and the start of its description. If it is the same request,
-    tell the user it already exists instead of creating another. Pass true
-    when the existing issue is clearly about something else (including an
-    earlier copy of an issue created on a schedule, such as last week's
-    report), or the user still wants another issue with the same summary
-    after being told. When unsure, ask the user.
+    are checked for one with the same summary, or a similar one (one
+    title's meaningful words all in the other, such as a shortened title). If
+    there is one, nothing is created: status "duplicate" (same summary) or
+    "possible_duplicate" (similar) returns that issue, with its status,
+    when it was created and the start of its description. Compare that
+    description with this one: if it is the same request, tell the user it
+    already exists instead of creating another. Pass true when the existing
+    issue is clearly about something else (including an earlier copy of an
+    issue created on a schedule, such as last week's report), or the user
+    still wants another issue after being told. When unsure, ask the user.
     If Jira refuses the description (for example, the project's create
     screen has no description field), the issue is created without one and
     description_dropped says so with Jira's reason.
@@ -2681,6 +2980,10 @@ def jira_create_issue(
             )
         if labels and (err := _labels_error(labels, "labels")):
             return err
+        if components and (err := _names_error(components, "components")):
+            return err
+        if status and (err := _clean_text_error(status, "status")):
+            return err
         # Resolved once so the duplicate check and the create hit the same
         # site with one accessible-resources lookup.
         cloud_id = _resolve_cloud_id(cloud_id)
@@ -2697,14 +3000,40 @@ def jira_create_issue(
                 )
             else:
                 if existing is not None:
+                    kind, issue = existing
+                    how = (
+                        "the same summary"
+                        if kind == "duplicate"
+                        else "a similar summary"
+                    )
+                    duplicate: dict[str, Any] = {
+                        "status": kind,
+                        "created": False,
+                        "existing_issue": issue,
+                    }
+                    if components or status:
+                        # Nothing was written, so the model must not report
+                        # the requested components or status as set.
+                        requested = " and ".join(
+                            name
+                            for name, value in (
+                                ("components", components),
+                                ("status", status),
+                            )
+                            if value
+                        )
+                        duplicate["not_applied"] = (
+                            f"The requested {requested} {'were' if components else 'was'} not applied to "
+                            f"{issue.get('key')}; set them with "
+                            "jira_update_issue / jira_transition_issue if the "
+                            "user wants them on the existing issue."
+                        )
                     return json.dumps(
-                        {
-                            "status": "duplicate",
-                            "created": False,
-                            "existing_issue": existing,
+                        duplicate
+                        | {
                             "message": (
-                                f"No issue was created: {existing.get('key')} "
-                                "in this project has the same summary and is "
+                                f"No issue was created: {issue.get('key')} "
+                                f"in this project has {how} and is "
                                 "still open. Compare its description_excerpt "
                                 "with what the user asked for: if it is the "
                                 "same request, tell the user it already "
@@ -2731,6 +3060,8 @@ def jira_create_issue(
             fields["priority"] = {"name": priority}
         if labels:
             fields["labels"] = labels
+        if components:
+            fields["components"] = [{"name": name} for name in components]
 
         try:
             result = _request(
@@ -2758,6 +3089,21 @@ def jira_create_issue(
                 "Jira refused the description, so the issue was created "
                 f"without it. Jira said: {reason}. Tell the user."
             )
+        if status:
+            new_key = result.get("key") if isinstance(result, dict) else None
+            if new_key:
+                extra.update(
+                    _status_move_fields(
+                        cloud_id, str(new_key), status, just_created=True
+                    )
+                )
+            else:
+                # The issue exists whatever happens here; saying so and why
+                # the status was not set is the only honest outcome.
+                extra["status_error"] = (
+                    f"The issue was created, but it was not moved to '{status}': "
+                    "Jira did not return the new issue's key"
+                )
         return _success(issue=result, **extra)
     except Exception as e:
         safe_message = _safe_text(e)
@@ -2777,6 +3123,8 @@ def jira_update_issue(
     priority: str | None = None,
     add_labels: list[str] | None = None,
     remove_labels: list[str] | None = None,
+    add_components: list[str] | None = None,
+    remove_components: list[str] | None = None,
 ) -> str:
     """
     Update an existing issue. Only the fields explicitly provided are
@@ -2790,6 +3138,9 @@ def jira_update_issue(
     (e.g. add_labels=["MVP"]). Edited incrementally -- the issue's other
     labels are kept, so there is no need to read its labels first. Each
     label must be a single word -- Jira rejects spaces, so use "-" or "_".
+    add_components / remove_components: component names to add to or remove
+    from the issue, edited incrementally like labels; names come from
+    jira_get_project_options.
     """
     try:
         fields: dict[str, Any] = {}
@@ -2827,14 +3178,29 @@ def jira_update_issue(
             if err := _labels_error(values, field_name):
                 return err
             label_ops.extend({verb: label} for label in values)
-        if not fields and not label_ops:
+        component_ops: list[dict[str, dict[str, str]]] = []
+        for field_name, verb, values in (
+            ("add_components", "add", add_components),
+            ("remove_components", "remove", remove_components),
+        ):
+            if not values:
+                continue
+            if err := _names_error(values, field_name):
+                return err
+            component_ops.extend({verb: {"name": name}} for name in values)
+        if not fields and not label_ops and not component_ops:
             return _error("No fields provided to update")
 
         body: dict[str, Any] = {}
         if fields:
             body["fields"] = fields
+        update_ops: dict[str, Any] = {}
         if label_ops:
-            body["update"] = {"labels": label_ops}
+            update_ops["labels"] = label_ops
+        if component_ops:
+            update_ops["components"] = component_ops
+        if update_ops:
+            body["update"] = update_ops
         _request("PUT", cloud_id, _issue_path(issue_key), json_data=body)
         return _success(issue_key=issue_key)
     except Exception as e:
@@ -2938,9 +3304,10 @@ def jira_list_status_changes(
 def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
     """
     List an issue's available workflow transitions (e.g. "Start Progress",
-    "Done") -- id and name. Resolve a transition name here before passing
-    it to jira_transition_issue, or pass the name directly since
-    jira_transition_issue resolves it internally too.
+    "Done") -- id, name, and "to", the status each one leads to. Resolve a
+    transition here before passing it to jira_transition_issue, or pass the
+    name directly since jira_transition_issue resolves it internally too
+    (or pass the status, via its status parameter).
     """
     try:
         result = _request(
@@ -2950,11 +3317,14 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
         )
         if not isinstance(result, dict):
             return _error("Unexpected response format from Jira transitions API")
-        transitions = [
-            {"id": t.get("id"), "name": t.get("name")}
-            for t in result.get("transitions") or []
-            if isinstance(t, dict)
-        ]
+        transitions = []
+        for t in result.get("transitions") or []:
+            if not isinstance(t, dict):
+                continue
+            entry = {"id": t.get("id"), "name": t.get("name")}
+            if target := _transition_target(t):
+                entry["to"] = target
+            transitions.append(entry)
         return _success(transitions=transitions)
     except Exception as e:
         safe_message = _safe_text(e)
@@ -2966,14 +3336,42 @@ def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
 
 @mcp.tool(annotations=MOVING_WRITE)
 def jira_transition_issue(
-    issue_key: str, transition_name: str, cloud_id: str = ""
+    issue_key: str, transition_name: str = "", status: str = "", cloud_id: str = ""
 ) -> str:
     """
     Move an issue through its workflow (e.g. to "Done", "In Progress").
+    Pass exactly one of transition_name and status.
     transition_name: a transition's name, case-insensitive (see
     jira_list_transitions for the exact set available on this issue --
     available transitions depend on the issue's current status).
+    status: the status to put the issue in (e.g. "Scheduled"), when the
+    user names a status rather than a transition. Nothing is applied if
+    the issue is known to be there already; the transition leading there is applied
+    only when there is exactly one, otherwise status_error lists the
+    candidates ("name -> status") to choose from by transition_name. On
+    success status_set is the issue's status; status_note says when Jira
+    does not report where the applied transition leads.
     """
+    if bool(transition_name) == bool(status):
+        return _error("pass exactly one of transition_name and status")
+    if status:
+        if err := _clean_text_error(status, "status"):
+            return err
+        try:
+            resolved_cloud_id = _resolve_cloud_id(cloud_id)
+            fields = _status_move_fields(
+                resolved_cloud_id, issue_key, status, just_created=False
+            )
+        except Exception as e:
+            safe_message = _safe_text(e)
+            logger.error(
+                f"Error moving Jira issue {issue_key} to status '{status}': "
+                f"{safe_message}"
+            )
+            return _error(safe_message)
+        if "status_error" in fields:
+            return _error(fields["status_error"])
+        return _success(issue_key=issue_key, **fields)
     try:
         resolved_cloud_id = _resolve_cloud_id(cloud_id)
         result = _request(
@@ -2984,20 +3382,15 @@ def jira_transition_issue(
         if not isinstance(result, dict):
             return _error("Unexpected response format from Jira transitions API")
         needle = transition_name.strip().lower()
+        transitions = [
+            t for t in result.get("transitions") or [] if isinstance(t, dict)
+        ]
         match = next(
-            (
-                t
-                for t in result.get("transitions") or []
-                if isinstance(t, dict) and str(t.get("name") or "").lower() == needle
-            ),
+            (t for t in transitions if str(t.get("name") or "").lower() == needle),
             None,
         )
         if not match:
-            available = ", ".join(
-                str(t.get("name"))
-                for t in result.get("transitions") or []
-                if isinstance(t, dict)
-            )
+            available = ", ".join(_describe_transition(t) for t in transitions)
             return _error(
                 f"Transition '{transition_name}' is not available for {issue_key}. "
                 f"Available transitions: {available}"

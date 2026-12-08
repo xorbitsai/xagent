@@ -280,6 +280,9 @@ BACKGROUND_JOB_STALE_SECONDS = "XAGENT_BACKGROUND_JOB_STALE_SECONDS"
 BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS = "XAGENT_BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS"
 KB_MIGRATION_DEFER_DELAY_SECONDS = "XAGENT_KB_MIGRATION_DEFER_DELAY_SECONDS"
 KB_MIGRATION_DEFER_BUDGET_SECONDS = "XAGENT_KB_MIGRATION_DEFER_BUDGET_SECONDS"
+KB_DEEPDOC_RETRY_MAX_ATTEMPTS = "XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS"
+KB_DEEPDOC_RETRY_DELAY_SECONDS = "XAGENT_KB_DEEPDOC_RETRY_DELAY_SECONDS"
+KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS = "XAGENT_KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS"
 KB_MILVUS_CLEANUP_INTERVAL_SECONDS = "XAGENT_KB_MILVUS_CLEANUP_INTERVAL_SECONDS"
 KB_MILVUS_CLEANUP_ENABLED = "XAGENT_KB_MILVUS_CLEANUP_ENABLED"
 TASKLESS_UPLOAD_TTL_SECONDS = "XAGENT_TASKLESS_UPLOAD_TTL_SECONDS"
@@ -516,7 +519,9 @@ def get_agent_pattern_for_execution_mode(execution_mode: str | None) -> str:
     """Map UI execution mode to agent pattern name.
 
     Supported modes:
-        flash: strict single call
+        flash: short ReAct run that answers directly or after one tool round;
+            a failed tool round reopens tools for one more turn, and a tool
+            call in that turn ends the run with one answer-only turn
         balanced: ReAct
         think: DAG plan-execute
         auto: LLM-selected final answer / ReAct / DAG
@@ -2280,6 +2285,35 @@ def get_kb_migration_defer_delay_seconds() -> int:
 def get_kb_migration_defer_budget_seconds() -> int:
     """Return the longest an ingest job defers for a collection migration."""
     return _get_positive_int_env(KB_MIGRATION_DEFER_BUDGET_SECONDS, 10 * 60)
+
+
+def get_kb_deepdoc_retry_max_attempts() -> int:
+    """Return how many times an ingest job waits out unavailable recognition.
+
+    Only remote DeepDoc failures that could succeed later use this budget: the
+    job is re-queued without spending an attempt, so one more run than this
+    happens before the import is reported as failed.
+    """
+    return _get_positive_int_env(KB_DEEPDOC_RETRY_MAX_ATTEMPTS, 5)
+
+
+def get_kb_deepdoc_retry_delay_seconds() -> int:
+    """Return the first wait, in seconds, before retrying unavailable recognition.
+
+    Each following wait doubles this.
+    """
+    return _get_positive_int_env(KB_DEEPDOC_RETRY_DELAY_SECONDS, 60)
+
+
+def get_kb_deepdoc_retry_max_delay_seconds() -> int:
+    """Return the longest wait, in seconds, before retrying unavailable recognition.
+
+    Must stay below both ``XAGENT_BACKGROUND_JOB_VISIBILITY_TIMEOUT_SECONDS``
+    (default 3600) and ``XAGENT_BACKGROUND_JOB_STALE_SECONDS`` (default 7200):
+    a job waiting longer than a visibility window can be handed to a second
+    worker, which runs the same import twice.
+    """
+    return _get_positive_int_env(KB_DEEPDOC_RETRY_MAX_DELAY_SECONDS, 600)
 
 
 def get_kb_milvus_cleanup_interval_seconds() -> int:

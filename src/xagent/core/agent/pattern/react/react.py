@@ -191,6 +191,7 @@ from ...runtime import (
 )
 from ...tool_access import (
     TOOL_ACCESS_RULES,
+    connector_tool_facts,
     connector_tool_sources,
     tool_access_fact,
 )
@@ -978,6 +979,7 @@ class ReActPattern(AgentPattern):
         self._memory_tools_factory: Any | None = None
         self._tool_decision_groups_by_name: dict[str, str] = {}
         self._connector_tool_sources: dict[str, str] = {}
+        self._connector_tool_identities: dict[str, str] = {}
 
     async def run(
         self,
@@ -1160,10 +1162,10 @@ class ReActPattern(AgentPattern):
         self.status = "thinking"
         tools = self._tools_with_deferral(tools, context)
         self._tool_decision_groups_by_name = self._tool_decision_groups_for_tools(tools)
-        self._connector_tool_sources = {
-            **connector_tool_sources(tools),
-            **self._deferred_builtin_sources(),
-        }
+        self._connector_tool_sources, self._connector_tool_identities = (
+            connector_tool_facts(tools)
+        )
+        self._connector_tool_sources.update(self._deferred_builtin_sources())
         # Read by get_system_context to contradict skill text naming edit_image.
         context.metadata[IMAGE_EDIT_UNAVAILABLE_METADATA_KEY] = (
             "generate_image" in self._tool_decision_groups_by_name
@@ -4762,7 +4764,9 @@ class ReActPattern(AgentPattern):
             f"{SPILL_READ_AVAILABLE_NOTE if self._spill_reader_present else ''}",
         ]
         access_fact = tool_access_fact(
-            self._connector_tool_sources, inventory_tool_names
+            self._connector_tool_sources,
+            inventory_tool_names,
+            self._connector_tool_identities,
         )
         if access_fact:
             parts.append(access_fact)

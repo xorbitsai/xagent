@@ -204,9 +204,9 @@ async def test_inline_delivery_uses_task_owned_durable_file_registration(
                         assert list(downloaded.active.values) == list(map(tuple, rows))
                         downloaded.close()
                     assert (await client.get(url)).status_code in (401, 403)
-                    assert (
-                        await client.get(url, headers=other_headers)
-                    ).status_code == 403
+                    foreign = await client.get(url, headers=other_headers)
+                    assert foreign.status_code == 404
+                    assert foreign.json() == {"detail": "File not found"}
             assert engine.pool.checkedout() == 0
     finally:
         get_unscoped_file_storage.cache_clear()

@@ -1330,7 +1330,7 @@ class KBCollectionHandle(ABC):
         self,
         *,
         tenant_only: bool = False,
-        delete_orphaned_metadata: bool = True,
+        delete_orphaned_metadata: bool = False,
     ) -> int:
         """Delete the collection_config row(s) for this collection.
 
@@ -1340,9 +1340,8 @@ class KBCollectionHandle(ABC):
         only the row belonging to the handle's bound user scope is deleted,
         leaving other tenants' rows intact.
 
-        ``delete_orphaned_metadata`` controls whether the shared metadata row
-        may be dropped once no config rows remain; callers that have not
-        verified the collection is empty must pass ``False``.
+        Zero config rows does not prove the collection is empty; pass ``False``
+        unless you counted the documents across all tenants first.
 
         Idempotent – returns the number of rows deleted (0 when no row
         existed, which is not an error).
@@ -4587,7 +4586,7 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         self,
         *,
         tenant_only: bool = False,
-        delete_orphaned_metadata: bool = True,
+        delete_orphaned_metadata: bool = False,
     ) -> int:
         """Delete the collection_config row(s) for this collection (idempotent).
 
@@ -4598,11 +4597,8 @@ class LanceDBCollectionHandle(KBCollectionHandle):
         intact.  Returns the number of config rows deleted (0 when none
         existed).
 
-        ``delete_orphaned_metadata`` lets the metadata store drop the
-        collection_metadata record once removing this tenant's config row
-        leaves the collection with zero config rows.  Zero config rows does
-        not prove the collection is empty, so tenant callers pass ``False``
-        unless they counted the documents globally first.
+        Zero config rows does not prove the collection is empty, so callers pass
+        ``False`` unless they counted the documents across all tenants first.
         """
         if tenant_only:
             user_id = self.context.user_scope.user_id
@@ -6659,7 +6655,7 @@ class MilvusCollectionHandle(KBCollectionHandle):
         self,
         *,
         tenant_only: bool = False,
-        delete_orphaned_metadata: bool = True,
+        delete_orphaned_metadata: bool = False,
     ) -> int:
         """Delete the config rows, then kb_id rows: ``tenant_only`` only the caller's own, once a count shows it has no documents left."""
         deleted = await self.ledger.delete_collection_config(

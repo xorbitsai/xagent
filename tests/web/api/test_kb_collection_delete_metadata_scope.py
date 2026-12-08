@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Iterator
 from unittest.mock import patch
@@ -29,6 +30,8 @@ from xagent.core.tools.core.RAG_tools.storage.factory import (
 )
 from xagent.web.api.kb import get_current_user, kb_router
 from xagent.web.models.database import Base, get_db
+from xagent.web.models.kb_ingest_target import KBIngestTarget
+from xagent.web.models.uploaded_file import UploadedFile
 
 SHARED = "shared"
 MISSING = "missing"
@@ -60,6 +63,7 @@ def client(tmp_path) -> Iterator[TestClient]:
     app = FastAPI()
     app.include_router(kb_router)
     app.dependency_overrides[get_db] = _override_db
+    app.state.session_factory = session_factory
     Base.metadata.create_all(bind=engine)
 
     def _upload_path(
@@ -127,6 +131,10 @@ def _seed_metadata(collection: str) -> None:
 
 def _seed_config(collection: str, user_id: int) -> None:
     asyncio.run(get_metadata_store().save_collection_config(collection, "{}", user_id))
+
+
+def _config_owner_ids(collection: str) -> set[int]:
+    return get_metadata_store().list_collection_config_owner_ids(collection)
 
 
 def _metadata_names() -> set[str]:
@@ -208,3 +216,89 @@ def test_other_users_config_row_keeps_metadata(
     assert response.status_code == 200
     assert _document_count(SHARED) == 3
     assert SHARED in _metadata_names()
+
+
+def test_delete_clears_callers_config_but_keeps_other_users_docs_and_metadata(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1", "d2", "d3"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert _document_count(SHARED) == 3
+    assert SHARED in _metadata_names()
+
+    _seed_config(SHARED, user_id=1)
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert batch.status_code == 200
+    assert batch.json()["deleted"] == [SHARED]
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert _document_count(SHARED) == 3
+    assert SHARED in _metadata_names()
+
+
+def test_delete_leaves_other_users_ingest_state_and_uploaded_files(
+    client: TestClient,
+    tmp_path,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    db = client.app.state.session_factory()
+    try:
+        for owner in (1, 2):
+            db.add(
+                KBIngestTarget(
+                    user_id=owner,
+                    collection=SHARED,
+                    target_path=f"/uploads/user_{owner}/a.txt",
+                    file_id=str(uuid.uuid4()),
+                    latest_file_sha256="",
+                )
+            )
+            db.add(
+                UploadedFile(
+                    user_id=owner,
+                    filename=f"user_{owner}.txt",
+                    storage_path=str(
+                        tmp_path
+                        / "uploads"
+                        / f"user_{owner}"
+                        / SHARED
+                        / f"user_{owner}.txt"
+                    ),
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 200
+    db = client.app.state.session_factory()
+    try:
+        targets = {
+            target.user_id: target
+            for target in db.query(KBIngestTarget).filter_by(collection=SHARED)
+        }
+        assert targets[1].deleted_at is not None
+        assert targets[2].deleted_at is None
+        other_files = db.query(UploadedFile).filter_by(user_id=2).all()
+        assert [row.filename for row in other_files] == ["user_2.txt"]
+    finally:
+        db.close()

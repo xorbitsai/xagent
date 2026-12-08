@@ -7,8 +7,6 @@ is redirected into the test's own directory so no cache entry lands outside it.
 
 import logging
 import re
-import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +25,7 @@ from xagent.core.tools.adapters.vibe.config import ToolConfig
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.output_filter import DEFAULT_TRUNCATION_MESSAGE
 from xagent.core.tools.core import document_cache
+from xagent.core.tools.core.pdf_text_layer import TEXT_LAYER_NOTE_PREFIX
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
     workspace_read_file,
@@ -351,6 +350,7 @@ class TestContinuingAnExtraction:
         tool = await read_file_tool(tmp_path, "task-reread")
 
         first = await tool.run_json_async({"file_path": "report.md"})
+        forbid_extraction(monkeypatch)
         again = await tool.run_json_async({"file_path": "report.md"})
         from_zero = await tool.run_json_async({"file_path": "report.md", "offset": 0})
 
@@ -372,6 +372,36 @@ class TestContinuingAnExtraction:
 
         with pytest.raises(ValueError, match="changed after this run read it"):
             await tool.run_json_async({"file_path": "report.md", "offset": offset})
+        assert recognition.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_text_is_pinned_to_the_bytes_it_was_extracted_from(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A rewrite that lands while the file is parsed still invalidates the text.
+
+        The hash has to be taken before the extraction: taken after it, the new
+        bytes would be recorded as the version the text came from, and the next
+        page would continue text that was never extracted from them.
+        """
+        text = long_document()
+        rewritten = text.replace("Budget line", "Budget lino")
+        assert len(rewritten) == len(text)
+        document = write_document(tmp_path, "task-midparse", "report.md", text)
+        recognition = Recognition(text)
+
+        def rewrite_then_parse(parse_args: Any) -> ParseResult:
+            document.write_text(rewritten)
+            return recognition(parse_args)
+
+        monkeypatch.setattr(workspace_files, "_run_parse", rewrite_then_parse)
+        tool = await read_file_tool(tmp_path, "task-midparse")
+        first = await tool.run_json_async({"file_path": "report.md"})
+
+        with pytest.raises(ValueError, match="changed after this run read it"):
+            await tool.run_json_async(
+                {"file_path": "report.md", "offset": next_offset(first)}
+            )
         assert recognition.calls == 1
 
     @pytest.mark.asyncio
@@ -400,7 +430,7 @@ class TestContinuingAnExtraction:
         Recognition coming back, and the cache entry expiring, must not replace
         the text a page of this run was cut from.
         """
-        pymupdf = pytest.importorskip("fitz")
+        pymupdf = pytest.importorskip("pymupdf")
         document = tmp_path / "task-textlayer" / "input" / "report.pdf"
         document.parent.mkdir(parents=True)
         write_text_pdf(pymupdf, document, pages=6)
@@ -439,6 +469,23 @@ class TestBoundaries:
 
         assert reply == text
         assert reply == core_read(tmp_path, "task-short", "report.md")
+
+    @pytest.mark.asyncio
+    async def test_a_whole_read_counts_as_delivered_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A document that came back whole is coverage, not a page never read."""
+        text = long_document(5_000)
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-whole", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-whole")
+
+        whole = await tool.run_json_async({"file_path": "report.md"})
+        page = await tool.run_json_async({"file_path": "report.md", "offset": 4_000})
+
+        assert whole == text
+        assert page_body(page) == text[4_000:]
+        assert "5000 of 5000 characters (100%)" in page.split("\n", 1)[0]
 
     @pytest.mark.asyncio
     async def test_a_document_just_under_the_limit_is_not_paged(
@@ -639,6 +686,30 @@ class TestRefusals:
         assert result["success"] is False
         assert "not both" in result["error"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("offset", [5.7, "abc"])
+    async def test_an_offset_that_is_not_an_integer_is_a_failed_tool_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: Any
+    ) -> None:
+        """The tool schema refuses a fractional or textual offset before reading."""
+        recognition = install_recognition(monkeypatch, long_document())
+        write_document(tmp_path, "task-offset-kind", "report.md", long_document())
+        tool = await read_file_tool(tmp_path, "task-offset-kind")
+
+        result = await ReActPattern()._execute_tool_safely(
+            {
+                "id": "call-read",
+                "name": "read_file",
+                "args": {"file_path": "report.md", "offset": offset},
+            },
+            [tool],
+            PatternRuntime(),
+        )
+
+        assert result["success"] is False
+        assert "offset" in result["error"]
+        assert recognition.calls == 0
+
 
 class TestLimits:
     """How the deployment's output limit shapes a page."""
@@ -680,6 +751,23 @@ class TestLimits:
         assert [
             record for record in caplog.records if "will not page" in record.message
         ]
+
+    @pytest.mark.asyncio
+    async def test_an_offset_is_refused_when_the_limit_leaves_no_room_to_page(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deployment that returns documents whole has no page to continue."""
+        text = long_document(5_000)
+        recognition = install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-nooffset", "report.md", text)
+        write_document(tmp_path, "task-nooffset", "notes.txt", text)
+        tool = await read_file_tool(tmp_path, "task-nooffset", max_output_length=1_500)
+
+        for name, offset in (("report.md", 100), ("notes.txt", 10)):
+            with pytest.raises(ValueError, match="does not page"):
+                await tool.run_json_async({"file_path": name, "offset": offset})
+
+        assert recognition.calls == 0
 
 
 class TestTextShapes:
@@ -736,20 +824,53 @@ class TestTextShapes:
         assert "".join(page_body(page) for page in pages) == text
 
     @pytest.mark.asyncio
-    async def test_reading_the_same_offset_twice_gives_the_same_page(
+    async def test_reading_the_first_page_again_after_the_next_one(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Going back to an earlier offset returns its body and range unchanged."""
         text = long_document()
         install_recognition(monkeypatch, text)
         write_document(tmp_path, "task-idempotent", "report.md", text)
         tool = await read_file_tool(tmp_path, "task-idempotent")
         first = await tool.run_json_async({"file_path": "report.md"})
-        offset = next_offset(first)
+        await tool.run_json_async(
+            {"file_path": "report.md", "offset": next_offset(first)}
+        )
 
-        once = await tool.run_json_async({"file_path": "report.md", "offset": offset})
-        twice = await tool.run_json_async({"file_path": "report.md", "offset": offset})
+        again = await tool.run_json_async({"file_path": "report.md", "offset": 0})
 
-        assert once == twice
+        assert page_body(again) == page_body(first)
+        assert page_span(again)[:2] == page_span(first)[:2]
+
+    @pytest.mark.asyncio
+    async def test_an_offset_anywhere_in_the_text_selects_the_page_from_there(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An offset off the page boundaries still starts its page there."""
+        text = long_document()
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-anyoffset", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-anyoffset")
+        first = await tool.run_json_async({"file_path": "report.md"})
+        _, boundary, total = page_span(first)
+
+        for offset in (boundary - 1, boundary + 1, total - 1):
+            page = await tool.run_json_async(
+                {"file_path": "report.md", "offset": offset}
+            )
+            start, end, stated_total = page_span(page)
+            assert start == offset
+            assert stated_total == total
+            assert page_body(page) == text[offset:end]
+
+        last = await tool.run_json_async(
+            {"file_path": "report.md", "offset": total - 1}
+        )
+        header = last.split("\n", 1)[0]
+        assert page_body(last) == text[-1]
+        assert f"characters {total - 1} to {total} of {total}" in header
+        assert "End of the available extracted text" in header
+        assert "next_offset: none" in header
 
     @pytest.mark.asyncio
     async def test_jumping_to_the_end_reports_a_partial_coverage(
@@ -841,14 +962,13 @@ class TestResolvingAReadPath:
             "_resolve_path_with_search",
             lambda self, selector: late,
         )
-        writer = threading.Thread(
-            target=lambda: (time.sleep(0.05), late.write_text("late content"))
+        monkeypatch.setattr(
+            workspace_files.time,
+            "sleep",
+            lambda seconds: late.write_text("late content"),
         )
-        writer.start()
-        try:
-            assert operations.read_file("late.txt") == "late content"
-        finally:
-            writer.join()
+
+        assert operations.read_file("late.txt") == "late content"
 
     def test_a_file_that_never_appears_names_the_searched_directories(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -860,9 +980,38 @@ class TestResolvingAReadPath:
             "_resolve_path_with_search",
             lambda self, selector: ghost,
         )
+        monkeypatch.setattr(workspace_files.time, "sleep", lambda seconds: None)
 
         with pytest.raises(FileNotFoundError, match="retry attempts: 3"):
             operations.read_file("ghost.txt")
+
+    def test_a_file_that_never_appears_logs_every_attempt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: Any
+    ) -> None:
+        """The last attempt is logged as retried before the error is raised."""
+        operations = WorkspaceFileOperations(TaskWorkspace("task-miss", str(tmp_path)))
+        missing = tmp_path / "task-miss" / "input" / "missing.txt"
+        monkeypatch.setattr(
+            WorkspaceFileOperations,
+            "_resolve_path_with_search",
+            lambda self, selector: missing,
+        )
+        monkeypatch.setattr(workspace_files.time, "sleep", lambda seconds: None)
+
+        with caplog.at_level(
+            logging.DEBUG, logger="xagent.core.tools.core.workspace_file_tool"
+        ):
+            with pytest.raises(FileNotFoundError):
+                operations.read_file("missing.txt")
+
+        messages = [record.getMessage() for record in caplog.records]
+        retries = [message for message in messages if message.startswith("File not")]
+        assert retries == [
+            "File not found on attempt 1, retrying in 0.100s",
+            "File not found on attempt 2, retrying in 0.100s",
+            "File not found on attempt 3, retrying in 0.100s",
+        ]
+        assert messages[-1].startswith("FileNotFoundError: File not found: missing.txt")
 
 
 class TestTextLayerFallback:
@@ -872,7 +1021,7 @@ class TestTextLayerFallback:
     async def test_a_text_layer_read_is_paged_and_names_its_unread_pages(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        pymupdf = pytest.importorskip("fitz")
+        pymupdf = pytest.importorskip("pymupdf")
         document = tmp_path / "task-layer" / "input" / "report.pdf"
         document.parent.mkdir(parents=True)
         write_text_pdf(pymupdf, document, pages=4)
@@ -880,13 +1029,21 @@ class TestTextLayerFallback:
         recognition = install_recognition(monkeypatch, None)
         layer_reads = 0
         read_layer = workspace_files.read_pdf_text_layer
+        extracted: list[str] = []
+        cache_extraction = workspace_files.cached_extraction
 
         def counting_read_layer(*args: Any, **kwargs: Any) -> Any:
             nonlocal layer_reads
             layer_reads += 1
             return read_layer(*args, **kwargs)
 
+        def recording_extraction(*args: Any, **kwargs: Any) -> str:
+            content = cache_extraction(*args, **kwargs)
+            extracted.append(content)
+            return content
+
         monkeypatch.setattr(workspace_files, "read_pdf_text_layer", counting_read_layer)
+        monkeypatch.setattr(workspace_files, "cached_extraction", recording_extraction)
         tool = await read_file_tool(tmp_path, "task-layer", max_output_length=1_700)
         context = ExecutionContext()
 
@@ -894,14 +1051,54 @@ class TestTextLayerFallback:
 
         assert recognition.calls == 1
         assert layer_reads == 1
+        assert len(extracted) == 1
         assert len(pages) > 1
         assert "were not read" in pages[0]
         for page in pages[1:]:
             assert "embedded text layer only" in page.split("\n", 1)[0]
         assert "End of the available extracted text" in pages[-1]
+        assert "".join(page_body(page) for page in pages) == extracted[0]
         for page in pages:
             assert len(page) <= 1_700
             assert_untruncated(context.add_tool_result("read_file", page), page)
+
+    @pytest.mark.asyncio
+    async def test_only_the_pages_after_the_first_carry_the_text_layer_note(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The note at offset 0 says it; a later page repeats it in one line."""
+        pymupdf = pytest.importorskip("pymupdf")
+        document = tmp_path / "task-layer-note" / "input" / "report.pdf"
+        document.parent.mkdir(parents=True)
+        write_text_pdf(pymupdf, document, pages=4)
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "2")
+        install_recognition(monkeypatch, None)
+        tool = await read_file_tool(
+            tmp_path, "task-layer-note", max_output_length=1_700
+        )
+
+        pages = await read_pages(tool, "report.pdf")
+
+        assert len(pages) > 1
+        assert "embedded text layer only" not in pages[0].split("\n", 1)[0]
+        for page in pages[1:]:
+            assert "embedded text layer only" in page.split("\n", 1)[0]
+
+    @pytest.mark.asyncio
+    async def test_a_markdown_file_that_starts_like_the_note_is_not_marked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reminder is for a PDF's text layer, not for look-alike text."""
+        text = TEXT_LAYER_NOTE_PREFIX + "a note of its own)]\n" + long_document(20_000)
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-lookalike", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-lookalike")
+
+        pages = await read_pages(tool, "report.md")
+
+        assert len(pages) > 1
+        for page in pages:
+            assert "embedded text layer only" not in page.split("\n", 1)[0]
 
 
 def completed_call(index: int, tool_name: str, args: dict[str, Any]) -> ToolCallRecord:

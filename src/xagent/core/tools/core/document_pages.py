@@ -3,9 +3,9 @@
 Extracted text is one string with no page numbers of its own -- a DeepDoc
 parse appends tables and figure captions after the text -- so a page here is a
 character range, and every page states that range. Where a page ends, the
-header and footer that state it, and the table of texts this run has already
-extracted live here; reading the file and wiring the reply stays in the tool
-adapter.
+header and footer that state it, and the table of texts a tool instance has
+already extracted live here; reading the file and wiring the reply stays in the
+tool adapter.
 """
 
 from __future__ import annotations
@@ -142,12 +142,12 @@ def max_page_overhead() -> int:
 
 @dataclass
 class HeldDocument:
-    """Text extracted once in this run, and the pages delivered from it.
+    """Text extracted once by a tool instance, and the pages delivered from it.
 
     ``sha256`` is of the file's bytes as they were before the text was
     extracted, so text taken from one version of a file is never continued past
     a change to it. ``delivered`` holds the ``(start, end)`` of every page
-    handed to the model in this run, which is what a page header's coverage
+    handed to the model from this text, which is what a page header's coverage
     counts -- characters delivered, not characters still in context.
     """
 
@@ -157,13 +157,17 @@ class HeldDocument:
 
 
 class DocumentPageHold:
-    """The documents this run has extracted, by resolved path.
+    """The documents a tool instance has extracted, by resolved path.
 
-    Every execution builds its own tool instances, so this table lives exactly
-    as long as one execution does. A page is therefore always cut from the same
-    extraction the first page came from: no disk cache entry can expire, be
-    replaced or fail to be written underneath it. ``MAX_DOCUMENTS`` documents
-    are kept, the least recently used one dropping out first.
+    The table lives as long as the tool instance that holds it. That is usually
+    one execution, and can be longer: a service that keeps its tools because the
+    tool settings did not change reuses the instance for later turns of the same
+    task, and the table goes with it. However long it lives, a page is cut from
+    the extraction the first page came from -- no disk cache entry can expire, be
+    replaced or fail to be written underneath it -- for as long as the file still
+    hashes to the bytes that were extracted: a file rewritten in between is
+    extracted again instead of being continued. ``MAX_DOCUMENTS`` documents are
+    kept, the least recently used one dropping out first.
     """
 
     MAX_DOCUMENTS = 4

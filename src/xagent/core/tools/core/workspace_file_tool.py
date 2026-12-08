@@ -436,12 +436,12 @@ class WorkspaceFileOperations:
                 logger.debug("File found on attempt %d", attempt)
                 return resolved_path
 
+            logger.debug(
+                "File not found on attempt %d, retrying in %.3fs",
+                attempt,
+                retry_delay,
+            )
             if attempt < max_retries:
-                logger.debug(
-                    "File not found on attempt %d, retrying in %.3fs",
-                    attempt,
-                    retry_delay,
-                )
                 time.sleep(retry_delay)
 
         workspace_dirs = [

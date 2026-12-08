@@ -4,6 +4,7 @@ import re
 import threading
 
 from xagent.core.tools.core.document_pages import (
+    _WIDEST_TOTAL_CHARS,
     DocumentPageHold,
     format_page,
     max_page_overhead,
@@ -136,14 +137,14 @@ class TestFormatPage:
         assert page == header + "\ntail"
 
     def test_the_incomplete_note_is_added_only_when_asked_for(self) -> None:
-        """A text-layer page says so on every page after the first."""
+        """A later page carries the note only when the caller asks for it."""
         note = (
             "This text is the PDF's embedded text layer only, not a full parse; "
             "the note at offset 0 lists pages that could not be read."
         )
 
-        complete = format_page("body", 0, 10, 100, 10, delivered=10, incomplete=False)
-        incomplete = format_page("body", 0, 10, 100, 10, delivered=10, incomplete=True)
+        complete = format_page("body", 10, 20, 100, 10, delivered=10, incomplete=False)
+        incomplete = format_page("body", 10, 20, 100, 10, delivered=20, incomplete=True)
 
         assert note not in complete
         assert note in incomplete.split("\n", 1)[0]
@@ -183,11 +184,11 @@ class TestFormatPage:
 class TestMaxPageOverhead:
     """The header and footer allowance that keeps a page inside the limit."""
 
-    def test_a_full_page_fits_the_limit_with_widest_numbers(self) -> None:
-        """Header, body and footer of the widest page stay within the limit."""
+    def test_a_full_page_fits_the_limit_with_a_nine_digit_total(self) -> None:
+        """A page of the widest text the allowance counts for stays within it."""
         limit = 12_000
         budget = limit - max_page_overhead()
-        total = 999_999
+        total = _WIDEST_TOTAL_CHARS
         body = "x" * budget
 
         final = format_page(
@@ -209,6 +210,7 @@ class TestMaxPageOverhead:
             incomplete=True,
         )
 
+        assert len(str(total)) == 9
         assert len(final) <= limit
         assert len(middle) <= limit
 

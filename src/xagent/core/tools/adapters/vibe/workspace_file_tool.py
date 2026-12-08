@@ -106,9 +106,11 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         if self._page_budget < _MIN_PAGE_BODY_CHARS:
             logger.warning(
                 "read_file will not page documents: a page limit of %d characters "
-                "leaves %d for text once the page header and footer are counted",
+                "is below the %d characters paging needs for a page header, a page "
+                "footer and %d characters of text",
                 self.read_page_chars,
-                self._page_budget,
+                max_page_overhead() + _MIN_PAGE_BODY_CHARS,
+                _MIN_PAGE_BODY_CHARS,
             )
 
     def read_file(
@@ -123,8 +125,9 @@ class WorkspaceFileTools(WorkspaceFileOperations):
 
         ``offset`` is a character position in a document's extracted text. A
         page's header names the offset that continues it, and continuing reuses
-        the text this run has already extracted instead of parsing the file
-        again; text taken from a file that has since changed is not continued.
+        the text this tool instance has already extracted instead of parsing the
+        file again; text taken from a file that has since changed is not
+        continued.
         """
         if offset is not None:
             if start_line is not None or end_line is not None:
@@ -146,6 +149,14 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         ):
             # A line range is sliced out of the whole text, and a page limit too
             # small to hold a header and useful text cannot page at all.
+            if offset is not None:
+                # Only the page limit can reach this with an offset: an offset
+                # next to a line range is refused before the path is resolved.
+                raise ValueError(
+                    "read_file: this deployment returns a document whole and does "
+                    "not page it, so there is no offset to continue from. Drop "
+                    "offset to read the whole file."
+                )
             return self.inner.read_file(file_path, encoding, start_line, end_line)
 
         resolved_path = self.inner.resolve_read_path(file_path)
@@ -172,11 +183,22 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 f"{total}, or omit offset to read from the start."
             )
         if not offset and total <= self.read_page_chars:
+            # The whole text is this read's delivery, so a page read next
+            # counts it as already covered.
+            self._held_documents.record(held, 0, total)
             return text
 
         start = offset or 0
         end = page_end(text, start, self._page_budget)
         delivered = self._held_documents.record(held, start, end)
+        # The note at offset 0 is where a text-layer read names what it could
+        # not read; a page after it repeats that in one sentence. Only a PDF's
+        # text starts with it, and only its later pages need the reminder.
+        incomplete = (
+            start > 0
+            and resolved_path.suffix.lower() == ".pdf"
+            and text.startswith(TEXT_LAYER_NOTE_PREFIX)
+        )
         return format_page(
             text[start:end],
             start,
@@ -184,15 +206,15 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             total,
             self._page_budget,
             delivered=delivered,
-            incomplete=text.startswith(TEXT_LAYER_NOTE_PREFIX),
+            incomplete=incomplete,
         )
 
     def _held_text(self, resolved_path: Path, offset: int | None) -> HeldDocument:
         """Return the text to page through, extracting it on a first read.
 
-        A first read extracts the text once and holds it for the rest of this
-        run; a continuing read takes its page from what is held, so it never
-        extracts anything and never touches the disk cache.
+        A first read extracts the text once and holds it for as long as this
+        tool instance lives; a continuing read takes its page from what is
+        held, so it never extracts anything and never touches the disk cache.
         """
         path = str(resolved_path)
         sha256 = _source_sha256(resolved_path)
@@ -212,8 +234,9 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             return (
                 "read_file: there is no extraction of "
                 f"{resolved_path.name} to continue in this run. Call read_file "
-                "without offset to read from the start; text cached on disk is "
-                "reused without parsing the file again."
+                "without offset to read from the start; while the text of this "
+                "file is still in the disk cache, that read reuses it instead of "
+                "parsing the file again."
             )
         return (
             f"read_file: {resolved_path.name} changed after this run read it, so "
@@ -392,7 +415,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             FileTool(
                 self.read_file,
                 name="read_file",
-                description="Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. A document (.pdf, .docx, .xlsx, .xls, .csv, .md) longer than one reply comes back in pages: the page header states the character range it covers and the offset that continues it, and read_file(same file_path, offset=...) continues from the text already extracted without parsing the file again. offset applies to those documents only and cannot be combined with start_line/end_line. For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values.",
+                description="Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) are paged; use read_file(same file_path, offset=<next_offset from the page header>) without reparsing; offset takes no start_line/end_line. For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values.",
             ),
             FileTool(
                 self.write_file,

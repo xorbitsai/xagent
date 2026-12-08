@@ -6,7 +6,7 @@ allowlist. The column is only added; existing rows stay NULL and behave as
 before.
 
 Revision ID: 20261208_mcp_allowed_tools
-Revises: 20261207_seed_quickbooks
+Revises: 20261207_add_widget_appearance
 Create Date: 2026-12-08 00:00:00.000000
 
 """
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261208_mcp_allowed_tools"
-down_revision: Union[str, None] = "20261207_seed_quickbooks"
+down_revision: Union[str, None] = "20261207_add_widget_appearance"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

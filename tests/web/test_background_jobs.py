@@ -5114,6 +5114,55 @@ def test_kb_document_job_takes_no_fence_for_a_failure_that_stored_nothing(
         db.close()
 
 
+def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
+    tmp_path, monkeypatch
+):
+    """A generation-stamped payload without a file id still reports its error.
+
+    The admission lock that fences ownership is the path's file, so a payload
+    that names no file cannot take it. That answers "no fence" -- the rollback
+    falls back to the ownership read, which the generation alone decides -- and
+    the user sees the pipeline's error instead of a ``KeyError`` that would
+    replace it and leave the staged file behind.
+    """
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+
+    def refuse_to_register(**_kwargs):
+        raise RuntimeError("vector store is unreachable")
+
+    monkeypatch.setattr(document_ingestion, "register_document", refuse_to_register)
+
+    collection = "no_file_id_kb"
+    SessionLocal = _init_test_db(tmp_path / "kb-no-file-id.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-no-file-id",
+            collection=collection,
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id="a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1",
+            admit=True,
+        )
+        payload = dict(job.payload or {})
+        payload.pop("file_id")
+        setattr(job, "payload", payload)
+        db.commit()
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert "vector store is unreachable" in str(raised.value)
+        assert not staged_file.exists()
+        assert _listed_document_ids(collection, int(user.id)) == []
+        assert _collection_metadata(collection) is None
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("cannot_withdraw", ["no-barrier", "deletion-fails"])
 def test_kb_document_job_reports_instead_of_waiting_when_it_cannot_withdraw(
     tmp_path, monkeypatch, cannot_withdraw: str

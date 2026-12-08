@@ -2793,8 +2793,8 @@ class TestSingleDocumentRemoval:
         assert temp_file.is_file()
 
     @pytest.mark.skipif(
-        hasattr(os, "geteuid") and os.geteuid() == 0,
-        reason="root lists a directory whatever its mode",
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="permission bits aren't meaningful on Windows, and root lists a directory whatever its mode",
     )
     def test_a_directory_that_cannot_be_listed_raises(self, tmp_path, cache_root):
         """The directory is listed here, so a listing that fails is reported.

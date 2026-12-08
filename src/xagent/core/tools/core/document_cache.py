@@ -348,7 +348,7 @@ def remove_cached_document(
     Nothing here takes a key's lock, so a read running now can publish its
     entry while or after this runs, and what it publishes is what it parses.
 
-    The names are listed here rather than matched with ``Path.glob``, which
+    The directory is listed here rather than matched with ``Path.glob``, which
     answers a directory it cannot enumerate as an empty one and hides the
     failure from the caller: an entry that is there would then outlive the
     removal without a warning. A directory that is not there holds no entry
@@ -369,16 +369,16 @@ def remove_cached_document(
     """
     cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
     try:
-        names = [entry.name for entry in cache_dir.iterdir()]
+        entries = list(cache_dir.iterdir())
     except FileNotFoundError:
         # Nothing was ever written under this owner and scope, or a sweep or
         # another deletion removed the directory first: the outcome asked for
         # is the one on disk.
         return
     prefix = f"{sha256}-"
-    for name in names:
-        if name.startswith(prefix) and name.endswith(".json"):
-            (cache_dir / name).unlink(missing_ok=True)
+    for entry in entries:
+        if entry.name.startswith(prefix) and entry.name.endswith(".json"):
+            entry.unlink(missing_ok=True)
 
 
 def prune_expired_documents() -> None:

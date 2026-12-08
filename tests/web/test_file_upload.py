@@ -1,11 +1,14 @@
 """Test file upload API functionality - Fixed for multi-tenant architecture"""
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 import os
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
@@ -2074,6 +2077,7 @@ class TestDeleteFileClearsDocumentCache:
         document_cache_root,
         auth_headers,
         scope_resolver,
+        monkeypatch,
     ):
         """The verified checksum names the entries; both of its directories go.
 
@@ -2082,7 +2086,8 @@ class TestDeleteFileClearsDocumentCache:
         deleted file's text is in both; another document's entry stays in both.
         The local copy is gone before the delete, as it is in a deployment
         whose uploads live only in durable storage, so the checksum is the only
-        thing that can name these entries.
+        thing that can name these entries -- and it names them without hashing
+        anything.
         """
         admin_user, test_app = test_db
         content = b"%PDF-1.4 durable document"
@@ -2101,6 +2106,14 @@ class TestDeleteFileClearsDocumentCache:
             _cache_entry(admin_user.id, ("team-9",), other_sha256),
         ]
         assert all(entry.is_file() for entry in removed)
+        hashed: list[Path] = []
+        real_sha256_file = files_module._sha256_file
+
+        def record_hash(path):
+            hashed.append(path)
+            return real_sha256_file(path)
+
+        monkeypatch.setattr(files_module, "_sha256_file", record_hash)
         resolved_keys: list[str] = []
 
         def resolver(task_key: str) -> ExecutionScope:
@@ -2114,6 +2127,8 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert not any(entry.exists() for entry in removed)
         assert all(entry.is_file() for entry in kept)
+        # The stored checksum names the entries, so nothing was hashed.
+        assert hashed == []
         # The scope that gets cleared is the deleted file's task's, resolved
         # from that task's id.
         assert resolved_keys == [str(task_id)]
@@ -2151,6 +2166,62 @@ class TestDeleteFileClearsDocumentCache:
         assert not local_path.exists()
         assert not removed.exists()
         assert kept.is_file()
+
+    def test_the_local_hash_runs_after_the_request_session_is_released(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """Hashing a whole file waits on no database connection.
+
+        The row is read through the request's own session, and a slow hash
+        that held that session's connection would starve a small pool. The
+        connection is returned before the worker starts, so the hash runs
+        outside a transaction and the session re-acquires one for the delete.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 hashed without a connection"
+        file_id = _upload_pdf(client, auth_headers, "released.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        request_sessions = []
+        request_get_db = test_app.dependency_overrides[get_db]
+
+        def recording_get_db():
+            dependency = request_get_db()
+            db = next(dependency)
+            request_sessions.append(db)
+            try:
+                yield db
+            finally:
+                dependency.close()
+
+        test_app.dependency_overrides[get_db] = recording_get_db
+        hashing_transactions: list[bool] = []
+        real_sha256_file = files_module._sha256_file
+
+        def record_hash(path):
+            hashing_transactions.append(request_sessions[-1].in_transaction())
+            return real_sha256_file(path)
+
+        monkeypatch.setattr(files_module, "_sha256_file", record_hash)
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert hashing_transactions == [False]
+        assert not _row_exists(test_app, file_id)
+        assert not entry.exists()
 
     def test_a_record_with_neither_a_checksum_nor_its_bytes_clears_nothing(
         self,
@@ -2444,9 +2515,73 @@ class TestDeleteFileClearsDocumentCache:
         assert seen == [False]
         assert not entry.exists()
 
+    def test_a_cancelled_request_still_finishes_the_cache_removal(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """A cancelled delete does not drop the removal waiting for a worker.
+
+        The file and its row are gone by then, so the removal is settled first
+        and the cancellation is raised after it: the entry is gone and the
+        request still ends cancelled.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 cancelled request"
+        file_id = _upload_pdf(client, auth_headers, "cancelled.pdf", content)
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert entry.is_file()
+        real_remove = files_module._remove_document_cache_entries
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_removal(*args, **kwargs):
+            started.set()
+            assert release.wait(timeout=30)
+            return real_remove(*args, **kwargs)
+
+        monkeypatch.setattr(
+            files_module, "_remove_document_cache_entries", blocked_removal
+        )
+
+        async def delete_and_cancel():
+            loop = asyncio.get_running_loop()
+            executor = ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(executor)
+            db = next(test_app.dependency_overrides[get_db]())
+            try:
+                request = asyncio.create_task(
+                    files_module.delete_file(file_id, admin_user, db)
+                )
+                deadline = loop.time() + 30
+                while not started.is_set():
+                    assert loop.time() < deadline
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                assert not request.done()
+                assert entry.is_file()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            finally:
+                release.set()
+                db.close()
+                executor.shutdown(wait=True)
+
+        asyncio.run(delete_and_cancel())
+
+        assert not entry.exists()
+        assert not _row_exists(test_app, file_id)
+
     @pytest.mark.skipif(
-        hasattr(os, "geteuid") and os.geteuid() == 0,
-        reason="root reads a mode-000 file regardless",
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="permission bits aren't meaningful on Windows, and root reads a mode-000 file regardless",
     )
     def test_an_unreadable_local_file_still_lets_the_delete_through(
         self,
@@ -2499,8 +2634,8 @@ class TestDeleteFileClearsDocumentCache:
         assert str(local_path) not in caplog.text
 
     @pytest.mark.skipif(
-        hasattr(os, "geteuid") and os.geteuid() == 0,
-        reason="root stats a file whatever its directory's mode",
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="permission bits aren't meaningful on Windows, and root stats a file whatever its directory's mode",
     )
     def test_a_local_file_whose_directory_cannot_be_searched_still_goes(
         self,
@@ -2600,6 +2735,11 @@ class TestDeleteFileClearsDocumentCache:
         assert "legacy.pdf" not in caplog.text
         assert str(legacy_path) not in caplog.text
 
+    @pytest.mark.parametrize(
+        "row_id",
+        ["historical.pdf", "20241231_20241231_20241231_aabbc"],
+        ids=["legacy-name", "uuid-like-with-underscores"],
+    )
     def test_a_row_from_before_uuids_names_no_id_in_the_warning(
         self,
         client,
@@ -2609,12 +2749,15 @@ class TestDeleteFileClearsDocumentCache:
         auth_headers,
         monkeypatch,
         caplog,
+        row_id,
     ):
         """A row from before UUIDs may carry the file's own name as its id.
 
         That id names a file on disk just as the path does, so it is not
         written: the warning names the upload the way it names a legacy path
-        with no record, and that phrase names no file.
+        with no record, and that phrase names no file. ``uuid.UUID`` also
+        parses spellings the system never writes -- this row's id is digits
+        and underscores -- and such an id is not written either.
         """
         import xagent.web.api.legacy_file as legacy_file_module
 
@@ -2630,7 +2773,7 @@ class TestDeleteFileClearsDocumentCache:
         try:
             db.add(
                 UploadedFile(
-                    file_id="historical.pdf",
+                    file_id=row_id,
                     user_id=int(admin_user.id),
                     filename="historical.pdf",
                     storage_path=str(path),
@@ -2650,7 +2793,7 @@ class TestDeleteFileClearsDocumentCache:
         caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
-            response = client.delete("/api/files/historical.pdf", headers=auth_headers)
+            response = client.delete(f"/api/files/{row_id}", headers=auth_headers)
 
         assert response.status_code == 200, response.text
         assert not path.exists()
@@ -2664,6 +2807,7 @@ class TestDeleteFileClearsDocumentCache:
         assert len(warnings) == 1
         assert "a legacy upload" in warnings[0].getMessage()
         assert "historical.pdf" not in caplog.text
+        assert row_id not in caplog.text
 
     def test_one_failing_directory_does_not_skip_the_next(
         self,
@@ -2720,9 +2864,69 @@ class TestDeleteFileClearsDocumentCache:
         assert len(warnings) == 1
         assert file_id in warnings[0].getMessage()
 
+    def test_a_directory_that_cannot_be_named_does_not_stop_the_next(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        scope_resolver,
+        monkeypatch,
+        caplog,
+    ):
+        """Naming the unscoped directory fails, and the task's scope is cleared.
+
+        The directory is the cache root and the scope, so a cache root that
+        cannot be named fails that one candidate and not the removal: it is
+        warned about and the next directory is still cleared.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 directory cannot be named"
+        file_id = _upload_pdf(client, auth_headers, "unnamed.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        sha256 = hashlib.sha256(content).hexdigest()
+        unscoped = _cache_entry(admin_user.id, (), sha256)
+        scoped = _cache_entry(admin_user.id, ("team-9",), sha256)
+        assert unscoped.is_file()
+        assert scoped.is_file()
+        real_cache_dir_for_scope = files_module.cache_dir_for_scope
+
+        def fail_to_name_the_unscoped_directory(owner_user_id, scope_segments):
+            if tuple(scope_segments) == ():
+                raise OSError("cache root is on an unmounted volume")
+            return real_cache_dir_for_scope(owner_user_id, scope_segments)
+
+        monkeypatch.setattr(
+            files_module,
+            "cache_dir_for_scope",
+            fail_to_name_the_unscoped_directory,
+        )
+        scope_resolver(lambda _task_key: ExecutionScope(workspace_segments=("team-9",)))
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert not _row_exists(test_app, file_id)
+        assert unscoped.is_file()
+        assert not scoped.exists()
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == "xagent.web.api.files"
+            and record.levelno == logging.WARNING
+            and "Could not remove the document cache entries" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert file_id in warnings[0].getMessage()
+        assert "OSError" in warnings[0].getMessage()
+
     @pytest.mark.skipif(
-        hasattr(os, "geteuid") and os.geteuid() == 0,
-        reason="root lists a directory whatever its mode",
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="permission bits aren't meaningful on Windows, and root lists a directory whatever its mode",
     )
     def test_a_cache_directory_that_cannot_be_listed_is_reported(
         self,

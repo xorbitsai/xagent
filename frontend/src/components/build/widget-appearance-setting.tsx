@@ -256,7 +256,7 @@ export function WidgetAppearanceSetting({
             onChange={(event) => update({ [field]: event.target.value })}
             disabled={busy}
             aria-invalid={!valid}
-            className="font-mono"
+            className="w-28 shrink-0 font-mono"
           />
           {value && (
             <Button
@@ -302,7 +302,7 @@ export function WidgetAppearanceSetting({
               event.target.value = ""
               void handleImage(field, file)
             }}
-            className="max-w-xs"
+            className="min-w-0 max-w-xs flex-1"
           />
           {draft[field] && (
             <Button
@@ -357,7 +357,9 @@ export function WidgetAppearanceSetting({
       )}
 
       {ready && (
-        <div className="grid gap-6 md:grid-cols-[1fr_220px]">
+        // One column at any width: the form sits in narrow dialogs, and a
+        // viewport breakpoint cannot tell how wide its container is.
+        <div className="space-y-6">
           <div className="space-y-4">
             <div className="space-y-1">
               <Label htmlFor={`${id}-welcome`}>{t("widget_appearance_setting.welcome_message")}</Label>
@@ -407,26 +409,9 @@ export function WidgetAppearanceSetting({
               t("widget_appearance_setting.header_logo_hint"),
             )}
 
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              <Button type="button" onClick={() => void handleSave()} disabled={busy || !dirty || !colorsValid || !welcomeValid}>
-                {isSaving ? t("widget_appearance_setting.saving") : t("widget_appearance_setting.save")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setDraft(toDraft(EMPTY_WIDGET_APPEARANCE))}
-                disabled={busy || isDefault}
-              >
-                {t("widget_appearance_setting.reset")}
-              </Button>
-              {dirty && (
-                <span className="text-xs text-muted-foreground">{t("widget_appearance_setting.unsaved")}</span>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">{t("widget_appearance_setting.refresh_note")}</p>
           </div>
 
-          <div className="space-y-2" aria-label={t("widget_appearance_setting.preview")} role="group">
+          <div className="max-w-sm space-y-2" aria-label={t("widget_appearance_setting.preview")} role="group">
             <div className="text-xs font-medium text-muted-foreground">{t("widget_appearance_setting.preview")}</div>
             <div className="overflow-hidden rounded-lg border bg-background shadow-sm" data-testid="appearance-preview">
               <div
@@ -472,6 +457,26 @@ export function WidgetAppearanceSetting({
                 )}
               </div>
             </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" onClick={() => void handleSave()} disabled={busy || !dirty || !colorsValid || !welcomeValid}>
+                {isSaving ? t("widget_appearance_setting.saving") : t("widget_appearance_setting.save")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setDraft(toDraft(EMPTY_WIDGET_APPEARANCE))}
+                disabled={busy || isDefault}
+              >
+                {t("widget_appearance_setting.reset")}
+              </Button>
+              {dirty && (
+                <span className="text-xs text-muted-foreground">{t("widget_appearance_setting.unsaved")}</span>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">{t("widget_appearance_setting.refresh_note")}</p>
           </div>
         </div>
       )}

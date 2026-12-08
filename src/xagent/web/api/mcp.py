@@ -15,7 +15,7 @@ import re
 import secrets
 import shlex
 import weakref
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -6958,36 +6958,84 @@ _TESTABLE_REMOTE_MCP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 _MCP_CONNECTION_TEST_FOLLOW_REDIRECTS = True
 
 
-def _owned_server_for_allowed_tools(
-    db: Session, user: User, server_id: int
-) -> tuple[UserMCPServer, MCPServer]:
-    """The server when ``user`` owns it; 404 if not linked, 403 if not the owner.
+def _is_positively_custom_server(
+    db: Session, server: MCPServer, owner_user_id: int
+) -> bool:
+    """Whether ``server`` is one user's own custom definition.
 
-    Ownership alone decides: an admin does not bypass it, and the shared
-    catalog rows, which have no owner, can never be changed here.
+    ``is_owner`` alone is not enough: the OAuth callback gives every user who
+    connects a shared app an ``is_owner`` link to the same definition. A custom
+    server has exactly one owner link (the caller's), claims no catalog or
+    built-in identity, and its name matches no catalog or built-in app.
     """
-    result = (
-        db.query(UserMCPServer, MCPServer)
-        .join(MCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(UserMCPServer.user_id == user.id, MCPServer.id == server_id)
-        .first()
-    )
-    if not result:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+    auth = getattr(server, "auth", None)
+    if isinstance(auth, Mapping) and ("app_id" in auth or "builtin_provenance" in auth):
+        return False
+    if _is_reserved_catalog_name(db, server.name):
+        return False
+    if get_app_for_mcp_server(db, server) is not None:
+        return False
+    owner_ids = [
+        row[0]
+        for row in db.query(UserMCPServer.user_id)
+        .filter(
+            UserMCPServer.mcpserver_id == server.id,
+            UserMCPServer.is_owner.is_(True),
         )
-    if not result[0].is_owner:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the server owner can change the allowed tools",
-        )
-    return result[0], result[1]
+        .all()
+    ]
+    return owner_ids == [owner_user_id]
 
 
 def _write_allowed_tools(
     db: Session, user: User, server_id: int, value: Optional[list[str]]
 ) -> MCPServerResponse:
-    user_mcp, server = _owned_server_for_allowed_tools(db, user, server_id)
+    """Set or clear the list for a custom server the caller exclusively owns.
+
+    404 when the caller has no link, 403 when the link is not an owner link or
+    the server is not a positively identified custom server (admins get no
+    bypass). The definition row is locked first and ownership is re-read after
+    the wait, so an owner removed while this request waited cannot commit.
+    """
+    link = (
+        db.query(UserMCPServer.id)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .first()
+    )
+    if link is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    server = (
+        db.query(MCPServer)
+        .filter(MCPServer.id == server_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    user_mcp = (
+        db.query(UserMCPServer)
+        .filter(
+            UserMCPServer.user_id == user.id, UserMCPServer.mcpserver_id == server_id
+        )
+        .populate_existing()
+        .first()
+    )
+    if server is None or user_mcp is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found"
+        )
+    if not user_mcp.is_owner or not _is_positively_custom_server(
+        db, server, int(user.id)
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the owner of a custom server can change the allowed tools",
+        )
     cast(Any, server).allowed_tools = value
     db.commit()
     db.refresh(server)

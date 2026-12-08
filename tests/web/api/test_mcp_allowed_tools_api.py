@@ -206,3 +206,88 @@ async def test_connection_test_lists_each_tool_with_its_hint(monkeypatch):
     }
     assert listed["both"]["read_only_hint"] is False
     assert len(listed["both"]["description"]) == 1000
+
+
+def _second_owner_link(server_id: int) -> None:
+    _register_second_user()
+    db = _direct_db_session()
+    try:
+        bob = db.query(User).filter(User.username == "bob").one()
+        db.add(
+            UserMCPServer(
+                user_id=bob.id, mcpserver_id=server_id, is_owner=True, is_active=True
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_shared_row_with_several_owner_links_is_refused():
+    """The OAuth callback gives every connecting user an is_owner link."""
+    headers = _admin_headers()
+    server_id = _create_ok(headers, allowed_tools=["keep"])
+    _second_owner_link(server_id)
+    assert _put(headers, server_id, ["x"]).status_code == 403
+    assert (
+        client.delete(
+            f"/api/mcp/servers/{server_id}/allowed-tools", headers=headers
+        ).status_code
+        == 403
+    )
+    assert _stored(server_id) == ["keep"]
+
+
+@pytest.mark.parametrize(
+    "auth", [{"app_id": "github"}, {"builtin_provenance": {"registry": "xagent"}}]
+)
+def test_server_claiming_a_catalog_identity_is_refused(auth):
+    headers = _admin_headers()
+    server_id = _create_ok(headers)
+    db = _direct_db_session()
+    try:
+        db.query(MCPServer).filter(MCPServer.id == server_id).one().auth = auth
+        db.commit()
+    finally:
+        db.close()
+    assert _put(headers, server_id, ["x"]).status_code == 403
+    assert _stored(server_id) is None
+
+
+def test_server_named_like_a_catalog_app_is_refused():
+    from xagent.web.models.public_mcp import PublicMCPApp
+
+    headers = _admin_headers()
+    server_id = _create_ok(headers, name="legacy-copy")
+    db = _direct_db_session()
+    try:
+        db.add(
+            PublicMCPApp(
+                app_id="legacy-copy",
+                name="Legacy Copy",
+                description="d",
+                transport="stdio",
+                launch_config={"command": "npx"},
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    assert _put(headers, server_id, ["x"]).status_code == 403
+
+
+def test_owner_revoked_before_the_write_cannot_commit(monkeypatch):
+    """The link is re-read after the definition lock: a revoked owner is refused."""
+    headers = _admin_headers()
+    server_id = _create_ok(headers, allowed_tools=["keep"])
+    real = mcp_module._is_positively_custom_server
+
+    def revoke_then_check(db, server, owner_user_id):
+        db.query(UserMCPServer).filter(UserMCPServer.mcpserver_id == server_id).update(
+            {"is_owner": False}
+        )
+        return real(db, server, owner_user_id)
+
+    monkeypatch.setattr(mcp_module, "_is_positively_custom_server", revoke_then_check)
+    assert _put(headers, server_id, ["x"]).status_code == 403
+    assert _stored(server_id) == ["keep"]

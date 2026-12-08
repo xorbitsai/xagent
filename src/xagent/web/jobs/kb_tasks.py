@@ -411,16 +411,21 @@ def _withdraw_staged_document_for_deferral(
     context = "background staged document recognition wait"
     try:
         if doc_id or not _collection_existed_before(payload):
-            # Stays in one fence with admission: a row, or the status of a row,
-            # under the shared document id, and the metadata of a collection
-            # this upload created, which the cleanup reads as empty before it
-            # deletes -- an admission landing between either answer and the step
-            # it licenses hands the newer upload's document, or its collection,
-            # to them. The fence's own answer is the ownership answer, and no
-            # admission sharing this target can land while it holds, so the
-            # cleanup acts on that answer instead of asking again: the block
-            # keeps the transaction open where the database has row locks, and
-            # asking needs a clean one.
+            # A result usually carries a doc_id already -- register_document
+            # runs before the parse that may wait -- and the second half covers
+            # a result that stopped before registering; the terminal rollback
+            # uses the same condition.
+            #
+            # What follows stays in one fence with admission: a row, or the
+            # status of a row, under the shared document id, and the metadata of
+            # a collection this upload created, which the cleanup reads as empty
+            # before it deletes -- an admission landing between either answer and
+            # the step it licenses hands the newer upload's document, or its
+            # collection, to them. The fence's own answer is the ownership
+            # answer, and no admission sharing this target can land while it
+            # holds, so the cleanup acts on that answer instead of asking again:
+            # the block keeps the transaction open where the database has row
+            # locks, and asking needs a clean one.
             with _staged_document_generation_lock(db, payload) as current:
                 if not current:
                     return _StagedDocumentWithdrawal(False, False)

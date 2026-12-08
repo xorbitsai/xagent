@@ -5153,8 +5153,13 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
 
     A newer upload of the path admits under the lock of its file, so the
     withdrawal's ownership answer and the deletion it licenses stay one step
-    with admission: while the deletion runs, that lock cannot be taken.
+    with admission: while the deletion runs, that lock cannot be taken. The
+    metadata cleanup of the collection this run created runs under the same
+    lock, so it is probed there too.
     """
+    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
+        KBApiCompatibilityFacade,
+    )
     from xagent.web.api import kb as kb_api
 
     _prepare_real_ingest(tmp_path, monkeypatch)
@@ -5175,6 +5180,20 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
         kb_api,
         "delete_document",
         look_at_the_admission_lock_while_the_deletion_runs,
+    )
+    fenced_cleanups: list[bool] = []
+    real_delete_collection_metadata = (
+        KBApiCompatibilityFacade.delete_collection_metadata
+    )
+
+    async def look_at_the_admission_lock_while_the_cleanup_runs(self, *args, **kwargs):
+        fenced_cleanups.append(_the_admission_lock_is_held(file_id))
+        return await real_delete_collection_metadata(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        KBApiCompatibilityFacade,
+        "delete_collection_metadata",
+        look_at_the_admission_lock_while_the_cleanup_runs,
     )
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdrawal-fenced.db")
@@ -5199,6 +5218,7 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
             handle_kb_ingest_document(db, job)
 
         assert lock_was_held == [True]
+        assert fenced_cleanups == [True]
         # The upload the job is waiting on kept its staged file, and the row
         # this run had registered is gone while the wait runs.
         assert staged_file.read_bytes() == b"withdrawn content"
@@ -5210,6 +5230,97 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
             target_path=str(target_file),
             generation_id=generation_id,
         )
+    finally:
+        db.close()
+
+
+def test_kb_document_job_holds_the_fence_while_it_cleans_a_new_collection_up(
+    tmp_path, monkeypatch
+):
+    """A waitable result with no document still fences the collection cleanup.
+
+    Registration runs before the parse that may wait, so such a result normally
+    has a doc_id by then; one that stopped before registering has none, and the
+    collection this run created is all the withdrawal has to clean up. That
+    cleanup reads whether the collection is empty and then deletes the metadata
+    by name, so it runs under the same fence as the deletion -- the condition
+    the terminal rollback uses for the same reason.
+    """
+    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
+        KBApiCompatibilityFacade,
+    )
+    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
+        update_collection_stats_sync,
+    )
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    collection = "no_document_cleanup_kb"
+    file_id = "63636363-6363-4363-8363-636363636363"
+    generation_id = "64646464-6464-4464-8464-646464646464"
+    monkeypatch.setattr(
+        "xagent.web.jobs.kb_tasks.run_document_ingestion",
+        lambda **_: IngestionResult(
+            status="partial",
+            doc_id=None,
+            failed_step="parse_document",
+            message=deepdoc_remote_unavailable_message(RECOGNITION_REASON),
+            error_code="deepdoc_remote_unavailable",
+            retryable=True,
+        ),
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-no-document-cleanup.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-no-document-cleanup",
+            collection=collection,
+            file_id=file_id,
+            filename="doc.txt",
+            mime_type="text/plain",
+            contents=b"unregistered content",
+            collection_existed_before=False,
+            document_existed_before=False,
+            generation_id=generation_id,
+            admit=True,
+        )
+        # The collection the run failed in exists and is empty.
+        update_collection_stats_sync(collection_name=collection)
+
+        fenced_cleanups: list[bool] = []
+        real_delete_collection_metadata = (
+            KBApiCompatibilityFacade.delete_collection_metadata
+        )
+
+        async def look_at_the_admission_lock_while_the_cleanup_runs(
+            self, *args, **kwargs
+        ):
+            fenced_cleanups.append(_the_admission_lock_is_held(file_id))
+            return await real_delete_collection_metadata(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            KBApiCompatibilityFacade,
+            "delete_collection_metadata",
+            look_at_the_admission_lock_while_the_cleanup_runs,
+        )
+
+        with pytest.raises(BackgroundJobDeferred):
+            handle_kb_ingest_document(db, job)
+
+        assert fenced_cleanups == [True]
+        assert _collection_metadata(collection) is None
+        # The wait still belongs to this run, and the upload keeps its file.
+        assert is_latest_kb_ingest_generation(
+            db,
+            user_id=int(user.id),
+            collection=collection,
+            target_path=str(job.payload["target_path"]),
+            generation_id=generation_id,
+        )
+        assert staged_file.read_bytes() == b"unregistered content"
     finally:
         db.close()
 

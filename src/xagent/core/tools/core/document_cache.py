@@ -297,7 +297,8 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     published in the middle of it makes ``shutil.rmtree`` end on a directory
     that is not empty, and a name it had listed going away -- a writer
     renaming its temporary file onto the final name, a write's own prune
-    removing a sibling -- makes it fail on that name. Both reach the caller,
+    removing a sibling, a single upload's deletion removing an entry -- makes
+    it fail on that name. Both reach the caller,
     which reports the cleanup as failed and retries it, and the retry removes
     whatever grew back.
 

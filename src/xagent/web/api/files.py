@@ -45,6 +45,7 @@ from ...core.tools.adapters.vibe.file_tool import read_file
 from ...core.tools.core import pptx_conversion
 from ...core.tools.core.document_cache import (
     cache_dir_for_scope,
+    content_sha256,
     remove_cached_document,
 )
 from ...core.tools.core.file_analysis import collect_pptx_slide_blocks
@@ -106,8 +107,7 @@ from ..services.managed_file_ref import (
     DurableStorageOperationError,
     ManagedFileRef,
     UploadedFileLocalPathRecord,
-    _checksum_to_sha256_hex,
-    _sha256_file,
+    checksum_to_sha256_hex,
     guess_media_type,
     log_durable_storage_fault,
 )
@@ -2696,30 +2696,6 @@ def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
     return f"file {file_id}"
 
 
-def _document_cache_checksum_sha256(checksum: Optional[str]) -> Optional[str]:
-    """Return the digest a record's stored checksum names, if it names one.
-
-    Entries are addressed by the content they were parsed from, so the digest
-    has to be the sha256 of the bytes the file held. A record whose upload
-    reached durable storage carries the verified checksum of those bytes, and
-    normalizing it is a string parse, so it runs in the request's event loop.
-    A record from before checksums has none that normalizes, and a legacy path
-    with no record at all passes ``None``: both leave the digest to the local
-    file.
-
-    Args:
-        checksum: The record's stored checksum, or None for a legacy path with
-            no record.
-
-    Returns:
-        The digest the checksum names, or None when there is no checksum or it
-        is in a shape the normalizer refuses.
-    """
-    if checksum is None:
-        return None
-    return _checksum_to_sha256_hex(checksum)
-
-
 def _document_cache_local_sha256(file_path: Path, subject: str) -> Optional[str]:
     """Hash the local file a delete is about to remove, in a worker thread.
 
@@ -2750,7 +2726,7 @@ def _document_cache_local_sha256(file_path: Path, subject: str) -> Optional[str]
         # raises, and either would fail the delete.
         if not file_path.is_file():
             return None
-        return _sha256_file(file_path)
+        return content_sha256(file_path)
     except OSError:
         logger.warning(
             "Could not hash the local file of %s for the document cache; its "
@@ -2869,16 +2845,19 @@ async def delete_file(
     document_cache_owner_user_id = (
         _file_user_id_value(file_record) if file_record is not None else owner_user_id
     )
-    document_cache_checksum = (
-        str(file_record.checksum or "") if file_record is not None else None
-    )
     document_cache_subject = _document_cache_log_subject(file_record)
     document_cache_task_id = (
         int(file_record.task_id)
         if file_record is not None and file_record.task_id is not None
         else None
     )
-    document_cache_sha256 = _document_cache_checksum_sha256(document_cache_checksum)
+    # A stored checksum is parsed, not hashed, so this runs in the request's
+    # event loop.
+    document_cache_sha256 = (
+        checksum_to_sha256_hex(str(file_record.checksum or ""))
+        if file_record is not None
+        else None
+    )
     if document_cache_sha256 is None:
         # Only a record from before checksums and a legacy path with no record
         # read the local file through the hash. That walks the whole file, so

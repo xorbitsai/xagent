@@ -2107,13 +2107,13 @@ class TestDeleteFileClearsDocumentCache:
         ]
         assert all(entry.is_file() for entry in removed)
         hashed: list[Path] = []
-        real_sha256_file = files_module._sha256_file
+        real_local_sha256 = files_module._document_cache_local_sha256
 
-        def record_hash(path):
-            hashed.append(path)
-            return real_sha256_file(path)
+        def record_hash(*args):
+            hashed.append(args[0])
+            return real_local_sha256(*args)
 
-        monkeypatch.setattr(files_module, "_sha256_file", record_hash)
+        monkeypatch.setattr(files_module, "_document_cache_local_sha256", record_hash)
         resolved_keys: list[str] = []
 
         def resolver(task_key: str) -> ExecutionScope:
@@ -2208,13 +2208,13 @@ class TestDeleteFileClearsDocumentCache:
 
         test_app.dependency_overrides[get_db] = recording_get_db
         hashing_transactions: list[bool] = []
-        real_sha256_file = files_module._sha256_file
+        real_content_sha256 = files_module.content_sha256
 
         def record_hash(path):
             hashing_transactions.append(request_sessions[-1].in_transaction())
-            return real_sha256_file(path)
+            return real_content_sha256(path)
 
-        monkeypatch.setattr(files_module, "_sha256_file", record_hash)
+        monkeypatch.setattr(files_module, "content_sha256", record_hash)
 
         response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
 
@@ -2970,7 +2970,15 @@ class TestDeleteFileClearsDocumentCache:
         assert len(warnings) == 1
         assert "PermissionError" in warnings[0].getMessage()
 
-    @pytest.mark.parametrize("shape", ["sha256-prefix", "base64"])
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "sha256-prefix",
+            "base64",
+            "uppercase-hex",
+            "uppercase-sha256-prefix",
+        ],
+    )
     def test_a_checksum_in_another_shape_names_the_same_entries(
         self,
         client,
@@ -2978,13 +2986,15 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
+        monkeypatch,
         shape,
     ):
         """A stored checksum can carry a prefix or arrive base64-encoded.
 
-        Both are the same digest once normalized, and the entry is named by the
-        lowercase hex, so neither shape may leave it behind. The local copy is
-        gone before the delete, so only the checksum can name the entry.
+        Both are the same digest once normalized, whatever its case, and the
+        entry is named by the lowercase hex, so none of these shapes may leave
+        it behind. The local copy is gone before the delete, so only the
+        checksum can name the entry.
         """
         admin_user, test_app = test_db
         content = b"%PDF-1.4 checksum shapes"
@@ -2992,17 +3002,30 @@ class TestDeleteFileClearsDocumentCache:
         digest = hashlib.sha256(content).hexdigest()
         if shape == "sha256-prefix":
             checksum = f"sha256:{digest}"
-        else:
+        elif shape == "base64":
             checksum = base64.b64encode(bytes.fromhex(digest)).decode("ascii")
+        elif shape == "uppercase-hex":
+            checksum = digest.upper()
+        else:
+            checksum = f"SHA256:{digest.upper()}"
         _set_file_row(test_app, file_id, checksum=checksum)
         Path(str(_file_row(test_app, file_id).storage_path)).unlink()
         entry = _cache_entry(admin_user.id, (), digest)
         assert entry.is_file()
+        hashed: list[Path] = []
+        real_local_sha256 = files_module._document_cache_local_sha256
+
+        def record_hash(*args):
+            hashed.append(args[0])
+            return real_local_sha256(*args)
+
+        monkeypatch.setattr(files_module, "_document_cache_local_sha256", record_hash)
 
         response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
 
         assert response.status_code == 200, response.text
         assert not entry.exists()
+        assert hashed == []
 
     def test_a_checksum_that_is_not_a_digest_falls_back_to_the_local_file(
         self,

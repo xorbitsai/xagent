@@ -1729,7 +1729,7 @@ class TestUnavailableSnapshot:
         [
             pytest.param("tempfile", "TemporaryDirectory", id="temporary-directory"),
             pytest.param("shutil", "copyfile", id="copy"),
-            pytest.param(None, "_content_sha256", id="hash"),
+            pytest.param(None, "content_sha256", id="hash"),
         ],
     )
     def test_the_read_parses_the_original_path_when_no_snapshot_can_be_made(

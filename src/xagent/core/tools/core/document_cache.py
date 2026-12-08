@@ -628,7 +628,7 @@ def _prepared_snapshot(
         temp_dir = tempfile.TemporaryDirectory()
         snapshot = Path(temp_dir.name) / source.name
         shutil.copyfile(source, snapshot)
-        return temp_dir, snapshot, _content_sha256(snapshot)
+        return temp_dir, snapshot, content_sha256(snapshot)
     except Exception as exc:
         logger.warning(
             "Reading %s without the document cache (%s)",
@@ -661,8 +661,12 @@ def _discard_snapshot(temp_dir: tempfile.TemporaryDirectory) -> None:
         )
 
 
-def _content_sha256(path: Path) -> str:
-    """Return the hex sha256 of a file's bytes, read in bounded chunks."""
+def content_sha256(path: Path) -> str:
+    """Return the lowercase hex sha256 of a file's bytes, in bounded chunks.
+
+    This is the digest an entry is named by, so a caller that has to name a
+    file's entries -- a deletion -- computes it the same way a read does.
+    """
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):

@@ -26,7 +26,7 @@ from ...core.file_storage.storage import (
     normalize_storage_key,
 )
 from ...core.workspace import scoped_user_root
-from .managed_file_ref import _checksum_to_sha256_hex
+from .managed_file_ref import checksum_to_sha256_hex
 from .uploaded_file_cleanup_disposal import (
     CleanupResourceUncertain,
     CleanupWorkBudget,
@@ -179,7 +179,7 @@ def build_cleanup_manifest(snapshot: Any) -> dict[str, Any]:
     uploads = _canonical_root(configured_uploads)
     materialize = _canonical_root(get_file_materialize_dir())
     previews = _canonical_root(get_storage_root())
-    checksum = _checksum_to_sha256_hex(snapshot.checksum or "")
+    checksum = checksum_to_sha256_hex(snapshot.checksum or "")
     key = normalize_storage_key(snapshot.storage_key, strict=False)
     storage = get_user_file_storage(snapshot.user_id)
     expected_uri = f"{_locator(storage.base_uri)}/{quote(key, safe='/')}"

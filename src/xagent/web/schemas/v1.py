@@ -425,6 +425,17 @@ V1_AGENT_INSTRUCTIONS_MAX_CHARS = 10_000
 # limits above are applied against the stored value by the service.
 V1_AGENT_TEXT_ABSOLUTE_MAX_CHARS = 1_000_000
 
+# Business limits of ``suggested_prompts``. They apply only to entries a
+# request adds and to the list length when it grows; the service decides that
+# against the stored list.
+V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS = 20
+V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS = 500
+# Cheap rejection of garbage at the request body, far above any legitimate
+# list. It is not a business limit: those are applied by the service against
+# the stored value, so a list the web app saved can be sent back unchanged.
+V1_AGENT_LIST_ABSOLUTE_MAX_ITEMS = 1000
+V1_AGENT_LIST_ITEM_ABSOLUTE_MAX_CHARS = 100_000
+
 
 def _reject_unstorable_text(value: str) -> str:
     """Refuse text the database cannot store.
@@ -471,7 +482,9 @@ class V1AgentModelSlots(BaseModel):
 class V1AgentUpdateRequest(BaseModel):
     """Body for ``PATCH /v1/agents/{agent_id}``.
 
-    Send only the fields to change; a field that is left out keeps its stored
+    Send only the fields to change (``name``, ``description``,
+    ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts`` and
+    ``prompt_context_fields``); a field that is left out keeps its stored
     value, and a field sent as null is refused. Any other field is refused.
     There is no conflict detection: of two concurrent changes to one field or
     one model slot, the later one wins.
@@ -577,6 +590,46 @@ class V1AgentUpdateRequest(BaseModel):
             "for that slot without an error; when another agent calls this "
             "agent, such a `general` model fails the call and such a model in "
             "another slot is left unused. Prefer shared models on a team agent."
+        ),
+    )
+    suggested_prompts: Optional[
+        Annotated[
+            list[
+                Annotated[
+                    str,
+                    StringConstraints(max_length=V1_AGENT_LIST_ITEM_ABSOLUTE_MAX_CHARS),
+                    StorableText,
+                ]
+            ],
+            Field(max_length=V1_AGENT_LIST_ABSOLUTE_MAX_ITEMS),
+        ]
+    ] = Field(
+        default=None,
+        description=(
+            "The questions the chat widget and the share page offer visitors "
+            "to click. The list replaces the stored one: send `[]` to clear "
+            "it, omit the field to keep it; null returns 400. At most 20 "
+            "entries, each 1-500 characters. A stored entry that is sent back "
+            "as it is stays as it is and is not checked, and the list is "
+            "refused for its length only when it has more than 20 entries and "
+            "more than the stored list. An entry that is new to the list must "
+            "be 1-500 characters. A list over 1000 entries or an entry over "
+            "100000 characters is always refused."
+        ),
+    )
+    prompt_context_fields: Optional[PromptContextFieldList] = Field(
+        default=None,
+        description=(
+            "The context fields a caller without a signature may send with a "
+            "task, each with its maximum length, and the description of each "
+            "field given to the agent. A caller with a signature may send any "
+            "field; the descriptions apply to it too. The list replaces the "
+            "stored one and has the same shape as in `POST /v1/agents`: send "
+            "`[]` to clear it, omit the field to keep it; null returns 400. "
+            "The list is read when a task starts, a new chat widget "
+            "conversation included, and again when a later message to a task "
+            "sends `prompt_context`. Context a task already stored is not "
+            "checked again."
         ),
     )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from types import TracebackType
@@ -41,6 +42,8 @@ from ..schemas.agent_api_key import APIKeyGenerateResponse
 from ..schemas.v1 import (
     V1_AGENT_DESCRIPTION_MAX_CHARS,
     V1_AGENT_INSTRUCTIONS_MAX_CHARS,
+    V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS,
+    V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS,
 )
 from ..services.agent_store import (
     AgentStore,
@@ -109,6 +112,23 @@ class AgentTextTooLongError(ValueError):
         super().__init__(field)
         self.field = field
         self.limit = limit
+
+
+class AgentListTooLongError(ValueError):
+    """Raised when a list field would grow past its limit, or take an entry
+    that is not allowed.
+
+    ``kind`` is ``"count"`` when the list has more than ``limit`` entries and
+    more than the stored list, and ``"item_length"`` when an entry that is new
+    to the list is not 1 to ``limit`` characters long. An entry the stored list
+    already holds is never refused.
+    """
+
+    def __init__(self, field: str, limit: int, kind: str) -> None:
+        super().__init__(f"{field}: {kind}")
+        self.field = field
+        self.limit = limit
+        self.kind = kind
 
 
 class ModelSlotsUnusableError(ValueError):
@@ -1210,6 +1230,31 @@ _UPDATE_TEXT_LIMITS = (
 _MAX_MODEL_PK = 2**31 - 1
 
 
+def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
+    """Refuse a ``suggested_prompts`` list that adds an unusable entry or grows
+    past the limit.
+
+    An entry is new when the request holds it more often than the stored list
+    does (counted per exact string), so copying a stored entry that is not
+    allowed does not get it past the check. Stored entries are kept as they
+    are. A stored value that is not a list counts as empty.
+    """
+    stored_list = stored if isinstance(stored, list) else []
+    remaining = Counter(item for item in stored_list if isinstance(item, str))
+    for item in requested:
+        if remaining[item] > 0:
+            remaining[item] -= 1
+            continue
+        if not 1 <= len(item) <= V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS:
+            raise AgentListTooLongError(
+                "suggested_prompts", V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS, "item_length"
+            )
+    if len(requested) > max(V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, len(stored_list)):
+        raise AgentListTooLongError(
+            "suggested_prompts", V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, "count"
+        )
+
+
 def unresolved_models(db: Session, agent: Agent, user_id: int) -> tuple[str, ...]:
     """Slots of *agent* whose model *user_id* cannot be confirmed to resolve.
 
@@ -1614,11 +1659,12 @@ class AgentManagementRuntime:
         agent_id: int,
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
-        """Change the name, description, instructions, execution mode or model
-        slots of an agent.
+        """Change the name, description, instructions, execution mode, model
+        slots, suggested prompts or prompt context fields of an agent.
 
-        Raises :class:`AgentTextTooLongError`, :class:`DuplicateAgentNameError`
-        or :class:`ModelSlotsUnusableError` when a change is refused;
+        Raises :class:`AgentTextTooLongError`, :class:`AgentListTooLongError`,
+        :class:`DuplicateAgentNameError` or :class:`ModelSlotsUnusableError`
+        when a change is refused;
         :meth:`_update_agent_sync` has the contract.
         """
         return await run_db_io_cancellation_safe(
@@ -1654,6 +1700,13 @@ class AgentManagementRuntime:
         compared as ``update_agent_fields`` compares it (:func:`_same_stored`),
         and nothing is written, cleared from the cache or logged when none
         does.
+
+        ``suggested_prompts`` and ``prompt_context_fields`` are replaced as a
+        whole. A ``suggested_prompts`` that differs from the stored list is
+        checked after the text lengths and before the name
+        (:func:`_check_suggested_prompts`): only entries new to the list are
+        checked, and a refusal raises :class:`AgentListTooLongError` with
+        nothing written.
 
         ``changes["models"]`` maps only the slots the request named to a model
         id or ``None``. Those that differ from the stored slots
@@ -1724,6 +1777,10 @@ class AgentManagementRuntime:
                     stored_length = len(getattr(agent, field) or "")
                     if len(updates[field]) > max(limit, stored_length):
                         raise AgentTextTooLongError(field, limit)
+                if "suggested_prompts" in updates:
+                    _check_suggested_prompts(
+                        agent.suggested_prompts, updates["suggested_prompts"]
+                    )
                 if "name" in updates and store.agent_name_exists(
                     user_id,
                     updates["name"],

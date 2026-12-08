@@ -58,7 +58,7 @@ export function OfficialMcpSettingsDialog({
   onPickerOpenChange,
   isConnecting = false
 }: OfficialMcpSettingsDialogProps) {
-  const { inTeam } = useAuth()
+  const { inTeam, teamRole } = useAuth()
   const { t } = useI18n()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
   // Mirrors the latest render for the popup poll below, whose closure outlives
@@ -156,8 +156,9 @@ export function OfficialMcpSettingsDialog({
     }, 500);
   }
 
-  // Toggle team-sharing for the connector. On unshare 403 (still referenced by
-  // a team agent) show the reason. server_id is the numeric connector id.
+  // Toggle team-sharing for the connector. server_id is the numeric connector
+  // id. Unshare is only offered to team admins (see the button gate below), so
+  // an unshare 403 here means a team agent still references the connector.
   const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
     if (!Number.isInteger(appToShare.server_id)) return
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
@@ -382,12 +383,15 @@ export function OfficialMcpSettingsDialog({
                 )}
               </Button>
             )}
-            {/* "Make team" / "Make personal": only the owner (or a team admin,
-                enforced server-side) can change ownership. Hidden on non-owned
-                team tools. Unlike Configure, this route lives entirely in the
-                overlay layer, whose precondition upstream cannot answer, so it
-                keeps reading isGloballyConnected. */}
-            {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && (
+            {/* "Make team" / "Make personal": the owner can make a connector a
+                team one, but only a team admin can make it personal again (the
+                backend rejects anyone else with 403), so a member who owns a
+                team connector gets no "Make personal" button rather than a
+                request that is bound to fail. Hidden on non-owned team tools.
+                Unlike Configure, this route lives entirely in the overlay
+                layer, whose precondition upstream cannot answer, so it keeps
+                reading isGloballyConnected. */}
+            {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && (!app.shared || teamRole === "admin") && (
               <Button
                 variant="outline"
                 className="w-full max-w-[200px] rounded-full h-11 font-medium"

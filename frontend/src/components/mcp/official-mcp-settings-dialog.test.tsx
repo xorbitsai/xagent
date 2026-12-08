@@ -2,6 +2,8 @@ import React from "react"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { toast } from "@/components/ui/sonner"
+
 import { OfficialMcpSettingsDialog } from "./official-mcp-settings-dialog"
 import type { AppIntegration } from "./types"
 
@@ -15,9 +17,12 @@ vi.mock("@/lib/utils", async () => {
   return { ...actual, getApiUrl: () => "http://api.local" }
 })
 
-const authState = vi.hoisted(() => ({ inTeam: false }))
+const authState = vi.hoisted(() => ({
+  inTeam: false,
+  teamRole: null as "admin" | "member" | null,
+}))
 vi.mock("@/contexts/auth-context", () => ({
-  useAuth: () => ({ token: "token", inTeam: authState.inTeam }),
+  useAuth: () => ({ token: "token", inTeam: authState.inTeam, teamRole: authState.teamRole }),
 }))
 
 vi.mock("@/contexts/i18n-context", () => ({
@@ -314,5 +319,62 @@ describe("OfficialMcpSettingsDialog connect trigger", () => {
     expect(pendingButton).toBeDisabled()
     fireEvent.click(pendingButton)
     expect(onConnectStart).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("OfficialMcpSettingsDialog team sharing toggle", () => {
+  // A connected, custom MCP connector the viewer owns, the shape the sharing
+  // buttons are rendered for.
+  function ownedConnector(shared: boolean) {
+    return app({
+      server_id: 9,
+      transport: "streamable_http",
+      auth_type: "mcp_oauth",
+      is_custom: true,
+      shared,
+      is_owner: true,
+    })
+  }
+
+  beforeEach(() => {
+    apiRequestMock.mockReset()
+    vi.mocked(toast.error).mockReset()
+    authState.inTeam = true
+  })
+
+  afterEach(() => {
+    cleanup()
+    authState.inTeam = false
+    authState.teamRole = null
+  })
+
+  it("does not offer Make personal to a team member who owns a team connector", () => {
+    authState.teamRole = "member"
+    renderDialog({ app: ownedConnector(true) })
+
+    expect(screen.queryByRole("button", { name: "tools.mcp.sharing.unshare" })).toBeNull()
+  })
+
+  it("still offers Make team to a team member who owns a personal connector", () => {
+    authState.teamRole = "member"
+    renderDialog({ app: ownedConnector(false) })
+
+    expect(screen.getByRole("button", { name: "tools.mcp.sharing.share" })).toBeInTheDocument()
+  })
+
+  it("offers Make personal to a team admin and explains an agent-reference refusal", async () => {
+    authState.teamRole = "admin"
+    apiRequestMock.mockResolvedValue(new Response(null, { status: 403 }))
+    renderDialog({ app: ownedConnector(true) })
+
+    fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("tools.mcp.sharing.stillUsedByAgent"),
+    )
+    expect(apiRequestMock).toHaveBeenCalledWith(
+      "http://api.local/api/connectors/mcp/9/unshare",
+      { method: "POST" },
+    )
   })
 })

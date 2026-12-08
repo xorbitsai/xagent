@@ -4751,9 +4751,13 @@ def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
 
         admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
         held_off: list[bool] = []
+        fenced: list[bool] = []
         real_delete_collection = kb_api.delete_collection
 
         def admit_a_newer_upload_while_the_delete_runs(*args, **kwargs):
+            # A real probe, before the thread below can hold the lock itself:
+            # this delete runs under the fence only when the rollback took it.
+            fenced.append(_the_admission_lock_is_held(file_id))
             admission.start()
             # Waited for, so a thread that has not been scheduled yet is not
             # read as an admission the fence held off.
@@ -4768,6 +4772,7 @@ def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
+        assert fenced == [True], "the delete ran without the admission lock"
         assert held_off == [True], "the newer upload landed during the delete"
         assert "Failed to fully roll back" not in str(raised.value)
         assert collection not in _listed_collection_names(int(user.id))

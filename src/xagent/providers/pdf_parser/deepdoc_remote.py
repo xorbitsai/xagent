@@ -582,7 +582,20 @@ def _post_pdf(
         finally:
             file_path.seek(original_position)
 
-    with open(file_path, "rb") as fh:
+    try:
+        fh = open(file_path, "rb")
+    except OSError as exc:
+        # Opening the source is the only failure on this path that the same
+        # bytes will hit again, so it is the only one reported as unreadable.
+        # Anything else that raises an OSError -- a client that cannot be built,
+        # a read that fails while the body streams -- falls through to the
+        # generic handler below and keeps its retry.
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc could not read the source file: {exc}",
+            reason=REASON_SOURCE_UNREADABLE,
+            retryable=False,
+        ) from exc
+    with fh:
         return _send(Path(file_path).name, fh)
 
 
@@ -780,8 +793,9 @@ def parse_document_remote(
         )
         elements = _normalize_elements(payload, save_image)
     except DeepDocRemoteError:
-        # The credential exchange failed before any upload and already logged
-        # its own status, code and message.
+        # Classified where it happened -- the credential exchange, or a source
+        # file that could not be opened -- and already logged its own status,
+        # code and message.
         raise
     except httpx.HTTPStatusError as exc:
         reason, detail, retryable, retry_after = _report_http_error(exc.response)
@@ -813,18 +827,6 @@ def parse_document_remote(
         raise DeepDocRemoteError(
             f"Remote DeepDoc returned an unusable response: {exc}",
             reason=REASON_UNUSABLE,
-        ) from exc
-    except OSError as exc:
-        # Reading the source file: when it is opened, or while the multipart
-        # body streams it to the service. Nothing else here raises an OSError --
-        # the crops are written by _normalize_elements_inner, which reports its
-        # own failures, and the socket and TLS layers under httpx turn their
-        # OSErrors (ssl.SSLError included) into httpx.HTTPError. The same bytes
-        # fail to read on every attempt, so this one is not retried.
-        raise DeepDocRemoteError(
-            f"Remote DeepDoc could not read the source file: {exc}",
-            reason=REASON_SOURCE_UNREADABLE,
-            retryable=False,
         ) from exc
     except Exception as exc:
         # Anything this client did not name. Fallback must still be the outcome.

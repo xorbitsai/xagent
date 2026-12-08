@@ -1116,6 +1116,35 @@ class TestParseDocumentRemoteFailures:
         assert excinfo.value.retryable is False
         assert isinstance(excinfo.value.__cause__, FileNotFoundError)
 
+    def test_a_client_that_cannot_be_built_is_not_a_source_file_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Only opening the source says the uploaded file could not be read.
+
+        Building the HTTP client raises the same ``OSError`` family -- a TLS CA
+        file that is not there is a ``FileNotFoundError`` out of
+        ``SSLContext.load_verify_locations`` -- but it says nothing about the
+        uploaded file, so it must not be reported as that document's failure.
+        """
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        def unbuildable_client(*args: Any, **kwargs: Any) -> Any:
+            raise FileNotFoundError(2, "No such file or directory", "/ca/ca.pem")
+
+        monkeypatch.setattr(httpx, "Client", unbuildable_client)
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(sample_payload()),
+            )
+
+        assert excinfo.value.reason != REASON_SOURCE_UNREADABLE
+        assert excinfo.value.retryable is True
+
     def test_unconfigured_url_raises_deepdoc_remote_error(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

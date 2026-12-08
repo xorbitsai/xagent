@@ -426,6 +426,7 @@ async def test_integration_uses_the_standard_widget_ticket(monkeypatch):
         logo_url=None,
         description=None,
         suggested_prompts=[],
+        widget_appearance=None,
     )
     monkeypatch.setattr(widget_api, "_get_live_widget_agent", lambda _db, _: agent)
     monkeypatch.setattr(

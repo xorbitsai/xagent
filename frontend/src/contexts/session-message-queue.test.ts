@@ -264,7 +264,6 @@ describe("transitionMessageQueue", () => {
 
 describe("nextSendNowRetryAt", () => {
   it("is the earliest retry among messages waiting to be tried again", () => {
-    expect(nextSendNowRetryAt([])).toBeUndefined()
     expect(nextSendNowRetryAt([
       item("a", 1),
       ins("b", 2, { inFlight: false, retryAt: 3_000 }),
@@ -274,7 +273,11 @@ describe("nextSendNowRetryAt", () => {
 
   it("leaves out a retry whose earlier request still waits for its answer", () => {
     expect(nextSendNowRetryAt([ins("a", 1, { inFlight: true, retryAt: 2_000 })])).toBeUndefined()
-    expect(nextSendNowRetryAt([ins("a", 1, { inFlight: false, confirmed: true })])).toBeUndefined()
+  })
+
+  it("is undefined when no message has a retry set", () => {
+    expect(nextSendNowRetryAt([])).toBeUndefined()
+    expect(nextSendNowRetryAt([item("a", 1), ins("b", 2, { inFlight: false, confirmed: true })])).toBeUndefined()
   })
 })
 

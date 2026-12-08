@@ -1,7 +1,8 @@
 """Integration tests for ``PATCH /v1/agents/{agent_id}``.
 
-The route changes the name, description, instructions, execution mode and
-model slots through the write the web app uses. Every refusal leaves the agent
+The route changes the name, description, instructions, execution mode, model
+slots, suggested prompts and prompt context fields through the write the web
+app uses. Every refusal leaves the agent
 row, the agent cache and the log untouched. A failure inside the write is
 reported as an unknown outcome, a failure reading the response after the write
 is not, and in both the stored change stays.
@@ -70,7 +71,13 @@ from .test_skills import _KEY_KINDS, _error, _headers_for, _key_for
 pytestmark = pytest.mark.usefixtures("_test_db")
 
 TEXT_FIELDS = ("name", "description", "instructions")
-UPDATE_FIELDS = (*TEXT_FIELDS, "execution_mode", "models")
+UPDATE_FIELDS = (
+    *TEXT_FIELDS,
+    "execution_mode",
+    "models",
+    "suggested_prompts",
+    "prompt_context_fields",
+)
 UPDATE_LOG = "personal key agent update:"
 UNKNOWN_LOG = "personal key agent update outcome unknown:"
 CACHE_CLEAR = "xagent.web.services.agent_store.invalidate_agent_cache"
@@ -79,8 +86,6 @@ UNSUPPORTED_FIELDS = (
     "knowledge_bases",
     "skills",
     "tool_categories",
-    "suggested_prompts",
-    "prompt_context_fields",
     "logo_url",
     "status",
     "widget_enabled",
@@ -236,6 +241,39 @@ _REFUSALS = [
         ]
     ),
     ("models-null", {"models": None}, 400, _NULL_MODELS),
+    *(
+        (
+            f"{field}-null",
+            {field: None},
+            400,
+            f"{field} cannot be null; omit it to keep the stored value.",
+        )
+        for field in ("suggested_prompts", "prompt_context_fields")
+    ),
+    (
+        "suggested-prompts-over-1000",
+        {"suggested_prompts": ["p"] * 1001},
+        422,
+        "at most 1000 items",
+    ),
+    (
+        "suggested-prompt-over-absolute",
+        {"suggested_prompts": ["x" * 10_001]},
+        422,
+        "at most 10000 characters",
+    ),
+    ("suggested-prompt-nul", {"suggested_prompts": ["a\x00b"]}, 422, "NUL"),
+    (
+        "prompt-context-duplicate-name",
+        {
+            "prompt_context_fields": [
+                {"name": "a", "max_length": 1},
+                {"name": "a", "max_length": 2},
+            ]
+        },
+        422,
+        "names must be unique",
+    ),
     ("instructions-too-long", {"instructions": "x" * 10_001}, 400, _TOO_LONG),
     ("description-too-long", {"description": "x" * 10_001}, 400, _TOO_LONG),
     ("name-taken", {"name": "taken"}, 400, _TAKEN),
@@ -398,7 +436,7 @@ _REFUSED_FIELD_BODIES = [{field: 1} for field in UNSUPPORTED_FIELDS]
     ids=["+".join(body) for body in _EXTRA_BODIES + _REFUSED_FIELD_BODIES],
 )
 def test_only_the_update_fields_are_accepted(caplog, body):
-    assert len(UNSUPPORTED_FIELDS) == 16
+    assert len(UNSUPPORTED_FIELDS) == 14
     # The request model declares exactly the update fields.
     assert set(V1AgentUpdateRequest.model_fields) == set(UPDATE_FIELDS)
     holder = Holder()

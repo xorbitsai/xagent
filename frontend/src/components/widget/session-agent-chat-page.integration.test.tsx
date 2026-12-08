@@ -1752,8 +1752,11 @@ describe("SessionAgentChatPage file attachments", () => {
           returned(socket, id, "not_started")
           // Let the acknowledgement settle so the pause's timer is set.
           await act(async () => {})
+          // The lag is large enough that a timer running late under load still
+          // fires before the lagging clock reaches the retry time, and small
+          // enough that the re-armed retry lands well inside the wait below.
           const realNow = Date.now.bind(Date)
-          const lagging = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 50)
+          const lagging = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 400)
           try {
             await waitFor(() => expect(chatFrames(socket)).toHaveLength(3), { timeout: 3000 })
           } finally {

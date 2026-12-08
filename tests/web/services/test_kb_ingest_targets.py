@@ -8,6 +8,7 @@ transaction ends before the block starts.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from xagent.web.services import kb_ingest_targets as targets
 
 FILE_ID = "10101010-1010-4010-8010-101010101010"
 GENERATION = "11111111-1111-4111-8111-111111111111"
+NEWER_GENERATION = "22222222-2222-4222-8222-222222222222"
 
 
 @pytest.fixture
@@ -274,3 +276,140 @@ class TestTheFileLockPath:
                 pass
 
         assert not db.in_transaction()
+
+
+class TestAReleaseThatRunsIntoAnAdmission:
+    """The two writers of one target row, in both commit orders.
+
+    SQLite has no row lock, so nothing but their commit order separates a
+    release from an admission of the same target. Each runs in its own thread
+    and the test fixes that order with ``before_cursor_execute``: the release
+    writes either between the admission's read and its write, or after the
+    admission commits. Whatever the order, the row left behind is the newer
+    generation, undeleted.
+    """
+
+    @pytest.mark.parametrize(
+        "release_first", [True, False], ids=["release-first", "admission-first"]
+    )
+    def test_the_newer_generation_is_left_undeleted(
+        self,
+        db: Session,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        release_first: bool,
+    ) -> None:
+        from xagent.web.models.background_job import BackgroundJobType
+        from xagent.web.models.database import get_session_local
+        from xagent.web.services.background_jobs import create_background_job
+
+        monkeypatch.setenv("LANCEDB_DIR", str(tmp_path / "lance"))
+        target = dict(user_id=1, collection="kb", target_path="doc.pdf")
+        _store_target(db, generation_id=GENERATION)
+        newer_job = create_background_job(
+            db,
+            user_id=1,
+            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
+            payload={"collection": "kb"},
+        )
+        SessionLocal = get_session_local()
+
+        release_done = threading.Event()
+        admission_read = threading.Event()
+        admission_done = threading.Event()
+        released: list[bool] = []
+        errors: list[BaseException] = []
+
+        def release_the_target() -> None:
+            try:
+                with SessionLocal() as session:
+                    released.append(
+                        targets.release_kb_ingest_target_generation(
+                            session, generation_id=GENERATION, **target
+                        )
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                errors.append(exc)
+            finally:
+                release_done.set()
+
+        def admit_the_newer_target() -> None:
+            try:
+                with SessionLocal() as session:
+                    targets.admit_kb_ingest_target(
+                        session,
+                        generation_id=NEWER_GENERATION,
+                        job_id=str(newer_job.id),
+                        file_id=FILE_ID,
+                        file_sha256="1" * 64,
+                        **target,
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                errors.append(exc)
+            finally:
+                admission_done.set()
+
+        release_thread = threading.Thread(
+            target=release_the_target, name="release", daemon=True
+        )
+        admission_thread = threading.Thread(
+            target=admit_the_newer_target, name="admission", daemon=True
+        )
+
+        def before_cursor_execute(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: Any,
+        ) -> None:
+            if not statement.startswith("UPDATE kb_ingest_targets"):
+                return
+            if threading.current_thread() is release_thread and release_first:
+                # The admission has read the row, and not written it yet.
+                assert admission_read.wait(30)
+            elif threading.current_thread() is release_thread:
+                # The admission's generation is committed before this write.
+                assert admission_done.wait(30)
+            elif threading.current_thread() is admission_thread and release_first:
+                # The release commits between this admission's read and write.
+                assert release_done.wait(30)
+
+        def after_cursor_execute(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: Any,
+        ) -> None:
+            if (
+                statement.startswith("SELECT")
+                and "kb_ingest_targets" in statement
+                and threading.current_thread() is admission_thread
+            ):
+                admission_read.set()
+
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", before_cursor_execute)
+        event.listen(engine, "after_cursor_execute", after_cursor_execute)
+        try:
+            release_thread.start()
+            admission_thread.start()
+            release_thread.join(timeout=30)
+            admission_thread.join(timeout=30)
+        finally:
+            event.remove(engine, "before_cursor_execute", before_cursor_execute)
+            event.remove(engine, "after_cursor_execute", after_cursor_execute)
+
+        assert not release_thread.is_alive()
+        assert not admission_thread.is_alive()
+        assert not errors, errors
+        # The release only writes where its own generation still holds the row.
+        assert released == [release_first]
+
+        db.expire_all()
+        row = db.query(KBIngestTarget).filter_by(**target).one()
+        assert str(row.latest_generation_id) == NEWER_GENERATION
+        assert row.deleted_at is None

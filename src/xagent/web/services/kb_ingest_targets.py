@@ -10,6 +10,7 @@ from typing import Any, cast
 from filelock import Timeout
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from ...core.tools.core.RAG_tools.storage.file_reference import file_reference_lock
 from ..models.database import release_db_connection_if_clean
@@ -60,7 +61,14 @@ def admit_kb_ingest_target(
     job_id: str,
     file_sha256: str,
 ) -> KBIngestTarget:
-    """Accept a new background-ingest generation for one canonical KB target."""
+    """Accept a new background-ingest generation for one canonical KB target.
+
+    The UPDATE names ``deleted_at`` explicitly, even when the row already reads
+    NULL: SQLite ignores ``SELECT ... FOR UPDATE``, so a release can commit
+    between this admission's read and its write, and an UPDATE without the
+    column would keep the deletion the release just wrote -- a newer generation
+    the ownership read then reports as gone.
+    """
 
     try:
         target = cast(
@@ -89,6 +97,9 @@ def admit_kb_ingest_target(
             setattr(target, "latest_job_id", job_id)
             setattr(target, "latest_file_sha256", file_sha256)
             setattr(target, "deleted_at", None)
+            # A same-value assignment leaves the attribute unmodified, and
+            # SQLAlchemy would then leave the column out of the UPDATE.
+            flag_modified(target, "deleted_at")
 
         db.add(target)
         db.commit()
@@ -110,6 +121,7 @@ def admit_kb_ingest_target(
         setattr(target, "latest_job_id", job_id)
         setattr(target, "latest_file_sha256", file_sha256)
         setattr(target, "deleted_at", None)
+        flag_modified(target, "deleted_at")
         db.add(target)
         db.commit()
         db.refresh(target)
@@ -261,25 +273,36 @@ def release_kb_ingest_target_generation(
     target_path: str,
     generation_id: str | None,
 ) -> bool:
+    """Delete the target if ``generation_id`` still owns it; answer whether it did.
+
+    One conditional write, not a read and then a write by primary key: SQLite
+    ignores ``SELECT ... FOR UPDATE``, so a release that reads that it owns the
+    target and then writes can commit after an admission has set a newer
+    generation, and delete that generation. ``deleted_at`` is written only where
+    the row still holds ``generation_id``, and an admission writes
+    ``deleted_at`` itself, so either order ends with the newer generation and no
+    deletion. A database with row locks serializes the two writes instead, and
+    the waiting UPDATE re-evaluates its WHERE against the committed row, so the
+    answer is the same there.
+    """
     if not generation_id:
         return False
 
-    target = cast(
-        KBIngestTarget | None,
-        _target_query_for_update(
+    affected = (
+        _target_query(
             db,
             user_id=user_id,
             collection=collection,
             target_path=target_path,
-        ).first(),
+        )
+        .filter(KBIngestTarget.latest_generation_id == generation_id)
+        .update(
+            {KBIngestTarget.deleted_at: datetime.now(timezone.utc)},
+            synchronize_session=False,
+        )
     )
-    if target is None or str(target.latest_generation_id) != generation_id:
-        return False
-
-    setattr(target, "deleted_at", datetime.now(timezone.utc))
-    db.add(target)
     db.commit()
-    return True
+    return bool(affected)
 
 
 def tombstone_kb_ingest_target(

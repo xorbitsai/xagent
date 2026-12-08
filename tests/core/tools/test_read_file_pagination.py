@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import xagent.core.tools.adapters.vibe.workspace_file_tool as file_tools
 import xagent.core.tools.core.workspace_file_tool as workspace_files
 from xagent.core.agent import (
     ExecutionContext,
@@ -146,26 +147,43 @@ async def read_file_tool(
     return matches[0]
 
 
+def page_footer(page: str) -> str | None:
+    """A page's footer line, which only a page before the last one has."""
+    last_line = page.rsplit("\n", 1)[-1]
+    return last_line if last_line.startswith(FOOTER_START.lstrip("\n")) else None
+
+
 def next_offset(page: str) -> int | None:
-    """The offset a page tells the model to continue with, None at the end."""
-    match = re.search(r"next_offset[=:] ?(none|\d+)", page)
-    assert match is not None, page[:200]
-    return None if match.group(1) == "none" else int(match.group(1))
+    """The offset a page tells the model to continue with, None at the end.
+
+    Read from the header and the footer only, so that text in the body that
+    quotes a page never moves the read.
+    """
+    header = page.split("\n", 1)[0]
+    if "next_offset: none" in header:
+        return None
+    footer = page_footer(page)
+    assert footer is not None, page[:200]
+    match = re.fullmatch(r"\[continues: next_offset=(\d+)\]", footer)
+    assert match is not None, footer
+    return int(match.group(1))
 
 
 def page_span(page: str) -> tuple[int, int, int]:
     """The ``(start, end, total)`` a page's header states."""
-    span = re.search(r"characters (\d+) to (\d+)", page)
-    total = re.search(r"of (\d+)\.", page)
-    assert span is not None and total is not None, page[:200]
+    header = page.split("\n", 1)[0]
+    span = re.search(r"characters (\d+) to (\d+)", header)
+    total = re.search(r"of (\d+)\.", header)
+    assert span is not None and total is not None, header[:200]
     return int(span.group(1)), int(span.group(2)), int(total.group(1))
 
 
 def page_body(page: str) -> str:
     """The characters a page carries, between its header and its footer."""
     body = page.split("\n", 1)[1]
-    if FOOTER_START in body:
-        body = body[: body.index(FOOTER_START)]
+    footer = page_footer(page)
+    if footer is not None:
+        body = body[: -len(footer) - 1]
     return body
 
 
@@ -180,9 +198,11 @@ async def read_pages(tool: Any, file_path: str, start: int | None = None) -> lis
         page = await tool.run_json_async(args)
         assert isinstance(page, str)
         pages.append(page)
-        offset = next_offset(page)
-        if offset is None:
+        following = next_offset(page)
+        if following is None:
             return pages
+        assert offset is None or following > offset
+        offset = following
 
 
 def assert_untruncated(message: Any, page: str) -> None:
@@ -440,7 +460,8 @@ class TestContinuingAnExtraction:
         assert "--- Page 1 ---" in first
 
         recognition.text = "recognised text, which this run must not use"
-        expired = SimpleNamespace(time=lambda: document_cache.time.time() + 601)
+        clock = document_cache.time.time
+        expired = SimpleNamespace(time=lambda: clock() + 601)
         monkeypatch.setattr(document_cache, "time", expired)
 
         pages = await read_pages(tool, "report.pdf", next_offset(first))
@@ -451,6 +472,66 @@ class TestContinuingAnExtraction:
         assert "End of the available extracted text" in pages[-1]
         for page in pages:
             assert "embedded text layer only" in page.split("\n", 1)[0]
+
+    @pytest.mark.asyncio
+    async def test_a_continuation_with_nothing_held_does_not_read_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nothing held means nothing to continue, whatever the file holds now."""
+        text = long_document()
+        recognition = install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-cold", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-cold")
+
+        def hashing_is_forbidden(path: Path) -> str:
+            raise AssertionError("hashed a file there was nothing held to continue")
+
+        monkeypatch.setattr(file_tools, "_source_sha256", hashing_is_forbidden)
+
+        with pytest.raises(ValueError, match="no text of report.md is held"):
+            await tool.run_json_async({"file_path": "report.md", "offset": 5})
+        assert recognition.calls == 0
+
+    @pytest.mark.asyncio
+    async def test_a_page_read_again_does_not_call_delivered_text_unread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Going back after the last page leaves nothing reported as unread."""
+        text = long_document(30_000)
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-back", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-back")
+        pages = await read_pages(tool, "report.md")
+
+        back = await tool.run_json_async({"file_path": "report.md", "offset": 0})
+
+        header = back.split("\n", 1)[0]
+        assert "0 characters after this page are NOT in your context yet" in header
+        assert f"{len(text)} of {len(text)} characters (100%)" in header
+        assert page_body(back) == page_body(pages[0])
+        assert "NOT been returned" not in pages[-1]
+
+    @pytest.mark.asyncio
+    async def test_a_jump_to_the_last_page_names_the_text_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The last page reached early says how much was never returned."""
+        text = long_document()
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-jump", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-jump")
+        first = await tool.run_json_async({"file_path": "report.md"})
+
+        last = await tool.run_json_async(
+            {"file_path": "report.md", "offset": len(text) - 100}
+        )
+
+        _, first_end, total = page_span(first)
+        header = last.split("\n", 1)[0]
+        assert "End of the available extracted text" in header
+        skipped = total - first_end - 100
+        assert f"The other {skipped} characters have NOT been returned" in header
+        assert "say which part of the document your answer covers" in header
 
 
 class TestBoundaries:
@@ -663,7 +744,7 @@ class TestRefusals:
         tool = await read_file_tool(tmp_path, "task-nothing")
         await tool.run_json_async({"file_path": "other.md"})
 
-        with pytest.raises(ValueError, match="no extraction of report.md"):
+        with pytest.raises(ValueError, match="no text of report.md is held"):
             await tool.run_json_async({"file_path": "report.md", "offset": 1_000})
 
     @pytest.mark.asyncio
@@ -764,7 +845,7 @@ class TestLimits:
         tool = await read_file_tool(tmp_path, "task-nooffset", max_output_length=1_500)
 
         for name, offset in (("report.md", 100), ("notes.txt", 10)):
-            with pytest.raises(ValueError, match="does not page"):
+            with pytest.raises(ValueError, match="returns files whole"):
                 await tool.run_json_async({"file_path": name, "offset": offset})
 
         assert recognition.calls == 0
@@ -1099,6 +1180,52 @@ class TestTextLayerFallback:
         assert len(pages) > 1
         for page in pages:
             assert "embedded text layer only" not in page.split("\n", 1)[0]
+
+    @pytest.mark.asyncio
+    async def test_a_text_layer_read_again_retries_recognition_once_it_expires(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Held text-layer text does not outlast the cache's retry of recognition."""
+        pymupdf = pytest.importorskip("pymupdf")
+        document = tmp_path / "task-retry" / "input" / "report.pdf"
+        document.parent.mkdir(parents=True)
+        write_text_pdf(pymupdf, document, pages=1)
+        recognition = install_recognition(monkeypatch, None)
+        tool = await read_file_tool(tmp_path, "task-retry")
+        first = await tool.run_json_async({"file_path": "report.pdf"})
+        assert first.startswith(TEXT_LAYER_NOTE_PREFIX)
+
+        recognition.text = "Recognised report text."
+        clock = document_cache.time.time
+        expired = SimpleNamespace(time=lambda: clock() + 601)
+        monkeypatch.setattr(document_cache, "time", expired)
+        again = await tool.run_json_async({"file_path": "report.pdf"})
+
+        assert again == "Recognised report text."
+        assert recognition.calls == 2
+
+    @pytest.mark.asyncio
+    async def test_a_text_layer_read_again_before_it_expires_keeps_its_pages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reading again through the cache keeps the pages already delivered."""
+        pymupdf = pytest.importorskip("pymupdf")
+        document = tmp_path / "task-again" / "input" / "report.pdf"
+        document.parent.mkdir(parents=True)
+        write_text_pdf(pymupdf, document, pages=6)
+        recognition = install_recognition(monkeypatch, None)
+        tool = await read_file_tool(tmp_path, "task-again", max_output_length=4_000)
+        first = await tool.run_json_async({"file_path": "report.pdf"})
+        second = await tool.run_json_async(
+            {"file_path": "report.pdf", "offset": next_offset(first)}
+        )
+
+        again = await tool.run_json_async({"file_path": "report.pdf"})
+
+        _, second_end, total = page_span(second)
+        assert page_body(again) == page_body(first)
+        assert f"{second_end} of {total} characters" in again.split("\n", 1)[0]
+        assert recognition.calls == 1
 
 
 def completed_call(index: int, tool_name: str, args: dict[str, Any]) -> ToolCallRecord:

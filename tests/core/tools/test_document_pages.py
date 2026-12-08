@@ -93,6 +93,7 @@ class TestFormatPage:
             112_603,
             11_334,
             delivered=22_668,
+            unseen=89_935,
             incomplete=False,
         )
 
@@ -110,7 +111,14 @@ class TestFormatPage:
     def test_a_middle_page_never_says_the_text_ended(self) -> None:
         """Only the last page carries the end marker."""
         page = format_page(
-            "body", 0, 1_000, 5_000, 1_000, delivered=1_000, incomplete=False
+            "body",
+            0,
+            1_000,
+            5_000,
+            1_000,
+            delivered=1_000,
+            unseen=4_000,
+            incomplete=False,
         )
 
         assert "next_offset: none" not in page
@@ -125,6 +133,7 @@ class TestFormatPage:
             112_603,
             11_334,
             delivered=112_603,
+            unseen=0,
             incomplete=False,
         )
 
@@ -133,18 +142,42 @@ class TestFormatPage:
         assert "End of the available extracted text" in header
         assert "next_offset: none" in header
         assert "112603 of 112603 characters (100%)" in header
+        assert "NOT been returned" not in header
         assert "[continues" not in page
         assert page == header + "\ntail"
+
+    def test_a_page_read_again_counts_only_the_text_still_unread(self) -> None:
+        """Going back to a page does not call text already delivered unread."""
+        page = format_page(
+            "body text",
+            0,
+            11_334,
+            112_603,
+            11_334,
+            delivered=112_603,
+            unseen=0,
+            incomplete=False,
+        )
+
+        header = page.split("\n", 1)[0]
+        assert "0 characters after this page are NOT in your context yet" in header
+        assert "about 0 more reads" in header
+        assert "112603 of 112603 characters (100%)" in header
+        assert "[continues: next_offset=11334]" in page
 
     def test_the_incomplete_note_is_added_only_when_asked_for(self) -> None:
         """A later page carries the note only when the caller asks for it."""
         note = (
             "This text is the PDF's embedded text layer only, not a full parse; "
-            "the note at offset 0 lists pages that could not be read."
+            "the note at offset 0 lists any pages that could not be read."
         )
 
-        complete = format_page("body", 10, 20, 100, 10, delivered=10, incomplete=False)
-        incomplete = format_page("body", 10, 20, 100, 10, delivered=20, incomplete=True)
+        complete = format_page(
+            "body", 10, 20, 100, 10, delivered=10, unseen=80, incomplete=False
+        )
+        incomplete = format_page(
+            "body", 10, 20, 100, 10, delivered=20, unseen=80, incomplete=True
+        )
 
         assert note not in complete
         assert note in incomplete.split("\n", 1)[0]
@@ -158,6 +191,7 @@ class TestFormatPage:
             112_603,
             11_334,
             delivered=34_002,
+            unseen=78_601,
             incomplete=False,
         )
 
@@ -173,12 +207,30 @@ class TestFormatPage:
             112_603,
             11_334,
             delivered=11_434,
+            unseen=0,
             incomplete=False,
         )
 
         header = page.split("\n", 1)[0]
         assert "11434 of 112603 characters (10%)" in header
         assert "(100%)" not in header
+
+    def test_a_last_page_reached_by_a_jump_asks_for_the_answer_s_scope(self) -> None:
+        """Text skipped on the way to the end is named, with what to do about it."""
+        page = format_page(
+            "tail",
+            112_503,
+            112_603,
+            112_603,
+            11_334,
+            delivered=11_434,
+            unseen=0,
+            incomplete=False,
+        )
+
+        header = page.split("\n", 1)[0]
+        assert "The other 101169 characters have NOT been returned to you" in header
+        assert "say which part of the document your answer covers" in header
 
 
 class TestMaxPageOverhead:
@@ -197,7 +249,8 @@ class TestMaxPageOverhead:
             total,
             total,
             budget,
-            delivered=total,
+            delivered=budget,
+            unseen=0,
             incomplete=True,
         )
         middle = format_page(
@@ -207,6 +260,7 @@ class TestMaxPageOverhead:
             total,
             budget,
             delivered=total - 1,
+            unseen=total - 1,
             incomplete=True,
         )
 
@@ -267,6 +321,31 @@ class TestDocumentPageHold:
         assert second.sha256 == "sha-two"
         assert hold.get("/ws/report.pdf") is second
         assert second.delivered == []
+
+    def test_the_same_text_put_again_keeps_its_coverage(self) -> None:
+        """A first read made again, or made twice at once, shares one record."""
+        hold = DocumentPageHold()
+        first = hold.put("/ws/report.pdf", "sha-one", "same text")
+        hold.record(first, 0, 4)
+
+        again = hold.put("/ws/report.pdf", "sha-one", "same text")
+        other = hold.put("/ws/report.pdf", "sha-one", "recognised text")
+
+        assert again is first
+        assert first.delivered == [(0, 4)]
+        assert other is not first
+        assert hold.get("/ws/report.pdf") is other
+
+    def test_unseen_counts_what_follows_and_was_never_delivered(self) -> None:
+        """Pages already delivered after a position are not counted as unseen."""
+        hold = DocumentPageHold()
+        held = hold.put("/ws/report.pdf", "sha-one", "x" * 100)
+        hold.record(held, 0, 20)
+        hold.record(held, 40, 60)
+
+        assert hold.unseen(held, 20) == 60
+        assert hold.unseen(held, 50) == 40
+        assert hold.unseen(held, 100) == 0
 
     def test_delivered_characters_do_not_double_count(self) -> None:
         """Overlapping and out-of-order pages count their characters once."""

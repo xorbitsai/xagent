@@ -69,6 +69,16 @@ def _source_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _is_text_layer(path: Path, text: str) -> bool:
+    """Whether ``text`` is a PDF's embedded text layer, read without recognition.
+
+    That text starts with the note naming what it could not read, and only a
+    PDF's extraction does; a text file that happens to start the same way is
+    not one.
+    """
+    return path.suffix.lower() == ".pdf" and text.startswith(TEXT_LAYER_NOTE_PREFIX)
+
+
 class FileTool(FunctionTool):
     """Base class for file tools with FILE category."""
 
@@ -153,9 +163,9 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 # Only the page limit can reach this with an offset: an offset
                 # next to a line range is refused before the path is resolved.
                 raise ValueError(
-                    "read_file: this deployment returns a document whole and does "
-                    "not page it, so there is no offset to continue from. Drop "
-                    "offset to read the whole file."
+                    "read_file: this deployment returns files whole rather than "
+                    "in pages, so offset does not apply. Drop offset to read the "
+                    "whole file."
                 )
             return self.inner.read_file(file_path, encoding, start_line, end_line)
 
@@ -191,14 +201,6 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         start = offset or 0
         end = page_end(text, start, self._page_budget)
         delivered = self._held_documents.record(held, start, end)
-        # The note at offset 0 is where a text-layer read names what it could
-        # not read; a page after it repeats that in one sentence. Only a PDF's
-        # text starts with it, and only its later pages need the reminder.
-        incomplete = (
-            start > 0
-            and resolved_path.suffix.lower() == ".pdf"
-            and text.startswith(TEXT_LAYER_NOTE_PREFIX)
-        )
         return format_page(
             text[start:end],
             start,
@@ -206,7 +208,10 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             total,
             self._page_budget,
             delivered=delivered,
-            incomplete=incomplete,
+            unseen=self._held_documents.unseen(held, end),
+            # The note at offset 0 is where a text-layer read names what it
+            # could not read; only the pages after it need the reminder.
+            incomplete=start > 0 and _is_text_layer(resolved_path, text),
         )
 
     def _held_text(self, resolved_path: Path, offset: int | None) -> HeldDocument:
@@ -215,11 +220,20 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         A first read extracts the text once and holds it for as long as this
         tool instance lives; a continuing read takes its page from what is
         held, so it never extracts anything and never touches the disk cache.
+        A first read made again reuses the held text too, unless that is only a
+        PDF's text layer: then it goes back through the disk cache, which tries
+        recognition again once its short lifetime for incomplete text is up.
         """
         path = str(resolved_path)
-        sha256 = _source_sha256(resolved_path)
         held = self._held_documents.get(path)
-        if held is not None and held.sha256 == sha256:
+        if offset and held is None:
+            raise ValueError(self._continue_refused(resolved_path, None))
+        sha256 = _source_sha256(resolved_path)
+        if (
+            held is not None
+            and held.sha256 == sha256
+            and (offset or not _is_text_layer(resolved_path, held.text))
+        ):
             return held
         if offset:
             raise ValueError(self._continue_refused(resolved_path, held))
@@ -232,8 +246,9 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         """Say why a continuing read has no text it may continue."""
         if held is None:
             return (
-                "read_file: there is no extraction of "
-                f"{resolved_path.name} to continue in this run. Call read_file "
+                f"read_file: no text of {resolved_path.name} is held to continue "
+                "from: this run has not read it, or documents read since have "
+                "taken its place. Call read_file "
                 "without offset to read from the start; while the text of this "
                 "file is still in the disk cache, that read reuses it instead of "
                 "parsing the file again."
@@ -415,7 +430,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             FileTool(
                 self.read_file,
                 name="read_file",
-                description="Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<next_offset from the page header>), which reuses the extracted text. offset is for those documents only and cannot be combined with start_line/end_line. For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values.",
+                description="Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<the page's next_offset>), which reuses the extracted text. offset is for those documents only and cannot be combined with start_line/end_line. For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values.",
             ),
             FileTool(
                 self.write_file,

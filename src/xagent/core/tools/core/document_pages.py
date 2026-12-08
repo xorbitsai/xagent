@@ -14,8 +14,8 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-# A page prints its own bounds, the document's length, the characters left
-# after it, the reads left and the characters delivered. Formatting the
+# A page prints its own bounds, the document's length, the characters after it
+# not yet delivered, the reads left and the characters delivered. Formatting the
 # templates at this width measures the widest those numbers get: no extracted
 # text reaches a billion characters (the PDF text layer on its own stops at 500
 # pages), and a longer one would overrun the limit by the width of its extra
@@ -24,7 +24,7 @@ _WIDEST_TOTAL_CHARS = 999_999_999
 
 _PAGE_HEADER = (
     "[read_file: long document, returned in pages. This page: characters "
-    "{start} to {end} (half-open) of {total}. {remaining} characters after this "
+    "{start} to {end} (half-open) of {total}. {unseen} characters after this "
     "page are NOT in your context yet (about {reads} more reads). Continue with "
     "read_file(same file_path, offset={end}); this reuses the text already "
     "extracted and does not parse the file again. Returned in this run so far: "
@@ -37,11 +37,17 @@ _FINAL_PAGE_HEADER = (
     "extracted text; next_offset: none. Returned in this run so far: "
     "{delivered} of {total} characters ({percent}%).]"
 )
+# Appended to the last page when pages before it were never delivered, as when
+# the model jumps to the end.
+_FINAL_PAGE_GAP = (
+    " The other {missing} characters have NOT been returned to you; if you answer "
+    "without them, say which part of the document your answer covers."
+)
 # Appended to every page after the first when the text is a PDF's embedded text
-# layer: which pages it could not read is listed in the note at offset 0.
+# layer: the note at offset 0 lists the pages it could not read, if any.
 _INCOMPLETE_NOTE = (
     " This text is the PDF's embedded text layer only, not a full parse; the "
-    "note at offset 0 lists pages that could not be read."
+    "note at offset 0 lists any pages that could not be read."
 )
 
 
@@ -74,6 +80,7 @@ def format_page(
     budget: int,
     *,
     delivered: int,
+    unseen: int,
     incomplete: bool,
 ) -> str:
     """Assemble one page: its header, its text, and where the next one starts.
@@ -88,26 +95,30 @@ def format_page(
             reads the rest takes.
         delivered: Characters of the text delivered in this run so far,
             counting this page.
+        unseen: Characters after this page that have not been delivered yet.
+            A page read again after later ones counts only what is still
+            missing, so it never claims text already delivered is unread.
         incomplete: Whether the text is a PDF's embedded text layer only.
 
     Returns:
         The page as the model sees it.
     """
-    remaining = total - end
     fields = {
         "start": start,
         "end": end,
         "total": total,
-        "remaining": remaining,
-        "reads": (remaining + budget - 1) // budget,
+        "unseen": unseen,
+        "reads": (unseen + budget - 1) // budget,
         "delivered": delivered,
+        "missing": total - delivered,
         "percent": delivered * 100 // total,
     }
-    header = (
-        _FINAL_PAGE_HEADER.format(**fields)
-        if end >= total
-        else _PAGE_HEADER.format(**fields)
-    )
+    if end < total:
+        header = _PAGE_HEADER.format(**fields)
+    else:
+        header = _FINAL_PAGE_HEADER.format(**fields)
+        if delivered < total:
+            header += _FINAL_PAGE_GAP.format(**fields)
     if incomplete:
         header += _INCOMPLETE_NOTE
     parts = [header, body]
@@ -128,15 +139,20 @@ def max_page_overhead() -> int:
         "start": widest,
         "end": widest,
         "total": widest,
-        "remaining": widest,
+        "unseen": widest,
         "reads": widest,
         "delivered": widest,
+        "missing": widest,
         "percent": 100,
     }
     # One newline separates the header from the body; a page that is not the
     # last one adds a second newline and a footer.
     paged = len(_PAGE_HEADER.format(**fields)) + len(_PAGE_FOOTER.format(**fields)) + 2
-    last = len(_FINAL_PAGE_HEADER.format(**fields)) + 1
+    last = (
+        len(_FINAL_PAGE_HEADER.format(**fields))
+        + len(_FINAL_PAGE_GAP.format(**fields))
+        + 1
+    )
     return max(paged, last) + len(_INCOMPLETE_NOTE)
 
 
@@ -186,9 +202,16 @@ class DocumentPageHold:
             return held
 
     def put(self, path: str, sha256: str, text: str) -> HeldDocument:
-        """Hold ``text`` as the text of ``path``'s bytes with this ``sha256``."""
-        held = HeldDocument(text=text, sha256=sha256)
+        """Hold ``text`` as the text of ``path``'s bytes with this ``sha256``.
+
+        The same text of the same bytes keeps the entry already held, with the
+        pages delivered from it: a first read made again, or two first reads at
+        once, then count their pages against one record.
+        """
         with self._lock:
+            held = self._documents.get(path)
+            if held is None or held.sha256 != sha256 or held.text != text:
+                held = HeldDocument(text=text, sha256=sha256)
             self._documents[path] = held
             self._documents.move_to_end(path)
             if len(self._documents) > self.MAX_DOCUMENTS:
@@ -200,6 +223,12 @@ class DocumentPageHold:
         with self._lock:
             held.delivered.append((start, end))
             return _covered_chars(held.delivered)
+
+    def unseen(self, held: HeldDocument, start: int) -> int:
+        """Return the characters from ``start`` on not delivered yet."""
+        with self._lock:
+            after = [(max(lo, start), hi) for lo, hi in held.delivered if hi > start]
+        return len(held.text) - start - _covered_chars(after)
 
 
 def _covered_chars(ranges: list[tuple[int, int]]) -> int:

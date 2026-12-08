@@ -625,19 +625,22 @@ def test_patch_takes_the_definition_lock_only_for_url_or_auth(world, monkeypatch
 # ===== the web code is not asked to judge team sharing =====
 
 
-def test_patch_does_not_consult_team_sharing(world):
-    seen: list[int] = []
+def test_patch_consults_team_sharing_only_after_the_write(world):
+    seen: list[str] = []
 
-    def hook(_db, _user_id):
-        seen.append(1)
-        raise RuntimeError("team backend exploded")
+    def hook(db, _user_id):
+        seen.append(db.query(MCPServer.url).filter_by(id=world.server_id).scalar())
+        return {"mcp": set(), "custom_api": set()}
 
     connector_team_scope.set_connector_team_hooks(visibility=hook)
 
     resp = _patch(world.bob, world.server_id, {"url": MOVED_URL})
 
+    # The single call is the response asking whether the team shares the
+    # connector, made after the update stored the new URL; the update itself
+    # asks nothing.
     assert resp.status_code == 200, resp.text
-    assert seen == []
+    assert seen == [MOVED_URL]
     stored = _stored(world.server_id)
     assert stored.url == MOVED_URL
     assert stored.auth["type"] == "mcp_oauth"

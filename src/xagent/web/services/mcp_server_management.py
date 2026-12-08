@@ -4,7 +4,7 @@ The runtime owns no Session. Every operation runs in a worker that creates and
 closes its own Session and returns detached values.
 
 Reads never call the web read routes. They query through
-``visible_mcp_server_rows`` and ``resolve_holder_connector`` and project through
+``_visible_mcp_listing`` and ``resolve_holder_connector`` and project through
 ``_project_mcp_server``. The projection reuses the web module's ``_mask_env``,
 ``_check_mcp_permission`` and OAuth account summaries; auth masking is this
 module's own ``_masked_auth``.
@@ -124,10 +124,19 @@ def _load_holder(db: Any, user_id: int) -> User:
 def _visible_mcp_listing(
     db: Any, user_id: int
 ) -> tuple[list[tuple[MCPServer, UserMCPServer | None]], dict[str, set[int]]]:
-    """The rows of ``visible_mcp_server_rows`` and the team hook's answer.
+    """Every MCP connector the holder can see, and the team hook's answer.
+
+    The holder's own links come first, whether or not they are enabled: a
+    disabled connector must stay listed or it could never be enabled again. A
+    connector the holder's team shares and the holder also links is returned
+    once, with the link. A connector seen only through the team comes with
+    ``None``.
 
     The team list hook is called exactly once. Its answer is returned whole so
-    that a caller needing the Custom API half does not call it again.
+    that a caller needing whether a linked connector is shared, or the Custom
+    API half, does not call it again. A failing team hook propagates. Folding
+    it into "the team shares nothing" would return a list that silently lacks
+    connectors.
     """
     own = (
         db.query(MCPServer, UserMCPServer)
@@ -145,23 +154,6 @@ def _visible_mcp_listing(
         (server, None) for server in team
     ]
     return rows, team_shared
-
-
-def visible_mcp_server_rows(
-    db: Any, user_id: int
-) -> list[tuple[MCPServer, UserMCPServer | None]]:
-    """Every MCP connector the holder can see, with the holder's own link.
-
-    The holder's own links come first, whether or not they are enabled: a
-    disabled connector must stay listed or it could never be enabled again. A
-    connector the holder's team shares and the holder also links is returned
-    once, with the link. A connector seen only through the team comes with
-    ``None``.
-
-    A failing team hook propagates. Folding it into "the team shares nothing"
-    would return a list that silently lacks connectors.
-    """
-    return _visible_mcp_listing(db, user_id)[0]
 
 
 @dataclass(frozen=True)
@@ -656,6 +648,7 @@ def _project_mcp_server(
     oauth_accounts: dict[str, tuple[Optional[str], str, int]],
     catalog_app_keys: frozenset[str],
     active_grant_server_ids: frozenset[int],
+    shared_with_team: bool,
 ) -> V1McpServer:
     """The SDK view of one connector.
 
@@ -698,6 +691,7 @@ def _project_mcp_server(
         ),
         allow_delegated_authorization=bool(server.allow_delegated_authorization),
         access="team" if link is None else "own",
+        shared_with_team=shared_with_team,
         kind=kind,
         enabled=bool(link.is_active) if link is not None else None,
         can_edit=can_edit,
@@ -722,8 +716,19 @@ def _project_mcp_server(
 
 
 def _project_rows(
-    db: Any, user: User, rows: list[tuple[MCPServer, UserMCPServer | None]]
+    db: Any,
+    user: User,
+    rows: list[tuple[MCPServer, UserMCPServer | None]],
+    *,
+    team_shared_mcp_ids: frozenset[int] | None = None,
 ) -> list[V1McpServer]:
+    """Project rows into the SDK view.
+
+    ``team_shared_mcp_ids`` is the MCP half of the team list hook's answer. A
+    caller that already holds it passes it in; otherwise the hook is called
+    once, and only when a row carries the holder's link (a team-only row is
+    shared by definition). A failing hook propagates.
+    """
     # Only built-in OAuth connectors read the holder's account summaries.
     oauth_accounts = (
         _oauth_account_summaries(db, int(user.id))
@@ -750,6 +755,17 @@ def _project_rows(
         if any(_is_mcp_oauth_http_server(server, server.auth) for server, _link in rows)
         else frozenset()
     )
+    # Whether the team shares a connector the holder links is only the list
+    # hook's to say; it is not called when no row needs it.
+    if team_shared_mcp_ids is not None:
+        shared_ids = team_shared_mcp_ids
+    elif any(link is not None for _server, link in rows):
+        shared_ids = frozenset(
+            int(server_id)
+            for server_id in visible_team_connector_ids(db, int(user.id))["mcp"]
+        )
+    else:
+        shared_ids = frozenset()
     return [
         _project_mcp_server(
             db,
@@ -760,6 +776,7 @@ def _project_rows(
             oauth_accounts=oauth_accounts,
             catalog_app_keys=catalog_app_keys,
             active_grant_server_ids=active_grant_server_ids,
+            shared_with_team=link is None or int(server.id) in shared_ids,
         )
         for server, link in rows
     ]
@@ -774,8 +791,12 @@ class McpServerManagementRuntime:
         def run() -> list[V1McpServer]:
             with get_session_local()() as db:
                 user = _load_holder(db, user_id)
+                rows, team_shared = _visible_mcp_listing(db, user_id)
                 projected = _project_rows(
-                    db, user, visible_mcp_server_rows(db, user_id)
+                    db,
+                    user,
+                    rows,
+                    team_shared_mcp_ids=frozenset(team_shared["mcp"]),
                 )
             return sorted(
                 projected,
@@ -785,7 +806,11 @@ class McpServerManagementRuntime:
         return await run_db_io_cancellation_safe(run)
 
     async def get_server(self, *, user_id: int, server_id: int) -> V1McpServer | None:
-        """One connector the holder can see, or ``None``."""
+        """One connector the holder can see, or ``None``.
+
+        A connector the holder links is projected with the team list hook's
+        answer, so a failing hook fails the read, as it does the list.
+        """
 
         def run() -> V1McpServer | None:
             with get_session_local()() as db:
@@ -824,8 +849,10 @@ class McpServerManagementRuntime:
                         int(created.id),
                     )
                     raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500)
+                # Logged before the projection, which can still fail after the
+                # write has committed.
+                _log_write("create", key_prefix, user_id, int(created.id))
                 projected = _project_rows(db, user, [row])[0]
-            _log_write("create", key_prefix, user_id, projected.id)
             return projected
 
         return await run_db_io_cancellation_safe(run)
@@ -887,10 +914,12 @@ class McpServerManagementRuntime:
                     # holder's link is gone only if it was deleted in between,
                     # even when the team still shares the connector.
                     raise V1ApiError(V1ErrorCode.CONNECTOR_NOT_FOUND, 404)
+                # Logged before the projection, which can still fail after the
+                # write has committed.
+                _log_write(
+                    "enable" if enabled else "disable", key_prefix, user_id, server_id
+                )
                 projected = _project_rows(db, user, [row])[0]
-            _log_write(
-                "enable" if enabled else "disable", key_prefix, user_id, server_id
-            )
             return projected
 
         return await run_db_io_cancellation_safe(run)
@@ -968,9 +997,10 @@ class McpServerManagementRuntime:
                         # even when the team still shares the connector.
                         raise V1ApiError(V1ErrorCode.CONNECTOR_NOT_FOUND, 404)
                     shown = resolved
+                    # Logged before the projection, which can still fail after
+                    # the write has committed.
+                    _log_write("update", key_prefix, user_id, server_id)
                 projected = _project_rows(db, user, [shown])[0]
-            if sent:
-                _log_write("update", key_prefix, user_id, server_id)
             return projected
 
         return await run_db_io_cancellation_safe(run)

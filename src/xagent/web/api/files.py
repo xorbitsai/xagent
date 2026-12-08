@@ -2735,6 +2735,9 @@ def _remove_document_cache_entries(
                 int(file_task_id), owner_user_id, prefer_active_scope=False
             )
         except Exception:
+            # Not raised to the caller even for a driver error: the file and
+            # its row are already deleted, and a retry of the request would
+            # only find 404, so this one deletion is reported as done.
             logger.warning(
                 "Task %s scope did not resolve; the document cache entries of "
                 "file %s in that scope are left to their lifetime and the sweep",

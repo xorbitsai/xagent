@@ -127,12 +127,50 @@ def test_user_tool_yields_only_a_strong_id() -> None:
     "payload",
     [
         {"account": {"id": "user-123", "name": "Jane Doe"}},
-        {"accountId": "u-9", "accountName": "Jane Doe", "email": "jane@x.com"},
+        {
+            "userId": 9,
+            "userInformation": {"ownerId": 9, "email": "user@example.com"},
+        },
     ],
 )
 def test_user_level_payloads_resolve_no_identity(payload: dict) -> None:
     assert _organization(payload) is None
     assert _user(payload) is None
+
+
+def test_live_organization_response_shape() -> None:
+    payload = {
+        "teams": [],
+        "seats": ["core"],
+        "accountInformation": {
+            "timeZone": "US/Eastern",
+            "accountType": "STANDARD",
+            "uiDomain": "app-na2.hubspot.com",
+            "accountId": 123456789,
+            "portalName": "Acme",
+        },
+    }
+    assert _organization(payload) == {"portal_name": "Acme", "portal_id": "123456789"}
+
+
+def test_account_name_is_never_the_portal_name() -> None:
+    assert _organization({"accountId": 5, "accountName": "Jane Doe"}) == {
+        "portal_id": "5"
+    }
+
+
+def test_live_user_response_shape_yields_account_id_not_user_id() -> None:
+    payload = {
+        "accountId": 123456789,
+        "userId": 555,
+        "userInformation": {
+            "ownerId": 555,
+            "email": "user@example.com",
+            "firstName": "Jane",
+        },
+        "onboarded": True,
+    }
+    assert _user(payload) == {"portal_id": "123456789"}
 
 
 def test_structured_content_is_read_too() -> None:

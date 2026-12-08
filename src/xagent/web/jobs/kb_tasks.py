@@ -319,19 +319,16 @@ def _staged_document_generation_lock(
     needs. A caller that deletes by the answer needs the answer to keep holding
     while it deletes: the document id is derived from ``file_id``, so an
     admission that shares this row shares this ``file_id`` and would take it,
-    handing this run's deletion to the newer upload's data. The metadata
-    cleanup of a collection this run created needs it for the same reason: it
-    reads whether the collection is empty and then deletes its metadata by
-    name.
+    handing this run's deletion to the newer upload's data -- as does the
+    cleanup of a collection this run created.
     ``hold_kb_ingest_generation`` holds admissions off for the whole block --
     the target's row lock where the database has one, the admission lock of
     this path's file on SQLite -- and answers False when it cannot. That lock
     is the one ``guard_ingest_admission`` takes around a whole admission, so
     the block sits between two admissions rather than inside one.
 
-    A payload that names a generation but no file id cannot take that lock, and
-    answers False instead of failing: the callers' fallback re-reads the
-    ownership of the target, which the generation alone decides.
+    A payload that names a generation but no file id answers False: the
+    callers' fallback re-reads the ownership instead.
     """
     if not _has_generation_gate(payload):
         yield True
@@ -414,18 +411,16 @@ def _withdraw_staged_document_for_deferral(
             # A result usually carries a doc_id already -- register_document
             # runs before the parse that may wait -- and the second half covers
             # a result that stopped before registering; the terminal rollback
-            # uses the same condition.
-            #
-            # What follows stays in one fence with admission: a row, or the
-            # status of a row, under the shared document id, and the metadata of
-            # a collection this upload created, which the cleanup reads as empty
-            # before it deletes -- an admission landing between either answer and
-            # the step it licenses hands the newer upload's document, or its
-            # collection, to them. The fence's own answer is the ownership
-            # answer, and no admission sharing this target can land while it
-            # holds, so the cleanup acts on that answer instead of asking again:
-            # the block keeps the transaction open where the database has row
-            # locks, and asking needs a clean one.
+            # uses this same condition. What follows stays in one fence with
+            # admission: the row, or the status of a row, under the shared
+            # document id, and the metadata of a collection this upload created,
+            # which the cleanup reads as empty before deleting -- an admission
+            # landing between either answer and the step it licenses hands the
+            # newer upload's document, or its collection, to them. The fence's
+            # own answer is the ownership answer, and no admission sharing this
+            # target can land while it holds, so the cleanup acts on it instead
+            # of asking again: the block keeps the transaction open where the
+            # database has row locks, and asking needs it clean.
             with _staged_document_generation_lock(db, payload) as current:
                 if not current:
                     return _StagedDocumentWithdrawal(False, False)
@@ -799,9 +794,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         if refused or int(job.attempts or 0) >= int(job.max_attempts or 1):
             # Last attempt only: a retry re-registers the same doc_id and reuses
             # its parse, chunk and embedding rows. The rollback ends with the
-            # metadata cleanup of a collection this run created, in the same
-            # fence: an admission landing between that cleanup's emptiness read
-            # and its delete would lose the config it published.
+            # new collection's metadata cleanup, in the same fence.
             _rollback_raised_staged_document_ingestion(db, payload, exc)
         else:
             # Nothing is rolled back here, so the cleanup of a collection this
@@ -1218,7 +1211,13 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
     terminal rollback takes.
     """
     if not _is_staged_document_generation_latest(db, payload):
-        _log_superseded_collection_cleanup(payload)
+        logger.info(
+            "Skipping collection metadata cleanup for superseded KB ingest "
+            "generation: %s/user_%s generation=%s",
+            payload.get("collection"),
+            payload.get("user_id"),
+            payload.get("generation_id"),
+        )
         return False
 
     if not _collection_existed_before(payload):
@@ -1234,7 +1233,6 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
         # upload took the target over while this run waited for it. The
         # ownership read alone decides, as in the terminal rollback.
         if not _is_staged_document_generation_latest(db, payload):
-            _log_superseded_collection_cleanup(payload)
             return False
 
     _cleanup_failed_job_collection_metadata(
@@ -1243,16 +1241,6 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
         context=context,
     )
     return True
-
-
-def _log_superseded_collection_cleanup(payload: dict[str, Any]) -> None:
-    logger.info(
-        "Skipping collection metadata cleanup for superseded KB ingest generation: "
-        "%s/user_%s generation=%s",
-        payload.get("collection"),
-        payload.get("user_id"),
-        payload.get("generation_id"),
-    )
 
 
 def _is_superseded_ingestion_result(result: IngestionResult) -> bool:
@@ -1387,12 +1375,9 @@ def _rollback_failed_staged_document_ingestion_if_current(
     created, doc_id = _ingested_document_identity(result)
 
     def roll_back(delete_found_document: bool) -> KBApiOperationResult[Any]:
-        """Roll back and clean the new collection's metadata up, in one fence.
-
-        The cleanup reads whether the collection holds documents and then
-        deletes its metadata by name. Left to the caller it would run after this
-        fence was released, and an admission landing there could publish into
-        the collection and have this run delete the config it saved.
+        """Roll back and clean the new collection up, in one fence: the cleanup
+        reads whether the collection holds documents before deleting its config
+        by name, and a caller would run it only after this fence was released.
         """
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db,
@@ -1480,10 +1465,8 @@ def _rollback_raised_staged_document_ingestion(
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=KBApiOperationResult(result=result)
         )
-        # The rollback and the metadata cleanup of a collection this run created
-        # are one step with admission: the cleanup reads whether the collection
-        # holds documents and then deletes the config by name, and an admission
-        # landing between the two would lose the config it publishes.
+        # In the same fence as the rollback: the cleanup reads whether the
+        # collection holds documents before deleting its config by name.
         _cleanup_failed_job_collection_metadata_after_api_ingest(
             db,
             payload,

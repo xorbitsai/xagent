@@ -135,9 +135,7 @@ class TestTheRowLockPath:
         assert "FOR UPDATE" in str(executed[0].compile(dialect=dialect))
         where_clause = executed[0].whereclause
         assert isinstance(where_clause, BooleanClauseList)
-        # The three equalities are joined with AND: an OR would match every
-        # other target the three columns could name.
-        assert where_clause.operator is operators.and_
+        assert where_clause.operator is operators.and_  # an OR matches others
         assert len(where_clause.clauses) == 3
         where = str(
             executed[0].whereclause.compile(
@@ -288,12 +286,10 @@ class TestTheFileLockPath:
 class TestAReleaseThatRunsIntoAnAdmission:
     """The two writers of one target row, in both commit orders.
 
-    SQLite has no row lock, so nothing but their commit order separates a
-    release from an admission of the same target. Each runs in its own thread
-    and the test fixes that order with ``before_cursor_execute``: the release
-    writes either between the admission's read and its write, or after the
-    admission commits. Whatever the order, the row left behind is the newer
-    generation, undeleted.
+    SQLite has no row lock, so only their commit order separates a release from
+    an admission of the same target. Each runs in its own thread, and a
+    ``before_cursor_execute`` hook fixes that order: the release writes either
+    between the admission's read and its write, or after it commits.
     """
 
     @pytest.mark.parametrize(
@@ -320,47 +316,43 @@ class TestAReleaseThatRunsIntoAnAdmission:
             payload={"collection": "kb"},
         )
         SessionLocal = get_session_local()
-
-        release_done = threading.Event()
-        admission_read = threading.Event()
-        admission_done = threading.Event()
+        admission_read, release_done, admission_done = (
+            threading.Event() for _ in range(3)
+        )
         released: list[bool] = []
         errors: list[BaseException] = []
 
-        def release_the_target() -> None:
+        def in_a_session(operation, done: threading.Event) -> None:
             try:
                 with SessionLocal() as session:
-                    released.append(
-                        targets.release_kb_ingest_target_generation(
-                            session, generation_id=GENERATION, **target
-                        )
-                    )
+                    operation(session)
             except BaseException as exc:  # noqa: BLE001 - reported to the test
                 errors.append(exc)
             finally:
-                release_done.set()
+                done.set()
 
-        def admit_the_newer_target() -> None:
-            try:
-                with SessionLocal() as session:
-                    targets.admit_kb_ingest_target(
-                        session,
-                        generation_id=NEWER_GENERATION,
-                        job_id=str(newer_job.id),
-                        file_id=FILE_ID,
-                        file_sha256="1" * 64,
-                        **target,
-                    )
-            except BaseException as exc:  # noqa: BLE001 - reported to the test
-                errors.append(exc)
-            finally:
-                admission_done.set()
+        def release(session: Session) -> None:
+            released.append(
+                targets.release_kb_ingest_target_generation(
+                    session, generation_id=GENERATION, **target
+                )
+            )
+
+        def admit(session: Session) -> None:
+            targets.admit_kb_ingest_target(
+                session,
+                generation_id=NEWER_GENERATION,
+                job_id=str(newer_job.id),
+                file_id=FILE_ID,
+                file_sha256="1" * 64,
+                **target,
+            )
 
         release_thread = threading.Thread(
-            target=release_the_target, name="release", daemon=True
+            target=in_a_session, args=(release, release_done), daemon=True
         )
         admission_thread = threading.Thread(
-            target=admit_the_newer_target, name="admission", daemon=True
+            target=in_a_session, args=(admit, admission_done), daemon=True
         )
 
         def before_cursor_execute(
@@ -373,34 +365,18 @@ class TestAReleaseThatRunsIntoAnAdmission:
         ) -> None:
             if not statement.startswith("UPDATE kb_ingest_targets"):
                 return
-            if threading.current_thread() is release_thread and release_first:
-                # The admission has read the row, and not written it yet.
-                assert admission_read.wait(30)
-            elif threading.current_thread() is release_thread:
-                # The admission's generation is committed before this write.
-                assert admission_done.wait(30)
-            elif threading.current_thread() is admission_thread and release_first:
-                # The release commits between this admission's read and write.
-                assert release_done.wait(30)
-
-        def after_cursor_execute(
-            _conn: Any,
-            _cursor: Any,
-            statement: str,
-            _parameters: Any,
-            _context: Any,
-            _executemany: Any,
-        ) -> None:
-            if (
-                statement.startswith("SELECT")
-                and "kb_ingest_targets" in statement
-                and threading.current_thread() is admission_thread
-            ):
+            if threading.current_thread() is admission_thread:
+                # Its ownership read has finished; the release may write now.
                 admission_read.set()
+                if release_first:
+                    assert release_done.wait(30)
+            elif release_first:
+                assert admission_read.wait(30)
+            else:
+                assert admission_done.wait(30)
 
         engine = db.get_bind()
         event.listen(engine, "before_cursor_execute", before_cursor_execute)
-        event.listen(engine, "after_cursor_execute", after_cursor_execute)
         try:
             release_thread.start()
             admission_thread.start()
@@ -408,13 +384,13 @@ class TestAReleaseThatRunsIntoAnAdmission:
             admission_thread.join(timeout=30)
         finally:
             event.remove(engine, "before_cursor_execute", before_cursor_execute)
-            event.remove(engine, "after_cursor_execute", after_cursor_execute)
 
         assert not release_thread.is_alive()
         assert not admission_thread.is_alive()
         assert not errors, errors
-        # The release only writes where its own generation still holds the row.
-        assert released == [release_first]
+        # The release only writes where its own generation still holds the row,
+        # so it reports a deletion only in the order where it ran first.
+        assert released == ([True] if release_first else [False])
 
         db.expire_all()
         row = db.query(KBIngestTarget).filter_by(**target).one()

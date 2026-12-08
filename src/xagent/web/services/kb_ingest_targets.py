@@ -63,11 +63,10 @@ def admit_kb_ingest_target(
 ) -> KBIngestTarget:
     """Accept a new background-ingest generation for one canonical KB target.
 
-    The UPDATE names ``deleted_at`` explicitly, even when the row already reads
-    NULL: SQLite ignores ``SELECT ... FOR UPDATE``, so a release can commit
-    between this admission's read and its write, and an UPDATE without the
-    column would keep the deletion the release just wrote -- a newer generation
-    the ownership read then reports as gone.
+    The UPDATE names ``deleted_at`` even when the row already reads NULL: SQLite
+    ignores ``SELECT ... FOR UPDATE``, so a release can commit between this
+    admission's read and its write, and an UPDATE without the column would keep
+    the deletion it just wrote.
     """
 
     try:
@@ -277,13 +276,11 @@ def release_kb_ingest_target_generation(
 
     One conditional write, not a read and then a write by primary key: SQLite
     ignores ``SELECT ... FOR UPDATE``, so a release that reads that it owns the
-    target and then writes can commit after an admission has set a newer
-    generation, and delete that generation. ``deleted_at`` is written only where
-    the row still holds ``generation_id``, and an admission writes
-    ``deleted_at`` itself, so either order ends with the newer generation and no
-    deletion. A database with row locks serializes the two writes instead, and
-    the waiting UPDATE re-evaluates its WHERE against the committed row, so the
-    answer is the same there.
+    target and then writes can delete a generation an admission set in between.
+    ``deleted_at`` is only written where the row still holds ``generation_id``,
+    and an admission writes ``deleted_at`` itself, so either order ends with the
+    newer generation and no deletion. Row locks serialize the writes instead,
+    and the waiting UPDATE re-evaluates its WHERE against the committed row.
     """
     if not generation_id:
         return False

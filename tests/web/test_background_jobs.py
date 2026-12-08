@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +29,9 @@ from xagent.core.tools.core.RAG_tools.core.schemas import (
     WebCrawlConfig,
     WebIngestionResult,
     deepdoc_remote_unavailable_message,
+)
+from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
+    KBApiCompatibilityFacade,
 )
 from xagent.core.tools.core.RAG_tools.pipelines import document_ingestion
 from xagent.core.tools.core.RAG_tools.utils.string_utils import (
@@ -2829,6 +2833,20 @@ def _refuse_the_admission_lock(monkeypatch) -> None:
     )
 
 
+def _record_fenced_metadata_deletes(monkeypatch, file_id: str) -> list[bool]:
+    """Record, for each metadata delete, whether the admission lock is held."""
+
+    fenced: list[bool] = []
+    real_delete = KBApiCompatibilityFacade.delete_collection_metadata
+
+    async def record(self, *args, **kwargs):
+        fenced.append(_the_admission_lock_is_held(file_id))
+        return await real_delete(self, *args, **kwargs)
+
+    monkeypatch.setattr(KBApiCompatibilityFacade, "delete_collection_metadata", record)
+    return fenced
+
+
 def _the_admission_lock_is_held(file_id: str) -> bool:
     """Ask, without waiting, whether this path's admission lock is taken."""
 
@@ -4562,8 +4580,7 @@ def test_kb_document_job_holds_an_admission_off_the_rollback_it_decides_on(
             )
             return registered["doc_id"]
 
-        # Read off the job here: the admission runs in its own thread, which
-        # must not touch an ORM instance this session owns.
+        # The admission runs in its own thread: read off the job here.
         newer_payload = dict(newer_job.payload or {})
         newer_admission = {
             "user_id": int(newer_payload["user_id"]),
@@ -4722,8 +4739,7 @@ def test_kb_document_job_holds_an_admission_off_the_collection_it_deletes(
             document_existed_before=False,
             staged_dir="stage-newer",
         )
-        # Read off the job here: the admission runs in its own thread, which
-        # must not touch an ORM instance this session owns.
+        # The admission runs in its own thread: read off the job here.
         newer_payload = dict(newer_job.payload or {})
         newer_admission = {
             "user_id": int(newer_payload["user_id"]),
@@ -4808,170 +4824,118 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
 ):
     """The collection metadata a failed run deletes goes inside the fence too.
 
-    Collection compensation reads whether this run's new collection is empty
-    and then deletes its metadata by name. Left outside the fence, an upload
-    admitted between the two publishes into the collection and this run deletes
-    the config it saved, while the document and the collection name stay: the
-    loss is silent. This fixes the order. A newer upload of the same path is
-    already waiting on the fence when the cleanup runs (probed for real, not
-    timed), it lands only after the cleanup, and its own publish then keeps its
-    documents and its config.
-
-    Both terminal entries that clean the collection up are covered: a failed
-    ingest, and a successful one whose published file record cannot be stored.
+    The cleanup reads whether the new collection is empty before deleting its
+    metadata by name, so an upload admitted between the two would lose its
+    config; a newer upload of the same path waits on the fence here instead.
     """
-    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
-        KBApiCompatibilityFacade,
-    )
     from xagent.web.api import kb as kb_api
+    from xagent.web.jobs import kb_tasks as kb_tasks_module
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
-    collection = "fenced_metadata_kb"
-    file_id = "c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1"
+    collection, file_id = "fenced_metadata_kb", "c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1"
     if failure == "error-result":
-        real_register = document_ingestion.register_document
-
-        def register_once_then_restore(**_kwargs):
-            monkeypatch.setattr(document_ingestion, "register_document", real_register)
-            raise RuntimeError("vector store is unreachable")
-
-        monkeypatch.setattr(
-            document_ingestion, "register_document", register_once_then_restore
-        )
+        owner, attribute = document_ingestion, "register_document"
+        message = "vector store is unreachable"
     else:
-        real_upsert = kb_api._upsert_uploaded_file_record
+        owner, attribute = kb_api, "_upsert_uploaded_file_record"
+        message = "uploaded file store is unreachable"
+    real = getattr(owner, attribute)
 
-        def upsert_once_then_restore(_db, **_kwargs):
-            monkeypatch.setattr(kb_api, "_upsert_uploaded_file_record", real_upsert)
-            raise RuntimeError("uploaded file store is unreachable")
+    def fail_once(*_args, **_kwargs):
+        monkeypatch.setattr(owner, attribute, real)
+        raise RuntimeError(message)
 
-        monkeypatch.setattr(
-            kb_api, "_upsert_uploaded_file_record", upsert_once_then_restore
-        )
+    monkeypatch.setattr(owner, attribute, fail_once)
 
     SessionLocal = _init_test_db(tmp_path / "kb-fenced-metadata.db")
     db = SessionLocal()
     try:
-        user, job, _, _ = _staged_document_job(
-            db,
-            tmp_path,
-            username="kb-fenced-metadata",
+        common = dict(
             collection=collection,
             file_id=file_id,
             filename="doc.txt",
             mime_type="text/plain",
-            contents=b"first upload",
             collection_existed_before=False,
             document_existed_before=False,
+        )
+        user, job, _, _ = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-fenced-metadata",
+            contents=b"first upload",
             generation_id="c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2",
             admit=True,
+            **common,
         )
         _, newer_job, _, _ = _staged_document_job(
             db,
             tmp_path,
             user=user,
-            collection=collection,
-            file_id=file_id,
-            filename="doc.txt",
-            mime_type="text/plain",
             contents=b"second upload",
-            collection_existed_before=False,
-            document_existed_before=False,
             generation_id="c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3",
             staged_dir="stage-newer",
+            **common,
         )
-        # Read off the job here: the admission runs in its own thread, which
-        # must not touch an ORM instance this session owns.
+        # The admission runs in its own thread: read off the job here.
         newer_payload = dict(newer_job.payload or {})
         newer_job_id = str(newer_job.id)
         newer_admission = {
-            "user_id": int(newer_payload["user_id"]),
-            "collection": str(newer_payload["collection"]),
-            "target_path": str(newer_payload["target_path"]),
-            "file_id": str(newer_payload["file_id"]),
-            "generation_id": str(newer_payload["generation_id"]),
-            "job_id": newer_job_id,
-        }
-        admission_started = threading.Event()
-        admission_errors: list[BaseException] = []
-        order: list[str] = []
+            key: str(newer_payload[key])
+            for key in ("collection", "target_path", "file_id", "generation_id")
+        } | {"user_id": int(newer_payload["user_id"]), "job_id": newer_job_id}
+        pool = ThreadPoolExecutor(max_workers=1)
+        admission: Future[None] | None = None
 
         def admit_the_newer_upload() -> None:
-            try:
-                admission_started.set()
-                with SessionLocal() as other:
-                    admit_kb_ingest_target(
-                        other, file_sha256="1" * 64, **newer_admission
-                    )
-            except BaseException as exc:  # noqa: BLE001 - reported to the test
-                admission_errors.append(exc)
-            else:
-                order.append("admitted")
+            with SessionLocal() as other:
+                admit_kb_ingest_target(other, file_sha256="1" * 64, **newer_admission)
 
-        admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
         in_metadata_cleanup: list[bool] = []
         probes: list[bool] = []
-        real_metadata_cleanup = kb_api._cleanup_collection_metadata_after_failed_ingest
+        cleanup_name = "_cleanup_failed_job_collection_metadata_after_api_ingest"
+        real_cleanup = getattr(kb_tasks_module, cleanup_name)
 
-        async def cleanup_with_the_flag(**kwargs):
+        def cleanup_with_the_flag(session, cleanup_payload, **kwargs):
             in_metadata_cleanup.append(True)
-            try:
-                return await real_metadata_cleanup(**kwargs)
-            finally:
-                in_metadata_cleanup.pop()
+            return real_cleanup(session, cleanup_payload, **kwargs)
 
-        monkeypatch.setattr(
-            kb_api,
-            "_cleanup_collection_metadata_after_failed_ingest",
-            cleanup_with_the_flag,
-        )
-        real_delete_collection_metadata = (
-            KBApiCompatibilityFacade.delete_collection_metadata
-        )
-        observed: list[bool] = []
+        monkeypatch.setattr(kb_tasks_module, cleanup_name, cleanup_with_the_flag)
+        real_delete = KBApiCompatibilityFacade.delete_collection_metadata
 
-        async def observe_the_delete(self, *args, **kwargs):
-            first = bool(in_metadata_cleanup) and not observed
-            if first:
-                observed.append(True)
-                # The fence really is held here, and the upload waits on it.
+        async def observe_the_cleanup_delete(self, *args, **kwargs):
+            nonlocal admission
+            if in_metadata_cleanup and admission is None:
+                # The fence really is held here, and an upload waits on it.
                 probes.append(_the_admission_lock_is_held(file_id))
-                admission.start()
-                # Waited for, so a thread that has not been scheduled yet is not
-                # read as an admission the fence held off.
-                assert admission_started.wait(30)
-            result = await real_delete_collection_metadata(self, *args, **kwargs)
-            if first:
-                order.append("cleaned")
-            return result
+                admission = pool.submit(admit_the_newer_upload)
+            return await real_delete(self, *args, **kwargs)
 
         monkeypatch.setattr(
-            KBApiCompatibilityFacade, "delete_collection_metadata", observe_the_delete
+            KBApiCompatibilityFacade,
+            "delete_collection_metadata",
+            observe_the_cleanup_delete,
         )
 
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
         assert "Failed to fully roll back" not in str(raised.value)
-        # The cleanup ran under the fence, so the waiting upload landed only
-        # after it and the metadata it published is still there.
         assert probes == [True]
-        admission.join(timeout=30)
-        assert not admission.is_alive()
-        assert admission_errors == []
-        assert order == ["cleaned", "admitted"]
-
+        # It waited for the fence, then admitted; an error lands here.
+        assert admission is not None and admission.result(timeout=30) is None
         with SessionLocal() as newer_db:
-            newer = newer_db.get(BackgroundJob, newer_job_id)
-            result = handle_kb_ingest_document(newer_db, newer)
+            result = handle_kb_ingest_document(
+                newer_db, newer_db.get(BackgroundJob, newer_job_id)
+            )
 
         assert result["status"] == "success"
         assert _listed_document_ids(collection, int(user.id)) == [result["doc_id"]]
         listing = asyncio.run(list_collections(user_id=int(user.id), is_admin=False))
-        configs = {entry.name: entry.ingestion_config for entry in listing.collections}
-        assert configs[collection] is not None
+        published = [entry for entry in listing.collections if entry.name == collection]
+        assert [bool(entry.ingestion_config) for entry in published] == [True]
     finally:
+        pool.shutdown()
         db.close()
 
 
@@ -4981,30 +4945,19 @@ def test_kb_document_job_cleans_a_new_collection_up_inside_the_fence_on_a_raise(
 ):
     """The exception exit cleans a new collection up under the fence too.
 
-    A raised ingest on its last attempt rolls back and cleans the metadata in
-    one fence. An earlier attempt rolls nothing back, so the cleanup takes the
-    fence itself: it reads whether the collection holds documents and then
-    deletes the metadata by name, and an admission landing between the two would
-    lose the config it publishes.
+    The last attempt rolls back and cleans the metadata in one fence; an earlier
+    attempt rolls nothing back, so the cleanup takes the fence itself.
     """
-    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
-        KBApiCompatibilityFacade,
-    )
     from xagent.core.tools.core.RAG_tools.management.collection_manager import (
         update_collection_stats_sync,
     )
-    from xagent.web.api import kb as kb_api
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
-
-    def refuse_the_ingest(**_kwargs):
-        raise RuntimeError("vector store is unreachable")
-
     monkeypatch.setattr(
-        "xagent.web.jobs.kb_tasks.run_document_ingestion", refuse_the_ingest
+        "xagent.web.jobs.kb_tasks.run_document_ingestion",
+        MagicMock(side_effect=RuntimeError("vector store is unreachable")),
     )
-
     collection = "raised_fenced_metadata_kb"
     file_id = "d1d1d1d1-d1d1-41d1-81d1-d1d1d1d1d1d1"
     SessionLocal = _init_test_db(tmp_path / "kb-raised-fenced-metadata.db")
@@ -5016,9 +4969,6 @@ def test_kb_document_job_cleans_a_new_collection_up_inside_the_fence_on_a_raise(
             username="kb-raised-fenced-metadata",
             collection=collection,
             file_id=file_id,
-            filename="doc.txt",
-            mime_type="text/plain",
-            contents=b"raised upload",
             collection_existed_before=False,
             document_existed_before=False,
             generation_id="d2d2d2d2-d2d2-42d2-82d2-d2d2d2d2d2d2",
@@ -5027,42 +4977,14 @@ def test_kb_document_job_cleans_a_new_collection_up_inside_the_fence_on_a_raise(
         job.attempts = 1 if last_attempt else 0
         job.max_attempts = 1 if last_attempt else 2
         db.commit()
-        # The collection the run failed in exists and is empty.
         update_collection_stats_sync(collection_name=collection)
-
-        probes: list[bool] = []
-        in_metadata_cleanup: list[bool] = []
-        real_metadata_cleanup = kb_api._cleanup_collection_metadata_after_failed_ingest
-
-        async def cleanup_with_the_flag(**kwargs):
-            in_metadata_cleanup.append(True)
-            try:
-                return await real_metadata_cleanup(**kwargs)
-            finally:
-                in_metadata_cleanup.pop()
-
-        monkeypatch.setattr(
-            kb_api,
-            "_cleanup_collection_metadata_after_failed_ingest",
-            cleanup_with_the_flag,
-        )
-        real_delete_collection_metadata = (
-            KBApiCompatibilityFacade.delete_collection_metadata
-        )
-
-        async def observe_the_delete(self, *args, **kwargs):
-            if in_metadata_cleanup:
-                probes.append(_the_admission_lock_is_held(file_id))
-            return await real_delete_collection_metadata(self, *args, **kwargs)
-
-        monkeypatch.setattr(
-            KBApiCompatibilityFacade, "delete_collection_metadata", observe_the_delete
-        )
-
+        probes = _record_fenced_metadata_deletes(monkeypatch, file_id)
         with pytest.raises(RuntimeError, match="vector store is unreachable"):
             handle_kb_ingest_document(db, job)
 
-        assert probes == [True]
+        # Every metadata delete the rollback makes, the compensation's and the
+        # cleanup's, runs under the fence.
+        assert probes and all(probes)
         assert staged_file.exists() is (not last_attempt)
         assert _collection_metadata(collection) is None
     finally:
@@ -5146,28 +5068,40 @@ def test_kb_document_job_does_not_wait_when_it_lost_the_target_without_storing(
         db.close()
 
 
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["document-registered", "no-document"]
+)
 def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, registered: bool
 ):
     """The withdrawal before a wait holds the same lock a whole admission takes.
 
     A newer upload of the path admits under the lock of its file, so the
     withdrawal's ownership answer and the deletion it licenses stay one step
-    with admission: while the deletion runs, that lock cannot be taken. The
-    metadata cleanup of the collection this run created runs under the same
-    lock, so it is probed there too.
+    with admission, and the metadata cleanup of the collection this run created
+    runs under that lock too. The document is usually registered before the
+    parse that waits; a run that stopped before registering has only that
+    collection to clean up, under the same fence.
     """
-    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
-        KBApiCompatibilityFacade,
+    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
+        update_collection_stats_sync,
     )
     from xagent.web.api import kb as kb_api
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
-    _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
     collection = "withdrawal_fenced_kb"
     file_id = "61616161-6161-4161-8161-616161616161"
     generation_id = "62626262-6262-4262-8262-626262626262"
+    if registered:
+        _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON)])
+    else:
+        monkeypatch.setattr(
+            "xagent.web.jobs.kb_tasks.run_document_ingestion",
+            lambda **_: _recognition_outage_result().model_copy(
+                update={"doc_id": None}
+            ),
+        )
 
     lock_was_held: list[bool] = []
     real_delete_document = kb_api.delete_document
@@ -5177,24 +5111,9 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
         return real_delete_document(*args, **kwargs)
 
     monkeypatch.setattr(
-        kb_api,
-        "delete_document",
-        look_at_the_admission_lock_while_the_deletion_runs,
+        kb_api, "delete_document", look_at_the_admission_lock_while_the_deletion_runs
     )
-    fenced_cleanups: list[bool] = []
-    real_delete_collection_metadata = (
-        KBApiCompatibilityFacade.delete_collection_metadata
-    )
-
-    async def look_at_the_admission_lock_while_the_cleanup_runs(self, *args, **kwargs):
-        fenced_cleanups.append(_the_admission_lock_is_held(file_id))
-        return await real_delete_collection_metadata(self, *args, **kwargs)
-
-    monkeypatch.setattr(
-        KBApiCompatibilityFacade,
-        "delete_collection_metadata",
-        look_at_the_admission_lock_while_the_cleanup_runs,
-    )
+    fenced_cleanups = _record_fenced_metadata_deletes(monkeypatch, file_id)
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-withdrawal-fenced.db")
     db = SessionLocal()
@@ -5213,16 +5132,20 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
             generation_id=generation_id,
             admit=True,
         )
-
+        if not registered:
+            # The collection the run failed in exists and is empty.
+            update_collection_stats_sync(collection_name=collection)
         with pytest.raises(BackgroundJobDeferred):
             handle_kb_ingest_document(db, job)
 
-        assert lock_was_held == [True]
+        assert lock_was_held == ([True] if registered else [])
         assert fenced_cleanups == [True]
-        # The upload the job is waiting on kept its staged file, and the row
-        # this run had registered is gone while the wait runs.
+        # The upload the job is waiting on kept its staged file, the row this
+        # run had registered is gone, and the collection it created was cleaned
+        # up while the wait runs.
         assert staged_file.read_bytes() == b"withdrawn content"
         assert _listed_document_ids(collection, int(user.id)) == []
+        assert _collection_metadata(collection) is None
         assert is_latest_kb_ingest_generation(
             db,
             user_id=int(user.id),
@@ -5230,97 +5153,6 @@ def test_kb_document_job_holds_the_admission_lock_while_it_withdraws(
             target_path=str(target_file),
             generation_id=generation_id,
         )
-    finally:
-        db.close()
-
-
-def test_kb_document_job_holds_the_fence_while_it_cleans_a_new_collection_up(
-    tmp_path, monkeypatch
-):
-    """A waitable result with no document still fences the collection cleanup.
-
-    Registration runs before the parse that may wait, so such a result normally
-    has a doc_id by then; one that stopped before registering has none, and the
-    collection this run created is all the withdrawal has to clean up. That
-    cleanup reads whether the collection is empty and then deletes the metadata
-    by name, so it runs under the same fence as the deletion -- the condition
-    the terminal rollback uses for the same reason.
-    """
-    from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
-        KBApiCompatibilityFacade,
-    )
-    from xagent.core.tools.core.RAG_tools.management.collection_manager import (
-        update_collection_stats_sync,
-    )
-
-    _prepare_real_ingest(tmp_path, monkeypatch)
-    _clear_recognition_retry_overrides(monkeypatch)
-    collection = "no_document_cleanup_kb"
-    file_id = "63636363-6363-4363-8363-636363636363"
-    generation_id = "64646464-6464-4464-8464-646464646464"
-    monkeypatch.setattr(
-        "xagent.web.jobs.kb_tasks.run_document_ingestion",
-        lambda **_: IngestionResult(
-            status="partial",
-            doc_id=None,
-            failed_step="parse_document",
-            message=deepdoc_remote_unavailable_message(RECOGNITION_REASON),
-            error_code="deepdoc_remote_unavailable",
-            retryable=True,
-        ),
-    )
-
-    SessionLocal = _init_test_db(tmp_path / "kb-no-document-cleanup.db")
-    db = SessionLocal()
-    try:
-        user, job, staged_file, _ = _staged_document_job(
-            db,
-            tmp_path,
-            username="kb-no-document-cleanup",
-            collection=collection,
-            file_id=file_id,
-            filename="doc.txt",
-            mime_type="text/plain",
-            contents=b"unregistered content",
-            collection_existed_before=False,
-            document_existed_before=False,
-            generation_id=generation_id,
-            admit=True,
-        )
-        # The collection the run failed in exists and is empty.
-        update_collection_stats_sync(collection_name=collection)
-
-        fenced_cleanups: list[bool] = []
-        real_delete_collection_metadata = (
-            KBApiCompatibilityFacade.delete_collection_metadata
-        )
-
-        async def look_at_the_admission_lock_while_the_cleanup_runs(
-            self, *args, **kwargs
-        ):
-            fenced_cleanups.append(_the_admission_lock_is_held(file_id))
-            return await real_delete_collection_metadata(self, *args, **kwargs)
-
-        monkeypatch.setattr(
-            KBApiCompatibilityFacade,
-            "delete_collection_metadata",
-            look_at_the_admission_lock_while_the_cleanup_runs,
-        )
-
-        with pytest.raises(BackgroundJobDeferred):
-            handle_kb_ingest_document(db, job)
-
-        assert fenced_cleanups == [True]
-        assert _collection_metadata(collection) is None
-        # The wait still belongs to this run, and the upload keeps its file.
-        assert is_latest_kb_ingest_generation(
-            db,
-            user_id=int(user.id),
-            collection=collection,
-            target_path=str(job.payload["target_path"]),
-            generation_id=generation_id,
-        )
-        assert staged_file.read_bytes() == b"unregistered content"
     finally:
         db.close()
 
@@ -5502,11 +5334,9 @@ def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
 ):
     """A generation-stamped payload without a file id still reports its error.
 
-    The admission lock that fences ownership is the path's file, so a payload
-    that names no file cannot take it. That answers "no fence" -- the rollback
-    falls back to the ownership read, which the generation alone decides -- and
-    the user sees the pipeline's error instead of a ``KeyError`` that would
-    replace it and leave the staged file behind.
+    The admission lock is the path's file, so such a payload cannot take it: the
+    rollback falls back to the ownership read, and the user sees the pipeline's
+    error, not a ``KeyError`` that would leave the staged file behind.
     """
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
@@ -5515,7 +5345,6 @@ def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
         raise RuntimeError("vector store is unreachable")
 
     monkeypatch.setattr(document_ingestion, "register_document", refuse_to_register)
-
     collection = "no_file_id_kb"
     SessionLocal = _init_test_db(tmp_path / "kb-no-file-id.db")
     db = SessionLocal()
@@ -5534,7 +5363,6 @@ def test_kb_document_job_keeps_the_ingest_error_when_the_payload_has_no_file_id(
         payload.pop("file_id")
         setattr(job, "payload", payload)
         db.commit()
-
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 

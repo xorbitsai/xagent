@@ -3140,7 +3140,6 @@ async def _ensure_collection_access(
     collection_name: str,
     user: User,
     *,
-    hide_missing: Optional[bool] = None,
     allow_create: bool = False,
     taken_name_is_conflict: Optional[bool] = None,
 ) -> None:
@@ -3148,6 +3147,9 @@ async def _ensure_collection_access(
 
     Rules:
     - Admin users always pass.
+    - A collection the caller cannot see is hidden behind 403 rather than a
+      global listing: callers that are not naming a new collection must not
+      learn whether the name exists elsewhere.
     - If collection exists but is not visible to current user: raise 403, or 409
       when the caller is naming a new collection (the name is merely taken -- it is
       not an access violation). ``taken_name_is_conflict`` decides; it defaults to
@@ -3156,18 +3158,10 @@ async def _ensure_collection_access(
       for one -- there a foreign name really is an access attempt, and "pick a
       different name" is nonsense on a form with no name field.
     - If collection does not exist globally: when ``allow_create`` is True, allow
-      (first ingest / config for a new collection name); otherwise raise 403. The
-      default ``hide_missing`` fails closed (``None`` means ``not allow_create``);
-      pass ``hide_missing=False`` only for a caller that must surface 404
-      "Collection not found" instead.
+      (first ingest / config for a new collection name); otherwise raise 403.
     - If ``list_collections`` returns ``status != "success"``, raise 503 (do not
       infer access from an empty list after a storage read failure).
-    - An explicit ``hide_missing=True`` wins over ``allow_create``: it
-      short-circuits to 403 before the global lookup, so a caller passing both
-      never reaches the 409 branch. No caller passes both today.
     """
-    if hide_missing is None:
-        hide_missing = not allow_create
     if bool(user.is_admin):
         return
 
@@ -3180,9 +3174,9 @@ async def _ensure_collection_access(
     if any(c.name == collection_name for c in visible.collections):
         return
 
-    # hide_missing=True masks existence details as 403, so a global listing adds
-    # no behavioral value on this path and only costs an extra storage call.
-    if hide_missing:
+    # Masking as 403 hides existence details, so a global listing adds no
+    # behavioral value on this path and only costs an extra storage call.
+    if not allow_create:
         raise HTTPException(
             status_code=403,
             detail=f"Access denied for collection: {collection_name}",
@@ -3194,11 +3188,7 @@ async def _ensure_collection_access(
         stage="list_all_collections_for_access_check",
     )
     if not any(c.name == collection_name for c in all_collections.collections):
-        if allow_create:
-            return
-        raise HTTPException(
-            status_code=404, detail=f"Collection not found: {collection_name}"
-        )
+        return
 
     name_is_being_picked = (
         allow_create if taken_name_is_conflict is None else taken_name_is_conflict
@@ -3240,7 +3230,7 @@ async def _ensure_collection_access_for_document_delete(
         return
 
     try:
-        await _ensure_collection_access(collection_name, user, hide_missing=True)
+        await _ensure_collection_access(collection_name, user)
     except HTTPException as exc:
         if exc.status_code != 403:
             raise
@@ -3368,7 +3358,7 @@ async def set_collection_rerank_model(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="edit")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
+    await _ensure_collection_access(safe_collection, _user)
 
     normalized = (rerank_model_id or "").strip() or None
 
@@ -5171,7 +5161,7 @@ async def search(
             detail="embedding_model_id is required",
         )
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
+    await _ensure_collection_access(safe_collection, _user)
 
     # Build configuration from individual parameters
     config = SearchConfig(
@@ -6028,13 +6018,27 @@ def _resolve_delete_mode_from_counts(
     return "full"
 
 
+_TASK_UPLOAD_DIR_RE = re.compile(r"^(?:web_)?task_\d+$")
+
+
+def _collection_not_listed_error(collection_name: str) -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail=f"Collection '{collection_name}' is not in your knowledge base list.",
+    )
+
+
 def _get_collection_delete_mode(
     collection_name: str,
     user_id: int,
     is_admin: bool,
-    db: Optional[Session] = None,
+    db: Session,
 ) -> _DeleteMode:
-    """Return full|config_only for collection delete."""
+    """Return full|config_only for collection delete, or raise 404 for an absent name.
+
+    The routes notify the deleted hook before the delete, so a name the caller
+    never had must stop here rather than in the config-only pass further down.
+    """
     if not collection_name or not collection_name.strip():
         raise HTTPException(status_code=422, detail="Collection name cannot be empty")
     if is_admin:
@@ -6050,34 +6054,50 @@ def _get_collection_delete_mode(
     ):
         # Indistinguishable from a name the caller never had, so both must return
         # the same 404; otherwise this reveals a name in use by someone else.
-        raise HTTPException(
-            status_code=404,
-            detail=f"Collection '{collection_name}' is not in your knowledge base list.",
-        )
-    return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
+        raise _collection_not_listed_error(collection_name)
+    mode = _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
+    if mode == "config_only" and not _caller_has_collection_config(
+        collection_name, user_id
+    ):
+        # A foreign name also looks config-only (their documents, none of our
+        # rows); stop before the deleted hook hears about a KB we never had.
+        raise _collection_not_listed_error(collection_name)
+    return mode
+
+
+def _caller_has_collection_config(collection_name: str, user_id: int) -> bool:
+    return user_id in _get_api_compatibility_facade().list_collection_config_owner_ids(
+        collection_name
+    )
 
 
 def _caller_owns_collection_storage(
     collection_name: str,
     user_id: int,
-    db: Optional[Session] = None,
+    db: Session,
 ) -> bool:
     """Own config row, storage dir, or row under it: evidence the name is ours."""
-    if user_id in _get_api_compatibility_facade().list_collection_config_owner_ids(
-        collection_name
+    if _caller_has_collection_config(collection_name, user_id):
+        return True
+    if (
+        not _is_task_upload_dir_name(collection_name)
+        and get_upload_path(
+            "",
+            user_id=user_id,
+            collection=collection_name,
+            create_if_not_exists=False,
+        ).is_dir()
     ):
         return True
-    if get_upload_path(
-        "",
-        user_id=user_id,
-        collection=collection_name,
-        create_if_not_exists=False,
-    ).exists():
-        return True
     # Rows can outlive their physical dir once bytes move to the durable store.
-    return db is not None and collection_uploaded_file_exists_for_owner(
+    return collection_uploaded_file_exists_for_owner(
         db, user_id=user_id, collection_name=collection_name
     )
+
+
+def _is_task_upload_dir_name(collection_name: str) -> bool:
+    """Task uploads share the user root; a same-named dir is not a collection."""
+    return bool(_TASK_UPLOAD_DIR_RE.match(collection_name))
 
 
 def _get_document_record_owner_id(
@@ -6671,7 +6691,7 @@ async def check_documents_exist_api(
         # the listing now answers 403 instead of being allowed. The caller is
         # fail-open -- it warns and uploads anyway -- so a missed duplicate
         # warning is the whole cost.
-        await _ensure_collection_access(safe_collection, _user, hide_missing=True)
+        await _ensure_collection_access(safe_collection, _user)
 
         # Fetch document records through the API compatibility boundary.
         records = list_document_records(
@@ -7442,7 +7462,7 @@ async def rename_collection_api(
     )
 
     # Access control check
-    await _ensure_collection_access(safe_old_collection, _user, hide_missing=True)
+    await _ensure_collection_access(safe_old_collection, _user)
     await ensure_collection_writable_async(safe_old_collection)
 
     # Validate that target collection doesn't exist or user has access
@@ -7728,7 +7748,7 @@ async def get_parse_result_api(
 
     _user, _ = _effective_knowledge_base_user(db, _user, safe_collection, action="read")
 
-    await _ensure_collection_access(safe_collection, _user, hide_missing=True)
+    await _ensure_collection_access(safe_collection, _user)
 
     try:
         elements, actual_parse_hash = reconstruct_parse_result_from_db(

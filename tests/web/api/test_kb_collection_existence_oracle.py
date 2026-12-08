@@ -117,8 +117,8 @@ async def test_admin_access_check_unchanged(monkeypatch):
 
     monkeypatch.setattr(kb_api, "_list_collections_with_retry", _no_listing)
     admin = _user(True)
-    await kb_api._ensure_collection_access(FOREIGN, admin, hide_missing=True)
-    await kb_api._ensure_collection_access(MISSING, admin, hide_missing=True)
+    await kb_api._ensure_collection_access(FOREIGN, admin)
+    await kb_api._ensure_collection_access(MISSING, admin)
 
 
 def _patch_delete_seams(
@@ -135,6 +135,9 @@ def _patch_delete_seams(
         )
     )
     monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
+    monkeypatch.setattr(
+        kb_api, "collection_uploaded_file_exists_for_owner", lambda *a, **k: False
+    )
     monkeypatch.setattr(
         kb_api,
         "delete_collection_metadata_sync",
@@ -184,7 +187,10 @@ def test_delete_mode_keeps_own_empty_collection_deletable(monkeypatch, tmp_path)
     """Positive control: a name with no documents still deletes when it has our config."""
     _patch_delete_seams(monkeypatch, tmp_path, {"mine": (0, 0)}, {"mine": {1}})
 
-    assert kb_api._get_collection_delete_mode("mine", 1, is_admin=False) == "full"
+    assert (
+        kb_api._get_collection_delete_mode("mine", 1, is_admin=False, db=MagicMock())
+        == "full"
+    )
 
 
 def test_delete_foreign_config_owner_is_not_our_evidence(monkeypatch, tmp_path):
@@ -239,3 +245,60 @@ def test_delete_own_storage_dir_without_documents_or_config(monkeypatch, tmp_pat
     resp = client.delete("/api/kb/collections/mine")
 
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_foreign_name_never_notifies_deleted_hook(monkeypatch, tmp_path, batch):
+    """The deleted hook must not hear about a KB the caller never had."""
+    from xagent.web.services import knowledge_base_team_scope as kb_scope
+
+    _patch_delete_seams(monkeypatch, tmp_path, {FOREIGN: (1, 0), MISSING: (0, 0)}, {})
+    calls: list[str] = []
+
+    def _hook(db, user_id, name, _extra):
+        calls.append(name)
+        raise RuntimeError("deleted hook must not fire for a foreign name")
+
+    with kb_scope.snapshot_knowledge_base_team_hooks():
+        kb_scope.set_knowledge_base_team_hooks(deleted=_hook)
+        client = _client(_user(False))
+        if batch:
+            resp = client.post(
+                "/api/kb/collections/batch-delete",
+                json={"collection_names": [FOREIGN, MISSING]},
+            )
+            assert resp.status_code == 200
+            assert {item["name"] for item in resp.json()["failed"]} == {
+                FOREIGN,
+                MISSING,
+            }
+        else:
+            resp = client.delete(f"/api/kb/collections/{FOREIGN}")
+            assert resp.status_code == 404
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("dir_name", ["task_5", "web_task_7"])
+def test_task_upload_dirs_are_not_collection_evidence(monkeypatch, tmp_path, dir_name):
+    """Task uploads share the user root, so their dir must not make a name ours."""
+    _patch_delete_seams(
+        monkeypatch, tmp_path, {dir_name: (0, 0)}, {}, existing_dirs={dir_name}
+    )
+    client = _client(_user(False))
+
+    resp = client.delete(f"/api/kb/collections/{dir_name}")
+
+    assert resp.status_code == 404
+
+
+def test_plain_file_named_like_a_collection_is_not_evidence(monkeypatch, tmp_path):
+    _patch_delete_seams(monkeypatch, tmp_path, {"plain": (0, 0)}, {})
+    user_dir = tmp_path / "user_1"
+    user_dir.mkdir(parents=True)
+    (user_dir / "plain").write_text("not a collection")
+    client = _client(_user(False))
+
+    resp = client.delete("/api/kb/collections/plain")
+
+    assert resp.status_code == 404

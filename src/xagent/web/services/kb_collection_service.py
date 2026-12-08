@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Callable, List, Mapping, Optional, Set, Tuple
 
 from filelock import Timeout
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from ...config import get_uploads_dir
 from ..config import get_upload_path, sanitize_path_component
@@ -145,13 +145,39 @@ def _list_collection_uploaded_file_owner_ids_impl(
     return owner_ids
 
 
+def _collection_uploaded_file_rows_query(
+    db: Session,
+    *,
+    user_id: int,
+    dirs: Set[str],
+) -> Query:
+    """Rows under any of ``dirs``, minus transient compensating writes."""
+    prefixes = tuple(d + os.sep for d in dirs)
+    return db.query(UploadedFile).filter(
+        UploadedFile.user_id == user_id,
+        UploadedFile.storage_status != "compensating",
+        or_(
+            UploadedFile.storage_path.in_(dirs),
+            *(
+                # PostgreSQL's LIKE would otherwise take a backslash as an escape.
+                UploadedFile.storage_path.startswith(p, autoescape=True)
+                for p in prefixes
+            ),
+        ),
+    )
+
+
 def _collection_uploaded_file_exists_for_owner_impl(
     db: Session,
     *,
     user_id: int,
     collection_name: str,
 ) -> bool:
-    """Whether the owner has a row under a collection dir, stopping at the first."""
+    """Whether the owner has a row under a collection dir, stopping at the first.
+
+    DB errors propagate: callers map them to 500, and reporting them as "not
+    owned" would turn a broken read into a 404.
+    """
     try:
         safe_collection = sanitize_path_component(collection_name, "collection")
         collection_dir = get_upload_path(
@@ -168,32 +194,20 @@ def _collection_uploaded_file_exists_for_owner_impl(
         )
         return False
 
-    prefixes = tuple(d + os.sep for d in dirs)
-    try:
-        candidates = db.query(UploadedFile.storage_path).filter(
-            UploadedFile.user_id == user_id,
-            or_(
-                UploadedFile.storage_path.in_(dirs),
-                *(
-                    # PostgreSQL's LIKE would otherwise take a backslash as an escape.
-                    UploadedFile.storage_path.startswith(p, autoescape=True)
-                    for p in prefixes
-                ),
-            ),
-        )
-        for (storage_path,) in candidates.yield_per(64):
-            if not storage_path:
-                continue
-            if _path_belongs_to_collection_dir(
-                str(storage_path),
-                owner_id=user_id,
-                collection_name=safe_collection,
-            ):
-                return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "Failed to probe UploadedFile rows for %s: %s", collection_name, exc
-        )
+    candidates = (
+        _collection_uploaded_file_rows_query(db, user_id=user_id, dirs=dirs)
+        .with_entities(UploadedFile.storage_path)
+        .yield_per(64)
+    )
+    for (storage_path,) in candidates:
+        if not storage_path:
+            continue
+        if _path_belongs_to_collection_dir(
+            str(storage_path),
+            owner_id=user_id,
+            collection_name=safe_collection,
+        ):
+            return True
     return False
 
 
@@ -388,18 +402,7 @@ def _delete_collection_uploaded_files_impl(
         # Rows hold the composed or the resolved path; they differ behind a symlink.
         dirs = {str(collection_dir), str(collection_dir.resolve())}
         prefixes = tuple(d + os.sep for d in dirs)
-        query = db.query(UploadedFile).filter(
-            UploadedFile.user_id == user_id,
-            UploadedFile.storage_status != "compensating",
-            or_(
-                UploadedFile.storage_path.in_(dirs),
-                *(
-                    # PostgreSQL's LIKE would otherwise take a backslash as an escape.
-                    UploadedFile.storage_path.startswith(p, autoescape=True)
-                    for p in prefixes
-                ),
-            ),
-        )
+        query = _collection_uploaded_file_rows_query(db, user_id=user_id, dirs=dirs)
         # Exclude file_ids already deleted in the first pass to avoid double-count
         if deleted_file_ids:
             query = query.filter(UploadedFile.file_id.notin_(deleted_file_ids))

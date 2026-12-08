@@ -26,9 +26,11 @@ from xagent.web.models.user import User
 from xagent.web.services import agent_management
 from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_team_scope import (
+    AgentTeamScope,
     get_agent_team_scope,
     set_agent_team_scope_hook,
 )
+from xagent.web.services.config_operations import list_team_agent_operations
 from xagent.web.services.model_service import (
     set_model_visibility_hook,
     set_visible_user_ids_hook,
@@ -345,7 +347,52 @@ def test_failure_after_the_commit_keeps_the_change_and_a_retry_is_safe(caplog):
     assert _records(caplog, UNKNOWN_LOG) == []
 
 
-# ===== no lock, no overwrite =====
+# ===== a concurrent change before the publish =====
+
+
+def test_publish_after_a_concurrent_make_personal_records_no_team():
+    """The route loads the agent, another request makes it personal, then the
+    publish runs: the operation is recorded without the former team and is not
+    in that team's history."""
+    holder = Holder()
+    scope = AgentTeamScope(team_id=7, is_team_admin=True)
+    set_agent_team_scope_hook(lambda _db, _user_id: scope)
+    agent_id = _seed_agent(holder.user_id, team_id=7)
+    original = AgentStore.publish_agent
+
+    def make_personal_first(self, *args, **kwargs):
+        other = _direct_db_session()
+        try:
+            AgentStore(other).demote_agent_to_personal(holder.user_id, agent_id)
+        finally:
+            other.close()
+        return original(self, *args, **kwargs)
+
+    with patch.object(AgentStore, "publish_agent", make_personal_first):
+        resp = _post(holder.key, agent_id, "publish")
+
+    assert resp.status_code == 200, resp.text
+    assert _row(agent_id)["status"] == AgentStatus.PUBLISHED
+    db = _direct_db_session()
+    try:
+        rows = [
+            (row.action, row.team_id)
+            for row in db.query(ConfigOperation)
+            .filter(ConfigOperation.agent_id == agent_id)
+            .order_by(ConfigOperation.id)
+        ]
+        team_actions = [
+            row["action"]
+            for row in list_team_agent_operations(db, scope, page=1, size=100)
+            if row["agent_id"] == agent_id
+        ]
+    finally:
+        db.close()
+    assert rows == [("demote_personal", 7), ("publish", None)]
+    assert team_actions == ["demote_personal"]
+
+
+# ===== a concurrent update before the publish survives =====
 
 
 @pytest.mark.postgresql

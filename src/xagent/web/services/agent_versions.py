@@ -243,6 +243,8 @@ class SessionBoundaryError(RuntimeError):
     """A ``validate`` callback ended the caller's transaction.
 
     That released the row lock the change was decided under.
+    ``promote_agent_to_team`` raises it too when one of its team-sharing
+    checks ends the transaction.
     """
 
 

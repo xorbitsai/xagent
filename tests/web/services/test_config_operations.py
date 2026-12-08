@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.postgres_disposable import disposable_database_factory
@@ -25,12 +26,13 @@ from xagent.web.models.agent_version import AgentVersion
 from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 from xagent.web.models.user import User
-from xagent.web.services import agent_team_scope
+from xagent.web.services import agent_store, agent_team_scope
 from xagent.web.services.agent_management import AgentManagementService
-from xagent.web.services.agent_store import AgentStore
+from xagent.web.services.agent_store import AgentStore, UnsharedConnectorsError
 from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.agent_versions import (
     ConfigActor,
+    SessionBoundaryError,
     SystemWrite,
     apply_agent_change,
 )
@@ -572,3 +574,202 @@ def test_store_actions_without_actor_record_unspecified(
     assert [(r["action"], r["actor_kind"], r["actor_user_id"]) for r in rows] == [
         ("publish", "unspecified", None)
     ]
+
+
+# ===== a lifecycle call decides on the locked row =====
+
+
+def _promoted_and_published(db: Session, user_id: int) -> int:
+    agent_id = _promoted(db, user_id)
+    assert AgentStore(db).publish_agent(user_id, agent_id)
+    return agent_id
+
+
+# id -> (setup, change committed by the other session, call of the session that
+# loaded the agent first, rows the call adds after setup as (action, team_id))
+RACES: dict[
+    str,
+    tuple[
+        Callable[[Session, int], int],
+        Callable[[AgentStore, int, int], Any],
+        Callable[[AgentStore, int, int], Any],
+        list[tuple[str, int | None]],
+    ],
+] = {
+    "publish-after-publish": (
+        _create,
+        lambda s, u, a: s.publish_agent(u, a),
+        lambda s, u, a: s.publish_agent(u, a),
+        [("publish", None)],
+    ),
+    "unpublish-after-unpublish": (
+        _published,
+        lambda s, u, a: s.unpublish_agent(u, a),
+        lambda s, u, a: s.unpublish_agent(u, a),
+        [("unpublish", None)],
+    ),
+    "promote-after-promote": (
+        _create,
+        lambda s, u, a: s.promote_agent_to_team(u, a, SCOPE),
+        lambda s, u, a: s.promote_agent_to_team(u, a, SCOPE),
+        [("promote_team", TEAM_ID)],
+    ),
+    "demote-after-demote": (
+        _promoted,
+        lambda s, u, a: s.demote_agent_to_personal(u, a),
+        lambda s, u, a: s.demote_agent_to_personal(u, a),
+        [("demote_personal", TEAM_ID)],
+    ),
+    "unpublish-after-demote": (
+        _promoted_and_published,
+        lambda s, u, a: s.demote_agent_to_personal(u, a),
+        lambda s, u, a: s.unpublish_agent(u, a),
+        [("demote_personal", TEAM_ID), ("unpublish", None)],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(RACES))
+def test_lifecycle_call_uses_the_row_another_session_committed(
+    sessions: sessionmaker[Session], name: str
+) -> None:
+    setup, other_change, call, expected = RACES[name]
+    with sessions() as first, sessions() as second:
+        user_id = _user(first)
+        agent_id = setup(first, user_id)
+        baseline = _last_id(first)
+        # The identity map holds objects weakly: keep the loaded copy alive.
+        loaded = AgentStore(first).get_owned_agent(user_id, agent_id)
+        assert loaded is not None
+
+        other_change(AgentStore(second), user_id, agent_id)
+        call(AgentStore(first), user_id, agent_id)
+        rows = [(row["action"], row["team_id"]) for row in _rows(first, baseline)]
+
+        assert rows == expected
+        assert loaded.id == agent_id
+
+
+@pytest.mark.parametrize(
+    "action", ["publish", "unpublish", "promote_team", "demote_personal"]
+)
+def test_lifecycle_call_holds_the_row_lock_until_commit(
+    sessions: sessionmaker[Session], action: str
+) -> None:
+    case = CASES[action]
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = case.setup(db, user_id)
+        baseline = _last_id(db)
+        db.rollback()
+        engine = db.get_bind()
+        refused: list[bool] = []
+
+        def other_writer(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+            if refused or not statement.lstrip().upper().startswith(
+                "INSERT INTO CONFIG_OPERATIONS"
+            ):
+                return
+            with engine.connect() as other:
+                if engine.dialect.name == "postgresql":
+                    other.execute(text("SET lock_timeout = '200ms'"))
+                else:
+                    other.execute(text("PRAGMA busy_timeout = 200"))
+                try:
+                    other.execute(
+                        text("UPDATE agents SET name = name WHERE id = :id"),
+                        {"id": agent_id},
+                    )
+                    other.commit()
+                    refused.append(False)
+                except OperationalError:
+                    other.rollback()
+                    refused.append(True)
+
+        event.listen(engine, "before_cursor_execute", other_writer)
+        try:
+            case.act(db, user_id, agent_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", other_writer)
+        rows = _rows(db, baseline)
+
+    assert refused == [True]
+    assert rows == case.expected(user_id, agent_id)
+
+
+def _unshared_connector(db: Session, *_args: Any) -> list[dict[str, Any]]:
+    return [{"type": "mcp", "id": 1, "name": "c"}]
+
+
+def _commit_in_hook(db: Session, *_args: Any) -> list[dict[str, Any]]:
+    # Also reports something unshared, so a boundary check missing right after
+    # this hook surfaces as the unshared error instead of SessionBoundaryError.
+    db.commit()
+    return _unshared_connector(db)
+
+
+def _prepare_promote_unshared(
+    db: Session, user_id: int, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], Any]:
+    agent_id = _create(db, user_id)
+    monkeypatch.setattr(
+        agent_store, "validate_team_agent_connectors", _unshared_connector
+    )
+    return lambda: AgentStore(db).promote_agent_to_team(user_id, agent_id, SCOPE)
+
+
+def _prepare_demote_not_allowed(
+    db: Session, user_id: int, _monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], Any]:
+    agent_id = _promoted(db, user_id)
+    member = _user(db, "member")
+    agent_team_scope.set_agent_team_scope_hook(
+        lambda _db, _user_id: AgentTeamScope(team_id=TEAM_ID, is_team_admin=False)
+    )
+    return lambda: AgentStore(db).demote_agent_to_personal(member, agent_id)
+
+
+REFUSED_CHECKS = {
+    "promote-unshared": (_prepare_promote_unshared, UnsharedConnectorsError),
+    "demote-not-allowed": (_prepare_demote_not_allowed, PermissionError),
+}
+
+
+@pytest.mark.parametrize("name", list(REFUSED_CHECKS))
+def test_refused_lifecycle_check_ends_the_transaction(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    prepare, error = REFUSED_CHECKS[name]
+    with sessions() as db:
+        user_id = _user(db)
+        act = prepare(db, user_id, monkeypatch)
+        baseline = _last_id(db)
+
+        with pytest.raises(error):
+            act()
+
+        assert db.in_transaction() is False
+        assert _rows(db, baseline) == []
+
+
+@pytest.mark.parametrize(
+    "check",
+    ["validate_team_agent_connectors", "validate_team_agent_knowledge_bases"],
+    ids=["connector", "knowledge-base"],
+)
+def test_team_sharing_check_that_ends_the_transaction_is_refused(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, check: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        baseline = _last_id(db)
+        monkeypatch.setattr(agent_store, check, _commit_in_hook)
+
+        with pytest.raises(SessionBoundaryError):
+            AgentStore(db).promote_agent_to_team(user_id, agent_id, SCOPE)
+
+        assert db.in_transaction() is False
+        assert _rows(db, baseline) == []
+        stored = db.get(Agent, agent_id)
+        assert stored is not None and stored.team_id is None

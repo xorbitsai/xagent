@@ -1925,12 +1925,14 @@ class AgentManagementRuntime:
         :meth:`AgentStore.publish_agent` and :meth:`AgentStore.unpublish_agent`
         do to it.
 
-        No row lock is taken. The write functions set only ``status`` and
-        ``published_at`` and take no lock, as the web app does not, so they
-        cannot overwrite another column a concurrent update writes. Two
-        concurrent opposite requests end with whichever commits last. On
-        SQLite the write lock is not taken first either, so a busy database
-        can fail the request.
+        The write functions lock the agent row and read it again before
+        deciding, so an agent that another request moved to the requested
+        state after the read above is not written again and records no second
+        operation; this request is still logged. They set only ``status`` and
+        ``published_at``, so they do not overwrite another column a
+        concurrent update writes. Two concurrent opposite requests end with
+        whichever commits last. On SQLite the lock is the database write
+        lock, so a busy database can fail the request.
 
         A cancelled request does not stop this worker, so the log line is
         written here. An exception from the write function may have come

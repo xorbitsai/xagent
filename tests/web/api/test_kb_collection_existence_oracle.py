@@ -39,10 +39,13 @@ def collection_listing(monkeypatch):
 
 
 def _client(
-    user: SimpleNamespace, *, raise_server_exceptions: bool = True
+    user: SimpleNamespace,
+    *,
+    raise_server_exceptions: bool = True,
+    db: object | None = None,
 ) -> TestClient:
     def _override_db():
-        yield MagicMock()
+        yield db if db is not None else MagicMock()
 
     app = FastAPI()
     app.include_router(kb_router)
@@ -105,10 +108,20 @@ def test_foreign_and_missing_look_alike(collection_listing, send):
 def test_own_visible_collection_is_not_forbidden(collection_listing, send, monkeypatch):
     """Positive control: a short-circuit that 403s every name must not pass."""
     monkeypatch.setattr(kb_api, "get_vector_index_store", lambda: MagicMock())
+    monkeypatch.setattr(
+        kb_api,
+        "reconstruct_parse_result_from_db",
+        lambda *a, **k: ([], "parse-hash"),
+    )
     client = _client(_user(False), raise_server_exceptions=False)
     own = send(client, "mine")
 
     assert own.status_code != 403
+    assert own.status_code != 404
+    detail = own.json().get("detail")
+    assert not (
+        isinstance(detail, str) and detail.startswith("Access denied for collection")
+    )
 
 
 async def test_admin_access_check_unchanged(monkeypatch):
@@ -132,11 +145,17 @@ def _patch_delete_seams(
     facade = SimpleNamespace(
         list_collection_config_owner_ids=lambda name: set(
             config_owners.get(name, set())
-        )
+        ),
+        list_collection_config_owner_ids_strict=lambda name: set(
+            config_owners.get(name, set())
+        ),
     )
     monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
     monkeypatch.setattr(
         kb_api, "collection_uploaded_file_exists_for_owner", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        kb_api, "collection_ingest_target_exists_for_owner", lambda *a, **k: False
     )
     monkeypatch.setattr(
         kb_api,
@@ -290,6 +309,220 @@ def test_task_upload_dirs_are_not_collection_evidence(monkeypatch, tmp_path, dir
     resp = client.delete(f"/api/kb/collections/{dir_name}")
 
     assert resp.status_code == 404
+
+
+def _sqlite_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    import xagent.web.models  # noqa: F401
+    from xagent.web.models.database import Base
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def _stub_full_delete(monkeypatch):
+    from xagent.web.services.kb_ingest_targets import (
+        collection_ingest_target_exists_for_owner as real_exists,
+    )
+
+    monkeypatch.setattr(
+        kb_api, "collection_ingest_target_exists_for_owner", real_exists
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "_effective_knowledge_base_user",
+        lambda db, user, collection, action: (user, SimpleNamespace(storage_user_id=1)),
+    )
+    monkeypatch.setattr(
+        kb_api, "ensure_collection_writable_async", lambda name: _noop()
+    )
+    monkeypatch.setattr(kb_api, "ensure_collection_writable", lambda name: None)
+    monkeypatch.setattr(kb_api, "notify_knowledge_base_deleted", lambda *a, **k: None)
+    monkeypatch.setattr(
+        kb_api,
+        "_resolve_collection_mutation_scope",
+        lambda **k: SimpleNamespace(owner_user_ids={1}, file_ids_by_owner={1: set()}),
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "delete_collection",
+        lambda *a, **k: CollectionOperationResult(
+            status="success",
+            collection="mine",
+            message="deleted",
+            warnings=[],
+            affected_documents=[],
+            deleted_counts={},
+        ),
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "delete_collection_physical_dir",
+        lambda *a, **k: SimpleNamespace(status="ok", collection_dir=None),
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "classify_collection_physical_cleanup",
+        lambda *a, **k: SimpleNamespace(
+            status="success",
+            message="deleted",
+            warnings=[],
+            rows_deletable_owner_ids=set(),
+        ),
+    )
+    monkeypatch.setattr(kb_api, "_find_referenced_file_ids", lambda ids: set())
+
+
+def test_live_ingest_target_makes_a_new_name_deletable(monkeypatch, tmp_path):
+    """A queued first ingest is caller-scoped evidence the name is theirs to delete."""
+    from xagent.web.models.kb_ingest_target import KBIngestTarget
+
+    _patch_delete_seams(monkeypatch, tmp_path, {"pending": (0, 0)}, {})
+    db = _sqlite_session()
+    target = KBIngestTarget(
+        user_id=1,
+        collection="pending",
+        target_path="/uploads/user_1/pending/doc.txt",
+        file_id="file-1",
+        latest_file_sha256="hash",
+    )
+    db.add(target)
+    db.commit()
+    _stub_full_delete(monkeypatch)
+    client = _client(_user(False), db=db)
+
+    resp = client.delete("/api/kb/collections/pending")
+
+    assert resp.status_code == 200
+    db.expire_all()
+    assert db.get(KBIngestTarget, target.id).deleted_at is not None
+
+
+def test_foreign_live_ingest_target_is_not_our_evidence(monkeypatch, tmp_path):
+    from xagent.web.models.kb_ingest_target import KBIngestTarget
+    from xagent.web.services.kb_ingest_targets import (
+        collection_ingest_target_exists_for_owner as real_exists,
+    )
+
+    _patch_delete_seams(monkeypatch, tmp_path, {"pending": (0, 0)}, {})
+    db = _sqlite_session()
+    db.add(
+        KBIngestTarget(
+            user_id=2,
+            collection="pending",
+            target_path="/uploads/user_2/pending/doc.txt",
+            file_id="file-1",
+            latest_file_sha256="hash",
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(
+        kb_api, "collection_ingest_target_exists_for_owner", real_exists
+    )
+    client = _client(_user(False), db=db)
+
+    resp = client.delete("/api/kb/collections/pending")
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("dir_name", ["task_5", "web_task_7"])
+def test_task_upload_rows_are_not_collection_evidence(monkeypatch, tmp_path, dir_name):
+    """A real row under a task dir must not make the task name deletable."""
+    from xagent.web.models.uploaded_file import UploadedFile
+    from xagent.web.services.kb_collection_service import (
+        collection_uploaded_file_exists_for_owner as real_rows_exist,
+    )
+
+    monkeypatch.setenv("XAGENT_UPLOADS_DIR", str(tmp_path / "uploads"))
+    _patch_delete_seams(monkeypatch, tmp_path, {dir_name: (0, 0)}, {})
+    monkeypatch.setattr(
+        kb_api, "collection_uploaded_file_exists_for_owner", real_rows_exist
+    )
+    db = _sqlite_session()
+    stored = tmp_path / "uploads" / "user_1" / dir_name / "doc.txt"
+    stored.parent.mkdir(parents=True)
+    stored.write_text("bytes")
+    db.add(UploadedFile(user_id=1, filename="doc.txt", storage_path=str(stored)))
+    db.commit()
+    assert real_rows_exist(db, user_id=1, collection_name=dir_name) is True
+    client = _client(_user(False), db=db)
+
+    resp = client.delete(f"/api/kb/collections/{dir_name}")
+
+    assert resp.status_code == 404
+
+
+def test_config_read_failure_maps_to_500(monkeypatch, tmp_path):
+    """A storage read failure must not turn an owner's delete into a 404."""
+
+    def _raise(_name):
+        raise RuntimeError("storage read failed")
+
+    _patch_delete_seams(monkeypatch, tmp_path, {FOREIGN: (1, 0)}, {})
+    monkeypatch.setattr(
+        kb_api,
+        "_get_api_compatibility_facade",
+        lambda: SimpleNamespace(list_collection_config_owner_ids_strict=_raise),
+    )
+    client = _client(_user(False), raise_server_exceptions=False)
+
+    resp = client.delete(f"/api/kb/collections/{FOREIGN}")
+
+    assert resp.status_code == 500
+
+
+def test_batch_delete_mixes_own_foreign_and_missing(monkeypatch, tmp_path):
+    _patch_delete_seams(
+        monkeypatch,
+        tmp_path,
+        {"mine": (0, 0), FOREIGN: (1, 0), MISSING: (0, 0)},
+        {"mine": {1}},
+    )
+    monkeypatch.setattr(
+        kb_api,
+        "_effective_knowledge_base_user",
+        lambda db, user, collection, action: (user, SimpleNamespace(storage_user_id=1)),
+    )
+    monkeypatch.setattr(
+        kb_api, "ensure_collection_writable_async", lambda name: _noop()
+    )
+    monkeypatch.setattr(kb_api, "notify_knowledge_base_deleted", lambda *a, **k: None)
+    monkeypatch.setattr(
+        kb_api,
+        "_perform_kb_collection_delete",
+        lambda *a, **k: CollectionOperationResult(
+            status="success",
+            collection="mine",
+            message="deleted",
+            warnings=[],
+            affected_documents=[],
+            deleted_counts={},
+        ),
+    )
+    client = _client(_user(False))
+
+    resp = client.post(
+        "/api/kb/collections/batch-delete",
+        json={"collection_names": ["mine", FOREIGN, MISSING]},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["deleted"] == ["mine"]
+    errors = {item["name"]: item["error"] for item in body["failed"]}
+    assert set(errors) == {FOREIGN, MISSING}
+    assert errors[FOREIGN].replace(FOREIGN, "<name>") == errors[MISSING].replace(
+        MISSING, "<name>"
+    )
 
 
 def test_plain_file_named_like_a_collection_is_not_evidence(monkeypatch, tmp_path):

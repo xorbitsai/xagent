@@ -264,6 +264,9 @@ def test_delete_collection_removes_stale_config_without_deleting_other_users_doc
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
     mock_metadata_store.list_collection_config_owner_ids.return_value = {mock_user.id}
+    mock_metadata_store.list_collection_config_owner_ids_strict.return_value = {
+        mock_user.id
+    }
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
@@ -312,6 +315,9 @@ def test_batch_delete_allows_config_only_stale_collection(app_with_kb, mock_user
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
     mock_metadata_store.list_collection_config_owner_ids.return_value = {mock_user.id}
+    mock_metadata_store.list_collection_config_owner_ids_strict.return_value = {
+        mock_user.id
+    }
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
@@ -354,6 +360,9 @@ def test_batch_config_only_preflight_can_become_full_delete(app_with_kb, mock_us
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
     mock_metadata_store.list_collection_config_owner_ids.return_value = {mock_user.id}
+    mock_metadata_store.list_collection_config_owner_ids_strict.return_value = {
+        mock_user.id
+    }
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
@@ -543,6 +552,9 @@ def test_batch_delete_marks_config_cleanup_failure_as_failed(app_with_kb, mock_u
     mock_metadata_store = MagicMock()
     mock_metadata_store.delete_collection = AsyncMock(return_value=None)
     mock_metadata_store.list_collection_config_owner_ids.return_value = {mock_user.id}
+    mock_metadata_store.list_collection_config_owner_ids_strict.return_value = {
+        mock_user.id
+    }
 
     with (
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,

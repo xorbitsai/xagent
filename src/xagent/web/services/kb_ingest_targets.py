@@ -293,6 +293,25 @@ def tombstone_kb_ingest_target(
     return target
 
 
+def collection_ingest_target_exists_for_owner(
+    db: Session,
+    *,
+    user_id: int,
+    collection: str,
+) -> bool:
+    """Whether the caller has a live ingest target for this collection name."""
+    return (
+        db.query(KBIngestTarget.id)
+        .filter(
+            KBIngestTarget.user_id == user_id,
+            KBIngestTarget.collection == collection,
+            KBIngestTarget.deleted_at.is_(None),
+        )
+        .first()
+        is not None
+    )
+
+
 def tombstone_kb_ingest_targets_for_collection(
     db: Session,
     *,

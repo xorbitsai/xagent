@@ -443,6 +443,10 @@ class MetadataStore(ABC):
         """List user IDs that have collection_config rows for a collection."""
 
     @abstractmethod
+    def list_collection_config_owner_ids_strict(self, collection_name: str) -> set[int]:
+        """List user IDs with config rows, propagating read failures."""
+
+    @abstractmethod
     def get_raw_connection(self) -> Any:
         """Return raw backend connection for legacy compatibility paths.
 

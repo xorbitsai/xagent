@@ -187,6 +187,7 @@ from ..services.kb_file_service import (
     upsert_uploaded_file_record as _upsert_uploaded_file_record,
 )
 from ..services.kb_ingest_targets import (
+    collection_ingest_target_exists_for_owner,
     release_kb_ingest_target_generation,
     tombstone_kb_ingest_target,
     tombstone_kb_ingest_targets_for_collection,
@@ -6066,9 +6067,21 @@ def _get_collection_delete_mode(
 
 
 def _caller_has_collection_config(collection_name: str, user_id: int) -> bool:
-    return user_id in _get_api_compatibility_facade().list_collection_config_owner_ids(
-        collection_name
-    )
+    try:
+        owner_ids = (
+            _get_api_compatibility_facade().list_collection_config_owner_ids_strict(
+                collection_name
+            )
+        )
+    except Exception as exc:
+        logger.exception(
+            "Failed to read collection config owners for %s", collection_name
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to verify collection delete permission (config table).",
+        ) from exc
+    return user_id in owner_ids
 
 
 def _caller_owns_collection_storage(
@@ -6076,28 +6089,27 @@ def _caller_owns_collection_storage(
     user_id: int,
     db: Session,
 ) -> bool:
-    """Own config row, storage dir, or row under it: evidence the name is ours."""
+    """Own config row, storage dir, ingest target, or row under it: evidence the name is ours."""
+    if _TASK_UPLOAD_DIR_RE.match(collection_name):
+        # Task uploads share the user root; a same-named dir is not a collection.
+        return False
     if _caller_has_collection_config(collection_name, user_id):
         return True
-    if (
-        not _is_task_upload_dir_name(collection_name)
-        and get_upload_path(
-            "",
-            user_id=user_id,
-            collection=collection_name,
-            create_if_not_exists=False,
-        ).is_dir()
+    if get_upload_path(
+        "",
+        user_id=user_id,
+        collection=collection_name,
+        create_if_not_exists=False,
+    ).is_dir():
+        return True
+    if collection_ingest_target_exists_for_owner(
+        db, user_id=user_id, collection=collection_name
     ):
         return True
     # Rows can outlive their physical dir once bytes move to the durable store.
     return collection_uploaded_file_exists_for_owner(
         db, user_id=user_id, collection_name=collection_name
     )
-
-
-def _is_task_upload_dir_name(collection_name: str) -> bool:
-    """Task uploads share the user root; a same-named dir is not a collection."""
-    return bool(_TASK_UPLOAD_DIR_RE.match(collection_name))
 
 
 def _get_document_record_owner_id(

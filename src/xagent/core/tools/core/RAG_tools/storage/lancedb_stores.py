@@ -689,6 +689,18 @@ class LanceDBMetadataStore(MetadataStore):
 
     def list_collection_config_owner_ids(self, collection_name: str) -> set[int]:
         """List owners with collection_config rows for a collection."""
+        try:
+            return self.list_collection_config_owner_ids_strict(collection_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to list collection_config owners for %s: %s",
+                collection_name,
+                exc,
+            )
+            return set()
+
+    def list_collection_config_owner_ids_strict(self, collection_name: str) -> set[int]:
+        """List owners with collection_config rows, propagating read failures."""
         from ..LanceDB.schema_manager import (
             _safe_close_table,
             ensure_collection_config_table,
@@ -718,12 +730,6 @@ class LanceDBMetadataStore(MetadataStore):
                         "Skipping invalid collection_config user_id: %r",
                         raw_user_id,
                     )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Failed to list collection_config owners for %s: %s",
-                collection_name,
-                exc,
-            )
         finally:
             _safe_close_table(table)
         return owner_ids

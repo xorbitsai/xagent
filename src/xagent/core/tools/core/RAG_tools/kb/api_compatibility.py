@@ -711,6 +711,17 @@ class KBApiCompatibilityFacade:
                 get_metadata_store().list_collection_config_owner_ids(collection_name)
             )
 
+    def list_collection_config_owner_ids_strict(self, collection_name: str) -> set[int]:
+        """List tenant config owners, propagating storage read failures."""
+        with self._storage_context():
+            from ..storage.factory import get_metadata_store
+
+            return set(
+                get_metadata_store().list_collection_config_owner_ids_strict(
+                    collection_name
+                )
+            )
+
     def get_collection_sync(self, collection_name: str) -> CollectionInfo:
         if self._coordinator is not None:
             return self._coordinator.maintenance_compatibility.get_collection_sync(

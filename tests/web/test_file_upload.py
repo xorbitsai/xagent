@@ -2223,6 +2223,58 @@ class TestDeleteFileClearsDocumentCache:
         assert not _row_exists(test_app, file_id)
         assert not entry.exists()
 
+    def test_a_row_deleted_while_the_file_is_hashed_answers_404(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        monkeypatch,
+    ):
+        """The hash runs without the row's connection, so the row can go.
+
+        The request read the row, returned its connection and waits on the
+        worker; a second delete of the same row commits during that wait, as it
+        can in a deployment with more than one process. The session's row is
+        expired and gone, so the request answers it as the missing file it is
+        instead of failing on the row.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 deleted twice"
+        file_id = _upload_pdf(client, auth_headers, "twice.pdf", content)
+        _set_file_row(
+            test_app,
+            file_id,
+            checksum=None,
+            storage_key=None,
+            storage_status="legacy",
+        )
+        entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
+        assert entry.is_file()
+        real_content_sha256 = files_module.content_sha256
+        deleted: list[bool] = []
+
+        def delete_the_row_first(path):
+            db = next(test_app.dependency_overrides[get_db]())
+            try:
+                db.query(UploadedFile).filter(UploadedFile.file_id == file_id).delete()
+                db.commit()
+            finally:
+                db.close()
+            deleted.append(True)
+            return real_content_sha256(path)
+
+        monkeypatch.setattr(files_module, "content_sha256", delete_the_row_first)
+
+        response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert deleted == [True]
+        assert response.status_code == 404
+        assert response.json()["detail"] == "File not found"
+        # Nothing was removed for a file the other request deleted.
+        assert entry.is_file()
+
     def test_a_record_with_neither_a_checksum_nor_its_bytes_clears_nothing(
         self,
         client,

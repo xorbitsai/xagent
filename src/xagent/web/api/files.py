@@ -2864,12 +2864,18 @@ async def delete_file(
         # the connection the row was read through is returned first, as the
         # upload route does; the session re-acquires one when the row is next
         # read.
+        row_id = file_record.id if file_record is not None else None
         release_db_connection_if_clean(db)
         document_cache_sha256 = await run_tracked(
             _document_cache_local_sha256,
             file_path,
             document_cache_subject,
         )
+        # Returning the connection rolled the session back, which expired the
+        # row, and another request may have deleted it while this one waited on
+        # the worker; a row that is gone now is a file that is gone.
+        if file_record is not None and db.get(UploadedFile, row_id) is None:
+            raise HTTPException(status_code=404, detail="File not found")
 
     if file_record:
         storage_key = str(file_record.storage_key or "")

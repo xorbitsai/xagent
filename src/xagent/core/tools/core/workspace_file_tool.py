@@ -11,27 +11,11 @@ import logging
 import os
 import shutil
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel
 
-from ....config import (
-    get_deepdoc_local_pdf_enabled,
-    get_read_file_pdf_remote_wait_seconds,
-    get_read_file_pdf_text_max_pages,
-    get_read_file_pdf_text_timeout_seconds,
-)
-from ....providers.pdf_parser.base import (
-    ParsedFigures,
-    ParsedTable,
-    ParseResult,
-)
-from ....providers.pdf_parser.deepdoc_remote import (
-    REASON_NO_TEXT,
-    DeepDocRemoteUnavailableError,
-)
 from ...file_ref import (
     build_workspace_file_ref,
     parse_file_id_ref,
@@ -56,12 +40,6 @@ from .file_tool import (
     _slice_lines,
     get_image_metadata,
 )
-from .pdf_text_layer import (
-    PdfTextLayer,
-    format_pdf_text_layer,
-    read_pdf_text_layer,
-    unread_pages_note,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -72,267 +50,128 @@ def is_document_file(file_path: str) -> bool:
     return Path(file_path).suffix.lower() in document_extensions
 
 
-@dataclass(frozen=True)
-class ExtractedDocument:
-    """Text taken from a document, and whether it is the whole document.
-
-    ``complete`` is False when the text came from the PDF's own text layer
-    because full recognition was unavailable: scanned pages carry no text
-    there, so the reader may want to ask again later instead of treating this
-    as final.
-    """
-
-    text: str
-    complete: bool
-
-
 def extract_text_from_document(file_path: str) -> str:
     """Extract text content from a document file using document parser with fallback."""
-    return extract_document(file_path).text
-
-
-def extract_document(file_path: str) -> ExtractedDocument:
-    """Extract a document's text, preferring recognition over the text layer.
-
-    A PDF is read through its text layer only when the deployment has switched
-    DeepDoc's local models off, which makes the text layer the fallback for an
-    unavailable remote service rather than a first choice.
-    """
-    if Path(file_path).suffix.lower() == ".pdf" and not get_deepdoc_local_pdf_enabled():
-        return _extract_pdf_without_local_deepdoc(file_path)
-    return ExtractedDocument(
-        text=_extract_with_parser_fallbacks(file_path), complete=True
-    )
-
-
-def _extract_with_parser_fallbacks(file_path: str) -> str:
-    """Return DeepDoc's non-empty text, raising if it produced none.
-
-    DeepDoc is the only parser that meets the figure capability the parse asks
-    for, so there is no second parser to fall through to.
-    """
     file_ext = Path(file_path).suffix.lower()
-    last_error: Exception | None = None
 
-    for parser_name in ["deepdoc"]:
+    # Try different parsers in order of preference
+    parsers_to_try = []
+
+    if file_ext == ".pdf":
+        parsers_to_try = ["deepdoc", "unstructured", "pypdf", "pdfplumber", "pymupdf"]
+    elif file_ext == ".docx":
+        parsers_to_try = ["deepdoc"]  # Only DeepDoc supports DOCX
+    elif file_ext in [".xlsx", ".xls", ".csv"]:
+        parsers_to_try = ["deepdoc"]
+    elif file_ext == ".md":
+        parsers_to_try = ["deepdoc"]
+    else:
+        parsers_to_try = ["deepdoc"]
+
+    last_error: Exception | None = None
+    for parser_name in parsers_to_try:
         try:
-            text_content = _parse_with_parser(file_path, parser_name)
+            logger.debug(f"Trying to parse {file_path} with {parser_name}")
+
+            # Run the async document parser in sync context
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+            try:
+                parse_args = DocumentParseArgs(
+                    file_path=file_path,
+                    parser_name=parser_name,
+                    capabilities=DocumentCapabilities(
+                        capability_text=True,
+                        capability_figure=True,
+                        requires_full_text_result=True,
+                        requires_segmented_result=False,
+                        use_local_parser=True,
+                    ),
+                )
+
+                result = loop.run_until_complete(parse_document(parse_args))
+
+                # Extract text from all segments
+                text_parts = []
+                if result.text_segments:
+                    text_parts.extend(
+                        [segment.text for segment in result.text_segments]
+                    )
+
+                # Add table content if available
+                if result.tables:
+                    for table in result.tables:
+                        if table.html:
+                            text_parts.append(f"Table:\n{table.html}")
+
+                # Add figure captions if available
+                if result.figures:
+                    for figure in result.figures:
+                        if figure.text:
+                            text_parts.append(f"Figure: {figure.text}")
+
+                text_content = "\n\n".join(text_parts) if text_parts else ""
+
+                if text_content.strip():
+                    logger.info(f"Successfully parsed {file_path} with {parser_name}")
+                    return text_content
+                else:
+                    logger.warning(
+                        f"Parser {parser_name} returned empty content for {file_path}"
+                    )
+                    last_error = ValueError(
+                        f"Parser {parser_name} returned empty content"
+                    )
+                    continue
+
+            finally:
+                loop.close()
+
         except Exception as e:
             logger.warning(f"Failed to parse {file_path} with {parser_name}: {e}")
             last_error = e
             continue
-        if text_content.strip():
-            logger.info(f"Successfully parsed {file_path} with {parser_name}")
-            return text_content
-        logger.warning(f"Parser {parser_name} returned empty content for {file_path}")
-        last_error = ValueError(f"Parser {parser_name} returned empty content")
 
     # All parsers failed, try basic python-docx fallback for DOCX
     if file_ext == ".docx":
-        docx_content = _extract_with_python_docx(file_path)
-        if docx_content:
-            return docx_content
+        try:
+            logger.info(f"Attempting python-docx fallback for {file_path}")
+            import docx
+
+            doc: Any = docx.Document(file_path)
+
+            # Extract all paragraphs and tables
+            text_parts = []
+            for paragraph in doc.paragraphs:
+                text_parts.append(paragraph.text)
+
+            # Extract tables
+            for table in doc.tables:
+                table_text = []
+                for row in table.rows:
+                    row_text = [cell.text for cell in row.cells]
+                    table_text.append(" | ".join(row_text))
+                if table_text:
+                    text_parts.append("Table:\n" + "\n".join(table_text))
+
+            content = "\n\n".join([text for text in text_parts if text.strip()])
+            if content.strip():
+                logger.info(
+                    f"Successfully extracted text from {file_path} using python-docx fallback"
+                )
+                return content
+
+        except Exception as docx_error:
+            logger.warning(
+                f"python-docx fallback also failed for {file_path}: {docx_error}"
+            )
 
     # All parsers and fallbacks failed, raise the last error
     logger.error(f"All parsers failed for {file_path}. Last error: {last_error}")
     raise ValueError(
         f"Unable to parse document {file_path} with any available parser. Last error: {last_error}"
     )
-
-
-def _parse_with_parser(file_path: str, parser_name: str) -> str:
-    """Run one parser over a document and return the text it produced."""
-    logger.debug(f"Trying to parse {file_path} with {parser_name}")
-    result = _run_parse(
-        DocumentParseArgs(
-            file_path=file_path,
-            parser_name=parser_name,
-            capabilities=DocumentCapabilities(
-                capability_text=True,
-                capability_figure=True,
-                requires_full_text_result=True,
-                requires_segmented_result=False,
-                use_local_parser=True,
-            ),
-        )
-    )
-    return _parse_result_text(result)
-
-
-def _run_parse(parse_args: DocumentParseArgs) -> ParseResult:
-    """Run one document parse to completion in an event loop of its own."""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    try:
-        return loop.run_until_complete(parse_document(parse_args))
-    finally:
-        loop.close()
-
-
-def _parse_result_text(result: ParseResult) -> str:
-    """Join a parse result's segments, tables, and figure captions into text."""
-    text_parts = [segment.text for segment in result.text_segments]
-    text_parts.extend(_table_texts(result.tables))
-    text_parts.extend(_figure_texts(result.figures))
-    return "\n\n".join(text_parts)
-
-
-def _table_texts(tables: List[ParsedTable]) -> list[str]:
-    """Return the HTML of every parsed table that carries any."""
-    return [f"Table:\n{table.html}" for table in tables if table.html]
-
-
-def _figure_texts(figures: List[ParsedFigures]) -> list[str]:
-    """Return the caption of every parsed figure that carries one."""
-    return [f"Figure: {figure.text}" for figure in figures if figure.text]
-
-
-def _extract_with_python_docx(file_path: str) -> str | None:
-    """Return a DOCX read with python-docx, or None when it cannot be read."""
-    try:
-        logger.info(f"Attempting python-docx fallback for {file_path}")
-        import docx
-
-        document: Any = docx.Document(file_path)
-
-        text_parts = [paragraph.text for paragraph in document.paragraphs]
-        for table in document.tables:
-            rows = [" | ".join(cell.text for cell in row.cells) for row in table.rows]
-            if rows:
-                text_parts.append("Table:\n" + "\n".join(rows))
-
-        content = "\n\n".join(text for text in text_parts if text.strip())
-    except Exception as docx_error:
-        logger.warning(
-            f"python-docx fallback also failed for {file_path}: {docx_error}"
-        )
-        return None
-    if not content:
-        return None
-    logger.info(
-        f"Successfully extracted text from {file_path} using python-docx fallback"
-    )
-    return content
-
-
-def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
-    """Extract a PDF's text without ever running local DeepDoc.
-
-    The remote recognition service gets one bounded attempt. When it is
-    unavailable -- or not configured at all, or answers without any text -- the
-    PDF's own text layer is read instead: seconds, no OCR, and every page it
-    cannot read reported as such, which beats minutes of local inference that
-    stall the whole web process.
-    """
-    name = Path(file_path).name
-    try:
-        result = _run_parse(
-            DocumentParseArgs(
-                file_path=file_path,
-                parser_name="deepdoc",
-                capabilities=DocumentCapabilities(
-                    capability_text=True,
-                    capability_figure=True,
-                    requires_full_text_result=True,
-                    requires_segmented_result=False,
-                    use_local_parser=True,
-                ),
-                parser_kwargs={
-                    "remote_timeout_seconds": get_read_file_pdf_remote_wait_seconds(),
-                },
-            )
-        )
-    except Exception as exc:
-        reason = _remote_unavailable_reason(exc)
-        if reason is None:
-            raise
-    else:
-        text = _parse_result_text(result)
-        if text.strip():
-            return ExtractedDocument(text=text, complete=True)
-        # A successful response that carries no text is the same dead end as a
-        # failure: there is nothing to hand the model, and the text layer may
-        # still hold what recognition could not read.
-        reason = REASON_NO_TEXT
-
-    logger.warning(
-        "Recognition unavailable for %s (%s); reading the embedded text layer",
-        name,
-        reason,
-    )
-
-    try:
-        layer = read_pdf_text_layer(
-            file_path,
-            max_pages=get_read_file_pdf_text_max_pages(),
-            timeout_seconds=get_read_file_pdf_text_timeout_seconds(),
-        )
-    except Exception as exc:
-        raise _text_layer_error(name, reason, exc) from exc
-
-    if layer.total_pages == 0:
-        raise ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
-    if not any(text is not None for _, text in layer.pages):
-        raise _no_readable_text_error(name, reason, layer)
-    return ExtractedDocument(
-        text=format_pdf_text_layer(layer, reason=reason), complete=False
-    )
-
-
-def _text_layer_error(name: str, reason: str, exc: Exception) -> ValueError:
-    """Return the error for a text layer that could not be read at all.
-
-    A missing PyMuPDF deserves its own answer: it is an optional package, so
-    the reader has to know the text layer itself was never attempted rather
-    than that this PDF's text could not be extracted.
-    """
-    if isinstance(exc, ImportError):
-        return ValueError(
-            f"Could not read {name}: {reason}, and reading the PDF's embedded "
-            "text needs the optional PyMuPDF package, which is not installed."
-        )
-    return ValueError(
-        f"Could not read {name}: {reason}, "
-        "and the PDF's embedded text could not be extracted."
-    )
-
-
-def _no_readable_text_error(name: str, reason: str, layer: PdfTextLayer) -> ValueError:
-    """Return the error for a text layer in which nothing was readable.
-
-    When a cap ended reading early, only the pages that were read are known to
-    be blank: the rest were never looked at, so calling the whole document
-    scanned would be a conclusion the text layer cannot support.
-    """
-    if layer.stopped_by is None:
-        return ValueError(
-            f"Could not read {name}: {reason}, and the PDF has no readable "
-            "embedded text (it is probably scanned)."
-        )
-    read = len(layer.pages)
-    read_pages = (
-        "the only page read has no readable embedded text"
-        if read == 1
-        else f"the first {read} pages have no readable embedded text"
-    )
-    return ValueError(
-        f"Could not read {name}: {reason}, and {read_pages}. {unread_pages_note(layer)}"
-    )
-
-
-def _remote_unavailable_reason(exc: BaseException | None) -> str | None:
-    """Return the reason from an exception chain that includes remote unavailability.
-
-    ``parse_document`` re-raises whatever the parser raised wrapped in a
-    ``RuntimeError``, so the exception that carries the reason sits one
-    ``__cause__`` link further down.
-    """
-    while exc is not None:
-        if isinstance(exc, DeepDocRemoteUnavailableError):
-            return exc.reason
-        exc = exc.__cause__
-    return None
 
 
 class FileInfo(BaseModel):
@@ -462,7 +301,7 @@ class WorkspaceFileOperations:
         # Check if this is a document file that requires special parsing
         if is_document_file(str(resolved_path)):
             logger.debug("Detected document file, using document parser")
-            content = extract_document(str(resolved_path)).text
+            content = extract_text_from_document(str(resolved_path))
             logger.debug(
                 "Successfully extracted %d characters from document %s",
                 len(content),

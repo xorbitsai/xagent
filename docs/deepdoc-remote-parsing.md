@@ -27,9 +27,7 @@ Two facts shape this design:
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service in **one** request.
 - On remote failure, parsing automatically falls back to local inference so
-  ingestion never breaks — unless the local models are switched off (see
-  [the local-models switch](#the-local-models-switch)), where the parse fails
-  with the reason instead.
+  ingestion never breaks.
 - Zero user-facing change: no new `ParseMethod`, no frontend change. Existing
   knowledge bases already set to `deepdoc` get the speedup for free.
 
@@ -41,10 +39,7 @@ Two facts shape this design:
   paths are cheap CPU parsing, not ONNX inference, so there is little to gain —
   and attempting them remotely would only buy a failed round trip before the
   same local parse ran anyway.
-- Per-KB or per-request remote configuration. The settings are process-wide
-  environment variables, read when used, so containers may differ (see
-  [the local-models switch](#the-local-models-switch)), but there is no
-  per-knowledge-base or per-call override.
+- Per-KB or per-request remote configuration (global env only).
 - Asynchronous job submission with progress polling (this is a single
   synchronous call).
 - Any change to `deepdoc-lib` itself.
@@ -59,15 +54,11 @@ flowchart TD
     B --> G{ext == .pdf?}
     G -- no --> U[Existing per-format local parse<br/>docx/xlsx/csv/md/txt/json/html]
     G -- yes --> C{XAGENT_DEEPDOC_XINFERENCE_URL<br/>set and valid?}
-    C -- no --> N{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
-    N -- "true (default)" --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
-    N -- "false" --> X[DeepDocRemoteUnavailableError<br/>read_file: PDF text layer<br/>other callers: the parse fails]
+    C -- no --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
     C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
     R --> S{Remote succeeded?}
     S -- yes --> T[Translate elements<br/>decode base64 crops to artifacts/]
-    S -- "no (unreachable / timeout / 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
-    F -- "false" --> X[DeepDocRemoteUnavailableError<br/>read_file: PDF text layer<br/>other callers: the parse fails]
-    F -- "true (default)" --> W[warning log + progress notice] --> L
+    S -- "no (unreachable / timeout / 4xx / 5xx / bad body)" --> W[warning log + progress notice] --> L
     L --> P[ParseResult -> ParsedParagraph -> LanceDB]
     T --> P
     U --> P
@@ -94,80 +85,28 @@ sequenceDiagram
     RC-->>DP: elements (image replaced by local path)
     DP->>DP: _translate_remote_elements -> ParseResult
     DP-->>W: ParseResult
-    Note over DP,RC: any failure -> DeepDocRemoteError -><br/>warning -> local fallback<br/>(with the local models off: DeepDocRemoteUnavailableError)
+    Note over DP,RC: any failure -> DeepDocRemoteError -><br/>warning -> local fallback
 ```
 
 ## 5. Configuration (xagent side)
 
 | Environment variable | Required | Default | Notes |
 |---|---|---|---|
-| `XAGENT_DEEPDOC_XINFERENCE_URL` | yes, to enable remote | unset (= local mode) | Xinference base URL, e.g. `http://gpu-host:9997`. Must be a bare origin (a path is fine): a query string, a fragment, or embedded `user:password@` credentials are all rejected, and a rejected value logs a warning and is ignored — the parse behaves as if the variable were unset (local with the local models on, a failure with them off). Pasting a console URL therefore silently gets you local parsing — check the log if remote appears not to engage. Trailing slashes are stripped. |
+| `XAGENT_DEEPDOC_XINFERENCE_URL` | yes, to enable remote | unset (= local mode) | Xinference base URL, e.g. `http://gpu-host:9997`. Must be a bare origin (a path is fine): a query string, a fragment, or embedded `user:password@` credentials are all rejected, and a rejected value logs a warning and **parses locally** rather than failing. Pasting a console URL therefore silently gets you local parsing — check the log if remote appears not to engage. Trailing slashes are stripped. |
 | `XAGENT_DEEPDOC_XINFERENCE_MODEL_UID` | no | `DeepDoc` | The `model` form field; must name a launched DeepDoc model. |
 | `XAGENT_DEEPDOC_XINFERENCE_API_KEY` | no | falls back to bare `XINFERENCE_API_KEY`, then no auth header | Sent directly as the bearer token. |
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
-| `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
-| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `read_file` only, and only with the local models off: read and write timeout for its one remote parse. It bounds that request alone; the token exchange (30 s), connecting and waiting for a pool slot are budgeted separately, so the whole call can take longer. |
-| `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `read_file` only: how many pages of a PDF's embedded text layer it reads. |
-| `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `read_file` only: how long reading the embedded text layer may take. |
 
 Authentication is whichever of the two the cluster uses: a username/password
 pair mints a short-lived JWT, an API key is sent as-is, and a cluster started
 without authentication needs neither. A failed token exchange is a remote
-failure like any other — it falls back locally (or fails, with the local models
-off) — and it happens before the upload, so a rejected credential never costs a
-PDF's worth of bandwidth. A 401 or 403 there says the deployment's credentials
-were rejected; any other status (a wrong endpoint path, a proxy, a broken
-gateway) is reported as the service being unable to authenticate this
-deployment, since the document has not been sent yet.
+failure like any other — it falls back locally, and it happens before the upload
+so a rejected credential never costs a PDF's worth of bandwidth.
 
-### The local-models switch
-
-`XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` (default `true`) says whether DeepDoc may
-parse a PDF with the local models. The parser itself reads it, so one switch
-covers every caller: `read_file`, other tools that read uploaded files, and
-knowledge base import, including callers added later. It is read per process,
-so a deployment can set it per container.
-
-Which callers run in the same process matters, because one value covers all of
-them. In a deployment with a web process and Celery workers, the web process
-runs:
-
-| Caller | With the switch off in that process |
-|---|---|
-| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer when the remote service is unavailable or not configured, after the request budget below |
-| the "create a knowledge base from a file" tool (`create_knowledge_base_from_file`), which ingests in a thread of the web process | the ingest fails with the reason: a busy service, a timeout or a document over the per-request page limit fails that file. A document the failing step had already registered stays in the collection as an empty document, and the tool says so |
-| the synchronous `POST /api/kb/ingest` fallback, used when no background worker is available | that upload is rolled back and the request returns an error carrying the reason |
-| `POST /api/kb/ingest-cloud` | that file's ingest is rolled back and its result is an error carrying the reason |
-
-The Celery worker keeps its own copy of the setting: left at the default `true`,
-background knowledge base ingests there still fall back to local parsing. There
-is no switch that applies to `read_file` alone.
-
-With it off, a PDF is parsed by the remote service and nothing else. When the
-service fails, or when no remote URL is configured at all, the parse raises
-`DeepDocRemoteUnavailableError` carrying the reason, and no local parser is
-instantiated. What the `read_file` path does with that differs:
-
-- `read_file` — and anything else that reads a document through
-  `extract_text_from_document` — answers from the PDF's own text layer instead,
-  using `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` (default 90) as the read and
-  write timeout of its one remote parse. That is not a total deadline: the
-  token exchange, connecting and waiting for a pool slot add to it. The text
-  layer is the embedded text, no OCR: at most
-  `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages (default 500), read within
-  `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds (default 10). The text
-  handed to the model says why full recognition was unavailable, which pages
-  have no readable text (scanned pages, typically), and which pages were not
-  read at all.
-- Every other caller, knowledge base import included, **fails** with that
-  reason: no local pass and no text-layer fallback. The parser logs the reason
-  on the way out.
-
-The default is `true`, so open-source behaviour is unchanged: remote first, then
-local. Note that a malformed URL degrades to local mode with a warning rather
-than failing every parse — with this switch off, "local mode" means the parse
-fails.
+There is deliberately **no fallback toggle**: fallback is always on, which is what
+makes the switch transparent. A malformed URL degrades to local mode with a
+warning rather than failing every parse.
 
 ## 6. Server API contract
 

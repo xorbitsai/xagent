@@ -14,7 +14,6 @@ from deepdoc.parser import DoclingParser as DeepDocDoclingParser
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-from ...config import get_deepdoc_local_pdf_enabled
 from ...core.tools.core.RAG_tools.core.config import ARTIFACTS_DIR
 from ...core.tools.core.RAG_tools.utils.string_utils import sanitize_for_doc_id
 from . import deepdoc_remote
@@ -248,18 +247,6 @@ def _discard_remote_crops(elements: List[Dict[str, Any]]) -> None:
             Path(path).unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("Could not remove orphaned crop %s: %s", path, exc)
-
-
-def _remote_failure_reason(exc: Exception) -> str:
-    """Return the reason to report for a failed remote parse.
-
-    Only the client's own errors know why the service failed; an exception from
-    translating its response did not come from the service itself, and an
-    unusable response is what that looks like from here.
-    """
-    if isinstance(exc, deepdoc_remote.DeepDocRemoteError):
-        return exc.reason
-    return deepdoc_remote.REASON_UNUSABLE
 
 
 def _element_metadata_dict(element: Dict[str, Any]) -> Dict[str, Any]:
@@ -620,10 +607,6 @@ class DeepDocParser(
     async def _parse_impl(
         self, file_path: str | BytesIO, progress_callback: Any = None, **kwargs: Any
     ) -> ParseResult:
-        # A read_file knob, not a document option: taken out here so neither the
-        # result metadata nor a local parser call ever sees it.
-        remote_timeout_seconds = kwargs.pop("remote_timeout_seconds", None)
-
         # Handle Excel/CSV file compatibility - convert to BytesIO if needed
         if isinstance(file_path, str):
             path_obj = Path(file_path)
@@ -717,20 +700,13 @@ class DeepDocParser(
 
             # Remote-first dispatch for PDFs: when a remote server is
             # configured the document goes there, and any failure falls back to
-            # local parsing unless the deployment switched the local models off.
-            # No local parser is instantiated on the remote path.
+            # local parsing. No local parser is instantiated on the remote path.
             #
             # The gate is deliberately narrow. Xinference serves DeepDoc's
             # whole-document pipeline as task="parse", which consumes a PDF and
             # nothing else, so sending a .docx would only buy a failed round
             # trip before the same local parse ran anyway.
-            #
-            # Whether the local models may run is one process-wide setting
-            # rather than a caller argument, so every caller of this parser --
-            # read_file, Toby, knowledge base import -- obeys the same switch.
-            local_models_enabled = get_deepdoc_local_pdf_enabled()
-            remote_configured = ext == ".pdf" and deepdoc_remote.is_remote_configured()
-            if remote_configured:
+            if ext == ".pdf" and deepdoc_remote.is_remote_configured():
                 # Held outside the try so the handler can clean up crops the
                 # client already wrote before translation failed.
                 elements: List[Dict[str, Any]] = []
@@ -743,7 +719,6 @@ class DeepDocParser(
                         ),
                         callback=callback,
                         zoomin=parser_call_kwargs.get("zoomin", 3),
-                        timeout_seconds=remote_timeout_seconds,
                     )
                     remote_metadata = {**metadata, "deepdoc_backend": "remote"}
                     parse_result = _translate_remote_elements(
@@ -795,33 +770,14 @@ class DeepDocParser(
                 # ingest. Validating each field as it bites is a losing game --
                 # this closes the class.
                 except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Remote DeepDoc parse failed (%s); falling back to local", exc
+                    )
                     # The client cleans up after its own failures, but a crop
                     # written before translation raised is stranded: the local
                     # fallback writes a fresh set under new names beside it and
                     # nothing prunes that tree.
                     _discard_remote_crops(elements)
-                    # With the local models switched off, there is no parse left
-                    # to fall back to and the caller has to say why: the
-                    # client's own reason is the useful one, while anything
-                    # else came from translating the response. Only the reason
-                    # is model-facing; the exception text follows it into the
-                    # log, where it is otherwise lost -- for a gateway failure
-                    # reported inside a 200 it carries the code and message,
-                    # and for a malformed element the position of the element.
-                    if not local_models_enabled:
-                        reason = _remote_failure_reason(exc)
-                        logger.warning(
-                            "Remote DeepDoc parse failed (%s): %s; local DeepDoc "
-                            "is disabled, so the document cannot be parsed",
-                            reason,
-                            exc,
-                        )
-                        raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                            reason
-                        ) from exc
-                    logger.warning(
-                        "Remote DeepDoc parse failed (%s); falling back to local", exc
-                    )
                     if callback:
                         # Reporting the fallback must never be able to prevent
                         # it: a progress sink that raises would otherwise turn a
@@ -834,14 +790,6 @@ class DeepDocParser(
                                 "DeepDoc fallback: %s",
                                 callback_exc,
                             )
-            elif ext == ".pdf" and not local_models_enabled:
-                # Nothing to recognize this PDF with: the local models are
-                # disabled and no remote server is configured. Raised here
-                # rather than after a local parse attempt, which is exactly the
-                # work the deployment turned off.
-                raise deepdoc_remote.DeepDocRemoteUnavailableError(
-                    deepdoc_remote.REASON_NOT_CONFIGURED
-                )
 
             metadata["deepdoc_backend"] = "local"
 

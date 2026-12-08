@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal, TypeVar, cast
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..models.task import Task
@@ -325,15 +325,17 @@ class TaskFileDeletionReport:
     the stored files deleted before the failure stay deleted: they are
     partially cleaned and must be re-run. A task whose files were deleted but
     whose parsed-document cache could not be removed afterwards is reported
-    ``failed`` too: the uploads are already gone, so a re-run of the same call
-    has only the cache removal left to do. A scope that could not be resolved
-    does not make a task ``failed``: the owner's unscoped cache directory is
-    cleared instead and the scoped one is left to its lifetime and the sweep,
-    with a warning naming the task. The cache removal covers the text as it
-    stood when the files went: the workspace's copy of a file is not deleted
-    with them, and a later read of that copy parses it again and stores a
-    fresh entry. ``busy`` and ``missing`` mean what they mean for
-    :class:`TaskContentRedactionReport`.
+    ``failed`` too, and so is one whose scope lookup ended on a database
+    driver error: the uploads are already gone, so a re-run of the same call
+    has only the cache removal left to do. A scope the resolver will not give
+    at all -- a workspace it reports gone, a persisted scope that does not
+    decode -- does not make a task ``failed``: the owner's unscoped cache
+    directory is cleared instead, the scoped one is left to its lifetime and
+    the sweep, and a warning names the task. Where the scope resolved, the
+    removal takes the text as it stood when the files went: the workspace's
+    copy of a file is not deleted with them, and a later read of that copy
+    parses it again and stores a fresh entry. ``busy`` and ``missing`` mean
+    what they mean for :class:`TaskContentRedactionReport`.
     """
 
     deleted: tuple[int, ...] = ()
@@ -372,11 +374,18 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
     lifetime and the sweep; that is the directory the warning reports as
     unreachable.
 
-    A database error while resolving is not that case: the scope snapshot is
-    read through its own session, and a failure there (a locked SQLite
-    database, a dropped connection) can succeed on the next attempt, so it is
-    raised for the caller to report ``failed`` -- the host re-runs the
-    deletion and the cache is removed then.
+    A database error is not that case, but only one the driver raises: the
+    scope snapshot is read through its own session, and a driver failure
+    there (:class:`sqlalchemy.exc.DBAPIError` -- a locked database, a dropped
+    connection) can succeed on the next attempt, so it is raised for the
+    caller to report ``failed`` -- the host re-runs the deletion and the cache
+    is removed then. Every other error reads as a scope that will not
+    resolve: an ORM result-shape error such as the ``NoResultFound`` a host
+    resolver's ``.one()`` raises for a workspace row that is gone answers the
+    same way on every re-run, so it takes the fallback above and reports
+    ``deleted``. A database error a host resolver raises outside SQLAlchemy
+    is not retried either, for the same reason: only one raised through
+    SQLAlchemy reaches the caller as ``failed``.
 
     A removal that raises still reaches the caller, which reports the task
     ``failed``: the directory is still there, and a re-run removes it.
@@ -385,7 +394,7 @@ def _remove_document_cache(task_id: int, owner_id: int) -> None:
         target = capture_workspace_cleanup_target(
             task_id, owner_id, prefer_active_scope=False
         )
-    except SQLAlchemyError:
+    except DBAPIError:
         raise
     except Exception:
         logger.warning(
@@ -418,14 +427,16 @@ def delete_task_content_files(
     task's owner and scope is removed with them: it holds the text parsed out
     of the files being deleted. That removal runs after the commit and can
     fail, which is reported as ``failed`` -- see
-    :class:`TaskFileDeletionReport`. A scope the resolver will not give is not
-    one of those failures: the owner's unscoped directory is cleared and the
-    scoped one is left to the sweep, because the files are already deleted and
-    a ``failed`` report would be re-run against the same stalled resolver
-    forever. The workspace's copy of a file is not deleted with it, so a later
-    read of that copy parses it again and stores a fresh entry: what this
-    guarantees is that no text of the file is left in the cache when it is
-    deleted, not that the task's remaining copy is never parsed again.
+    :class:`TaskFileDeletionReport`; a database driver error while resolving
+    the scope is reported the same way, and a re-run finishes the removal. A
+    scope the resolver will not give at all is not one of those failures: the
+    owner's unscoped directory is cleared and the scoped one is left to the
+    sweep, because the files are already deleted and a ``failed`` report
+    would be re-run against the same stalled resolver forever. The
+    workspace's copy of a file is not deleted with it, so a later read of
+    that copy parses it again and stores a fresh entry: where the scope
+    resolved, no text of the file is left in the cache when it is deleted,
+    though the task's remaining copy can still be parsed again.
 
     Blocking (database, object storage and filesystem I/O); async callers
     run it in a worker thread.

@@ -51,17 +51,18 @@ retries, which every deletion path here allows.
 
 A read still in flight when its task is deleted does not put a deleted
 file's text back: a write stores nothing once the path it was given is gone
-(:func:`_write_entry`), and a deletion removes a workspace before the cache
-directory. The check is only whether the path the reader asked for still
-exists before the write; the entry holds the parse snapshot's text and
-keeps it even if the file is replaced, until the entry's own TTL expires. A
-path outside the workspace that the deletion leaves in place -- an upload a
-knowledge base still holds, or a file under an allowed external directory --
-still exists, and its entry is written. The instant between the check and
-the write stays outside this. A deletion of the uploaded files alone leaves
-the workspace's copy of each file where it was, so reading that copy later
-is a new read and stores what it parses, which is what that deletion asks
-for.
+(:func:`_write_entry`), and the deletions that remove a workspace remove it
+before the cache directory. The check is only whether the path the reader
+asked for still exists before the write; the entry holds the parse snapshot's
+text and keeps it even if the file is replaced: its own TTL decides whether a
+later read still hits it, and on disk it stays like any other entry until the
+sweep removes it at the longer of the two lifetimes. A path outside the
+workspace that the deletion leaves in place -- an upload a knowledge base
+still holds, or a file under an allowed external directory -- still exists,
+and its entry is written. The instant between the check and the write stays
+outside this. A deletion of the uploaded files alone leaves the workspace's
+copy of each file where it was, so reading that copy later is a new read and
+stores what it parses, which is what that deletion asks for.
 
 A read copies the file to a temporary snapshot that keeps its name, then hashes
 and parses that snapshot, so the text an entry holds always comes from the
@@ -280,10 +281,12 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     kept, or outside one the deletion only unbound (an upload a knowledge base
     still holds, a file under an allowed external directory) -- still exists,
     and its entry is written; the entry holds the parse snapshot's text and
-    keeps it even if the file is replaced, until the entry's own TTL expires
-    (see the module docstring). The instant between that check and the write
-    stays outside this, and a files-only deletion leaves the workspace's copy
-    where it was, so a later read of that copy stores its text again.
+    keeps it even if the file is replaced: its own TTL decides whether a later
+    read still hits it, and on disk it stays like any other entry until the
+    sweep removes it at the longer of the two lifetimes (see the module
+    docstring). The instant between that check and the write stays outside
+    this, and a files-only deletion leaves the workspace's copy where it was,
+    so a later read of that copy stores its text again.
 
     A removal can also fail with the directory still where it was: a file
     published in the middle of it makes ``shutil.rmtree`` end on a directory
@@ -430,9 +433,11 @@ def cached_extraction(
     left in place -- an upload a knowledge base still holds, a file under an
     allowed external directory -- still exists, and its entry is written; the
     entry holds the parse snapshot's text and keeps it even if the file is
-    replaced, until the entry's own TTL expires. A path inside a workspace the
-    deletion removed is gone, and its text must not be put back on disk. The
-    instant between the check and the write stays outside this.
+    replaced: its own TTL decides whether a later read still hits it, and on
+    disk it stays like any other entry until the sweep removes it at the
+    longer of the two lifetimes. A path inside a workspace the deletion
+    removed is gone, and its text must not be put back on disk. The instant
+    between the check and the write stays outside this.
 
     Args:
         workspace: The workspace the read runs for; it defines the cache
@@ -815,23 +820,25 @@ def _write_entry(
 
     What the check asks is whether the path this read was given still exists
     before the write; the entry holds the parse snapshot's text and keeps it
-    even if the file is replaced, until the entry's own TTL expires. A path
-    that is no longer there was deleted while this read ran -- with the
-    workspace it lived in, which the deletion removed before the cache
-    directory, or on its own -- so nothing is stored. A path outside the
-    workspace that the deletion left in place -- an upload a knowledge base
-    still holds, or a file under an allowed external directory -- still exists,
-    and its entry is stored. The text or the parser's error this read produced
-    is unaffected; only the entry is skipped, and only the instant between this
-    check and the write is outside the guarantee. A probe that raises is part
-    of the write and treated like one: logged and dropped, so a source whose
-    permissions changed after the parse cannot replace the text this read
-    produced. An entry that would expire immediately is not stored either. A
-    write that fails for any reason -- a read-only directory, a full disk, a
-    replace that raises, a payload that cannot be serialized, a prune that
-    fails -- is logged and dropped: the text this call produced is already in
-    hand, so a cache that cannot be written costs the next read a parse, not
-    this one.
+    even if the file is replaced: its own TTL decides whether a later read
+    still hits it, and on disk it stays like any other entry until the sweep
+    removes it at the longer of the two lifetimes. A path that is no longer
+    there was deleted while this read ran -- with the workspace it lived in,
+    which the deletion removed before the cache directory, or on its own --
+    so nothing is stored. A path outside the workspace that the deletion left
+    in place -- an upload a knowledge base still holds, or a file under an
+    allowed external directory -- still exists, and its entry is stored. The
+    text or the parser's error this read produced is unaffected; only the
+    entry is skipped, and only the instant between this check and the write
+    is outside the guarantee. A probe that raises is part of the write and
+    treated like one: logged and dropped, so a source whose permissions
+    changed after the parse cannot replace the text this read produced. An
+    entry that would expire immediately is not stored either. A write that
+    fails for any reason -- a read-only directory, a full disk, a replace
+    that raises, a payload that cannot be serialized, a prune that fails --
+    is logged and dropped: the text this call produced is already in hand,
+    so a cache that cannot be written costs the next read a parse, not this
+    one.
     """
     if _ttl_for(entry, complete_ttl=complete_ttl, partial_ttl=partial_ttl) <= 0:
         return

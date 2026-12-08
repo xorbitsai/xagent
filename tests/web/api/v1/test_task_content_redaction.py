@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm.exc import NoResultFound
 
 from tests.shared.auth_database import auth_db_override
 from tests.shared.execution_scope import register_scope_resolver
@@ -955,19 +956,32 @@ def test_files_only_deletion_clears_the_parsed_document_cache(_roots: Path) -> N
     assert workspace.exists()
 
 
+@pytest.mark.parametrize(
+    "unresolvable_error",
+    [
+        RuntimeError("host workspace was removed"),
+        NoResultFound("No row was found when one was required"),
+    ],
+    ids=["runtime-error", "orm-no-result-found"],
+)
 def test_files_only_deletion_survives_an_unresolvable_scope(
-    _roots: Path, caplog: pytest.LogCaptureFixture
+    _roots: Path,
+    caplog: pytest.LogCaptureFixture,
+    unresolvable_error: Exception,
 ) -> None:
     """A scope that will not resolve must not turn a finished deletion into ``failed``.
 
     The files are already deleted when the cache is cleaned up, and a re-run
     asks the same resolver the same question, so a ``failed`` report would be
-    retried forever. The owner's unscoped directory is cleared instead -- the
-    fallback the full deletion degrades to -- and the scoped one is left to
-    its lifetime and the sweep, with a warning naming the task. A files-only
-    deletion keeps the workspace, so the capture must not report the missing
-    scoped workspace as an ERROR that needs reconciliation: one warning about
-    where the cache went is the whole story.
+    retried forever -- whether the resolver rejects with a plain error or an
+    ORM query of a workspace row that is gone raises ``NoResultFound``, which
+    is a SQLAlchemy error but not one the database driver reports. The owner's
+    unscoped directory is cleared instead -- the fallback the full deletion
+    degrades to -- and the scoped one is left to its lifetime and the sweep,
+    with a warning naming the task. A files-only deletion keeps the workspace,
+    so the capture must not report the missing scoped workspace as an ERROR
+    that needs reconciliation: one warning about where the cache went is the
+    whole story.
     """
     agent_id, full_key = _create_agent_with_key()
     task_id = _settled_task(full_key, agent_id)
@@ -982,7 +996,7 @@ def test_files_only_deletion_survives_an_unresolvable_scope(
     )
 
     def unresolvable(_task_id: str) -> None:
-        raise RuntimeError("host workspace was removed")
+        raise unresolvable_error
 
     register_scope_resolver(unresolvable)
     try:

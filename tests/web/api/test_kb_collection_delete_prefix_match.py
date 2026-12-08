@@ -160,3 +160,73 @@ def test_prefix_match_escapes_like_wildcards(tmp_path):
 
     assert likes
     assert all(s.count(" LIKE ") == s.count(" ESCAPE '/'") for s in likes)
+
+
+def test_existence_probe_scopes_to_caller_and_escapes_wildcards(tmp_path):
+    engine = create_engine("sqlite://")
+    UploadedFile.__table__.create(engine)
+    selects: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(_conn, _cursor, statement, *_rest):
+        if "SELECT" in statement:
+            selects.append(statement)
+
+    with Session(engine) as db:
+        kb_collection_service.collection_uploaded_file_exists_for_owner(
+            db, user_id=1, collection_name="my_kb"
+        )
+
+    assert selects
+    assert all("uploaded_files.user_id = ?" in s for s in selects)
+    assert all(s.count(" LIKE ") == s.count(" ESCAPE '/'") for s in selects)
+
+
+@pytest.mark.parametrize("wildcard", ["_", "%"])
+def test_wildcard_names_do_not_borrow_foreign_rows(
+    test_env, temp_uploads, tmp_path, wildcard
+):
+    """A LIKE metacharacter in the requested name must not reach other tenants' rows."""
+    app, headers, user, sessions = test_env
+    session = sessions()
+    try:
+        session.add(User(id=OTHER, username=f"u{OTHER}", password_hash="x"))
+        session.commit()
+    finally:
+        session.close()
+    theirs = _upload(
+        sessions,
+        tmp_path,
+        OTHER,
+        temp_uploads.resolve() / f"user_{OTHER}" / "x" / "a.txt",
+    )
+
+    session = sessions()
+    try:
+        assert not kb_collection_service.collection_uploaded_file_exists_for_owner(
+            session, user_id=user.id, collection_name=wildcard
+        )
+    finally:
+        session.close()
+    if wildcard == "_":
+        response = scale._delete_via_api(app, headers, "/api/kb/collections/_")
+        assert response.status_code == 404, response.text
+    assert _kept(sessions, *theirs) == (True, True)
+
+
+def test_underscore_name_own_row_under_its_dir_is_evidence(
+    test_env, temp_uploads, tmp_path
+):
+    """Positive control: the escaped prefix still matches the caller's own row."""
+    app, headers, user, sessions = test_env
+    own = _upload(
+        sessions,
+        tmp_path,
+        user.id,
+        temp_uploads.resolve() / f"user_{user.id}" / "_" / "a.txt",
+    )
+
+    response = scale._delete_via_api(app, headers, "/api/kb/collections/_")
+
+    assert response.status_code == 200, response.text
+    assert _kept(sessions, *own) == (False, False)

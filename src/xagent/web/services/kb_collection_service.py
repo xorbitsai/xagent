@@ -145,6 +145,58 @@ def _list_collection_uploaded_file_owner_ids_impl(
     return owner_ids
 
 
+def _collection_uploaded_file_exists_for_owner_impl(
+    db: Session,
+    *,
+    user_id: int,
+    collection_name: str,
+) -> bool:
+    """Whether the owner has a row under a collection dir, stopping at the first."""
+    try:
+        safe_collection = sanitize_path_component(collection_name, "collection")
+        collection_dir = get_upload_path(
+            "",
+            user_id=user_id,
+            collection=safe_collection,
+            create_if_not_exists=False,
+            collection_is_sanitized=True,
+        )
+        dirs = {str(collection_dir), str(collection_dir.resolve())}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "Skipping collection existence probe for %s: %s", collection_name, exc
+        )
+        return False
+
+    prefixes = tuple(d + os.sep for d in dirs)
+    try:
+        candidates = db.query(UploadedFile.storage_path).filter(
+            UploadedFile.user_id == user_id,
+            or_(
+                UploadedFile.storage_path.in_(dirs),
+                *(
+                    # PostgreSQL's LIKE would otherwise take a backslash as an escape.
+                    UploadedFile.storage_path.startswith(p, autoescape=True)
+                    for p in prefixes
+                ),
+            ),
+        )
+        for (storage_path,) in candidates.yield_per(64):
+            if not storage_path:
+                continue
+            if _path_belongs_to_collection_dir(
+                str(storage_path),
+                owner_id=user_id,
+                collection_name=safe_collection,
+            ):
+                return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to probe UploadedFile rows for %s: %s", collection_name, exc
+        )
+    return False
+
+
 class _RetentionError(Exception):
     """Carries a reason safe to return to API callers; the cause is only logged."""
 
@@ -546,6 +598,20 @@ def list_collection_uploaded_file_owner_ids(
     """List UploadedFile owners with files under a collection directory."""
     return _get_file_compatibility_facade().list_collection_uploaded_file_owner_ids(
         db,
+        collection_name=collection_name,
+    )
+
+
+def collection_uploaded_file_exists_for_owner(
+    db: Session,
+    *,
+    user_id: int,
+    collection_name: str,
+) -> bool:
+    """Whether ``user_id`` has an UploadedFile row under this collection's dir."""
+    return _collection_uploaded_file_exists_for_owner_impl(
+        db,
+        user_id=user_id,
         collection_name=collection_name,
     )
 

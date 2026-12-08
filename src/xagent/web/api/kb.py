@@ -153,6 +153,7 @@ from ..services.db_runtime import run_db_io_cancellation_safe
 from ..services.google_drive_download import download_google_workspace_file
 from ..services.kb_collection_service import (
     classify_collection_physical_cleanup,
+    collection_uploaded_file_exists_for_owner,
     delete_collection_physical_dir,
     delete_collection_uploaded_files,
     list_collection_uploaded_file_owner_ids,
@@ -6074,8 +6075,8 @@ def _caller_owns_collection_storage(
     ).exists():
         return True
     # Rows can outlive their physical dir once bytes move to the durable store.
-    return db is not None and user_id in list_collection_uploaded_file_owner_ids(
-        db, collection_name=collection_name
+    return db is not None and collection_uploaded_file_exists_for_owner(
+        db, user_id=user_id, collection_name=collection_name
     )
 
 

@@ -1,8 +1,8 @@
 """Resolve a connector's external account identity for the model context.
 
 Providers expose who the connection belongs to through their own tools. Only
-HubSpot is wired up today. Its response field names are unverified against a
-real sample, so every parsing rule lives in ``_HUBSPOT_TOOL_RULES`` below.
+HubSpot is wired up today. HubSpot does not document these response fields,
+so every parsing rule lives in ``_HUBSPOT_TOOL_RULES`` below.
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ _MAX_NAME_LENGTH = 100
 _PORTAL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Keys follow live mcp.hubspot.com responses, where ``accountId`` is the portal
-# (Hub) ID. Only these exact keys count: ``userId``/``ownerId`` never do.
+# (Hub) ID. Only these exact keys count: ``userId``/``ownerId``/``accountName``
+# never do.
 _HUBSPOT_TOOL_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "get_organization_details": {
         "id_keys": ("portalid", "hubid", "accountid", "portal_id", "hub_id"),
@@ -38,11 +39,9 @@ _HUBSPOT_TOOL_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "portalname",
             "hubname",
             "companyname",
-            "accountname",
             "portal_name",
             "hub_name",
             "company_name",
-            "account_name",
         ),
         "containers": (
             "accountinformation",

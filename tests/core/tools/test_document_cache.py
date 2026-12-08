@@ -2769,11 +2769,13 @@ class TestSingleDocumentRemoval:
     def test_the_empty_directory_and_the_temporary_files_stay(
         self, tmp_path, cache_root
     ):
-        """Only names starting with the digest go; the sweep keeps the rest.
+        """Only entries go; the directory and the temporary files stay.
 
         An empty directory is the sweep's to remove, and a temporary file a
-        killed write left behind is removed by its own age, so a removal that
-        leaves both alone must not raise and must not take them.
+        killed write left behind is removed by its own age -- whether it is the
+        dot-prefixed name a write uses or one that starts with the digest but
+        is not an entry -- so a removal that leaves both alone must not raise
+        and must not take them.
         """
         workspace = make_workspace(
             tmp_path, owner_user_id=7, scope_segments=("team-9",)
@@ -2782,15 +2784,20 @@ class TestSingleDocumentRemoval:
         cached_extraction(
             workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("text")
         )
+        digest = hashlib.sha256(b"bytes").hexdigest()
         entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
-        temp_file = entry.parent / f".{entry.name}.dead.tmp"
-        temp_file.write_text("{}", encoding="utf-8")
+        left_behind = [
+            entry.parent / f".{entry.name}.dead.tmp",
+            entry.parent / f"{digest}-x.tmp",
+        ]
+        for temp_file in left_behind:
+            temp_file.write_text("{}", encoding="utf-8")
 
-        remove_cached_document(7, ("team-9",), hashlib.sha256(b"bytes").hexdigest())
+        remove_cached_document(7, ("team-9",), digest)
 
         assert not entry.exists()
         assert entry.parent.is_dir()
-        assert temp_file.is_file()
+        assert all(temp_file.is_file() for temp_file in left_behind)
 
     @pytest.mark.skipif(
         os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),

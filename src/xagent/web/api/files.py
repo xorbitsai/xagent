@@ -2681,13 +2681,11 @@ async def backfill_files(
 def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
     """Name the upload a cache warning is about, without its path.
 
-    Only an id this system wrote for an upload is written back: the canonical
-    36-character spelling of a UUID, lowercase and hyphenated, which points at
-    nothing on disk. ``uuid.UUID`` also parses spellings the system never
-    writes -- no hyphens, braces around it, underscores between digits -- and a
-    row from before UUIDs may carry the file's own name as its id just as a
-    legacy route id *is* the deleted file's path, so anything else names the
-    upload the same way a row with no canonical id does.
+    Only the canonical 36-character spelling of a UUID this system writes is
+    repeated: it points at nothing on disk. ``uuid.UUID`` also parses spellings
+    the system never writes, and a row from before UUIDs may carry the file's
+    own name as its id, just as a legacy route id *is* the deleted file's path.
+    Everything else is named the way a row with no id at all is.
     """
     if file_record is None:
         return "a legacy upload"
@@ -2754,11 +2752,11 @@ def _document_cache_local_sha256(
         if not file_path.is_file():
             return None
         return content_sha256(file_path)
-    except OSError:
+    except OSError as exc:
         logger.warning(
-            "Could not hash the local file of %s for the document cache; its "
-            "entries are left to their lifetime and the sweep",
+            "Could not hash the local file of %s for the document cache (%s)",
             subject,
+            type(exc).__name__,
         )
         return None
 
@@ -2772,37 +2770,20 @@ def _remove_document_cache_entries(
     """Delete the entries that hold a deleted file's text.
 
     The owner is the file's, not the caller's: an admin may be deleting someone
-    else's file, and it was that owner's reads that wrote the entries. Its reads
-    ran under the owner's unscoped directory or, when the file belongs to a
-    task, under that task's scope, so both are cleared -- with the same scope
+    else's file, and it was that owner's reads that wrote the entries. Those
+    reads ran under the owner's unscoped directory or, when the file belongs to
+    a task, under that task's scope, so both are cleared with the same scope
     capture the other deletion paths use. Two candidate scopes can name one
-    directory: a host that scopes its tasks with the trailing per-task segment
-    gets that segment dropped, so the directory is visited once, not once per
-    scope.
+    directory, which is then visited once.
 
-    ``subject`` names the upload in the warnings: the record's file id when it
-    is the canonical UUID this system writes, or the same phrase for a legacy
-    path and for a row whose id is something else, which can be the file's
-    name. ``task_id`` is read off the row before it is deleted and passed in,
-    so nothing here reads an object that is already gone.
-
-    A scope that will not resolve does not reach the caller: the file and its
-    row are already deleted, so a retry finds nothing and answers 404, and
-    raising would report a deletion that did happen as a failure. The unscoped
-    directory is cleared instead and the scoped one is left to its lifetime and
-    the sweep, with a warning naming the task. That covers every error,
-    including a database driver error -- unlike the files-only task deletion,
-    which reports one and leaves the host a re-run to finish with; a synchronous
-    delete request has no such re-run.
-
-    A removal that fails does not reach the caller either, and does not skip
-    the directories after it: one directory that cannot be cleared says nothing
-    about the next, which may be the one holding the text. Naming the directory
-    is part of that same per-directory guard -- it is the cache root and the
-    scope, and a directory that cannot be named cannot be cleared -- so a
-    failure there earns the same warning and moves on. Each failure is one
-    warning naming the upload but never its name or path, and what it left is
-    removed by the sweep.
+    A scope that will not resolve, and a removal that fails, do not reach the
+    caller: the file and its row are already deleted, so a retry finds nothing
+    and answers 404, and -- unlike the files-only task deletion, which reports a
+    failure the host can re-run -- there is nothing left here to re-run. One
+    directory that cannot be cleared does not skip the next, which may be the
+    one holding the text; naming a directory is part of that same per-directory
+    guard, since a directory that cannot be named cannot be cleared. Each
+    failure is one warning naming the upload but never its name or path.
     """
     scopes: list[tuple[str, ...]] = [()]
     if task_id is not None:
@@ -2810,16 +2791,16 @@ def _remove_document_cache_entries(
             target = capture_workspace_cleanup_target(
                 task_id, owner_user_id, prefer_active_scope=False
             )
-        except Exception:
+        except Exception as exc:
             # Not raised to the caller even for a driver error: the file and
             # its row are already deleted, and a retry of the request would
             # only find 404, so this one deletion is reported as done.
             logger.warning(
-                "Task %s scope did not resolve; the document cache entries of "
-                "%s in that scope are left to their lifetime and the sweep",
+                "Task %s scope did not resolve (%s); the document cache entries "
+                "of %s in that scope were not removed",
                 task_id,
+                type(exc).__name__,
                 subject,
-                exc_info=True,
             )
         else:
             # A fresh capture always records the scope as a tuple; only a
@@ -2836,8 +2817,7 @@ def _remove_document_cache_entries(
             remove_cached_document(owner_user_id, scope_segments, sha256)
         except Exception as exc:
             logger.warning(
-                "Could not remove the document cache entries of %s in one "
-                "scope (%s); they are left to their lifetime and the sweep",
+                "Could not remove the document cache entries of %s in one scope (%s)",
                 subject,
                 type(exc).__name__,
             )

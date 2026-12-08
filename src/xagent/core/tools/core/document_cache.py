@@ -95,12 +95,15 @@ out. The check that runs before the key's lock reports a miss and leaves such
 a file alone: another reader may be replacing it at that moment. The check
 under that lock logs one line -- the entry's name and the exception's type,
 never its contents -- and removes the file, best effort, before the read parses
-the document and replaces it. Removal happens only under the key's lock, never
-in the check that runs before taking it, so one reader cannot delete an entry
-another reader has just written for the same key. Pruning follows that rule
-too: a write that finds an expired sibling takes that sibling's lock without
-waiting -- skipping it while a reader holds it -- and looks at its age again
-before removing it.
+the document and replaces it. A reader's removal of a corrupt entry happens
+only under the key's lock, never in the check that runs before taking it, so
+one reader cannot delete an entry another reader has just written for the same
+key. Pruning follows that rule too: a write that finds an expired sibling takes
+that sibling's lock without waiting -- skipping it while a reader holds it --
+and looks at its age again before removing it. The deletion paths take no key's
+lock: a whole scope directory goes at once (:func:`remove_cached_documents`)
+and one document's entries go one by one (:func:`remove_cached_document`), as
+each function says.
 
 Writing is best effort in the same way. An entry is written atomically next to
 its final name, so a reader sees either the previous entry or the complete new
@@ -337,22 +340,18 @@ def remove_cached_document(
     entries are the names in the scope directory that start with that digest,
     whatever the suffix and variant each of them is for. Because the name is
     addressed by content rather than by file, a second file in the same owner
-    and scope holding the same bytes has its entry removed along with this
-    one, whatever that file's own suffix and variant, and its next read parses
-    the document again -- the same outcome as that read's entry being missing.
+    and scope holding the same bytes has its entry removed too, and its next
+    read parses the document again.
 
-    The directory itself stays, even when this leaves it empty: the sweep
-    removes an empty one, and another task of the scope may be writing to it
-    in the same instant. Temporary files a killed write left behind are not
-    this call's to remove either; the sweep removes those by their own age.
-    Nothing here takes a key's lock, so a read running now can publish its
-    entry while or after this runs, and what it publishes is what it parses.
+    The directory itself stays, even when this leaves it empty, and temporary
+    files a killed write left behind are not this call's to remove. Nothing
+    here takes a key's lock, so a read running now can publish its entry while
+    or after this runs.
 
     The directory is listed here rather than matched with ``Path.glob``, which
     answers a directory it cannot enumerate as an empty one and hides the
     failure from the caller: an entry that is there would then outlive the
-    removal without a warning. A directory that is not there holds no entry
-    and is a success.
+    removal without a warning. A directory that is not there is a success.
 
     Args:
         owner_user_id: The owner whose scope directory to remove entries from.

@@ -1931,12 +1931,6 @@ def document_cache_root(tmp_path, monkeypatch):
     monkeypatch.setenv("XAGENT_STORAGE_ROOT", str(tmp_path / "storage"))
 
 
-@pytest.fixture
-def scope_resolver():
-    """The resolver installer, reset by the autouse fixture after each test."""
-    yield register_scope_resolver
-
-
 def _upload_pdf(
     client: TestClient, headers: dict, filename: str, content: bytes
 ) -> str:
@@ -2079,6 +2073,28 @@ def _spy_on_content_sha256(monkeypatch) -> list[Path]:
     return hashed
 
 
+def _cache_warnings(caplog, needle: str) -> list[logging.LogRecord]:
+    """The warnings this module logged whose message contains ``needle``."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == "xagent.web.api.files"
+        and record.levelno == logging.WARNING
+        and needle in record.getMessage()
+    ]
+
+
+def _make_legacy_row(test_app: FastAPI, file_id: str) -> None:
+    """Turn one row into the one an upload from before checksums left."""
+    _set_file_row(
+        test_app,
+        file_id,
+        checksum=None,
+        storage_key=None,
+        storage_status="legacy",
+    )
+
+
 class TestDeleteFileClearsDocumentCache:
     """Deleting one upload takes the text read_file cached for it along."""
 
@@ -2089,7 +2105,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         monkeypatch,
     ):
         """The verified checksum names the entries; both of its directories go.
@@ -2133,7 +2148,7 @@ class TestDeleteFileClearsDocumentCache:
             resolved_keys.append(task_key)
             return ExecutionScope(workspace_segments=("team-9",))
 
-        scope_resolver(resolver)
+        register_scope_resolver(resolver)
 
         response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
 
@@ -2158,13 +2173,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 local bytes only"
         file_id = _upload_pdf(client, auth_headers, "local-only.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         local_path = Path(str(_file_row(test_app, file_id).storage_path))
         assert local_path.is_file()
         removed = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
@@ -2199,13 +2208,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 hashed without a connection"
         file_id = _upload_pdf(client, auth_headers, "released.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
         request_sessions = []
         request_get_db = test_app.dependency_overrides[get_db]
@@ -2256,13 +2259,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 deleted twice"
         file_id = _upload_pdf(client, auth_headers, "twice.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
         assert entry.is_file()
         real_content_sha256 = files_module.content_sha256
@@ -2304,13 +2301,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 bytes already gone"
         file_id = _upload_pdf(client, auth_headers, "gone.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         local_path = Path(str(_file_row(test_app, file_id).storage_path))
         local_path.unlink()
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
@@ -2370,13 +2361,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 cache turned off"
         file_id = _upload_pdf(client, auth_headers, "turned-off.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
         hashed = _spy_on_content_sha256(monkeypatch)
         monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
@@ -2405,13 +2390,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 cache directory never written"
         file_id = _upload_pdf(client, auth_headers, "never-written.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         assert not cache_dir_for_scope(admin_user.id, ()).exists()
         hashed = _spy_on_content_sha256(monkeypatch)
 
@@ -2492,7 +2471,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         monkeypatch,
     ):
         """The unscoped directory is both candidates when the task has no scope."""
@@ -2510,13 +2488,57 @@ class TestDeleteFileClearsDocumentCache:
             return real_remove(owner_user_id, scope_segments, sha256)
 
         monkeypatch.setattr(files_module, "remove_cached_document", spy)
-        scope_resolver(lambda _task_key: ExecutionScope())
+        register_scope_resolver(lambda _task_key: ExecutionScope())
 
         response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
 
         assert response.status_code == 200, response.text
         assert asked == [()]
         assert not entry.exists()
+
+    def test_a_task_with_no_resolver_clears_the_unscoped_directory(
+        self,
+        client,
+        test_db,
+        temp_uploads_dir,
+        document_cache_root,
+        auth_headers,
+        caplog,
+        monkeypatch,
+    ):
+        """Without a host resolver the persisted snapshot decides, and says none.
+
+        That is the default deployment: the task carries no scope, so the only
+        directory to clear is the unscoped one and the entries under another
+        scope stay. A scope that is simply not there is not a scope that failed
+        to resolve, so nothing is warned about.
+        """
+        admin_user, test_app = test_db
+        content = b"%PDF-1.4 no resolver registered"
+        file_id = _upload_pdf(client, auth_headers, "no-resolver.pdf", content)
+        task_id = _task_for(test_app, admin_user.id)
+        _set_file_row(test_app, file_id, task_id=task_id)
+        sha256 = hashlib.sha256(content).hexdigest()
+        unscoped = _cache_entry(admin_user.id, (), sha256)
+        scoped = _cache_entry(admin_user.id, ("team-9",), sha256)
+        real_remove = files_module.remove_cached_document
+        asked: list[tuple[str, ...]] = []
+
+        def spy(owner_user_id, scope_segments, digest):
+            asked.append(tuple(scope_segments))
+            return real_remove(owner_user_id, scope_segments, digest)
+
+        monkeypatch.setattr(files_module, "remove_cached_document", spy)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
+            response = client.delete(f"/api/files/{file_id}", headers=auth_headers)
+
+        assert response.status_code == 200, response.text
+        assert asked == [()]
+        assert not unscoped.exists()
+        assert scoped.is_file()
+        assert _cache_warnings(caplog, "scope did not resolve") == []
 
     def test_a_host_scope_that_names_one_directory_is_cleared_once(
         self,
@@ -2525,7 +2547,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         monkeypatch,
     ):
         """A per-task scope and the unscoped one can name the same directory.
@@ -2548,7 +2569,7 @@ class TestDeleteFileClearsDocumentCache:
             return real_remove(owner_user_id, scope_segments, sha256)
 
         monkeypatch.setattr(files_module, "remove_cached_document", spy)
-        scope_resolver(
+        register_scope_resolver(
             lambda _task_key: ExecutionScope(workspace_segments=("tasks", str(task_id)))
         )
 
@@ -2577,7 +2598,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         caplog,
         scope_error,
     ):
@@ -2585,8 +2605,9 @@ class TestDeleteFileClearsDocumentCache:
 
         A retry of the request answers 404 and the host has no re-run of its
         own, so a scope that will not resolve -- a plain error or the database
-        driver's own -- leaves a warning naming the task, clears the owner's
-        unscoped directory, and leaves the scoped one to the sweep.
+        driver's own -- clears the owner's unscoped directory, leaves the
+        scoped one to the sweep, and earns one warning that names the task and
+        the error's type, not the error itself or its traceback.
         """
         admin_user, test_app = test_db
         content = b"%PDF-1.4 scoped document"
@@ -2600,7 +2621,7 @@ class TestDeleteFileClearsDocumentCache:
         def unresolvable(_task_key: str):
             raise scope_error
 
-        scope_resolver(unresolvable)
+        register_scope_resolver(unresolvable)
         caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
@@ -2609,15 +2630,12 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert not unscoped.exists()
         assert scoped.is_file()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "scope did not resolve" in record.getMessage()
-        ]
+        warnings = _cache_warnings(caplog, "scope did not resolve")
         assert len(warnings) == 1
         assert f"Task {task_id} scope did not resolve" in warnings[0].getMessage()
+        assert type(scope_error).__name__ in warnings[0].getMessage()
+        assert warnings[0].exc_info is None
+        assert str(scope_error) not in caplog.text
 
     def test_a_failing_cache_removal_still_deletes_the_file(
         self,
@@ -2649,13 +2667,9 @@ class TestDeleteFileClearsDocumentCache:
         # The sweep is what removes it now, and the warning does not say which
         # file left it there.
         assert entry.is_file()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert file_id in warnings[0].getMessage()
         assert "unremovable.pdf" not in caplog.text
@@ -2778,13 +2792,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 unreadable local bytes"
         file_id = _upload_pdf(client, auth_headers, "unreadable.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         local_path = Path(str(_file_row(test_app, file_id).storage_path))
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
         assert local_path.is_file()
@@ -2799,13 +2807,7 @@ class TestDeleteFileClearsDocumentCache:
         assert not _row_exists(test_app, file_id)
         # The digest could not be taken, so the entry stays for the sweep.
         assert entry.is_file()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not hash the local file" in record.getMessage()
-        ]
+        warnings = _cache_warnings(caplog, "Could not hash the local file")
         assert len(warnings) == 1
         assert "unreadable.pdf" not in caplog.text
         assert str(local_path) not in caplog.text
@@ -2832,13 +2834,7 @@ class TestDeleteFileClearsDocumentCache:
         admin_user, test_app = test_db
         content = b"%PDF-1.4 directory without search permission"
         file_id = _upload_pdf(client, auth_headers, "unsearchable.pdf", content)
-        _set_file_row(
-            test_app,
-            file_id,
-            checksum=None,
-            storage_key=None,
-            storage_status="legacy",
-        )
+        _make_legacy_row(test_app, file_id)
         local_path = Path(str(_file_row(test_app, file_id).storage_path))
         entry = _cache_entry(admin_user.id, (), hashlib.sha256(content).hexdigest())
         assert local_path.is_file()
@@ -2855,13 +2851,7 @@ class TestDeleteFileClearsDocumentCache:
         assert not _row_exists(test_app, file_id)
         # The digest could not be taken, so the entry stays for the sweep.
         assert entry.is_file()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not hash the local file" in record.getMessage()
-        ]
+        warnings = _cache_warnings(caplog, "Could not hash the local file")
         assert len(warnings) == 1
         # The local unlink fails on the same directory, and that warning is the
         # pre-existing one that names the path; this one names no file.
@@ -2902,13 +2892,9 @@ class TestDeleteFileClearsDocumentCache:
 
         assert response.status_code == 200, response.text
         assert not legacy_path.exists()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert "a legacy upload" in warnings[0].getMessage()
         assert "legacy.pdf" not in caplog.text
@@ -2976,13 +2962,9 @@ class TestDeleteFileClearsDocumentCache:
 
         assert response.status_code == 200, response.text
         assert not path.exists()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert "a legacy upload" in warnings[0].getMessage()
         assert "historical.pdf" not in caplog.text
@@ -2995,7 +2977,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         monkeypatch,
         caplog,
     ):
@@ -3024,7 +3005,9 @@ class TestDeleteFileClearsDocumentCache:
         monkeypatch.setattr(
             files_module, "remove_cached_document", fail_the_unscoped_directory
         )
-        scope_resolver(lambda _task_key: ExecutionScope(workspace_segments=("team-9",)))
+        register_scope_resolver(
+            lambda _task_key: ExecutionScope(workspace_segments=("team-9",))
+        )
         caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
@@ -3033,13 +3016,9 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert unscoped.is_file()
         assert not scoped.exists()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert file_id in warnings[0].getMessage()
 
@@ -3050,7 +3029,6 @@ class TestDeleteFileClearsDocumentCache:
         temp_uploads_dir,
         document_cache_root,
         auth_headers,
-        scope_resolver,
         monkeypatch,
         caplog,
     ):
@@ -3082,7 +3060,9 @@ class TestDeleteFileClearsDocumentCache:
             "cache_dir_for_scope",
             fail_to_name_the_unscoped_directory,
         )
-        scope_resolver(lambda _task_key: ExecutionScope(workspace_segments=("team-9",)))
+        register_scope_resolver(
+            lambda _task_key: ExecutionScope(workspace_segments=("team-9",))
+        )
         caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="xagent.web.api.files"):
@@ -3092,13 +3072,9 @@ class TestDeleteFileClearsDocumentCache:
         assert not _row_exists(test_app, file_id)
         assert unscoped.is_file()
         assert not scoped.exists()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert file_id in warnings[0].getMessage()
         assert "OSError" in warnings[0].getMessage()
@@ -3139,13 +3115,9 @@ class TestDeleteFileClearsDocumentCache:
         assert response.status_code == 200, response.text
         assert not _row_exists(test_app, file_id)
         assert entry.is_file()
-        warnings = [
-            record
-            for record in caplog.records
-            if record.name == "xagent.web.api.files"
-            and record.levelno == logging.WARNING
-            and "Could not remove the document cache entries" in record.getMessage()
-        ]
+        warnings = _cache_warnings(
+            caplog, "Could not remove the document cache entries"
+        )
         assert len(warnings) == 1
         assert "PermissionError" in warnings[0].getMessage()
 

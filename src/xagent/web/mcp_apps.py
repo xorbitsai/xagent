@@ -667,6 +667,7 @@ _CANONICAL_EMPTY_SERVER_FIELDS = (
     "runtime_input_schema",
     "runtime_bindings",
     "signed_uploads",
+    "allowed_tools",
     "docker_url",
     "docker_image",
     "docker_environment",

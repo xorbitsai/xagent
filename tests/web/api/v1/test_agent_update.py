@@ -250,6 +250,30 @@ _REFUSALS = [
         )
         for field in ("suggested_prompts", "prompt_context_fields")
     ),
+    (
+        "suggested-prompts-over-1000",
+        {"suggested_prompts": ["p"] * 1001},
+        422,
+        "at most 1000 items",
+    ),
+    (
+        "suggested-prompt-over-absolute",
+        {"suggested_prompts": ["x" * 10_001]},
+        422,
+        "at most 10000 characters",
+    ),
+    ("suggested-prompt-nul", {"suggested_prompts": ["a\x00b"]}, 422, "NUL"),
+    (
+        "prompt-context-duplicate-name",
+        {
+            "prompt_context_fields": [
+                {"name": "a", "max_length": 1},
+                {"name": "a", "max_length": 2},
+            ]
+        },
+        422,
+        "names must be unique",
+    ),
     ("instructions-too-long", {"instructions": "x" * 10_001}, 400, _TOO_LONG),
     ("description-too-long", {"description": "x" * 10_001}, 400, _TOO_LONG),
     ("name-taken", {"name": "taken"}, 400, _TAKEN),

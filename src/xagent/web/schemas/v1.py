@@ -430,11 +430,12 @@ V1_AGENT_TEXT_ABSOLUTE_MAX_CHARS = 1_000_000
 # against the stored list.
 V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS = 20
 V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS = 500
-# Cheap rejection of garbage at the request body, far above any legitimate
-# list. It is not a business limit: those are applied by the service against
-# the stored value, so a list the web app saved can be sent back unchanged.
+# A cheap rejection at the request body, far above any legitimate list. It is
+# not a business limit: those are applied by the service against the stored
+# value, so a list the web app saved can be sent back unchanged unless it is
+# over these bounds.
 V1_AGENT_LIST_ABSOLUTE_MAX_ITEMS = 1000
-V1_AGENT_LIST_ITEM_ABSOLUTE_MAX_CHARS = 100_000
+V1_AGENT_LIST_ITEM_ABSOLUTE_MAX_CHARS = 10_000
 
 
 def _reject_unstorable_text(value: str) -> str:
@@ -607,14 +608,21 @@ class V1AgentUpdateRequest(BaseModel):
         default=None,
         description=(
             "The questions the chat widget and the share page offer visitors "
-            "to click. The list replaces the stored one: send `[]` to clear "
-            "it, omit the field to keep it; null returns 400. At most 20 "
-            "entries, each 1-500 characters. A stored entry that is sent back "
-            "as it is stays as it is and is not checked, and the list is "
-            "refused for its length only when it has more than 20 entries and "
-            "more than the stored list. An entry that is new to the list must "
-            "be 1-500 characters. A list over 1000 entries or an entry over "
-            "100000 characters is always refused."
+            "to click. The A2A agent card also shows the first five entries "
+            "that are not blank as examples. The list replaces the stored one: "
+            "send `[]` to clear it, omit the field to keep it; null returns "
+            "400. The stored list is compared as `GET /v1/agents/{agent_id}` "
+            "returns it. Each time the request holds an entry more often than "
+            "the stored list does, that extra entry is new, and a new entry "
+            "must be 1-500 characters long and not only whitespace; the other "
+            "entries are not checked. The list may have at "
+            "most 20 entries unless it has no more entries than the stored "
+            "list. A request that breaks either rule returns 400 "
+            "`invalid_input` and changes nothing, so the list GET returns can "
+            "be sent back unchanged. A list over 1000 entries, an entry over "
+            "10000 characters, or an entry that contains a NUL character "
+            "returns 422 `invalid_input` before these rules are checked, "
+            "whatever the stored list holds."
         ),
     )
     prompt_context_fields: Optional[PromptContextFieldList] = Field(
@@ -624,12 +632,23 @@ class V1AgentUpdateRequest(BaseModel):
             "task, each with its maximum length, and the description of each "
             "field given to the agent. A caller with a signature may send any "
             "field; the descriptions apply to it too. The list replaces the "
-            "stored one and has the same shape as in `POST /v1/agents`: send "
-            "`[]` to clear it, omit the field to keep it; null returns 400. "
-            "The list is read when a task starts, a new chat widget "
-            "conversation included, and again when a later message to a task "
-            "sends `prompt_context`. Context a task already stored is not "
-            "checked again."
+            "stored one: send `[]` to clear it, omit the field to keep it; "
+            "null returns 400. It has at most 32 entries, and no two entries "
+            "have the same `name`. Each entry is an object with `name`, 1-64 "
+            "characters that start with an ASCII letter or `_` and hold only "
+            "ASCII letters, digits, `_`, `.` and `-`; `max_length`, an integer "
+            "from 1 to 1024; and an optional `description`. Leading and "
+            "trailing whitespace is removed from `description`, and a "
+            "description that is then empty is stored as null. Otherwise it "
+            "may be at most 200 characters and must not contain a backtick, a "
+            "control or format character, or a line or paragraph separator. "
+            "Other keys of an entry are ignored and not stored. A list that "
+            "breaks one of these rules returns 422 `invalid_input` and "
+            "changes nothing; a list equal to the stored one after this "
+            "normalization is not written. The list is read when a task "
+            "starts, a new chat widget conversation included, and again when "
+            "a later message to a task sends `prompt_context`. Context a task "
+            "already stored is not checked again."
         ),
     )
 

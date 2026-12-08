@@ -1,6 +1,6 @@
 """SDK management endpoints for user-owned agents."""
 
-from typing import Any
+from typing import Any, assert_never
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 
@@ -30,7 +30,7 @@ from ...services.agent_management import (
     AgentConnectorsSnapshot,
     AgentCreateSpec,
     AgentDetailSnapshot,
-    AgentListTooLongError,
+    AgentListLimitError,
     AgentManagementRuntime,
     AgentResponseSnapshot,
     AgentSummarySnapshot,
@@ -359,16 +359,19 @@ async def update_agent(
             f"{e.field} can be at most {e.limit} characters unless it is no "
             f"longer than the stored {e.field}.",
         )
-    except AgentListTooLongError as e:
+    except AgentListLimitError as e:
         if e.kind == "count":
             message = (
                 f"{e.field} can have at most {e.limit} entries unless it has "
                 f"no more than the stored {e.field}."
             )
-        else:
+        elif e.kind == "item_length":
             message = (
-                f"A new entry of {e.field} must be 1 to {e.limit} characters long."
+                f"A new entry of {e.field} must be 1 to {e.limit} characters "
+                "long and not only whitespace."
             )
+        else:
+            assert_never(e.kind)
         raise V1ApiError(V1ErrorCode.INVALID_INPUT, 400, message)
     except DuplicateAgentNameError:
         raise V1ApiError(

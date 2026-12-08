@@ -114,21 +114,25 @@ class AgentTextTooLongError(ValueError):
         self.limit = limit
 
 
-class AgentListTooLongError(ValueError):
+AgentListLimitKind = Literal["count", "item_length"]
+
+
+class AgentListLimitError(ValueError):
     """Raised when a list field would grow past its limit, or take an entry
     that is not allowed.
 
-    ``kind`` is ``"count"`` when the list has more than ``limit`` entries and
-    more than the stored list, and ``"item_length"`` when an entry that is new
-    to the list is not 1 to ``limit`` characters long. An entry the stored list
+    ``field`` names the list field. ``kind`` is ``"count"`` when the list has
+    more than ``limit`` entries and more than the stored list, and
+    ``"item_length"`` when an entry that is new to the list is empty, only
+    whitespace, or longer than ``limit`` characters. An entry the stored list
     already holds is never refused.
     """
 
-    def __init__(self, field: str, limit: int, kind: str) -> None:
+    def __init__(self, field: str, limit: int, kind: AgentListLimitKind) -> None:
         super().__init__(f"{field}: {kind}")
         self.field = field
         self.limit = limit
-        self.kind = kind
+        self.kind: AgentListLimitKind = kind
 
 
 class ModelSlotsUnusableError(ValueError):
@@ -1234,23 +1238,33 @@ def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
     """Refuse a ``suggested_prompts`` list that adds an unusable entry or grows
     past the limit.
 
-    An entry is new when the request holds it more often than the stored list
-    does (counted per exact string), so copying a stored entry that is not
-    allowed does not get it past the check. Stored entries are kept as they
-    are. A stored value that is not a list counts as empty.
+    The stored value is read as ``GET /v1/agents/{agent_id}`` reads it
+    (``ensure_list(stored) or []``): a stored list of one entry that holds a
+    whole list as text counts as that list's entries, a stored string counts
+    as the list it parses to or as one entry, an entry that is not a string
+    counts as its string form, and any other value that is not a list counts
+    as empty. So a list sent back as GET returned it adds no entry.
+
+    An entry is new when the request holds it more often than that list does
+    (counted per exact string), so copying a stored entry that is not allowed
+    does not get it past the check. A new entry is refused when it is empty or
+    only whitespace, or longer than the limit as sent. Stored entries are kept
+    as they are.
     """
-    stored_list = stored if isinstance(stored, list) else []
-    remaining = Counter(item for item in stored_list if isinstance(item, str))
+    # Read as GET /v1/agents/{agent_id} reads it, so a list sent back as GET
+    # returned it adds no entry.
+    stored_list = ensure_list(stored) or []
+    remaining = Counter(stored_list)
     for item in requested:
         if remaining[item] > 0:
             remaining[item] -= 1
             continue
-        if not 1 <= len(item) <= V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS:
-            raise AgentListTooLongError(
+        if not item.strip() or len(item) > V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS:
+            raise AgentListLimitError(
                 "suggested_prompts", V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS, "item_length"
             )
     if len(requested) > max(V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, len(stored_list)):
-        raise AgentListTooLongError(
+        raise AgentListLimitError(
             "suggested_prompts", V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, "count"
         )
 
@@ -1662,7 +1676,7 @@ class AgentManagementRuntime:
         """Change the name, description, instructions, execution mode, model
         slots, suggested prompts or prompt context fields of an agent.
 
-        Raises :class:`AgentTextTooLongError`, :class:`AgentListTooLongError`,
+        Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
         :class:`DuplicateAgentNameError` or :class:`ModelSlotsUnusableError`
         when a change is refused;
         :meth:`_update_agent_sync` has the contract.
@@ -1705,7 +1719,7 @@ class AgentManagementRuntime:
         whole. A ``suggested_prompts`` that differs from the stored list is
         checked after the text lengths and before the name
         (:func:`_check_suggested_prompts`): only entries new to the list are
-        checked, and a refusal raises :class:`AgentListTooLongError` with
+        checked, and a refusal raises :class:`AgentListLimitError` with
         nothing written.
 
         ``changes["models"]`` maps only the slots the request named to a model

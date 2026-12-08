@@ -1159,6 +1159,7 @@ class TestParseDocumentRemoteFailures:
         source = tmp_path / "report.pdf"
         source.write_bytes(b"%PDF-1.7 fake")
         real_open = builtins.open
+        read_failure = OSError(5, "Input/output error")
 
         class UnreadableHandle:
             """A file that opens and then fails once the upload reads it."""
@@ -1167,7 +1168,7 @@ class TestParseDocumentRemoteFailures:
                 self._handle = handle
 
             def read(self, *_args: Any) -> bytes:
-                raise OSError(5, "Input/output error")
+                raise read_failure
 
             def __enter__(self) -> "UnreadableHandle":
                 return self
@@ -1195,7 +1196,7 @@ class TestParseDocumentRemoteFailures:
         assert excinfo.value.reason == REASON_UNUSABLE
         assert excinfo.value.retryable is True
         # The read that failed is what the answer came from, not a lookalike.
-        assert isinstance(excinfo.value.__cause__, OSError)
+        assert excinfo.value.__cause__ is read_failure
 
     def test_unconfigured_url_raises_deepdoc_remote_error(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

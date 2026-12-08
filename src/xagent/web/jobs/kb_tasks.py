@@ -782,11 +782,8 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             )
             result = api_result.result
     except StagedDocumentIngestSuperseded:
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document superseded exception",
-        )
+        # The gate that raised this answered the ownership question already: a
+        # newer upload owns the target, and its collection metadata is its own.
         return _superseded_staged_document_result(payload)
     except Exception as exc:
         # A refused job is not retried: the gate would refuse the retry too.
@@ -813,11 +810,8 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         result_payload["file_id"] = file_id
     if result.status in {"error", "partial"}:
         if _is_superseded_ingestion_result(result):
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background staged document superseded result",
-            )
+            # The pipeline stopped at the same gate, for the same reason: the
+            # run no longer owns the target.
             return _superseded_staged_document_result(payload)
         document_deleted = False
         if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
@@ -1198,18 +1192,21 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
     payload: dict[str, Any],
     *,
     context: str,
-) -> bool:
+) -> None:
     """Delete a new collection's metadata only while this run owns the target.
 
     The cleanup reads whether the collection holds documents and then deletes
     its metadata by name, and an admission landing between the two would publish
     into it and lose the config it saved. A collection this run created is
-    therefore cleaned up inside the fence, whose answer decides it; one that was
-    there before skips the fence, where the cleanup is a no-op. A run a newer
-    upload has already superseded returns before waiting for it, and one that
-    cannot take it falls back to the ownership read alone, the same fallback the
-    terminal rollback takes.
+    therefore cleaned up inside the fence, whose answer decides it. One that was
+    there before is left alone by the cleanup itself, so it neither reads the
+    ownership nor waits for the fence -- the target row's lock on PostgreSQL. A
+    run a newer upload has already superseded returns before waiting for it, and
+    one that cannot take it falls back to the ownership read alone, the same
+    fallback the terminal rollback takes.
     """
+    if _collection_existed_before(payload):
+        return
     if not _is_staged_document_generation_latest(db, payload):
         logger.info(
             "Skipping collection metadata cleanup for superseded KB ingest "
@@ -1218,29 +1215,25 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
             payload.get("user_id"),
             payload.get("generation_id"),
         )
-        return False
+        return
 
-    if not _collection_existed_before(payload):
-        with _staged_document_generation_lock(db, payload) as current:
-            if current:
-                _cleanup_failed_job_collection_metadata(
-                    db,
-                    payload,
-                    context=context,
-                )
-                return True
-        # Either the fence could not be taken, or it answered that a newer
-        # upload took the target over while this run waited for it. The
-        # ownership read alone decides, as in the terminal rollback.
-        if not _is_staged_document_generation_latest(db, payload):
-            return False
-
-    _cleanup_failed_job_collection_metadata(
-        db,
-        payload,
-        context=context,
-    )
-    return True
+    with _staged_document_generation_lock(db, payload) as current:
+        if current:
+            _cleanup_failed_job_collection_metadata(
+                db,
+                payload,
+                context=context,
+            )
+            return
+    # Either the fence could not be taken, or it answered that a newer upload
+    # took the target over while this run waited for it. The ownership read
+    # alone decides, as in the terminal rollback.
+    if _is_staged_document_generation_latest(db, payload):
+        _cleanup_failed_job_collection_metadata(
+            db,
+            payload,
+            context=context,
+        )
 
 
 def _is_superseded_ingestion_result(result: IngestionResult) -> bool:
@@ -1496,8 +1489,16 @@ def _rollback_raised_staged_document_ingestion(
             roll_back()
     except BackgroundJobHandlerError:
         raise
-    except Exception:
-        # Only the rollback's own verdict may replace the ingest error.
+    except Exception as rollback_error:  # noqa: BLE001
+        # Only the rollback's own verdict may replace the ingest error; what
+        # could not be undone still deserves a trace of its own.
+        logger.warning(
+            "Could not finish rolling back the KB ingest job for %s/user_%s: %s",
+            payload.get("collection"),
+            payload.get("user_id"),
+            rollback_error,
+            exc_info=True,
+        )
         raise exc
     finally:
         _cleanup_staged_document_input(payload)

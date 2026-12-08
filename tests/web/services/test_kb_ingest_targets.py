@@ -20,7 +20,7 @@ from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import BooleanClauseList
+from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList
 
 from xagent.web.models.kb_ingest_target import KBIngestTarget
 from xagent.web.services import kb_ingest_targets as targets
@@ -114,9 +114,11 @@ class TestTheRowLockPath:
 
         SQLite drops the clause when it compiles, so this asserts on the ORM
         statement the hold executed, compiled as PostgreSQL would. The three
-        columns are in the projection too, so only their equality conditions --
-        with the values the hold was asked for -- show that the read is
-        filtered at all.
+        columns are in the projection too, so only their conditions show that
+        the read is filtered at all: each one has to be its own equality of the
+        top-level AND, over the column the hold was asked for and the value it
+        was given -- an AND over one of them and an OR over the other two is
+        still a top-level AND.
         """
         _store_target(db, generation_id=GENERATION)
         _pretend_the_database_has_row_locks(db, monkeypatch)
@@ -136,15 +138,22 @@ class TestTheRowLockPath:
         where_clause = executed[0].whereclause
         assert isinstance(where_clause, BooleanClauseList)
         assert where_clause.operator is operators.and_  # an OR matches others
-        assert len(where_clause.clauses) == 3
-        where = str(
-            executed[0].whereclause.compile(
-                dialect=dialect, compile_kwargs={"literal_binds": True}
+        clauses = where_clause.clauses
+        assert len(clauses) == 3
+        assert [
+            (
+                clause.left.table.name,
+                clause.left.name,
+                clause.operator,
+                clause.right.value,
             )
-        )
-        assert "kb_ingest_targets.user_id = 1" in where
-        assert "kb_ingest_targets.collection = 'kb'" in where
-        assert "kb_ingest_targets.target_path = 'doc.pdf'" in where
+            for clause in clauses
+            if isinstance(clause, BinaryExpression)
+        ] == [
+            ("kb_ingest_targets", "user_id", operators.eq, 1),
+            ("kb_ingest_targets", "collection", operators.eq, "kb"),
+            ("kb_ingest_targets", "target_path", operators.eq, "doc.pdf"),
+        ]
 
     def test_the_transaction_stays_open_for_the_block(
         self, db: Session, monkeypatch: pytest.MonkeyPatch

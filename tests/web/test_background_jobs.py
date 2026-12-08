@@ -4849,8 +4849,10 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
     monkeypatch.setattr(owner, attribute, fail_once)
 
     SessionLocal = _init_test_db(tmp_path / "kb-fenced-metadata.db")
-    db = SessionLocal()
-    try:
+    # Both are context managers: a failure before either was assigned would
+    # otherwise surface as an UnboundLocalError from the cleanup, hiding the
+    # error that caused it, and the session would be left open.
+    with SessionLocal() as db, ThreadPoolExecutor(max_workers=1) as pool:
         common = dict(
             collection=collection,
             file_id=file_id,
@@ -4884,7 +4886,6 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
             key: str(newer_payload[key])
             for key in ("collection", "target_path", "file_id", "generation_id")
         } | {"user_id": int(newer_payload["user_id"]), "job_id": newer_job_id}
-        pool = ThreadPoolExecutor(max_workers=1)
         admission: Future[None] | None = None
 
         def admit_the_newer_upload() -> None:
@@ -4934,9 +4935,6 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
         listing = asyncio.run(list_collections(user_id=int(user.id), is_admin=False))
         published = [entry for entry in listing.collections if entry.name == collection]
         assert [bool(entry.ingestion_config) for entry in published] == [True]
-    finally:
-        pool.shutdown()
-        db.close()
 
 
 @pytest.mark.parametrize("last_attempt", [True, False], ids=["last-attempt", "a-retry"])

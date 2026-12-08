@@ -545,6 +545,7 @@ import {
   initialMessageQueueState,
   isBusyRefusal,
   isLiveInputReturnReason,
+  nextSendNowRetryAt,
   readTurn,
   transitionMessageQueue,
   type MessageQueueEvent,
@@ -9167,14 +9168,20 @@ export function AppProvider({
   useEffect(() => {
     scanSendNowRef.current()
     if (!canSendNowFrom()) return
-    let due: number | undefined
-    for (const item of stateRef.current.messageQueue.items) {
-      const { insert } = item
-      if (item.status === "inserting" && insert && !insert.inFlight && insert.retryAt !== undefined
-        && (due === undefined || insert.retryAt < due)) due = insert.retryAt
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const wakeAt = (due: number) => {
+      timer = setTimeout(() => {
+        scanSendNowRef.current()
+        // A timer can fire before Date.now() reaches the time it was set for
+        // (timers and Date.now() read different clocks). The pass then finds
+        // the retry not yet due and nothing in the queue changes, so nothing
+        // would run this effect again: wait out the rest instead.
+        const next = nextSendNowRetryAt(stateRef.current.messageQueue.items)
+        if (next !== undefined && next > Date.now()) wakeAt(next)
+      }, Math.max(0, due - Date.now()))
     }
-    if (due === undefined) return
-    const timer = setTimeout(() => scanSendNowRef.current(), Math.max(0, due - Date.now()))
+    const due = nextSendNowRetryAt(stateRef.current.messageQueue.items)
+    if (due !== undefined) wakeAt(due)
     return () => clearTimeout(timer)
   }, [
     canSendNowFrom,

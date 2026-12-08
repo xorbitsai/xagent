@@ -1,11 +1,11 @@
-"""E2E tests for KB collection-level access control (403/404 contracts).
+"""E2E tests for KB collection-level access control (403 contracts).
 
 These tests complement ``test_multitenancy_isolation_e2e.py`` by asserting
 single, explicit HTTP outcomes on routes that use
 :func:`xagent.web.api.kb._ensure_collection_access` (and related rename rules).
 
 Ingest uses a **stub embedding pipeline** so CI does not depend on external
-embedding keys; assertions are HTTP semantics (403/404), not provider quality.
+embedding keys; assertions are HTTP semantics (403), not provider quality.
 Real embedding coverage lives in ``real_rag`` suites (e.g. multitenancy E2E).
 """
 
@@ -92,12 +92,12 @@ class TestKbAccessControlContract:
         assert resp.status_code == 403
         assert "Access denied" in resp.json()["detail"]
 
-    def test_parse_result_unknown_collection_returns_404(
+    def test_parse_result_unknown_collection_returns_403(
         self, client: TestClient
     ) -> None:
-        """A collection name that does not exist anywhere yields 404 (not 403)."""
+        """A name absent from the caller's listing is a plain denial (403)."""
         token = _register_and_login(
-            client, "ac_parse_404", "pw-404-123", "ac_parse_404@example.com"
+            client, "ac_parse_403", "pw-403-123", "ac_parse_403@example.com"
         )
         missing = "ac_no_such_collection_xyz"
         doc_id = "legit-doc-id-02"
@@ -106,8 +106,8 @@ class TestKbAccessControlContract:
             url,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp.status_code == 404
-        assert "not found" in resp.json()["detail"].lower()
+        assert resp.status_code == 403
+        assert "Access denied" in resp.json()["detail"]
 
     def test_rename_target_name_taken_by_other_tenant_returns_409(
         self, client: TestClient, tmp_path: Path

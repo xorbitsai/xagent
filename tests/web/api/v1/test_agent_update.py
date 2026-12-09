@@ -274,13 +274,12 @@ _REFUSALS = [
         422,
         "names must be unique",
     ),
-    ("instructions-too-long", {"instructions": "x" * 10_001}, 400, _TOO_LONG),
     ("description-too-long", {"description": "x" * 10_001}, 400, _TOO_LONG),
     ("name-taken", {"name": "taken"}, 400, _TAKEN),
     ("name-taken-at-the-index", {"name": "taken"}, 400, _TAKEN),
     (
         "too-long-and-taken",
-        {"name": "taken", "instructions": "x" * 10_001},
+        {"name": "taken", "description": "x" * 10_001},
         400,
         _TOO_LONG,
     ),
@@ -1057,14 +1056,14 @@ def test_failure_reading_the_response_after_the_commit(caplog):
 
 
 def test_sqlite_write_lock_serializes_length_decisions():
-    """Two updates of a 15000-character text, to 10000 and to 14000: the
+    """Two updates of a 15000-character description, to 10000 and to 14000: the
     second waits for the first's write lock, then reads 10000 and is refused.
 
     SQLite ignores the row lock, so this holds only because the update takes
     SQLite's write lock before it reads anything.
     """
     holder = Holder()
-    agent_id = _seed(holder.user_id, instructions="x" * 15_000)
+    agent_id = _seed(holder.user_id, description="x" * 15_000)
     first_read, release_first = threading.Event(), threading.Event()
     second_started, second_read = threading.Event(), threading.Event()
     real_get = AgentStore.get_owned_agent
@@ -1089,7 +1088,7 @@ def test_sqlite_write_lock_serializes_length_decisions():
                 user_id=holder.user_id,
                 key_prefix=holder.prefix,
                 agent_id=agent_id,
-                changes={"instructions": name[0] * length},
+                changes={"description": name[0] * length},
             )
             outcomes[name] = "ok"
         except Exception as exc:  # noqa: BLE001
@@ -1113,7 +1112,7 @@ def test_sqlite_write_lock_serializes_length_decisions():
     assert not read_too_early
     assert outcomes["first"] == "ok"
     assert isinstance(outcomes["second"], agent_management.AgentTextTooLongError)
-    assert _row(agent_id)["instructions"] == "f" * 10_000
+    assert _row(agent_id)["description"] == "f" * 10_000
 
 
 def test_locked_database_returns_500_and_writes_nothing(monkeypatch, caplog):
@@ -1260,7 +1259,7 @@ def test_failure_before_commit_logs_outcome_unknown(caplog):
     assert "SECRET-BODY" not in _logged_text(caplog)
 
 
-# ===== text may not grow past its limit =====
+# ===== the description may not grow past its limit =====
 
 _UNCHANGED, _GROWN, _SHORTER = "unchanged", "changed-same-length", "shorter"
 # (stored length or None, sent length, kind of request, status)
@@ -1276,15 +1275,15 @@ _LENGTHS = [
 ]
 
 
-@pytest.mark.parametrize("field", ["instructions", "description"])
 @pytest.mark.parametrize(
     ("stored", "sent", "kind", "status"),
     _LENGTHS,
     ids=[f"{s}-{n}-{k}" for s, n, k, _ in _LENGTHS],
 )
-def test_long_text_can_be_sent_back_but_not_grown(
-    monkeypatch, field, stored, sent, kind, status
+def test_long_description_can_be_sent_back_but_not_grown(
+    monkeypatch, stored, sent, kind, status
 ):
+    field = "description"
     holder = Holder()
     stored_text = None if stored is None else "a" * stored
     agent_id = _seed(holder.user_id, **{field: stored_text})
@@ -1305,6 +1304,43 @@ def test_long_text_can_be_sent_back_but_not_grown(
     else:
         assert row[field] == value
         assert len(writes) == 1 and set(writes[0][0]) == {field}
+
+
+# ===== instructions have no limit below the 1000000-character bound =====
+
+# (stored length or None, sent length, status)
+_INSTRUCTION_LENGTHS = [
+    (0, 10_001, 200),
+    (None, 50_000, 200),
+    (15_000, 15_001, 200),
+    (0, 1_000_000, 200),
+    (0, 1_000_001, 422),
+]
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent", "status"),
+    _INSTRUCTION_LENGTHS,
+    ids=[f"{s}-{n}" for s, n, _ in _INSTRUCTION_LENGTHS],
+)
+def test_instructions_can_grow_to_the_absolute_bound(monkeypatch, stored, sent, status):
+    holder = Holder()
+    stored_text = None if stored is None else "a" * stored
+    agent_id = _seed(holder.user_id, instructions=stored_text)
+    before = _row(agent_id)
+    _reads, writes = _spy_store(monkeypatch)
+    value = "b" * sent
+
+    resp = _patch(holder, agent_id, {"instructions": value})
+
+    assert resp.status_code == status, resp.text
+    row = _row(agent_id)
+    if status != 200:
+        assert row == before and writes == []
+    else:
+        assert row["instructions"] == value
+        assert resp.json()["instructions"] == value
+        assert len(writes) == 1 and set(writes[0][0]) == {"instructions"}
 
 
 # ===== model slots: what the body may say =====
@@ -1604,7 +1640,7 @@ _MODEL_REFUSALS = [
     ("taken-and-model", {"name": "taken", "models": {"general": "m1"}}, 400, _TAKEN),
     (
         "too-long-taken-model",
-        {"name": "taken", "instructions": "x" * 10_001, "models": {"general": "m1"}},
+        {"name": "taken", "description": "x" * 10_001, "models": {"general": "m1"}},
         400,
         _TOO_LONG,
     ),

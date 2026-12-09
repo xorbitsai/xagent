@@ -420,9 +420,9 @@ class V1AgentDetail(V1AgentResponse):
 
 V1_AGENT_NAME_MAX_CHARS = 200
 V1_AGENT_DESCRIPTION_MAX_CHARS = 10_000
-V1_AGENT_INSTRUCTIONS_MAX_CHARS = 10_000
 # A cheap rejection at the request body, far above any legitimate text. The
-# limits above are applied against the stored value by the service.
+# description limit above is applied against the stored value by the service;
+# instructions have no limit of their own beyond this bound.
 V1_AGENT_TEXT_ABSOLUTE_MAX_CHARS = 1_000_000
 
 # Business limits of ``suggested_prompts``. They apply only to entries a
@@ -550,9 +550,9 @@ class V1AgentUpdateRequest(BaseModel):
     ] = Field(
         default=None,
         description=(
-            "The agent's new instructions. The length rule of `description` "
-            "applies, measured against the stored instructions, and so does "
-            "the 1000000-character bound."
+            "The agent's new instructions. There is no length limit other "
+            "than the 1000000-character bound that also applies to "
+            "`description`; a longer value returns 422."
         ),
     )
     execution_mode: Optional[V1AgentExecutionMode] = Field(

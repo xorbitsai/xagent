@@ -83,6 +83,7 @@ const en = {
       tokenLabel: "API key",
       headerNameLabel: "Header name",
       headerValueLabel: "Header value",
+      headerNameInvalid: "Header names use only letters, digits and - . _ ~ ! # $ % & ' * + ^ ` |.",
       test: "Test and list tools",
       testing: "Testing…",
       toolsTitle: "Tools this server offers ({count}) · pick what I may use",

@@ -125,7 +125,8 @@ export function parseConnectorInfo(raw: unknown, interactionId: string | undefin
     app_id: custom ? "" : text(raw.app_id),
     // For a custom MCP card the name is only what the model called the app.
     name: custom ? text(raw.name).slice(0, MAX_CUSTOM_NAME) : text(raw.name),
-    logo: logo(raw.logo),
+    // A model-written icon address is never loaded for a custom card: only the letter mark.
+    logo: custom ? { ...logo(raw.logo), icon_url: null } : logo(raw.logo),
     route,
     what: custom ? "" : text(raw.what),
     key_label: custom ? "" : text(raw.key_label),

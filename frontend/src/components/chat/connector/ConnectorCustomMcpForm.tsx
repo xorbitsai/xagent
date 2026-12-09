@@ -19,14 +19,17 @@ const ERROR_KEYS: Record<ConnectorErrorCode, TranslationKey> = {
 }
 const INPUT =
   "w-full rounded-[10px] border border-[#E7E7EC] bg-white px-[11px] py-[9px] text-[14px] text-[#1A1A1F] outline-none placeholder:text-[#6E6E7A] focus:border-[#BFC6FA] focus:shadow-[0_0_0_3px_#EEF1FE]"
+// RFC 7230 token: what a header name may be made of.
+const HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 const LABEL = "grid gap-[5px] text-[12px] font-[550] text-[#3D3D46]"
 const BUTTON = "inline-flex items-center justify-center gap-[7px] rounded-[10px] px-[15px] py-[9px] text-[13px] font-[600] disabled:opacity-60"
 
-/** The host of an https address, or null when it is not one. */
+/** The host of an https address without embedded credentials, or null when it is not one. */
+
 export function serverHost(value: string): string | null {
   try {
     const url = new URL(value.trim())
-    return url.protocol === "https:" && url.host ? url.host : null
+    return url.protocol === "https:" && url.host && !url.username && !url.password ? url.host : null
   } catch {
     return null
   }
@@ -42,6 +45,8 @@ interface Props {
   onUnavailable: () => void
   onSaved: (result: ConnectorConnectResult) => void
   onSaveFailed: (code: ConnectorErrorCode | null) => void
+  /** The user changed the input or started a test: a failure shown for the last save no longer applies. */
+  onEdited: () => void
   onSkip: () => void
   interactionId: string
   saving: boolean
@@ -54,7 +59,7 @@ interface Props {
  * card payload.
  */
 export function ConnectorCustomMcpForm({
-  agentName, locked, onActed, onUnavailable, onSaved, onSaveFailed, onSkip, interactionId, saving, skipError,
+  agentName, locked, onActed, onUnavailable, onSaved, onSaveFailed, onEdited, onSkip, interactionId, saving, skipError,
 }: Props) {
   const { t } = useI18n()
   const errorId = useId()
@@ -78,10 +83,11 @@ export function ConnectorCustomMcpForm({
   const auth: CustomMcpAuth | null =
     authType === "none" ? { type: "none" }
     : authType === "bearer" ? (token.trim() ? { type: "bearer", token: token.trim() } : null)
-    : trimmedHeaderName && headerValue.trim() ? { type: "header", headerName: trimmedHeaderName, headerValue: headerValue.trim() } : null
+    : HEADER_TOKEN.test(trimmedHeaderName) && headerValue.trim() ? { type: "header", headerName: trimmedHeaderName, headerValue: headerValue.trim() } : null
   const input: CustomMcpServerInput | null = host && auth ? { url: url.trim(), auth } : null
   const stale = () => {
     generationRef.current += 1
+    onEdited()
     setTestState("idle"); setTestError(null); setTools([]); setSelected([])
   }
   const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -94,6 +100,7 @@ export function ConnectorCustomMcpForm({
     if (locked || testState === "testing") return
     if (!input) { setInvalid(true); return }
     const generation = (generationRef.current += 1)
+    onEdited()
     setTestState("testing"); setTestError(null)
     try {
       const res = await testCustomMcpServer(interactionId, input)
@@ -104,9 +111,17 @@ export function ConnectorCustomMcpForm({
         setTestState("failed")
         return
       }
-      setTools(res.tools)
+      // A host need not have deduplicated: names are the checkbox keys.
+      const seen = new Set<string>()
+      const listed = res.tools.filter((tool) => {
+        if (!tool.name.trim() || seen.has(tool.name)) return false
+        seen.add(tool.name)
+        return true
+      })
+      if (listed.length === 0) { setTestError("no_tools"); setTestState("failed"); return }
+      setTools(listed)
       // The server's read-only hint is untrusted: it only pre-ticks a box.
-      setSelected(res.tools.filter((tool) => tool.readOnlyHint).map((tool) => tool.name))
+      setSelected(listed.filter((tool) => tool.readOnlyHint).map((tool) => tool.name))
       setTestState("ok")
     } catch {
       if (!mountedRef.current || generation !== generationRef.current) return
@@ -120,7 +135,6 @@ export function ConnectorCustomMcpForm({
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (locked) return
-    if (testState !== "ok") { void test(); return }
     if (!input || selected.length === 0) return
     onActed()
     // Only names the test listed, in the server's order.
@@ -203,7 +217,11 @@ export function ConnectorCustomMcpForm({
           </label>
         </>
       )}
-      {invalid && host && !auth && <span role="alert" className="text-[11.5px] text-[#C0322E]">{t("connector.connect.fieldRequired")}</span>}
+      {invalid && host && !auth && (
+        <span role="alert" className="text-[11.5px] text-[#C0322E]">
+          {authType === "header" && trimmedHeaderName && !HEADER_TOKEN.test(trimmedHeaderName) ? t("connector.custom.headerNameInvalid") : t("connector.connect.fieldRequired")}
+        </span>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <button

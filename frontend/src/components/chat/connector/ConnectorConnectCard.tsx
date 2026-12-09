@@ -255,6 +255,7 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
         skipError={skipError}
         onSkip={skip}
         onActed={() => { actedRef.current = true; setSkipError(false); setFailure(null); setState("saving") }}
+        onEdited={() => { setFailure(null); setState((cur) => (cur === "failed" ? "idle" : cur)) }}
         onUnavailable={() => setState("unavailable")}
         onSaved={(res) => { setResult(res); setState("connected"); setNeedsContinue(res.taskResumed !== true) }}
         onSaveFailed={(code) => { setFailure({ code, field: null }); setState("failed") }}

@@ -273,12 +273,27 @@ export interface ConnectorConnectExtension {
    * `custom_mcp` cards: connects to the server with the user's address and
    * credentials and lists its tools. Credentials go only in the request body,
    * are never echoed back, and the host must not store anything yet.
+   *
+   * The card checks the address only for display; the host must enforce it:
+   * https only and no embedded credentials, the same public-network-only,
+   * redirect-pinned connection policy as `/api/mcp/test-connection` (on both
+   * test and save), no reserved or hop-by-hop header names for `header` auth,
+   * and that `interactionId` is a pending `custom_mcp` interaction owned by the
+   * caller. The card sends no transport: the host tries `streamable_http`,
+   * falls back to `sse`, and must persist the one that worked, so test and
+   * save agree. Tool names should be unique and non-blank; the card drops
+   * any that are not.
    */
   testCustomMcpServer(interactionId: string, input: CustomMcpServerInput): Promise<CustomMcpTestResult>
   /**
    * `custom_mcp` cards: saves the server with only `allowedTools` enabled. The
    * host re-checks the connection and that the names are tools the server
    * lists; a `connected` result settles the interaction like `saveConnector`.
+   *
+   * The card promises "only added to <agent>" and "only you can use it": the
+   * host MUST save the server private to the caller (never shared with a team
+   * or anyone else) and attach it only to the interaction's agent. The checks
+   * listed for `testCustomMcpServer` apply here too.
    */
   saveCustomMcpServer(
     interactionId: string, input: CustomMcpServerInput & { allowedTools: string[] },

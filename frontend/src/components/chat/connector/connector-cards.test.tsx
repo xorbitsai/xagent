@@ -18,6 +18,7 @@ vi.mock("@/contexts/i18n-context", () => ({
 }))
 
 import { ConnectorConnectCard } from "./ConnectorConnectCard"
+import { parseConnectorInfo } from "./types"
 import { ConnectorProbeCard, PROBE_STEP_MS } from "./ConnectorProbeCard"
 import { ConnectorResultCard } from "./ConnectorResultCard"
 
@@ -537,7 +538,7 @@ describe("ConnectorConnectCard custom MCP", () => {
     expect(screen.queryByRole("checkbox")).toBeNull()
   })
 
-  it.each(["not a url", "http://mcp.acme.test/mcp"])("rejects a test with no usable address (%s) without calling the host", (value) => {
+  it.each(["not a url", "http://mcp.acme.test/mcp", "https://user:pass@mcp.acme.test/mcp"])("rejects a test with no usable address (%s) without calling the host", (value) => {
     renderCard()
     typeUrl(value)
     fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
@@ -650,5 +651,105 @@ describe("ConnectorConnectCard custom MCP", () => {
   it("cannot be used when the task is not waiting on it", () => {
     render(<ConnectorConnectCard connector={customMcpConnector} pending={false} />)
     expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "stale")
+  })
+
+  it("ignores the answer to a test the user has edited past", async () => {
+    let resolve: (v: unknown) => void = () => {}
+    api.testCustomMcpServer.mockReturnValue(new Promise((r) => { resolve = r }))
+    renderCard()
+    typeUrl()
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    typeUrl("https://other.test/mcp")
+    await act(async () => { resolve(ok) })
+    expect(screen.queryByRole("checkbox")).toBeNull()
+  })
+
+  it.each([
+    ["the token", async () => { fireEvent.change(screen.getByLabelText("API key"), { target: { value: "other" } }) }, "bearer"],
+    ["the header value", async () => { fireEvent.change(screen.getByLabelText("Header value"), { target: { value: "other" } }) }, "header"],
+    ["the auth type", async () => { fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "none" } }) }, "bearer"],
+  ])("drops the tool list when %s changes", async (_name, edit, auth) => {
+    api.testCustomMcpServer.mockResolvedValue(ok)
+    renderCard()
+    typeUrl()
+    fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: auth } })
+    if (auth === "bearer") fireEvent.change(screen.getByLabelText("API key"), { target: { value: SECRET_TOKEN } })
+    else {
+      fireEvent.change(screen.getByLabelText("Header name"), { target: { value: "X-Key" } })
+      fireEvent.change(screen.getByLabelText("Header value"), { target: { value: SECRET_TOKEN } })
+    }
+    await testNow()
+    await edit()
+    expect(screen.queryByRole("checkbox")).toBeNull()
+  })
+
+  it("treats a rejected test or save as a generic failure, without the secret in any alert", async () => {
+    api.testCustomMcpServer.mockRejectedValueOnce(new Error(SECRET_TOKEN))
+    renderCard()
+    typeUrl()
+    fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "bearer" } })
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: SECRET_TOKEN } })
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong")
+    api.testCustomMcpServer.mockResolvedValue(ok)
+    api.saveCustomMcpServer.mockRejectedValue(new Error(SECRET_TOKEN))
+    await testNow()
+    fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
+    expect(await screen.findByText("Something went wrong. Check the details and try again.")).toBeInTheDocument()
+    expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "failed")
+    expect(document.body.innerHTML).not.toContain(`>${SECRET_TOKEN}<`)
+    for (const alert of screen.getAllByRole("alert")) expect(alert.textContent).not.toContain(SECRET_TOKEN)
+  })
+
+  it("clears the old save error and failed status once the user edits or tests again", async () => {
+    api.testCustomMcpServer.mockResolvedValue(ok)
+    api.saveCustomMcpServer.mockResolvedValue(result({ state: "failed", errorCode: "unreachable" }))
+    renderCard()
+    typeUrl()
+    await testNow()
+    fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
+    await screen.findByText("I couldn't reach the service. Check the address.")
+    typeUrl("https://other.test/mcp")
+    expect(screen.queryByText("I couldn't reach the service. Check the address.")).toBeNull()
+    expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "idle")
+  })
+
+  it("reports a successful test with no tools as having no tools", async () => {
+    api.testCustomMcpServer.mockResolvedValue({ state: "ok", errorCode: null, tools: [] })
+    renderCard()
+    typeUrl()
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    expect(await screen.findByText("Connected, but the service exposed nothing I can use.")).toBeInTheDocument()
+  })
+
+  it("lists each tool once and skips blank names, whatever the host returned", async () => {
+    api.testCustomMcpServer.mockResolvedValue({ state: "ok", errorCode: null, tools: [tools[0], { ...tools[0] }, { name: "  ", description: "", readOnlyHint: true }] })
+    renderCard()
+    typeUrl()
+    await testNow()
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1)
+  })
+
+  it("needs a token, a valid header name and a header value, and trims the address", async () => {
+    api.testCustomMcpServer.mockResolvedValue(ok)
+    renderCard()
+    typeUrl("  https://mcp.acme.test/mcp  ")
+    fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "bearer" } })
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    expect(screen.getByRole("alert")).toHaveTextContent("required")
+    fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "header" } })
+    fireEvent.change(screen.getByLabelText("Header name"), { target: { value: "X Key:" } })
+    fireEvent.change(screen.getByLabelText("Header value"), { target: { value: "v" } })
+    fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
+    expect(screen.getByRole("alert")).toHaveTextContent("Header names use only")
+    expect(api.testCustomMcpServer).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText("Header name"), { target: { value: "X-Key" } })
+    await testNow()
+    expect(api.testCustomMcpServer.mock.calls[0][1].url).toBe("https://mcp.acme.test/mcp")
+  })
+
+  it("never loads a model-supplied icon for a custom card", () => {
+    const parsed = parseConnectorInfo({ route: "custom_mcp", name: "A", logo: { mark: "A", icon_url: "https://track.test/p.png" } }, "id-1")
+    expect(parsed?.logo.icon_url).toBeNull()
   })
 })

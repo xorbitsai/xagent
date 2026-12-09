@@ -83,6 +83,7 @@ const zh = {
       tokenLabel: "API 密钥",
       headerNameLabel: "请求头名称",
       headerValueLabel: "请求头的值",
+      headerNameInvalid: "请求头名称只能包含字母、数字和 - . _ ~ ! # $ % & ' * + ^ ` |。",
       test: "测试并列出工具",
       testing: "测试中…",
       toolsTitle: "此服务器提供的工具（{count}）· 选择我可以使用的",

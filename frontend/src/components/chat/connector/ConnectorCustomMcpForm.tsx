@@ -22,11 +22,11 @@ const INPUT =
 const LABEL = "grid gap-[5px] text-[12px] font-[550] text-[#3D3D46]"
 const BUTTON = "inline-flex items-center justify-center gap-[7px] rounded-[10px] px-[15px] py-[9px] text-[13px] font-[600] disabled:opacity-60"
 
-/** The host of an http(s) address, or null when it is not one. */
+/** The host of an https address, or null when it is not one. */
 export function serverHost(value: string): string | null {
   try {
     const url = new URL(value.trim())
-    return (url.protocol === "https:" || url.protocol === "http:") && url.host ? url.host : null
+    return url.protocol === "https:" && url.host ? url.host : null
   } catch {
     return null
   }

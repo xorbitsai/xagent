@@ -537,9 +537,9 @@ describe("ConnectorConnectCard custom MCP", () => {
     expect(screen.queryByRole("checkbox")).toBeNull()
   })
 
-  it("rejects a test with no usable address without calling the host", () => {
+  it.each(["not a url", "http://mcp.acme.test/mcp"])("rejects a test with no usable address (%s) without calling the host", (value) => {
     renderCard()
-    typeUrl("not a url")
+    typeUrl(value)
     fireEvent.click(screen.getByRole("button", { name: "Test and list tools" }))
     expect(screen.getByRole("alert")).toHaveTextContent("full address")
     expect(api.testCustomMcpServer).not.toHaveBeenCalled()

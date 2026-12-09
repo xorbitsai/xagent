@@ -8,7 +8,7 @@ export interface ConnectorLogoData {
   icon_url?: string | null
 }
 
-export type ConnectorRoute = "native" | "mcp" | "api"
+export type ConnectorRoute = "native" | "mcp" | "api" | "custom_mcp"
 
 export interface ConnectorField {
   key: string
@@ -33,7 +33,7 @@ export interface ConnectorInfo {
   key_label: string
   how: string[]
   fields: ConnectorField[]
-  probe?: { checks: string[]; found: ConnectorRoute }
+  probe?: { checks: string[]; found: Exclude<ConnectorRoute, "custom_mcp"> }
   agent_name?: string | null
   /**
    * Route `native` only: what the in-card sign-in needs. The popup runs the
@@ -55,6 +55,7 @@ export interface ResultCardData {
   created_at?: string | null
 }
 
+const MAX_CUSTOM_NAME = 60
 const text = (v: unknown): string => (typeof v === "string" ? v : "")
 const strings = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []
@@ -99,7 +100,9 @@ function logo(v: unknown): ConnectorLogoData {
  */
 export function parseConnectorInfo(raw: unknown, interactionId: string | undefined): ConnectorInfo | null {
   if (!isJsonRecord(raw) || !interactionId || !text(raw.name)) return null
-  const route: ConnectorRoute = raw.route === "native" || raw.route === "api" ? raw.route : "mcp"
+  const route: ConnectorRoute =
+    raw.route === "native" || raw.route === "api" || raw.route === "custom_mcp" ? raw.route : "mcp"
+  const custom = route === "custom_mcp"
   const probe = isJsonRecord(raw.probe) ? raw.probe : null
   const fields: ConnectorField[] = Array.isArray(raw.fields)
     ? raw.fields.flatMap((f) =>
@@ -110,7 +113,8 @@ export function parseConnectorInfo(raw: unknown, interactionId: string | undefin
     : []
   // A native card signs in through a popup instead of taking fields.
   const provider = text(raw.provider)
-  if (route === "native" ? !provider || !text(raw.app_id) : fields.length === 0) return null
+  // A custom MCP card takes no host-provided fields or address: the user types the server address.
+  if (route === "native" ? !provider || !text(raw.app_id) : !custom && fields.length === 0) return null
   const accountRaw = isJsonRecord(raw.oauth_account_input) ? raw.oauth_account_input : null
   const oauth_account_input: OAuthAccountInput | undefined =
     route === "native" && accountRaw && text(accountRaw.label) && text(accountRaw.suffix)
@@ -118,15 +122,16 @@ export function parseConnectorInfo(raw: unknown, interactionId: string | undefin
       : undefined
   return {
     interaction_id: interactionId,
-    app_id: text(raw.app_id),
-    name: text(raw.name),
+    app_id: custom ? "" : text(raw.app_id),
+    // For a custom MCP card the name is only what the model called the app.
+    name: custom ? text(raw.name).slice(0, MAX_CUSTOM_NAME) : text(raw.name),
     logo: logo(raw.logo),
     route,
-    what: text(raw.what),
-    key_label: text(raw.key_label),
-    how: strings(raw.how),
-    fields,
-    probe: probe
+    what: custom ? "" : text(raw.what),
+    key_label: custom ? "" : text(raw.key_label),
+    how: custom ? [] : strings(raw.how),
+    fields: custom ? [] : fields,
+    probe: probe && !custom
       ? { checks: strings(probe.checks), found: probe.found === "native" || probe.found === "api" ? probe.found : "mcp" }
       : undefined,
     agent_name: typeof raw.agent_name === "string" ? raw.agent_name : null,

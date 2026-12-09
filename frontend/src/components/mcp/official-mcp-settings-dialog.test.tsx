@@ -362,14 +362,14 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     expect(screen.getByRole("button", { name: "tools.mcp.sharing.share" })).toBeInTheDocument()
   })
 
-  it("offers Make personal to a team admin and posts the unshare", async () => {
+  it("offers Make personal to a team admin and posts the unshare without a body", async () => {
     authState.teamRole = "admin"
     apiRequestMock.mockResolvedValue(new Response(null, { status: 403 }))
     renderDialog({ app: ownedConnector(true) })
 
     fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
 
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled())
+    await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalled())
     expect(apiRequestMock).toHaveBeenCalledWith(
       "http://api.local/api/connectors/mcp/9/unshare",
       { method: "POST" },

@@ -2691,7 +2691,7 @@ Build when you need.`,
   teamReferences: {
     shareHint: "After you share it with the team, making it personal again requires removing it from the team agents that use it first.",
     title: "Remove it from these team agents first",
-    description: "{count} team agents are using {name}. Before making it personal, it has to be removed from these agents.",
+    description: "Team agents using {name}: {count}. Before making it personal, it has to be removed from these agents.",
     listLabel: "Team agents using this resource",
     labels: {
       published: "Published",

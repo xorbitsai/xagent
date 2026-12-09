@@ -27,19 +27,24 @@ function body(detail: Record<string, unknown>) {
 
 describe("classifyTeamReferenceResponse", () => {
   it.each([
-    ["409 with an object detail", 409, body({})],
+    ["409 with an object detail", 409, body({}), "team_agents_still_reference"],
     [
       "409 with same_name_connectors",
       409,
       body({ same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }] }),
+      "team_agents_still_reference",
     ],
     [
       "409 with the changed code",
       409,
       body({ code: "team_agent_references_changed" }),
+      "team_agent_references_changed",
     ],
-  ])("recognises %s", (_label, status, payload) => {
-    expect(classifyTeamReferenceResponse(status, payload).kind).toBe("references")
+  ])("recognises %s", (_label, status, payload, code) => {
+    const result = classifyTeamReferenceResponse(status, payload)
+    expect(result.kind).toBe("references")
+    if (result.kind !== "references") return
+    expect(result.code).toBe(code)
   })
 
   it.each([
@@ -93,31 +98,23 @@ describe("classifyTeamReferenceResponse", () => {
     })
   })
 
-  it("drops malformed items without throwing", () => {
-    const result = classifyTeamReferenceResponse(
-      409,
-      body({
-        references: [
-          reference,
-          null,
-          "x",
-          { ...reference, id: "12" },
-          { ...reference, name: 3 },
-          { ...reference, origin: 5 },
-          { ...reference, id: 13 },
-        ],
-        same_name_connectors: [{ type: "mcp", id: "7", name: "a" }, { type: "mcp", id: 8, name: "b" }, 4],
-      }),
-    )
-    expect(result.kind).toBe("references")
-    if (result.kind !== "references") return
-    expect(result.references.map((item) => item.id)).toEqual([12, 13])
-    expect(result.sameNameConnectors).toEqual([{ type: "mcp", id: 8, name: "b" }])
-  })
-
-  it("treats a non-array references field as an empty list", () => {
-    const result = classifyTeamReferenceResponse(409, body({ references: "nope" }))
-    expect(result).toMatchObject({ kind: "references", references: [] })
+  it.each([
+    ["a null reference", { references: [reference, null] }],
+    ["a string reference", { references: [reference, "x"] }],
+    ["a reference with a string id", { references: [reference, { ...reference, id: "12" }] }],
+    ["a reference with a numeric name", { references: [reference, { ...reference, name: 3 }] }],
+    ["a reference with a numeric origin", { references: [reference, { ...reference, origin: 5 }] }],
+    ["a references field that is not an array", { references: "nope" }],
+    ["an empty references array", { references: [] }],
+    ["a missing references field", { references: undefined }],
+    [
+      "a malformed same_name_connectors item",
+      { same_name_connectors: [{ type: "mcp", id: 8, name: "b" }, { type: "mcp", id: "7", name: "a" }] },
+    ],
+    ["a non-object same_name_connectors item", { same_name_connectors: [4] }],
+    ["a same_name_connectors field that is not an array", { same_name_connectors: "x" }],
+  ])("any malformed item makes the whole response other: %s", (_label, detail) => {
+    expect(classifyTeamReferenceResponse(409, body(detail))).toEqual({ kind: "other" })
   })
 })
 

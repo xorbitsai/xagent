@@ -8,6 +8,12 @@
  * removal, `same_name_connectors`. A 409 whose `detail` is a plain string is a
  * different conflict (for example a knowledge-base transfer conflict) and is
  * never classified here, so callers keep their own handling for it.
+ *
+ * Parsing is all-or-nothing: a body whose `references` is missing, empty or
+ * holds any malformed item, or whose `same_name_connectors` holds any
+ * malformed item, is classified as "other". Dropping bad items would make the
+ * ids a caller submits fewer than the server expects, and the server would
+ * keep answering "changed".
  */
 
 export type TeamReferenceConflictCode =
@@ -89,15 +95,16 @@ function parseSameNameConnector(value: unknown): SameNameConnector | null {
   return { type, id, name }
 }
 
-function parseList<T>(
-  value: unknown,
+/** Parses every item, or returns null when any item is malformed. */
+function parseAll<T>(
+  value: unknown[],
   parseItem: (item: unknown) => T | null,
-): T[] {
-  if (!Array.isArray(value)) return []
+): T[] | null {
   const parsed: T[] = []
   for (const item of value) {
     const entry = parseItem(item)
-    if (entry !== null) parsed.push(entry)
+    if (entry === null) return null
+    parsed.push(entry)
   }
   return parsed
 }
@@ -118,16 +125,28 @@ export function classifyTeamReferenceResponse(
   if (typeof code !== "string" || !CONFLICT_CODES.includes(code)) {
     return { kind: "other" }
   }
+  if (!Array.isArray(detail.references) || detail.references.length === 0) {
+    return { kind: "other" }
+  }
+  const references = parseAll(detail.references, parseReference)
+  if (references === null) return { kind: "other" }
+
+  const rawSameName = detail.same_name_connectors
+  let sameNameConnectors: SameNameConnector[] = []
+  if (rawSameName !== undefined && rawSameName !== null) {
+    if (!Array.isArray(rawSameName)) return { kind: "other" }
+    const parsed = parseAll(rawSameName, parseSameNameConnector)
+    if (parsed === null) return { kind: "other" }
+    sameNameConnectors = parsed
+  }
+
   return {
     kind: "references",
     code: code as TeamReferenceConflictCode,
     message: typeof detail.message === "string" ? detail.message : "",
-    references: parseList(detail.references, parseReference),
+    references,
     hasHiddenReferences: detail.has_hidden_references === true,
-    sameNameConnectors: parseList(
-      detail.same_name_connectors,
-      parseSameNameConnector,
-    ),
+    sameNameConnectors,
   }
 }
 

@@ -410,6 +410,68 @@ describe("widget launcher appearance", () => {
       expect(styleText()).toContain("background-color: #112233;")
     })
 
+    function fromIframe(type: string, extra: Record<string, unknown> = {}) {
+      const frame = document.querySelector<HTMLIFrameElement>(".xagent-widget-container iframe")
+      window.dispatchEvent(new MessageEvent("message", {
+        data: { xagent: true, v: 1, type, ...extra },
+        origin: HOST,
+        source: frame?.contentWindow as Window,
+      }))
+    }
+
+    // Opens the panel so the chat page can ask for a reconnect, answers that
+    // reconnect with `appearance`, and closes the panel again.
+    async function reconnectWith(appearance?: unknown) {
+      fetchMock.mockResolvedValueOnce(Response.json({
+        ...sessionBody(appearance),
+        session_token: "st_second",
+        reconnect_token: "rt_second",
+      }))
+      openWidget()
+      await settle()
+      fromIframe("reconnect_request", { reason: "ws_closed" })
+      await settle()
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        `${HOST}/v1/external/chat/sessions/reconnect`,
+        expect.objectContaining({ method: "POST" }),
+      )
+      openWidget()
+    }
+
+    it("takes the owner's latest launcher color from a reconnect", async () => {
+      fetchMock.mockReset()
+      fetchMock.mockResolvedValueOnce(Response.json(sessionBody({ launcher_color: "#abcdef" })))
+      runSessionWidget()
+      await settle()
+      expect(fab().style.backgroundColor).toBe("rgb(171, 205, 239)")
+
+      await reconnectWith({ launcher_color: "#123456" })
+
+      expect(fab().style.backgroundColor).toBe("rgb(18, 52, 86)")
+      expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe("rgba(18, 52, 86, 0.45)")
+    })
+
+    it("drops the fields the owner cleared when a reconnect brings no value for them", async () => {
+      fetchMock.mockReset()
+      fetchMock.mockResolvedValueOnce(Response.json(sessionBody({
+        launcher_color: "#abcdef",
+        launcher_icon_color: "#123456",
+        launcher_icon_url: ICON_PATH,
+      })))
+      runSessionWidget({ "data-button-color": "#112233" })
+      await settle()
+      expect(fab().querySelector("img")).not.toBeNull()
+
+      await reconnectWith()
+
+      expect(fab().style.backgroundColor).toBe("")
+      expect(fab().style.color).toBe("")
+      expect(fab().style.getPropertyValue("--xagent-widget-pulse-color")).toBe("rgba(17, 34, 51, 0.45)")
+      expect(styleText()).toContain("background-color: #112233;")
+      expect(fab().querySelector("img")).toBeNull()
+      expect(fab().querySelector("svg")).not.toBeNull()
+    })
+
     it("reveals the launcher after the timeout while the exchange is still waiting", () => {
       vi.useFakeTimers()
       fetchMock.mockReset()

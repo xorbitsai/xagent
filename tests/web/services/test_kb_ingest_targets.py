@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from filelock import Timeout
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import operators
@@ -288,10 +288,18 @@ class TestTheFileLockPath:
         with _hold(db) as current:
             assert current is False
 
+    @pytest.mark.parametrize("row_locks", [True, False], ids=["row-lock", "file-lock"])
     def test_an_unreadable_target_ends_the_transaction(
-        self, db: Session, monkeypatch: pytest.MonkeyPatch
+        self, db: Session, monkeypatch: pytest.MonkeyPatch, row_locks: bool
     ) -> None:
+        if row_locks:
+            _pretend_the_database_has_row_locks(db, monkeypatch)
+
         def unreadable(*_args, **_kwargs):
+            # A real read first, so the session is in a transaction the rollback
+            # is what ends: without it the assertion below would hold already.
+            db.execute(text("SELECT 1"))
+            assert db.in_transaction()
             raise RuntimeError("the target cannot be read")
 
         monkeypatch.setattr(targets, "is_latest_kb_ingest_generation", unreadable)

@@ -418,3 +418,43 @@ def test_the_server_entry_point_drops_write_tools_before_serving(
     assert len(served) == 1
     assert served[0].isdisjoint(WRITE_TOOLS)
     assert "slack_get_channel_history" in served[0]
+
+
+def test_policy_read_gets_names_and_permalinks_without_touching_other_channels(
+    monkeypatch,
+) -> None:
+    # Toby reads under this policy; the name and permalink lookups must work
+    # there, and a mention of a channel outside the grant must not be looked
+    # up (that request would be denied and is not the user's to read).
+    _install_policy(monkeypatch)
+
+    def respond(*, method, url, headers, params, json, timeout):
+        path = url.rsplit("/", 1)[-1]
+        payload = {
+            "auth.test": {"ok": True, "url": "https://acme.slack.com/"},
+            "users.info": {"ok": True, "user": {"profile": {"display_name": "alice"}}},
+            "conversations.info": {"ok": True, "channel": {"name": "deploys"}},
+            "conversations.history": {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": f"moved to <#{DENIED}>"}
+                ],
+            },
+        }[path]
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = payload
+        return response
+
+    request = Mock(side_effect=respond)
+    monkeypatch.setattr(slack.requests, "request", request)
+
+    result = json.loads(slack.slack_get_channel_history(ALLOWED))
+
+    assert result["status"] == "success"
+    assert result["channel_name"] == "deploys"
+    (message,) = result["messages"]
+    assert message["user_name"] == "alice"
+    assert message["permalink"] == f"https://acme.slack.com/archives/{ALLOWED}/p11"
+    assert message["text"] == f"moved to <#{DENIED}>"
+    for call in request.call_args_list:
+        assert (call.kwargs["params"] or {}).get("channel") in (None, ALLOWED)

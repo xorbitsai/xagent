@@ -30,6 +30,19 @@ def _credentials(monkeypatch):
     monkeypatch.setenv("SLACK_ACCESS_TOKEN", "xoxb-test-token")
 
 
+def _scan_calls(mock_request):
+    """The history/replies requests a read made, leaving out the follow-up
+    name and permalink lookups (auth.test, users.info, conversations.info)
+    that _ReadableReferences adds once there is something to cite."""
+    return [
+        call
+        for call in mock_request.call_args_list
+        if call.kwargs["url"].endswith(
+            ("/conversations.history", "/conversations.replies")
+        )
+    ]
+
+
 def test_headers_require_access_token(monkeypatch):
     monkeypatch.delenv("SLACK_ACCESS_TOKEN")
 
@@ -1441,7 +1454,8 @@ def test_get_thread_replies_returns_messages(monkeypatch):
         {"ts": "1.1", "user": "U1", "text": "parent"},
         {"ts": "1.2", "user": "U2", "text": "reply"},
     ]
-    call_params = mock_request.call_args.kwargs["params"]
+    (replies_call,) = _scan_calls(mock_request)
+    call_params = replies_call.kwargs["params"]
     assert call_params["channel"] == "C0123456789"
     assert call_params["ts"] == "1.1"
 
@@ -1820,7 +1834,7 @@ def test_search_messages_searches_thread_replies(monkeypatch):
     assert result["matches"] == [
         {"ts": "1.2", "user": "U2", "text": "the deploy failed", "thread_ts": "1.1"}
     ]
-    assert mock_request.call_count == 2
+    assert len(_scan_calls(mock_request)) == 2
 
 
 def test_search_messages_dedupes_thread_broadcast_replies(monkeypatch):
@@ -2319,7 +2333,7 @@ def test_search_messages_thread_channel_not_found_is_not_actionable_once_members
     assert "channel_not_found" in result["error"]
     # 1 history call + both thread attempts — the loop must not stop after
     # the first thread's channel_not_found, since it isn't actionable here.
-    assert mock_request.call_count == 3
+    assert len(_scan_calls(mock_request)) == 3
 
 
 def test_search_messages_thread_no_permission_is_not_actionable_once_membership_proven(
@@ -2368,7 +2382,7 @@ def test_search_messages_thread_no_permission_is_not_actionable_once_membership_
     assert "no_permission" in result["error"]
     # 1 history call + both thread attempts — the loop must not stop after
     # the first thread's no_permission, since it isn't actionable here.
-    assert mock_request.call_count == 3
+    assert len(_scan_calls(mock_request)) == 3
 
 
 def test_search_messages_actionable_thread_error_survives_a_later_unrelated_one(
@@ -2865,3 +2879,410 @@ def test_remove_reaction_reports_error_payload(monkeypatch):
 
     assert result["status"] == "error"
     assert "no_reaction" in result["message"]
+
+
+# --- Readable references (ITDEV-1675) ---------------------------------------
+# The read tools' output is what a model quotes back to the user. These pin
+# that it carries names and permalinks, so the answer need not echo raw
+# channel ids, user ids or message timestamps.
+
+_WORKSPACE_URL = "https://acme.slack.com/"
+_USERS = {
+    "U1": {"profile": {"display_name": "alice", "real_name": "Alice A"}},
+    "U2": {"profile": {"display_name": "", "real_name": "Bob B"}, "name": "bob"},
+}
+
+
+def _readable_slack(*, read_payloads, channel=None, users=None, auth=None):
+    """A fake Slack Web API: reads (history/replies) return `read_payloads` in
+    order; auth.test, users.info and conversations.info answer from the
+    given workspace data. Returns the Mock so tests can inspect calls."""
+    reads = iter(read_payloads)
+    users = _USERS if users is None else users
+    channel = {"id": "C0123456789", "name": "deploys"} if channel is None else channel
+    auth = {"ok": True, "url": _WORKSPACE_URL} if auth is None else auth
+
+    def respond(*, method, url, headers, params, json, timeout):
+        path = url.rsplit("/", 1)[-1]
+        if path == "auth.test":
+            return MockResponse(auth)
+        if path == "users.info":
+            user = users.get(params["user"])
+            if user is None:
+                return MockResponse({"ok": False, "error": "user_not_found"})
+            if isinstance(user, MockResponse):
+                return user
+            return MockResponse({"ok": True, "user": user})
+        if path == "conversations.info":
+            return MockResponse({"ok": True, "channel": channel})
+        return MockResponse(next(reads))
+
+    return Mock(side_effect=respond)
+
+
+def _paths(mock_request):
+    return [
+        call.kwargs["url"].rsplit("/", 1)[-1] for call in mock_request.call_args_list
+    ]
+
+
+def test_channel_history_carries_channel_name_sender_names_and_permalinks(
+    monkeypatch,
+):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1710000000.000100", "user": "U1", "text": "shipped"},
+                    {"ts": "1710000001.000200", "user": "U2", "text": "thanks"},
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "success"
+    assert result["channel_id"] == "C0123456789"
+    assert result["channel_name"] == "deploys"
+    first, second = result["messages"]
+    # display_name wins; an empty one falls back to the real name.
+    assert first["user_name"] == "alice"
+    assert second["user_name"] == "Bob B"
+    # The raw ids stay available for follow-up tool calls.
+    assert first["user"] == "U1"
+    assert first["ts"] == "1710000000.000100"
+    assert (
+        first["permalink"]
+        == "https://acme.slack.com/archives/C0123456789/p1710000000000100"
+    )
+
+
+def test_channel_history_rewrites_mentions_in_text(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {
+                        "ts": "1.1",
+                        "user": "U1",
+                        "text": (
+                            "<@U2> see <#C0999999999|incidents>, "
+                            "<#C0123456789> and <@U9|carol>; <#C0888888888>"
+                        ),
+                    }
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    # A user id is resolved; Slack's inline labels are used as given; this
+    # channel's bare mention gets its name. Another channel's bare mention
+    # is left as Slack wrote it: looking it up would read outside the
+    # channel the user asked about.
+    assert result["messages"][0]["text"] == (
+        "@Bob B see #incidents, #deploys and @carol; <#C0888888888>"
+    )
+    # The rewritten user mentions keep their ids alongside.
+    assert result["messages"][0]["mentions"] == [
+        {"id": "U2", "name": "Bob B"},
+        {"id": "U9", "name": "carol"},
+    ]
+    assert "conversations.info" in _paths(mock_request)
+    for call in mock_request.call_args_list:
+        if call.kwargs["url"].endswith("/conversations.info"):
+            assert call.kwargs["params"] == {"channel": "C0123456789"}
+
+
+def test_thread_replies_permalinks_point_into_the_thread(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1710000000.000100", "user": "U1", "text": "parent"},
+                    {"ts": "1710000005.000300", "user": "U2", "text": "reply"},
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(
+        slack.slack_get_thread_replies("C0123456789", "1710000000.000100")
+    )
+
+    parent, reply = result["messages"]
+    assert (
+        parent["permalink"]
+        == "https://acme.slack.com/archives/C0123456789/p1710000000000100"
+    )
+    assert reply["permalink"] == (
+        "https://acme.slack.com/archives/C0123456789/p1710000005000300"
+        "?thread_ts=1710000000.000100&cid=C0123456789"
+    )
+    assert result["channel_name"] == "deploys"
+
+
+def test_search_matches_carry_names_and_thread_permalinks(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {
+                        "ts": "1710000000.000100",
+                        "user": "U1",
+                        "text": "kickoff",
+                        "thread_ts": "1710000000.000100",
+                        "reply_count": 1,
+                    }
+                ],
+            },
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1710000000.000100", "user": "U1", "text": "kickoff"},
+                    {
+                        "ts": "1710000005.000300",
+                        "user": "U2",
+                        "text": "the deploy failed",
+                    },
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert result["channel_name"] == "deploys"
+    (match,) = result["matches"]
+    assert match["user_name"] == "Bob B"
+    assert match["permalink"] == (
+        "https://acme.slack.com/archives/C0123456789/p1710000005000300"
+        "?thread_ts=1710000000.000100&cid=C0123456789"
+    )
+
+
+def test_failed_lookups_keep_the_read_and_its_raw_ids(monkeypatch):
+    """No users:read scope and no workspace URL: the read still succeeds,
+    with the raw ids it always had, and users.info is not retried for every
+    remaining sender once Slack said the scope is missing."""
+    # See test_missing_users_read_still_gives_channel_name_and_permalinks
+    # for the scope alone.
+    missing_scope = MockResponse({"ok": False, "error": "missing_scope"})
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": "<@U1> hi"},
+                    {"ts": "1.2", "user": "U2", "text": "hello"},
+                ],
+            }
+        ],
+        users={"U1": missing_scope, "U2": missing_scope},
+        auth={"ok": False, "error": "invalid_auth"},
+        channel={"id": "C0123456789"},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "success"
+    assert "channel_name" not in result
+    assert result["messages"] == [
+        {
+            "ts": "1.1",
+            "user": "U1",
+            "text": "<@U1> hi",
+            "thread_ts": None,
+            "reply_count": None,
+        },
+        {
+            "ts": "1.2",
+            "user": "U2",
+            "text": "hello",
+            "thread_ts": None,
+            "reply_count": None,
+        },
+    ]
+    assert _paths(mock_request).count("users.info") == 1
+
+
+def test_permalink_needs_a_slack_workspace_url(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {"ok": True, "messages": [{"ts": "1.1", "user": "U1", "text": "x"}]}
+        ],
+        auth={"ok": True, "url": "https://acme.slack.com.evil.example/"},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert "permalink" not in result["messages"][0]
+
+
+def test_dm_has_no_channel_name(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            {"ok": True, "messages": [{"ts": "1.1", "user": "U1", "text": "x"}]}
+        ],
+        channel={"id": "D0123456789", "is_im": True, "user": "U1"},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("D0123456789"))
+
+    assert result["channel_id"] == "D0123456789"
+    assert "channel_name" not in result
+
+
+def test_user_name_lookups_are_bounded_per_read(monkeypatch):
+    monkeypatch.setattr(slack, "MAX_NAME_LOOKUPS", 1)
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": "a"},
+                    {"ts": "1.2", "user": "U2", "text": "b"},
+                    {"ts": "1.3", "user": "U1", "text": "c"},
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    names = [m.get("user_name") for m in result["messages"]]
+    assert names == ["alice", None, "alice"]
+    assert _paths(mock_request).count("users.info") == 1
+
+
+def test_read_tool_descriptions_carry_the_citing_rule():
+    assert "Citing rule" in slack.slack_get_channel_history.__doc__
+    for tool in (slack.slack_get_thread_replies, slack.slack_search_messages):
+        assert "citing rule" in tool.__doc__
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        requests.Timeout("read timed out"),
+        MockResponse({}, status_code=429, headers={"Retry-After": "5"}),
+        MockResponse({}, status_code=503),
+    ],
+    ids=["timeout", "rate-limited", "http-error"],
+)
+def test_a_slow_or_throttled_lookup_stops_lookups_without_waiting(monkeypatch, failure):
+    """The messages are already in hand: one failed lookup must not turn
+    into one wait per sender (a 429 is not slept on, and a timeout or HTTP
+    error stops the remaining lookups), and the read still succeeds."""
+    sleep = Mock()
+    monkeypatch.setattr(slack.time, "sleep", sleep)
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": "a"},
+                    {"ts": "1.2", "user": "U2", "text": "b"},
+                ],
+            }
+        ],
+        users={"U1": failure, "U2": failure},
+    )
+    if isinstance(failure, Exception):
+        original = mock_request.side_effect
+
+        def respond(**kwargs):
+            if kwargs["url"].endswith("/users.info"):
+                raise failure
+            return original(**kwargs)
+
+        mock_request.side_effect = respond
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "success"
+    assert [m["user"] for m in result["messages"]] == ["U1", "U2"]
+    assert all("user_name" not in m for m in result["messages"])
+    assert _paths(mock_request) == ["conversations.history", "users.info"]
+    sleep.assert_not_called()
+
+
+def test_a_policy_that_expires_during_lookups_fails_the_read(monkeypatch):
+    """Lookups are best effort, but not past the runtime policy: once it
+    expires, nothing read after that point may reach the caller."""
+    now = [1000.0]
+    monkeypatch.setattr(slack, "_policy_now", lambda: now[0])
+    monkeypatch.setenv(
+        slack._CHANNEL_ACCESS_POLICY_ENV_VAR,
+        json.dumps(
+            {
+                "version": 2,
+                "channel_ids": ["C0123456789"],
+                "expires_at": 2000,
+                "capabilities": ["read"],
+            }
+        ),
+    )
+    mock_request = _readable_slack(
+        read_payloads=[
+            {"ok": True, "messages": [{"ts": "1.1", "user": "U1", "text": "a"}]}
+        ]
+    )
+    original = mock_request.side_effect
+
+    def respond(**kwargs):
+        if kwargs["url"].endswith("/users.info"):
+            now[0] = 3000.0  # the grant runs out while this lookup is in flight
+        return original(**kwargs)
+
+    mock_request.side_effect = respond
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "error"
+    assert "expired" in result["message"]
+
+
+def test_missing_users_read_still_gives_channel_name_and_permalinks(monkeypatch):
+    """The standalone connector does not request users:read. Without it the
+    senders stay ids, but the channel name and links need no such scope."""
+    missing_scope = MockResponse({"ok": False, "error": "missing_scope"})
+    mock_request = _readable_slack(
+        read_payloads=[
+            {
+                "ok": True,
+                "messages": [
+                    {"ts": "1.1", "user": "U1", "text": "a"},
+                    {"ts": "1.2", "user": "U2", "text": "b"},
+                ],
+            }
+        ],
+        users={"U1": missing_scope, "U2": missing_scope},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["channel_name"] == "deploys"
+    assert all("user_name" not in m for m in result["messages"])
+    assert [m["permalink"] for m in result["messages"]] == [
+        "https://acme.slack.com/archives/C0123456789/p11",
+        "https://acme.slack.com/archives/C0123456789/p12",
+    ]
+    assert _paths(mock_request).count("users.info") == 1

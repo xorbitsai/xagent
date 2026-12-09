@@ -149,9 +149,8 @@ REASON_NO_TEXT = "the document recognition service returned no text"
 # parsing was disabled by the deployment.
 REASON_NOT_CONFIGURED = "document recognition is not configured"
 # The service answered, but the answer could not be turned into a parse result
-# on this side -- a crop that could not be written, a field of the wrong shape.
-# Sending the same document again would fail the same way, so a retry cannot
-# change it.
+# on this side -- a crop that could not be written. Sending the same document
+# again would fail the same way, so a retry cannot change it.
 REASON_LOCAL_PROCESSING = "the recognition result could not be processed"
 # The document itself could not be read here, before anything was sent. That is
 # a failure on this side and not an answer from the service, and the same bytes

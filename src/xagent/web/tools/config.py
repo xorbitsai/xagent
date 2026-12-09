@@ -2988,6 +2988,17 @@ class WebToolConfig(BaseToolConfig):
         self._discard_runtime_derived_caches()
         return True
 
+    def set_mcp_runtime_authorization_policy(
+        self, policy: MCPBuiltinOAuthActorPolicy | None
+    ) -> bool:
+        """Swap the actor policy on a reused tool config (host-resolved resume)."""
+
+        if self._mcp_runtime_authorization_policy == policy:
+            return False
+        self._mcp_runtime_authorization_policy = policy
+        self._discard_runtime_derived_caches()
+        return True
+
     def set_execution_scope(self, scope: Optional[Any]) -> bool:
         """Switch the per-turn execution scope for a reused tool config.
 

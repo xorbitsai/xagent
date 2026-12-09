@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from ...config import get_default_task_execution_mode, get_shared_task_execution_enabled
 from ...core.agent.checkpoint import CheckpointReadError, CheckpointUnavailableError
+from ...core.agent.interruption import is_database_unavailable
 from ...core.agent.runner import (
     InjectionDisposition,
     UserMessageInjectionOutcome,
@@ -3757,7 +3758,10 @@ async def pause_task(reply: CommandReply, task_id: int, message_data: dict) -> N
 
 
 async def _resolve_actor_resume_policy(
-    task_id: int, task_owner_user_id: int, task_fields: Any
+    task_id: int,
+    task_owner_user_id: int,
+    task_fields: Any,
+    message_data: dict,
 ) -> Any:
     """Ask the host for the current policy of an actor-marked task.
 
@@ -3801,7 +3805,22 @@ async def _resolve_actor_resume_policy(
         return _rejected(
             ACTOR_POLICY_REFUSED, "This task is no longer authorized to resume."
         )
-    except Exception:
+    except Exception as exc:
+        if is_database_unavailable(exc) or is_database_pool_timeout(exc):
+            # A transient host fault must not become a permanent refusal:
+            # the dispatcher retries a deferred resume under the run's
+            # attempt budget.
+            logger.warning(
+                "Actor resume resolver hit a transient database fault for task "
+                "%s; deferring (attempt %s)",
+                task_id,
+                message_data.get("_durable_attempt_count"),
+                exc_info=True,
+            )
+            return ResumeCommandResult(
+                ResumeCommandOutcome.DEFERRED,
+                "Resume command is waiting for the host authorization lookup",
+            )
         logger.exception("Actor resume resolver failed for task %s", task_id)
         return _rejected(
             ACTOR_POLICY_UNAVAILABLE,
@@ -4351,9 +4370,11 @@ async def resume_task(
             task_fields.agent_config
         ) and task_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}:
             resolution = await _resolve_actor_resume_policy(
-                task_id, task_owner_user_id, task_fields
+                task_id, task_owner_user_id, task_fields, message_data
             )
             if isinstance(resolution, ResumeCommandResult):
+                if resolution.outcome is ResumeCommandOutcome.DEFERRED:
+                    return resolution
                 await reply(
                     {
                         "type": "error",

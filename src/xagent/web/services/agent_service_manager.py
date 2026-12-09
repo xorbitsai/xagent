@@ -2652,6 +2652,28 @@ class AgentServiceManager:
 
             bound_policy = self._mcp_actor_policies.get(task_id)
             if (
+                task_mode is ChannelTaskMode.ACTOR_RESUME
+                and bound_policy is not None
+                and bound_policy != mcp_runtime_authorization_policy
+            ):
+                # The host recomputed this policy and it already passed the
+                # identity and stdio checks above, so it replaces the one an
+                # earlier resume bound. A cached agent was built under the old
+                # policy; rebuild its tools under the new one.
+                self._mcp_actor_policies[task_id] = mcp_runtime_authorization_policy
+                cached_agent = self._agents.get(task_id)
+                cached_config = getattr(cached_agent, "tool_config", None)
+                if (
+                    cached_agent is not None
+                    and cached_config is not None
+                    and hasattr(cached_config, "set_mcp_runtime_authorization_policy")
+                ):
+                    cached_config.set_mcp_runtime_authorization_policy(
+                        mcp_runtime_authorization_policy
+                    )
+                    cached_agent.invalidate_tools()
+                bound_policy = mcp_runtime_authorization_policy
+            if (
                 bound_policy is not None
                 and bound_policy != mcp_runtime_authorization_policy
             ):

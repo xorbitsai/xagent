@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import exc as sa_exc
 
 from xagent.web.api import websocket as websocket_api
 from xagent.web.models.task import TaskStatus
@@ -105,9 +106,11 @@ def _snapshot(
 
 
 class _Harness:
-    def __init__(self, snapshot: TaskSetupSnapshot) -> None:
+    def __init__(
+        self, snapshot: TaskSetupSnapshot, manager: AgentServiceManager | None = None
+    ) -> None:
         self.snapshot = snapshot
-        self.manager = AgentServiceManager()
+        self.manager = manager or AgentServiceManager()
         self.scheduled = asyncio.Event()
         self.replies: list[dict[str, Any]] = []
 
@@ -437,3 +440,86 @@ def test_second_resolver_registration_is_a_wiring_error() -> None:
     register_actor_resume_resolver(lambda request: None)
     with pytest.raises(RuntimeError, match="already registered"):
         register_actor_resume_resolver(lambda request: None)
+
+
+@pytest.mark.asyncio
+async def test_second_resume_rebinds_a_changed_stdio_policy() -> None:
+    answers = iter([_policy(stdio=True), _policy(stdio=False)])
+    register_actor_resume_resolver(lambda request: next(answers))
+    first = _Harness(_snapshot(stdio=True))
+    assert (await first.run()).outcome is ResumeCommandOutcome.SCHEDULED
+    assert first.manager._mcp_actor_policies[TASK_ID].allow_builtin_stdio is True
+    tool_config = MagicMock()
+    first.manager._agents[TASK_ID].tool_config = tool_config
+
+    second = _Harness(_snapshot(stdio=True), manager=first.manager)
+    result = await second.run()
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert first.manager._mcp_actor_policies[TASK_ID] == _policy(stdio=False)
+    tool_config.set_mcp_runtime_authorization_policy.assert_called_once_with(
+        _policy(stdio=False)
+    )
+
+
+@pytest.mark.asyncio
+async def test_preseeded_wider_binding_is_replaced_in_resume_mode() -> None:
+    manager = AgentServiceManager()
+    manager._mcp_actor_policies[TASK_ID] = _policy(stdio=True)
+    register_actor_resume_resolver(lambda request: _policy(stdio=False))
+
+    result = await _Harness(_snapshot(stdio=True), manager=manager).run()
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert manager._mcp_actor_policies[TASK_ID] == _policy(stdio=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [
+        (ChannelTaskMode.DEFAULT, TaskStatus.PENDING),
+        (ChannelTaskMode.ACTOR_INTERACTION, TaskStatus.RUNNING),
+    ],
+)
+async def test_other_modes_still_refuse_a_changed_binding(
+    mode: ChannelTaskMode, status: TaskStatus
+) -> None:
+    manager = AgentServiceManager()
+    manager._mcp_actor_policies[TASK_ID] = _policy(stdio=True)
+    snapshot = _snapshot(status=status, stdio=True)
+    with pytest.raises(MCPBuiltinOAuthActorPolicyMismatchError):
+        await manager.get_agent_for_task(
+            TASK_ID,
+            None,
+            user=snapshot.runtime_user,
+            task_setup_snapshot=snapshot,
+            task_owner_user_id=OWNER_ID,
+            mcp_runtime_authorization_policy=_policy(stdio=False),
+            task_mode=mode,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        sa_exc.OperationalError("SELECT 1", {}, Exception("connection refused")),
+        sa_exc.TimeoutError("QueuePool limit reached"),
+    ],
+    ids=["database-unavailable", "pool-timeout"],
+)
+async def test_transient_resolver_fault_defers_instead_of_rejecting(
+    error: Exception,
+) -> None:
+    def flaky(request: ActorResumeRequest) -> Any:
+        raise error
+
+    register_actor_resume_resolver(flaky)
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.DEFERRED
+    assert harness.replies == []
+    assert TASK_ID not in harness.manager._agents

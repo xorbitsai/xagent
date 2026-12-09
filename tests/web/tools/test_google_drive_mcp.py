@@ -737,7 +737,9 @@ def test_search_says_more_results_exist_when_the_page_has_a_next_token(monkeypat
     assert result["files"] == [{"id": "f1", "name": "plan.txt"}]
     assert result["truncated"] is False
     assert result["more_results"] is True
-    assert result["note"].startswith("Google Drive has more matching files")
+    assert result["note"].startswith(
+        "Google Drive reported more results beyond this response"
+    )
 
 
 @pytest.mark.parametrize("order_by", ["modifiedTime desc", "modifiedTime"])
@@ -768,10 +770,9 @@ def test_search_sends_no_order_by_by_default(monkeypatch):
 
 @pytest.mark.parametrize("order_by", ["createdTime desc", "modifiedTime DESC", "name"])
 def test_search_rejects_an_order_by_it_does_not_offer(monkeypatch, order_by):
-    """Drive itself accepts more orderings, so these are valid values that
-    this tool does not offer -- it only has the two that answer "what changed
-    most recently". The value is rejected before any service is built, like
-    max_results."""
+    """This tool rejects these three values: it only offers the two orderings
+    that answer "what changed most recently". The value is rejected before any
+    service is built, like max_results."""
     get_service = Mock()
     monkeypatch.setattr(google_drive, "get_drive_service", get_service)
 
@@ -870,9 +871,11 @@ def test_search_says_when_drive_skipped_some_shared_drives(monkeypatch):
     assert result["files"] == [{"id": "f1", "name": "plan.txt"}]
     assert result["truncated"] is False
     assert result["incomplete_search"] is True
-    assert result["note"].startswith(
+    note = result["note"]
+    assert note.startswith(
         "Google Drive did not search every shared drive for this request"
     )
+    assert "these results cover only the drives it searched" in note
 
 
 def test_search_reports_both_an_incomplete_search_and_more_results(monkeypatch):
@@ -892,7 +895,7 @@ def test_search_reports_both_an_incomplete_search_and_more_results(monkeypatch):
     assert note.startswith(
         "Google Drive did not search every shared drive for this request"
     )
-    assert "Google Drive has more matching files than this response returned" in note
+    assert "Google Drive reported more results beyond this response" in note
 
 
 def test_search_explains_an_empty_result_when_shared_drives_were_skipped(monkeypatch):
@@ -908,6 +911,7 @@ def test_search_explains_an_empty_result_when_shared_drives_were_skipped(monkeyp
     assert result["incomplete_search"] is True
     note = result["note"]
     assert note.startswith("Google Drive did not search every shared drive")
+    assert "these results cover only the drives it searched" in note
     assert "No files matched." in note
     assert "does not mean the file does not exist" in note
 
@@ -968,7 +972,7 @@ def test_search_keeps_the_flags_and_note_when_the_output_is_capped(monkeypatch):
     assert note.startswith(
         "Google Drive did not search every shared drive for this request"
     )
-    assert "Google Drive has more matching files than this response returned" in note
+    assert "Google Drive reported more results beyond this response" in note
     assert len(response) <= 3000
 
 
@@ -981,12 +985,17 @@ async def test_search_tool_description_explains_the_order_and_the_last_editor():
     assert "modifiedTime desc" in description
     # lastModifyingUser is the last editor only, not every editor.
     assert "lastModifyingUser" in description
-    assert "changed the file last, not everyone who edited it" in description
+    assert "the last editor, not everyone who edited it" in description
     # The sort Drive refuses to combine with an order.
     assert "fullText" in description
     # One page per call, and how the caller learns there are more.
     assert "max_results" in description
     assert "more_results" in description
+    # A capped output carries no note, so the description has to say that
+    # raising max_results will not fix it.
+    assert "truncated" in description
+    assert "check it separately" in description
+    assert "a larger max_results will not help" in description
 
 
 # Example texts for these errors. The code keys on the status and the reason,

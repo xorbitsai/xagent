@@ -1,8 +1,10 @@
+import contextvars
 import json
 import logging
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -371,6 +373,88 @@ class _SlackTimeBudgetError(_SlackActionableError):
         )
 
 
+def _request_by_deadline(
+    path: str, request_kwargs: dict[str, Any], deadline: float
+) -> Any:
+    """Send one request whose response, body included, must arrive by
+    deadline (a time.monotonic() value).
+
+    requests treats a timeout as connect and read inactivity limits, so a
+    body that keeps arriving never times out. The request therefore runs on
+    a worker thread that streams and reads the whole body, and this call
+    waits for it only until the deadline. Past it, _SlackTimeBudgetError is
+    raised and the connection is shut down, which ends a read in progress
+    so the worker stops too; a request still connecting stops at its
+    connect timeout, which is at most what was left of the budget.
+    """
+    lock = threading.Lock()
+    done = threading.Event()
+    abandoned = False
+    result: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            response = requests.request(stream=True, **request_kwargs)
+        except BaseException as exc:  # handed to the waiting caller
+            result["error"] = exc
+            done.set()
+            return
+        with lock:
+            result["response"] = response
+            stop = abandoned
+        try:
+            if not stop:
+                # Reads and keeps the whole body; json() then uses it.
+                response.content
+        except BaseException as exc:
+            result["error"] = exc
+        finally:
+            # Releases the connection now; the body read above stays.
+            response.close()
+            done.set()
+
+    # A plain thread would start with an empty context; copy this one so
+    # the request runs with the same context variables as on this thread.
+    context = contextvars.copy_context()
+    worker = threading.Thread(
+        target=context.run, args=(run,), name=f"slack-{path}", daemon=True
+    )
+    worker.start()
+    if not done.wait(max(0.0, deadline - time.monotonic())):
+        with lock:
+            abandoned = True
+            response = result.get("response")
+        if response is not None:
+            _interrupt_body_read(response)
+        logger.warning(
+            "Slack %s still running at the deadline: time budget spent", path
+        )
+        raise _SlackTimeBudgetError()
+    if "error" in result:
+        raise result["error"]
+    return result["response"]
+
+
+def _interrupt_body_read(response: Any) -> None:
+    """End another thread's read of response's body without waiting for it.
+
+    close() would wait: the read holds the body's buffer lock until it gets
+    the bytes it asked for or times out. urllib3's shutdown() closes the
+    socket under the read instead, which makes it fail at once.
+    """
+    shutdown = getattr(getattr(response, "raw", None), "shutdown", None)
+    if not callable(shutdown):
+        # Without shutdown() (urllib3 before 2.3) the worker ends at its
+        # own read timeout; this call has already returned.
+        return
+    try:
+        shutdown()
+    except Exception:
+        # The body finished just now and the connection went back to the
+        # pool; there is nothing left to interrupt.
+        pass
+
+
 def _request(
     method: str,
     path: str,
@@ -398,8 +482,9 @@ def _request(
     deadline (a time.monotonic() value) bounds the whole call: no request
     starts with less than MIN_REQUEST_SECONDS left, each attempt's timeout
     is cut to what is left (a timeout caused by that cut counts as the
-    budget being spent), and a 429 is waited out only if the retry still
-    gets MIN_REQUEST_SECONDS afterwards.
+    budget being spent), each attempt including its whole body must finish
+    by the deadline (see _request_by_deadline), and a 429 is waited out only
+    if the retry still gets MIN_REQUEST_SECONDS afterwards.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -425,15 +510,19 @@ def _request(
                 logger.warning("Slack %s not sent: time budget spent", path)
                 raise _SlackTimeBudgetError()
             attempt_timeout = min(timeout, remaining)
+        request_kwargs: dict[str, Any] = {
+            "method": method,
+            "url": f"{SLACK_BASE_URL}/{path}",
+            "headers": _headers(),
+            "params": params,
+            "json": json_data,
+            "timeout": attempt_timeout,
+        }
         try:
-            response = requests.request(
-                method=method,
-                url=f"{SLACK_BASE_URL}/{path}",
-                headers=_headers(),
-                params=params,
-                json=json_data,
-                timeout=attempt_timeout,
-            )
+            if deadline is None:
+                response = requests.request(**request_kwargs)
+            else:
+                response = _request_by_deadline(path, request_kwargs, deadline)
         except requests.Timeout:
             if deadline is None or attempt_timeout >= timeout:
                 raise
@@ -981,6 +1070,9 @@ class _ReadableReferences:
                 params=params,
                 retry_on_429=False,
                 timeout=min(LOOKUP_TIMEOUT_SECONDS, remaining),
+                # Within a search, the search's deadline bounds each
+                # lookup's body too, not only when it may start.
+                deadline=self._outer_deadline,
             )
         except _SlackChannelAccessDenied:
             raise

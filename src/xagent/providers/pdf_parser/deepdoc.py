@@ -261,17 +261,18 @@ def _discard_remote_crops(elements: List[Dict[str, Any]]) -> None:
 
 def _remote_failure_report(
     exc: Exception,
-) -> Tuple[str, bool, Optional[float]]:
-    """Return ``(reason, retryable, retry_after_seconds)`` for a failed remote parse.
+) -> Tuple[str, bool, Optional[float], bool]:
+    """Return ``(reason, retryable, retry_after_seconds, at_capacity)``.
 
-    Only the client's own errors know why the service failed and whether it
-    could answer later; an exception from translating its response did not come
-    from the service itself, and an unusable response is what that looks like
-    from here -- a shape another attempt may well not produce.
+    Only the client's own errors know why the service failed, whether it could
+    answer later, and whether it refused for want of a concurrency slot; an
+    exception from translating its response did not come from the service
+    itself, and an unusable response is what that looks like from here -- a
+    shape another attempt may well not produce.
     """
     if isinstance(exc, deepdoc_remote.DeepDocRemoteError):
-        return exc.reason, exc.retryable, exc.retry_after_seconds
-    return deepdoc_remote.REASON_UNUSABLE, True, None
+        return exc.reason, exc.retryable, exc.retry_after_seconds, exc.at_capacity
+    return deepdoc_remote.REASON_UNUSABLE, True, None, False
 
 
 def _element_metadata_dict(element: Dict[str, Any]) -> Dict[str, Any]:
@@ -821,7 +822,9 @@ class DeepDocParser(
                     # reported inside a 200 it carries the code and message,
                     # and for a malformed element the position of the element.
                     if not local_models_enabled:
-                        reason, retryable, retry_after = _remote_failure_report(exc)
+                        reason, retryable, retry_after, at_capacity = (
+                            _remote_failure_report(exc)
+                        )
                         logger.warning(
                             "Remote DeepDoc parse failed (%s): %s; local DeepDoc "
                             "is disabled, so the document cannot be parsed",
@@ -832,6 +835,7 @@ class DeepDocParser(
                             reason,
                             retryable=retryable,
                             retry_after_seconds=retry_after,
+                            at_capacity=at_capacity,
                         ) from exc
                     logger.warning(
                         "Remote DeepDoc parse failed (%s); falling back to local", exc

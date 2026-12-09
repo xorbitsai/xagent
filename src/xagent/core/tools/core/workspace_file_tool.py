@@ -30,6 +30,8 @@ from ....providers.pdf_parser.base import (
 )
 from ....providers.pdf_parser.deepdoc_remote import (
     REASON_NO_TEXT,
+    REASON_REJECTED,
+    RECOGNITION_MAX_PAGES,
     DeepDocRemoteUnavailableError,
 )
 from ...file_ref import (
@@ -65,6 +67,12 @@ from .pdf_text_layer import (
 )
 
 logger = logging.getLogger(__name__)
+
+# How much of its wait budget read_file keeps for the one retry a capacity
+# refusal earns. Below this the retry would most likely be abandoned mid-parse,
+# and a request the caller dropped may still be running -- and billed -- on the
+# service, so the text layer is the better answer than an attempt that short.
+_CAPACITY_RETRY_MIN_SECONDS = 30.0
 
 
 def is_document_file(file_path: str) -> bool:
@@ -236,34 +244,21 @@ def _extract_with_python_docx(file_path: str) -> str | None:
 def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
     """Extract a PDF's text without ever running local DeepDoc.
 
-    The remote recognition service gets one bounded attempt. When it is
-    unavailable -- or not configured at all, or answers without any text -- the
-    PDF's own text layer is read instead: seconds, no OCR, and every page it
-    cannot read reported as such, which beats minutes of local inference that
-    stall the whole web process.
+    The remote recognition service gets one bounded attempt, and one more when
+    the first was refused only because the service was out of concurrency
+    slots. When recognition is unavailable -- or not configured at all, or
+    answers without any text -- the PDF's own text layer is read instead:
+    seconds, no OCR, and every page it cannot read reported as such, which
+    beats minutes of local inference that stall the whole web process.
     """
     name = Path(file_path).name
     try:
-        result = _run_parse(
-            DocumentParseArgs(
-                file_path=file_path,
-                parser_name="deepdoc",
-                capabilities=DocumentCapabilities(
-                    capability_text=True,
-                    capability_figure=True,
-                    requires_full_text_result=True,
-                    requires_segmented_result=False,
-                    use_local_parser=True,
-                ),
-                parser_kwargs={
-                    "remote_timeout_seconds": get_read_file_pdf_remote_wait_seconds(),
-                },
-            )
-        )
+        result = _recognize_pdf(file_path)
     except Exception as exc:
-        reason = _remote_unavailable_reason(exc)
-        if reason is None:
+        failure = _remote_unavailable_error(exc)
+        if failure is None:
             raise
+        reason = failure.reason
     else:
         text = _parse_result_text(result)
         if text.strip():
@@ -290,11 +285,104 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
 
     if layer.total_pages == 0:
         raise ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
+    reason = _with_page_count(reason, layer.total_pages)
     if not any(text is not None for _, text in layer.pages):
         raise _no_readable_text_error(name, reason, layer)
     return ExtractedDocument(
         text=format_pdf_text_layer(layer, reason=reason), complete=False
     )
+
+
+def _recognize_pdf(file_path: str) -> ParseResult:
+    """Recognize a PDF remotely, waiting out one capacity refusal.
+
+    ``get_read_file_pdf_remote_wait_seconds`` is the budget for both attempts
+    together, so the retry's read and write timeout is what is left of it after
+    the wait. A second refusal is reported as it came: one retry is what this
+    reader can afford, and the text layer answers instead of a third attempt.
+    """
+    name = Path(file_path).name
+    budget = get_read_file_pdf_remote_wait_seconds()
+    started = time.monotonic()
+    try:
+        return _recognize_remotely(file_path, timeout_seconds=budget)
+    except Exception as exc:
+        failure = _remote_unavailable_error(exc)
+        if failure is None:
+            raise
+        wait = _capacity_wait_seconds(failure, budget - (time.monotonic() - started))
+        if wait is None:
+            raise
+        logger.info(
+            "Recognition is at capacity for %s; waiting %.0fs for one more attempt",
+            name,
+            wait,
+        )
+        time.sleep(wait)
+    # Only reached after the wait: the first attempt either returned or raised.
+    return _recognize_remotely(
+        file_path, timeout_seconds=budget - (time.monotonic() - started)
+    )
+
+
+def _recognize_remotely(file_path: str, *, timeout_seconds: float) -> ParseResult:
+    """Run one remote recognition of a PDF within ``timeout_seconds``.
+
+    That timeout is the read and write budget of this one request; the token
+    exchange and connecting keep their own budgets, as they do for every
+    remote parse.
+    """
+    return _run_parse(
+        DocumentParseArgs(
+            file_path=file_path,
+            parser_name="deepdoc",
+            capabilities=DocumentCapabilities(
+                capability_text=True,
+                capability_figure=True,
+                requires_full_text_result=True,
+                requires_segmented_result=False,
+                use_local_parser=True,
+            ),
+            parser_kwargs={"remote_timeout_seconds": timeout_seconds},
+        )
+    )
+
+
+def _capacity_wait_seconds(
+    failure: DeepDocRemoteUnavailableError, remaining_seconds: float
+) -> float | None:
+    """Return how long to wait before one retry, or None to not retry at all.
+
+    Only a refusal that was about the service's concurrency slots, with a wait
+    to match, earns another attempt, and only when the retry would still get
+    ``_CAPACITY_RETRY_MIN_SECONDS`` or more of the caller's budget. Waiting for
+    a shorter one would start a request that is then abandoned mid-parse, and
+    the service may keep running -- and billing -- work the caller dropped.
+    """
+    if not failure.at_capacity or failure.retry_after_seconds is None:
+        return None
+    if remaining_seconds - failure.retry_after_seconds < _CAPACITY_RETRY_MIN_SECONDS:
+        return None
+    return failure.retry_after_seconds
+
+
+def _with_page_count(reason: str, total_pages: int) -> str:
+    """Add the PDF's page count to a refusal that did not say why.
+
+    A generic 400 says the service refused the document and nothing more, which
+    leaves the model unable to tell an oversized PDF from a damaged one. The
+    text layer has just counted the pages, so this side can say which it is.
+    """
+    if reason != REASON_REJECTED:
+        return reason
+    pages = "1 page" if total_pages == 1 else f"{total_pages} pages"
+    counted = f"{reason} without saying why; the PDF has {pages}"
+    if total_pages > RECOGNITION_MAX_PAGES:
+        counted += (
+            f", and the service accepts at most {RECOGNITION_MAX_PAGES} pages "
+            "in one request"
+        )
+    return counted
 
 
 def _text_layer_error(name: str, reason: str, exc: Exception) -> ValueError:
@@ -338,8 +426,10 @@ def _no_readable_text_error(name: str, reason: str, layer: PdfTextLayer) -> Valu
     )
 
 
-def _remote_unavailable_reason(exc: BaseException | None) -> str | None:
-    """Return the reason from an exception chain that includes remote unavailability.
+def _remote_unavailable_error(
+    exc: BaseException | None,
+) -> DeepDocRemoteUnavailableError | None:
+    """Return the remote-unavailability error at the root of an exception chain.
 
     ``parse_document`` re-raises whatever the parser raised wrapped in a
     ``RuntimeError``, so the exception that carries the reason sits one
@@ -347,7 +437,7 @@ def _remote_unavailable_reason(exc: BaseException | None) -> str | None:
     """
     while exc is not None:
         if isinstance(exc, DeepDocRemoteUnavailableError):
-            return exc.reason
+            return exc
         exc = exc.__cause__
     return None
 

@@ -13,12 +13,16 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 
-from xagent.core.tools.core import pdf_text_layer
+from xagent.core.tools.core import pdf_text_layer, workspace_file_tool
 from xagent.core.tools.core.document_cache import cache_dir_for_workspace
 from xagent.core.tools.core.document_parser import (
     DocumentCapabilities,
     DocumentParseArgs,
     parse_document,
+)
+from xagent.core.tools.core.pdf_text_layer import (
+    TEXT_LAYER_NOTE_PREFIX,
+    PdfTextLayer,
 )
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
@@ -29,6 +33,7 @@ from xagent.core.tools.core.workspace_file_tool import (
 )
 from xagent.core.workspace import TaskWorkspace
 from xagent.providers.pdf_parser import deepdoc_remote
+from xagent.providers.pdf_parser.base import ParsedTextSegment, ParseResult
 from xagent.providers.pdf_parser.deepdoc import (
     DeepDocParser,
     _translate_remote_elements,
@@ -36,6 +41,9 @@ from xagent.providers.pdf_parser.deepdoc import (
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
     REASON_NO_TEXT,
+    REASON_PDF_TOO_MANY_PAGES,
+    REASON_REJECTED,
+    RECOGNITION_MAX_PAGES,
     DeepDocRemoteError,
     DeepDocRemoteUnavailableError,
 )
@@ -581,6 +589,62 @@ def failing_run_parse(reason):
     return _run
 
 
+class FakeRetryClock:
+    """The clock ``read_file`` reads while deciding whether to wait.
+
+    The wait is arithmetic on a budget, so a test owns both halves of it: a
+    parse moves the clock forward by its own duration, and a sleep moves it by
+    the wait -- which is exactly what the second attempt's timeout is computed
+    from. Patching this onto ``workspace_file_tool`` keeps it separate from the
+    text layer's clock, which other tests fake through ``pdf_text_layer.time``.
+    """
+
+    def __init__(self, start=1_000.0):
+        self.now = start
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class ScriptedRecognition:
+    """A ``_run_parse`` stand-in answering from a script, call by call.
+
+    Each step is the text a successful recognition returns, or the
+    ``DeepDocRemoteUnavailableError`` to fail with. Every call advances the fake
+    clock by ``elapsed`` seconds and records the arguments it was given.
+    """
+
+    def __init__(self, clock, steps, elapsed=1.0):
+        self.clock = clock
+        self.steps = list(steps)
+        self.elapsed = elapsed
+        self.calls = []
+
+    def __call__(self, parse_args):
+        self.calls.append(parse_args)
+        self.clock.now += self.elapsed
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise RuntimeError("Document parsing failed with deepdoc") from step
+        return ParseResult(text_segments=[ParsedTextSegment(text=step)])
+
+    @property
+    def timeouts(self):
+        return [call.parser_kwargs["remote_timeout_seconds"] for call in self.calls]
+
+
+def capacity_failure(retry_after=15.0, *, at_capacity=True):
+    """The error a 429 for want of a concurrency slot produces."""
+    return DeepDocRemoteUnavailableError(
+        REASON_BUSY, retry_after_seconds=retry_after, at_capacity=at_capacity
+    )
+
+
 class TestExtractDocumentWithoutLocalDeepdoc:
     """read_file's PDF path once a deployment turns local DeepDoc off.
 
@@ -784,6 +848,9 @@ class TestExtractDocumentWithoutLocalDeepdoc:
     def test_a_time_capped_read_says_which_pages_were_read(self, monkeypatch, tmp_path):
         pdf = write_pdf(tmp_path / "slow.pdf", [None, None, None])
         ticks = chain([0.0, 11.0], repeat(11.0))
+        # read_file reads the same clock to measure the parse, so it gets a
+        # clock of its own: the tick chain below is the text layer's alone.
+        monkeypatch.setattr(workspace_file_tool, "time", FakeRetryClock())
         monkeypatch.setattr(pdf_text_layer.time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(
             "xagent.core.tools.core.workspace_file_tool._run_parse",
@@ -922,6 +989,332 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         assert "[Note: full recognition of this PDF was unavailable" in content
         assert "Extractable first page" in content
         assert_document_cached_under(document_cache_root, workspace)
+
+
+class TestCapacityRetry:
+    """read_file waits out exactly one capacity refusal.
+
+    A 429 that only says the service is out of slots is not a verdict on the
+    document, so a reader with nothing to fall back on would lose a perfectly
+    readable PDF for a wait it can afford. One retry inside the same budget is
+    the most it can do, and only when the retry still gets a real parse's worth
+    of time.
+    """
+
+    @pytest.fixture(autouse=True)
+    def local_deepdoc_disabled(self, monkeypatch):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        fake = FakeRetryClock()
+        monkeypatch.setattr(workspace_file_tool, "time", fake)
+        return fake
+
+    @pytest.fixture
+    def pdf(self, tmp_path):
+        return write_pdf(tmp_path / "report.pdf", ["Text layer first page", None])
+
+    def test_a_capacity_refusal_earns_one_retry(self, monkeypatch, pdf, clock):
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(), "Recognised after the wait"]
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Recognised after the wait"
+        assert clock.sleeps == [15.0]
+        # The retry gets what is left of the 90 s budget after the 1 s parse
+        # and the 15 s wait.
+        assert recognition.timeouts == [90, 74]
+
+    def test_a_second_capacity_refusal_is_not_waited_out_again(
+        self, monkeypatch, pdf, clock
+    ):
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(), capacity_failure()]
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert len(recognition.calls) == 2
+        assert clock.sleeps == [15.0]
+        assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
+
+    def test_a_retry_that_fails_otherwise_is_not_swallowed(
+        self, monkeypatch, pdf, clock
+    ):
+        """The second attempt's failure is the caller's, exactly as a first would be."""
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(), RuntimeError("boom")]
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        with pytest.raises(RuntimeError, match="Document parsing failed"):
+            extract_document(str(pdf))
+
+        assert len(recognition.calls) == 2
+        assert clock.sleeps == [15.0]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(capacity_failure(at_capacity=False), id="not-capacity"),
+            pytest.param(
+                DeepDocRemoteUnavailableError(
+                    REASON_BUSY, retry_after_seconds=None, at_capacity=True
+                ),
+                id="capacity-without-a-wait",
+            ),
+            pytest.param(capacity_failure(retry_after=60.0), id="too-little-left"),
+            pytest.param(
+                DeepDocRemoteUnavailableError(REASON_REJECTED, retryable=False),
+                id="generic-400",
+            ),
+            pytest.param(
+                DeepDocRemoteUnavailableError(
+                    "the document recognition service failed (HTTP 502)"
+                ),
+                id="502",
+            ),
+        ],
+    )
+    def test_a_failure_not_worth_waiting_for_is_tried_once(
+        self, monkeypatch, pdf, clock, failure
+    ):
+        recognition = ScriptedRecognition(clock, [failure])
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert len(recognition.calls) == 1
+        assert clock.sleeps == []
+
+    def test_a_wait_leaving_exactly_the_minimum_is_taken(self, monkeypatch, pdf, clock):
+        """89 s left minus a 59 s wait leaves the 30 s a retry needs, not less."""
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(retry_after=59.0), "Recognised after the wait"]
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert clock.sleeps == [59.0]
+        assert recognition.timeouts == [90, 30]
+
+    def test_the_capacity_flag_survives_the_whole_parser_chain(
+        self, monkeypatch, pdf, clock
+    ):
+        """End to end with the real parser, the real client and only HTTP faked."""
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        responses = [
+            (
+                429,
+                {"error": {"message": "busy", "code": "model_at_capacity"}},
+                {"Retry-After": "15"},
+            ),
+            (
+                200,
+                {
+                    "task": "parse",
+                    "elements": [
+                        {
+                            "type": "text",
+                            "text": "Recognised after the wait",
+                            "metadata": {"page_number": 1},
+                        }
+                    ],
+                },
+                {},
+            ),
+        ]
+
+        def handler(request):
+            status, payload, headers = responses.pop(0)
+            return httpx.Response(
+                status, json=payload, headers=headers, request=request
+            )
+
+        real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+        def with_mock_transport(*args, **kwargs):
+            kwargs["_transport"] = httpx.MockTransport(handler)
+            return real_parse_document_remote(*args, **kwargs)
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", with_mock_transport
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert document.text == "Recognised after the wait"
+        assert clock.sleeps == [15.0]
+        assert responses == []
+
+
+class TestRefusalPageCount:
+    """A refusal that says nothing gets the page count read from the text layer.
+
+    A plain 400 leaves the model unable to tell an oversized PDF from a damaged
+    one. By the time read_file answers from the text layer it has counted the
+    pages, so it can say which, and whether the count is over what the service
+    takes in one request. A refusal that already named its cause keeps its
+    wording untouched.
+    """
+
+    @pytest.fixture(autouse=True)
+    def local_deepdoc_disabled(self, monkeypatch):
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+
+    @pytest.fixture
+    def pdf(self, tmp_path):
+        return write_pdf(tmp_path / "report.pdf", ["Text layer first page", None])
+
+    def counted_layer(self, total_pages, pages=None):
+        return PdfTextLayer(
+            total_pages=total_pages,
+            pages=[(1, "Text layer first page")] if pages is None else pages,
+            stopped_by=None,
+        )
+
+    def test_a_generic_400_gains_the_page_count(self, monkeypatch, pdf):
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
+        )
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "read_pdf_text_layer",
+            lambda *args, **kwargs: self.counted_layer(37),
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_REJECTED} without saying why; "
+            "the PDF has 37 pages)."
+        )
+        assert "accepts at most" not in document.text
+
+    @pytest.mark.parametrize(
+        ("total_pages", "counted"),
+        [
+            pytest.param(
+                1,
+                f"{REASON_REJECTED} without saying why; the PDF has 1 page",
+                id="one-page",
+            ),
+            pytest.param(
+                RECOGNITION_MAX_PAGES,
+                f"{REASON_REJECTED} without saying why; the PDF has "
+                f"{RECOGNITION_MAX_PAGES} pages",
+                id="exactly-the-limit",
+            ),
+            pytest.param(
+                RECOGNITION_MAX_PAGES + 1,
+                f"{REASON_REJECTED} without saying why; the PDF has "
+                f"{RECOGNITION_MAX_PAGES + 1} pages, and the service accepts at "
+                f"most {RECOGNITION_MAX_PAGES} pages in one request",
+                id="one-over-the-limit",
+            ),
+            pytest.param(
+                245,
+                f"{REASON_REJECTED} without saying why; the PDF has 245 pages, "
+                f"and the service accepts at most {RECOGNITION_MAX_PAGES} pages "
+                "in one request",
+                id="far-over-the-limit",
+            ),
+        ],
+    )
+    def test_the_limit_is_named_only_above_it(
+        self, monkeypatch, pdf, total_pages, counted
+    ):
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
+        )
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "read_pdf_text_layer",
+            lambda *args, **kwargs: self.counted_layer(total_pages),
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{counted}).")
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            pytest.param(REASON_PDF_TOO_MANY_PAGES, id="named-cause"),
+            pytest.param(REASON_BUSY, id="busy"),
+            pytest.param(
+                "the document recognition service rejected the document (HTTP 413)",
+                id="other-rejection",
+            ),
+            pytest.param(REASON_NO_TEXT, id="no-text"),
+        ],
+    )
+    def test_a_reason_of_its_own_is_left_alone(self, monkeypatch, pdf, reason):
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(reason)
+        )
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "read_pdf_text_layer",
+            lambda *args, **kwargs: self.counted_layer(37),
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{reason}).")
+        assert "without saying why" not in document.text
+
+    def test_a_scanned_pdf_reports_the_count_too(self, monkeypatch, pdf):
+        """The error a purely scanned PDF raises carries the same counted reason."""
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
+        )
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "read_pdf_text_layer",
+            lambda *args, **kwargs: self.counted_layer(12, pages=[(1, None)]),
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        assert str(excinfo.value) == (
+            f"Could not read report.pdf: {REASON_REJECTED} without saying why; "
+            "the PDF has 12 pages, and the PDF has no readable embedded text "
+            "(it is probably scanned)."
+        )
+
+    def test_the_pages_are_counted_from_a_real_pdf(self, monkeypatch, tmp_path):
+        """No faked text layer: three real pages are counted as three."""
+        pdf = write_pdf(
+            tmp_path / "report.pdf", ["First page", "Second page", "Third page"]
+        )
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
+        )
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_REJECTED} without saying why; "
+            "the PDF has 3 pages)."
+        )
+        assert "--- Page 3 ---\nThird page" in document.text
 
 
 class TestExtractDocumentWithLocalDeepdoc:

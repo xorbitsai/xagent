@@ -50,9 +50,14 @@ stitch together on this side.
       ]
     }
 
-    Errors: 400 non-PDF upload, invalid kwargs, or a render exceeding the
-            200 MP per-page / 1 GP per-document budget; 401 auth failure;
-            500 inference failure.
+    Errors: 400 for a non-PDF upload, bad kwargs, or a document over the
+            service's page or pixel limits -- those limits are set and published
+            by Xinference, which is authoritative on them, so this client mirrors
+            no number of its own; 401 auth failure; 500 inference failure.
+
+A managed gateway names a cause for a refusal with a reason code. The client
+recognizes the codes it knows and tells the model what it understood in its own
+words; the service's original message stays in the log and is never passed on.
 
 A managed deployment answers with that object wrapped in a gateway envelope,
 verified against Xinference Cloud::
@@ -161,6 +166,67 @@ REASON_SOURCE_UNREADABLE = "the uploaded file could not be read"
 # carries it deserves a reason of its own rather than the generic rejection.
 TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
 
+# The most pages the recognition service takes in one request, as its operators
+# publish it. It is not used to predict a refusal -- the service decides its own
+# limits -- but to say why a refusal happened when it named no cause.
+RECOGNITION_MAX_PAGES = 200
+
+# A 400 that names no more specific cause. The text is exactly the one the model
+# has always seen for such a refusal.
+REASON_REJECTED = "the document recognition service rejected the document (HTTP 400)"
+
+# The codes the service uses when it refuses a PDF on the document's own merits,
+# and what the model is told for each. Only the code is translated: the service's
+# own message quotes page counts and pixel budgets from its internals, which a
+# model can neither act on nor check, so it never reaches the model.
+REASON_PDF_TOO_MANY_PAGES = (
+    "the PDF has more pages than the recognition service accepts in one "
+    f"request (at most {RECOGNITION_MAX_PAGES})"
+)
+REASON_PDF_PIXEL_BUDGET = (
+    "the PDF's pages are too large in total for the recognition service to "
+    "render in one request"
+)
+REASON_PDF_UNREADABLE = (
+    "the recognition service could not open the PDF (it may be damaged or encrypted)"
+)
+REASON_PDF_NO_PAGES = "the PDF has no pages"
+# What the gateway itself says it could not do with the PDF, which is a narrower
+# verdict than "unreadable": it says the PDF is damaged, not that a password may
+# be involved.
+REASON_PDF_CANNOT_OPEN = (
+    "the recognition service could not open the PDF (it may be damaged)"
+)
+REASON_PDF_PASSWORD = "the PDF is password-protected"
+REASON_PDF_PAGE_STRUCTURE = (
+    "the PDF's page structure is damaged (its page count does not match its pages)"
+)
+
+PDF_REJECTION_REASONS = {
+    "pdf_too_many_pages": REASON_PDF_TOO_MANY_PAGES,
+    "pdf_pixel_budget": REASON_PDF_PIXEL_BUDGET,
+    "pdf_unreadable": REASON_PDF_UNREADABLE,
+    "pdf_no_pages": REASON_PDF_NO_PAGES,
+}
+
+# The gateway's own pre-flight refusal for a PDF it cannot start on. Its
+# ``message`` is one of four sentences written by the gateway rather than passed
+# through from upstream, so each can be matched whole.
+INVALID_OCR_DOCUMENT_CODE = "invalid_ocr_document"
+INVALID_OCR_DOCUMENT_REASONS = {
+    "The uploaded PDF could not be read.": REASON_PDF_CANNOT_OPEN,
+    "The uploaded PDF requires a password.": REASON_PDF_PASSWORD,
+    "The uploaded PDF's page count does not match its pages.": (
+        REASON_PDF_PAGE_STRUCTURE
+    ),
+    "The uploaded PDF has no pages.": REASON_PDF_NO_PAGES,
+}
+
+# A 429 carrying one of these codes means the service has no concurrency slot
+# left, which is nothing about the document and nothing about a quota: its
+# ``Retry-After`` is when a slot is expected to free up.
+AT_CAPACITY_CODES = frozenset({"model_at_capacity", "organization_at_capacity"})
+
 # How much of the gateway's error message reaches the log line and the
 # exception: enough to identify the failure, not a whole HTML error page.
 ERROR_MESSAGE_MAX_CHARS = 300
@@ -193,6 +259,11 @@ class DeepDocRemoteError(Exception):
     the same document would hit again. ``retry_after_seconds`` carries the
     server's own ``Retry-After`` hint when it sent one, so a caller that waits
     can wait as long as asked instead of guessing.
+
+    ``at_capacity`` says the service refused the request for want of a
+    concurrency slot (HTTP 429 with ``error.code`` ``model_at_capacity`` or
+    ``organization_at_capacity``). Nothing is wrong with the document, and the
+    ``Retry-After`` that came with it is when a slot is expected to free up.
     """
 
     def __init__(
@@ -202,11 +273,13 @@ class DeepDocRemoteError(Exception):
         reason: str,
         retryable: bool = True,
         retry_after_seconds: Optional[float] = None,
+        at_capacity: bool = False,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
+        self.at_capacity = at_capacity
 
 
 class DeepDocRemoteUnavailableError(Exception):
@@ -219,6 +292,11 @@ class DeepDocRemoteUnavailableError(Exception):
     ``retryable`` and ``retry_after_seconds`` carry the same verdict as the
     :class:`DeepDocRemoteError` this stands in for, so a caller that cannot
     fail the document outright can tell a busy service from a rejected one.
+    ``at_capacity`` is that error's flag for a refusal that only means the
+    service was out of concurrency slots (HTTP 429 with ``error.code``
+    ``model_at_capacity`` or ``organization_at_capacity``): nothing is wrong
+    with the document, and the ``Retry-After`` that came with it is when a slot
+    is expected to free up.
     """
 
     def __init__(
@@ -227,11 +305,13 @@ class DeepDocRemoteUnavailableError(Exception):
         *,
         retryable: bool = True,
         retry_after_seconds: Optional[float] = None,
+        at_capacity: bool = False,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
+        self.at_capacity = at_capacity
 
 
 def is_remote_configured() -> bool:
@@ -352,6 +432,66 @@ def _error_details(response: httpx.Response) -> tuple[Optional[str], Optional[st
     return None, _short_text(payload.get("detail"))
 
 
+def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
+    """Return the cause of a 400 refusal the service named, if it named a known one.
+
+    Two shapes are read, both taken from ``response.json()["error"]`` when that
+    is an object:
+
+    * the gateway's own pre-flight refusal, ``code ==
+      "invalid_ocr_document"``, whose ``message`` is one of four sentences the
+      gateway writes itself -- matched whole, because a sentence it did not
+      write says nothing this client can classify;
+    * one of the four ``pdf_*`` reason codes. Which field carries the code is
+      not settled on the service side: it may replace ``error.code`` or arrive
+      in a field of its own. Every top-level string field of ``error`` but
+      ``message`` is therefore checked, against those four fixed values and
+      nothing else -- no lists, numbers, other cases or near-misses.
+
+    ``message`` is only ever compared, never quoted: the wording is the
+    service's, and the model gets this client's. Anything unrecognized --
+    another code, an unexpected shape, a body that is not the documented error
+    object -- returns None, which leaves the generic rejection reason in place.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+
+    if error.get("code") == INVALID_OCR_DOCUMENT_CODE:
+        message = error.get("message")
+        return (
+            INVALID_OCR_DOCUMENT_REASONS.get(message)
+            if isinstance(message, str)
+            else None
+        )
+
+    for key, value in error.items():
+        if key != "message" and isinstance(value, str):
+            reason = PDF_REJECTION_REASONS.get(value)
+            if reason is not None:
+                return reason
+    return None
+
+
+def _is_at_capacity(response: httpx.Response) -> bool:
+    """Return whether the service refused the request for want of a slot.
+
+    Only a 429 with one of the two capacity codes counts. Any other 429 -- rate
+    limiting, an exhausted quota -- is a different answer with a different wait,
+    and no other status means capacity at all.
+    """
+    if response.status_code != httpx.codes.TOO_MANY_REQUESTS:
+        return False
+    code, _message = _error_details(response)
+    return code in AT_CAPACITY_CODES
+
+
 def _reason_for_status(status: int, code: Optional[str]) -> str:
     """Return the model-facing reason for a non-2xx parse response."""
     if status == httpx.codes.TOO_MANY_REQUESTS:
@@ -367,6 +507,8 @@ def _reason_for_status(status: int, code: Optional[str]) -> str:
             "the document recognition service rejected this deployment's "
             f"credentials (HTTP {status})"
         )
+    if status == httpx.codes.BAD_REQUEST:
+        return REASON_REJECTED
     return f"the document recognition service rejected the document (HTTP {status})"
 
 
@@ -433,9 +575,21 @@ def _report_failure(
 
 def _report_http_error(
     response: httpx.Response,
-) -> tuple[str, str, bool, Optional[float]]:
-    """Log why the service refused the request."""
-    return _report_failure(response, _reason_for_status, "request")
+) -> tuple[str, str, bool, Optional[float], bool]:
+    """Log why the service refused the request, and what the caller may do.
+
+    A refused PDF upload is the one place the service names a cause of its own:
+    a 400 may carry one of the reason codes, and a 429 may say it is out of
+    slots. Both are translated into this client's wording here. A refused
+    credential exchange goes through :func:`_report_token_error` instead and
+    keeps its own reason.
+    """
+    reason, detail, retryable, retry_after = _report_failure(
+        response, _reason_for_status, "request"
+    )
+    if response.status_code == httpx.codes.BAD_REQUEST:
+        reason = _pdf_rejection_reason(response) or reason
+    return reason, detail, retryable, retry_after, _is_at_capacity(response)
 
 
 def _http_error_detail(status: int, code: Optional[str], message: Optional[str]) -> str:
@@ -797,12 +951,15 @@ def parse_document_remote(
         # The outer parser records the exception.
         raise
     except httpx.HTTPStatusError as exc:
-        reason, detail, retryable, retry_after = _report_http_error(exc.response)
+        reason, detail, retryable, retry_after, at_capacity = _report_http_error(
+            exc.response
+        )
         raise DeepDocRemoteError(
             f"Remote DeepDoc request failed: {detail}",
             reason=reason,
             retryable=retryable,
             retry_after_seconds=retry_after,
+            at_capacity=at_capacity,
         ) from exc
     except httpx.TimeoutException as exc:
         raise DeepDocRemoteError(

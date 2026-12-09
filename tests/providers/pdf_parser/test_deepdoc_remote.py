@@ -39,6 +39,14 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     PARSE_ENDPOINT,
     REASON_BUSY,
     REASON_LOCAL_PROCESSING,
+    REASON_PDF_CANNOT_OPEN,
+    REASON_PDF_NO_PAGES,
+    REASON_PDF_PAGE_STRUCTURE,
+    REASON_PDF_PASSWORD,
+    REASON_PDF_PIXEL_BUDGET,
+    REASON_PDF_TOO_MANY_PAGES,
+    REASON_PDF_UNREADABLE,
+    REASON_REJECTED,
     REASON_SOURCE_UNREADABLE,
     REASON_TIMEOUT,
     REASON_TOO_MANY_PAGES,
@@ -1975,6 +1983,365 @@ class TestFailureReasons:
             )
 
         assert excinfo.value.reason == REASON_UNUSABLE
+
+
+def _refused_upload(
+    tmp_path: Path, transport: httpx.MockTransport
+) -> DeepDocRemoteError:
+    """Return the error one refused PDF upload produces."""
+    source = tmp_path / "report.pdf"
+    source.write_bytes(b"%PDF-1.7 fake")
+    return _parse_failure(source, transport)
+
+
+class TestPDFRejectionReasons:
+    """A refusal that names a cause reaches the model as that cause.
+
+    The service answers a document it will not recognize with HTTP 400 and one
+    of a handful of reason codes. A caller with no local fallback has nothing
+    but this reason to tell the model, so a code the client knows has to become
+    a sentence naming the cause, and one it does not know has to leave the
+    wording exactly as it was.
+    """
+
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [
+            pytest.param(
+                {
+                    "error": {
+                        "message": "The model rejected the request.",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "upstream_error",
+                    }
+                },
+                REASON_REJECTED,
+                id="todays-shape",
+            ),
+            pytest.param(
+                {"error": {"message": "refused"}}, REASON_REJECTED, id="no-code"
+            ),
+            pytest.param(
+                {"error": {"message": "refused", "code": "pdf_something_new"}},
+                REASON_REJECTED,
+                id="unknown-code",
+            ),
+            pytest.param(
+                {
+                    "error": {
+                        "message": "refused",
+                        "code": "upstream_error",
+                        "reason": "pdf_something_new",
+                    }
+                },
+                REASON_REJECTED,
+                id="unknown-reason-field",
+            ),
+        ],
+    )
+    def test_a_refusal_without_a_known_cause_keeps_its_old_wording(
+        self, tmp_path: Path, payload: Any, expected: str
+    ) -> None:
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == expected
+
+    @pytest.mark.parametrize(
+        "transport_factory",
+        [
+            pytest.param(
+                lambda: raw_transport(
+                    b"<html>400 Bad Request</html>",
+                    status_code=400,
+                    content_type="text/html",
+                ),
+                id="not-json",
+            ),
+            pytest.param(
+                lambda: json_transport(["pdf_no_pages"], status_code=400),
+                id="top-level-list",
+            ),
+            pytest.param(
+                lambda: json_transport({"detail": "pdf_no_pages"}, status_code=400),
+                id="detail-only",
+            ),
+            pytest.param(
+                lambda: json_transport({"error": "pdf_no_pages"}, status_code=400),
+                id="error-is-a-string",
+            ),
+            pytest.param(
+                lambda: json_transport({"error": {"code": 400}}, status_code=400),
+                id="code-is-a-number",
+            ),
+            pytest.param(
+                lambda: json_transport(
+                    {"error": {"reason": ["pdf_no_pages"]}}, status_code=400
+                ),
+                id="reason-is-a-list",
+            ),
+            pytest.param(
+                lambda: json_transport(
+                    {"error": {"code": "PDF_NO_PAGES"}}, status_code=400
+                ),
+                id="other-case",
+            ),
+            pytest.param(
+                lambda: json_transport(
+                    {"error": {"code": "pdf_no_pages: extra"}}, status_code=400
+                ),
+                id="extra-suffix",
+            ),
+            pytest.param(
+                lambda: json_transport(
+                    {
+                        "error": {
+                            "code": "invalid_ocr_document",
+                            "message": ["The uploaded PDF has no pages."],
+                        }
+                    },
+                    status_code=400,
+                ),
+                id="message-is-not-a-sentence",
+            ),
+        ],
+    )
+    def test_a_body_this_client_cannot_read_is_not_a_cause(
+        self, tmp_path: Path, transport_factory: Callable[[], httpx.MockTransport]
+    ) -> None:
+        """Only an exact, recognized value counts; anything else is today's 400."""
+        exc = _refused_upload(tmp_path, transport_factory())
+
+        assert exc.reason == REASON_REJECTED
+
+    @pytest.mark.parametrize(
+        "field",
+        [pytest.param("code", id="as-code"), pytest.param("reason", id="as-reason")],
+    )
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(
+                "pdf_too_many_pages", REASON_PDF_TOO_MANY_PAGES, id="too-many-pages"
+            ),
+            pytest.param(
+                "pdf_pixel_budget", REASON_PDF_PIXEL_BUDGET, id="pixel-budget"
+            ),
+            pytest.param("pdf_unreadable", REASON_PDF_UNREADABLE, id="unreadable"),
+            pytest.param("pdf_no_pages", REASON_PDF_NO_PAGES, id="no-pages"),
+        ],
+    )
+    def test_a_known_code_becomes_this_clients_wording(
+        self, tmp_path: Path, field: str, value: str, expected: str
+    ) -> None:
+        """The field a code travels in is not settled, so both are read."""
+        error: dict[str, Any] = {"message": "The model rejected the request."}
+        if field == "code":
+            error["code"] = value
+        else:
+            error["code"] = "upstream_error"
+            error["reason"] = value
+
+        exc = _refused_upload(
+            tmp_path, json_transport({"error": error}, status_code=400)
+        )
+
+        assert exc.reason == expected
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            pytest.param(
+                "The uploaded PDF could not be read.",
+                REASON_PDF_CANNOT_OPEN,
+                id="cannot-open",
+            ),
+            pytest.param(
+                "The uploaded PDF requires a password.",
+                REASON_PDF_PASSWORD,
+                id="password",
+            ),
+            pytest.param(
+                "The uploaded PDF's page count does not match its pages.",
+                REASON_PDF_PAGE_STRUCTURE,
+                id="page-structure",
+            ),
+            pytest.param(
+                "The uploaded PDF has no pages.", REASON_PDF_NO_PAGES, id="no-pages"
+            ),
+            pytest.param(
+                "Something else entirely.", REASON_REJECTED, id="unknown-sentence"
+            ),
+        ],
+    )
+    def test_the_gateways_own_preflight_refusal_is_matched_whole(
+        self, tmp_path: Path, message: str, expected: str
+    ) -> None:
+        payload = {
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "invalid_ocr_document",
+            }
+        }
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == expected
+
+    def test_a_known_sentence_under_another_code_is_not_a_cause(
+        self, tmp_path: Path
+    ) -> None:
+        """The four sentences are the gateway's own, so they only count on its code."""
+        payload = {
+            "error": {
+                "message": "The uploaded PDF has no pages.",
+                "code": "upstream_error",
+            }
+        }
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == REASON_REJECTED
+
+    def test_the_services_own_message_never_reaches_the_model(
+        self, tmp_path: Path
+    ) -> None:
+        payload = {
+            "error": {
+                "message": (
+                    "The uploaded PDF has 245 pages, at most 200 pages can be "
+                    "parsed per request"
+                ),
+                "code": "pdf_too_many_pages",
+            }
+        }
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == REASON_PDF_TOO_MANY_PAGES
+        assert "245" not in exc.reason
+        # The log line still carries what the service said.
+        assert "245" in str(exc)
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            pytest.param(
+                413,
+                "the document recognition service rejected the document (HTTP 413)",
+                id="payload-too-large",
+            ),
+            pytest.param(
+                422,
+                "the document recognition service rejected the document (HTTP 422)",
+                id="unprocessable",
+            ),
+            pytest.param(
+                500,
+                "the document recognition service failed (HTTP 500)",
+                id="inference-failure",
+            ),
+        ],
+    )
+    def test_the_code_only_counts_for_a_400(
+        self, tmp_path: Path, status: int, expected: str
+    ) -> None:
+        payload = {"error": {"message": "refused", "code": "pdf_too_many_pages"}}
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=status))
+
+        assert exc.reason == expected
+
+    def test_a_coded_refusal_is_still_permanent(self, tmp_path: Path) -> None:
+        payload = {"error": {"message": "refused", "code": "pdf_no_pages"}}
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.retryable is False
+        assert exc.at_capacity is False
+
+    def test_a_refused_token_exchange_is_not_read_for_reason_codes(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The document is not on the wire yet, so a PDF code there means nothing."""
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        monkeypatch.setenv(USERNAME_ENV, "admin")
+        monkeypatch.setenv(PASSWORD_ENV, "admin123")
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=routed_transport(
+                    sample_payload(),
+                    token_status=400,
+                    token_payload={"error": {"message": "x", "code": "pdf_no_pages"}},
+                ),
+            )
+
+        assert excinfo.value.reason == (
+            "the document recognition service could not authenticate this "
+            "deployment (HTTP 400)"
+        )
+
+
+class TestCapacityRefusal:
+    """A 429 saying "no free slot" is not a verdict on the document.
+
+    ``read_file`` waits exactly one of these out; any other 429 keeps its old
+    meaning, so only the two capacity codes set the flag.
+    """
+
+    @pytest.mark.parametrize(
+        ("status", "payload", "at_capacity"),
+        [
+            pytest.param(
+                429,
+                {"error": {"message": "busy", "code": "model_at_capacity"}},
+                True,
+                id="model-at-capacity",
+            ),
+            pytest.param(
+                429,
+                {"error": {"message": "busy", "code": "organization_at_capacity"}},
+                True,
+                id="organization-at-capacity",
+            ),
+            pytest.param(
+                429,
+                {"error": {"message": "slow down", "code": "upstream_rate_limited"}},
+                False,
+                id="other-429-code",
+            ),
+            pytest.param(
+                429,
+                {"error": {"message": "slow down"}},
+                False,
+                id="429-without-a-code",
+            ),
+            pytest.param(
+                503,
+                {"error": {"message": "restarting"}},
+                False,
+                id="not-a-429",
+            ),
+        ],
+    )
+    def test_only_the_two_capacity_codes_set_the_flag(
+        self, tmp_path: Path, status: int, payload: Any, at_capacity: bool
+    ) -> None:
+        exc = _refused_upload(
+            tmp_path,
+            status_transport(status, headers={"Retry-After": "15"}, payload=payload),
+        )
+
+        assert exc.at_capacity is at_capacity
+        assert exc.retry_after_seconds == 15.0
+        assert exc.retryable is True
 
 
 class TestErrorBodyIsKept:

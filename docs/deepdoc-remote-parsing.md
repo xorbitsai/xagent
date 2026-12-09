@@ -107,7 +107,7 @@ sequenceDiagram
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
 | `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
-| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `read_file` only, and only with the local models off: read and write timeout for its one remote parse. It bounds that request alone; the token exchange (30 s), connecting and waiting for a pool slot are budgeted separately, so the whole call can take longer. |
+| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `read_file` only, and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and gets what is left of the budget as its timeout (skipped when that would leave under 30 s). It bounds those requests alone; the token exchange (30 s), connecting and waiting for a pool slot are budgeted separately, so the whole call can take longer. |
 | `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `read_file` only: how many pages of a PDF's embedded text layer it reads. |
 | `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `read_file` only: how long reading the embedded text layer may take. |
 
@@ -152,7 +152,11 @@ instantiated. What the `read_file` path does with that differs:
 - `read_file` — and anything else that reads a document through
   `extract_text_from_document` — answers from the PDF's own text layer instead,
   using `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` (default 90) as the read and
-  write timeout of its one remote parse. That is not a total deadline: the
+  write budget shared by its remote parses. One parse uses it; a refusal that
+  only says the service is out of concurrency slots earns one more attempt,
+  which waits as long as the service's `Retry-After` asks and then gets what is
+  left of the budget as its timeout. Waiting is skipped when less than 30 s of
+  the budget would remain for that retry. That is not a total deadline: the
   token exchange, connecting and waiting for a pool slot add to it. The text
   layer is the embedded text, no OCR: at most
   `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages (default 500), read within
@@ -160,6 +164,12 @@ instantiated. What the `read_file` path does with that differs:
   handed to the model says why full recognition was unavailable, which pages
   have no readable text (scanned pages, typically), and which pages were not
   read at all.
+  The reason itself is the client's own wording: a gateway reason code the
+  client recognizes becomes a sentence naming the cause (too many pages, pixel
+  budget, unreadable, no pages, password, damaged page structure), and a plain
+  HTTP 400 that named nothing becomes that same generic refusal plus the page
+  count read from the text layer — with the service's page limit added when the
+  PDF is over it. The service's original message is never passed on.
 - Every other caller, knowledge base import included, **fails** with that
   reason: no local pass and no text-layer fallback. The parser logs the reason
   on the way out.
@@ -223,10 +233,13 @@ Details the client codes against, all verified against a live server:
 - `zoomin` outside 1..6 is refused with a 400, so the client rejects it before
   uploading rather than discovering it afterwards. The local fallback accepts
   any value, so the caller's request is still honored there.
-- `pages` and `dpi` are rejected for `parse`. Size limits are enforced against
-  the largest scale a run can reach: 400 when one page would peak above 200 MP
-  or the document above 1 GP, because a render that finds no text is retried at
-  three times the zoom, up to 9.
+- `pages` and `dpi` are rejected for `parse`. The page and render-size limits
+  are Xinference's, set and published there — its documentation is authoritative,
+  and this client mirrors no number of its own. As written at the time of this
+  document: a PDF over 200 pages, or one whose rendering exceeds one of several
+  pixel budgets (per page, per document, and one reserved for the retry at a
+  larger scale), is refused with a 400, and the operator may change those
+  numbers.
 
 ## 7. Parity with local parsing
 

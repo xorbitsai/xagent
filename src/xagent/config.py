@@ -4521,14 +4521,17 @@ def get_deepdoc_local_pdf_enabled() -> bool:
 
 
 def get_read_file_pdf_remote_wait_seconds() -> int:
-    """Return the read and write timeout of ``read_file``'s one remote parse.
+    """Return the read and write budget ``read_file`` shares between its remote parses.
 
     Only used when local DeepDoc is disabled, where this budget is the
     alternative to failing over to the text layer rather than to minutes of
-    local inference. It bounds the parse request itself: the token exchange has
-    its own 30 s budget, and connecting and waiting for a pool slot are added
-    on top, so it is not a total deadline. The default stays well inside a
-    600 s gateway timeout.
+    local inference. One remote parse uses it; a refusal that only says the
+    service is out of concurrency slots earns one more attempt, which waits as
+    long as the service asked and then gets what is left of the budget as its
+    timeout. It bounds those parse requests: the token exchange has its own
+    30 s budget, and connecting and waiting for a pool slot are added on top,
+    so it is not a total deadline. The default stays well inside a 600 s
+    gateway timeout.
     """
     return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
 

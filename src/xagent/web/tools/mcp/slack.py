@@ -888,7 +888,7 @@ class _ReadableReferences:
     """
 
     def __init__(self, channel_id: str) -> None:
-        self.channel_id = channel_id
+        self._channel_id = channel_id
         self._workspace_url: str | None = None
         self._workspace_url_loaded = False
         self._channel_name: str | None = None
@@ -959,7 +959,7 @@ class _ReadableReferences:
         if not self._channel_name_loaded:
             self._channel_name_loaded = True
             result = self._best_effort(
-                "conversations.info", {"channel": self.channel_id}
+                "conversations.info", {"channel": self._channel_id}
             )
             info = (result or {}).get("channel") or {}
             # A DM has no name a person would recognise (a 1:1 DM has none,
@@ -995,13 +995,13 @@ class _ReadableReferences:
         base = self.workspace_url()
         if base is None:
             return None
-        link = f"{base}archives/{self.channel_id}/p{ts.replace('.', '')}"
+        link = f"{base}archives/{self._channel_id}/p{ts.replace('.', '')}"
         if (
             isinstance(thread_ts, str)
             and _SLACK_TS_PATTERN.fullmatch(thread_ts)
             and thread_ts != ts
         ):
-            link += f"?thread_ts={thread_ts}&cid={self.channel_id}"
+            link += f"?thread_ts={thread_ts}&cid={self._channel_id}"
         return link
 
     def text(self, text: Any, mentions: list[dict[str, str]]) -> Any:
@@ -1028,7 +1028,7 @@ class _ReadableReferences:
 
         def channel(match: re.Match[str]) -> str:
             name = match.group(2)
-            if not name and match.group(1) == self.channel_id:
+            if not name and match.group(1) == self._channel_id:
                 name = self.channel_name()
             return f"#{name}" if name else match.group(0)
 
@@ -1057,7 +1057,7 @@ class _ReadableReferences:
 
     def channel_fields(self, *, with_name: bool = True) -> dict[str, str]:
         """channel_id always; channel_name when asked for and known."""
-        fields = {"channel_id": self.channel_id}
+        fields = {"channel_id": self._channel_id}
         name = self.channel_name() if with_name else None
         if name:
             fields["channel_name"] = name

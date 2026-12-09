@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,7 +86,7 @@ from .triggers import (
     unregister_deleted_trigger_bindings,
 )
 from .widget_appearance import snapshot_owner_images
-from .widget_domains import normalize_widget_allowed_domain
+from .widget_domains import parse_widget_allowed_domain
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -143,8 +143,8 @@ class AgentListLimitError(ValueError):
 
 
 class InvalidWidgetDomainError(ValueError):
-    """Raised when an ``allowed_domains`` list adds an entry that is not ``*``
-    or a host name with an optional port, or is longer than 253 characters.
+    """Raised when an ``allowed_domains`` list adds an entry that
+    :func:`parse_widget_allowed_domain` refuses.
 
     ``index`` is the position, counted from 0 in the requested list, of the
     first such entry. Only the copies of an entry beyond those the stored list
@@ -1259,6 +1259,33 @@ _UPDATE_TEXT_LIMITS = (
 _MAX_MODEL_PK = 2**31 - 1
 
 
+def _mark_new_entries(
+    stored_list: list[str], requested: list[str]
+) -> Iterator[tuple[int, str, bool]]:
+    """Yield ``(index, entry, is_new)`` for each entry of *requested*, in order.
+
+    An entry is new when *requested* holds it, up to and including this
+    position, more often than *stored_list* holds it (counted per exact
+    string), so copying a stored entry does not make the copy stored.
+    """
+    remaining = Counter(stored_list)
+    for index, item in enumerate(requested):
+        if remaining[item] > 0:
+            remaining[item] -= 1
+            yield index, item, False
+        else:
+            yield index, item, True
+
+
+def _check_list_count(
+    field: str, limit: int, requested: list[str], stored_list: list[str]
+) -> None:
+    """Refuse *requested* with :class:`AgentListLimitError` (``count``) when it
+    has more than *limit* entries and more entries than *stored_list*."""
+    if len(requested) > max(limit, len(stored_list)):
+        raise AgentListLimitError(field, limit, "count")
+
+
 def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
     """Refuse a ``suggested_prompts`` list that adds an unusable entry or grows
     past the limit.
@@ -1279,30 +1306,19 @@ def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
     # Read as GET /v1/agents/{agent_id} reads it, so a list sent back as GET
     # returned it adds no entry.
     stored_list = ensure_list(stored) or []
-    remaining = Counter(stored_list)
-    for item in requested:
-        if remaining[item] > 0:
-            remaining[item] -= 1
-            continue
-        if not item.strip() or len(item) > V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS:
+    for _, item, is_new in _mark_new_entries(stored_list, requested):
+        if is_new and (
+            not item.strip() or len(item) > V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS
+        ):
             raise AgentListLimitError(
                 "suggested_prompts", V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS, "item_length"
             )
-    if len(requested) > max(V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, len(stored_list)):
-        raise AgentListLimitError(
-            "suggested_prompts", V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS, "count"
-        )
-
-
-# ``*``, or a host name of dot-separated labels (letters, digits and hyphens,
-# not starting or ending with a hyphen) with an optional port, or a bracketed
-# IPv6 address with an optional port. Matched against the normalized entry.
-_WIDGET_DOMAIN_ENTRY = re.compile(
-    r"\*"
-    r"|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?"
-    # An IPv6 address in brackets always holds at least one colon.
-    r"|\[[0-9a-f.]*:[0-9a-f:.]*\](:[0-9]{1,5})?"
-)
+    _check_list_count(
+        "suggested_prompts",
+        V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS,
+        requested,
+        stored_list,
+    )
 
 
 def _resolve_allowed_domains(stored: Any, requested: list[str]) -> list[str]:
@@ -1314,32 +1330,30 @@ def _resolve_allowed_domains(stored: Any, requested: list[str]) -> list[str]:
 
     An entry is new when the request holds it more often than that list does
     (counted per exact string), so copying a stored entry that is not allowed
-    does not get it past the check. A new entry is normalized
-    (:func:`normalize_widget_allowed_domain`) and must then be ``*`` or a host
-    name with an optional port of at most 253 characters, else
+    does not get it past the check. A new entry must be accepted by
+    :func:`parse_widget_allowed_domain` with the limit
+    ``V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS``, else
     :class:`InvalidWidgetDomainError` names its index; it is stored in the
-    normalized form. Stored entries are kept as they are. The list is then
-    refused with :class:`AgentListLimitError` when it has more than 100
-    entries and more than the stored list.
+    form that function returns. Stored entries are kept as they are. The list
+    is then refused with :class:`AgentListLimitError` when it has more than
+    ``V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS`` entries and more than the stored
+    list.
     """
     stored_list = ensure_list(stored) or []
-    remaining = Counter(stored_list)
     resolved: list[str] = []
-    for index, item in enumerate(requested):
-        if remaining[item] > 0:
-            remaining[item] -= 1
+    for index, item, is_new in _mark_new_entries(stored_list, requested):
+        if not is_new:
             resolved.append(item)
             continue
-        entry = normalize_widget_allowed_domain(item)
-        if len(entry) > V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS or not (
-            _WIDGET_DOMAIN_ENTRY.fullmatch(entry)
-        ):
+        entry = parse_widget_allowed_domain(
+            item, max_chars=V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS
+        )
+        if entry is None:
             raise InvalidWidgetDomainError(index)
         resolved.append(entry)
-    if len(requested) > max(V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS, len(stored_list)):
-        raise AgentListLimitError(
-            "allowed_domains", V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS, "count"
-        )
+    _check_list_count(
+        "allowed_domains", V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS, requested, stored_list
+    )
     return resolved
 
 

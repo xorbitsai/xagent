@@ -17,8 +17,9 @@ import pytest
 from fastapi import HTTPException
 
 from xagent.web.api import widget
+from xagent.web.api.v1 import agents as v1_agents
 from xagent.web.models.agent import Agent
-from xagent.web.services.widget_domains import domain_allowed
+from xagent.web.services.widget_domains import domain_allowed, origin_to_domain
 
 from ..conftest import _direct_db_session, client
 from .test_agent_prompt_settings import _set_column, _version_count
@@ -235,6 +236,25 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "",
         "a" * 254,
         "[1.2]",
+        "null",
+        "a.com:0",
+        "a.com:65536",
+        "a.com:99999",
+        "a.com:080",
+        "[:]",
+        "[1.2:3]",
+        "[::1]:0",
+        "[::ffff:1.2.3.4]",
+        "[::ffff:102:304]",
+        "[::1.2.3.4]",
+        "[fe80::1%eth0]",
+        "1.2.3",
+        "127.1",
+        "01.2.3.4",
+        "999.1.1.1",
+        "a.1",
+        "0x7f.0.0.1",
+        "0x7f",
     ],
     ids=[
         "scheme",
@@ -246,6 +266,25 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "empty",
         "254-chars",
         "brackets-without-colon",
+        "null",
+        "port-0",
+        "port-65536",
+        "port-99999",
+        "port-leading-zero",
+        "ipv6-colon-only",
+        "ipv6-dotted-invalid",
+        "ipv6-port-0",
+        "ipv4-mapped-dotted",
+        "ipv4-mapped-hex",
+        "ipv4-tail-dotted",
+        "ipv6-zone",
+        "numeric-host-3-parts",
+        "numeric-host-2-parts",
+        "numeric-host-leading-zero",
+        "numeric-host-octet-over-255",
+        "numeric-last-label",
+        "numeric-host-hex",
+        "numeric-host-hex-last-label",
     ],
 )
 def test_allowed_domains_rejects_bad_new_entry(bad):
@@ -288,6 +327,70 @@ def test_allowed_domains_normalizes(sent, stored, origin):
     assert domain_allowed(origin, [stored]) is True
 
 
+@pytest.mark.parametrize(
+    ("sent", "stored", "browser_origin"),
+    [
+        pytest.param(
+            "[2001:DB8:0::1]", "[2001:db8::1]", "https://[2001:db8::1]", id="ipv6-short"
+        ),
+        pytest.param(
+            "[2001:0db8:0000:0000:0000:0000:0000:0001]:8443",
+            "[2001:db8::1]:8443",
+            "https://[2001:db8::1]:8443",
+            id="ipv6-full-port",
+        ),
+        pytest.param("a.com:443", "a.com:443", "http://a.com:443", id="http-on-443"),
+        pytest.param("a.com:80", "a.com:80", "https://a.com:80", id="https-on-80"),
+        pytest.param("localhost", "localhost", "http://localhost", id="localhost"),
+        pytest.param("1.2.3.4", "1.2.3.4", "http://1.2.3.4", id="ipv4"),
+        pytest.param(
+            "127.0.0.1:8080", "127.0.0.1:8080", "http://127.0.0.1:8080", id="ipv4-port"
+        ),
+        pytest.param("a.0xg", "a.0xg", "http://a.0xg", id="hex-like-last-label"),
+    ],
+)
+def test_allowed_domains_stores_the_form_a_browser_sends(sent, stored, browser_origin):
+    holder = Holder()
+    agent_id = _seed(holder.user_id)
+
+    resp = _patch(holder, agent_id, {"allowed_domains": [sent]})
+
+    assert resp.status_code == 200, resp.text
+    assert _stored_domains(agent_id) == [stored]
+    # The Origin header as a browser writes it matches the stored entry.
+    assert domain_allowed(origin_to_domain(browser_origin), [stored]) is True
+
+
+def test_clearing_allowed_domains_stores_an_empty_list():
+    holder = Holder()
+    agent_id = _seed(holder.user_id, allowed_domains=["a.com"])
+
+    resp = _patch(holder, agent_id, {"allowed_domains": []})
+
+    assert resp.status_code == 200, resp.text
+    assert _stored_domains(agent_id) == []
+    # An empty list, not null, is what lets a ticket bound to a signed
+    # visitor through; null would deny it.
+    db = _direct_db_session()
+    try:
+        agent = db.get(Agent, agent_id)
+        assert agent is not None
+        widget._require_agent_embed_origin(agent, "a.com", assigned_guest=True)
+    finally:
+        db.close()
+
+
+def test_bad_domain_message_states_the_length_limit(monkeypatch):
+    monkeypatch.setattr(v1_agents, "V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS", 7)
+    holder = Holder()
+    agent_id = _seed(holder.user_id)
+
+    resp = _patch(holder, agent_id, {"allowed_domains": ["https://a.com"]})
+
+    assert resp.status_code == 400, resp.text
+    assert "at most 7 characters" in resp.json()["error"]["message"]
+
+
 def test_allowed_domains_equal_after_normalizing_writes_nothing(caplog):
     holder = Holder()
     agent_id = _seed(holder.user_id, allowed_domains=["a.com"])
@@ -309,6 +412,7 @@ def test_allowed_domains_equal_after_normalizing_writes_nothing(caplog):
         pytest.param(False, "k0", True, "k0", id="off-to-on-has-key"),
         pytest.param(True, "k0", False, "k0", id="on-to-off"),
         pytest.param(True, None, True, "NEW", id="on-no-key-sent-true"),
+        pytest.param(True, None, False, None, id="on-no-key-sent-false"),
     ],
 )
 def test_patch_widget_enabled_key_heal(enabled, key, sent, key_after):

@@ -5,6 +5,7 @@ from typing import Any, assert_never
 from fastapi import APIRouter, Depends, Path, Query, Request
 
 from ...schemas.v1 import (
+    V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
     AgentRuntimeKeyCreateRequest,
     AgentRuntimeKeyCreateResponse,
     AgentRuntimeKeyItem,
@@ -381,8 +382,15 @@ async def update_agent(
             V1ErrorCode.INVALID_INPUT,
             400,
             f"allowed_domains[{e.index}] must be * or a host name with an "
-            "optional port, such as example.com or localhost:3000, at most "
-            "253 characters, without a scheme or a path.",
+            "optional port, such as example.com or localhost:3000, or an IPv6 "
+            "address in brackets with an optional port, such as [::1]:8080, "
+            "written in hexadecimal without a zone and not IPv4-mapped. A "
+            "host whose last label is a number must be an IPv4 address in "
+            "canonical dotted form, such as 127.0.0.1. The "
+            "entry cannot be null, a port must be 1 to 65535 without a leading "
+            "zero, and the entry must be at most "
+            f"{V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS} characters, without a scheme "
+            "or a path.",
         )
     except DuplicateAgentNameError:
         raise V1ApiError(

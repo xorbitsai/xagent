@@ -36,6 +36,11 @@ MAX_SEARCH_THREADS = 20
 # model about 15 seconds to write the answer. Each request's timeout is cut to
 # what is left, and a 429 is never waited out past it.
 SEARCH_BUDGET_SECONDS = 45
+# Least time a budgeted request is sent with. Less than this is treated as
+# the budget being spent rather than sending a request that would most
+# likely time out (and, under a one-request-per-minute limit, use up the
+# minute). A 429 is only waited out if this much is still left afterwards.
+MIN_REQUEST_SECONDS = 5
 _UPLOAD_ALLOWED_DIRS_ENV_VAR = "XAGENT_SLACK_FILE_ALLOWED_DIRS"
 _CHANNEL_ACCESS_POLICY_ENV_VAR = "XAGENT_SLACK_CHANNEL_ACCESS_POLICY"
 _READ_CAPABILITY = "read"
@@ -343,7 +348,6 @@ class _SlackRateLimitError(_SlackActionableError):
     """Slack returned HTTP 429 and the connector has no retry left."""
 
     def __init__(self, method: str, retry_after: int | None) -> None:
-        self.method = method
         self.retry_after = retry_after
         wait = (
             f" Retry-After: {retry_after} seconds." if retry_after is not None else ""
@@ -362,7 +366,7 @@ class _SlackTimeBudgetError(_SlackActionableError):
     def __init__(self) -> None:
         super().__init__(
             f"Stopped at the {SEARCH_BUDGET_SECONDS}-second time limit for one "
-            "Slack search. Answer with the results already collected and tell "
+            "Slack search. Answer with any results already collected and tell "
             "the user what was not searched."
         )
 
@@ -392,8 +396,10 @@ def _request(
     Every 429 is logged with the method and its Retry-After.
     timeout bounds each HTTP attempt (seconds).
     deadline (a time.monotonic() value) bounds the whole call: no request
-    starts after it, each attempt's timeout is cut to what is left, and a
-    429 whose Retry-After would run past it is not waited out.
+    starts with less than MIN_REQUEST_SECONDS left, each attempt's timeout
+    is cut to what is left (a timeout caused by that cut counts as the
+    budget being spent), and a 429 is waited out only if the retry still
+    gets MIN_REQUEST_SECONDS afterwards.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -412,18 +418,25 @@ def _request(
         attempt_timeout: float = timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining < MIN_REQUEST_SECONDS:
                 logger.warning("Slack %s not sent: time budget spent", path)
                 raise _SlackTimeBudgetError()
             attempt_timeout = min(timeout, remaining)
-        response = requests.request(
-            method=method,
-            url=f"{SLACK_BASE_URL}/{path}",
-            headers=_headers(),
-            params=params,
-            json=json_data,
-            timeout=attempt_timeout,
-        )
+        try:
+            response = requests.request(
+                method=method,
+                url=f"{SLACK_BASE_URL}/{path}",
+                headers=_headers(),
+                params=params,
+                json=json_data,
+                timeout=attempt_timeout,
+            )
+        except requests.Timeout:
+            if deadline is None or attempt_timeout >= timeout:
+                raise
+            # The budget, not Slack's normal timeout, cut this request short.
+            logger.warning("Slack %s timed out: time budget spent", path)
+            raise _SlackTimeBudgetError() from None
         # Never consume a response received after the grant expired while the
         # request was in flight, including a 429 that would otherwise sleep.
         _channel_access_policy()
@@ -443,8 +456,12 @@ def _request(
             and retry_on_429
             and retry_after is not None
             and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
-            # Never sleep past the caller's deadline.
-            and (deadline is None or time.monotonic() + retry_after < deadline)
+            # Wait only if the retry still has time to run before the
+            # caller's deadline.
+            and (
+                deadline is None
+                or time.monotonic() + retry_after + MIN_REQUEST_SECONDS <= deadline
+            )
         ):
             time.sleep(retry_after)
             continue
@@ -1435,11 +1452,13 @@ def slack_search_messages(
     mentioning someone, search for their id (from "mentions" or "user").
     Partial results: one call stops after about 45 seconds, and Slack may
     allow this app as little as one history or thread request per minute.
-    A call cut short still succeeds with the matches found so far,
-    truncated=true, an "error" saying why, and "not_searched" listing what
-    was not scanned (older history, thread replies); when Slack rate
-    limited it, "retry_after" says how many seconds to wait. After such a
-    result, answer right away with what was found: do not start another
+    A call cut short while reading the channel still succeeds with the
+    matches found so far, truncated=true, an "error" saying why, and
+    "not_searched" listing what was not scanned (older history, thread
+    replies); when Slack rate limited it, "retry_after" says how many
+    seconds to wait. A limit hit while looking up a channel name (before
+    reading anything) returns an error instead, with nothing found; passing
+    the channel id avoids that lookup. After either result, answer right away with what was found: do not start another
     search (in this channel or any other) for the same answer, and do not
     read the channel's history or threads instead. Tell the user which
     channels, and which parts of them, were not searched (by channel name,
@@ -1563,7 +1582,8 @@ def slack_search_messages(
                         # and stop scanning further threads.
                         break
                     continue
-                # A thread with over 200 replies is only partially scanned —
+                # A thread with more replies than one page is only partially
+                # scanned (this app may get as few as 15 replies per page) —
                 # has_more/next_cursor are not followed, so a match in the
                 # untouched tail is missed. Flag it rather than silently
                 # under-reporting as "complete".
@@ -1637,16 +1657,17 @@ def slack_search_messages(
             partial["retry_after"] = scan_error.retry_after
         if truncated and not_searched:
             partial["not_searched"] = not_searched
-        if isinstance(scan_error, _SlackTimeBudgetError):
-            logger.warning("Slack search stopped at its time budget")
         refs = _ReadableReferences(channel_id, deadline=deadline)
         if not matches or isinstance(scan_error, _SlackActionableError):
             # Nothing to cite, or Slack already said to wait / reconnect /
-            # add the bot, or the time budget is spent: further lookups
-            # would only hit the same wall, so return the matches as Slack
-            # gave them.
+            # add the bot, or the time budget is spent: return the matches
+            # as Slack gave them. After a rate limit the channel name is
+            # still looked up (another method, one bounded request that is
+            # never retried): the model has to name what was not searched.
             return _success(
-                **refs.channel_fields(with_name=False),
+                **refs.channel_fields(
+                    with_name=isinstance(scan_error, _SlackRateLimitError)
+                ),
                 matches=matches[:max_matches],
                 truncated=truncated,
                 **partial,

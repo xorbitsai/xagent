@@ -210,6 +210,8 @@ on:
       - 'src/xagent/web/services/agent_versions.py'
       - 'src/xagent/web/services/agent_store.py'
       - 'tests/web/services/test_agent_versions.py'
+      - 'src/xagent/web/services/config_operations.py'
+      - 'tests/web/services/test_config_operations.py'
   pull_request:
     branches: [main]
   # An approval starts the migration tests of a pull request that has only had
@@ -540,6 +542,8 @@ jobs:
             src/xagent/web/services/agent_versions.py
             src/xagent/web/services/agent_store.py
             tests/web/services/test_agent_versions.py
+            src/xagent/web/services/config_operations.py
+            tests/web/services/test_config_operations.py
           )
 
           case "$EVENT_NAME" in
@@ -819,6 +823,32 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' pg-agent-versions.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test config operations migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/alembic/test_20261209_add_config_operations.py -m postgresql 2>&1 | tee pg-config-operations-migration.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-config-operations-migration.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-config-operations-migration.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test agent operation recording (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/web/services/test_config_operations.py -m postgresql 2>&1 | tee pg-config-operations.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-config-operations.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-config-operations.log
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

@@ -52,6 +52,7 @@ from ..schemas.v1 import (
 from ..services.agent_store import (
     AgentStore,
     UnsharedConnectorsError,
+    _actor_or_unspecified,
     invalidate_agent_cache,
 )
 from ..utils.db_timezone import normalize_datetime_from_db
@@ -72,6 +73,7 @@ from .api_keys import (
     RuntimeKeyReceipt,
     acquire_runtime_key_transition_fence,
 )
+from .config_operations import record_agent_operation
 from .db_runtime import (
     await_task_settlement,
     is_process_control_exception,
@@ -786,13 +788,26 @@ class AgentManagementService:
         *,
         actor: User,
         agent_id: int,
+        config_actor: ConfigActor | None = None,
     ) -> AgentDeleteResult | None:
-        """Delete an owned Agent unless any Workforce still references it."""
+        """Delete an owned Agent unless any Workforce still references it.
+
+        The agent row is locked and read again first
+        (``AgentStore._lock_owned_agent`` with ``for_delete``: plain ``FOR
+        UPDATE`` on PostgreSQL, the database write lock on SQLite). The
+        Workforce reference check and the ``delete`` operation (attributed to
+        ``config_actor``, ``unspecified`` when omitted; name, owner and team
+        from that read) run under the lock, and the operation is committed
+        with the deletion; when it cannot be written nothing is deleted.
+        ``None`` and a Workforce conflict leave the transaction, and the
+        lock, to the caller.
+        """
         actor_user_id = int(actor.id)
-        agent = self.store.get_owned_agent(
+        agent = self.store._lock_owned_agent(
             actor_user_id,
             agent_id,
-            for_update=True,
+            get_agent_team_scope(self.db, actor_user_id),
+            for_delete=True,
         )
         if agent is None:
             return None
@@ -807,6 +822,15 @@ class AgentManagementService:
         # external resources first so their teardown can run after the commit.
         trigger_teardowns = collect_github_trigger_teardowns(self.db, agent_id=agent_id)
         try:
+            record_agent_operation(
+                self.db,
+                action="delete",
+                actor=_actor_or_unspecified(config_actor),
+                agent_id=agent_id,
+                target_name=str(agent.name),
+                owner_user_id=agent_owner_user_id,
+                team_id=agent_team_id,
+            )
             self.store.stage_delete_agent(agent)
             appearance_images = snapshot_owner_images("agent", agent_id)
             self.db.commit()
@@ -2013,12 +2037,14 @@ class AgentManagementRuntime:
         :meth:`AgentStore.publish_agent` and :meth:`AgentStore.unpublish_agent`
         do to it.
 
-        No row lock is taken. The write functions set only ``status`` and
-        ``published_at`` and take no lock, as the web app does not, so they
-        cannot overwrite another column a concurrent update writes. Two
-        concurrent opposite requests end with whichever commits last. On
-        SQLite the write lock is not taken first either, so a busy database
-        can fail the request.
+        The write functions lock the agent row and read it again before
+        deciding, so an agent that another request moved to the requested
+        state after the read above is not written again and records no second
+        operation; this request is still logged. They set only ``status`` and
+        ``published_at``, so they do not overwrite another column a
+        concurrent update writes. Two concurrent opposite requests end with
+        whichever commits last. On SQLite the lock is the database write
+        lock, so a busy database can fail the request.
 
         A cancelled request does not stop this worker, so the log line is
         written here. An exception from the write function may have come
@@ -2035,11 +2061,12 @@ class AgentManagementRuntime:
                 return None
             already = (agent.status == AgentStatus.PUBLISHED) == published
             if not already:
+                actor = ConfigActor.api_key(user_id, key_prefix)
                 try:
                     written = (
-                        store.publish_agent(user_id, agent_id)
+                        store.publish_agent(user_id, agent_id, actor=actor)
                         if published
-                        else store.unpublish_agent(user_id, agent_id)
+                        else store.unpublish_agent(user_id, agent_id, actor=actor)
                     )
                 except BaseException:
                     logger.error(
@@ -2976,7 +3003,10 @@ class AgentManagementRuntime:
                 # stands as an unpublished draft; per the note on the reuse
                 # branch above, a later resolve call now returns it as-is
                 # rather than silently republishing it.
-                agent = service.store.publish_agent(user_id, int(agent.id)) or agent
+                agent = (
+                    service.store.publish_agent(user_id, int(agent.id), actor=actor)
+                    or agent
+                )
                 return (
                     _agent_response_snapshot(
                         service.store.agent_to_response_dict(agent)

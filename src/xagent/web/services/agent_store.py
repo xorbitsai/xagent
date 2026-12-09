@@ -14,7 +14,10 @@ from ...core.tools.adapters.vibe.base import AGENT_CONFIG_UNASSIGNABLE_CATEGORIE
 from ...core.utils.type_check import ensure_list
 from ..models.agent import Agent, AgentOrigin, AgentStatus
 from ..models.agent_api_key import AgentApiKey
-from ..models.database import release_db_connection_if_clean
+from ..models.database import (
+    release_db_connection_if_clean,
+    root_transaction_end_count,
+)
 from ..models.task import Task
 from ..schemas.agent import PromptContextFieldList
 from .agent_team_scope import (
@@ -27,10 +30,13 @@ from .agent_team_scope import (
 from .agent_versions import (
     ConfigActor,
     OwnedBy,
+    SessionBoundaryError,
     _ensure_row_matches_version_one,
+    _lock_and_read,
     _record_agent_created,
     apply_agent_change,
 )
+from .config_operations import record_agent_operation, record_ownership_change
 
 # Single source of truth for the widget embed credential; re-exported here so
 # existing ``from ..services.agent_store import new_widget_key`` callers keep
@@ -44,6 +50,9 @@ from .hot_path_cache import (
     invalidate_agent_cache,
 )
 
+# ``status`` written through ``update_agent_fields`` records no ``publish`` or
+# ``unpublish`` operation; publishing and unpublishing go through ``publish_agent``
+# and ``unpublish_agent``.
 _AGENT_UPDATE_FIELDS = {
     "name",
     "description",
@@ -171,6 +180,10 @@ def clean_prompt_context_fields(value: Any) -> list[dict[str, Any]]:
     except ValidationError:
         return []
     return [dict(item) for item in validated]
+
+
+def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
+    return actor if actor is not None else ConfigActor.unspecified()
 
 
 class AgentStore:
@@ -307,6 +320,47 @@ class AgentStore:
         if for_update:
             query = query.with_for_update()
         return query.first()
+
+    def _lock_owned_agent(
+        self,
+        user_id: int,
+        agent_id: int,
+        team_scope: Any,
+        *,
+        for_delete: bool = False,
+    ) -> Agent | None:
+        """Lock the agent row ``user_id`` may manage and reload its object.
+
+        The ownership check and the lock are one statement (``_lock_and_read``:
+        ``FOR NO KEY UPDATE`` on PostgreSQL, the database write lock on SQLite).
+        The session's object for the agent is then reloaded from the locked
+        row, so a copy loaded earlier in the session is not used; changes made
+        to it and not flushed are discarded. ``for_delete`` takes PostgreSQL's
+        plain ``FOR UPDATE`` instead, so rows that would reference the agent
+        are not inserted until the deletion ends (SQLite's write lock already
+        holds them off). Returns ``None`` when the agent does not exist or
+        ``user_id`` cannot manage it. The lock is held until the session's
+        transaction ends, also when ``None`` is returned.
+        """
+        row = _lock_and_read(
+            self.db, agent_id, OwnedBy(user_id, team_scope), key_share=not for_delete
+        )
+        if row is None:
+            return None
+        return self.db.get(Agent, agent_id, populate_existing=True)
+
+    def _assert_lock_kept(self, ends_before: int | None, agent_id: int) -> None:
+        """Refuse when a call made under the agent row lock ended the transaction.
+
+        Ending it released the lock the decision was made under; same check as
+        ``apply_agent_change`` makes around its ``validate`` callback.
+        """
+        if ends_before is not None and root_transaction_end_count(self.db) != (
+            ends_before
+        ):
+            raise SessionBoundaryError(
+                f"a team-sharing check ended the transaction of agent {agent_id}'s change"
+            )
 
     def get_agent_response_for_admin(self, agent_id: int) -> dict[str, Any] | None:
         """Read any agent's detail regardless of owner (admin-only path).
@@ -493,7 +547,7 @@ class AgentStore:
         _record_agent_created(
             self.db,
             agent,
-            actor=actor if actor is not None else ConfigActor.unspecified(),
+            actor=_actor_or_unspecified(actor),
         )
         return agent
 
@@ -574,7 +628,7 @@ class AgentStore:
                 self.db,
                 agent_id,
                 change,
-                actor=actor if actor is not None else ConfigActor.unspecified(),
+                actor=_actor_or_unspecified(actor),
                 authority=OwnedBy(user_id, team_scope),
                 validate=validate,
             )
@@ -604,72 +658,139 @@ class AgentStore:
         scope: Any,
         *,
         visibility: str = "team",
+        actor: ConfigActor | None = None,
     ) -> Agent | None:
         """Make a personal agent team-owned, gated on shared connectors.
 
-        Validates that every connector the agent selects is already shared
-        with ``scope.team_id`` (raising :class:`UnsharedConnectorsError` with
-        the offenders otherwise), then stamps ``team_id`` + ``visibility``.
+        The agent is locked and read again first (:meth:`_lock_owned_agent`);
+        the visibility check, the unchanged check and the connector and
+        knowledge-base checks use that read, and the lock is held through the
+        change, the operation row and the commit. Raises
+        :class:`UnsharedConnectorsError` (or
+        :class:`UnsharedKnowledgeBasesError`) with the offenders when the agent
+        selects any not shared with ``scope.team_id``, and
+        :class:`SessionBoundaryError` when a team-sharing check ended the
+        transaction, which released the lock. A promote that changes nothing
+        returns the agent with no operation and no commit, which leaves the
+        transaction, and the lock, to the caller. The operation is attributed
+        to ``actor`` (``unspecified`` when omitted). From the lock on, an
+        exception, including a failed check, rolls the session back before it
+        propagates.
         """
         team_scope = get_agent_team_scope(self.db, user_id)
-        agent = self.get_owned_agent(user_id, agent_id, team_scope)
-        if agent is None:
-            return None
-        _assert_can_set_visibility(
-            scope, visibility, cast("str | None", agent.visibility)
-        )
-        if (
-            agent.team_id is not None
-            and int(agent.team_id) == int(scope.team_id)
-            and str(agent.visibility) == visibility
-        ):
-            return agent
-        unshared = validate_team_agent_connectors(
-            self.db,
-            user_id,
-            int(scope.team_id),
-            clean_tool_categories(agent.tool_categories),
-        )
-        if unshared:
-            raise UnsharedConnectorsError(unshared)
-        unshared_kbs = validate_team_agent_knowledge_bases(
-            self.db,
-            user_id,
-            int(scope.team_id),
-            ensure_list(agent.knowledge_bases) or [],
-        )
-        if unshared_kbs:
-            raise UnsharedKnowledgeBasesError(unshared_kbs)
-        agent.team_id = scope.team_id
-        agent.visibility = visibility  # type: ignore[assignment]
-        self.db.commit()
+        try:
+            agent = self._lock_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            _assert_can_set_visibility(
+                scope, visibility, cast("str | None", agent.visibility)
+            )
+            if (
+                agent.team_id is not None
+                and int(agent.team_id) == int(scope.team_id)
+                and str(agent.visibility) == visibility
+            ):
+                return agent
+            ends_before = root_transaction_end_count(self.db)
+            unshared = validate_team_agent_connectors(
+                self.db,
+                user_id,
+                int(scope.team_id),
+                clean_tool_categories(agent.tool_categories),
+            )
+            self._assert_lock_kept(ends_before, agent_id)
+            if unshared:
+                raise UnsharedConnectorsError(unshared)
+            unshared_kbs = validate_team_agent_knowledge_bases(
+                self.db,
+                user_id,
+                int(scope.team_id),
+                ensure_list(agent.knowledge_bases) or [],
+            )
+            self._assert_lock_kept(ends_before, agent_id)
+            if unshared_kbs:
+                raise UnsharedKnowledgeBasesError(unshared_kbs)
+            previous_team_id = cast("int | None", agent.team_id)
+            previous_visibility = cast("str | None", agent.visibility)
+            agent.team_id = scope.team_id
+            agent.visibility = visibility  # type: ignore[assignment]
+            record_ownership_change(
+                self.db,
+                agent,
+                previous_team_id=previous_team_id,
+                previous_visibility=previous_visibility,
+                actor=_actor_or_unspecified(actor),
+            )
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
 
-    def demote_agent_to_personal(self, user_id: int, agent_id: int) -> Agent | None:
-        """Revert a team agent to personal (team_id NULL)."""
+    def demote_agent_to_personal(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Revert a team agent to personal (team_id NULL).
+
+        The agent is locked and read again first (:meth:`_lock_owned_agent`);
+        who may make it personal and the team the row is recorded under come
+        from that read, and the lock is held through the change, the operation
+        row and the commit. The operation is attributed to ``actor``
+        (``unspecified`` when omitted). From the lock on, an exception,
+        including the permission refusal, rolls the session back before it
+        propagates.
+        """
         team_scope = get_agent_team_scope(self.db, user_id)
-        agent = self.get_owned_agent(user_id, agent_id, team_scope)
-        if agent is None:
-            return None
-        if (
-            team_scope is not None
-            and agent.team_id is not None
-            and not team_scope.is_team_admin
-            and int(agent.user_id) != int(user_id)
-        ):
-            raise PermissionError(
-                "Only a team admin or the agent creator can make it personal"
+        try:
+            agent = self._lock_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                return None
+            if (
+                team_scope is not None
+                and agent.team_id is not None
+                and not team_scope.is_team_admin
+                and int(agent.user_id) != int(user_id)
+            ):
+                raise PermissionError(
+                    "Only a team admin or the agent creator can make it personal"
+                )
+            previous_team_id = cast("int | None", agent.team_id)
+            previous_visibility = cast("str | None", agent.visibility)
+            agent.team_id = None  # type: ignore[assignment]
+            # Reset to the default so a restrictive value (e.g. "admins")
+            # cannot survive on a personal agent, where the visibility control
+            # is hidden.
+            agent.visibility = "team"  # type: ignore[assignment]
+            record_ownership_change(
+                self.db,
+                agent,
+                previous_team_id=previous_team_id,
+                previous_visibility=previous_visibility,
+                actor=_actor_or_unspecified(actor),
             )
-        agent.team_id = None  # type: ignore[assignment]
-        # Reset to the default so a restrictive value (e.g. "admins") cannot
-        # survive on a personal agent, where the visibility control is hidden.
-        agent.visibility = "team"  # type: ignore[assignment]
-        self.db.commit()
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
+
+    def _record_status_change(
+        self, agent: Agent, action: str, actor: ConfigActor | None
+    ) -> None:
+        record_agent_operation(
+            self.db,
+            action=action,
+            actor=_actor_or_unspecified(actor),
+            agent_id=int(agent.id),
+            target_name=str(agent.name),
+            owner_user_id=int(agent.user_id),
+            team_id=cast("int | None", agent.team_id),
+            changed_fields=["status"],
+        )
 
     def stage_delete_agent(self, agent: Agent) -> None:
         """Stage the Agent aggregate deletion without committing or caching."""
@@ -683,32 +804,57 @@ class AgentStore:
         self.db.delete(agent)
         self.db.flush()
 
-    def publish_agent(self, user_id: int, agent_id: int) -> Agent | None:
-        team_scope = get_agent_team_scope(self.db, user_id)
-        agent = self.get_owned_agent(user_id, agent_id, team_scope)
-        if agent is None:
-            return None
-        if agent.status == AgentStatus.PUBLISHED:
-            return agent
+    def publish_agent(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Publish an agent ``user_id`` may manage and record ``publish``.
 
-        agent.status = AgentStatus.PUBLISHED
-        agent.published_at = datetime.now(timezone.utc)  # type: ignore[assignment]
-        self.db.commit()
+        The agent is locked and read again first (:meth:`_lock_owned_agent`);
+        the decision and the operation row use that read, and the lock is held
+        through the status change, the row and the commit. The operation is
+        attributed to ``actor`` (``unspecified`` when omitted). An agent
+        already published is returned unchanged, with no operation and no
+        commit; like ``None`` for an agent ``user_id`` cannot manage, it
+        leaves the transaction, and the lock, to the caller. From the lock on,
+        an exception rolls the session back before it propagates.
+        """
+        team_scope = get_agent_team_scope(self.db, user_id)
+        try:
+            agent = self._lock_owned_agent(user_id, agent_id, team_scope)
+            if agent is None or agent.status == AgentStatus.PUBLISHED:
+                return agent
+            agent.status = AgentStatus.PUBLISHED
+            agent.published_at = datetime.now(timezone.utc)  # type: ignore[assignment]
+            self._record_status_change(agent, "publish", actor)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent
 
-    def unpublish_agent(self, user_id: int, agent_id: int) -> Agent | None:
-        team_scope = get_agent_team_scope(self.db, user_id)
-        agent = self.get_owned_agent(user_id, agent_id, team_scope)
-        if agent is None:
-            return None
-        if agent.status != AgentStatus.PUBLISHED:
-            return agent
+    def unpublish_agent(
+        self, user_id: int, agent_id: int, *, actor: ConfigActor | None = None
+    ) -> Agent | None:
+        """Unpublish an agent ``user_id`` may manage and record ``unpublish``.
 
-        agent.status = AgentStatus.DRAFT
-        agent.published_at = None  # type: ignore[assignment]
-        self.db.commit()
+        Same locking, transaction and failure handling as
+        :meth:`publish_agent`. An agent that is not published is returned
+        unchanged, with no operation.
+        """
+        team_scope = get_agent_team_scope(self.db, user_id)
+        try:
+            agent = self._lock_owned_agent(user_id, agent_id, team_scope)
+            if agent is None or agent.status != AgentStatus.PUBLISHED:
+                return agent
+            agent.status = AgentStatus.DRAFT
+            agent.published_at = None  # type: ignore[assignment]
+            self._record_status_change(agent, "unpublish", actor)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         return agent

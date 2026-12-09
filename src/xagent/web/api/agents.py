@@ -51,6 +51,7 @@ from ..schemas.agent_api_key import (
 )
 from ..schemas.widget import WidgetAllowedDomain
 from ..services import agent_prompt as agent_prompt_service
+from ..services import config_operations
 from ..services.agent_access import (
     AccessibleAgent,
     accessible_agent_permissions,
@@ -110,6 +111,7 @@ from .templates import get_or_create_template_stats, increment_template_used_cou
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+operations_router = APIRouter(prefix="/api/agent-operations", tags=["agents"])
 
 
 # ===== Pydantic Models =====
@@ -1030,6 +1032,35 @@ async def list_agents(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def read_agent_detail(
+    db: Session, current_user: User, agent_id: int
+) -> tuple[dict[str, Any] | None, bool]:
+    """The agent's detail as ``current_user`` may read it, and whether
+    read-only.
+
+    ``(None, False)`` when the user may not read it or it does not exist.
+    Every endpoint that shows an agent's detail or history decides access
+    with this function.
+    """
+    store = AgentStore(db)
+    response = store.get_agent_response(int(current_user.id), agent_id)
+    readonly = False
+    if response is None:
+        # Owner path missed. Admins may read any agent; other users may read
+        # agents shared to them read-only via policy (e.g. workforce policies)
+        # — the same agents the list endpoint now links to. Check the policy
+        # id set directly instead of materializing every accessible agent.
+        if is_admin_user(current_user):
+            response = store.get_agent_response_for_admin(agent_id)
+            readonly = response is not None
+        else:
+            visible_ids = get_visible_agent_ids(db, current_user, "agent_list")
+            if visible_ids and agent_id in visible_ids:
+                response = store.get_agent_response_for_admin(agent_id)
+                readonly = response is not None
+    return response, readonly
+
+
 @router.get("/{agent_id}", response_model=AgentResponse)
 async def get_agent(
     agent_id: int,
@@ -1038,22 +1069,7 @@ async def get_agent(
 ) -> AgentResponse:
     """Get agent details."""
     try:
-        store = AgentStore(db)
-        response = store.get_agent_response(int(current_user.id), agent_id)
-        readonly = False
-        if response is None:
-            # Owner path missed. Admins may read any agent; other users may read
-            # agents shared to them read-only via policy (e.g. workforce policies)
-            # — the same agents the list endpoint now links to. Check the policy
-            # id set directly instead of materializing every accessible agent.
-            if is_admin_user(current_user):
-                response = store.get_agent_response_for_admin(agent_id)
-                readonly = response is not None
-            else:
-                visible_ids = get_visible_agent_ids(db, current_user, "agent_list")
-                if visible_ids and agent_id in visible_ids:
-                    response = store.get_agent_response_for_admin(agent_id)
-                    readonly = response is not None
+        response, readonly = read_agent_detail(db, current_user, agent_id)
         if response is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         result = AgentResponse.model_validate(response)
@@ -1067,6 +1083,99 @@ async def get_agent(
     except Exception as e:
         logger.error(f"Failed to get agent {agent_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class AgentOperationResponse(BaseModel):
+    """One ``config_operations`` row; ``changed_fields`` holds names only.
+
+    ``actor_key_prefix`` is stored but not returned: read-only readers of an
+    agent's detail do not see its owner's key prefixes there either.
+    """
+
+    id: int
+    created_at: datetime
+    action: str
+    target_type: str
+    agent_id: int | None
+    skill_id: int | None
+    target_name: str
+    previous_name: str | None
+    owner_user_id: int | None
+    team_id: int | None
+    version_no: int | None
+    changed_fields: list[str] | None
+    actor_kind: str
+    actor_user_id: int | None
+    actor_source: str | None
+
+
+# Keeps the offset ((page - 1) * size) within every database's integer range.
+OPERATIONS_MAX_PAGE = 10000
+
+
+@router.get("/{agent_id}/operations", response_model=List[AgentOperationResponse])
+async def list_agent_operations(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> List[AgentOperationResponse]:
+    """Operations recorded for an agent, newest first.
+
+    Readable by whoever may read the agent's detail (``read_agent_detail``);
+    anyone else gets the same 404 as the detail endpoint. Whoever may read
+    the agent now reads all of its operations, including rows recorded while
+    it was personal, ``admins``-only, or in another team. The rows do not
+    record the visibility in force when they were written.
+    """
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        rows = config_operations.list_agent_operations(
+            db, agent_id, page=page, size=size
+        )
+        return [AgentOperationResponse.model_validate(row) for row in rows]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list operations of agent %s", agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent operations"
+        ) from None
+
+
+@operations_router.get("", response_model=List[AgentOperationResponse])
+async def list_team_agent_operations(
+    scope: Literal["team"],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> List[AgentOperationResponse]:
+    """Agent operations of the caller's team, newest first; team admins only.
+
+    Lists every agent row recorded under the admin's current team: the
+    team's agents, including ones since deleted or made personal (up to
+    and including the move out of the team).
+    """
+    try:
+        user_id = int(current_user.id)
+        team_scope = get_agent_team_scope(db, user_id)
+        if team_scope is None or not team_scope.is_team_admin:
+            raise HTTPException(status_code=403, detail="Team admins only")
+        rows = config_operations.list_team_agent_operations(
+            db, team_scope, page=page, size=size
+        )
+        return [AgentOperationResponse.model_validate(row) for row in rows]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list team agent operations")
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent operations"
+        ) from None
 
 
 class AgentPreviewTaskResponse(BaseModel):
@@ -1345,7 +1454,11 @@ async def promote_agent_to_team(
             raise HTTPException(status_code=400, detail="No team to promote into")
         visibility = (body or PromoteTeamRequest()).visibility
         agent = store.promote_agent_to_team(
-            user_id, agent_id, scope, visibility=visibility
+            user_id,
+            agent_id,
+            scope,
+            visibility=visibility,
+            actor=ConfigActor.user(user_id, entry_point="web"),
         )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1372,7 +1485,10 @@ async def demote_agent_to_personal(
     """Revert a team agent back to personal ownership."""
     try:
         store = AgentStore(db)
-        agent = store.demote_agent_to_personal(int(current_user.id), agent_id)
+        user_id = int(current_user.id)
+        agent = store.demote_agent_to_personal(
+            user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+        )
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
@@ -1397,6 +1513,7 @@ def delete_agent(
         result = AgentManagementService(db).delete_agent(
             actor=current_user,
             agent_id=agent_id,
+            config_actor=ConfigActor.user(int(current_user.id), entry_point="web"),
         )
         if result is None:
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -1468,7 +1585,13 @@ async def publish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.publish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.publish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Published agent {agent_id} for user {current_user.id}")
         return PublishResponse(
@@ -1504,7 +1627,13 @@ async def unpublish_agent(
                 agent=AgentResponse.model_validate(store.agent_to_response_dict(agent)),
             )
 
-        agent = store.unpublish_agent(int(current_user.id), agent_id) or agent
+        user_id = int(current_user.id)
+        agent = (
+            store.unpublish_agent(
+                user_id, agent_id, actor=ConfigActor.user(user_id, entry_point="web")
+            )
+            or agent
+        )
 
         logger.info(f"Unpublished agent {agent_id} for user {current_user.id}")
         return PublishResponse(

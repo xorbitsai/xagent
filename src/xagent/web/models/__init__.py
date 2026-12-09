@@ -8,6 +8,7 @@ from .auto_model import AutoModelCandidate, AutoModelConfig
 from .background_job import BackgroundJob, BackgroundJobStatus, BackgroundJobType
 from .browser_session import BrowserIdleEnforcement, BrowserSession
 from .chat_message import TaskChatMessage
+from .config_operation import ConfigOperation
 from .custom_api import CustomApi, UserCustomApi
 from .database import Base, get_db, get_engine, get_session_local
 from .deployment import Deployment, DeploymentOwnerType
@@ -119,6 +120,7 @@ __all__ = [
     "Agent",
     "AgentApiKey",
     "AgentVersion",
+    "ConfigOperation",
     "AutoModelConfig",
     "AutoModelCandidate",
     "BackgroundJob",

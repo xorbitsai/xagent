@@ -2381,6 +2381,81 @@ class TestPDFRejectionReasons:
             "deployment (HTTP 400)"
         )
 
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            pytest.param(
+                {"code": "pdf_too_many_pages", "message": "refused"},
+                "the PDF has more pages than the recognition service accepts in "
+                "one request (at most 200)",
+                id="too-many-pages",
+            ),
+            pytest.param(
+                {"code": "pdf_pixel_budget", "message": "refused"},
+                "the PDF's pages could render to more pixels than the "
+                "recognition service allows in one request (one oversized page, "
+                "or the document as a whole)",
+                id="pixel-budget",
+            ),
+            pytest.param(
+                {"code": "pdf_unreadable", "message": "refused"},
+                "the recognition service could not open the PDF (it may be "
+                "damaged or encrypted)",
+                id="unreadable",
+            ),
+            pytest.param(
+                {"code": "pdf_no_pages", "message": "refused"},
+                "the recognition service found no pages in the PDF",
+                id="no-pages",
+            ),
+            pytest.param(
+                {
+                    "code": "invalid_ocr_document",
+                    "message": "The uploaded PDF could not be read.",
+                },
+                "the recognition service could not read the PDF (it may be "
+                "damaged, malformed, too large, or encrypted in a way the "
+                "service cannot open)",
+                id="cannot-open",
+            ),
+            pytest.param(
+                {
+                    "code": "invalid_ocr_document",
+                    "message": "The uploaded PDF requires a password.",
+                },
+                "the PDF is password-protected",
+                id="password",
+            ),
+            pytest.param(
+                {
+                    "code": "invalid_ocr_document",
+                    "message": (
+                        "The uploaded PDF's page count does not match its pages."
+                    ),
+                },
+                "the PDF's page structure is damaged (its page count does not "
+                "match its pages)",
+                id="page-structure",
+            ),
+        ],
+    )
+    def test_the_sentence_the_model_reads_is_pinned(
+        self, tmp_path: Path, error: dict[str, Any], expected: str
+    ) -> None:
+        """These sentences are the model-visible contract, so they are spelled out.
+
+        Everything else here compares against the constant, which would let a
+        rewording through; these are the words a model reads and may act on, so
+        changing one has to change this test too. The payloads still go through
+        both ways a cause is read: a ``pdf_*`` code in ``error.code``, and one
+        of the gateway's four whole sentences on ``invalid_ocr_document``.
+        """
+        exc = _refused_upload(
+            tmp_path, json_transport({"error": error}, status_code=400)
+        )
+
+        assert exc.reason == expected
+
 
 class TestCapacityRefusal:
     """A 429 saying "no free slot" is not a verdict on the document.

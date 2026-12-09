@@ -39,7 +39,6 @@ from xagent.providers.pdf_parser.deepdoc import (
     _translate_remote_elements,
 )
 from xagent.providers.pdf_parser.deepdoc_remote import (
-    PARSE_ENDPOINT,
     REASON_BUSY,
     REASON_NO_TEXT,
     REASON_PDF_NO_PAGES,
@@ -665,7 +664,10 @@ def fake_remote_transport(monkeypatch, handler):
     credentials configured mints a token at ``/token`` before uploading, and an
     answer written for the upload would then be read as that exchange's own
     response, so the credentials are cleared and a request that is not the
-    upload fails the test rather than being answered.
+    upload fails the test rather than being answered. The upload path is
+    written out here instead of importing the production constant: a constant
+    that moved the upload elsewhere would otherwise move these tests with it,
+    and they would go on answering whatever path it named.
     """
     for name in (
         "XAGENT_DEEPDOC_XINFERENCE_USERNAME",
@@ -676,9 +678,9 @@ def fake_remote_transport(monkeypatch, handler):
         monkeypatch.delenv(name, raising=False)
 
     def upload_only(request):
-        if request.url.path != PARSE_ENDPOINT:
+        if request.url.path != "/v1/images/ocr":
             pytest.fail(
-                f"the remote call reached {request.url.path}, not {PARSE_ENDPOINT}; "
+                f"the remote call reached {request.url.path}, not /v1/images/ocr; "
                 "this test answers the upload only"
             )
         return handler(request)
@@ -1221,10 +1223,9 @@ class TestCapacityRetry:
         assert len(recognition.calls) == 1
         assert clock.sleeps == [15.0]
         assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
-        assert any(
-            message.startswith("Recognition of report.pdf: woke with ")
-            and message.endswith("of the budget left, under 30s; not retrying")
-            for message in caplog.messages
+        assert (
+            "Recognition of report.pdf: woke with less than 30s of the budget "
+            "left; not retrying" in caplog.messages
         )
 
     def test_another_429_is_not_waited_out(self, monkeypatch, pdf, clock):
@@ -1541,6 +1542,49 @@ class TestRefusalPageCount:
         )
         assert "without saying why" not in document.text
 
+    def test_a_real_no_pages_refusal_reaches_the_note_word_for_word(
+        self, monkeypatch, tmp_path
+    ):
+        """The gateway's no-pages answer, spelled out as the model will read it.
+
+        The sentence is written out rather than taken from the constant: it is
+        the contract with the model, and the text layer disagrees with the
+        service here. Two real pages follow the note, so it has to report the
+        service's conclusion without implying the pages are not there.
+        """
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        pdf = write_pdf(
+            tmp_path / "report.pdf",
+            ["First page of the layer", "Second page of the layer"],
+        )
+
+        def handler(request):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "invalid_ocr_document",
+                        "message": "The uploaded PDF has no pages.",
+                        "type": "invalid_request_error",
+                        "param": "image",
+                    }
+                },
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}"
+            "the recognition service found no pages in the PDF)."
+        )
+        assert "--- Page 1 ---\nFirst page of the layer" in document.text
+        assert "--- Page 2 ---\nSecond page of the layer" in document.text
+        assert document.text.count("--- Page ") == 2
+
 
 class TestExtractDocumentWithLocalDeepdoc:
     """With the default switch on, DeepDoc is the only parser a PDF reaches.
@@ -1746,15 +1790,7 @@ class TestEndToEndRemoteRejection:
                 request=request,
             )
 
-        real_parse_document_remote = deepdoc_remote.parse_document_remote
-
-        def with_mock_transport(*args, **kwargs):
-            kwargs["_transport"] = httpx.MockTransport(handler)
-            return real_parse_document_remote(*args, **kwargs)
-
-        monkeypatch.setattr(
-            deepdoc_remote, "parse_document_remote", with_mock_transport
-        )
+        fake_remote_transport(monkeypatch, handler)
 
         def tripwire(self, ext):
             raise AssertionError("local DeepDoc must not be used for this PDF")

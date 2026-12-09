@@ -205,11 +205,15 @@ REASON_PDF_NO_PAGES = "the recognition service found no pages in the PDF"
 # pre-flight that raises lands here: opening the file, decrypting it (an
 # encryption it has no support for raises rather than returning "still
 # encrypted"; an empty password that leaves it encrypted returns, and that case
-# has its own sentence below), reaching the page tree, and walking it. So it is
-# not a verdict that the file is damaged, and the wording says no more than that.
+# has its own sentence below), reaching the page tree, walking it, converting
+# its /Count to an integer, and the walk's own limits -- a page tree of more
+# than 10,000 nodes is refused as "page tree too large", which a big but
+# perfectly sound PDF can reach. So it is not a verdict that the file is
+# damaged, and the wording says no more than that.
 REASON_PDF_CANNOT_OPEN = (
     "the recognition service could not read the PDF "
-    "(it may be damaged, malformed, or encrypted in a way the service cannot open)"
+    "(it may be damaged, malformed, too large, or encrypted in a way the service "
+    "cannot open)"
 )
 REASON_PDF_PASSWORD = "the PDF is password-protected"
 REASON_PDF_PAGE_STRUCTURE = (
@@ -301,7 +305,11 @@ class DeepDocRemoteUnavailableError(Exception):
 
     Raised by :class:`~xagent.providers.pdf_parser.deepdoc.DeepDocParser`
     instead of parsing locally, so the caller can read the PDF's own text layer
-    (``read_file``) or report why the parse failed (everything else).
+    or report why the parse failed. The text layer answers only where
+    ``extract_document`` is the entry point -- ``read_file``, and
+    ``extract_text_from_document`` (in the SaaS build, reading a file shared in
+    Teams); every other caller, knowledge base import included, has to report
+    the failure.
 
     ``retryable`` and ``retry_after_seconds`` carry the same verdict as the
     :class:`DeepDocRemoteError` this stands in for, so a caller that cannot

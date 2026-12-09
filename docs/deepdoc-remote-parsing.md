@@ -26,8 +26,10 @@ Two facts shape this design:
 - Users run DeepDoc PDF parsing on their own GPU machine through Xinference.
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service, one upload of the whole document per
-  attempt — `read_file` may make a second attempt when the service was only out
-  of concurrency slots and its wait budget allows (see
+  attempt — `extract_document` may make a second attempt, which is `read_file`,
+  or `extract_text_from_document` (in the SaaS build, reading a file shared in
+  Teams), when the service was only out of concurrency slots and its wait
+  budget allows (see
   [the local-models switch](#the-local-models-switch)).
 - On remote failure, parsing automatically falls back to local inference so
   ingestion never breaks — unless the local models are switched off (see
@@ -71,17 +73,29 @@ flowchart TD
     S -- "no (unreachable / timeout / 429 / other 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     F -- "true (default)" --> W[warning log + progress notice] --> L
     F -- "false" --> X
+    T --> D{"Called through extract_document?<br/>(read_file, extract_text_from_document<br/>such as a file shared in Teams)"}
+    D -- "no: knowledge base import" --> P[ParseResult -> ParsedParagraph -> LanceDB<br/>knowledge base destination only]
+    D -- yes --> M{"Any text in the result?"}
+    M -- yes --> O[Return the recognised text<br/>to the calling reader]
+    M -- "no, with the local models off" --> Y[Answer from the PDF text layer<br/>reason: REASON_NO_TEXT after a textless<br/>success, the refusal otherwise]
     X --> H{"Called through extract_document?<br/>(read_file, extract_text_from_document<br/>such as a file shared in Teams)"}
     H -- "no: knowledge base import, other callers" --> K[The parse fails with that reason]
     H -- "yes" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
-    Q -- "no: any other failure, or too little left" --> Y[Answer from the PDF text layer]
-    Q -- yes --> E[Wait Retry-After<br/>then upload the whole PDF once more] --> V{Retried attempt succeeded?}
-    V -- yes --> T
-    V -- no --> Y
-    L --> P[ParseResult -> ParsedParagraph -> LanceDB]
-    T --> P
+    Q -- "no: any other failure, or too little left" --> Y
+    Q -- yes --> E[Wait Retry-After] --> Z{"30 s of the budget still left<br/>after the wake?"}
+    Z -- no --> Y
+    Z -- yes --> V[Upload the whole PDF once more<br/>read and write timeout: what the wake left] --> S2{Retried attempt succeeded?}
+    S2 -- yes --> T
+    S2 -- no --> Y
+    L --> P
     U --> P
 ```
+
+`P` is where a knowledge-base import ends: its parse result is chunked, embedded
+and stored in LanceDB. A read — `read_file`, or `extract_text_from_document` as
+Teams reads a shared file — never ends there: it gets the recognised text back,
+or the PDF's own text layer, which is the answer only with the local models off
+(with them on, a read whose parse produces no text fails instead).
 
 ### 4.2 Sequence (remote success path)
 
@@ -117,9 +131,9 @@ sequenceDiagram
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
 | `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
-| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `extract_document` only (`read_file` and `extract_text_from_document`, such as reading a file shared in Teams), and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and gets what is left of the budget as its timeout (skipped when that would leave under 30 s). The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
-| `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `read_file` only: how many pages of a PDF's embedded text layer it reads. |
-| `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `read_file` only: how long reading the embedded text layer may take. |
+| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `extract_document` only (`read_file` and `extract_text_from_document`, such as reading a file shared in Teams), and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and then gets what is left of the budget as its HTTP read and write timeout — that bounds each wait for data, not the transfer as a whole, so a transfer that keeps data moving can outlast it — and the retry is skipped when the wait would leave under 30 s. The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
+| `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `extract_document` only (`read_file` and `extract_text_from_document`), and only with the local models off: how many pages of a PDF's embedded text layer it reads. |
+| `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `extract_document` only (`read_file` and `extract_text_from_document`), and only with the local models off: how long reading the embedded text layer may take. |
 
 Authentication is whichever of the two the cluster uses: a username/password
 pair mints a short-lived JWT, an API key is sent as-is, and a cluster started
@@ -157,15 +171,17 @@ is no switch that applies to `read_file` alone.
 With it off, a PDF is parsed by the remote service and nothing else. When the
 service fails, or when no remote URL is configured at all, the parse raises
 `DeepDocRemoteUnavailableError` carrying the reason, and no local parser is
-instantiated. What the `read_file` path does with that differs:
+instantiated. What a read through `extract_document` does with that differs:
 
-- `read_file` — and anything else that reads a document through
-  `extract_text_from_document` — answers from the PDF's own text layer instead,
-  using `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` (default 90) as the read and
-  write budget shared by its remote parses. One parse uses it; a refusal that
-  only says the service is out of concurrency slots earns one more attempt,
-  which waits as long as the service's `Retry-After` asks and then gets what is
-  left of the budget as its timeout. Waiting is skipped when less than 30 s of
+- Reads through `extract_document` — `read_file`, and anything else reading a
+  document through `extract_text_from_document` — answer from the PDF's own text
+  layer instead, using `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` (default 90)
+  as the read and write budget shared by their remote parses. One parse uses it;
+  a refusal that only says the service is out of concurrency slots earns one
+  more attempt, which waits as long as the service's `Retry-After` asks and then
+  gets what is left of the budget as its HTTP read and write timeout — that
+  bounds each wait for data, not the transfer as a whole, so a document that
+  keeps moving can outlast it. Waiting is skipped when less than 30 s of
   the budget would remain for that retry — measured before the wait and again
   when it ends, so a thread that woke late does not start an attempt too short
   to be worth making. That is not a total deadline: the token exchange,
@@ -335,10 +351,13 @@ with nothing to stitch.
    chunking/embedding/retrieval is unaffected; result metadata carries
    `deepdoc_backend=remote`.
 4. **PDF, env set, service unreachable / timing out / 4xx / 5xx / bad body /
-   failed token exchange** — a warning is logged, a progress notice is emitted,
-   parsing falls back to local and succeeds, and metadata carries
-   `deepdoc_backend=local`.
-5. **Malformed URL** — degrades to local mode with a warning; no parse fails.
+   failed token exchange** — with the local models on (the default), a warning
+   is logged, a progress notice is emitted, parsing falls back to local and
+   succeeds, and metadata carries `deepdoc_backend=local`. With them off the
+   parse fails with the reason instead (section 5).
+5. **Malformed URL** — degrades to local mode with a warning, so no parse fails
+   while the local models are on; with them off, "local mode" means the parse
+   fails.
 6. **Progress** — remote mode reports "Uploading…" and "Remote parse finished";
    on fallback the failure notice is followed by the normal local progress
    stream.

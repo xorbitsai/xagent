@@ -298,17 +298,21 @@ def _recognize_pdf(file_path: str) -> ParseResult:
     """Recognize a PDF remotely, waiting out one capacity refusal.
 
     ``get_read_file_pdf_remote_wait_seconds`` is the budget for both attempts
-    together, so the retry's read and write timeout is what is left of it after
-    the wait. A second refusal is reported as it came: one retry is what this
-    reader can afford, and the text layer answers instead of a third attempt.
+    together, so the retry's HTTP read and write timeout is set to what the wait
+    left of it. That timeout bounds each wait for data, not the transfer as a
+    whole, so a transfer that keeps data moving can take longer than it. A
+    second refusal is reported as it came: one retry is what this reader can
+    afford, and the text layer answers instead of a third attempt.
 
     The wait occupies the calling thread. Through ``read_file`` the cache takes a
     lock for the entry it is about to write -- the workspace's cache directory
     plus a key built from the file's content hash, the variant and the input
     format -- and the wait happens inside it, so another reader of the same
-    content at that moment waits for it too. No such lock is held when the cache
+    content in this process waits for it too. No such lock is held when the cache
     is not used: a direct ``extract_document`` call, a cache switched off, or a
-    snapshot that could not be prepared.
+    snapshot that could not be prepared. The lock is per process, so readers in
+    different processes -- several workers, say -- that share a cache directory
+    do not wait for each other.
     """
     name = Path(file_path).name
     budget = get_read_file_pdf_remote_wait_seconds()
@@ -340,10 +344,9 @@ def _recognize_pdf(file_path: str) -> ParseResult:
         remaining = budget - (time.monotonic() - started)
         if remaining < _CAPACITY_RETRY_MIN_SECONDS:
             logger.info(
-                "Recognition of %s: woke with %.0fs of the budget left, "
-                "under %ds; not retrying",
+                "Recognition of %s: woke with less than %ds of the budget left; "
+                "not retrying",
                 name,
-                remaining,
                 _CAPACITY_RETRY_MIN_SECONDS,
             )
             raise
@@ -353,9 +356,11 @@ def _recognize_pdf(file_path: str) -> ParseResult:
 def _recognize_remotely(file_path: str, *, timeout_seconds: float) -> ParseResult:
     """Run one remote recognition of a PDF within ``timeout_seconds``.
 
-    That timeout is the read and write budget of this one request; the token
-    exchange and connecting keep their own budgets, as they do for every
-    remote parse.
+    That is the HTTP read and write timeout of this one request: it bounds each
+    wait for data -- writing the document, then reading the answer -- and not
+    the transfer as a whole, so a large PDF that keeps moving can take longer
+    than that. The token exchange, connecting and waiting for a pool slot keep
+    their own budgets, as they do for every remote parse.
     """
     return _run_parse(
         DocumentParseArgs(

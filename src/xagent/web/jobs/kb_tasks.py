@@ -9,11 +9,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from sqlalchemy.orm import Session
 
 from ...config import (
+    get_kb_deepdoc_retry_budget_seconds,
     get_kb_deepdoc_retry_delay_seconds,
     get_kb_deepdoc_retry_max_attempts,
     get_kb_deepdoc_retry_max_delay_seconds,
@@ -82,16 +83,24 @@ _MIGRATION_GIVE_UP_MESSAGE = (
 _DEEPDOC_REMOTE_ATTEMPTS_KEY = "_deepdoc_remote_attempts"
 
 # The earliest moment this job may try recognition again, when recognition
-# named a wait of its own. One broker countdown is capped so the job comes back
-# long before its delivery can be handed to a second worker, which is shorter
-# than a service may want to be left alone: the deadline is kept here so those
-# countdowns split up one wait instead of ending it.
+# named a wait of its own that fits what is left of the budget. One broker
+# countdown is capped so the job comes back long before its delivery can be
+# handed to a second worker, which is shorter than a service may want to be left
+# alone: the deadline is kept here so those countdowns split up one wait instead
+# of ending it. A hint longer than what is left is no hint, so it keeps no
+# deadline either.
 _DEEPDOC_REMOTE_NOT_BEFORE_KEY = "_deepdoc_remote_not_before"
+
+# When this job first decided to wait for recognition. The wait budget counts
+# from here rather than from the job's creation, so the queue time before the
+# first refusal -- which says nothing about the service -- is not charged to it.
+_DEEPDOC_REMOTE_FIRST_WAIT_KEY = "_deepdoc_remote_first_wait_at"
 
 # The keys a job carries while it waits for recognition.
 _DEEPDOC_REMOTE_WAIT_KEYS = (
     _DEEPDOC_REMOTE_ATTEMPTS_KEY,
     _DEEPDOC_REMOTE_NOT_BEFORE_KEY,
+    _DEEPDOC_REMOTE_FIRST_WAIT_KEY,
 )
 
 
@@ -221,42 +230,105 @@ def _deepdoc_remote_wait_number(
     return attempt
 
 
+def _deepdoc_remote_wait_budget_remaining(job: BackgroundJob) -> tuple[int, int]:
+    """Return ``(waited, remaining)`` seconds of this job's wait budget.
+
+    ``waited`` is 0 until the job first decides to wait, and ``remaining`` is
+    what is left of the budget from then on -- negative once it is spent.
+    """
+    budget = get_kb_deepdoc_retry_budget_seconds()
+    first_wait = dict(job.payload or {}).get(_DEEPDOC_REMOTE_FIRST_WAIT_KEY)
+    if first_wait is None:
+        return 0, budget
+    first_at = datetime.fromisoformat(str(first_wait))
+    waited = max(0, int((datetime.now(timezone.utc) - first_at).total_seconds()))
+    return waited, budget - waited
+
+
+def _deepdoc_remote_unwaitable_message(
+    job: BackgroundJob, result: IngestionResult
+) -> str | None:
+    """Return why this job may not wait at all, or None when it still may.
+
+    A job holds its staged file, its target and its reference reservation for as
+    long as it waits, so its waits have a total budget. Only a spent budget ends
+    it here: a wait the service asks for that does not fit in what is left is
+    ignored, as one over the remote client's own ceiling is, and the job keeps
+    retrying on its backoff until its attempts or its budget run out.
+
+    The message says how long the job has waited and how long it may, because
+    both are what a reader needs to decide whether to retry it later.
+    """
+    waited, remaining = _deepdoc_remote_wait_budget_remaining(job)
+    limit = get_kb_deepdoc_retry_budget_seconds()
+    if remaining <= 0:
+        return (
+            "Document recognition was still unavailable after waiting "
+            f"{waited} s, the limit for waiting on it is {limit} s: "
+            f"{deepdoc_remote_unavailable_reason(result)}"
+        )
+    return None
+
+
 @contextmanager
 def _staged_document_generation_lock(
     db: Session, payload: dict[str, Any]
 ) -> Iterator[bool]:
-    """Answer whether this run owns the target, holding its row lock.
+    """Answer whether this run owns the target, holding admission off.
 
-    ``_is_staged_document_generation_latest`` answers the same question and
-    ends the transaction it read under, which is all a caller that only looks
-    needs. A caller that deletes by the answer needs the answer to keep holding
-    while it deletes: the deterministic document id is shared with every upload
-    of this path, so an admission that lands in between takes the same row and
-    hands this run's deletion to the newer upload's data.
-    ``hold_kb_ingest_generation`` holds admissions off for the whole block --
-    the target's row lock where the database has one, SQLite's write lock where
-    it does not -- and answers False when it cannot.
+    This is the reason every deletion of a staged run's leftovers runs in this
+    block. The document id is derived from ``file_id``, so the uploads that share
+    this target share that id: an admission landing between the answer and a
+    step it licenses would hand the newer upload's document row, and the failure
+    status this run wrote on it, to this run's deletion. The collection a run
+    created needs it for the same reason, twice over: its compensation reads
+    whether the collection is empty and then deletes every document it finds
+    there, and the metadata cleanup that follows reads the same and then deletes
+    the collection's config by name -- an admission landing between either pair
+    leaves its published document, or its config, in a collection this run
+    removes.
+
+    ``hold_kb_ingest_generation`` says how it holds admissions off and when it
+    answers False instead. A caller that only looks needs no block:
+    ``_is_staged_document_generation_latest`` reads the same answer and ends the
+    transaction it read under.
     """
     if not _has_generation_gate(payload):
         yield True
         return
+    file_id = payload.get("file_id")
     with hold_kb_ingest_generation(
         db,
         user_id=int(payload["user_id"]),
         collection=str(payload["collection"]),
         target_path=str(payload["target_path"]),
         generation_id=str(payload["generation_id"]),
+        file_id=str(file_id) if file_id else None,
     ) as current:
         yield current
 
 
+class _StagedDocumentWithdrawal(NamedTuple):
+    """What a withdrawal before a wait left for the terminal rollback.
+
+    ``may_wait`` false means this run has to report instead of waiting. The
+    steps it took before that matter to the rollback that follows: of them,
+    only the document deletion leaves it with nothing left to delete, and a
+    second deletion for a row that is already gone reads as a rollback that
+    failed.
+    """
+
+    may_wait: bool
+    document_deleted: bool
+
+
 def _withdraw_staged_document_for_deferral(
     db: Session, payload: dict[str, Any], result: IngestionResult
-) -> bool:
+) -> _StagedDocumentWithdrawal:
     """Undo what this run stored, before the job waits.
 
-    The row a run registered must not outlive it: the next upload of the same
-    path gets the same deterministic document id back and would inherit this
+    The row a run registered must not outlive it: the next upload that reuses
+    this ``file_id`` gets the same document id back and would inherit this
     job's empty row instead of registering its own, and a wait that ends in the
     collection-migration give-up deletes only the staged file, which would
     leave a failed document whose source was never published. Only a document
@@ -272,37 +344,54 @@ def _withdraw_staged_document_for_deferral(
     give-up ends the job after the staged file alone was removed. The terminal
     rollback clears that status the same way.
 
-    Ownership comes first, for both: the row is not this run's private row, as
-    every upload of the path stores its document under the same id. A newer
-    upload admitted while this run parsed owns whatever is stored there now, so
-    the withdrawal asks what the terminal rollback asks -- whether this run's
-    generation still owns the target -- and holds the target's row lock, and on
-    SQLite the database's write lock, until the deletion and the status clear
-    are done, so no admission can land between that answer and them.
+    Ownership comes first, for both: a newer upload admitted while this run
+    parsed owns whatever is stored there now, so the withdrawal asks whether
+    this run's generation still owns the target and runs the deletion, the
+    status clear and the metadata cleanup inside ``_staged_document_generation_lock``,
+    where no admission can land between that answer and them.
 
-    Returns whether the job may wait: False when a newer upload owns the target
-    (this run is superseded and must remove nothing) or when the ownership
-    answer could not be fenced or acted on.
+    Returns whether the job may wait, along with whether the document this run
+    registered is already gone: when a step after the deletion fails, the
+    terminal rollback must not ask for that row again. Every other step it
+    takes is still the terminal rollback's to finish.
     """
-    from ..api.kb import _rollback_ingested_document
+    from ..api.kb import _ingested_document_identity, _rollback_ingested_document
 
+    created, doc_id = _ingested_document_identity(result)
+    document_deleted = False
+    context = "background staged document recognition wait"
     try:
-        with _staged_document_generation_lock(db, payload) as current:
-            if not current:
-                return False
-            _rollback_ingested_document(
-                collection_name=str(payload["collection"]),
-                result=result,
-                user_id=int(payload["user_id"]),
-                is_admin=bool(payload.get("is_admin", False)),
-                label="recognition wait",
-            )
-        # A collection this upload created is empty again, so its metadata goes
-        # under the same rule the terminal rollback uses: new and empty only.
-        return _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document recognition wait",
+        if doc_id or not _collection_existed_before(payload):
+            # A result usually carries a doc_id already -- register_document
+            # runs before the parse that may wait -- and the second half covers
+            # a result that stopped before registering; the terminal rollback
+            # uses this same condition. The fence's own answer is the ownership
+            # answer, so the cleanup below acts on it instead of asking again:
+            # the block keeps the transaction open where the database has row
+            # locks, and asking needs it clean.
+            with _staged_document_generation_lock(db, payload) as current:
+                if not current:
+                    return _StagedDocumentWithdrawal(False, False)
+                if doc_id:
+                    _rollback_ingested_document(
+                        collection_name=str(payload["collection"]),
+                        result=result,
+                        user_id=int(payload["user_id"]),
+                        is_admin=bool(payload.get("is_admin", False)),
+                        label="recognition wait",
+                    )
+                    # Reached only when the deletion, if this run had one to
+                    # make, finished: _rollback_ingested_document raises
+                    # otherwise.
+                    document_deleted = created
+                _cleanup_failed_job_collection_metadata(db, payload, context=context)
+                return _StagedDocumentWithdrawal(True, document_deleted)
+        # No document under the shared id, and the collection was there before
+        # this run: nothing this run may clean up is left, so the ownership
+        # answer alone decides whether it may wait.
+        return _StagedDocumentWithdrawal(
+            _is_staged_document_generation_latest(db, payload),
+            document_deleted,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -312,7 +401,7 @@ def _withdraw_staged_document_for_deferral(
             payload.get("user_id"),
             exc,
         )
-        return False
+        return _StagedDocumentWithdrawal(False, document_deleted)
 
 
 def _defer_deepdoc_remote_unavailable(
@@ -322,17 +411,41 @@ def _defer_deepdoc_remote_unavailable(
     *,
     attempt: int,
 ) -> BackgroundJobDeferred:
-    """Return the deferral that holds this job for a service that may come back."""
-    wait = _deepdoc_remote_wait_seconds(attempt, result.retry_after_seconds)
+    """Return the deferral that holds this job for a service that may come back.
+
+    The wait is cut to what is left of the budget, so the moment the service
+    named and the countdown that leads to it both stay inside it. A hint longer
+    than what is left is no hint at all -- the job retries on its own backoff
+    instead -- so only a spent budget stops it. The withdrawal between the
+    budget check and this call is where the vector-store deletes run, so it can
+    spend the rest of the budget: the wait is never negative then, it is zero,
+    and the next delivery fails on the spent budget instead of being deferred to
+    a moment in the past.
+    """
+    now = datetime.now(timezone.utc)
+    _, remaining = _deepdoc_remote_wait_budget_remaining(job)
+    hint = result.retry_after_seconds
+    if hint is not None and hint > remaining:
+        # Read like a hint over the remote client's own ceiling: the job waits
+        # out its backoff and asks again rather than being failed for the size
+        # of a wait it never takes.
+        hint = None
+    wait = max(
+        0,
+        min(_deepdoc_remote_wait_seconds(attempt, hint), remaining),
+    )
     payload = dict(job.payload or {})
     payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] = attempt
-    if result.retry_after_seconds is not None:
+    # Stamped on the first wait only, so a later wait still measures its budget
+    # from the refusal that started it.
+    payload.setdefault(_DEEPDOC_REMOTE_FIRST_WAIT_KEY, now.isoformat())
+    if hint is not None:
         # An absolute moment rather than a delay: the countdown below is capped,
         # and a wait longer than the cap has to survive the countdowns it is
-        # split into. A service that named no wait needs no deadline, which is
-        # why the key is absent for it.
+        # split into. A service that named no wait, or one this job's budget
+        # cannot hold, needs no deadline, which is why the key is absent for it.
         payload[_DEEPDOC_REMOTE_NOT_BEFORE_KEY] = (
-            datetime.now(timezone.utc) + timedelta(seconds=wait)
+            now + timedelta(seconds=wait)
         ).isoformat()
     setattr(job, "payload", payload)
     db.add(job)
@@ -622,11 +735,8 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             )
             result = api_result.result
     except StagedDocumentIngestSuperseded:
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document superseded exception",
-        )
+        # The gate that raised this answered the ownership question already: a
+        # newer upload owns the target, and its collection metadata is its own.
         return _superseded_staged_document_result(payload)
     except Exception as exc:
         # A refused job is not retried: the gate would refuse the retry too.
@@ -635,11 +745,14 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             # Last attempt only: a retry re-registers the same doc_id and reuses
             # its parse, chunk and embedding rows.
             _rollback_raised_staged_document_ingestion(db, payload, exc)
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document ingest exception",
-        )
+        else:
+            # Nothing is rolled back here, so a collection this run created is
+            # cleaned up on its own, inside `_staged_document_generation_lock`.
+            _cleanup_failed_staged_job_collection_metadata_if_current(
+                db,
+                payload,
+                context="background staged document ingest exception",
+            )
         if refused:
             raise BackgroundJobHandlerError(str(exc), retryable=False) from exc
         raise
@@ -649,12 +762,10 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         result_payload["file_id"] = file_id
     if result.status in {"error", "partial"}:
         if _is_superseded_ingestion_result(result):
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background staged document superseded result",
-            )
+            # The pipeline stopped at the same gate, for the same reason: the
+            # run no longer owns the target.
             return _superseded_staged_document_result(payload)
+        document_deleted = False
         if result.error_code == DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE:
             # Ahead of the rollback: recognition being down says nothing about
             # this document, so the upload keeps its staged file and its target
@@ -669,82 +780,70 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             attempt = _deepdoc_remote_wait_number(job, result)
             if attempt is None:
                 result_payload["message"] = _deepdoc_remote_failure_message(result)
-            elif _withdraw_staged_document_for_deferral(db, payload, result):
-                raise _defer_deepdoc_remote_unavailable(
-                    db,
-                    job,
-                    result,
-                    attempt=attempt,
-                )
+            else:
+                # Decided before the withdrawal: a spent budget is not worth
+                # undoing this run's rows for.
+                unwaitable = _deepdoc_remote_unwaitable_message(job, result)
+                if unwaitable is not None:
+                    result_payload["message"] = unwaitable
+                else:
+                    withdrawal = _withdraw_staged_document_for_deferral(
+                        db, payload, result
+                    )
+                    # Told to the terminal rollback below: a deletion it already
+                    # made must not be asked for a second time.
+                    document_deleted = withdrawal.document_deleted
+                    if withdrawal.may_wait:
+                        raise _defer_deepdoc_remote_unavailable(
+                            db,
+                            job,
+                            result,
+                            attempt=attempt,
+                        )
+        failure = BackgroundJobHandlerError(
+            result_payload["message"], result=result_payload, retryable=False
+        )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
             result,
             api_result=api_result,
+            document_deleted=document_deleted,
+            cleanup_context="background staged document ingest",
+            failure=failure,
         )
         if rollback_api_result is False:
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background stale staged document ingest",
-            )
+            # Losing the target is final, so the collection is not this run's.
             return _superseded_staged_document_result(payload)
-        api_result = rollback_api_result
-        _cleanup_failed_job_collection_metadata_after_api_ingest(
-            db,
-            payload,
-            api_result=api_result,
-            context="background staged document ingest",
-        )
-        raise BackgroundJobHandlerError(
-            result_payload["message"],
-            result=result_payload,
-            retryable=False,
-        )
+        raise failure
     if not _is_staged_document_generation_latest(db, payload):
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background stale staged document publish",
-        )
+        # Just answered, and losing the target is final: nothing to clean up.
         return _superseded_staged_document_result(payload)
     try:
         file_record = _publish_staged_document_ingestion(db, payload)
         result_payload["file_id"] = str(file_record.file_id)
     except StagedDocumentIngestSuperseded:
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document publish superseded",
-        )
+        # Raised by the same answer: this run no longer owns the target.
         return _superseded_staged_document_result(payload)
     except Exception as exc:  # noqa: BLE001
+        failure = BackgroundJobHandlerError(
+            f"Document ingestion succeeded but publishing uploaded file failed: {exc}",
+            result=result_payload,
+            retryable=False,
+        )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
             result,
             api_result=api_result,
+            cleanup_context="background staged document publish",
+            successful_documents=0,
+            failure=failure,
         )
         if rollback_api_result is False:
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background stale staged document publish rollback",
-            )
+            # Losing the target is final, so the collection is not this run's.
             return _superseded_staged_document_result(payload)
-        api_result = rollback_api_result
-        _cleanup_failed_job_collection_metadata_after_api_ingest(
-            db,
-            payload,
-            api_result=api_result,
-            context="background staged document publish",
-            successful_documents=0,
-        )
-        raise BackgroundJobHandlerError(
-            f"Document ingestion succeeded but publishing uploaded file failed: {exc}",
-            result=result_payload,
-            retryable=False,
-        ) from exc
+        raise failure from exc
     # Reaching here means exactly one document landed, so publish the config.
     _save_job_collection_config_after_ingest(
         db,
@@ -1031,23 +1130,46 @@ def _cleanup_failed_staged_job_collection_metadata_if_current(
     payload: dict[str, Any],
     *,
     context: str,
-) -> bool:
+) -> None:
+    """Delete a new collection's metadata only while this run owns the target.
+
+    A collection this run created is cleaned up inside
+    ``_staged_document_generation_lock``, whose answer decides it; one that was
+    there before is left alone by the cleanup itself, so it neither reads the
+    ownership nor waits for the fence. A run a newer upload has already
+    superseded returns before waiting for it, and one that cannot take it falls
+    back to the ownership read alone, the same fallback the terminal rollback
+    takes.
+    """
+    if _collection_existed_before(payload):
+        return
     if not _is_staged_document_generation_latest(db, payload):
         logger.info(
-            "Skipping collection metadata cleanup for superseded KB ingest generation: "
-            "%s/user_%s generation=%s",
+            "Skipping collection metadata cleanup for superseded KB ingest "
+            "generation: %s/user_%s generation=%s",
             payload.get("collection"),
             payload.get("user_id"),
             payload.get("generation_id"),
         )
-        return False
+        return
 
-    _cleanup_failed_job_collection_metadata(
-        db,
-        payload,
-        context=context,
-    )
-    return True
+    with _staged_document_generation_lock(db, payload) as current:
+        if current:
+            _cleanup_failed_job_collection_metadata(
+                db,
+                payload,
+                context=context,
+            )
+            return
+    # Either the fence could not be taken, or it answered that a newer upload
+    # took the target over while this run waited for it. The ownership read
+    # alone decides, as in the terminal rollback.
+    if _is_staged_document_generation_latest(db, payload):
+        _cleanup_failed_job_collection_metadata(
+            db,
+            payload,
+            context=context,
+        )
 
 
 def _is_superseded_ingestion_result(result: IngestionResult) -> bool:
@@ -1113,6 +1235,7 @@ def _rollback_failed_staged_document_ingestion(
     *,
     api_result: KBApiOperationResult[Any],
     delete_found_document: bool = False,
+    document_deleted: bool = False,
 ) -> KBApiOperationResult[Any]:
     from ..api.kb import _rollback_failed_cloud_ingestion
 
@@ -1151,6 +1274,11 @@ def _rollback_failed_staged_document_ingestion(
                     had_existing_file=False,
                     embedding_model_id=embedding_model_id,
                     delete_found_document=delete_found_document,
+                    document_deleted=document_deleted,
+                    # The caller commits: the cleanup of a collection this run
+                    # created has to land before the commit that releases the
+                    # fence (see ``_finish_staged_rollback``).
+                    commit=False,
                 )
             ),
         )
@@ -1165,40 +1293,119 @@ def _rollback_failed_staged_document_ingestion(
         _cleanup_staged_document_input(payload)
 
 
+def _finish_staged_rollback(
+    db: Session,
+    payload: dict[str, Any],
+    result: IngestionResult,
+    *,
+    api_result: KBApiOperationResult[Any],
+    context: str,
+    failure: Exception,
+    successful_documents: int | None = None,
+    delete_found_document: bool = False,
+    document_deleted: bool = False,
+) -> KBApiOperationResult[Any]:
+    """Compensate the run, clean a new collection's metadata up, then commit.
+
+    Neither the compensation nor the cleanup writes this database: they delete
+    from the vector store and from its metadata, and the transaction is only
+    what holds the fence. The cleanup therefore has to run before the commit
+    that releases that fence -- after it, an upload of the path could publish in
+    between and lose the config it saved. ``_staged_document_generation_lock``
+    says why both steps need the fence at all.
+
+    ``failure`` is what the caller reports once this finishes: a cleanup or
+    commit that cannot finish reports it rather than one of its own.
+    """
+    rollback_api_result = _rollback_failed_staged_document_ingestion(
+        db,
+        payload,
+        result,
+        api_result=api_result,
+        delete_found_document=delete_found_document,
+        document_deleted=document_deleted,
+    )
+    try:
+        _cleanup_failed_job_collection_metadata_after_api_ingest(
+            db,
+            payload,
+            api_result=rollback_api_result,
+            context=context,
+            successful_documents=successful_documents,
+        )
+        db.commit()
+    except Exception as cleanup_error:  # noqa: BLE001
+        # Nothing here was ever written: the fence is all that is left.
+        db.rollback()
+        logger.warning(
+            "Could not finish the staged rollback for %s/user_%s (%s): %s",
+            payload.get("collection"),
+            payload.get("user_id"),
+            context,
+            cleanup_error,
+            exc_info=True,
+        )
+        # Not ``from``: an ingest error the caller reports may already carry a
+        # cause of its own, and that would replace it. The cleanup error stays
+        # on the chain as the reported exception's context.
+        raise failure
+    return rollback_api_result
+
+
 def _rollback_failed_staged_document_ingestion_if_current(
     db: Session,
     payload: dict[str, Any],
     result: IngestionResult,
     *,
     api_result: KBApiOperationResult[Any],
+    cleanup_context: str,
+    failure: BackgroundJobHandlerError,
+    document_deleted: bool = False,
+    successful_documents: int | None = None,
 ) -> KBApiOperationResult[Any] | Literal[False]:
     from ..api.kb import _ingested_document_identity
 
     created, doc_id = _ingested_document_identity(result)
-    # The deterministic id is shared with every upload of the path: the verdict
-    # that the row this run found is a placeholder and the deletion it licenses
-    # are one step with admission, as in the wait's withdrawal, and so is the
-    # row a run registered. An admission landing between either step would hand
-    # the newer upload's document row, and its status, to the deletion.
-    with _staged_document_generation_lock(db, payload) as current:
-        if current:
-            return _rollback_failed_staged_document_ingestion(
-                db,
-                payload,
-                result,
-                api_result=api_result,
-                delete_found_document=bool(
-                    not created
-                    and doc_id
-                    and _staged_document_found_is_a_placeholder(db, payload, doc_id)
-                ),
-            )
-    if _is_staged_document_generation_latest(db, payload):
-        # Still the owner: only the barrier was missing, so roll back as before
-        # and delete no row this run found.
-        return _rollback_failed_staged_document_ingestion(
-            db, payload, result, api_result=api_result
+
+    def roll_back(delete_found_document: bool) -> KBApiOperationResult[Any]:
+        return _finish_staged_rollback(
+            db,
+            payload,
+            result,
+            api_result=api_result,
+            context=cleanup_context,
+            failure=failure,
+            successful_documents=successful_documents,
+            delete_found_document=delete_found_document,
+            document_deleted=document_deleted,
         )
+
+    # The fence guards what an upload of the same path admitted here could come
+    # to own; ``_staged_document_generation_lock`` says what that is. A result
+    # with no document registered has no such row, and one whose row the
+    # withdrawal already deleted has it no longer: those need the fence only for
+    # the collection this run may have created, so a run whose collection was
+    # there before this one takes none.
+    if (doc_id and not document_deleted) or not _collection_existed_before(payload):
+        with _staged_document_generation_lock(db, payload) as current:
+            if current:
+                return roll_back(
+                    delete_found_document=bool(
+                        doc_id
+                        and not created
+                        and _staged_document_found_is_a_placeholder(db, payload, doc_id)
+                    )
+                )
+    if _is_staged_document_generation_latest(db, payload):
+        # No fence was taken: there is no row under the shared id to guard and
+        # no collection this run created for the rollback below to delete, so
+        # nothing here reads or writes what an admission could own -- or the
+        # fence could not be taken while this run still owns the target. In the
+        # latter case the row this run registered is still deleted by the
+        # rollback below under the shared id, so an admission that lands between
+        # the check and that deletion is handed the removal; that is the
+        # fallback the fence replaced, not a fenced one.
+        return roll_back(delete_found_document=False)
     _cleanup_staged_document_input(payload)
     return False
 
@@ -1211,9 +1418,13 @@ def _rollback_raised_staged_document_ingestion(
     from ..api.kb import _raised_ingestion_rollback_result
 
     file_id = payload.get("file_id")
-    try:
-        if not file_id or not _is_staged_document_generation_latest(db, payload):
-            return
+    context = "background staged document ingest exception"
+
+    def roll_back() -> None:
+        # Rebuilt under the fence: the listing says whether this run registered
+        # the shared document row, and that verdict decides whether the rollback
+        # deletes it. Listing outside the fence would let an admission land
+        # between the answer and the deletion it licenses.
         result = asyncio.run(
             _raised_ingestion_rollback_result(
                 collection_name=str(payload["collection"]),
@@ -1225,13 +1436,49 @@ def _rollback_raised_staged_document_ingestion(
                 message=str(exc),
             )
         ).model_copy(update={"file_id": str(file_id)})
-        _rollback_failed_staged_document_ingestion(
-            db, payload, result, api_result=KBApiOperationResult(result=result)
+        _finish_staged_rollback(
+            db,
+            payload,
+            result,
+            api_result=KBApiOperationResult(result=result),
+            context=context,
+            failure=exc,
         )
+
+    try:
+        if not file_id:
+            # No file id to rebuild the document identity from, so there is
+            # nothing to roll back; the collection this run created still loses
+            # its metadata under the fence every such cleanup now takes.
+            _cleanup_failed_staged_job_collection_metadata_if_current(
+                db,
+                payload,
+                context=context,
+            )
+            return
+        with _staged_document_generation_lock(db, payload) as current:
+            if current:
+                roll_back()
+                return
+        # The fence could not be taken: the same fallback the terminal rollback
+        # takes. Roll back what this run raised from only while it still owns
+        # the target, and treat a superseded run as having nothing left to undo.
+        if _is_staged_document_generation_latest(db, payload):
+            roll_back()
     except BackgroundJobHandlerError:
         raise
-    except Exception:
-        # Only the rollback's own verdict may replace the ingest error.
+    except Exception as rollback_error:  # noqa: BLE001
+        # A cleanup or commit that could not finish already reported itself, and
+        # reported this error; anything else that got in the way deserves a
+        # trace of its own.
+        if rollback_error is not exc:
+            logger.warning(
+                "Could not finish rolling back the KB ingest job for %s/user_%s: %s",
+                payload.get("collection"),
+                payload.get("user_id"),
+                rollback_error,
+                exc_info=True,
+            )
         raise exc
     finally:
         _cleanup_staged_document_input(payload)

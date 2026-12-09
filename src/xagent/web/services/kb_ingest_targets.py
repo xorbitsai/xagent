@@ -3,14 +3,15 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
-from ...db.sqlite import begin_sqlite_write_transaction
+from ...core.tools.core.RAG_tools.storage.file_reference import file_reference_lock
 from ..models.database import release_db_connection_if_clean
 from ..models.kb_ingest_target import KBIngestTarget
 from .kb_reference_protection import guard_ingest_admission
@@ -59,7 +60,13 @@ def admit_kb_ingest_target(
     job_id: str,
     file_sha256: str,
 ) -> KBIngestTarget:
-    """Accept a new background-ingest generation for one canonical KB target."""
+    """Accept a new background-ingest generation for one canonical KB target.
+
+    The UPDATE names ``deleted_at`` even when the row already reads NULL: SQLite
+    ignores ``SELECT ... FOR UPDATE``, so a release can commit between this
+    admission's read and its write, and an UPDATE without the column would keep
+    the deletion it just wrote.
+    """
 
     try:
         target = cast(
@@ -88,6 +95,9 @@ def admit_kb_ingest_target(
             setattr(target, "latest_job_id", job_id)
             setattr(target, "latest_file_sha256", file_sha256)
             setattr(target, "deleted_at", None)
+            # A same-value assignment leaves the attribute unmodified, and
+            # SQLAlchemy would then leave the column out of the UPDATE.
+            flag_modified(target, "deleted_at")
 
         db.add(target)
         db.commit()
@@ -109,6 +119,7 @@ def admit_kb_ingest_target(
         setattr(target, "latest_job_id", job_id)
         setattr(target, "latest_file_sha256", file_sha256)
         setattr(target, "deleted_at", None)
+        flag_modified(target, "deleted_at")
         db.add(target)
         db.commit()
         db.refresh(target)
@@ -148,37 +159,34 @@ def is_latest_kb_ingest_generation(
     )
 
 
-def _hold_admission_barrier(db: Session) -> bool:
-    """Take the barrier an admission of this target has to wait for.
+@contextmanager
+def _hold_admission_fence(file_id: str) -> Iterator[bool]:
+    """Hold this path's admission lock for the block, or answer that it is taken.
 
-    A database with row locks provides it in ``is_latest_kb_ingest_generation``'s
-    ``SELECT ... FOR UPDATE``. SQLite ignores that clause, and pysqlite opens a
-    transaction only before a write, so there a read takes no lock and an
-    admission on another connection is not held off by it at all: the barrier
-    is the database's single write lock, taken with ``BEGIN IMMEDIATE`` before
-    the ownership answer is read.
-
-    That statement has to be the session's first one, so the session is ended
-    first -- which needs one that may not have written anything uncommitted.
-    Returns whether the barrier is held; a session that cannot give one, or a
-    write lock another connection holds past the connection's busy timeout,
-    answers False and leaves the ownership answer unread.
+    It is the lock ``guard_ingest_admission`` holds around a whole admission,
+    so the block sits between two admissions rather than inside one; see
+    :func:`hold_kb_ingest_generation` for why that is what the block needs. A
+    lock another process keeps past its 15 s timeout answers False instead of
+    waiting for it, and so does a lock directory or a lock file that cannot be
+    opened (``EACCES``, ``EMFILE``, a read-only mount).
     """
-    if db.get_bind().dialect.name != "sqlite":
-        return True
+    stack = ExitStack()
     try:
-        if not release_db_connection_if_clean(db):
-            return False
-        begin_sqlite_write_transaction(db)
-    except (RuntimeError, SQLAlchemyError):
+        stack.enter_context(file_reference_lock([file_id]))
+    except OSError:
         logger.warning(
-            "Could not take the write lock that fences admissions off the KB "
-            "ingest target; not reading whether this run still owns it",
+            "Could not take the file lock that fences admissions off the KB "
+            "ingest target of %s: it timed out, or its directory or lock file "
+            "could not be opened; not reading whether this run still owns it",
+            file_id,
             exc_info=True,
         )
-        db.rollback()
-        return False
-    return True
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        stack.close()
 
 
 @contextmanager
@@ -189,37 +197,76 @@ def hold_kb_ingest_generation(
     collection: str,
     target_path: str,
     generation_id: str | None,
+    file_id: str | None,
 ) -> Iterator[bool]:
     """Answer whether this generation owns the target, holding admission off.
 
     ``is_latest_kb_ingest_generation`` is enough for a caller that only reads
     the answer. A caller that *acts* on it -- removing what the generation
-    stored -- cannot use it: an admission takes the same row lock, so an answer
-    that stops being true before the caller's write lands removes what the
-    newer upload now holds. Keeping the lock until the block exits makes the
-    check and that write one step with respect to admission.
+    stored -- cannot use it: an admission takes the same fence, so an answer
+    that stops being true before the caller's write lands removes what the newer
+    upload now holds. Holding the fence until the block exits makes the check
+    and that write one step with respect to admission.
 
-    The barrier is a row lock where the database has one and SQLite's write
-    lock where it does not (``_hold_admission_barrier``). Without one the block
-    yields False rather than the unread answer: a caller that could not fence
-    admissions off must not act on an answer it would need the fence for.
+    Where the database has row locks, the fence is the target row's lock and the
+    whole block runs in the transaction that took it. SQLite has none, so there
+    the fence is an admission lock file keyed by ``file_id`` -- a filesystem
+    lock, so it holds off other processes too. That key is enough because the
+    document id is derived from ``file_id``: an upload that shares this row
+    shares this ``file_id`` and admits under the same lock, while one given a
+    new ``file_id`` stores its document under a different id and never reaches
+    this row. The ownership read's transaction ends before the block starts, so
+    the deletes the caller runs inside it hold no SQLite write lock: one slow
+    vector-store delete no longer stops every other writer in the application.
+    An admission of this ``file_id`` waits for the block instead, and is refused
+    as busy past the lock's 15 s timeout.
 
-    The transaction ends on the way out, so the caller enters with a clean one
-    and must not leave pending ORM changes in the block.
+    ``file_id`` is only that lock's key: the row lock names the target by who
+    owns it and where it is, so a payload that names no file id keeps its fence
+    where the database has row locks, and is answered False only on SQLite,
+    where there is no lock to take.
+
+    Without a fence the block yields False rather than the unread answer: a
+    caller that could not fence admissions off must not act on an answer it
+    would need the fence for.
+
+    The caller must leave no pending ORM changes in the block: on PostgreSQL the
+    transaction is the fence, and the rollback that ends it drops them; on
+    SQLite the block holds no database transaction of its own, so they are
+    neither dropped nor committed here.
     """
-    if not _hold_admission_barrier(db):
+    if db.get_bind().dialect.name != "sqlite":
+        try:
+            yield is_latest_kb_ingest_generation(
+                db,
+                user_id=user_id,
+                collection=collection,
+                target_path=target_path,
+                generation_id=generation_id,
+            )
+        finally:
+            db.rollback()
+        return
+
+    if not file_id or not release_db_connection_if_clean(db):
         yield False
         return
-    try:
-        yield is_latest_kb_ingest_generation(
-            db,
-            user_id=user_id,
-            collection=collection,
-            target_path=target_path,
-            generation_id=generation_id,
-        )
-    finally:
-        db.rollback()
+
+    with _hold_admission_fence(file_id) as held:
+        if not held:
+            yield False
+            return
+        try:
+            current = is_latest_kb_ingest_generation(
+                db,
+                user_id=user_id,
+                collection=collection,
+                target_path=target_path,
+                generation_id=generation_id,
+            )
+        finally:
+            db.rollback()
+        yield current
 
 
 def release_kb_ingest_target_generation(
@@ -230,25 +277,34 @@ def release_kb_ingest_target_generation(
     target_path: str,
     generation_id: str | None,
 ) -> bool:
+    """Delete the target if ``generation_id`` still owns it; answer whether it did.
+
+    One conditional write, not a read and then a write by primary key: SQLite
+    ignores ``SELECT ... FOR UPDATE``, so a release that reads that it owns the
+    target and then writes can delete a generation an admission set in between.
+    ``deleted_at`` is only written where the row still holds ``generation_id``,
+    and an admission writes ``deleted_at`` itself, so either order ends with the
+    newer generation and no deletion. Row locks serialize the writes instead,
+    and the waiting UPDATE re-evaluates its WHERE against the committed row.
+    """
     if not generation_id:
         return False
 
-    target = cast(
-        KBIngestTarget | None,
-        _target_query_for_update(
+    affected = (
+        _target_query(
             db,
             user_id=user_id,
             collection=collection,
             target_path=target_path,
-        ).first(),
+        )
+        .filter(KBIngestTarget.latest_generation_id == generation_id)
+        .update(
+            {KBIngestTarget.deleted_at: datetime.now(timezone.utc)},
+            synchronize_session=False,
+        )
     )
-    if target is None or str(target.latest_generation_id) != generation_id:
-        return False
-
-    setattr(target, "deleted_at", datetime.now(timezone.utc))
-    db.add(target)
     db.commit()
-    return True
+    return bool(affected)
 
 
 def tombstone_kb_ingest_target(

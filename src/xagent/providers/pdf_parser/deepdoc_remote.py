@@ -148,6 +148,14 @@ REASON_NO_TEXT = "the document recognition service returned no text"
 # There is nothing to call at all: no remote URL is configured, and local
 # parsing was disabled by the deployment.
 REASON_NOT_CONFIGURED = "document recognition is not configured"
+# The service answered, but the answer could not be turned into a parse result
+# on this side -- a crop that could not be written. Sending the same document
+# again would fail the same way, so a retry cannot change it.
+REASON_LOCAL_PROCESSING = "the recognition result could not be processed"
+# The document itself could not be read here, before anything was sent. That is
+# a failure on this side and not an answer from the service, and the same bytes
+# fail to read on every attempt.
+REASON_SOURCE_UNREADABLE = "the uploaded file could not be read"
 
 # The gateway's own code for "too many pages for one request". The 400 that
 # carries it deserves a reason of its own rather than the generic rejection.
@@ -180,7 +188,9 @@ class DeepDocRemoteError(Exception):
 
     ``retryable`` says whether sending the same document again could succeed:
     true for a busy, failing or unreachable service, false for a request the
-    service refused on its own merits. ``retry_after_seconds`` carries the
+    service refused on its own merits, and false for a failure on this side --
+    a crop that cannot be written, a source file that cannot be read -- which
+    the same document would hit again. ``retry_after_seconds`` carries the
     server's own ``Retry-After`` hint when it sent one, so a caller that waits
     can wait as long as asked instead of guessing.
     """
@@ -486,11 +496,12 @@ def _post_pdf(
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.
-        DeepDocRemoteError: If the credential exchange is refused.
+        DeepDocRemoteError: If the credential exchange is refused, or the
+            source file cannot be opened.
         ValueError: If remote mode is unconfigured, the extension is not
             ``.pdf``, ``zoomin`` is out of range, or the body is not a JSON
             object.
-        OSError: If a file path cannot be read.
+        OSError: If reading the source fails while the body streams.
     """
     base_url = get_deepdoc_xinference_url()
     if base_url is None:
@@ -571,7 +582,20 @@ def _post_pdf(
         finally:
             file_path.seek(original_position)
 
-    with open(file_path, "rb") as fh:
+    try:
+        fh = open(file_path, "rb")
+    except OSError as exc:
+        # Opening the source is the only failure on this path that the same
+        # bytes will hit again, so it is the only one reported as unreadable.
+        # Anything else that raises an OSError -- a client that cannot be built,
+        # a read that fails while the body streams -- falls through to the
+        # generic handler below and keeps its retry.
+        raise DeepDocRemoteError(
+            f"Remote DeepDoc could not read the source file: {exc}",
+            reason=REASON_SOURCE_UNREADABLE,
+            retryable=False,
+        ) from exc
+    with fh:
         return _send(Path(file_path).name, fh)
 
 
@@ -629,6 +653,7 @@ def _normalize_elements(
         ValueError: If the payload does not carry a list of elements that each
             look like a parsed element.
         binascii.Error: If an element's image is not valid base64.
+        DeepDocRemoteError: If a crop could not be written to disk.
 
     Any crop already written before a failure is removed before the exception
     propagates, so a rejected response leaves nothing behind.
@@ -698,7 +723,18 @@ def _normalize_elements_inner(
             # DeepDocRemoteError and the caller falls back, rather than a
             # truncated image being written to disk and treated as valid.
             image_bytes = base64.b64decode(image_base64, validate=True)
-            image_path = save_image(image_bytes)
+            try:
+                image_path = save_image(image_bytes)
+            except Exception as exc:
+                # Writing a crop touches this side's disk, not the service: a
+                # full disk or a missing directory is there for every attempt,
+                # so re-uploading the whole document to fail the same way is
+                # pure waste.
+                raise DeepDocRemoteError(
+                    f"Remote DeepDoc image could not be written: {exc}",
+                    reason=REASON_LOCAL_PROCESSING,
+                    retryable=False,
+                ) from exc
             written.append(image_path)
             normalized_element["image"] = image_path
         else:
@@ -757,8 +793,8 @@ def parse_document_remote(
         )
         elements = _normalize_elements(payload, save_image)
     except DeepDocRemoteError:
-        # The credential exchange failed before any upload and already logged
-        # its own status, code and message.
+        # Already classified where it happened, by whichever step raised it.
+        # The outer parser records the exception.
         raise
     except httpx.HTTPStatusError as exc:
         reason, detail, retryable, retry_after = _report_http_error(exc.response)
@@ -791,14 +827,8 @@ def parse_document_remote(
             f"Remote DeepDoc returned an unusable response: {exc}",
             reason=REASON_UNUSABLE,
         ) from exc
-    except OSError as exc:
-        # Covers both an unreadable source file and a failed image write.
-        raise DeepDocRemoteError(
-            f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
-        ) from exc
     except Exception as exc:
-        # save_image is caller-supplied, so it may fail in ways this module
-        # cannot enumerate. Fallback must still be the outcome.
+        # Anything this client did not name. Fallback must still be the outcome.
         raise DeepDocRemoteError(
             f"Remote DeepDoc parse failed: {exc}", reason=REASON_UNUSABLE
         ) from exc

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from filelock import Timeout
 
 from tests.web.api import test_kb_dir as kb_dir
 from xagent.core.tools.core.RAG_tools.core.schemas import IngestionResult
@@ -34,6 +36,7 @@ temp_uploads = kb_dir.temp_uploads
 
 _list_refs = kb_module._list_document_refs_for_uploaded_file
 _INGEST = "xagent.web.jobs.kb_tasks.run_document_ingestion"
+_KB_TASKS_LOGGER = "xagent.web.jobs.kb_tasks"
 
 
 def _register(seen: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -205,6 +208,105 @@ def test_last_attempt_raise_keeps_other_documents_of_the_collection(
     assert _list_refs(other["file_id"]) == [("coll", other["doc_id"])]
     assert _file_ids(test_env) == [other["file_id"]]
     assert _collection_exists("coll")
+
+
+def test_the_raised_rollback_holds_an_admission_off_the_deletion_it_makes(
+    test_env, temp_uploads
+) -> None:
+    """The rollback of a raised last attempt is fenced like the other ones.
+
+    The row it deletes is the one every upload of the path stores under the same
+    deterministic document id, so the listing that says this run registered it
+    and the deletion it licenses are one step with admission: an upload of the
+    same path that admits while the deletion runs waits for it instead of
+    landing in the middle of it.
+    """
+    import threading
+
+    from xagent.web.models.background_job import BackgroundJobType
+    from xagent.web.services.background_jobs import create_background_job
+    from xagent.web.services.kb_ingest_targets import is_latest_kb_ingest_generation
+
+    seen: dict[str, Any] = {}
+    job_id = _submit(test_env, b"new")
+    payload = _payload(test_env, job_id)
+    newer_generation = "d4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4"
+    SessionLocal = test_env[3]
+    db = SessionLocal()
+    try:
+        # The job row the newer upload's admission points at.
+        newer = create_background_job(
+            db,
+            user_id=int(payload["user_id"]),
+            job_type=BackgroundJobType.KB_INGEST_DOCUMENT,
+            payload={"collection": payload["collection"]},
+        )
+        newer_job_id = str(newer.id)
+    finally:
+        db.close()
+
+    admission_started = threading.Event()
+    admission_landed = threading.Event()
+    admission_errors: list[BaseException] = []
+
+    def admit_the_newer_upload() -> None:
+        try:
+            admission_started.set()
+            with SessionLocal() as other:
+                admit_kb_ingest_target(
+                    other,
+                    user_id=int(payload["user_id"]),
+                    collection=str(payload["collection"]),
+                    target_path=str(payload["target_path"]),
+                    file_id=str(payload["file_id"]),
+                    generation_id=newer_generation,
+                    job_id=newer_job_id,
+                    file_sha256="1" * 64,
+                )
+        except BaseException as exc:  # noqa: BLE001 - reported to the test
+            admission_errors.append(exc)
+        finally:
+            admission_landed.set()
+
+    admission = threading.Thread(target=admit_the_newer_upload, daemon=True)
+    held_off: list[bool] = []
+    real_delete_document = kb_module.delete_document
+
+    def admit_a_newer_upload_while_the_deletion_runs(*args, **kwargs):
+        admission.start()
+        # Waited for, so a thread that has not been scheduled yet is not read
+        # as an admission the fence held off.
+        assert admission_started.wait(30)
+        held_off.append(not admission_landed.wait(0.5))
+        return real_delete_document(*args, **kwargs)
+
+    with patch.object(
+        kb_module, "delete_document", admit_a_newer_upload_while_the_deletion_runs
+    ):
+        outcome = _run(test_env, job_id, _register_then_raise(seen))
+
+    _assert_original_error(outcome)
+    assert held_off == [True], "the newer upload landed during the deletion"
+    admission.join(timeout=30)
+    assert not admission.is_alive()
+    assert admission_errors == []
+    # The deletion ran under the fence and took this run's row with it.
+    assert _list_refs(payload["file_id"]) == []
+    target = dict(
+        user_id=int(payload["user_id"]),
+        collection=str(payload["collection"]),
+        target_path=str(payload["target_path"]),
+    )
+    db = SessionLocal()
+    try:
+        assert is_latest_kb_ingest_generation(
+            db, **target, generation_id=newer_generation
+        )
+        assert not is_latest_kb_ingest_generation(
+            db, **target, generation_id=str(payload["generation_id"])
+        )
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize("registers_again", [True, False])
@@ -387,6 +489,87 @@ def test_raise_before_registration_rolls_back_cleanly(test_env, temp_uploads) ->
     _assert_original_error(outcome, "before registration")
     assert _list_refs(payload["file_id"]) == []
     assert not Path(payload["source_path"]).exists()
+
+
+@pytest.mark.parametrize(
+    "lock_error",
+    [
+        pytest.param(Timeout("kb-ingest.lock"), id="timeout"),
+        pytest.param(PermissionError(13, "Permission denied"), id="io-error"),
+    ],
+)
+def test_a_raised_rollback_that_cannot_take_the_fence_still_rolls_back(
+    test_env, temp_uploads, monkeypatch, lock_error
+) -> None:
+    """A fence that cannot be taken leaves the check it replaced, not a skip.
+
+    Another process holding this path's admission lock past its timeout, and a
+    lock directory or lock file that cannot be opened, are the two cases the
+    fence answers False on. The run still owns the target, so the row it
+    registered and the rest of what it raised from are rolled back as they were
+    before the fence existed -- the check is simply not fenced.
+    """
+    from xagent.web.services import kb_ingest_targets as targets
+
+    def another_process_holds_the_lock(*_args, **_kwargs):
+        raise lock_error
+
+    monkeypatch.setattr(targets, "file_reference_lock", another_process_holds_the_lock)
+    seen: dict[str, Any] = {}
+    job_id = _submit(test_env, b"new")
+    payload = _payload(test_env, job_id)
+
+    outcome = _run(test_env, job_id, _register_then_raise(seen))
+
+    _assert_original_error(outcome)
+    assert _list_refs(payload["file_id"]) == []
+    assert _file_ids(test_env) == []
+    assert not _collection_exists("coll")
+    assert not Path(payload["source_path"]).exists()
+
+
+def test_a_raised_rollback_that_cannot_finish_keeps_the_original_cause(
+    test_env, temp_uploads, caplog
+) -> None:
+    """A cleanup that cannot finish reports the ingest error, not itself.
+
+    The ingest error carries a cause of its own, and that is part of what the
+    handler reports: raising the cleanup error instead would replace it. It
+    stays on the chain as the reported error's context, and the failed rollback
+    is reported once.
+    """
+    seen: dict[str, Any] = {}
+    cause = OSError("the parse output could not be read")
+
+    def _raise_from_a_cause(**kwargs: Any) -> IngestionResult:
+        _register(seen, kwargs)
+        seen["error"] = RuntimeError("binding write failed")
+        raise seen["error"] from cause
+
+    job_id = _submit(test_env, b"new")
+
+    with patch(
+        "xagent.web.jobs.kb_tasks._cleanup_failed_job_collection_metadata_after_api_ingest",
+        side_effect=RuntimeError("collection metadata store is unreachable"),
+    ):
+        with caplog.at_level(logging.WARNING, logger=_KB_TASKS_LOGGER):
+            outcome = _run(test_env, job_id, _raise_from_a_cause)
+
+    _assert_original_error(outcome)
+    assert outcome is seen["error"]
+    assert outcome.__cause__ is cause
+    # One warning, from the helper: the handler does not report the ingest error
+    # it was already handed a second time.
+    assert (
+        len(
+            [
+                record
+                for record in caplog.records
+                if record.name == _KB_TASKS_LOGGER and record.levelno == logging.WARNING
+            ]
+        )
+        == 1
+    )
 
 
 def test_superseded_job_leaves_the_document_to_the_newer_upload(

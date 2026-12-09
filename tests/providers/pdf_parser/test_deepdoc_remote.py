@@ -20,6 +20,7 @@ the whole task configuration travels as one JSON ``kwargs`` form field, and
 
 import base64
 import binascii
+import builtins
 import json
 import logging
 import re
@@ -37,6 +38,8 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     MAX_ZOOMIN,
     PARSE_ENDPOINT,
     REASON_BUSY,
+    REASON_LOCAL_PROCESSING,
+    REASON_SOURCE_UNREADABLE,
     REASON_TIMEOUT,
     REASON_TOO_MANY_PAGES,
     REASON_UNREACHABLE,
@@ -1022,17 +1025,20 @@ class TestParseDocumentRemoteFailures:
     def test_save_image_failure_raises_deepdoc_remote_error(
         self, tmp_path: Path, exc: Exception
     ) -> None:
-        """save_image is caller-supplied, so any exception from it must be wrapped."""
+        """save_image writes to this side's disk, so its failure is not retryable."""
         source = tmp_path / "report.pdf"
         source.write_bytes(b"%PDF-1.7 fake")
 
-        with pytest.raises(DeepDocRemoteError):
+        with pytest.raises(DeepDocRemoteError) as excinfo:
             parse_document_remote(
                 str(source),
                 ext=".pdf",
                 save_image=failing_save_image(exc),
                 _transport=json_transport(sample_payload()),
             )
+
+        assert excinfo.value.reason == REASON_LOCAL_PROCESSING
+        assert excinfo.value.retryable is False
 
     @pytest.mark.parametrize(
         ("transport_factory", "leaked_type"),
@@ -1094,14 +1100,103 @@ class TestParseDocumentRemoteFailures:
     def test_missing_source_file_raises_deepdoc_remote_error(
         self, tmp_path: Path
     ) -> None:
-        """An unreadable local file must fall back rather than raise OSError."""
-        with pytest.raises(DeepDocRemoteError):
+        """An unreadable local file must fall back rather than raise OSError.
+
+        Reading it again cannot succeed, so the failure is reported as one this
+        side could not get past rather than as a service answer worth retrying.
+        """
+        with pytest.raises(DeepDocRemoteError) as excinfo:
             parse_document_remote(
                 str(tmp_path / "does-not-exist.pdf"),
                 ext=".pdf",
                 save_image=RecordingSaveImage(),
                 _transport=json_transport(sample_payload()),
             )
+
+        assert excinfo.value.reason == REASON_SOURCE_UNREADABLE
+        assert excinfo.value.retryable is False
+        assert isinstance(excinfo.value.__cause__, FileNotFoundError)
+
+    def test_a_client_that_cannot_be_built_is_not_a_source_file_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Only opening the source says the uploaded file could not be read.
+
+        Building the HTTP client raises the same ``OSError`` family -- a TLS CA
+        file that is not there is a ``FileNotFoundError`` out of
+        ``SSLContext.load_verify_locations`` -- but it says nothing about the
+        uploaded file, so it must not be reported as that document's failure.
+        """
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+
+        def unbuildable_client(*args: Any, **kwargs: Any) -> Any:
+            raise FileNotFoundError(2, "No such file or directory", "/ca/ca.pem")
+
+        monkeypatch.setattr(httpx, "Client", unbuildable_client)
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(sample_payload()),
+            )
+
+        assert excinfo.value.reason == REASON_UNUSABLE
+        assert excinfo.value.retryable is True
+
+    def test_a_source_read_that_fails_mid_upload_is_not_a_source_file_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A read that fails while the body streams falls back, and is retried.
+
+        The file opens, so this side got the source; the bytes stop coming once
+        the upload reads it. Only opening the file says the uploaded file could
+        not be read -- a read that fails says nothing about the document, the
+        same as a client that cannot be built.
+        """
+        source = tmp_path / "report.pdf"
+        source.write_bytes(b"%PDF-1.7 fake")
+        real_open = builtins.open
+        read_failure = OSError(5, "Input/output error")
+
+        class UnreadableHandle:
+            """A file that opens and then fails once the upload reads it."""
+
+            def __init__(self, handle: Any) -> None:
+                self._handle = handle
+
+            def read(self, *_args: Any) -> bytes:
+                raise read_failure
+
+            def __enter__(self) -> "UnreadableHandle":
+                return self
+
+            def __exit__(self, *_exc_info: Any) -> None:
+                self._handle.close()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._handle, name)
+
+        def open_the_source(path: Any, *args: Any, **kwargs: Any) -> Any:
+            handle = real_open(path, *args, **kwargs)
+            return UnreadableHandle(handle) if str(path) == str(source) else handle
+
+        monkeypatch.setattr(builtins, "open", open_the_source)
+
+        with pytest.raises(DeepDocRemoteError) as excinfo:
+            parse_document_remote(
+                str(source),
+                ext=".pdf",
+                save_image=RecordingSaveImage(),
+                _transport=json_transport(sample_payload()),
+            )
+
+        assert excinfo.value.reason == REASON_UNUSABLE
+        assert excinfo.value.retryable is True
+        # The read that failed is what the answer came from, not a lookalike.
+        assert excinfo.value.__cause__ is read_failure
 
     def test_unconfigured_url_raises_deepdoc_remote_error(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

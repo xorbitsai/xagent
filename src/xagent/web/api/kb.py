@@ -1080,13 +1080,17 @@ def _rollback_ingested_document(
     rag_snapshot: Optional["_RagDocumentSnapshot"] = None,
     file_id: Optional[str] = None,
     delete_found_document: bool = False,
+    document_deleted: bool = False,
 ) -> None:
     """DOCUMENT compensation shared by the web, local and cloud rollbacks.
 
     Only the web path passes ``rag_snapshot`` and ``file_id``.
     ``delete_found_document`` is the staged job's verdict on a document it found
     but never owned: a row a superseded upload left where nothing was ever
-    published. Every caller without one removes only what it registered.
+    published. ``document_deleted`` is the staged job's verdict that an earlier
+    step already removed the row it registered, so there is nothing left here to
+    delete or to clear. Every caller without one removes only what it
+    registered.
     """
     if result is None:
         if rag_snapshot is not None:
@@ -1119,6 +1123,11 @@ def _rollback_ingested_document(
                 user_id=user_id,
                 is_admin=is_admin,
             )
+        return
+
+    if document_deleted:
+        # Already gone: asking again can only report a missing document, which
+        # reads as a rollback that failed.
         return
 
     if register_created or delete_found_document:
@@ -1548,7 +1557,21 @@ async def _rollback_failed_cloud_ingestion(
     had_existing_file: bool,
     embedding_model_id: Optional[str] = None,
     delete_found_document: bool = False,
+    document_deleted: bool = False,
+    commit: bool = True,
 ) -> None:
+    """Compensate a failed cloud or staged ingest.
+
+    The document, file and collection compensations run in that order.
+
+    ``commit`` false skips only the last commit, the one that releases the
+    target row's lock -- the fence that holds admissions off for the whole
+    rollback -- so that a staged job can clean a new collection's metadata
+    first. It is a keyword rather than a callback because that cleanup reads
+    this call's result, marked complete only as it returns. A staged caller
+    passes no ``file_record``, so the file compensation's own commit, before
+    the collection step, does not run there.
+    """
     user_id = int(user.id)
     file_record_id = str(file_record.file_id) if file_record is not None else None
     vector_store = get_vector_index_store()
@@ -1562,6 +1585,7 @@ async def _rollback_failed_cloud_ingestion(
             is_admin=bool(user.is_admin),
             label="cloud rollback",
             delete_found_document=delete_found_document,
+            document_deleted=document_deleted,
         )
 
     def _compensate_file() -> None:
@@ -1624,7 +1648,8 @@ async def _rollback_failed_cloud_ingestion(
         )
         if outcome.error is not None:
             raise outcome.error
-        db.commit()
+        if commit:
+            db.commit()
         _restore_ingest_file_backup(
             file_path=file_path,
             backup_path=file_backup_path,

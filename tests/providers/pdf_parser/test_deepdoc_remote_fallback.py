@@ -14,11 +14,13 @@ production code ever moves local-parser construction back above the remote
 dispatch, these tests fail immediately.
 """
 
+import base64
 import logging
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 import pytest
 
 from xagent.providers.pdf_parser import deepdoc as deepdoc_module
@@ -1618,6 +1620,63 @@ class TestRemoteOnlyPdfParsing:
         # so another attempt may well not produce it.
         assert excinfo.value.retryable is True
         assert not crop.exists(), "crop from the discarded remote result was kept"
+
+    @pytest.mark.asyncio
+    async def test_a_crop_that_cannot_be_written_is_not_retried(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        remote_configured: str,
+    ) -> None:
+        """Writing a crop touches this side's disk, not the service.
+
+        A full disk or a missing directory is there for every attempt, so the
+        failure is reported as permanent instead of sending the whole document
+        again.
+        """
+        pdf_file = tmp_path / "crop_failure.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4 not really a pdf")
+        arm_local_parser_tripwire(monkeypatch)
+
+        real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+        def answer_with_a_crop(request: Any) -> Any:
+            return httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "table",
+                            "text": "<table></table>",
+                            "image_base64": base64.b64encode(b"fake png").decode(),
+                        }
+                    ]
+                },
+                request=request,
+            )
+
+        def with_mock_transport(*args: Any, **kwargs: Any) -> Any:
+            kwargs["_transport"] = httpx.MockTransport(answer_with_a_crop)
+            return real_parse_document_remote(*args, **kwargs)
+
+        monkeypatch.setattr(
+            deepdoc_remote, "parse_document_remote", with_mock_transport
+        )
+
+        def refuse_to_write_the_crop(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(
+            deepdoc_module, "_save_bytes_to_disk", refuse_to_write_the_crop
+        )
+
+        with pytest.raises(DeepDocRemoteUnavailableError) as excinfo:
+            await DeepDocParser().parse(str(pdf_file))
+
+        assert excinfo.value.reason == deepdoc_remote.REASON_LOCAL_PROCESSING
+        # Re-uploading and re-recognizing would reach the same failure.
+        assert excinfo.value.retryable is False
+        assert excinfo.value.retry_after_seconds is None
 
     @pytest.mark.asyncio
     async def test_the_failure_reason_is_logged_without_the_path(

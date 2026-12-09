@@ -192,19 +192,24 @@ REASON_PDF_TOO_MANY_PAGES = (
     f"request (at most {RECOGNITION_MAX_PAGES})"
 )
 REASON_PDF_PIXEL_BUDGET = (
-    "the PDF's pages would render to more pixels than the recognition service "
+    "the PDF's pages could render to more pixels than the recognition service "
     "allows in one request (one oversized page, or the document as a whole)"
 )
 REASON_PDF_UNREADABLE = (
     "the recognition service could not open the PDF (it may be damaged or encrypted)"
 )
-REASON_PDF_NO_PAGES = "the PDF has no pages"
-# The gateway's own answer about a PDF it could not get through. It says only
-# that the PDF could not be read -- failing to open it, to decrypt it, or to
-# walk its page tree all land here -- so it is not a verdict that the file is
-# damaged, and the wording says no more than that.
+# The service's own finding, not a fact this side can vouch for: the page tree it
+# walked may be one a reader here could still repair.
+REASON_PDF_NO_PAGES = "the recognition service found no pages in the PDF"
+# The gateway's own answer about a PDF it could not get through. Any step of its
+# pre-flight that raises lands here: opening the file, decrypting it (an
+# encryption it has no support for raises rather than returning "still
+# encrypted"; an empty password that leaves it encrypted returns, and that case
+# has its own sentence below), reaching the page tree, and walking it. So it is
+# not a verdict that the file is damaged, and the wording says no more than that.
 REASON_PDF_CANNOT_OPEN = (
-    "the recognition service could not read the PDF (it may be damaged or malformed)"
+    "the recognition service could not read the PDF "
+    "(it may be damaged, malformed, or encrypted in a way the service cannot open)"
 )
 REASON_PDF_PASSWORD = "the PDF is password-protected"
 REASON_PDF_PAGE_STRUCTURE = (

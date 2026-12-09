@@ -64,18 +64,20 @@ flowchart TD
     G -- yes --> C{XAGENT_DEEPDOC_XINFERENCE_URL<br/>set and valid?}
     C -- no --> N{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     N -- "true (default)" --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
-    N -- "false" --> X[DeepDocRemoteUnavailableError<br/>read_file: PDF text layer<br/>other callers: the parse fails]
+    N -- "false" --> X[DeepDocRemoteUnavailableError<br/>carrying the reason]
     C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
     R --> S{Remote succeeded?}
     S -- yes --> T[Translate elements<br/>decode base64 crops to artifacts/]
-    S -- "no (unreachable / timeout / other 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
-    S -- "no: 429 for want of a concurrency slot" --> Q{"read_file, and the retry still<br/>gets 30 s after the wait?"}
-    Q -- "no (or another caller)" --> F
-    Q -- yes --> E[Wait Retry-After<br/>then upload once more] --> V{Retried attempt succeeded?}
-    V -- yes --> T
-    V -- no --> F
-    F -- "false" --> X[DeepDocRemoteUnavailableError<br/>read_file: PDF text layer<br/>other callers: the parse fails]
+    S -- "no (unreachable / timeout / 429 / other 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     F -- "true (default)" --> W[warning log + progress notice] --> L
+    F -- "false" --> X
+    X --> H{"Called through extract_document?<br/>(read_file, extract_text_from_document<br/>such as a file shared in Teams)"}
+    H -- "no: knowledge base import, other callers" --> K[The parse fails with that reason]
+    H -- "yes" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
+    Q -- "no: any other failure, or too little left" --> Y[Answer from the PDF text layer]
+    Q -- yes --> E[Wait Retry-After<br/>then upload the whole PDF once more] --> V{Retried attempt succeeded?}
+    V -- yes --> T
+    V -- no --> Y
     L --> P[ParseResult -> ParsedParagraph -> LanceDB]
     T --> P
     U --> P
@@ -115,7 +117,7 @@ sequenceDiagram
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
 | `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
-| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `read_file` only, and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and gets what is left of the budget as its timeout (skipped when that would leave under 30 s). The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
+| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `extract_document` only (`read_file` and `extract_text_from_document`, such as reading a file shared in Teams), and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and gets what is left of the budget as its timeout (skipped when that would leave under 30 s). The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
 | `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `read_file` only: how many pages of a PDF's embedded text layer it reads. |
 | `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `read_file` only: how long reading the embedded text layer may take. |
 
@@ -248,13 +250,14 @@ Details the client codes against, all verified against a live server:
 - `pages` and `dpi` are rejected for `parse`. The page and render-size limits
   are the service's to enforce, and Xinference sets and publishes them — its
   documentation is authoritative on the numbers. This client never refuses a
-  document locally for them; it keeps two of the service's numbers of its own,
-  neither to predict a refusal: the published 200-page limit, repeated when it
-  explains a refusal, and the `zoomin` range 1..6, which stops a request the
-  service would refuse outright. As written at the time of this document: a PDF
-  over 200 pages, or one whose rendering exceeds one of several pixel budgets
-  (per page, per document, and one reserved for the retry at a larger scale), is
-  refused with a 400, and the operator may change those numbers.
+  document locally because of them; it keeps two of the service's numbers rather
+  than discovering them: the published 200-page limit, repeated when it explains
+  a refusal, and the `zoomin` range 1..6, which refuses an out-of-range request
+  before it is uploaded — a request parameter, not the document's size. As
+  written at the time of this document: a PDF over 200 pages, or one whose
+  rendering exceeds one of several pixel budgets (per page, per document, and
+  one reserved for the retry at a larger scale), is refused with a 400, and the
+  operator may change those numbers.
 
 ## 7. Parity with local parsing
 
@@ -312,8 +315,8 @@ classification and `positions`, not byte-identical metadata dicts.
 The earlier design of this document listed a capability gap — no table HTML, no
 images, no paragraph merging, no cross-page coordinates — that applied to an
 OCR-stitching approach built on the per-page `task="ocr"`. `task="parse"`
-provides all four, so that gap no longer exists and the client makes a single
-request with nothing to stitch.
+provides all four, so that gap no longer exists and each attempt is one request
+with nothing to stitch.
 
 ## 8. Acceptance criteria
 

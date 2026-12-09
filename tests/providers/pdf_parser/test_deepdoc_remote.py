@@ -2148,6 +2148,40 @@ class TestPDFRejectionReasons:
 
         assert exc.reason == expected
 
+    def test_a_message_that_only_looks_like_a_code_is_not_a_cause(
+        self, tmp_path: Path
+    ) -> None:
+        """``message`` is third-party text: it is compared, never read as a code.
+
+        The service's own sentence is the only thing looked for there, and only
+        on the pre-flight code. A refusal whose whole message is one of the four
+        codes is still a generic 400, or any upstream sentence that happens to
+        look like a code could change the reason the model reads.
+        """
+        payload = {"error": {"code": "upstream_error", "message": "pdf_no_pages"}}
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == REASON_REJECTED
+
+    def test_a_code_in_a_field_of_its_own_is_read(self, tmp_path: Path) -> None:
+        """Which field carries the code is not settled, so any name is checked.
+
+        ``detail_code`` is a name this client has never seen; the value is one of
+        the four fixed codes, which is the only part that decides.
+        """
+        payload = {
+            "error": {
+                "code": "upstream_error",
+                "message": "refused",
+                "detail_code": "pdf_unreadable",
+            }
+        }
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == REASON_PDF_UNREADABLE
+
     @pytest.mark.parametrize(
         ("message", "expected"),
         [

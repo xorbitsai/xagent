@@ -302,10 +302,13 @@ def _recognize_pdf(file_path: str) -> ParseResult:
     the wait. A second refusal is reported as it came: one retry is what this
     reader can afford, and the text layer answers instead of a third attempt.
 
-    The wait occupies the calling thread, and it happens inside the per-key lock
-    ``read_file``'s cache takes around one document, so another reader of the
-    same file at the same moment waits for it too. A different file is not held
-    up: the locks are per document.
+    The wait occupies the calling thread. Through ``read_file`` the cache takes a
+    lock for the entry it is about to write -- the workspace's cache directory
+    plus a key built from the file's content hash, the variant and the input
+    format -- and the wait happens inside it, so another reader of the same
+    content at that moment waits for it too. No such lock is held when the cache
+    is not used: a direct ``extract_document`` call, a cache switched off, or a
+    snapshot that could not be prepared.
     """
     name = Path(file_path).name
     budget = get_read_file_pdf_remote_wait_seconds()
@@ -329,9 +332,20 @@ def _recognize_pdf(file_path: str) -> ParseResult:
         # thread can wake later than asked -- a stop-the-world pause, a loaded
         # host. Whatever the wait really cost is gone, so the room the retry
         # needs is measured again here, and a retry too short to be worth
-        # starting leaves the first refusal standing.
+        # starting leaves the first refusal standing. Leaving exactly the
+        # minimum is allowed before the wait, but a real ``time.sleep`` only
+        # ever takes longer than asked, so at that boundary the wake usually
+        # lands a fraction short and the retry is dropped; the price is the
+        # wait already spent, and the decision itself is not loosened to hide it.
         remaining = budget - (time.monotonic() - started)
         if remaining < _CAPACITY_RETRY_MIN_SECONDS:
+            logger.info(
+                "Recognition of %s: woke with %.0fs of the budget left, "
+                "under %ds; not retrying",
+                name,
+                remaining,
+                _CAPACITY_RETRY_MIN_SECONDS,
+            )
             raise
         return _recognize_remotely(file_path, timeout_seconds=remaining)
 
@@ -403,12 +417,13 @@ def _with_page_count(reason: str, total_pages: int) -> str:
 def _no_pages_error(name: str, reason: str) -> ValueError:
     """Return the error for a document the text layer found no pages in.
 
-    When the service already said the PDF has no pages, the text layer only
-    agrees with it, and saying it twice reads as two findings where there is
-    one.
+    When the service said it found no pages and the text layer counted none
+    either, both sides agree and the count can be stated as a fact -- once, not
+    twice. Any other reason is only what the service said, and the text layer's
+    own finding is reported beside it.
     """
     if reason == REASON_PDF_NO_PAGES:
-        return ValueError(f"Could not read {name}: {reason}.")
+        return ValueError(f"Could not read {name}: the PDF has no pages.")
     return ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
 
 

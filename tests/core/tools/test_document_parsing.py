@@ -39,6 +39,7 @@ from xagent.providers.pdf_parser.deepdoc import (
     _translate_remote_elements,
 )
 from xagent.providers.pdf_parser.deepdoc_remote import (
+    PARSE_ENDPOINT,
     REASON_BUSY,
     REASON_NO_TEXT,
     REASON_PDF_NO_PAGES,
@@ -659,11 +660,33 @@ def fake_remote_transport(monkeypatch, handler):
     ``parse_document_remote``, the real ``DeepDocParser`` and the real
     ``extract_document``, so what the model would see is what the whole chain
     produces.
+
+    ``handler`` answers the upload and nothing else. A deployment with
+    credentials configured mints a token at ``/token`` before uploading, and an
+    answer written for the upload would then be read as that exchange's own
+    response, so the credentials are cleared and a request that is not the
+    upload fails the test rather than being answered.
     """
+    for name in (
+        "XAGENT_DEEPDOC_XINFERENCE_USERNAME",
+        "XAGENT_DEEPDOC_XINFERENCE_PASSWORD",
+        "XAGENT_DEEPDOC_XINFERENCE_API_KEY",
+        "XINFERENCE_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    def upload_only(request):
+        if request.url.path != PARSE_ENDPOINT:
+            pytest.fail(
+                f"the remote call reached {request.url.path}, not {PARSE_ENDPOINT}; "
+                "this test answers the upload only"
+            )
+        return handler(request)
+
     real_parse_document_remote = deepdoc_remote.parse_document_remote
 
     def parse_with_mock_transport(*args, **kwargs):
-        kwargs["_transport"] = httpx.MockTransport(handler)
+        kwargs["_transport"] = httpx.MockTransport(upload_only)
         return real_parse_document_remote(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -684,6 +707,10 @@ class TestExtractDocumentWithoutLocalDeepdoc:
     def local_deepdoc_disabled(self, monkeypatch):
         monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
         monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+        # One test below pins the shipped 90 s as the upload's read and write
+        # timeout, and ``tests/conftest.py`` loads a developer ``.env`` with
+        # ``override=True``, so the budget is pinned rather than inherited.
+        monkeypatch.setenv(WAIT_SECONDS_ENV, "90")
 
     @pytest.fixture
     def pdf(self, tmp_path):
@@ -1139,12 +1166,19 @@ class TestCapacityRetry:
         assert clock.sleeps == [59.0]
         assert recognition.timeouts == [90, 30]
 
-    def test_the_budget_is_measured_again_when_the_wait_ends(
+    def test_the_retry_gets_what_the_wake_left_not_what_the_sleep_asked_for(
         self, monkeypatch, pdf, clock
     ):
-        """A 45 s parse and the 15 s wait leave the retry exactly the minimum."""
+        """A 5 s late wake cuts the retry from the 45 s the sleep was counted at.
+
+        The check before the wait counts a 15 s sleep and leaves 45 s; the
+        thread wakes at 50 s instead, so the retry has to get the 40 s the clock
+        actually left. Keeping the pre-sleep estimate would hand it 45 s and
+        overrun the budget.
+        """
+        clock.overtime = 5.0
         recognition = ScriptedRecognition(
-            clock, [capacity_failure(), "Recognised after the wait"], elapsed=45.0
+            clock, [capacity_failure(), "Recognised after the wait"], elapsed=30.0
         )
         monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
 
@@ -1152,7 +1186,7 @@ class TestCapacityRetry:
 
         assert document.complete is True
         assert clock.sleeps == [15.0]
-        assert recognition.timeouts == [90, 30]
+        assert recognition.timeouts == [90, 40]
 
     @pytest.mark.parametrize(
         "overtime",
@@ -1162,14 +1196,15 @@ class TestCapacityRetry:
         ],
     )
     def test_a_late_wake_does_not_start_a_retry_too_short_to_hold(
-        self, monkeypatch, pdf, clock, overtime
+        self, monkeypatch, pdf, clock, caplog, overtime
     ):
         """Waking later than asked spends budget the retry was counted on.
 
         The check before the wait only knows how long the sleep asked for. A
         thread that woke a second late would start the retry with 29 s of
         budget, and one that woke far later with a negative timeout, so the
-        first capacity refusal stands and the text layer answers instead.
+        first capacity refusal stands and the text layer answers instead. The
+        log says so: the wait already happened and no second request follows.
         """
         clock.overtime = overtime
         recognition = ScriptedRecognition(
@@ -1177,12 +1212,20 @@ class TestCapacityRetry:
         )
         monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
 
-        document = extract_document(str(pdf))
+        with caplog.at_level(
+            logging.INFO, logger="xagent.core.tools.core.workspace_file_tool"
+        ):
+            document = extract_document(str(pdf))
 
         assert document.complete is False
         assert len(recognition.calls) == 1
         assert clock.sleeps == [15.0]
         assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
+        assert any(
+            message.startswith("Recognition of report.pdf: woke with ")
+            and message.endswith("of the budget left, under 30s; not retrying")
+            for message in caplog.messages
+        )
 
     def test_another_429_is_not_waited_out(self, monkeypatch, pdf, clock):
         """A rate-limit 429 is not a capacity refusal, through the whole chain.
@@ -1263,11 +1306,10 @@ class TestCapacityRetry:
 class TestRefusalPageCount:
     """A refusal that says nothing gets the page count read from the text layer.
 
-    A plain 400 leaves the model unable to tell an oversized PDF from a damaged
-    one. By the time read_file answers from the text layer it has counted the
-    pages, so it can say which, and whether the count is over what the service
-    takes in one request. A refusal that already named its cause keeps its
-    wording untouched.
+    The cause of a generic 400 stays unknown: the count, and the service's page
+    limit when the count is over it, are background for the model rather than a
+    diagnosis of what the service objected to. A refusal that already named its
+    cause keeps its wording untouched.
     """
 
     @pytest.fixture(autouse=True)
@@ -1419,7 +1461,7 @@ class TestRefusalPageCount:
     def test_zero_pages_is_said_once_when_the_service_says_it_too(
         self, monkeypatch, tmp_path
     ):
-        """Both sides counted zero pages, so the error names it once."""
+        """Both sides counted zero pages, so the error states it once, as a fact."""
         empty = write_zero_page_pdf(tmp_path / "empty.pdf")
         monkeypatch.setattr(
             workspace_file_tool, "_run_parse", failing_run_parse(REASON_PDF_NO_PAGES)
@@ -1428,7 +1470,7 @@ class TestRefusalPageCount:
         with pytest.raises(ValueError) as excinfo:
             extract_document(str(empty))
 
-        assert str(excinfo.value) == f"Could not read empty.pdf: {REASON_PDF_NO_PAGES}."
+        assert str(excinfo.value) == "Could not read empty.pdf: the PDF has no pages."
 
     def test_a_real_400_reaches_the_note_with_the_page_count(
         self, monkeypatch, tmp_path

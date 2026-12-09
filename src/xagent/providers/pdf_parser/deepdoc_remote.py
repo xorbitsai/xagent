@@ -51,9 +51,14 @@ stitch together on this side.
     }
 
     Errors: 400 for a non-PDF upload, bad kwargs, or a document over the
-            service's page or pixel limits -- those limits are set and published
-            by Xinference, which is authoritative on them, so this client mirrors
-            no number of its own; 401 auth failure; 500 inference failure.
+            service's page or pixel limits. The service enforces those limits,
+            and Xinference sets and publishes them, so Xinference is
+            authoritative on their numbers. This client never refuses a
+            document locally because of them; it mirrors two of the service's
+            numbers rather than discovering them: the published page limit,
+            used only to explain a refusal, and the render-scale limit
+            ``MAX_ZOOMIN``, which refuses an out-of-range request before it is
+            uploaded. Also 401 auth failure and 500 inference failure.
 
 A managed gateway names a cause for a refusal with a reason code. The client
 recognizes the codes it knows and tells the model what it understood in its own
@@ -167,8 +172,10 @@ REASON_SOURCE_UNREADABLE = "the uploaded file could not be read"
 TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
 
 # The most pages the recognition service takes in one request, as its operators
-# publish it. It is not used to predict a refusal -- the service decides its own
-# limits -- but to say why a refusal happened when it named no cause.
+# publish it. It is used only to explain a refusal to the model -- both when the
+# service names ``pdf_too_many_pages`` and when this client adds the page count
+# to a generic 400 -- and never to predict one: the service decides its own
+# limits.
 RECOGNITION_MAX_PAGES = 200
 
 # A 400 that names no more specific cause. The text is exactly the one the model
@@ -176,26 +183,28 @@ RECOGNITION_MAX_PAGES = 200
 REASON_REJECTED = "the document recognition service rejected the document (HTTP 400)"
 
 # The codes the service uses when it refuses a PDF on the document's own merits,
-# and what the model is told for each. Only the code is translated: the service's
-# own message quotes page counts and pixel budgets from its internals, which a
-# model can neither act on nor check, so it never reaches the model.
+# and what the model is told for each. Only the code is translated. The service's
+# message is third-party text and can carry the recognition library's raw error,
+# so it is only ever compared, never quoted: the model gets this client's
+# wording, and the original stays in the log.
 REASON_PDF_TOO_MANY_PAGES = (
     "the PDF has more pages than the recognition service accepts in one "
     f"request (at most {RECOGNITION_MAX_PAGES})"
 )
 REASON_PDF_PIXEL_BUDGET = (
-    "the PDF's pages are too large in total for the recognition service to "
-    "render in one request"
+    "the PDF's pages would render to more pixels than the recognition service "
+    "allows in one request (one oversized page, or the document as a whole)"
 )
 REASON_PDF_UNREADABLE = (
     "the recognition service could not open the PDF (it may be damaged or encrypted)"
 )
 REASON_PDF_NO_PAGES = "the PDF has no pages"
-# What the gateway itself says it could not do with the PDF, which is a narrower
-# verdict than "unreadable": it says the PDF is damaged, not that a password may
-# be involved.
+# The gateway's own answer about a PDF it could not get through. It says only
+# that the PDF could not be read -- failing to open it, to decrypt it, or to
+# walk its page tree all land here -- so it is not a verdict that the file is
+# damaged, and the wording says no more than that.
 REASON_PDF_CANNOT_OPEN = (
-    "the recognition service could not open the PDF (it may be damaged)"
+    "the recognition service could not read the PDF (it may be damaged or malformed)"
 )
 REASON_PDF_PASSWORD = "the PDF is password-protected"
 REASON_PDF_PAGE_STRUCTURE = (
@@ -460,6 +469,10 @@ def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
       write says nothing this client can classify;
     * one of the four ``pdf_*`` reason codes.
 
+    The pre-flight code decides nothing by itself: a sentence that does not
+    match -- or no ``message`` at all -- falls through to the codes, so a
+    response carrying both shapes is still read for the one that names a cause.
+
     ``message`` is only ever compared, never quoted: the wording is the
     service's, and the model gets this client's. Anything unrecognized --
     another code, an unexpected shape, a body that is not the documented error
@@ -470,11 +483,13 @@ def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
         return None
     if error.get("code") == INVALID_OCR_DOCUMENT_CODE:
         message = error.get("message")
-        return (
+        reason = (
             INVALID_OCR_DOCUMENT_REASONS.get(message)
             if isinstance(message, str)
             else None
         )
+        if reason is not None:
+            return reason
     return _reason_from_codes(error)
 
 

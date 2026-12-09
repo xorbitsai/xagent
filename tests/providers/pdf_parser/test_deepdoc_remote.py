@@ -2205,6 +2205,65 @@ class TestPDFRejectionReasons:
 
         assert exc.reason == REASON_REJECTED
 
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            pytest.param(
+                {
+                    "code": "invalid_ocr_document",
+                    "message": "The uploaded PDF has 245 pages.",
+                    "reason": "pdf_too_many_pages",
+                },
+                REASON_PDF_TOO_MANY_PAGES,
+                id="unknown-sentence-with-a-code",
+            ),
+            pytest.param(
+                {"code": "invalid_ocr_document", "reason": "pdf_no_pages"},
+                REASON_PDF_NO_PAGES,
+                id="no-message-with-a-code",
+            ),
+            pytest.param(
+                {
+                    "code": "invalid_ocr_document",
+                    "message": ["The uploaded PDF has no pages."],
+                    "reason": "pdf_unreadable",
+                },
+                REASON_PDF_UNREADABLE,
+                id="message-not-a-sentence-with-a-code",
+            ),
+        ],
+    )
+    def test_a_preflight_code_does_not_hide_another_fields_code(
+        self, tmp_path: Path, error: dict[str, Any], expected: str
+    ) -> None:
+        """The pre-flight code only decides when its own sentence matches.
+
+        Without that, a response that carries the gateway's code and a
+        ``pdf_*`` code side by side would lose the one code that does name a
+        cause.
+        """
+        exc = _refused_upload(
+            tmp_path, json_transport({"error": error}, status_code=400)
+        )
+
+        assert exc.reason == expected
+
+    def test_a_matching_sentence_still_wins_over_a_second_code(
+        self, tmp_path: Path
+    ) -> None:
+        """A whole sentence is the more specific answer; it is read first."""
+        payload = {
+            "error": {
+                "code": "invalid_ocr_document",
+                "message": "The uploaded PDF requires a password.",
+                "reason": "pdf_unreadable",
+            }
+        }
+
+        exc = _refused_upload(tmp_path, json_transport(payload, status_code=400))
+
+        assert exc.reason == REASON_PDF_PASSWORD
+
     def test_the_services_own_message_never_reaches_the_model(
         self, tmp_path: Path
     ) -> None:

@@ -30,6 +30,7 @@ from ....providers.pdf_parser.base import (
 )
 from ....providers.pdf_parser.deepdoc_remote import (
     REASON_NO_TEXT,
+    REASON_PDF_NO_PAGES,
     REASON_REJECTED,
     RECOGNITION_MAX_PAGES,
     DeepDocRemoteUnavailableError,
@@ -284,7 +285,7 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
         raise _text_layer_error(name, reason, exc) from exc
 
     if layer.total_pages == 0:
-        raise ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
+        raise _no_pages_error(name, reason)
     reason = _with_page_count(reason, layer.total_pages)
     if not any(text is not None for _, text in layer.pages):
         raise _no_readable_text_error(name, reason, layer)
@@ -300,6 +301,11 @@ def _recognize_pdf(file_path: str) -> ParseResult:
     together, so the retry's read and write timeout is what is left of it after
     the wait. A second refusal is reported as it came: one retry is what this
     reader can afford, and the text layer answers instead of a third attempt.
+
+    The wait occupies the calling thread, and it happens inside the per-key lock
+    ``read_file``'s cache takes around one document, so another reader of the
+    same file at the same moment waits for it too. A different file is not held
+    up: the locks are per document.
     """
     name = Path(file_path).name
     budget = get_read_file_pdf_remote_wait_seconds()
@@ -319,10 +325,15 @@ def _recognize_pdf(file_path: str) -> ParseResult:
             wait,
         )
         time.sleep(wait)
-    # Only reached after the wait: the first attempt either returned or raised.
-    return _recognize_remotely(
-        file_path, timeout_seconds=budget - (time.monotonic() - started)
-    )
+        # The wait was measured against the budget before it started, but the
+        # thread can wake later than asked -- a stop-the-world pause, a loaded
+        # host. Whatever the wait really cost is gone, so the room the retry
+        # needs is measured again here, and a retry too short to be worth
+        # starting leaves the first refusal standing.
+        remaining = budget - (time.monotonic() - started)
+        if remaining < _CAPACITY_RETRY_MIN_SECONDS:
+            raise
+        return _recognize_remotely(file_path, timeout_seconds=remaining)
 
 
 def _recognize_remotely(file_path: str, *, timeout_seconds: float) -> ParseResult:
@@ -369,9 +380,13 @@ def _capacity_wait_seconds(
 def _with_page_count(reason: str, total_pages: int) -> str:
     """Add the PDF's page count to a refusal that did not say why.
 
-    A generic 400 says the service refused the document and nothing more, which
-    leaves the model unable to tell an oversized PDF from a damaged one. The
-    text layer has just counted the pages, so this side can say which it is.
+    A generic 400 says the service refused the document and nothing more. The
+    text layer has just counted the pages, so this side can pass the count on as
+    background -- and, when the count is over the service's published limit,
+    name that limit beside it. The count is background only: it cannot say what
+    the service actually objected to. A PDF inside the limit may have been
+    refused for anything at all, and one over it need not have been refused for
+    that.
     """
     if reason != REASON_REJECTED:
         return reason
@@ -383,6 +398,18 @@ def _with_page_count(reason: str, total_pages: int) -> str:
             "in one request"
         )
     return counted
+
+
+def _no_pages_error(name: str, reason: str) -> ValueError:
+    """Return the error for a document the text layer found no pages in.
+
+    When the service already said the PDF has no pages, the text layer only
+    agrees with it, and saying it twice reads as two findings where there is
+    one.
+    """
+    if reason == REASON_PDF_NO_PAGES:
+        return ValueError(f"Could not read {name}: {reason}.")
+    return ValueError(f"Could not read {name}: {reason}, and the PDF has no pages.")
 
 
 def _text_layer_error(name: str, reason: str, exc: Exception) -> ValueError:

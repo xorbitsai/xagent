@@ -41,6 +41,8 @@ from xagent.providers.pdf_parser.deepdoc import (
 from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
     REASON_NO_TEXT,
+    REASON_PDF_NO_PAGES,
+    REASON_PDF_PASSWORD,
     REASON_PDF_TOO_MANY_PAGES,
     REASON_REJECTED,
     RECOGNITION_MAX_PAGES,
@@ -50,6 +52,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
 
 LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
+WAIT_SECONDS_ENV = "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
 
 
 @pytest.fixture(autouse=True)
@@ -597,18 +600,22 @@ class FakeRetryClock:
     the wait -- which is exactly what the second attempt's timeout is computed
     from. Patching this onto ``workspace_file_tool`` keeps it separate from the
     text layer's clock, which other tests fake through ``pdf_text_layer.time``.
+
+    ``overtime`` is how much longer than asked a sleep really takes, which is
+    what a thread that woke late looks like to the arithmetic.
     """
 
     def __init__(self, start=1_000.0):
         self.now = start
         self.sleeps = []
+        self.overtime = 0.0
 
     def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
-        self.now += seconds
+        self.now += seconds + self.overtime
 
 
 class ScriptedRecognition:
@@ -642,6 +649,25 @@ def capacity_failure(retry_after=15.0, *, at_capacity=True):
     """The error a 429 for want of a concurrency slot produces."""
     return DeepDocRemoteUnavailableError(
         REASON_BUSY, retry_after_seconds=retry_after, at_capacity=at_capacity
+    )
+
+
+def fake_remote_transport(monkeypatch, handler):
+    """Answer the real client's requests from ``handler`` instead of the network.
+
+    Only the HTTP transport is replaced: the call goes through the real
+    ``parse_document_remote``, the real ``DeepDocParser`` and the real
+    ``extract_document``, so what the model would see is what the whole chain
+    produces.
+    """
+    real_parse_document_remote = deepdoc_remote.parse_document_remote
+
+    def parse_with_mock_transport(*args, **kwargs):
+        kwargs["_transport"] = httpx.MockTransport(handler)
+        return real_parse_document_remote(*args, **kwargs)
+
+    monkeypatch.setattr(
+        deepdoc_remote, "parse_document_remote", parse_with_mock_transport
     )
 
 
@@ -1005,6 +1031,10 @@ class TestCapacityRetry:
     def local_deepdoc_disabled(self, monkeypatch):
         monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
         monkeypatch.delenv(REMOTE_URL_ENV, raising=False)
+        # The arithmetic below is written against the shipped 90 s, and
+        # ``tests/conftest.py`` loads a developer ``.env`` with
+        # ``override=True``, so the budget is pinned rather than inherited.
+        monkeypatch.setenv(WAIT_SECONDS_ENV, "90")
 
     @pytest.fixture
     def clock(self, monkeypatch):
@@ -1109,6 +1139,84 @@ class TestCapacityRetry:
         assert clock.sleeps == [59.0]
         assert recognition.timeouts == [90, 30]
 
+    def test_the_budget_is_measured_again_when_the_wait_ends(
+        self, monkeypatch, pdf, clock
+    ):
+        """A 45 s parse and the 15 s wait leave the retry exactly the minimum."""
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(), "Recognised after the wait"], elapsed=45.0
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is True
+        assert clock.sleeps == [15.0]
+        assert recognition.timeouts == [90, 30]
+
+    @pytest.mark.parametrize(
+        "overtime",
+        [
+            pytest.param(1.0, id="a-second-late"),
+            pytest.param(35.0, id="past-the-budget"),
+        ],
+    )
+    def test_a_late_wake_does_not_start_a_retry_too_short_to_hold(
+        self, monkeypatch, pdf, clock, overtime
+    ):
+        """Waking later than asked spends budget the retry was counted on.
+
+        The check before the wait only knows how long the sleep asked for. A
+        thread that woke a second late would start the retry with 29 s of
+        budget, and one that woke far later with a negative timeout, so the
+        first capacity refusal stands and the text layer answers instead.
+        """
+        clock.overtime = overtime
+        recognition = ScriptedRecognition(
+            clock, [capacity_failure(), "Recognised after the wait"], elapsed=45.0
+        )
+        monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert len(recognition.calls) == 1
+        assert clock.sleeps == [15.0]
+        assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
+
+    def test_another_429_is_not_waited_out(self, monkeypatch, pdf, clock):
+        """A rate-limit 429 is not a capacity refusal, through the whole chain.
+
+        The flag is set by the client and carried through the parser, so a 429
+        for any reason other than a full concurrency pool has to keep costing
+        exactly one attempt and no wait.
+        """
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "slow down",
+                        "code": "upstream_rate_limited",
+                    }
+                },
+                headers={"Retry-After": "15"},
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert len(requests) == 1
+        assert clock.sleeps == []
+        assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
+
     def test_the_capacity_flag_survives_the_whole_parser_chain(
         self, monkeypatch, pdf, clock
     ):
@@ -1142,15 +1250,7 @@ class TestCapacityRetry:
                 status, json=payload, headers=headers, request=request
             )
 
-        real_parse_document_remote = deepdoc_remote.parse_document_remote
-
-        def with_mock_transport(*args, **kwargs):
-            kwargs["_transport"] = httpx.MockTransport(handler)
-            return real_parse_document_remote(*args, **kwargs)
-
-        monkeypatch.setattr(
-            deepdoc_remote, "parse_document_remote", with_mock_transport
-        )
+        fake_remote_transport(monkeypatch, handler)
 
         document = extract_document(str(pdf))
 
@@ -1315,6 +1415,89 @@ class TestRefusalPageCount:
             "the PDF has 3 pages)."
         )
         assert "--- Page 3 ---\nThird page" in document.text
+
+    def test_zero_pages_is_said_once_when_the_service_says_it_too(
+        self, monkeypatch, tmp_path
+    ):
+        """Both sides counted zero pages, so the error names it once."""
+        empty = write_zero_page_pdf(tmp_path / "empty.pdf")
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_PDF_NO_PAGES)
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(empty))
+
+        assert str(excinfo.value) == f"Could not read empty.pdf: {REASON_PDF_NO_PAGES}."
+
+    def test_a_real_400_reaches_the_note_with_the_page_count(
+        self, monkeypatch, tmp_path
+    ):
+        """The service's own 400 body, through the real client, parser and reader.
+
+        Nothing between the refusal and the note is faked but the HTTP
+        transport, so this pins the reason the client produced and the count the
+        text layer found to the sentence the model actually reads.
+        """
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        pdf = write_pdf(
+            tmp_path / "report.pdf", ["First page", "Second page", "Third page"]
+        )
+
+        def handler(request):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "The model rejected the request.",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "upstream_error",
+                    }
+                },
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_REJECTED} without saying why; "
+            "the PDF has 3 pages)."
+        )
+
+    def test_a_real_preflight_400_reaches_the_note_with_its_own_reason(
+        self, monkeypatch, tmp_path
+    ):
+        """A refusal the client understood keeps its reason and gets no count."""
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        pdf = write_pdf(tmp_path / "report.pdf", ["First page", "Second page"])
+
+        def handler(request):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "The uploaded PDF requires a password.",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "invalid_ocr_document",
+                    }
+                },
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_PDF_PASSWORD})."
+        )
+        assert "without saying why" not in document.text
 
 
 class TestExtractDocumentWithLocalDeepdoc:

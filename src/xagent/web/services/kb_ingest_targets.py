@@ -7,7 +7,6 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from filelock import Timeout
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -171,16 +170,18 @@ def _hold_admission_fence(file_id: str) -> Iterator[bool]:
     LanceDB directory, so it also holds off other processes.
 
     A lock another process keeps past its 15 s timeout answers False instead of
-    waiting for it: a caller that could not take the fence must not act on an
-    answer it would need the fence for.
+    waiting for it. So does a lock directory or a lock file that cannot be
+    opened (``EACCES``, ``EMFILE``, a read-only mount): a caller that could not
+    take the fence must not act on an answer it would need the fence for.
     """
     stack = ExitStack()
     try:
         stack.enter_context(file_reference_lock([file_id]))
-    except Timeout:
+    except OSError:
         logger.warning(
             "Could not take the file lock that fences admissions off the KB "
-            "ingest target of %s; not reading whether this run still owns it",
+            "ingest target of %s: it timed out, or its directory or lock file "
+            "could not be opened; not reading whether this run still owns it",
             file_id,
             exc_info=True,
         )

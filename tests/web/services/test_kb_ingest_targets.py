@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from filelock import Timeout
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
@@ -267,15 +268,20 @@ class TestTheFileLockPath:
 
         assert not db.in_transaction()
 
+    @pytest.mark.parametrize(
+        "lock_error",
+        [
+            pytest.param(Timeout("kb-ingest.lock"), id="timeout"),
+            pytest.param(PermissionError(13, "Permission denied"), id="io-error"),
+        ],
+    )
     def test_a_lock_it_cannot_take_answers_false(
-        self, db: Session, monkeypatch: pytest.MonkeyPatch
+        self, db: Session, monkeypatch: pytest.MonkeyPatch, lock_error: OSError
     ) -> None:
-        from filelock import Timeout
-
         _store_target(db, generation_id=GENERATION)
 
         def another_process_holds_it(*_args, **_kwargs):
-            raise Timeout("kb-ingest.lock")
+            raise lock_error
 
         monkeypatch.setattr(targets, "file_reference_lock", another_process_holds_it)
 

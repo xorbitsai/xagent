@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from filelock import Timeout
 
 from tests.web.api import test_kb_dir as kb_dir
 from xagent.core.tools.core.RAG_tools.core.schemas import IngestionResult
@@ -488,22 +489,28 @@ def test_raise_before_registration_rolls_back_cleanly(test_env, temp_uploads) ->
     assert not Path(payload["source_path"]).exists()
 
 
+@pytest.mark.parametrize(
+    "lock_error",
+    [
+        pytest.param(Timeout("kb-ingest.lock"), id="timeout"),
+        pytest.param(PermissionError(13, "Permission denied"), id="io-error"),
+    ],
+)
 def test_a_raised_rollback_that_cannot_take_the_fence_still_rolls_back(
-    test_env, temp_uploads, monkeypatch
+    test_env, temp_uploads, monkeypatch, lock_error
 ) -> None:
     """A fence that cannot be taken leaves the check it replaced, not a skip.
 
-    Another process holding this path's admission lock is the case the fence
-    answers False on. The run still owns the target, so the row it registered
-    and the rest of what it raised from are rolled back as they were before the
-    fence existed -- the check is simply not fenced.
+    Another process holding this path's admission lock past its timeout, and a
+    lock directory or lock file that cannot be opened, are the two cases the
+    fence answers False on. The run still owns the target, so the row it
+    registered and the rest of what it raised from are rolled back as they were
+    before the fence existed -- the check is simply not fenced.
     """
-    import filelock
-
     from xagent.web.services import kb_ingest_targets as targets
 
     def another_process_holds_the_lock(*_args, **_kwargs):
-        raise filelock.Timeout("kb-ingest.lock")
+        raise lock_error
 
     monkeypatch.setattr(targets, "file_reference_lock", another_process_holds_the_lock)
     seen: dict[str, Any] = {}

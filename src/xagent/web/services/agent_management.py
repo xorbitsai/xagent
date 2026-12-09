@@ -771,16 +771,22 @@ class AgentManagementService:
     ) -> AgentDeleteResult | None:
         """Delete an owned Agent unless any Workforce still references it.
 
-        A ``delete`` operation (attributed to ``config_actor``,
-        ``unspecified`` when omitted) is written after the row is locked and
-        committed with the deletion; when it cannot be written nothing is
-        deleted.
+        The agent row is locked and read again first
+        (``AgentStore._lock_owned_agent`` with ``for_delete``: plain ``FOR
+        UPDATE`` on PostgreSQL, the database write lock on SQLite). The
+        Workforce reference check and the ``delete`` operation (attributed to
+        ``config_actor``, ``unspecified`` when omitted; name, owner and team
+        from that read) run under the lock, and the operation is committed
+        with the deletion; when it cannot be written nothing is deleted.
+        ``None`` and a Workforce conflict leave the transaction, and the
+        lock, to the caller.
         """
         actor_user_id = int(actor.id)
-        agent = self.store.get_owned_agent(
+        agent = self.store._lock_owned_agent(
             actor_user_id,
             agent_id,
-            for_update=True,
+            get_agent_team_scope(self.db, actor_user_id),
+            for_delete=True,
         )
         if agent is None:
             return None

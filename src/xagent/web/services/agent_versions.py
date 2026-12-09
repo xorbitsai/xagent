@@ -320,7 +320,11 @@ def _refuse_pending(db: Session, agent_id: int) -> None:
 
 
 def _lock_and_read(
-    db: Session, agent_id: int, authority: OwnedBy | SystemWrite
+    db: Session,
+    agent_id: int,
+    authority: OwnedBy | SystemWrite,
+    *,
+    key_share: bool = True,
 ) -> dict[str, Any] | None:
     """Lock the agent row and read every column, or ``None`` if not found.
 
@@ -329,7 +333,8 @@ def _lock_and_read(
     begun when one is opened. Raw SQL so ``updated_at``'s ``onupdate`` does
     not fire. PostgreSQL takes ``FOR NO KEY UPDATE``, which still serializes
     writers of this row but does not block inserts of rows that reference it
-    (their foreign-key check takes ``FOR KEY SHARE``).
+    (their foreign-key check takes ``FOR KEY SHARE``). ``key_share=False``
+    takes plain ``FOR UPDATE``, which blocks those inserts too.
     """
     query = select(_AGENTS).where(_AGENTS.c.id == agent_id)
     if isinstance(authority, OwnedBy):
@@ -344,7 +349,7 @@ def _lock_and_read(
                 {"agent_id": agent_id},
             )
         else:
-            query = query.with_for_update(key_share=True)
+            query = query.with_for_update(key_share=key_share)
         row = db.execute(query).mappings().first()
     return dict(row) if row is not None else None
 

@@ -322,7 +322,12 @@ class AgentStore:
         return query.first()
 
     def _lock_owned_agent(
-        self, user_id: int, agent_id: int, team_scope: Any
+        self,
+        user_id: int,
+        agent_id: int,
+        team_scope: Any,
+        *,
+        for_delete: bool = False,
     ) -> Agent | None:
         """Lock the agent row ``user_id`` may manage and reload its object.
 
@@ -330,11 +335,17 @@ class AgentStore:
         ``FOR NO KEY UPDATE`` on PostgreSQL, the database write lock on SQLite).
         The session's object for the agent is then reloaded from the locked
         row, so a copy loaded earlier in the session is not used; changes made
-        to it and not flushed are discarded. Returns ``None`` when the agent
-        does not exist or ``user_id`` cannot manage it. The lock is held until
-        the session's transaction ends, also when ``None`` is returned.
+        to it and not flushed are discarded. ``for_delete`` takes PostgreSQL's
+        plain ``FOR UPDATE`` instead, so rows that would reference the agent
+        are not inserted until the deletion ends (SQLite's write lock already
+        holds them off). Returns ``None`` when the agent does not exist or
+        ``user_id`` cannot manage it. The lock is held until the session's
+        transaction ends, also when ``None`` is returned.
         """
-        if _lock_and_read(self.db, agent_id, OwnedBy(user_id, team_scope)) is None:
+        row = _lock_and_read(
+            self.db, agent_id, OwnedBy(user_id, team_scope), key_share=not for_delete
+        )
+        if row is None:
             return None
         return self.db.get(Agent, agent_id, populate_existing=True)
 

@@ -4119,37 +4119,49 @@ class TestDeleteAgent:
         finally:
             setup_db.close()
 
-        original_snapshot = AgentManagementService._workforce_reference_snapshot
+        # On SQLite the delete holds the database write lock from before the
+        # snapshot, so a discard cannot commit between the snapshot and the
+        # classification inside it. Take the snapshot
+        # first, discard, and let the delete classify that snapshot.
+        snapshot_db = _direct_db_session()
+        try:
+            snapshot_actor = snapshot_db.query(User).filter(User.id == owner_id).one()
+            snapshot = AgentManagementService(
+                snapshot_db
+            )._workforce_reference_snapshot(actor=snapshot_actor, agent_id=target_id)
+        finally:
+            snapshot_db.close()
+        assert [reference.workforce_id for reference in snapshot] == [workforce_id]
+        discard_db = _direct_db_session()
+        try:
+            discard_actor = discard_db.query(User).filter(User.id == owner_id).one()
+            discard_draft_workforce(
+                discard_db,
+                discard_actor,
+                discard_db.get(Workforce, workforce_id),
+            )
+        finally:
+            discard_db.close()
 
-        def snapshot_then_discard(
-            service: AgentManagementService,
-            *,
-            actor: User,
-            agent_id: int,
+        classified: list[int] = []
+
+        def classify_snapshot(
+            _service: AgentManagementService, *, actor: User, agent_id: int
         ):
-            snapshot = original_snapshot(service, actor=actor, agent_id=agent_id)
-            discard_db = _direct_db_session()
-            try:
-                discard_actor = discard_db.query(User).filter(User.id == owner_id).one()
-                discard_draft_workforce(
-                    discard_db,
-                    discard_actor,
-                    discard_db.get(Workforce, workforce_id),
-                )
-            finally:
-                discard_db.close()
+            classified.append(agent_id)
             return snapshot
 
         monkeypatch.setattr(
             AgentManagementService,
             "_workforce_reference_snapshot",
-            snapshot_then_discard,
+            classify_snapshot,
         )
 
         response = client.delete(f"/api/agents/{target_id}", headers=headers)
 
         assert response.status_code == 200, response.text
         assert response.json() == {"message": "Agent deleted successfully"}
+        assert classified == [target_id]
 
         verify_db = _direct_db_session()
         try:

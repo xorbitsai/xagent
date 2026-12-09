@@ -26,6 +26,7 @@ from xagent.web.models.agent_version import AgentVersion
 from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 from xagent.web.models.user import User
+from xagent.web.models.workforce import Workforce
 from xagent.web.services import agent_store, agent_team_scope
 from xagent.web.services.agent_management import AgentManagementService
 from xagent.web.services.agent_store import AgentStore, UnsharedConnectorsError
@@ -36,7 +37,10 @@ from xagent.web.services.agent_versions import (
     SystemWrite,
     apply_agent_change,
 )
-from xagent.web.services.config_operations import AGENT_ACTIONS
+from xagent.web.services.config_operations import (
+    AGENT_ACTIONS,
+    list_team_agent_operations,
+)
 
 TEAM_ID = 7
 SCOPE = AgentTeamScope(team_id=TEAM_ID, is_team_admin=True)
@@ -626,6 +630,12 @@ RACES: dict[
         lambda s, u, a: s.unpublish_agent(u, a),
         [("demote_personal", TEAM_ID), ("unpublish", None)],
     ),
+    "delete-after-demote": (
+        _promoted,
+        lambda s, u, a: s.demote_agent_to_personal(u, a),
+        lambda s, u, a: _delete(s.db, u, a),
+        [("demote_personal", TEAM_ID), ("delete", None)],
+    ),
 }
 
 
@@ -695,6 +705,100 @@ def test_lifecycle_call_holds_the_row_lock_until_commit(
 
     assert refused == [True]
     assert rows == case.expected(user_id, agent_id)
+
+
+def _set_short_wait(db: Session) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SET lock_timeout = '200ms'"))
+    else:
+        db.execute(text("PRAGMA busy_timeout = 200"))
+
+
+def test_delete_holds_the_row_lock_against_a_concurrent_make_personal(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as first, sessions() as second:
+        user_id = _user(first)
+        agent_id = _promoted(first, user_id)
+        baseline = _last_id(first)
+        first.commit()
+        engine = first.get_bind()
+        outcome: list[str] = []
+
+        def make_personal(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+            if outcome or not statement.lstrip().upper().startswith(
+                "INSERT INTO CONFIG_OPERATIONS"
+            ):
+                return
+            outcome.append("started")
+            _set_short_wait(second)
+            try:
+                AgentStore(second).demote_agent_to_personal(user_id, agent_id)
+                outcome.append("committed")
+            except OperationalError:
+                outcome.append("refused")
+
+        event.listen(engine, "before_cursor_execute", make_personal)
+        try:
+            _delete(first, user_id, agent_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", make_personal)
+        rows = [(row["action"], row["team_id"]) for row in _rows(first, baseline)]
+        team = [
+            row["action"]
+            for row in list_team_agent_operations(first, SCOPE, page=1, size=50)
+        ]
+
+    assert outcome == ["started", "refused"]
+    assert rows == [("delete", TEAM_ID)]
+    assert team == ["delete", "promote_team"]
+
+
+@pytest.mark.postgresql
+def test_delete_makes_new_references_to_the_agent_wait(
+    pg_sessions: sessionmaker[Session],
+) -> None:
+    with pg_sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        baseline = _last_id(db)
+        db.rollback()
+        engine = db.get_bind()
+        refused: list[bool] = []
+
+        def reference(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+            if refused or not statement.lstrip().upper().startswith(
+                "INSERT INTO CONFIG_OPERATIONS"
+            ):
+                return
+            with engine.connect() as other:
+                other.execute(text("SET lock_timeout = '200ms'"))
+                try:
+                    other.execute(
+                        Workforce.__table__.insert().values(
+                            owner_user_id=user_id,
+                            scope_type="user",
+                            scope_id=str(user_id),
+                            name="w",
+                            manager_agent_id=agent_id,
+                            status="draft",
+                        )
+                    )
+                    other.commit()
+                    refused.append(False)
+                except OperationalError:
+                    other.rollback()
+                    refused.append(True)
+
+        event.listen(engine, "before_cursor_execute", reference)
+        try:
+            _delete(db, user_id, agent_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", reference)
+        rows = _rows(db, baseline)
+
+    assert refused == [True]
+    assert rows == CASES["delete"].expected(user_id, agent_id)
 
 
 def _unshared_connector(db: Session, *_args: Any) -> list[dict[str, Any]]:

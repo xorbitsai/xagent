@@ -145,6 +145,7 @@ from ..schemas.background_job import BackgroundJobResponse
 from ..services.background_jobs import (
     QUEUE_DEFAULT,
     create_background_job,
+    find_active_kb_ingest_job,
     get_non_terminal_background_job_by_idempotency_key,
     is_background_job_enqueue_available,
     mark_job_failed,
@@ -5880,6 +5881,24 @@ async def create_ingest_web_job(
     if existing_job is not None:
         return existing_job
 
+    # Only another website import conflicts: it would write the same pages.
+    # File uploads use disjoint paths and stay allowed.
+    if (
+        find_active_kb_ingest_job(
+            db,
+            safe_collection,
+            job_types=(BackgroundJobType.KB_INGEST_WEB.value,),
+        )
+        is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This knowledge base is already importing from a website; "
+                "try again after it finishes."
+            ),
+        )
+
     try:
         job = create_background_job(
             db,
@@ -6412,6 +6431,22 @@ def _perform_kb_collection_delete(
         ) from exc
 
 
+def _reject_if_kb_ingesting(db: Session, collection: str) -> None:
+    """Raise 409 while a background ingest job is still writing ``collection``.
+
+    Used by delete and rename, which would otherwise race an import that keeps
+    writing pages under the old name. Matches by collection name only.
+    """
+    if find_active_kb_ingest_job(db, collection) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This knowledge base is still importing; "
+                "try again after the import finishes."
+            ),
+        )
+
+
 @kb_router.delete(
     "/collections/{collection_name}",
 )
@@ -6436,7 +6471,8 @@ async def delete_collection_api(
         Deletion result with status, affected documents, and cleanup information
 
     Raises:
-        HTTPException: If physical deletion fails (prevents database deletion)
+        HTTPException: If physical deletion fails (prevents database deletion),
+            or 409 if a full delete finds an unfinished import into the collection
     """
     try:
         safe_collection = sanitize_path_component(collection_name, "collection")
@@ -6456,6 +6492,7 @@ async def delete_collection_api(
     # A config-only delete removes just the caller's config row; only the data path is gated.
     if delete_mode == "full":
         await ensure_collection_writable_async(safe_collection)
+        _reject_if_kb_ingesting(db, safe_collection)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
         safe_collection,
@@ -6487,7 +6524,8 @@ async def batch_delete_collections_api(
     trash, LanceDB, ``UploadedFile`` cleanup). Per-item failures are collected in
     ``failed``; they do not roll back earlier successful deletions in the batch.
     LanceDB removal uses ``delete_collection`` with tenant-aware ``user_id`` and
-    ``is_admin`` filtering. Returns ``deleted`` and ``failed`` name lists.
+    ``is_admin`` filtering. Returns ``deleted`` and ``failed`` name lists. A full
+    delete of a collection with an unfinished import is reported in ``failed``.
     """
     deleted: List[str] = []
     failed: List[BatchDeleteFailureItem] = []
@@ -6520,6 +6558,7 @@ async def batch_delete_collections_api(
                     # A config-only delete removes just the caller's config row; gate data deletes only.
                     if delete_mode == "full":
                         await ensure_collection_writable_async(safe_name)
+                        _reject_if_kb_ingesting(db, safe_name)
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
                         safe_name,
@@ -7367,6 +7406,10 @@ async def rename_collection_api(
 
     Returns:
         Success message
+
+    Raises:
+        HTTPException: 409 if the target name is taken or the collection has an
+            unfinished import.
     """
     if not new_name or not new_name.strip():
         raise HTTPException(
@@ -7460,6 +7503,7 @@ async def rename_collection_api(
 
     # A frozen row can outlive its collection, so an absent target may still be frozen.
     await ensure_collection_writable_async(safe_new_collection)
+    _reject_if_kb_ingesting(db, safe_old_collection)
     physical_rename_results = {}
     renamed_owner_ids: list[int] = []
     for owner_id in sorted(mutation_scope.owner_user_ids):

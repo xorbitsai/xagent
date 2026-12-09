@@ -45,7 +45,6 @@ from ..schemas.v1 import (
     V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
     V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS,
     V1_AGENT_DESCRIPTION_MAX_CHARS,
-    V1_AGENT_INSTRUCTIONS_MAX_CHARS,
     V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS,
     V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS,
 )
@@ -1275,10 +1274,7 @@ class AgentManagementService:
 
 # The text fields an update may change that are length limited, with their
 # limits, in the order they are checked.
-_UPDATE_TEXT_LIMITS = (
-    ("description", V1_AGENT_DESCRIPTION_MAX_CHARS),
-    ("instructions", V1_AGENT_INSTRUCTIONS_MAX_CHARS),
-)
+_UPDATE_TEXT_LIMITS = (("description", V1_AGENT_DESCRIPTION_MAX_CHARS),)
 
 _MAX_MODEL_PK = 2**31 - 1
 

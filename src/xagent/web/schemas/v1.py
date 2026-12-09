@@ -430,6 +430,12 @@ V1_AGENT_TEXT_ABSOLUTE_MAX_CHARS = 1_000_000
 # against the stored list.
 V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS = 20
 V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS = 500
+
+# Business limits of ``allowed_domains``. They apply only to entries a request
+# adds and to the list length when it grows; the service decides that against
+# the stored list.
+V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS = 100
+V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS = 253
 # A cheap rejection at the request body, far above any legitimate list. It is
 # not a business limit: those are applied by the service against the stored
 # value, so a list the web app saved can be sent back unchanged unless it is
@@ -484,9 +490,10 @@ class V1AgentUpdateRequest(BaseModel):
     """Body for ``PATCH /v1/agents/{agent_id}``.
 
     Send only the fields to change (``name``, ``description``,
-    ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts`` and
-    ``prompt_context_fields``); a field that is left out keeps its stored
-    value, and a field sent as null is refused. Any other field is refused.
+    ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts``,
+    ``prompt_context_fields``, ``widget_enabled`` and ``allowed_domains``); a
+    field that is left out keeps its stored value, and a field sent as null is
+    refused. Any other field is refused.
     There is no conflict detection: of two concurrent changes to one field or
     one model slot, the later one wins.
 
@@ -649,6 +656,58 @@ class V1AgentUpdateRequest(BaseModel):
             "starts, a new chat widget conversation included, and again when "
             "a later message to a task sends `prompt_context`. Context a task "
             "already stored is not checked again."
+        ),
+    )
+    widget_enabled: Optional[StrictBool] = Field(
+        default=None,
+        description=(
+            "Whether the chat widget accepts visitors. When it is `false`, the "
+            "widget refuses the next request a visitor makes; a reply that is "
+            "already being generated is not interrupted. The embed key stays "
+            "as it is, so after `true` is sent again the embed code already "
+            "on a website works again. An agent that has no embed key gets one "
+            "when `true` is sent. Omit the field to keep it; null returns 400."
+        ),
+    )
+    allowed_domains: Optional[
+        Annotated[
+            list[
+                Annotated[
+                    str,
+                    StringConstraints(max_length=V1_AGENT_LIST_ITEM_ABSOLUTE_MAX_CHARS),
+                    StorableText,
+                ]
+            ],
+            Field(max_length=V1_AGENT_LIST_ABSOLUTE_MAX_ITEMS),
+        ]
+    ] = Field(
+        default=None,
+        description=(
+            "The websites a browser may embed this chat widget from. An entry "
+            "such as `example.com` also allows its subdomains, `*` allows any "
+            "website, and an entry may carry a port, such as "
+            "`localhost:3000`; do not write `https://` or a path. The list "
+            "replaces the stored one: send `[]` to clear it, omit the field to "
+            "keep it; null returns 400. The stored list is compared as "
+            "`GET /v1/agents/{agent_id}` returns it. Each time the request "
+            "holds an entry more often than the stored list does, that extra "
+            "entry is new; a new entry, with whitespace at both ends removed "
+            "and in lower case, must be `*` or a host name with an optional "
+            "port, at most 253 characters, and it is stored in that form. The "
+            "other entries are kept as they are and not checked. The list may "
+            "have at most 100 entries unless it has no more entries than the "
+            "stored list. A request that breaks either rule returns 400 "
+            "`invalid_input` and changes nothing, so the list GET returns can "
+            "be sent back unchanged. A list over 1000 entries, an entry over "
+            "10000 characters, or an entry that contains a NUL character "
+            "returns 422 `invalid_input` before these rules are checked, "
+            "whatever the stored list holds. An empty list blocks embedding "
+            "from any website. It does not stop every way of opening the "
+            "widget. To stop the widget completely, set `widget_enabled` to "
+            "`false` or unpublish the agent. The list is checked when a "
+            "visitor starts a widget session; removing a website from it does "
+            "not end a session that website already started. To end those "
+            "sessions, set `widget_enabled` to `false`."
         ),
     )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -41,6 +42,8 @@ from ..models.user import User
 from ..models.workforce import Workforce, WorkforceAgent, WorkforceRun
 from ..schemas.agent_api_key import APIKeyGenerateResponse
 from ..schemas.v1 import (
+    V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
+    V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS,
     V1_AGENT_DESCRIPTION_MAX_CHARS,
     V1_AGENT_INSTRUCTIONS_MAX_CHARS,
     V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS,
@@ -75,6 +78,7 @@ from .db_runtime import (
     propagate_deferred_cancellation,
     run_db_io_cancellation_safe,
 )
+from .deployments import new_widget_key
 from .mcp_server_management import HolderConnectorNames, holder_connector_names
 from .skill_management import SkillManagementRuntime, is_valid_personal_skill_name
 from .triggers import (
@@ -82,6 +86,7 @@ from .triggers import (
     unregister_deleted_trigger_bindings,
 )
 from .widget_appearance import snapshot_owner_images
+from .widget_domains import normalize_widget_allowed_domain
 from .workforce_access import can_edit_workforce, filter_visible_workforces
 from .workforce_lifecycle import is_workforce_manager_removal_safe
 from .workforce_names import resolve_unique_agent_name
@@ -135,6 +140,21 @@ class AgentListLimitError(ValueError):
         self.field = field
         self.limit = limit
         self.kind: AgentListLimitKind = kind
+
+
+class InvalidWidgetDomainError(ValueError):
+    """Raised when an ``allowed_domains`` list adds an entry that is not ``*``
+    or a host name with an optional port, or is longer than 253 characters.
+
+    ``index`` is the position, counted from 0 in the requested list, of the
+    first such entry. Only the copies of an entry beyond those the stored list
+    holds are checked, so an entry is refused only for such a copy. The entry
+    itself is not kept here.
+    """
+
+    def __init__(self, index: int) -> None:
+        super().__init__(f"allowed_domains[{index}]")
+        self.index = index
 
 
 class ModelSlotsUnusableError(ValueError):
@@ -1274,6 +1294,55 @@ def _check_suggested_prompts(stored: Any, requested: list[str]) -> None:
         )
 
 
+# ``*``, or a host name of dot-separated labels (letters, digits and hyphens,
+# not starting or ending with a hyphen) with an optional port, or a bracketed
+# IPv6 address with an optional port. Matched against the normalized entry.
+_WIDGET_DOMAIN_ENTRY = re.compile(
+    r"\*"
+    r"|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?"
+    # An IPv6 address in brackets always holds at least one colon.
+    r"|\[[0-9a-f.]*:[0-9a-f:.]*\](:[0-9]{1,5})?"
+)
+
+
+def _resolve_allowed_domains(stored: Any, requested: list[str]) -> list[str]:
+    """Return the ``allowed_domains`` list to store, or refuse the request.
+
+    The stored value is read as ``GET /v1/agents/{agent_id}`` reads it
+    (``ensure_list(stored) or []``), so a list sent back as GET returned it
+    adds no entry.
+
+    An entry is new when the request holds it more often than that list does
+    (counted per exact string), so copying a stored entry that is not allowed
+    does not get it past the check. A new entry is normalized
+    (:func:`normalize_widget_allowed_domain`) and must then be ``*`` or a host
+    name with an optional port of at most 253 characters, else
+    :class:`InvalidWidgetDomainError` names its index; it is stored in the
+    normalized form. Stored entries are kept as they are. The list is then
+    refused with :class:`AgentListLimitError` when it has more than 100
+    entries and more than the stored list.
+    """
+    stored_list = ensure_list(stored) or []
+    remaining = Counter(stored_list)
+    resolved: list[str] = []
+    for index, item in enumerate(requested):
+        if remaining[item] > 0:
+            remaining[item] -= 1
+            resolved.append(item)
+            continue
+        entry = normalize_widget_allowed_domain(item)
+        if len(entry) > V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS or not (
+            _WIDGET_DOMAIN_ENTRY.fullmatch(entry)
+        ):
+            raise InvalidWidgetDomainError(index)
+        resolved.append(entry)
+    if len(requested) > max(V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS, len(stored_list)):
+        raise AgentListLimitError(
+            "allowed_domains", V1_AGENT_ALLOWED_DOMAINS_MAX_ITEMS, "count"
+        )
+    return resolved
+
+
 def unresolved_models(db: Session, agent: Agent, user_id: int) -> tuple[str, ...]:
     """Slots of *agent* whose model *user_id* cannot be confirmed to resolve.
 
@@ -1679,11 +1748,12 @@ class AgentManagementRuntime:
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
         """Change the name, description, instructions, execution mode, model
-        slots, suggested prompts or prompt context fields of an agent.
+        slots, suggested prompts, prompt context fields, widget switch or
+        allowed domains of an agent.
 
         Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
-        :class:`DuplicateAgentNameError` or :class:`ModelSlotsUnusableError`
-        when a change is refused;
+        :class:`InvalidWidgetDomainError`, :class:`DuplicateAgentNameError` or
+        :class:`ModelSlotsUnusableError` when a change is refused;
         :meth:`_update_agent_sync` has the contract.
         """
         return await run_db_io_cancellation_safe(
@@ -1726,6 +1796,17 @@ class AgentManagementRuntime:
         (:func:`_check_suggested_prompts`): only entries new to the list are
         checked, and a refusal raises :class:`AgentListLimitError` with
         nothing written.
+
+        ``widget_enabled`` and ``allowed_domains`` are not versioned. When
+        ``widget_enabled`` is sent as true and the agent has no embed key, a
+        new ``widget_key`` is written with it, whatever the stored switch is,
+        as the web app does. An ``allowed_domains`` list that differs from the
+        stored one is checked after ``suggested_prompts`` and before the name
+        (:func:`_resolve_allowed_domains`): only entries new to the list are
+        checked, they are stored normalized, and a refusal raises
+        :class:`InvalidWidgetDomainError` or :class:`AgentListLimitError` with
+        nothing written. A list equal to the stored one once resolved is not
+        written.
 
         ``changes["models"]`` maps only the slots the request named to a model
         id or ``None``. Those that differ from the stored slots
@@ -1789,6 +1870,10 @@ class AgentManagementRuntime:
                 changed_slots = {}
             if changed_slots:
                 updates["models"] = {**base, **changed_slots}
+            if changes.get("widget_enabled") is True and not agent.widget_key:
+                # Widget-enabled agents always carry an embed credential; heal
+                # rows that predate the widget_key column, as the web app does.
+                updates["widget_key"] = new_widget_key()
             if updates:
                 for field, limit in _UPDATE_TEXT_LIMITS:
                     if field not in updates:
@@ -1800,6 +1885,16 @@ class AgentManagementRuntime:
                     _check_suggested_prompts(
                         agent.suggested_prompts, updates["suggested_prompts"]
                     )
+                if "allowed_domains" in updates:
+                    updates["allowed_domains"] = _resolve_allowed_domains(
+                        agent.allowed_domains, updates["allowed_domains"]
+                    )
+                    if _same_stored(
+                        "allowed_domains", agent, updates["allowed_domains"]
+                    ):
+                        # Equal once normalized: nothing to write.
+                        del updates["allowed_domains"]
+            if updates:
                 if "name" in updates and store.agent_name_exists(
                     user_id,
                     updates["name"],

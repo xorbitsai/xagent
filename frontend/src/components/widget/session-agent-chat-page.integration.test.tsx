@@ -47,15 +47,16 @@ const surfaces = vi.hoisted(() => ({
   real: false,
 }))
 
-vi.mock("@/components/chat/ChatStartScreen", async () => {
-  const actual = await vi.importActual<typeof import("@/components/chat/ChatStartScreen")>(
-    "@/components/chat/ChatStartScreen",
+vi.mock("@/components/widget/widget-chat-start", async () => {
+  const actual = await vi.importActual<typeof import("@/components/widget/widget-chat-start")>(
+    "@/components/widget/widget-chat-start",
   )
   return {
-    ChatStartScreen: (props: Record<string, any>) => {
+    ...actual,
+    WidgetChatStartScreen: (props: Record<string, any>) => {
       surfaces.start = props
-      if (surfaces.real) return <actual.ChatStartScreen {...(props as any)} />
-      return <div data-testid="session-start">{props.title}</div>
+      if (surfaces.real) return <actual.WidgetChatStartScreen {...(props as any)} />
+      return <div data-testid="session-start">{props.agentName}</div>
     },
   }
 })

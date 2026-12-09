@@ -1061,9 +1061,10 @@
   var SHORT_HEX_COLOR = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
   var launcherIconSrc = null;
   // Only an owner's explicit "pulse" turns the pulse on, so embeds without a
-  // saved choice (and the session and token channels) look as before.
+  // saved choice (and the legacy token channel) look as before.
   var launcherPulse = false;
   var launcherRevealed = false;
+  var launcherAppearanceTimer = null;
 
   function showClosedIcon() {
     if (!launcherIconSrc) {
@@ -1137,13 +1138,26 @@
     setLauncherPulse(launcherPulse);
   }
 
-  // Reveals the launcher once the appearance is applied, or after
-  // LAUNCHER_APPEARANCE_TIMEOUT_MS with what it has; an appearance that
-  // arrives later is still applied. A failed request keeps the attribute
-  // colors and the defaults.
-  function loadLauncherAppearance(widgetKey) {
+  // Holds the launcher until the appearance arrives (receiveLauncherAppearance)
+  // or LAUNCHER_APPEARANCE_TIMEOUT_MS pass, when it is shown with what it has;
+  // an appearance that arrives later is still applied.
+  function holdLauncherForAppearance() {
     fab.classList.add('xagent-widget-fab-pending');
-    var timer = setTimeout(revealLauncher, LAUNCHER_APPEARANCE_TIMEOUT_MS);
+    launcherAppearanceTimer = setTimeout(revealLauncher, LAUNCHER_APPEARANCE_TIMEOUT_MS);
+  }
+
+  // Applies an appearance (null: none, keep the attribute colors and the
+  // defaults) and shows the launcher.
+  function receiveLauncherAppearance(appearance) {
+    if (!torndown) applyLauncherAppearance(appearance);
+    clearTimeout(launcherAppearanceTimer);
+    revealLauncher();
+  }
+
+  // A widget-key embed reads its appearance from the public endpoint. A
+  // failed request keeps the attribute colors and the defaults.
+  function loadLauncherAppearance(widgetKey) {
+    holdLauncherForAppearance();
     var request;
     try {
       request = fetch(
@@ -1157,14 +1171,8 @@
       .then(function (response) {
         return response && response.ok ? response.json() : null;
       })
-      .then(function (appearance) {
-        if (!torndown) applyLauncherAppearance(appearance);
-      }, function () {
-        // Keep the attribute colors and the defaults.
-      })
-      .then(function () {
-        clearTimeout(timer);
-        revealLauncher();
+      .then(receiveLauncherAppearance, function () {
+        receiveLauncherAppearance(null);
       });
   }
 
@@ -1376,12 +1384,15 @@
   container.appendChild(fab);
   document.body.appendChild(container);
 
-  // Only a widget-key embed has an owner whose appearance can be read before
-  // the first open; the session and legacy token channels keep the attribute
-  // colors and the defaults.
+  // The owner-set launcher appearance: a widget-key embed reads it from the
+  // public endpoint, a session embed is given it with the session, whose
+  // exchange runs at load (createSessionController). The legacy token channel
+  // keeps the attribute colors and the defaults.
   var appearanceWidgetKey = mode.guest ? scriptTag.getAttribute('data-widget-key') : null;
   if (appearanceWidgetKey) {
     loadLauncherAppearance(appearanceWidgetKey);
+  } else if (!mode.guest) {
+    holdLauncherForAppearance();
   } else {
     revealLauncher();
   }
@@ -2207,12 +2218,16 @@
           return;
         }
         applySession(payload);
+        // The agent's appearance (validated again by applyLauncherAppearance)
+        // styles the launcher; a later session brings the owner's latest.
+        receiveLauncherAppearance(payload.session.agent.appearance || null);
         flush();
         return;
       }
 
       var failure = classifySessionFailure(result);
       recordFailure(failure.code, result.status, failure.reason);
+      receiveLauncherAppearance(null);
     }
 
     function postJson(url, body, timeoutMs, operationSignal) {

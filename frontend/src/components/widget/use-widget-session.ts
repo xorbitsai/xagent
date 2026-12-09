@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { RESEND_RECONNECT_DEADLINE_MS } from "@/contexts/chat-delivery-resend"
 import type { WebSocketConnectionFailure } from "@/hooks/use-websocket"
+import { parseWidgetChatAppearance, type WidgetChatAppearance } from "@/lib/widget-appearance"
 import { WidgetSessionUploadError } from "@/lib/widget-session-upload"
 
 const TOKEN_REFRESH_THRESHOLD_MS = 60_000
@@ -31,6 +32,10 @@ export interface WidgetSessionAgent {
   description?: string
   logoUrl?: string
   suggestedPrompts: string[]
+  // The owner-set widget appearance (`agent.appearance` in the session
+  // payload). A missing or malformed value is the default look, never a
+  // reason to refuse the session.
+  appearance: WidgetChatAppearance
 }
 
 export interface WidgetSessionFileUploads {
@@ -115,6 +120,7 @@ const parseAgent = (value: unknown): WidgetSessionAgent | null => {
     ...(typeof value.description === "string" ? { description: value.description } : {}),
     ...(typeof value.logo_url === "string" ? { logoUrl: value.logo_url } : {}),
     suggestedPrompts: value.suggested_prompts as string[],
+    appearance: parseWidgetChatAppearance(value.appearance),
   }
 }
 

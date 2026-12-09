@@ -54,13 +54,24 @@ type WidgetChatStartScreenProps = {
     config?: React.ComponentProps<typeof ChatInput>["taskConfig"],
   ) => void | Promise<void>
   isSending: boolean
-  inputValue: string
-  onInputChange: (value: string) => void
+  // Left out, the composer keeps its own draft.
+  inputValue?: string
+  onInputChange?: (value: string) => void
   files: File[]
   onFilesChange: (files: File[]) => void
   voiceInputEnabled: boolean
   onVoiceConversation?: () => void
+  // Passed to the composer as they are; see ChatInput. A session widget uses
+  // them for its upload-only attachments.
+  filesDisabled?: boolean
+  attachments?: ChatInputProps["attachments"]
+  attachmentStatuses?: ChatInputProps["attachmentStatuses"]
+  onRetryAttachment?: ChatInputProps["onRetryAttachment"]
+  attachmentsBusy?: boolean
+  autoFocus?: boolean
 }
+
+type ChatInputProps = React.ComponentProps<typeof ChatInput>
 
 // The embedded widget's empty conversation, laid out like the chat it turns
 // into: the welcome message at the top with the suggested prompts under it as
@@ -79,8 +90,18 @@ export function WidgetChatStartScreen({
   onFilesChange,
   voiceInputEnabled,
   onVoiceConversation,
+  filesDisabled = false,
+  attachments,
+  attachmentStatuses,
+  onRetryAttachment,
+  attachmentsBusy = false,
+  autoFocus = true,
 }: WidgetChatStartScreenProps) {
   const { t } = useI18n()
+  // As in ChatStartScreen: files closed with no upload-only attachments
+  // means no file control at all.
+  const filesBlocked = filesDisabled && !attachments
+  const enabledFiles = filesBlocked ? [] : files
   const [autoSendRequest, setAutoSendRequest] = useState<ComposerAutoSendRequest | null>(null)
   const nextAutoSendIdRef = useRef(0)
   const voiceCall = useVoiceCallView()
@@ -134,10 +155,10 @@ export function WidgetChatStartScreen({
       <div className="relative z-10 flex-shrink-0 pb-2 sm:pb-6 glass">
         <div className="container mx-auto max-w-4xl px-4">
           <ChatInput
-            onSend={(message, config) => onSend(message, files, config)}
+            onSend={(message, config) => onSend(message, enabledFiles, config)}
             isLoading={isSending}
-            files={files}
-            onFilesChange={onFilesChange}
+            files={enabledFiles}
+            onFilesChange={filesBlocked ? undefined : onFilesChange}
             showModeToggle={false}
             inputValue={inputValue}
             onInputChange={onInputChange}
@@ -145,10 +166,16 @@ export function WidgetChatStartScreen({
             hideConfig={true}
             compact={true}
             deferFileUpload={true}
+            filesDisabled={filesDisabled}
+            hideFileUpload={filesBlocked}
+            attachments={attachments}
+            attachmentStatuses={attachmentStatuses}
+            onRetryAttachment={onRetryAttachment}
+            attachmentsBusy={attachmentsBusy}
             voiceInputEnabled={voiceInputEnabled}
             onVoiceConversation={onVoiceConversation}
             voiceConversationSource={onVoiceConversation ? "provided" : "account"}
-            autoFocus={true}
+            autoFocus={autoFocus}
             minHeightClass="min-h-[44px]"
             autoSendRequest={autoSendRequest}
           />

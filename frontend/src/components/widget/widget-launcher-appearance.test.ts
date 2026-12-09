@@ -325,12 +325,101 @@ describe("widget launcher appearance", () => {
     expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
   })
 
-  it("does not ask for an appearance in session mode", async () => {
-    runWidget({ "data-encrypted-context": `grant-${Math.random()}` })
-    await settle()
+  describe("session mode", () => {
+    function sessionBody(appearance?: unknown) {
+      return {
+        session_token: "st_first",
+        session_token_expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+        reconnect_token: "rt_first",
+        session: {
+          absolute_expires_at: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+          agent: {
+            id: 7,
+            name: "Care Assistant",
+            suggested_prompts: [],
+            ...(appearance === undefined ? {} : { appearance }),
+          },
+        },
+      }
+    }
 
-    expect(appearanceFetch).not.toHaveBeenCalled()
-    expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
-    expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+    function runSessionWidget(attributes: Record<string, string> = {}) {
+      runWidget({ "data-encrypted-context": `grant-${Math.random()}`, ...attributes })
+    }
+
+    it("styles the launcher with the appearance the session brings", async () => {
+      let resolve!: (response: Response) => void
+      fetchMock.mockReset()
+      fetchMock.mockReturnValueOnce(new Promise<Response>((r) => { resolve = r }))
+      runSessionWidget({ "data-button-color": "#112233" })
+
+      expect(fab()).toHaveClass("xagent-widget-fab-pending")
+      expect(fetchMock).toHaveBeenCalledWith(
+        `${HOST}/v1/external/chat/sessions`,
+        expect.objectContaining({ method: "POST" }),
+      )
+
+      resolve(Response.json(sessionBody({
+        launcher_color: "#abcdef",
+        launcher_icon_color: "#123456",
+        launcher_icon_url: ICON_PATH,
+        launcher_animation: "pulse",
+      })))
+      await settle()
+
+      expect(appearanceFetch).not.toHaveBeenCalled()
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+      expect(fab()).toHaveClass("xagent-widget-fab-pulse")
+      expect(fab().style.backgroundColor).toBe("rgb(171, 205, 239)")
+      expect(fab().style.color).toBe("rgb(18, 52, 86)")
+      expect(fab().querySelector("img")?.getAttribute("src")).toBe(`${HOST}${ICON_PATH}`)
+    })
+
+    it("drops values that do not pass its own checks", async () => {
+      fetchMock.mockReset()
+      fetchMock.mockResolvedValueOnce(Response.json(sessionBody({
+        launcher_color: "red; background: url(x)",
+        launcher_icon_url: "https://evil.example/icon.png",
+        launcher_animation: "spin",
+      })))
+      runSessionWidget()
+      await settle()
+
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+      expect(fab().style.backgroundColor).toBe("")
+      expect(fab().querySelector("img")).toBeNull()
+    })
+
+    it.each([
+      ["a session without an appearance", () => Promise.resolve(Response.json(sessionBody()))],
+      ["a refused exchange", () => Promise.resolve(Response.json(
+        { error: { code: "grant_expired" } },
+        { status: 403 },
+      ))],
+    ])("shows the default launcher for %s", async (_label, respond) => {
+      fetchMock.mockReset()
+      fetchMock.mockImplementationOnce(respond)
+      runSessionWidget({ "data-button-color": "#112233" })
+      await settle()
+
+      expect(appearanceFetch).not.toHaveBeenCalled()
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pulse")
+      expect(fab().style.backgroundColor).toBe("")
+      expect(styleText()).toContain("background-color: #112233;")
+    })
+
+    it("reveals the launcher after the timeout while the exchange is still waiting", () => {
+      vi.useFakeTimers()
+      fetchMock.mockReset()
+      fetchMock.mockReturnValueOnce(new Promise<Response>(() => undefined))
+      runSessionWidget()
+
+      expect(fab()).toHaveClass("xagent-widget-fab-pending")
+      vi.advanceTimersByTime(1500)
+      expect(fab()).not.toHaveClass("xagent-widget-fab-pending")
+      expect(fab()).toHaveClass("xagent-widget-fab-enter")
+    })
   })
 })

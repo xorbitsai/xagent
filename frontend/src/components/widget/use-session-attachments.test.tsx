@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { DEFAULT_WIDGET_CHAT_APPEARANCE } from "@/lib/widget-appearance"
 import type { WidgetSession } from "./use-widget-session"
 
 vi.mock("@/contexts/i18n-context", () => ({
@@ -19,7 +20,7 @@ const session: WidgetSession = {
   tokenExpiresAt: "2099-01-01T00:00:00.000Z",
   absoluteExpiresAt: "2099-01-01T01:00:00.000Z",
   generation: 1,
-  agent: { id: 1, name: "Agent", suggestedPrompts: [] },
+  agent: { id: 1, name: "Agent", suggestedPrompts: [], appearance: DEFAULT_WIDGET_CHAT_APPEARANCE },
   capabilities: {
     fileUploads: { allowedExtensions: [".pdf"], maxFileBytes: 1000, maxFilesPerMessage: 3 },
   },

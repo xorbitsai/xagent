@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AppProviderTransportConfig } from "@/contexts/app-context-chat"
 import { MessageDeliveryError } from "@/hooks/use-websocket"
+import { getApiUrl } from "@/lib/utils"
+import { DEFAULT_WIDGET_CHAT_APPEARANCE } from "@/lib/widget-appearance"
 import type { WidgetSession } from "./use-widget-session"
 
 const bridge = vi.hoisted(() => ({
@@ -95,8 +97,11 @@ vi.mock("@/contexts/app-context-chat", () => ({
   }),
 }))
 
-vi.mock("@/components/chat/ChatStartScreen", () => ({
-  ChatStartScreen: (props: Record<string, unknown>) => {
+vi.mock("@/components/widget/widget-chat-start", async () => ({
+  ...await vi.importActual<typeof import("@/components/widget/widget-chat-start")>(
+    "@/components/widget/widget-chat-start",
+  ),
+  WidgetChatStartScreen: (props: Record<string, unknown>) => {
     app.startProps = props
     const onSend = props.onSend as (
       message: string,
@@ -109,7 +114,7 @@ vi.mock("@/components/chat/ChatStartScreen", () => ({
         data-files-disabled={String(props.filesDisabled)}
         onClick={() => { void onSend("hello", [], { mode: "balanced" }).catch(() => undefined) }}
       >
-        start:{String(props.title)}
+        start:{String(props.agentName)}
       </button>
     )
   },
@@ -184,6 +189,7 @@ function activeSession(overrides: Partial<WidgetSession> = {}): WidgetSession {
       description: "Answers schedules",
       logoUrl: "https://cdn.example/support.png",
       suggestedPrompts: ["Show my schedule"],
+      appearance: DEFAULT_WIDGET_CHAT_APPEARANCE,
     },
     ...overrides,
   }
@@ -371,10 +377,10 @@ describe("SessionAgentChatPage", () => {
       "true",
     )
     expect(app.startProps).toEqual(expect.objectContaining({
-      title: "Support Agent",
-      description: "Answers schedules",
+      agentName: "Support Agent",
+      welcomeMessage: "widgetChat.messages.welcome",
+      avatarUrl: "https://cdn.example/support.png",
       prompts: ["Show my schedule"],
-      sendPromptOnClick: true,
       filesDisabled: true,
       voiceInputEnabled: false,
     }))
@@ -389,6 +395,59 @@ describe("SessionAgentChatPage", () => {
     // renders since expand/collapse is always offered regardless.
     expect(screen.getByRole("button", { name: "widgetChat.moreOptions" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "widgetChat.minimize" })).toBeInTheDocument()
+  })
+
+  it("shows the owner appearance in the header, beside the welcome message and in the conversation", () => {
+    const logo = `/uploads/widget_appearance/agent_42_${"c".repeat(32)}.png`
+    setBridge("active", activeSession({
+      agent: {
+        ...activeSession().agent,
+        appearance: { welcomeMessage: "Hi, how can we help?", headerColor: "#112233", headerLogoPath: logo },
+      },
+    }))
+    app.isConnected = true
+
+    const { rerender } = render(<SessionAgentChatPage />)
+
+    const header = screen.getByTestId("widget-chat-header")
+    expect(header.style.backgroundColor).toBe("rgb(17, 34, 51)")
+    expect(header.style.color).toBe("rgb(255, 255, 255)")
+    expect(header).not.toHaveClass("bg-card")
+    expect(screen.getByText("widgetChat.status.online")).not.toHaveClass("text-muted-foreground")
+    expect(screen.getByRole("button", { name: "widgetChat.minimize" })).toHaveClass("text-current")
+    expect(screen.getByAltText("Support Agent")).toHaveAttribute("src", `${getApiUrl()}${logo}`)
+    expect(app.startProps).toEqual(expect.objectContaining({
+      welcomeMessage: "Hi, how can we help?",
+      avatarUrl: `${getApiUrl()}${logo}`,
+    }))
+
+    // A logo that fails to load gives way to the agent's own logo everywhere.
+    fireEvent.error(screen.getByAltText("Support Agent"))
+    expect(screen.getByAltText("Support Agent")).toHaveAttribute("src", "https://cdn.example/support.png")
+    expect(app.startProps?.avatarUrl).toBe("https://cdn.example/support.png")
+
+    // Once the conversation starts the welcome message stays above it.
+    app.state.taskId = 7
+    rerender(<SessionAgentChatPage />)
+    const leading = app.panelProps?.leadingContent as React.ReactElement<Record<string, unknown>>
+    expect(leading.props).toEqual(expect.objectContaining({
+      text: "Hi, how can we help?",
+      agentName: "Support Agent",
+      avatarUrl: "https://cdn.example/support.png",
+    }))
+  })
+
+  it("keeps the default header and greeting without an owner appearance", () => {
+    setBridge("active", activeSession())
+    app.isConnected = true
+
+    render(<SessionAgentChatPage />)
+
+    const header = screen.getByTestId("widget-chat-header")
+    expect(header).toHaveClass("bg-card")
+    expect(header.style.backgroundColor).toBe("")
+    expect(screen.getByRole("button", { name: "widgetChat.minimize" })).not.toHaveClass("text-current")
+    expect(app.startProps?.welcomeMessage).toBe("widgetChat.messages.welcome")
   })
 
   it("renders the conversation with files disabled and gates reset on pending work", () => {

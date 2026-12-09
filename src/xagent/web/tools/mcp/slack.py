@@ -882,9 +882,9 @@ class _ReadableReferences:
     stops all further lookups for this read. Each lookup has a short timeout,
     all lookups share a per-read time budget, and a 429 is never waited out,
     so a slow or throttled Slack cannot stretch a read that already has its
-    messages. The one
-    exception is the runtime channel policy, which _request re-checks on
-    every call: a policy that expired mid-read must still stop the read.
+    messages. The one exception is the runtime channel policy, which
+    _request re-checks on every call: a policy that expired mid-read must
+    still stop the read.
     """
 
     def __init__(self, channel_id: str) -> None:

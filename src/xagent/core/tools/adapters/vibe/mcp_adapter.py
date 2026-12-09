@@ -125,6 +125,18 @@ from .tool_naming_limits import MAX_AGENT_TOOL_NAME_LENGTH
 
 _DESCRIPTION_BOUND_ARGS_MAX_CHARS = 4096
 
+_HUBSPOT_NAMED_GROUP_GUIDANCE = (
+    " When the user names a group, segment, stage, or category value in plain "
+    "language, find where it is stored before filtering: call search_properties "
+    "once for each object type it could belong to (for example CONTACT and "
+    "LEAD) to find the property, preferring a current one over one labelled old or "
+    "deprecated, then call get_properties on that property and filter on "
+    "the exact option value it lists, which can differ from the label. If no "
+    "property matches, check whether it is a list with query_segments. If "
+    "neither finds it, tell the user what you checked and ask one plain "
+    "question, such as whether it is a list or a property value."
+)
+
 _HUBSPOT_TOOL_GUIDANCE = {
     "search_crm_objects": (
         " For a request to find a specific contact by name or email and read a "
@@ -137,19 +149,40 @@ _HUBSPOT_TOOL_GUIDANCE = {
         "get_user_details or discover_hubspot_schema before diagnosing one. If "
         "read access is confirmed but the exact search is empty, say that no "
         "matching contact is visible to the connected user; do not invent a "
-        "missing scope or claim that the contact does not exist."
+        "missing scope or claim that the contact does not exist. To count "
+        "records or break them down by day, region, or another property, use "
+        "query_crm_data with COUNT(*) and GROUP BY instead of counting search "
+        "results: each search call returns one page of results. If you must list "
+        "records, keep paging with the returned offset until you have read "
+        "every result."
+    )
+    + _HUBSPOT_NAMED_GROUP_GUIDANCE,
+    "query_crm_data": _HUBSPOT_NAMED_GROUP_GUIDANCE
+    + (
+        " Count records with COUNT(*); COUNT(hs_object_id) can return a sum of "
+        "record IDs instead of a count. Bound date ranges on both sides with "
+        "date-only literals, such as hs_createdate >= '2026-12-01' AND "
+        "hs_createdate < '2026-12-08' on LEAD; a time in the literal or a missing "
+        "lower bound can make HubSpot group the result by year. If the result "
+        "says the frequency was overwritten to yearly, rewrite the bounds as "
+        "date-only literals with both a lower and an upper bound and run the "
+        "query again; never report yearly totals for a daily or weekly request. "
+        "LEAD records have hs_createdate, not createdate."
     ),
     "search_properties": (
         " This tool returns property definitions, not CRM record values. Never "
         "use property names, metadata, or counts to answer a specific contact's "
         "property value or to conclude that contact records are inaccessible. "
-        "After resolving the internal property name, call search_crm_objects."
+        "After resolving the internal property name, call get_properties when "
+        "you need its exact option values; call search_crm_objects to read "
+        "record values, or query_crm_data to count or group records."
     ),
     "get_properties": (
         " This tool returns property definitions, not CRM record values. Never "
         "use property names, metadata, or counts to answer a specific contact's "
         "property value or to conclude that contact records are inaccessible. "
-        "After resolving the internal property name, call search_crm_objects."
+        "After resolving the internal property name, call search_crm_objects to "
+        "read record values, or query_crm_data to count or group records."
     ),
     "get_organization_details": (
         " Use this tool when the user asks which HubSpot account or portal "

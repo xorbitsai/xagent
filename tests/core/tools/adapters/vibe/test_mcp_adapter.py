@@ -392,6 +392,11 @@ def test_hubspot_property_tools_direct_named_contact_lookups_to_record_search(
 
     assert "property definitions, not CRM record values" in adapter.description
     assert "call search_crm_objects" in adapter.description
+    assert "query_crm_data to count or group records" in adapter.description
+    if tool_name == "search_properties":
+        assert "call get_properties when you need its exact option values" in (
+            adapter.description
+        )
     assert adapter.metadata.description == adapter.description
 
 
@@ -408,6 +413,30 @@ def test_hubspot_record_search_guides_exact_email_and_requested_property_lookup(
     assert "no matching contact is visible to the connected user" in (
         adapter.description
     )
+    assert "use query_crm_data with COUNT(*) and GROUP BY" in adapter.description
+    assert "keep paging with the returned offset" in adapter.description
+    assert "check whether it is a list with query_segments" in adapter.description
+
+
+def test_hubspot_query_crm_data_guides_group_resolution_and_date_bounds():
+    adapter = _build_mcp_tool_adapter(
+        "HubSpot",
+        {"transport": "streamable_http", "url": "https://mcp.hubspot.com"},
+        _mcp_tool("query_crm_data"),
+    )
+
+    description = adapter.description
+    assert "once for each object type it could belong to" in description
+    assert "preferring a current one over one labelled old or deprecated" in (
+        description
+    )
+    assert "then call get_properties on that property" in description
+    assert "the exact option value it lists" in description
+    assert "check whether it is a list with query_segments" in description
+    assert "Count records with COUNT(*)" in description
+    assert "rewrite the bounds as date-only literals" in description
+    assert "never report yearly totals" in description
+    assert "LEAD records have hs_createdate, not createdate" in description
 
 
 @pytest.mark.parametrize("tool_name", ["get_user_details", "discover_hubspot_schema"])
@@ -445,6 +474,7 @@ def test_hubspot_organization_details_answers_account_identity_questions():
     [
         ("Custom CRM", "search_crm_objects"),
         ("Custom CRM", "get_organization_details"),
+        ("Custom CRM", "query_crm_data"),
         ("HubSpot", "unrelated_tool"),
     ],
 )

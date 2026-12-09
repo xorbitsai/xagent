@@ -556,6 +556,8 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     it.each([
       ["another connector", teamConnector("conn-b", "ConnB", 10)],
       ["another connection of the same app", teamConnector("conn-a", "ConnB", 10)],
+      // Same server as A, different connector id: only the id tells them apart.
+      ["a connector that shares A's server", teamConnector("conn-x", "ConnX", 9)],
     ])(
       "drops it when the picker closed A and opened %s before the answer",
       async (_label, connectorB) => {
@@ -567,7 +569,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
         rerender(show(connectorB))
         await answerA()
 
-        expect(screen.getByRole("heading", { name: "ConnB" })).toBeInTheDocument()
+        expect(screen.getByRole("heading", { name: connectorB.name })).toBeInTheDocument()
         expect(screen.queryByRole("alertdialog")).toBeNull()
         expect(screen.queryByText("Agent of A")).toBeNull()
         expect(toast.error).not.toHaveBeenCalled()
@@ -602,7 +604,30 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       expect(screen.queryByText("Agent of A")).toBeNull()
     })
 
-    it("clears a list it showed once the picker closes A and opens B", async () => {
+    it.each([
+      [
+        "the picker closes A and opens B",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(null))
+          rerender(show(teamConnector("conn-b", "ConnB", 10)))
+        },
+        "ConnB",
+      ],
+      [
+        "the Tools page closes the dialog but keeps A",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(connectorA, false))
+        },
+        null,
+      ],
+      [
+        "the dialog switches straight to another connection of the same app",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(teamConnector("conn-a", "ConnA2", 10)))
+        },
+        "ConnA2",
+      ],
+    ])("clears a list it showed once %s", async (_label, moveOn, heading) => {
       const answerA = holdUnshare()
       const { rerender } = render(show(connectorA))
       await clickUnshare()
@@ -614,12 +639,18 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
         agents: ["Agent of A"],
       })
 
-      rerender(show(null))
-      rerender(show(teamConnector("conn-b", "ConnB", 10)))
+      moveOn(rerender)
 
-      expect(screen.getByRole("heading", { name: "ConnB" })).toBeInTheDocument()
+      if (heading) {
+        expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument()
+      } else {
+        expect(screen.queryByRole("dialog")).toBeNull()
+      }
       expect(screen.queryByRole("alertdialog")).toBeNull()
       expect(screen.queryByText("Agent of A")).toBeNull()
+      // No frame of the list was titled after anything but the connector
+      // that sent the request.
+      expect(referenceListRenders.every((render) => render.resourceName === "ConnA")).toBe(true)
     })
   })
 

@@ -163,16 +163,12 @@ def is_latest_kb_ingest_generation(
 def _hold_admission_fence(file_id: str) -> Iterator[bool]:
     """Hold this path's admission lock for the block, or answer that it is taken.
 
-    ``guard_ingest_admission`` holds that lock around a whole admission -- the
-    target read, the generation change and the commit -- so holding it here puts
-    this block between two admissions of the same file rather than between one
-    admission's read and its commit. It is a filesystem lock under the shared
-    LanceDB directory, so it also holds off other processes.
-
-    A lock another process keeps past its 15 s timeout answers False instead of
-    waiting for it. So does a lock directory or a lock file that cannot be
-    opened (``EACCES``, ``EMFILE``, a read-only mount): a caller that could not
-    take the fence must not act on an answer it would need the fence for.
+    It is the lock ``guard_ingest_admission`` holds around a whole admission,
+    so the block sits between two admissions rather than inside one; see
+    :func:`hold_kb_ingest_generation` for why that is what the block needs. A
+    lock another process keeps past its 15 s timeout answers False instead of
+    waiting for it, and so does a lock directory or a lock file that cannot be
+    opened (``EACCES``, ``EMFILE``, a read-only mount).
     """
     stack = ExitStack()
     try:
@@ -207,34 +203,37 @@ def hold_kb_ingest_generation(
 
     ``is_latest_kb_ingest_generation`` is enough for a caller that only reads
     the answer. A caller that *acts* on it -- removing what the generation
-    stored -- cannot use it: an admission takes the same barrier, so an answer
-    that stops being true before the caller's write lands removes what the
-    newer upload now holds. Keeping the barrier until the block exits makes the
-    check and that write one step with respect to admission.
+    stored -- cannot use it: an admission takes the same fence, so an answer
+    that stops being true before the caller's write lands removes what the newer
+    upload now holds. Holding the fence until the block exits makes the check
+    and that write one step with respect to admission.
 
-    The barrier is the target's row lock where the database has one. SQLite
-    ignores ``SELECT ... FOR UPDATE``, so there the barrier is the admission
-    lock of this path's file (``_hold_admission_fence``): the document id is
-    derived from ``file_id``, so an upload that shares the row this block acts
-    on shares this ``file_id`` and admits under the same lock -- one that was
-    given a new ``file_id``, as a cleanup claim gives it, also lands on a
-    different row. That is why the block only needs to read the target: no
-    admission under this lock can be half-committed while it holds it. That
-    read's transaction is ended before the block starts, so the deletes the
-    caller runs inside it hold no SQLite write lock: one slow vector-store
-    delete no longer stops every other writer in the application. A newer
-    upload that reuses this ``file_id`` waits for the block instead, and is
-    refused as busy past the lock's 15 s timeout; on SQLite the lock is the
-    file's, so an upload given a new ``file_id`` does not queue behind it.
+    Where the database has row locks, the fence is the target row's lock and the
+    whole block runs in the transaction that took it. SQLite has none, so there
+    the fence is an admission lock file keyed by ``file_id`` -- a filesystem
+    lock, so it holds off other processes too. That key is enough because the
+    document id is derived from ``file_id``: an upload that shares this row
+    shares this ``file_id`` and admits under the same lock, while one given a
+    new ``file_id`` stores its document under a different id and never reaches
+    this row. The ownership read's transaction ends before the block starts, so
+    the deletes the caller runs inside it hold no SQLite write lock: one slow
+    vector-store delete no longer stops every other writer in the application.
+    An admission of this ``file_id`` waits for the block instead, and is refused
+    as busy past the lock's 15 s timeout.
 
-    ``file_id`` is only the file lock's key: the row lock names the target by
-    who owns it and where it is, so a payload that names no file id keeps its
-    fence where the database has row locks, and answers False only on SQLite,
+    ``file_id`` is only that lock's key: the row lock names the target by who
+    owns it and where it is, so a payload that names no file id keeps its fence
+    where the database has row locks, and is answered False only on SQLite,
     where there is no lock to take.
 
-    Without a barrier the block yields False rather than the unread answer: a
+    Without a fence the block yields False rather than the unread answer: a
     caller that could not fence admissions off must not act on an answer it
     would need the fence for.
+
+    The caller must leave no pending ORM changes in the block: on PostgreSQL the
+    transaction is the fence, and the rollback that ends it drops them; on
+    SQLite the block holds no database transaction of its own, so they are
+    neither dropped nor committed here.
     """
     if db.get_bind().dialect.name != "sqlite":
         try:

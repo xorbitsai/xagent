@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -35,6 +36,7 @@ temp_uploads = kb_dir.temp_uploads
 
 _list_refs = kb_module._list_document_refs_for_uploaded_file
 _INGEST = "xagent.web.jobs.kb_tasks.run_document_ingestion"
+_KB_TASKS_LOGGER = "xagent.web.jobs.kb_tasks"
 
 
 def _register(seen: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -524,6 +526,50 @@ def test_a_raised_rollback_that_cannot_take_the_fence_still_rolls_back(
     assert _file_ids(test_env) == []
     assert not _collection_exists("coll")
     assert not Path(payload["source_path"]).exists()
+
+
+def test_a_raised_rollback_that_cannot_finish_keeps_the_original_cause(
+    test_env, temp_uploads, caplog
+) -> None:
+    """A cleanup that cannot finish reports the ingest error, not itself.
+
+    The ingest error carries a cause of its own, and that is part of what the
+    handler reports: raising the cleanup error instead would replace it. It
+    stays on the chain as the reported error's context, and the failed rollback
+    is reported once.
+    """
+    seen: dict[str, Any] = {}
+    cause = OSError("the parse output could not be read")
+
+    def _raise_from_a_cause(**kwargs: Any) -> IngestionResult:
+        _register(seen, kwargs)
+        seen["error"] = RuntimeError("binding write failed")
+        raise seen["error"] from cause
+
+    job_id = _submit(test_env, b"new")
+
+    with patch(
+        "xagent.web.jobs.kb_tasks._cleanup_failed_job_collection_metadata_after_api_ingest",
+        side_effect=RuntimeError("collection metadata store is unreachable"),
+    ):
+        with caplog.at_level(logging.WARNING, logger=_KB_TASKS_LOGGER):
+            outcome = _run(test_env, job_id, _raise_from_a_cause)
+
+    _assert_original_error(outcome)
+    assert outcome is seen["error"]
+    assert outcome.__cause__ is cause
+    # One warning, from the helper: the handler does not report the ingest error
+    # it was already handed a second time.
+    assert (
+        len(
+            [
+                record
+                for record in caplog.records
+                if record.name == _KB_TASKS_LOGGER and record.levelno == logging.WARNING
+            ]
+        )
+        == 1
+    )
 
 
 def test_superseded_job_leaves_the_document_to_the_newer_upload(

@@ -3209,6 +3209,74 @@ def jira_update_issue(
         return _error(safe_message)
 
 
+class _ChangelogPage(NamedTuple):
+    """One page of an issue's changelog plus the cursors a caller needs to
+    move from it: backward to older history, or forward while the tail is
+    still moving."""
+
+    histories: list[Any]
+    cursors: dict[str, Any]
+
+
+def _read_changelog_page(
+    issue_key: str, cloud_id: str, limit: int, start_at: int | None
+) -> _ChangelogPage | str:
+    """Fetch one changelog page, the latest one when start_at is None.
+
+    Jira returns the changelog oldest first, so the latest page is found from
+    `total`; the read is retried up to twice when new history lands between
+    the count and the read. Returns an _error(...) string on a bad cursor or
+    an unexpected response.
+    """
+    page_size = clamp_limit(limit, max_limit=MAX_LIMIT)
+    if start_at is not None and (not isinstance(start_at, int) or start_at < 0):
+        return _error("start_at must be a non-negative integer")
+    path = _issue_path(issue_key, "/changelog")
+    latest_requested = start_at is None
+    if latest_requested:
+        first = _request("GET", cloud_id, path, params={"startAt": 0, "maxResults": 1})
+        if not isinstance(first, dict) or not isinstance(first.get("total"), int):
+            return _error("Unexpected response format from Jira changelog API")
+        offset = max(0, first["total"] - page_size)
+    else:
+        offset = start_at
+
+    for relocation in range(3 if latest_requested else 1):
+        result = _request(
+            "GET",
+            cloud_id,
+            path,
+            params={"startAt": offset, "maxResults": page_size},
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("values"), list)
+            or not isinstance(result.get("total"), int)
+        ):
+            return _error("Unexpected response format from Jira changelog API")
+        desired_offset = max(0, result["total"] - page_size)
+        if not latest_requested or desired_offset == offset or relocation == 2:
+            break
+        offset = desired_offset
+
+    latest_page_complete = offset + len(result["values"]) >= result["total"]
+    if not latest_page_complete and not result["values"]:
+        return _error("Jira returned an empty changelog page before the end")
+    return _ChangelogPage(
+        histories=result["values"],
+        cursors={
+            "start_at": offset,
+            "returned_history_count": len(result["values"]),
+            "total_history_count": result.get("total"),
+            "previous_start_at": max(0, offset - page_size) if offset else None,
+            "latest_page_complete": latest_page_complete,
+            "next_start_at": (offset + len(result["values"]))
+            if not latest_page_complete
+            else None,
+        },
+    )
+
+
 @mcp.tool()
 def jira_list_status_changes(
     issue_key: str,
@@ -3227,65 +3295,21 @@ def jira_list_status_changes(
     to perform.
     """
     try:
-        page_size = clamp_limit(limit, max_limit=MAX_LIMIT)
-        if start_at is not None and (not isinstance(start_at, int) or start_at < 0):
-            return _error("start_at must be a non-negative integer")
-        path = _issue_path(issue_key, "/changelog")
-        latest_requested = start_at is None
-        if latest_requested:
-            first = _request(
-                "GET", cloud_id, path, params={"startAt": 0, "maxResults": 1}
-            )
-            if not isinstance(first, dict) or not isinstance(first.get("total"), int):
-                return _error("Unexpected response format from Jira changelog API")
-            offset = max(0, first["total"] - page_size)
-        else:
-            offset = start_at
-
-        for relocation in range(3 if latest_requested else 1):
-            result = _request(
-                "GET",
-                cloud_id,
-                path,
-                params={"startAt": offset, "maxResults": page_size},
-            )
-            if (
-                not isinstance(result, dict)
-                or not isinstance(result.get("values"), list)
-                or not isinstance(result.get("total"), int)
-            ):
-                return _error("Unexpected response format from Jira changelog API")
-            desired_offset = max(0, result["total"] - page_size)
-            if not latest_requested or desired_offset == offset or relocation == 2:
-                break
-            offset = desired_offset
-
-        latest_page_complete = offset + len(result["values"]) >= result["total"]
-        if not latest_page_complete and not result["values"]:
-            return _error("Jira returned an empty changelog page before the end")
+        page = _read_changelog_page(issue_key, cloud_id, limit, start_at)
+        if isinstance(page, str):
+            return page
         changes = [
             {
                 "at": history.get("created"),
                 "from": item.get("fromString"),
                 "to": item.get("toString"),
             }
-            for history in result["values"]
+            for history in page.histories
             if isinstance(history, dict)
             for item in history.get("items", [])
             if isinstance(item, dict) and item.get("field") == "status"
         ]
-        response = _success(
-            issue_key=issue_key,
-            status_changes=changes,
-            start_at=offset,
-            returned_history_count=len(result["values"]),
-            total_history_count=result.get("total"),
-            previous_start_at=max(0, offset - page_size) if offset else None,
-            latest_page_complete=latest_page_complete,
-            next_start_at=(offset + len(result["values"]))
-            if not latest_page_complete
-            else None,
-        )
+        response = _success(issue_key=issue_key, status_changes=changes, **page.cursors)
         if len(response) > get_tool_max_output_length():
             return _bounded_search_error(
                 "Status history page exceeds output limit; retry with a smaller limit",

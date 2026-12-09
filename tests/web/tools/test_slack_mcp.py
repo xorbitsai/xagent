@@ -1,4 +1,7 @@
 import json
+import socket
+import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +11,10 @@ from xagent.web.tools.mcp import slack
 
 
 class MockResponse:
+    # A deadline-bound request streams and reads the body before returning;
+    # these responses carry their data in json() instead.
+    content = b""
+
     def __init__(self, json_data=None, status_code=200, headers=None):
         self._json_data = json_data if json_data is not None else {}
         self.status_code = status_code
@@ -23,6 +30,9 @@ class MockResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"{self.status_code} Client Error", response=self)
+
+    def close(self):
+        pass
 
 
 @pytest.fixture(autouse=True)
@@ -2919,7 +2929,7 @@ def _readable_slack(*, read_payloads, channel=None, users=None, auth=None):
     channel = {"id": "C0123456789", "name": "deploys"} if channel is None else channel
     auth = {"ok": True, "url": _WORKSPACE_URL} if auth is None else auth
 
-    def respond(*, method, url, headers, params, json, timeout):
+    def respond(*, method, url, headers, params, json, timeout, stream=False):
         path = url.rsplit("/", 1)[-1]
         if path == "auth.test":
             return MockResponse(auth)
@@ -4008,3 +4018,247 @@ def test_a_timeout_the_budget_did_not_cause_stays_a_timeout(monkeypatch):
     assert result["status"] == "error"
     assert "timed out" in result["message"]
     assert "time limit" not in result["message"]
+
+
+# ---------------------------------------------------------------------------
+# The search deadline is a wall-clock limit, not an inactivity timeout
+# ---------------------------------------------------------------------------
+#
+# requests turns a timeout into connect and read inactivity limits: a body
+# that keeps arriving never raises requests.Timeout. These tests use the real
+# clock with a budget of a fraction of a second, so a request that keeps
+# making progress past it shows up as elapsed time.
+
+_SHORT_BUDGET = 0.3
+
+
+class _SlowBodyResponse(MockResponse):
+    """Headers arrive at once; the body keeps arriving for `body_seconds`
+    (real time). As with urllib3, close() waits for a read in progress to
+    finish, while raw.shutdown() ends it at once."""
+
+    def __init__(self, body_seconds):
+        super().__init__({"ok": True, "messages": []})
+        self.body_seconds = body_seconds
+        self._reading = threading.Lock()
+        self.interrupted = threading.Event()
+        self.closed = threading.Event()
+        self.finished_reading = threading.Event()
+        self.raw = Mock(shutdown=Mock(side_effect=self.interrupted.set))
+
+    @property
+    def content(self):
+        with self._reading:
+            self.interrupted.wait(self.body_seconds)
+            self.finished_reading.set()
+        return b'{"ok": true, "messages": []}'
+
+    def close(self):
+        with self._reading:
+            self.closed.set()
+
+
+def _call_with_short_budget(monkeypatch):
+    monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
+    started = time.monotonic()
+    with pytest.raises(slack._SlackTimeBudgetError):
+        slack._request(
+            "GET",
+            "conversations.history",
+            params={"channel": "C0123456789"},
+            deadline=started + _SHORT_BUDGET,
+        )
+    return time.monotonic() - started
+
+
+def test_a_slow_body_cannot_hold_a_request_past_the_deadline(monkeypatch):
+    response = _SlowBodyResponse(body_seconds=5)
+    mock_request = Mock(return_value=response)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    elapsed = _call_with_short_budget(monkeypatch)
+
+    assert elapsed < _SHORT_BUDGET + 0.5
+    # The body is read as it streams, so the deadline can stop it, and the
+    # abandoned read is cut off (then closed by its thread) rather than
+    # left running.
+    assert mock_request.call_args.kwargs["stream"] is True
+    response.raw.shutdown.assert_called_once_with()
+    assert response.finished_reading.wait(1)
+    assert response.closed.wait(1)
+
+
+def test_a_request_that_keeps_going_past_the_deadline_is_abandoned(monkeypatch):
+    """A request that makes progress but has not returned by the deadline
+    (connection setup, or a body requests buffers itself) stops the call."""
+    release = threading.Event()
+    late_response = _SlowBodyResponse(body_seconds=0)
+
+    def slow_request(**_kwargs):
+        release.wait(5)
+        return late_response
+
+    monkeypatch.setattr(slack.requests, "request", Mock(side_effect=slow_request))
+
+    try:
+        elapsed = _call_with_short_budget(monkeypatch)
+    finally:
+        release.set()
+
+    assert elapsed < _SHORT_BUDGET + 0.5
+    # The response that arrives after the call gave up is closed unread.
+    assert late_response.closed.wait(1)
+    assert not late_response.finished_reading.is_set()
+
+
+def test_a_slow_body_ends_a_search_with_its_partial_results(monkeypatch):
+    monkeypatch.setattr(slack, "SEARCH_BUDGET_SECONDS", _SHORT_BUDGET)
+    monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
+    first_page = MockResponse(
+        {
+            "ok": True,
+            "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+            "response_metadata": {"next_cursor": "more"},
+        }
+    )
+    slow_page = _SlowBodyResponse(body_seconds=5)
+    monkeypatch.setattr(
+        slack.requests, "request", Mock(side_effect=[first_page, slow_page])
+    )
+
+    started = time.monotonic()
+    result = json.loads(
+        slack.slack_search_messages(
+            "C0123456789", "deploy", include_thread_replies=False
+        )
+    )
+
+    assert time.monotonic() - started < _SHORT_BUDGET + 0.5
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert "time limit" in result["error"]
+
+
+def test_a_slow_reference_lookup_cannot_hold_a_search_past_its_deadline(
+    monkeypatch,
+):
+    """The name and permalink lookups after a match run under the search's
+    deadline as well."""
+    monkeypatch.setattr(slack, "SEARCH_BUDGET_SECONDS", _SHORT_BUDGET)
+    monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
+    slow_lookup = _SlowBodyResponse(body_seconds=5)
+
+    def respond(*, url, **_kwargs):
+        if url.endswith("/conversations.history"):
+            return MockResponse(
+                {
+                    "ok": True,
+                    "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+                }
+            )
+        return slow_lookup
+
+    monkeypatch.setattr(slack.requests, "request", Mock(side_effect=respond))
+
+    started = time.monotonic()
+    result = json.loads(
+        slack.slack_search_messages(
+            "C0123456789", "deploy", include_thread_replies=False
+        )
+    )
+
+    assert time.monotonic() - started < _SHORT_BUDGET + 0.5
+    assert result["status"] == "success"
+    assert [m["text"] for m in result["matches"]] == ["deploy"]
+    assert slow_lookup.finished_reading.wait(1)
+
+
+# The same deadline against a real HTTP server on this machine, through
+# requests and urllib3 (the public-destination policy, which refuses
+# 127.0.0.1, is bypassed): the fakes above cannot show how a real read
+# behaves when the caller gives up on it.
+
+
+def _local_server(send_body):
+    """Serve one request; send_body(conn) writes the body after headers
+    announcing a 1000-byte JSON body."""
+    server = socket.create_server(("127.0.0.1", 0))
+    finished = threading.Event()
+
+    def serve():
+        conn, _ = server.accept()
+        try:
+            conn.recv(65536)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 1000\r\n\r\n"
+            )
+            send_body(conn)
+        except OSError:
+            pass  # the client hung up
+        finally:
+            conn.close()
+            server.close()
+            finished.set()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{server.getsockname()[1]}/", finished
+
+
+def _real_request(url, budget):
+    kwargs = {
+        "method": "GET",
+        "url": url,
+        "headers": {},
+        "params": None,
+        "json": None,
+        "timeout": 8,
+    }
+    return slack._request_by_deadline(
+        "conversations.history", kwargs, time.monotonic() + budget
+    )
+
+
+@pytest.fixture
+def _real_transport(monkeypatch):
+    monkeypatch.setattr(slack.requests, "request", requests.request)
+    # Plain requests honors proxy variables; the local server is direct.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
+def _trickle(conn):
+    for _ in range(100):
+        time.sleep(0.05)
+        conn.sendall(b" ")
+
+
+def _stall(conn):
+    conn.sendall(b" ")
+    # Send nothing more; return as soon as the client hangs up.
+    conn.settimeout(5)
+    conn.recv(1)
+
+
+@pytest.mark.parametrize("send_body", [_trickle, _stall], ids=["trickle", "stall"])
+def test_a_real_slow_body_stops_at_the_deadline(_real_transport, send_body):
+    url, finished = _local_server(send_body)
+    started = time.monotonic()
+
+    with pytest.raises(slack._SlackTimeBudgetError):
+        _real_request(url, _SHORT_BUDGET)
+
+    assert time.monotonic() - started < _SHORT_BUDGET + 0.5
+    # The connection was cut, so the server stops long before its body ends.
+    assert finished.wait(2)
+
+
+def test_a_real_prompt_body_is_returned_whole(_real_transport):
+    body = json.dumps({"ok": True, "messages": []}).encode().ljust(1000)
+    url, _ = _local_server(lambda conn: conn.sendall(body))
+
+    response = _real_request(url, 2)
+
+    assert response.json() == {"ok": True, "messages": []}

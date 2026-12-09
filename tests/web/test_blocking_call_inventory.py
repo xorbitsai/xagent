@@ -111,6 +111,9 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "web/tools/mcp/composio_proxy.py": (1, NETWORK),
     "web/tools/mcp/google_api_proxy.py": (1, NETWORK),
     "web/tools/mcp/google_slides.py": (3, NETWORK),
+    # A Slack read (search history, replies and its name/permalink lookups)
+    # on a worker so the caller can stop waiting at the search deadline.
+    "web/tools/mcp/slack.py": (1, NETWORK),
     "web/tracking/standalone_usage.py": (
         1,
         "The host's usage gate hook, called before work starts; the usage "

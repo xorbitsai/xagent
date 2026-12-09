@@ -24,7 +24,6 @@ from ...core.document_pages import (
     max_page_overhead,
     page_end,
 )
-from ...core.pdf_text_layer import TEXT_LAYER_NOTE_PREFIX
 from ...core.workspace_file_tool import (
     FileInfo,
     WorkspaceFileOperations,
@@ -52,31 +51,20 @@ _RESERVED_OUTPUT_NOTE = (
 # and footer would be most of the reply, and an output limit that small
 # already truncates every tool result in the deployment.
 _MIN_PAGE_BODY_CHARS = 1_000
-# Hashing a document reads at most this much of it at a time.
-_HASH_CHUNK_BYTES = 1024 * 1024
+
+_READ_FILE_DESCRIPTION = "Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. "
+_READ_FILE_PAGING = "Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<the page's next_offset>), which reuses the extracted text; after reading a document from the start again, continue from that read's pages. offset is for those documents only and cannot be combined with start_line/end_line. "
+_READ_FILE_TEXT_FILES = "For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values."
 
 
 def _source_sha256(path: Path) -> str:
-    """Return the hex sha256 of a file's bytes, read in bounded chunks.
+    """Return the hex sha256 of a file's bytes.
 
     Taken before the text is extracted, so that text taken from one version of
     a file is never continued past a change to it.
     """
-    digest = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _is_text_layer(path: Path, text: str) -> bool:
-    """Whether ``text`` is a PDF's embedded text layer, read without recognition.
-
-    That text starts with the note naming what it could not read, and only a
-    PDF's extraction does; a text file that happens to start the same way is
-    not one.
-    """
-    return path.suffix.lower() == ".pdf" and text.startswith(TEXT_LAYER_NOTE_PREFIX)
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 class FileTool(FunctionTool):
@@ -106,7 +94,12 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 taken per call, because read_tool_result's signature is the
                 model's argument list. The inner operations object pages at
                 this size, and get_tools() states the same number, read from
-                that object, in the tool description.
+                that object, in the tool description. read_file's pages of a
+                long document stay within the same limit: a page carries at
+                most this many characters minus what its header and footer can
+                take (max_page_overhead()), and a limit that leaves fewer than
+                1,000 characters of text turns paging off, so documents come
+                back whole.
         """
         self.inner = WorkspaceFileOperations(workspace, page_chars=page_chars)
         self.workspace = workspace
@@ -170,6 +163,8 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 )
             return self.inner.read_file(file_path, encoding, start_line, end_line)
 
+        # Whether a selector names a document is up to the file it resolves to:
+        # a file_id or a name that matches by search has no suffix of its own.
         resolved_path = self.inner.resolve_read_path(file_path)
         if not is_document_file(str(resolved_path)):
             if offset is not None:
@@ -179,7 +174,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                     f"{file_path} is not one. Use start_line/end_line to read part "
                     "of a text file."
                 )
-            return self.inner.read_file(file_path, encoding, start_line, end_line)
+            return self.inner.read_resolved_file(resolved_path, encoding)
         return self._read_document_page(resolved_path, offset)
 
     def _read_document_page(self, resolved_path: Path, offset: int | None) -> str:
@@ -221,8 +216,10 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         A first read extracts the text once and holds it for as long as this
         tool instance lives; a continuing read takes its page from what is
         held, so it never extracts anything and never touches the disk cache.
-        A first read made again reuses the held text too, unless that is only a
-        PDF's text layer: then it goes back through the disk cache, which tries
+        ``offset=0`` reads the first page of the held text too, which is where
+        a text layer's note on what it could not read sits. A read without an
+        offset reuses the held text as well, unless that is only a PDF's text
+        layer: then it goes back through the disk cache, which tries
         recognition again once its short lifetime for incomplete text is up.
         """
         path = str(resolved_path)
@@ -230,13 +227,17 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         if offset and held is None:
             raise ValueError(self._continue_refused(resolved_path, None))
         sha256 = _source_sha256(resolved_path)
-        if held is not None and held.sha256 == sha256 and (offset or held.complete):
+        if (
+            held is not None
+            and held.sha256 == sha256
+            and (offset is not None or held.complete)
+        ):
             return held
         if offset:
             raise ValueError(self._continue_refused(resolved_path, held))
-        text = self.inner.document_text(resolved_path)
+        extracted = self.inner.document_extraction(resolved_path)
         return self._held_documents.put(
-            path, sha256, text, complete=not _is_text_layer(resolved_path, text)
+            path, sha256, extracted.text, complete=extracted.complete
         )
 
     @staticmethod
@@ -252,9 +253,9 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 "parsing the file again."
             )
         return (
-            f"read_file: {resolved_path.name} changed after this run read it, so "
-            "the held text no longer matches. Call read_file without offset to "
-            "read the new file from the start."
+            f"read_file: {resolved_path.name} changed after its text was "
+            "extracted, so the held text no longer matches. Call read_file "
+            "without offset to read the new file from the start."
         )
 
     def write_file(
@@ -424,11 +425,13 @@ class WorkspaceFileTools(WorkspaceFileOperations):
 
     def get_tools(self) -> List[FunctionTool]:
         """Get all tool instances"""
+        # A deployment whose page limit turns paging off does not promise pages.
+        paging = _READ_FILE_PAGING if self._page_budget >= _MIN_PAGE_BODY_CHARS else ""
         return [
             FileTool(
                 self.read_file,
                 name="read_file",
-                description="Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<the page's next_offset>), which reuses the extracted text. offset is for those documents only and cannot be combined with start_line/end_line. For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values.",
+                description=_READ_FILE_DESCRIPTION + paging + _READ_FILE_TEXT_FILES,
             ),
             FileTool(
                 self.write_file,
@@ -558,7 +561,8 @@ def create_workspace_file_tools(
     Args:
         workspace: Workspace to bind to
         page_chars: Characters per read_tool_result reply, from
-            spill_read_page_chars
+            spill_read_page_chars; read_file pages long documents within the
+            same limit (see WorkspaceFileTools)
 
     Returns:
         List of tool instances
@@ -579,9 +583,9 @@ if TYPE_CHECKING:
 async def create_file_tools(config: "BaseToolConfig") -> List[Any]:
     """Create workspace-bound file tools.
 
-    read_tool_result pages at the same limit the factory's output filter
-    applies to every tool (config.get_max_output_length()), read from this
-    same config object, so a page is never cut by that filter.
+    read_tool_result and read_file page at the same limit the factory's
+    output filter applies to every tool (config.get_max_output_length()), read
+    from this same config object, so a page is never cut by that filter.
     """
     if not config.get_file_tools_enabled():
         return []

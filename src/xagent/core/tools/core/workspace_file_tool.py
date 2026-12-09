@@ -48,7 +48,7 @@ from ..tool_result_spill import (
     spill_dir_for_workspace,
     spill_read_unavailable,
 )
-from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction
+from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction_result
 from .document_parser import DocumentCapabilities, DocumentParseArgs, parse_document
 from .file_tool import (
     EditOperation,
@@ -391,7 +391,9 @@ class WorkspaceFileOperations:
                 adapters/vibe) computes it from the tool output limit with
                 spill_read_page_chars and exposes only path, start, end and
                 offset. read_spilled_result rejects a value outside 1 to
-                SPILL_READ_MAX_CHARS with ValueError on every read.
+                SPILL_READ_MAX_CHARS with ValueError on every read. The
+                model-facing read_file pages long documents within the same
+                limit; read_file here always returns a file whole.
         """
         self.workspace = workspace
         self.read_page_chars = page_chars
@@ -459,13 +461,18 @@ class WorkspaceFileOperations:
         raise FileNotFoundError(error_msg)
 
     def document_text(self, resolved_path: Path) -> str:
-        """Return a document's extracted text, cached per workspace.
+        """Return a document's extracted text, cached per workspace."""
+        return self.document_extraction(resolved_path).text
 
-        The cache hides a recognition pass from the next read of the same
-        bytes, so this is what every caller uses instead of extracting the
-        document itself.
+    def document_extraction(self, resolved_path: Path) -> ExtractedDocument:
+        """Return a document's extracted text and whether it is complete.
+
+        The text is cached per workspace: the cache hides a recognition pass
+        from the next read of the same bytes, so this is what every caller uses
+        instead of extracting the document itself. ``complete`` is the one the
+        extraction reported, kept with a cached entry too.
         """
-        content = cached_extraction(
+        text, complete = cached_extraction_result(
             self.workspace,
             resolved_path,
             READ_FILE_CACHE_VARIANT,
@@ -473,10 +480,10 @@ class WorkspaceFileOperations:
         )
         logger.debug(
             "Successfully extracted %d characters from document %s",
-            len(content),
+            len(text),
             resolved_path,
         )
-        return content
+        return ExtractedDocument(text=text, complete=complete)
 
     def read_file(
         self,
@@ -493,6 +500,17 @@ class WorkspaceFileOperations:
         )
 
         resolved_path = self.resolve_read_path(file_path)
+        return self.read_resolved_file(resolved_path, encoding, start_line, end_line)
+
+    def read_resolved_file(
+        self,
+        resolved_path: Path,
+        encoding: str = "utf-8",
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a path that :meth:`resolve_read_path` returned, without resolving
+        it again."""
         logger.debug("Reading file: %s", resolved_path)
 
         # Check if this is a document file that requires special parsing

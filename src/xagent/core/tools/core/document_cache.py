@@ -412,6 +412,20 @@ def cached_extraction(
 ) -> str:
     """Return the text of ``path``, reusing a cached extraction if it is fresh.
 
+    :func:`cached_extraction_result` without whether the text is complete.
+    """
+    return cached_extraction_result(workspace, path, variant, extract)[0]
+
+
+def cached_extraction_result(
+    workspace: TaskWorkspace,
+    path: str | Path,
+    variant: str,
+    extract: Extract,
+) -> tuple[str, bool]:
+    """Return the text of ``path`` and whether it is complete, reusing a fresh
+    cached extraction.
+
     The file is copied to a temporary snapshot that keeps its name, and the
     snapshot is what gets hashed and parsed: a file replaced while the parser
     runs cannot get its text stored under the hash of the bytes that were
@@ -452,7 +466,8 @@ def cached_extraction(
             ``path`` when no snapshot could be prepared.
 
     Returns:
-        The extracted text (complete or, for a fresh partial entry, partial).
+        The extracted text (complete or, for a fresh partial entry, partial),
+        and whether it is complete, as ``extract`` or the stored entry says.
 
     Raises:
         ValueError: from ``extract``, re-raised from the cache while a stored
@@ -460,13 +475,13 @@ def cached_extraction(
     """
     complete_ttl = get_read_file_document_cache_ttl_seconds()
     if complete_ttl <= 0:
-        return _normalize(extract(str(path)))[0]
+        return _normalize(extract(str(path)))
 
     partial_ttl = get_read_file_document_cache_partial_ttl_seconds()
     source = Path(path)
     prepared = _prepared_snapshot(source)
     if prepared is None:
-        return _normalize(extract(str(path)))[0]
+        return _normalize(extract(str(path)))
 
     temp_dir, snapshot, sha256 = prepared
     try:
@@ -540,7 +555,7 @@ def cached_extraction(
                 complete_ttl=complete_ttl,
                 partial_ttl=partial_ttl,
             )
-            return text
+            return text, complete
     finally:
         _discard_snapshot(temp_dir)
 
@@ -656,7 +671,7 @@ def _fresh_entry(
     now: float,
     complete_ttl: int,
     partial_ttl: int,
-) -> str | _StoredFailure | None:
+) -> tuple[str, bool] | _StoredFailure | None:
     """Return what a valid entry answers, leaving an unusable one alone.
 
     The check runs before the key's lock is taken, so nothing here changes the
@@ -687,7 +702,7 @@ def _fresh_entry_locked(
     now: float,
     complete_ttl: int,
     partial_ttl: int,
-) -> str | _StoredFailure | None:
+) -> tuple[str, bool] | _StoredFailure | None:
     """Return what a valid entry answers, deleting it when it is not one.
 
     The caller holds the key's lock, so no other reader can be writing the
@@ -778,8 +793,9 @@ def _redact_paths(message: str, source: Path) -> str:
 
 def _hit(
     source: Path, sha256: str, entry: _Entry, *, now: float
-) -> str | _StoredFailure:
-    """Return what a fresh entry answers: its text, or its stored failure.
+) -> tuple[str, bool] | _StoredFailure:
+    """Return what a fresh entry answers: its text and completeness, or its
+    stored failure.
 
     The failure is named for this read here rather than in the caller, so that
     every step that turns an entry into an answer -- including rewriting the
@@ -795,11 +811,12 @@ def _hit(
     )
     if isinstance(entry, _ErrorEntry):
         return _StoredFailure(entry.error.replace(_FILE_PLACEHOLDER, source.name))
-    return entry.text
+    return entry.text, entry.complete
 
 
-def _answer(hit: str | _StoredFailure) -> str:
-    """Return a hit's text, or raise the failure the entry was stored with."""
+def _answer(hit: tuple[str, bool] | _StoredFailure) -> tuple[str, bool]:
+    """Return a hit's text and completeness, or raise the failure the entry was
+    stored with."""
     if isinstance(hit, _StoredFailure):
         raise ValueError(hit.message)
     return hit

@@ -10,38 +10,44 @@ tool adapter.
 
 from __future__ import annotations
 
+import functools
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
 # A page prints its own bounds, the document's length, the characters after it
-# not yet delivered, the reads left and the characters delivered. Formatting the
+# no page has returned yet, the reads left and the characters pages have
+# returned. Formatting the
 # templates at this width measures the widest those numbers get: no extracted
 # text reaches a billion characters (the PDF text layer on its own stops at 500
 # pages), and a longer one would overrun the limit by the width of its extra
 # digits rather than fail.
 _WIDEST_TOTAL_CHARS = 999_999_999
 
+# The counts are of the pages read_file has returned from the text it holds,
+# not of what is still in the model's context: a page returned earlier may have
+# been compacted away since, and a line-range read is not a page.
 _PAGE_HEADER = (
     "[read_file: long document, returned in pages. This page: characters "
     "{start} to {end} (half-open) of {total}. {unseen} characters after this "
-    "page are NOT in your context yet (about {reads} more reads). Continue with "
-    "read_file(same file_path, offset={end}); this reuses the text already "
-    "extracted and does not parse the file again. Returned in this run so far: "
-    "{delivered} of {total} characters ({percent}%). If you answer before "
-    "reading the rest, say which part of the document your answer covers.]"
+    "page have NOT been returned in any page yet (about {reads} more reads). "
+    "Continue with read_file(same file_path, offset={end}); this reuses the "
+    "text already extracted and does not parse the file again. Pages returned "
+    "from this text so far cover {delivered} of {total} characters "
+    "({percent}%). If you answer before reading the rest, say which part of the "
+    "document your answer covers.]"
 )
 _PAGE_FOOTER = "[continues: next_offset={end}]"
 _FINAL_PAGE_HEADER = (
     "[read_file: characters {start} to {total} of {total}. End of the available "
-    "extracted text; next_offset: none. Returned in this run so far: "
-    "{delivered} of {total} characters ({percent}%).]"
+    "extracted text; next_offset=null. Pages returned from this text so far "
+    "cover {delivered} of {total} characters ({percent}%).]"
 )
-# Appended to the last page when pages before it were never delivered, as when
+# Appended to the last page when pages before it were never returned, as when
 # the model jumps to the end.
 _FINAL_PAGE_GAP = (
-    " The other {missing} characters have NOT been returned to you; if you answer "
-    "without them, say which part of the document your answer covers."
+    " The other {missing} characters have NOT been returned in any page; if you "
+    "answer without them, say which part of the document your answer covers."
 )
 # Appended to every page after the first when the text is a PDF's embedded text
 # layer: the note at offset 0 lists the pages it could not read, if any.
@@ -93,11 +99,11 @@ def format_page(
             when there is text to page through.
         budget: The body budget pages are cut at, which says roughly how many
             reads the rest takes.
-        delivered: Characters of the text delivered in this run so far,
-            counting this page.
-        unseen: Characters after this page that have not been delivered yet.
-            A page read again after later ones counts only what is still
-            missing, so it never claims text already delivered is unread.
+        delivered: Characters of the held text that the pages returned
+            from it cover, counting this page.
+        unseen: Characters after this page that no page has returned yet. A
+            page read again after later ones counts only what is still
+            missing, so it never claims text already returned is unread.
         incomplete: Whether the text is a PDF's embedded text layer only.
 
     Returns:
@@ -127,12 +133,14 @@ def format_page(
     return "\n".join(parts)
 
 
+@functools.cache
 def max_page_overhead() -> int:
     """Return the most characters a page's header and footer can add to a body.
 
     A body is cut at the limit minus this, so that header, text and footer
     together stay within the limit and neither the output filter nor the
-    context limit has anything left to cut.
+    context limit has anything left to cut. The templates are fixed, so the
+    number is worked out once.
     """
     widest = str(_WIDEST_TOTAL_CHARS)
     fields = {
@@ -164,9 +172,9 @@ class HeldDocument:
     extracted, so text taken from one version of a file is never continued past
     a change to it. ``complete`` is False for a PDF's embedded text layer, read
     because recognition was unavailable. ``delivered`` holds the
-    ``(start, end)`` of every page handed to the model from this text, which is
-    what a page header's coverage counts -- characters delivered, not
-    characters still in context.
+    ``(start, end)`` of every page returned from this text, which is what a
+    page header's coverage counts -- characters returned, not characters still
+    in context.
     """
 
     text: str
@@ -181,11 +189,15 @@ class DocumentPageHold:
     The table lives as long as the tool instance that holds it. That is usually
     one execution, and can be longer: a service that keeps its tools because the
     tool settings did not change reuses the instance for later turns of the same
-    task, and the table goes with it. However long it lives, a page is cut from
-    the extraction the first page came from -- no disk cache entry can expire, be
+    task, and the table goes with it. However long it lives, a continuing read
+    is cut from the text held for the path -- no disk cache entry can expire, be
     replaced or fail to be written underneath it -- for as long as the file still
     hashes to the bytes that were extracted: a file rewritten in between is not
-    continued, and reading it from the start extracts it again.
+    continued, and reading it from the start extracts it again. A read from the
+    start can also replace held text of the same bytes (a text layer giving way
+    to a full parse), and an offset taken from a page of the replaced text is
+    then applied to the new one; an integer offset carries nothing that could
+    tell the two apart.
     ``MAX_DOCUMENTS`` documents are kept, the least recently used one dropping
     out first.
     """
@@ -211,7 +223,8 @@ class DocumentPageHold:
 
         The same text of the same bytes keeps the entry already held, with the
         pages delivered from it: a first read made again, or two first reads at
-        once, then count their pages against one record. Nor does a text layer
+        once, then count their pages against one record, and a full parse
+        that brings back the same text marks it complete. Nor does a text layer
         replace a full parse of the same bytes, which a first read running
         alongside one that recognised the file can bring back.
         """
@@ -223,6 +236,8 @@ class DocumentPageHold:
                 or (held.text != text and (complete or not held.complete))
             ):
                 held = HeldDocument(text=text, sha256=sha256, complete=complete)
+            elif complete and held.text == text:
+                held.complete = True
             self._documents[path] = held
             self._documents.move_to_end(path)
             if len(self._documents) > self.MAX_DOCUMENTS:
@@ -230,11 +245,13 @@ class DocumentPageHold:
         return held
 
     def record(self, held: HeldDocument, start: int, end: int) -> tuple[int, int]:
-        """Record a delivered page and return what its header counts.
+        """Record a returned page and return what its header counts.
 
-        Returns the characters delivered so far and the characters after the
-        page not delivered yet, both taken under one lock so that a page read
-        alongside another never mixes the two moments.
+        Returns the characters the returned pages cover and the characters
+        after the page no page has returned yet, both taken under one lock so
+        that a page read alongside another never mixes the two moments.
+        ``start`` and ``end`` lie within the held text: the adapter refuses an
+        offset past its end and cuts every page with :func:`page_end`.
         """
         with self._lock:
             held.delivered.append((start, end))

@@ -100,7 +100,10 @@ class TestFormatPage:
         header = page.split("\n", 1)[0]
         assert "characters 11334 to 22668" in header
         assert "of 112603" in header
-        assert "89935 characters after this page are NOT in your context yet" in header
+        assert (
+            "89935 characters after this page have NOT been returned in any page yet"
+            in header
+        )
         assert "about 8 more reads" in header
         assert "read_file(same file_path, offset=22668)" in header
         assert "does not parse the file again" in header
@@ -121,7 +124,7 @@ class TestFormatPage:
             incomplete=False,
         )
 
-        assert "next_offset: none" not in page
+        assert "next_offset=null" not in page
         assert "End of the available extracted text" not in page
 
     def test_the_last_page_says_the_available_text_ended(self) -> None:
@@ -140,7 +143,7 @@ class TestFormatPage:
         header = page.split("\n", 1)[0]
         assert "characters 112000 to 112603 of 112603" in header
         assert "End of the available extracted text" in header
-        assert "next_offset: none" in header
+        assert "next_offset=null" in header
         assert "112603 of 112603 characters (100%)" in header
         assert "NOT been returned" not in header
         assert "[continues" not in page
@@ -160,7 +163,10 @@ class TestFormatPage:
         )
 
         header = page.split("\n", 1)[0]
-        assert "0 characters after this page are NOT in your context yet" in header
+        assert (
+            "0 characters after this page have NOT been returned in any page yet"
+            in header
+        )
         assert "about 0 more reads" in header
         assert "112603 of 112603 characters (100%)" in header
         assert "[continues: next_offset=11334]" in page
@@ -229,7 +235,9 @@ class TestFormatPage:
         )
 
         header = page.split("\n", 1)[0]
-        assert "The other 101169 characters have NOT been returned to you" in header
+        assert (
+            "The other 101169 characters have NOT been returned in any page" in header
+        )
         assert "say which part of the document your answer covers" in header
 
 
@@ -352,6 +360,17 @@ class TestDocumentPageHold:
         assert recognised.complete
         assert hold.get("/ws/b.pdf") is recognised
 
+    def test_a_full_parse_of_the_same_text_marks_it_complete(self) -> None:
+        """The same text reported complete keeps its pages and drops the flag."""
+        hold = DocumentPageHold()
+        partial = hold.put("/ws/a.pdf", "sha-one", "same text", complete=False)
+        hold.record(partial, 0, 4)
+        full = hold.put("/ws/a.pdf", "sha-one", "same text")
+
+        assert full is partial
+        assert full.complete
+        assert full.delivered == [(0, 4)]
+
     def test_a_page_counts_what_follows_it_and_was_never_delivered(self) -> None:
         """Pages already delivered after a page are not counted as unseen."""
         hold = DocumentPageHold()
@@ -365,32 +384,35 @@ class TestDocumentPageHold:
     def test_delivered_characters_do_not_double_count(self) -> None:
         """Overlapping and out-of-order pages count their characters once."""
         hold = DocumentPageHold()
-        held = hold.put("/ws/report.pdf", "sha", "text")
+        held = hold.put("/ws/report.pdf", "sha", "x" * 400)
 
-        assert hold.record(held, 100, 200)[0] == 100
-        assert hold.record(held, 0, 100)[0] == 200
-        assert hold.record(held, 150, 250)[0] == 250
-        assert hold.record(held, 300, 350)[0] == 300
+        assert hold.record(held, 100, 200) == (100, 200)
+        assert hold.record(held, 0, 100) == (200, 200)
+        assert hold.record(held, 150, 250) == (250, 150)
+        assert hold.record(held, 300, 350) == (300, 50)
 
     def test_an_empty_page_counts_nothing(self) -> None:
         hold = DocumentPageHold()
-        held = hold.put("/ws/report.pdf", "sha", "text")
+        held = hold.put("/ws/report.pdf", "sha", "x" * 20)
 
-        assert hold.record(held, 10, 10)[0] == 0
+        assert hold.record(held, 10, 10) == (0, 10)
 
     def test_concurrent_pages_are_each_counted_once(self) -> None:
         """Every page recorded from another thread lands exactly once."""
         hold = DocumentPageHold()
-        held = hold.put("/ws/report.pdf", "sha", "text")
+        held = hold.put("/ws/report.pdf", "sha", "x" * 800)
         counts: list[int] = []
+        unseen_after: dict[int, int] = {}
         counts_lock = threading.Lock()
         barrier = threading.Barrier(8)
 
         def deliver(index: int) -> None:
             barrier.wait()
-            recorded, _ = hold.record(held, index * 100, index * 100 + 100)
+            end = index * 100 + 100
+            recorded, unseen = hold.record(held, index * 100, end)
             with counts_lock:
                 counts.append(recorded)
+                unseen_after[end] = unseen
 
         threads = [threading.Thread(target=deliver, args=(i,)) for i in range(8)]
         for thread in threads:
@@ -399,3 +421,7 @@ class TestDocumentPageHold:
             thread.join()
 
         assert sorted(counts) == [100, 200, 300, 400, 500, 600, 700, 800]
+        # What follows a page is never more than the text after it, and never
+        # less than nothing, whichever pages landed first.
+        assert all(0 <= unseen <= 800 - end for end, unseen in unseen_after.items())
+        assert unseen_after[800] == 0

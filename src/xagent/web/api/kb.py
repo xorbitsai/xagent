@@ -1560,12 +1560,17 @@ async def _rollback_failed_cloud_ingestion(
     document_deleted: bool = False,
     commit: bool = True,
 ) -> None:
-    """Compensate a failed cloud or staged ingest, in that order.
+    """Compensate a failed cloud or staged ingest.
 
-    ``commit`` false leaves the transaction open for the caller to finish: the
-    staged job must clean the metadata of a collection it created before the
-    commit that ends the target row's lock, the fence that holds admissions off
-    for the whole rollback.
+    The document, file and collection compensations run in that order.
+
+    ``commit`` false skips only the last commit, the one that releases the
+    target row's lock -- the fence that holds admissions off for the whole
+    rollback -- so that a staged job can clean a new collection's metadata
+    first. It is a keyword rather than a callback because that cleanup reads
+    this call's result, marked complete only as it returns. A staged caller
+    passes no ``file_record``, so the file compensation's own commit, before
+    the collection step, does not run there.
     """
     user_id = int(user.id)
     file_record_id = str(file_record.file_id) if file_record is not None else None

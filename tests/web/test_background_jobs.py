@@ -4944,6 +4944,8 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
     nothing fencing the delete, lets it publish first and then deletes the
     config the final listing misses. All three terminal exits are covered: an
     error result, a publish failure, and the last attempt of a run that raised.
+    Each exit keeps its own error: the raised run re-raises the ingest error
+    itself, and the other two report it as the job's failure.
     """
     from contextlib import contextmanager
 
@@ -5106,9 +5108,12 @@ def test_kb_document_job_holds_an_admission_off_the_collection_metadata_it_delet
             publish_the_newer_generation_when_nothing_holds_it_off,
         )
 
-        with pytest.raises(RuntimeError) as raised:
+        kind = RuntimeError if failure == "raised-result" else BackgroundJobHandlerError
+        with pytest.raises(kind) as raised:
             handle_kb_ingest_document(db, job)
 
+        assert type(raised.value) is kind
+        assert message in str(raised.value)
         assert "Failed to fully roll back" not in str(raised.value)
         # The newer upload really published, and its config survived this run's
         # cleanup -- the state the fence is there to keep.

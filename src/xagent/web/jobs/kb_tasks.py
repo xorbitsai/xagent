@@ -859,29 +859,17 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             failure=failure,
         )
         if rollback_api_result is False:
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background stale staged document ingest",
-            )
+            # Losing the target is final, so the collection is not this run's.
             return _superseded_staged_document_result(payload)
         raise failure
     if not _is_staged_document_generation_latest(db, payload):
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background stale staged document publish",
-        )
+        # Just answered, and losing the target is final: nothing to clean up.
         return _superseded_staged_document_result(payload)
     try:
         file_record = _publish_staged_document_ingestion(db, payload)
         result_payload["file_id"] = str(file_record.file_id)
     except StagedDocumentIngestSuperseded:
-        _cleanup_failed_staged_job_collection_metadata_if_current(
-            db,
-            payload,
-            context="background staged document publish superseded",
-        )
+        # Raised by the same answer: this run no longer owns the target.
         return _superseded_staged_document_result(payload)
     except Exception as exc:  # noqa: BLE001
         failure = BackgroundJobHandlerError(
@@ -899,11 +887,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             failure=failure,
         )
         if rollback_api_result is False:
-            _cleanup_failed_staged_job_collection_metadata_if_current(
-                db,
-                payload,
-                context="background stale staged document publish rollback",
-            )
+            # Losing the target is final, so the collection is not this run's.
             return _superseded_staged_document_result(payload)
         raise failure from exc
     # Reaching here means exactly one document landed, so publish the config.
@@ -1373,15 +1357,17 @@ def _rollback_failed_staged_document_ingestion_if_current(
     created, doc_id = _ingested_document_identity(result)
 
     def roll_back(delete_found_document: bool) -> KBApiOperationResult[Any]:
-        """Roll back and clean the new collection up, in one transaction.
+        """Compensate, clean the new collection up, then commit.
 
-        The cleanup reads whether the collection holds documents before deleting
-        its config by name, so it belongs before the commit that ends this
-        transaction: on PostgreSQL the target row's lock -- the fence that holds
-        admissions off for the whole rollback -- is released by that commit, and
-        a cleanup after it would let a new upload of the path publish in between
-        and then delete the config it saved. On SQLite the fence is the path's
-        file lock, which covers the whole block either way.
+        Neither the compensation nor the cleanup writes this database: they
+        delete from the vector store and from its metadata, and the transaction
+        is only what holds the fence. The cleanup reads whether the collection
+        holds documents before deleting its config by name, so it has to run
+        before the commit that releases that fence -- on PostgreSQL the target
+        row's lock, held for the whole rollback, and a cleanup after it would
+        let a new upload of the path publish in between and then lose the config
+        it saved. On SQLite the fence is the path's file lock, which covers the
+        whole block either way.
 
         ``failure`` is what the caller reports once this finishes: a cleanup or
         commit that cannot finish reports it rather than one of their own.
@@ -1485,12 +1471,12 @@ def _rollback_raised_staged_document_ingestion(
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db, payload, result, api_result=KBApiOperationResult(result=result)
         )
-        # In the same transaction as the rollback, before the commit that ends
-        # it: the cleanup reads whether the collection holds documents before
-        # deleting its config by name, and that commit is what releases the
-        # fence -- on PostgreSQL the target row's lock, which holds admissions
-        # off for the whole rollback. On SQLite the fence is the path's file
-        # lock, which covers the whole block either way.
+        # Not a write of this database: the cleanup deletes the vector store's
+        # metadata, while the transaction is only what holds the fence. It runs
+        # before the commit below, which releases that fence -- on PostgreSQL
+        # the target row's lock, held for the whole rollback -- or a new upload
+        # of the path could publish in between. On SQLite the fence is the
+        # path's file lock, which covers the whole block either way.
         _cleanup_failed_job_collection_metadata_after_api_ingest(
             db,
             payload,

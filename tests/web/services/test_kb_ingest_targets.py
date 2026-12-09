@@ -140,7 +140,7 @@ class TestTheRowLockPath:
         assert where_clause.operator is operators.and_  # an OR matches others
         clauses = where_clause.clauses
         assert len(clauses) == 3
-        assert [
+        conditions = [
             (
                 clause.left.table.name,
                 clause.left.name,
@@ -149,10 +149,15 @@ class TestTheRowLockPath:
             )
             for clause in clauses
             if isinstance(clause, BinaryExpression)
-        ] == [
-            ("kb_ingest_targets", "user_id", operators.eq, 1),
+        ]
+        # Sorted: the three filters are a set, so a harmless reordering of them
+        # is not a change in the read, while every item is still held to its own
+        # equality. The columns are distinct, so the sort never reaches the
+        # operator, which is compared by identity.
+        assert sorted(conditions) == [
             ("kb_ingest_targets", "collection", operators.eq, "kb"),
             ("kb_ingest_targets", "target_path", operators.eq, "doc.pdf"),
+            ("kb_ingest_targets", "user_id", operators.eq, 1),
         ]
 
     def test_the_transaction_stays_open_for_the_block(

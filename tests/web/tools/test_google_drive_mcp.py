@@ -1,4 +1,5 @@
 import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -703,6 +704,8 @@ def test_search_empty_page_with_next_page_token_says_more_may_exist(monkeypatch)
 
     assert result["status"] == "success"
     assert result["files"] == []
+    # Same flag as a non-empty page with a token; only the note differs.
+    assert result["more_results"] is True
     note = result["note"]
     assert "No files matched" not in note
     assert "more results may exist" in note
@@ -718,6 +721,23 @@ def test_search_adds_no_note_when_files_are_found(monkeypatch):
     result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
 
     assert "note" not in result
+    assert "more_results" not in result
+    assert "incomplete_search" not in result
+
+
+def test_search_says_more_results_exist_when_the_page_has_a_next_token(monkeypatch):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "plan.txt"}],
+        "nextPageToken": "token-2",
+    }
+
+    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+
+    assert result["files"] == [{"id": "f1", "name": "plan.txt"}]
+    assert result["truncated"] is False
+    assert result["more_results"] is True
+    assert result["note"].startswith("Google Drive has more matching files")
 
 
 @pytest.mark.parametrize("order_by", ["modifiedTime desc", "modifiedTime"])
@@ -741,14 +761,16 @@ def test_search_sends_no_order_by_by_default(monkeypatch):
     google_drive.google_drive_search("fullText contains 'budget'")
 
     kwargs = service.files.return_value.list.call_args.kwargs
-    assert kwargs["orderBy"] is None
+    # Either "no orderBy keyword" or "orderBy=None" is fine: googleapiclient
+    # drops a None value before building the request.
+    assert kwargs.get("orderBy") is None
 
 
 @pytest.mark.parametrize("order_by", ["createdTime desc", "modifiedTime DESC", "name"])
-def test_search_rejects_an_order_by_drive_would_refuse(monkeypatch, order_by):
-    """Drive's own orderBy takes many keys, and its syntax is case-sensitive;
-    only the two orderings that answer "what changed most recently" are
-    offered here. The value is rejected before any service is built, like
+def test_search_rejects_an_order_by_it_does_not_offer(monkeypatch, order_by):
+    """Drive itself accepts more orderings, so these are valid values that
+    this tool does not offer -- it only has the two that answer "what changed
+    most recently". The value is rejected before any service is built, like
     max_results."""
     get_service = Mock()
     monkeypatch.setattr(google_drive, "get_drive_service", get_service)
@@ -772,10 +794,10 @@ def test_search_covers_member_shared_drives_and_asks_who_changed_each_file(
     google_drive.google_drive_search("x")
 
     kwargs = service.files.return_value.list.call_args.kwargs
-    # corpora defaults to "user", which holds only shared-drive files the user
-    # has opened; "allDrives" adds every shared drive they are a member of,
-    # and incompleteSearch is that wider search's own answer for "I skipped
-    # some".
+    # corpora defaults to "user": My Drive plus the files the user has
+    # accessed, which leaves out files in member shared drives they never
+    # opened. "allDrives" adds every shared drive they are a member of, and
+    # incompleteSearch is that wider search's own answer for "I skipped some".
     assert kwargs["corpora"] == "allDrives"
     fields = kwargs["fields"]
     assert "incompleteSearch" in fields
@@ -826,11 +848,14 @@ def test_search_returns_the_user_and_owner_details_drive_reported(monkeypatch):
             "modifiedTime": "2026-12-01T08:00:00.000Z",
         },
     ]
+    # Copied before the call: comparing against the mock's own list would
+    # also pass if the tool rewrote the nested objects in place.
+    expected = copy.deepcopy(files)
     service.files.return_value.list.return_value.execute.return_value = {"files": files}
 
     result = json.loads(google_drive.google_drive_search("x"))
 
-    assert result["files"] == files
+    assert result["files"] == expected
 
 
 def test_search_says_when_drive_skipped_some_shared_drives(monkeypatch):
@@ -848,6 +873,26 @@ def test_search_says_when_drive_skipped_some_shared_drives(monkeypatch):
     assert result["note"].startswith(
         "Google Drive did not search every shared drive for this request"
     )
+
+
+def test_search_reports_both_an_incomplete_search_and_more_results(monkeypatch):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "plan.txt"}],
+        "incompleteSearch": True,
+        "nextPageToken": "token-2",
+    }
+
+    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+
+    assert result["incomplete_search"] is True
+    assert result["more_results"] is True
+    # Both sentences, incomplete first.
+    note = result["note"]
+    assert note.startswith(
+        "Google Drive did not search every shared drive for this request"
+    )
+    assert "Google Drive has more matching files than this response returned" in note
 
 
 def test_search_explains_an_empty_result_when_shared_drives_were_skipped(monkeypatch):
@@ -877,17 +922,22 @@ def test_search_adds_no_flag_when_drive_completed_the_search(monkeypatch):
     result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
 
     assert "incomplete_search" not in result
+    assert "more_results" not in result
     assert "note" not in result
 
 
-def test_search_keeps_the_incomplete_flag_when_the_output_is_capped(monkeypatch):
+def test_search_keeps_the_flags_and_note_when_the_output_is_capped(monkeypatch):
     # Pinned for the same reason as test_search_caps_oversized_output above.
     monkeypatch.setattr(google_drive, "get_tool_max_output_length", lambda: 3000)
     service = _mock_drive_service(monkeypatch)
     huge_files = [
         {
             "id": f"f{i}",
-            "name": "x" * 200,
+            # Sized so three files without the flags fit under the cap but the
+            # same three with the note do not: appending the flags after
+            # capping then overshoots 3000, while merging them in render (what
+            # the tool does) halves the list until everything fits.
+            "name": "x" * 690,
             "mimeType": "text/plain",
             "modifiedTime": "2026-12-03T10:00:00.000Z",
             "lastModifyingUser": {
@@ -902,6 +952,7 @@ def test_search_keeps_the_incomplete_flag_when_the_output_is_capped(monkeypatch)
     service.files.return_value.list.return_value.execute.return_value = {
         "files": huge_files,
         "incompleteSearch": True,
+        "nextPageToken": "token-2",
     }
 
     response = google_drive.google_drive_search("x")
@@ -912,9 +963,12 @@ def test_search_keeps_the_incomplete_flag_when_the_output_is_capped(monkeypatch)
     assert 0 < len(result["files"]) < len(huge_files)
     # Inside the cap, not appended after it.
     assert result["incomplete_search"] is True
-    assert result["note"].startswith(
+    assert result["more_results"] is True
+    note = result["note"]
+    assert note.startswith(
         "Google Drive did not search every shared drive for this request"
     )
+    assert "Google Drive has more matching files than this response returned" in note
     assert len(response) <= 3000
 
 
@@ -930,6 +984,9 @@ async def test_search_tool_description_explains_the_order_and_the_last_editor():
     assert "changed the file last, not everyone who edited it" in description
     # The sort Drive refuses to combine with an order.
     assert "fullText" in description
+    # One page per call, and how the caller learns there are more.
+    assert "max_results" in description
+    assert "more_results" in description
 
 
 # Example texts for these errors. The code keys on the status and the reason,

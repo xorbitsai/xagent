@@ -1207,9 +1207,18 @@ _EMPTY_PAGE_NOTE = (
     "exist. Retry with a larger max_results or a more specific query."
 )
 
-# The only two orderings google_drive_search offers, as the exact strings
-# Drive's case-sensitive orderBy syntax takes; anything else is rejected here
-# rather than sent to a 400.
+# One call fetches one page, so a non-empty page with a nextPageToken means
+# the files the caller got are only the first max_results matches.
+_MORE_RESULTS_NOTE = (
+    "Google Drive has more matching files than this response returned. Raise "
+    "max_results (up to 1000) or narrow the query before treating these files "
+    "as the complete result."
+)
+
+# The only two orderings this tool offers. Drive itself accepts more (for
+# example "createdTime desc" and "name"), but a request for the most recently
+# changed file only needs these, so anything else is rejected here, before
+# get_drive_service() builds a client.
 _SEARCH_ORDER_BY = ("modifiedTime desc", "modifiedTime")
 
 # lastModifyingUser and owners are nested: Drive's partial-response syntax
@@ -1223,12 +1232,11 @@ _SEARCH_FIELDS = (
     "owners(displayName, emailAddress, me))"
 )
 
-# What incompleteSearch means for the caller: the flag alone does not say the
-# result is partial.
+# What incompleteSearch means for the caller: some shared drive was not
+# searched, so matches may be missing from the results.
 _INCOMPLETE_SEARCH_NOTE = (
     "Google Drive did not search every shared drive for this request, so "
-    "some matching files may be missing. Narrow the query (for example by "
-    "name or modifiedTime) and search again."
+    "some matching files may be missing from these results."
 )
 
 
@@ -1255,8 +1263,8 @@ def _file_read_error(exc: Exception) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-def _require_search_order_by(order_by: str) -> str:
-    """Reject an order_by Drive would refuse, before get_drive_service().
+def _require_search_order_by(order_by: str) -> None:
+    """Reject an order_by this tool does not offer, before get_drive_service().
 
     Empty stays empty: no order is the only thing a fullText query accepts.
     """
@@ -1265,18 +1273,30 @@ def _require_search_order_by(order_by: str) -> str:
             'order_by must be "modifiedTime desc" (newest first), '
             f'"modifiedTime" (oldest first), or empty; got {order_by!r}.'
         )
-    return order_by
 
 
-def _incomplete_search_fields(results: dict[str, Any]) -> dict[str, Any]:
-    """The response fields saying Drive skipped some shared drives.
+def _search_page_flags(results: dict[str, Any], empty_note: str = "") -> dict[str, Any]:
+    """The flags saying this page is not the whole answer, with their note.
 
-    Empty when it searched all of them: Drive omits incompleteSearch from an
-    answer rather than sending it as false.
+    incompleteSearch means Drive left some shared drive unsearched; false and
+    missing both mean it searched all of them. nextPageToken means more files
+    matched than this page returned -- an empty page gets its own wording,
+    since it has no files to point at. ``empty_note`` explains an empty page
+    that came without a token, and follows whatever the flags say.
     """
-    if not results.get("incompleteSearch"):
-        return {}
-    return {"incomplete_search": True, "note": _INCOMPLETE_SEARCH_NOTE}
+    flags: dict[str, Any] = {}
+    notes: list[str] = []
+    if results.get("incompleteSearch"):
+        flags["incomplete_search"] = True
+        notes.append(_INCOMPLETE_SEARCH_NOTE)
+    if results.get("nextPageToken"):
+        flags["more_results"] = True
+        notes.append(_MORE_RESULTS_NOTE if results.get("files") else _EMPTY_PAGE_NOTE)
+    elif empty_note:
+        notes.append(empty_note)
+    if notes:
+        flags["note"] = " ".join(notes)
+    return flags
 
 
 @mcp.tool()
@@ -1284,50 +1304,48 @@ def google_drive_search(
     query: str = "", max_results: int = 10, order_by: str = ""
 ) -> str:
     """
-    Search Google Drive for files: My Drive, files shared with the user, and
-    every shared drive the user is a member of.
+    Search the Google Drive files this connection can see: My Drive, files
+    shared with the user, and shared drives the user is a member of.
 
-    query uses Drive's search syntax, for example "name contains 'meeting'"
-    or "modifiedTime > '2026-12-03T00:00:00Z' and trashed = false" (RFC 3339
-    timestamps in UTC). Adding "trashed = false" leaves out files in the
-    trash, as Drive's own search does.
+    query uses Drive's search syntax: "name contains 'meeting'" or
+    "modifiedTime > '2025-01-31T00:00:00Z' and trashed = false" (RFC 3339 UTC;
+    trashed = false skips the trash). Write ' and \\ in a value as \\' and \\\\,
+    e.g. "name contains 'O\\'Brien'".
 
-    order_by="modifiedTime desc" returns the newest first -- pass it whenever
-    the question is about the most recent, latest, or last-changed file.
-    order_by="modifiedTime" is oldest first. Left empty, Drive guarantees no
-    order at all, so which file is newest cannot be told from one unsorted
-    page. Drive refuses to sort a query with a fullText term: for those, leave
-    order_by empty, raise max_results and compare modifiedTime yourself. To
-    find the newest file about a topic, search "name contains '<topic>'" with
-    order_by="modifiedTime desc" first, then search
-    "fullText contains '<topic>'" unsorted to include the files that only
-    mention it, and compare modifiedTime. For Google Docs only, add
-    mimeType = 'application/vnd.google-apps.document'.
+    max_results defaults to 10 (max 1000) and one call returns one page.
+    "more_results": true means more files matched than this page returned:
+    raise max_results or narrow the query before treating these files as
+    complete.
 
-    Each file carries lastModifyingUser and owners (displayName, emailAddress,
-    me). lastModifyingUser is only whoever changed the file last, not everyone
-    who edited it: once someone else changed it and the user changed it after
-    them, it is the user. To find what other people changed in the last N
-    days, filter with "modifiedTime > '<RFC 3339 timestamp>'", order by
-    "modifiedTime desc", and keep the files whose lastModifyingUser.me is
-    false. lastModifyingUser is missing when the last change was not made by a
-    signed-in user, emailAddress may be hidden, and files in shared drives
-    have no owners.
+    order_by="modifiedTime desc" is newest first, for "latest" or "last
+    changed" questions. "modifiedTime" is oldest first. Empty means no order:
+    one unsorted page cannot say which file is newest. fullText matches come
+    back by relevance and cannot be sorted: leave order_by empty, raise
+    max_results and compare modifiedTime yourself. For the newest file about a
+    topic, search "name contains '<topic>' and trashed = false" with
+    order_by="modifiedTime desc", then "fullText contains '<topic>' and
+    trashed = false" without order_by and compare modifiedTime. For Google
+    Docs only, add "and mimeType = 'application/vnd.google-apps.document'" to
+    the query.
+
+    Each file has a lastModifyingUser object and an owners list (both with
+    displayName, emailAddress, me). lastModifyingUser is only whoever changed
+    the file last, not everyone who edited it, and cannot go in query: for
+    "which files did others change in the last N days", use a larger
+    max_results (say 200; the user's own edits come back too), query
+    "modifiedTime > '<RFC 3339 timestamp>' and trashed = false", order by
+    "modifiedTime desc", and keep files whose lastModifyingUser.me is false.
+    lastModifyingUser is missing when the last change was not by a signed-in
+    user, emailAddress may be hidden, and shared-drive files have no owners.
 
     "incomplete_search": true means Drive did not search every shared drive,
-    so some matching files may be missing.
-
-    Results only include files this connection can see, so a file missing from
-    them may still exist. The result's "truncated" field is true if the output
-    was too large and some matching files were cut to fit -- treat the "files"
-    list as possibly incomplete in that case rather than the full result set.
-    An empty result carries a "note" field explaining why it is empty; when
-    Google reports that more results may exist beyond an empty page, the note
-    says so instead.
+    so some matches may be missing. "truncated": true means the output was too
+    large and some files were cut. "note" explains either, or an empty result.
+    A missing file may still exist.
     """
     try:
         page_size = clamp_limit(max_results, max_limit=1000)
-        order_by = _require_search_order_by(order_by)
+        _require_search_order_by(order_by)
         service = get_drive_service()
         results = (
             service.files()
@@ -1336,10 +1354,11 @@ def google_drive_search(
                 pageSize=page_size,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
-                # Corpora defaults to "user", which holds only shared-drive
-                # files this user has opened; "allDrives" adds every shared
-                # drive they are a member of, at the price of an incomplete
-                # search.
+                # Corpora defaults to "user": My Drive plus the files the user
+                # has accessed, which leaves out files in member shared drives
+                # they never opened. "allDrives" adds every shared drive they
+                # are a member of, at the risk of Drive reporting
+                # incompleteSearch.
                 corpora="allDrives",
                 # None (no order_by) is dropped by googleapiclient rather than
                 # sent: an orderBy would make Drive reject a fullText query.
@@ -1349,29 +1368,20 @@ def google_drive_search(
             .execute()
         )
         items = results.get("files", [])
-        incomplete = _incomplete_search_fields(results)
         if not items:
-            note = (
-                _EMPTY_PAGE_NOTE
-                if results.get("nextPageToken")
-                else _empty_search_note()
-            )
-            if incomplete:
-                note = f"{_INCOMPLETE_SEARCH_NOTE} {note}"
             return json.dumps(
                 {
                     "status": "success",
                     "files": [],
                     "truncated": False,
-                    # The same flag the capped path carries; its own note is
-                    # replaced by one that also explains the empty page.
-                    **incomplete,
-                    "note": note,
+                    **_search_page_flags(results, _empty_search_note()),
                 },
                 ensure_ascii=False,
             )
 
-        return _capped_list_response("files", items, extra_fields=incomplete)
+        return _capped_list_response(
+            "files", items, extra_fields=_search_page_flags(results)
+        )
     except Exception as e:
         logger.error(f"Error searching drive: {e}")
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)

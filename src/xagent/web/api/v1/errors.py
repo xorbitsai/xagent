@@ -193,6 +193,10 @@ class V1ErrorCode(str, Enum):
     # ``details.reason`` says which: ``team_shared`` or ``not_permitted``.
     CONNECTOR_FORBIDDEN = "connector_forbidden"
 
+    # The key holder may manage the agent, but the change needs a team admin.
+    # 403. ``details.reason`` says why: ``team_admin_required``.
+    AGENT_FORBIDDEN = "agent_forbidden"
+
     # The connector cannot be started from the API. 409.
     # ``details.reason`` says why: ``team_shared`` or ``disabled`` from the
     # check made before anything starts; otherwise the connector session's own
@@ -329,6 +333,10 @@ _DEFAULT_MESSAGES: dict[V1ErrorCode, str] = {
     ),
     V1ErrorCode.CONNECTOR_FORBIDDEN: (
         "You do not have permission to change this connector."
+    ),
+    V1ErrorCode.AGENT_FORBIDDEN: (
+        "You do not have permission to make this change to the agent; "
+        "details.reason says why."
     ),
     V1ErrorCode.CONNECTOR_UNAVAILABLE: (
         "This connector cannot be started from the API; details.reason says why."

@@ -159,6 +159,28 @@ class InvalidWidgetDomainError(ValueError):
         self.index = index
 
 
+class VisibilityNotApplicableError(ValueError):
+    """Raised when a change sets the ``visibility`` of a personal agent
+    (``team_id`` is null) to a value that differs from the stored one.
+
+    A value equal to the stored one is never refused.
+    """
+
+
+class AgentChangeForbiddenError(Exception):
+    """Raised when the key holder may manage the agent but this change needs
+    a team admin.
+
+    ``update_agent_fields`` refuses a ``visibility`` change in its validate
+    step, before writing, and rolls the session back; this is what its
+    ``PermissionError`` is turned into, so nothing was written.
+    """
+
+    def __init__(self, reason: Literal["team_admin_required"]) -> None:
+        super().__init__(reason)
+        self.reason: Literal["team_admin_required"] = reason
+
+
 class ModelSlotsUnusableError(ValueError):
     """Raised when a slot would be set to a model it cannot take.
 
@@ -1786,12 +1808,13 @@ class AgentManagementRuntime:
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
         """Change the name, description, instructions, execution mode, model
-        slots, suggested prompts, prompt context fields, widget switch or
-        allowed domains of an agent.
+        slots, suggested prompts, prompt context fields, widget switch,
+        allowed domains or visibility of an agent.
 
         Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
-        :class:`InvalidWidgetDomainError`, :class:`DuplicateAgentNameError` or
-        :class:`ModelSlotsUnusableError` when a change is refused;
+        :class:`InvalidWidgetDomainError`, :class:`DuplicateAgentNameError`,
+        :class:`VisibilityNotApplicableError`, :class:`ModelSlotsUnusableError`
+        or :class:`AgentChangeForbiddenError` when a change is refused;
         :meth:`_update_agent_sync` has the contract.
         """
         return await run_db_io_cancellation_safe(
@@ -1846,6 +1869,16 @@ class AgentManagementRuntime:
         nothing written. A list equal to the stored one once resolved is not
         written.
 
+        ``visibility`` is not versioned. A ``visibility`` that differs from the
+        stored one on a personal agent raises
+        :class:`VisibilityNotApplicableError` after the name check and before
+        the model check, with nothing written. On a team agent the team admin
+        rule is applied by ``update_agent_fields`` when it writes: the
+        ``PermissionError`` it raises is turned into
+        :class:`AgentChangeForbiddenError`, nothing was written, and it is not
+        logged as an unknown outcome. A written change records one
+        ``visibility`` operation.
+
         ``changes["models"]`` maps only the slots the request named to a model
         id or ``None``. Those that differ from the stored slots
         (:func:`_changed_slots`) are merged into a new dict. Each slot changed
@@ -1865,12 +1898,13 @@ class AgentManagementRuntime:
         written here, not after the awaiting caller resumes. The lines carry
         field names only, never a value.
 
-        An exception from the write may have come before or after the commit,
-        which cannot be told apart here, so it is logged as an unknown outcome
-        and re-raised. An exception from the read after the write comes after
-        the change was stored and logged at INFO, and is re-raised without a
-        line of its own. Retrying the same request is safe: a change that was
-        stored shows no difference and writes nothing.
+        Except for the ``PermissionError`` of a visibility change described
+        above, an exception from the write may have come before or after the
+        commit, which cannot be told apart here, so it is logged as an unknown
+        outcome and re-raised. An exception from the read after the write comes
+        after the change was stored and logged at INFO, and is re-raised
+        without a line of its own. Retrying the same request is safe: a change
+        that was stored shows no difference and writes nothing.
         """
         if not changes:
             return AgentManagementRuntime._get_agent_detail_sync(
@@ -1940,6 +1974,8 @@ class AgentManagementRuntime:
                     team_scope=team_scope,
                 ):
                     raise DuplicateAgentNameError()
+                if "visibility" in updates and agent.team_id is None:
+                    raise VisibilityNotApplicableError()
                 if changed_slots:
                     _check_slot_models(db, user_id, int(agent.user_id), changed_slots)
                 fields = ",".join(
@@ -1964,6 +2000,11 @@ class AgentManagementRuntime:
                     ):
                         db.rollback()
                         raise DuplicateAgentNameError() from exc
+                    if isinstance(exc, PermissionError) and "visibility" in updates:
+                        # update_agent_fields refused the visibility change in
+                        # its validate step, before writing, and rolled the
+                        # session back.
+                        raise AgentChangeForbiddenError("team_admin_required") from exc
                     logger.error(
                         "personal key agent update outcome unknown: "
                         "key_prefix=%s user_id=%d agent_id=%d fields=%s",

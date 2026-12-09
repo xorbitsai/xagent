@@ -1,11 +1,11 @@
 """Integration tests for ``PATCH /v1/agents/{agent_id}``.
 
 The route changes the name, description, instructions, execution mode, model
-slots, suggested prompts, prompt context fields, widget switch and allowed
-domains through the write the web app uses. Every refusal leaves the agent
-row, the agent cache and the log untouched. A failure inside the write is
-reported as an unknown outcome, a failure reading the response after the write
-is not, and in both the stored change stays.
+slots, suggested prompts, prompt context fields, widget switch, allowed
+domains and visibility through the write the web app uses. Every refusal
+leaves the agent row, the agent cache and the log untouched. A failure inside
+the write is reported as an unknown outcome, a failure reading the response
+after the write is not, and in both the stored change stays.
 """
 
 from __future__ import annotations
@@ -79,6 +79,7 @@ UPDATE_FIELDS = (
     "prompt_context_fields",
     "widget_enabled",
     "allowed_domains",
+    "visibility",
 )
 UPDATE_LOG = "personal key agent update:"
 UNKNOWN_LOG = "personal key agent update outcome unknown:"
@@ -94,7 +95,6 @@ UNSUPPORTED_FIELDS = (
     "share_enabled",
     "share_token",
     "share_updated_at",
-    "visibility",
     "logo_base64",
     "host_settings",
 )
@@ -240,6 +240,18 @@ _REFUSALS = [
             ("too-long", "x" * 21),
         ]
     ),
+    *(
+        (f"visibility-{label}", {"visibility": value}, 422, "(visibility)")
+        for label, value in [
+            ("public", "public"),
+            ("capitalized", "Team"),
+            ("leading-space", " team"),
+            ("empty", ""),
+            ("number", 1),
+            ("bool", True),
+            ("list", ["team"]),
+        ]
+    ),
     ("models-null", {"models": None}, 400, _NULL_MODELS),
     *(
         (
@@ -253,6 +265,7 @@ _REFUSALS = [
             "prompt_context_fields",
             "widget_enabled",
             "allowed_domains",
+            "visibility",
         )
     ),
     (
@@ -455,7 +468,7 @@ _REFUSED_FIELD_BODIES = [{field: 1} for field in UNSUPPORTED_FIELDS]
     ids=["+".join(body) for body in _EXTRA_BODIES + _REFUSED_FIELD_BODIES],
 )
 def test_only_the_update_fields_are_accepted(caplog, body):
-    assert len(UNSUPPORTED_FIELDS) == 12
+    assert len(UNSUPPORTED_FIELDS) == 11
     # The request model declares exactly the update fields.
     assert set(V1AgentUpdateRequest.model_fields) == set(UPDATE_FIELDS)
     holder = Holder()
@@ -1167,7 +1180,7 @@ def test_locked_database_returns_500_and_writes_nothing(monkeypatch, caplog):
         ({"name": "renamed", "instructions": "i2"}, 200),
         ({"name": "taken"}, 400),
         ({"description": "x" * 10_001}, 400),
-        ({"visibility": "admins"}, 422),
+        ({"status": "published"}, 422),
         (lambda ok: {"models": {"visual": ok}}, 200),
         (lambda ok: {"models": {"visual": ok + 100}}, 400),
     ],

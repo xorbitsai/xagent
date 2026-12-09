@@ -49,7 +49,6 @@ from xagent.web.jobs.kb_tasks import (
     _MIGRATION_DEFERRED_AT_KEY,
     _MIGRATION_GIVE_UP_MESSAGE,
     _deepdoc_remote_not_before,
-    _human_duration,
     handle_kb_ingest_document,
 )
 from xagent.web.models.background_job import (
@@ -3277,24 +3276,6 @@ def test_kb_document_job_waits_longer_each_time_within_the_cap(
         db.close()
 
 
-@pytest.mark.parametrize(
-    ("seconds", "expected"),
-    [
-        pytest.param(0, "0 s", id="nothing"),
-        pytest.param(45, "45 s", id="seconds"),
-        pytest.param(60, "1 min", id="one-minute"),
-        pytest.param(125, "2 min 5 s", id="minutes-and-seconds"),
-        pytest.param(3600, "1 h", id="one-hour"),
-        pytest.param(7500, "2 h 5 min", id="hours-and-minutes"),
-        pytest.param(86400, "1 d", id="one-day"),
-        pytest.param(90000, "1 d 1 h", id="days-and-hours"),
-    ],
-)
-def test_a_wait_is_reported_in_whole_units(seconds: int, expected: str):
-    """The failure message says how long a job waited in units a reader parses."""
-    assert _human_duration(seconds) == expected
-
-
 def test_kb_document_job_stamps_the_first_wait_of_the_budget(tmp_path, monkeypatch):
     """The budget counts from the first wait, not from the job's creation."""
 
@@ -3441,13 +3422,12 @@ def test_kb_document_job_never_defers_on_a_budget_the_withdrawal_used_up(
 
         # 200 s of budget were left when the wait was decided, and the service
         # asked for 30: the withdrawal spent all of it, so nothing is left to
-        # wait -- not less than nothing.
+        # wait -- not less than nothing. The hint no longer fits what is left,
+        # so it is dropped and keeps no deadline either.
         assert raised.value.delay_seconds >= 0
         assert "retrying in 0 s (retry 2 of 5)" in str(raised.value)
         db.refresh(job)
-        # The moment the service named is now, not one the countdown already
-        # passed.
-        assert _deepdoc_remote_not_before(job) == start + timedelta(seconds=300)
+        assert _deepdoc_remote_not_before(job) is None
 
         # The delivery the empty wait asked for fails on the spent budget.
         with pytest.raises(BackgroundJobHandlerError) as failed:
@@ -3455,8 +3435,8 @@ def test_kb_document_job_never_defers_on_a_budget_the_withdrawal_used_up(
 
         assert failed.value.retryable is False
         assert failed.value.result["message"] == (
-            "Document recognition was still unavailable after waiting 2 h 1 min, "
-            f"the limit for waiting on it is 2 h: {RECOGNITION_REASON}"
+            "Document recognition was still unavailable after waiting 7300 s, "
+            f"the limit for waiting on it is 7200 s: {RECOGNITION_REASON}"
         )
     finally:
         db.close()
@@ -3498,8 +3478,8 @@ def test_kb_document_job_gives_up_when_the_recognition_budget_is_spent(
 
         assert raised.value.retryable is False
         assert raised.value.result["message"] == (
-            "Document recognition was still unavailable after waiting 2 h 1 min, "
-            f"the limit for waiting on it is 2 h: {RECOGNITION_REASON}"
+            "Document recognition was still unavailable after waiting 7300 s, "
+            f"the limit for waiting on it is 7200 s: {RECOGNITION_REASON}"
         )
         # Rolled back like any other terminal recognition failure.
         assert _listed_document_ids("budget_spent_kb", int(user.id)) == []
@@ -3514,54 +3494,29 @@ def test_kb_document_job_gives_up_when_the_recognition_budget_is_spent(
 
 
 @pytest.mark.parametrize(
-    ("hinted", "budget", "expected"),
+    ("hinted", "adopted", "expected_delay"),
     [
-        pytest.param(
-            7 * 24 * 60 * 60.0,
-            None,
-            "Document recognition asked to wait 7 d, longer than the 1 d left of "
-            "the 1 d limit for waiting on it (waited 0 s so far): ",
-            id="a-week",
-        ),
-        pytest.param(
-            86401.0,
-            None,
-            "Document recognition asked to wait 86401 s, longer than the 86400 s "
-            "left of the 86400 s limit for waiting on it (waited 0 s so far): ",
-            id="one-second-past-the-whole-limit",
-        ),
-        pytest.param(
-            86402.0,
-            86401,
-            "Document recognition asked to wait 86402 s, longer than the 86401 s "
-            "left of the 86401 s limit for waiting on it (waited 0 s so far): ",
-            id="a-limit-past-whole-units",
-        ),
+        pytest.param(86400.0, True, 600, id="the-whole-budget-left"),
+        pytest.param(86401.0, False, 60, id="one-second-past-it"),
     ],
 )
-def test_kb_document_job_fails_at_once_when_the_wait_exceeds_the_budget(
-    tmp_path, monkeypatch, hinted, budget, expected
+def test_kb_document_job_ignores_a_wait_longer_than_what_is_left(
+    tmp_path, monkeypatch, hinted, adopted, expected_delay
 ):
-    """A wait the service asks for beyond the budget is never deferred on.
+    """A hint that does not fit the remaining budget is no hint at all.
 
-    The message names the limit as well as what is left. The second case asks
-    for one second more than the whole default budget and the third one second
-    more than a budget of 86 401 s: in whole units those durations read "1 d"
-    while the true ones are longer than the limit they are compared with, so
-    both fall back to seconds, where all three stay distinguishable.
+    Read the way the remote client reads one over its own ceiling: with no hint
+    the job waits out its own backoff and asks again, until its attempts or its
+    budget run out, instead of failing for the size of a wait it would never
+    take. A hint that fits exactly is still taken, so the cut is at "longer
+    than", not "as long as".
     """
 
     _prepare_real_ingest(tmp_path, monkeypatch)
     _clear_recognition_retry_overrides(monkeypatch)
-    if budget is not None:
-        monkeypatch.setenv(KB_DEEPDOC_RETRY_BUDGET_SECONDS, str(budget))
     start = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
     _freeze_kb_task_clock(monkeypatch, start)
     _fail_recognition_on(monkeypatch, [(True, RECOGNITION_REASON, hinted)])
-    withdrawal = MagicMock()
-    monkeypatch.setattr(
-        "xagent.web.jobs.kb_tasks._withdraw_staged_document_for_deferral", withdrawal
-    )
 
     SessionLocal = _init_test_db(tmp_path / "kb-recognition-budget-hint.db")
     db = SessionLocal()
@@ -3575,20 +3530,22 @@ def test_kb_document_job_fails_at_once_when_the_wait_exceeds_the_budget(
             document_existed_before=False,
         )
 
-        with pytest.raises(BackgroundJobHandlerError) as raised:
+        with pytest.raises(BackgroundJobDeferred) as raised:
             handle_kb_ingest_document(db, job)
 
-        assert raised.value.retryable is False
-        assert raised.value.result["message"] == f"{expected}{RECOGNITION_REASON}"
-        # Nothing was withdrawn for a wait that was never going to happen.
-        assert not withdrawal.called
+        assert raised.value.delay_seconds == expected_delay
+        assert f"retrying in {expected_delay} s (retry 1 of 5)" in str(raised.value)
+        db.refresh(job)
+        if adopted:
+            assert _deepdoc_remote_not_before(job) == start + timedelta(seconds=86400)
+        else:
+            assert _deepdoc_remote_not_before(job) is None
+        # Withdrawn like any other wait, so the row is not left for the retry to
+        # inherit; the staged file and the target reservation stay for it.
         assert _listed_document_ids("budget_hint_kb", int(user.id)) == []
         assert _collection_metadata("budget_hint_kb") is None
-        assert not staged_file.exists()
+        assert staged_file.exists()
         assert not target_file.exists()
-        db.refresh(job)
-        assert _DEEPDOC_REMOTE_FIRST_WAIT_KEY not in job.payload
-        assert _DEEPDOC_REMOTE_NOT_BEFORE_KEY not in job.payload
     finally:
         db.close()
 

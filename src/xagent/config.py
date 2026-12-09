@@ -2322,8 +2322,9 @@ def get_kb_deepdoc_retry_budget_seconds() -> int:
 
     Counted from the job's first wait, not from its creation: the queue time
     before that belongs to the backlog. A job whose budget is spent fails
-    instead of deferring again, and so does one whose service asks for a longer
-    wait than what is left -- the staged file, the target reservation and the
+    instead of deferring again; one whose service asks for a longer wait than
+    what is left is retried on the job's own backoff instead, until its attempts
+    or this budget run out -- the staged file, the target reservation and the
     reference it holds are not parked for longer than this.
     """
     return _get_positive_int_env(KB_DEEPDOC_RETRY_BUDGET_SECONDS, 24 * 60 * 60)

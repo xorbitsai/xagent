@@ -1494,6 +1494,7 @@ _GOOGLE_READS: Mapping[str, tuple[str, dict[str, Any], tuple[Assertion, ...]]] =
             "query": (
                 "name = 'xagent-smoke-seed' and "
                 "mimeType = 'application/vnd.google-apps.folder' and "
+                "'root' in parents and "
                 "trashed = false"
             ),
             "max_results": 10,
@@ -1813,6 +1814,9 @@ def test_google_drive_declares_its_sweep() -> None:
             {
                 "query": FixtureRef("google-drive.write_sweep_query"),
                 "max_results": 100,
+                # Oldest first, so 100 newer leftovers cannot hide an older
+                # one from the page the sweep judges.
+                "order_by": "modifiedTime",
             },
             assertions=(StatusSuccess(), HasKeys((), ("files",))),
         ),
@@ -2017,13 +2021,10 @@ def _drive_list_service(files: list[dict[str, Any]]) -> Mock:
 
 
 def _drive_search() -> str:
-    return google_drive.google_drive_search(
-        query=(
-            "name = 'xagent-smoke-seed' and "
-            "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        ),
-        max_results=10,
-    )
+    # The declaration is the only copy of the query, so this call cannot drift
+    # from the arguments the check is expected to declare.
+    _, arguments, _ = _GOOGLE_READS["google-drive.search_seed_folder"]
+    return google_drive.google_drive_search(**arguments)
 
 
 def test_google_drive_search_output_satisfies_its_declaration(

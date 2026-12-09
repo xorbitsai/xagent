@@ -82,7 +82,12 @@ class _HttpResponse:
         self.reason = "error"
 
 
-def _drive_http_error(status: int, message: str, reason: str):
+def _drive_http_error(
+    status: int,
+    message: str,
+    reason: str,
+    uri: str = "https://www.googleapis.com/drive/v3/files/f1?alt=json",
+):
     from googleapiclient.errors import HttpError
 
     body = {
@@ -95,7 +100,7 @@ def _drive_http_error(status: int, message: str, reason: str):
     return HttpError(
         _HttpResponse(status),
         json.dumps(body).encode("utf-8"),
-        uri="https://www.googleapis.com/drive/v3/files/f1?alt=json",
+        uri=uri,
     )
 
 
@@ -633,7 +638,33 @@ def test_search_returns_error_payload_on_failure(monkeypatch):
     result = json.loads(google_drive.google_drive_search("x"))
 
     assert result["status"] == "error"
-    assert "quota exceeded" in result["message"]
+    # No HTTP status to summarize, so the exception's own text is returned.
+    assert result["message"] == "quota exceeded"
+
+
+def test_search_reports_a_google_error_without_the_request_url(monkeypatch):
+    """Drive's HttpError prints the whole request URI, query included; the
+    tool returns Google's status, message and reason instead."""
+    service = _mock_drive_service(monkeypatch)
+    api_message = "Sorting is not supported for queries with fullText terms."
+    service.files.return_value.list.return_value.execute.side_effect = (
+        _drive_http_error(
+            400,
+            api_message,
+            "badRequest",
+            uri=(
+                "https://www.googleapis.com/drive/v3/files?alt=json"
+                "&q=secret-term&orderBy=modifiedTime+desc"
+            ),
+        )
+    )
+
+    result = json.loads(google_drive.google_drive_search("name contains 'secret-term'"))
+
+    assert result["status"] == "error"
+    assert result["message"] == f"HTTP 400 {api_message} (reason: badRequest)"
+    assert "secret-term" not in result["message"]
+    assert "googleapis.com" not in result["message"]
 
 
 def test_search_validates_max_results_before_building_service(monkeypatch):
@@ -732,7 +763,8 @@ def test_search_says_more_results_exist_when_the_page_has_a_next_token(monkeypat
         "nextPageToken": "token-2",
     }
 
-    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+    response = google_drive.google_drive_search("name contains 'plan'")
+    result = json.loads(response)
 
     assert result["files"] == [{"id": "f1", "name": "plan.txt"}]
     assert result["truncated"] is False
@@ -740,6 +772,49 @@ def test_search_says_more_results_exist_when_the_page_has_a_next_token(monkeypat
     assert result["note"].startswith(
         "Google Drive reported more results beyond this response"
     )
+    # Nothing was cut and the page is small, so a larger page may help.
+    assert "raise max_results (up to 1000)" in result["note"]
+    assert len(response) <= google_drive.get_tool_max_output_length()
+
+
+def test_search_drops_the_larger_page_suggestion_at_the_maximum(monkeypatch):
+    """At max_results=1000 there is no larger page to suggest, so the note
+    only says to narrow the query."""
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "plan.txt"}],
+        "nextPageToken": "token-2",
+    }
+
+    response = google_drive.google_drive_search(
+        "name contains 'plan'", max_results=1000
+    )
+    result = json.loads(response)
+
+    assert result["more_results"] is True
+    assert "max_results" not in result["note"]
+    assert "Narrow the query" in result["note"]
+    assert len(response) <= google_drive.get_tool_max_output_length()
+
+
+def test_search_drops_the_larger_page_suggestion_for_an_empty_page_at_the_maximum(
+    monkeypatch,
+):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [],
+        "nextPageToken": "token-2",
+    }
+
+    response = google_drive.google_drive_search(
+        "name contains 'plan'", max_results=1000
+    )
+    result = json.loads(response)
+
+    assert result["more_results"] is True
+    assert "max_results" not in result["note"]
+    assert "more specific query" in result["note"]
+    assert len(response) <= google_drive.get_tool_max_output_length()
 
 
 @pytest.mark.parametrize("order_by", ["modifiedTime desc", "modifiedTime"])
@@ -753,19 +828,99 @@ def test_search_sends_the_order_by_it_was_given(monkeypatch, order_by):
     assert kwargs["orderBy"] == order_by
 
 
-def test_search_sends_no_order_by_by_default(monkeypatch):
-    """No order_by means no orderBy request parameter: Drive refuses to sort
-    a query with a fullText term, so an empty one has to stay empty. A None
-    value is what googleapiclient drops before building the request."""
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "name contains 'x'",
+        # A value that merely spells the term is not the term.
+        "name contains 'fullText notes'",
+        "properties has { key='fullText' and value='x' }",
+        "name contains 'O\\'Brien fullText'",
+        # A different identifier that starts with the same letters.
+        "fullTextBackup = 'x'",
+    ],
+)
+def test_search_orders_by_newest_first_by_default(monkeypatch, query):
+    """An empty order_by leaves the order to this tool, not to Drive: an
+    unsorted page has no order to read the newest file from, so every query
+    Drive can sort is sent newest first. The query goes out unchanged."""
     service = _mock_drive_service(monkeypatch)
     service.files.return_value.list.return_value.execute.return_value = {"files": []}
 
-    google_drive.google_drive_search("fullText contains 'budget'")
+    google_drive.google_drive_search(query)
+
+    kwargs = service.files.return_value.list.call_args.kwargs
+    assert kwargs["orderBy"] == "modifiedTime desc"
+    assert kwargs["q"] == (query or None)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "fullText contains 'x'",
+        "FULLTEXT contains 'x'",
+        "not fullText contains 'x'",
+        "name contains 'a' and (fullText contains 'b' or starred = true)",
+        # Two backslashes are a literal backslash, so the quote after them
+        # ends the value and the second condition is a real fullText term.
+        "name contains 'tail\\\\' and fullText contains 'x'",
+        # Quotes the tool description's escaping cannot pair up: Drive is the
+        # only authority on whether the query is valid, so no order is sent.
+        "name contains \"O'Brien\" and fullText contains 'b'",
+        "name contains 'O'Brien'",
+    ],
+)
+def test_search_leaves_a_fulltext_query_to_drive_relevance(monkeypatch, query):
+    """Drive ranks fullText matches by relevance and refuses an orderBy, so an
+    empty order_by sends none for a query that has -- or may have -- a
+    fullText term. The query goes out unchanged."""
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {"files": []}
+
+    google_drive.google_drive_search(query)
 
     kwargs = service.files.return_value.list.call_args.kwargs
     # Either "no orderBy keyword" or "orderBy=None" is fine: googleapiclient
     # drops a None value before building the request.
     assert kwargs.get("orderBy") is None
+    assert kwargs["q"] == query
+
+
+@pytest.mark.parametrize("order_by", ["modifiedTime desc", "modifiedTime"])
+def test_search_refuses_to_sort_a_fulltext_query(monkeypatch, order_by):
+    """Drive answers an orderBy on a fullText query with a 400, so the
+    combination is refused before any service is built, like a value this
+    tool does not offer."""
+    get_service = Mock()
+    monkeypatch.setattr(google_drive, "get_drive_service", get_service)
+
+    result = json.loads(
+        google_drive.google_drive_search(
+            "fullText contains 'budget'", order_by=order_by
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "fullText" in result["message"]
+    assert "cannot sort" in result["message"]
+    get_service.assert_not_called()
+
+
+def test_search_sends_an_explicit_order_even_when_fulltext_cannot_be_ruled_out(
+    monkeypatch,
+):
+    """A query whose quotes the helper cannot pair up is not refused: it is
+    sent with the caller's order and Drive decides whether it is valid."""
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {"files": []}
+
+    google_drive.google_drive_search(
+        'name contains "O\'Brien"', order_by="modifiedTime desc"
+    )
+
+    kwargs = service.files.return_value.list.call_args.kwargs
+    assert kwargs["orderBy"] == "modifiedTime desc"
 
 
 @pytest.mark.parametrize("order_by", ["createdTime desc", "modifiedTime DESC", "name"])
@@ -973,7 +1128,31 @@ def test_search_keeps_the_flags_and_note_when_the_output_is_capped(monkeypatch):
         "Google Drive did not search every shared drive for this request"
     )
     assert "Google Drive reported more results beyond this response" in note
+    # The cap already cut files, so a larger page cannot be the fix.
+    assert "max_results" not in note
+    assert "Narrow the query" in note
     assert len(response) <= 3000
+
+
+def test_search_reports_a_capped_page_even_when_every_file_was_cut(monkeypatch):
+    """The raw page had a file, so the response says truncated and keeps the
+    more_results possibility; it must not read as "no files matched"."""
+    monkeypatch.setattr(google_drive, "get_tool_max_output_length", lambda: 1000)
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "x" * 2000, "mimeType": "text/plain"}],
+        "nextPageToken": "token-2",
+    }
+
+    response = google_drive.google_drive_search("x")
+    result = json.loads(response)
+
+    assert result["files"] == []
+    assert result["truncated"] is True
+    assert result["more_results"] is True
+    assert "No files matched" not in result["note"]
+    assert "Narrow the query" in result["note"]
+    assert len(response) <= 1000
 
 
 async def test_search_tool_description_explains_the_order_and_the_last_editor():
@@ -982,20 +1161,28 @@ async def test_search_tool_description_explains_the_order_and_the_last_editor():
     tool = tools["google_drive_search"]
     assert "order_by" in tool.inputSchema["properties"]
     description = " ".join(tool.description.split())
-    assert "modifiedTime desc" in description
-    # lastModifyingUser is the last editor only, not every editor.
-    assert "lastModifyingUser" in description
-    assert "the last editor, not everyone who edited it" in description
+    # The default order is now newest first, not "no order".
+    assert "newest modified first by default" in description
+    assert 'order_by="modifiedTime desc"' in description
+    assert 'order_by="modifiedTime" is oldest first' in description
     # The sort Drive refuses to combine with an order.
     assert "fullText" in description
+    assert "ranked by relevance and cannot be sorted" in description
+    # lastModifyingUser is the last editor only, not every editor.
+    assert "lastModifyingUser" in description
+    assert "only the last editor" in description
     # One page per call, and how the caller learns there are more.
     assert "max_results" in description
     assert "more_results" in description
-    # A capped output carries no note, so the description has to say that
-    # raising max_results will not fix it.
+    assert "raise max_results if it is below 1000 and the output was not truncated" in (
+        description
+    )
+    # A capped output is only fixed by narrowing the query.
     assert "truncated" in description
-    assert "check it separately" in description
-    assert "a larger max_results will not help" in description
+    assert "the output was too large and files were cut" in description
+    assert "narrow the query" in description
+    # The description must not claim a scope this app does not have.
+    assert "drive.file" not in description
 
 
 # Example texts for these errors. The code keys on the status and the reason,

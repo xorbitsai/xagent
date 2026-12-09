@@ -192,11 +192,10 @@ class TestKbAccessControlContract:
     ) -> None:
         """Config saves stay a denial: the body is settings, with no name field.
 
-        The other ``allow_create=True`` callers answer 409 because the user just
-        typed the name and can type another. This one is reached from the settings
-        panel of a knowledge base the caller already sees, so a foreign name is an
-        access attempt -- and "pick a different name" would point at an input the
-        form does not have. Hence ``taken_name_is_conflict=False``.
+        The settings panel only opens for a collection the caller already sees,
+        so a foreign name is an access attempt rather than someone naming a new
+        collection. A name no collection holds must answer the same way, or the
+        status would tell the caller which names exist.
         """
         t1 = _register_and_login(
             client, "ac_cfg_t1", "pw-g1-123", "ac_cfg_t1@example.com"
@@ -220,6 +219,17 @@ class TestKbAccessControlContract:
         # Still no name-picking advice, and still no owner id.
         assert "different name" not in detail
         assert "user_" not in detail
+
+        missing_name = "ac_config_missing_coll"
+        missing = client.post(
+            f"/api/kb/collections/{missing_name}/config",
+            json={"embedding_model_id": "text-embedding-v4"},
+            headers={"Authorization": f"Bearer {t2}"},
+        )
+        assert missing.status_code == 403, missing.text
+        assert missing.json()["detail"].replace(
+            missing_name, "<name>"
+        ) == detail.replace(coll, "<name>")
 
     @pytest.mark.parametrize(
         "slug, path, style",

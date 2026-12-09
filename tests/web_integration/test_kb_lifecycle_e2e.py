@@ -524,10 +524,22 @@ class TestKBLifecycleE2E:
         self,
         client: TestClient,
         auth_headers: dict[str, str],
+        sample_lifecycle_files: tuple[dict[str, str], str],
     ):
         """Test saving and retrieving collection configuration."""
         _log("\n=== START test_collection_config_management ===")
+        files, temp_dir = sample_lifecycle_files
         collection_name = "e2e_config_test"
+
+        # Config saves do not create the collection, so ingest one first.
+        with open(files["document1.txt"], "rb") as f:
+            ingest_response = client.post(
+                "/api/kb/ingest",
+                files={"file": ("document1.txt", f, "text/plain")},
+                data={"collection": collection_name},
+                headers=auth_headers,
+            )
+        assert ingest_response.status_code == 200, http_detail(ingest_response)
 
         # Save collection config
         _log("Saving config...")

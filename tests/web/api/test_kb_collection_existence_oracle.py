@@ -1,7 +1,7 @@
 """A non-admin must not learn whether another user's collection name exists."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -85,8 +85,15 @@ CASES = [
     ),
 ]
 
+# save-config never creates the name: its settings panel only opens for a
+# collection the caller already sees, and the body has no name field.
+SAVE_CONFIG = pytest.param(
+    lambda c, n: c.post(f"/api/kb/collections/{n}/config", json={}),
+    id="save_config",
+)
 
-@pytest.mark.parametrize("send", CASES)
+
+@pytest.mark.parametrize("send", [*CASES, SAVE_CONFIG])
 def test_foreign_and_missing_look_alike(collection_listing, send):
     client = _client(_user(False))
     foreign = send(client, FOREIGN)
@@ -112,6 +119,17 @@ def test_own_collection_is_not_masked(collection_listing, monkeypatch, send):
     assert not str(detail).startswith("Access denied for collection")
 
 
+def test_own_collection_save_config_is_not_masked(collection_listing, monkeypatch):
+    """Positive control for save-config: the mask must not deny the caller's KB."""
+    facade = SimpleNamespace(save_collection_config=AsyncMock())
+    monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
+
+    response = _client(_user(False)).post("/api/kb/collections/mine/config", json={})
+
+    assert response.status_code == 200
+    facade.save_collection_config.assert_awaited_once()
+
+
 async def test_admin_access_check_unchanged(monkeypatch):
     async def _no_listing(**kwargs):
         raise AssertionError("admin access check must not list collections")
@@ -120,3 +138,16 @@ async def test_admin_access_check_unchanged(monkeypatch):
     admin = _user(True)
     await kb_api._ensure_collection_access(FOREIGN, admin)
     await kb_api._ensure_collection_access(MISSING, admin)
+
+
+def test_admin_save_config_unchanged(monkeypatch):
+    """Positive control: an admin still saves config for an unseen name."""
+    facade = SimpleNamespace(save_collection_config=AsyncMock())
+    monkeypatch.setattr(kb_api, "_get_api_compatibility_facade", lambda: facade)
+
+    response = _client(_user(True)).post(
+        f"/api/kb/collections/{MISSING}/config", json={}
+    )
+
+    assert response.status_code == 200
+    facade.save_collection_config.assert_awaited_once()

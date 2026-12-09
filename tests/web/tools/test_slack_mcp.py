@@ -1691,17 +1691,28 @@ def test_search_messages_reports_a_rate_limited_first_history_page(
     monkeypatch.setattr(slack.requests, "request", request)
     monkeypatch.setattr(slack.time, "sleep", sleep)
 
-    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+    result = json.loads(
+        slack.slack_search_messages(
+            "C0123456789", "deploy", include_thread_replies=False
+        )
+    )
 
-    assert result["status"] == "error"
-    message = result["message"]
+    # Partial-result shape, as the tool description promises: nothing found,
+    # nothing scanned, and why.
+    assert result["status"] == "success"
+    assert result["matches"] == []
+    assert result["truncated"] is True
+    assert result["not_searched"] == ["the channel's history: no messages were scanned"]
+    message = result["error"]
     assert "conversations.history" in message
     assert "Do not call Slack tools again right away" in message
     assert "Client Error" not in message
     if retry_after is None:
         assert "Retry-After" not in message
+        assert "retry_after" not in result
     else:
         assert f"Retry-After: {retry_after} seconds" in message
+        assert result["retry_after"] == int(retry_after)
     request.assert_called_once()
     sleep.assert_not_called()
 
@@ -1719,9 +1730,11 @@ def test_search_messages_reports_the_second_rate_limit_after_one_retry(monkeypat
 
     result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
 
-    assert result["status"] == "error"
-    assert "conversations.history" in result["message"]
-    assert "Retry-After: 3 seconds" in result["message"]
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert result["retry_after"] == 3
+    assert "conversations.history" in result["error"]
+    assert "Retry-After: 3 seconds" in result["error"]
     assert request.call_count == 2
     sleep.assert_called_once_with(2)
 
@@ -1923,6 +1936,10 @@ def test_search_messages_flags_truncation_for_a_thread_with_over_200_replies(
     assert result["status"] == "success"
     assert result["matches"] == []
     assert result["truncated"] is True
+    # Not "over 200": this app may get as few as 15 replies per page.
+    assert result["not_searched"] == [
+        "later replies in threads that had more replies than one page"
+    ]
 
 
 def test_search_messages_rejects_empty_query():
@@ -3471,3 +3488,298 @@ def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
     assert len(lookups) == 3
     named = [m for m in result["messages"] if "user_name" in m]
     assert len(named) < len(result["messages"])
+
+
+# ---------------------------------------------------------------------------
+# Search time budget and rate-limit back-off
+# ---------------------------------------------------------------------------
+
+
+class _FakeClock:
+    """time.monotonic for a test: each Slack request "takes" `per_request`
+    seconds, and every request is checked to start, and to be allowed to
+    finish, before the search's deadline."""
+
+    def __init__(self, monkeypatch, per_request=0.0):
+        self.now = 1000.0
+        self.per_request = per_request
+        self.deadline = self.now + slack.SEARCH_BUDGET_SECONDS
+        # Recorded rather than asserted inside the fake: the code under test
+        # catches exceptions from requests and would swallow an assert.
+        self.overruns: list[str] = []
+        monkeypatch.setattr(slack.time, "monotonic", lambda: self.now)
+
+    def wrap(self, respond):
+        def timed(**kwargs):
+            path = kwargs["url"].rsplit("/", 1)[-1]
+            if self.now + kwargs["timeout"] > self.deadline:
+                self.overruns.append(path)
+            self.now += self.per_request
+            return respond(**kwargs)
+
+        return Mock(side_effect=timed)
+
+
+def _endless_history(**_kwargs):
+    return MockResponse(
+        {
+            "ok": True,
+            "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+            "response_metadata": {"next_cursor": "more"},
+        }
+    )
+
+
+def test_search_stops_at_its_time_budget_and_says_what_was_not_searched(
+    monkeypatch,
+):
+    clock = _FakeClock(monkeypatch, per_request=20)
+    sleep = Mock()
+    monkeypatch.setattr(slack.time, "sleep", sleep)
+    mock_request = clock.wrap(_endless_history)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(
+        slack.slack_search_messages(
+            "C0123456789", "deploy", scan_limit=1000, include_thread_replies=False
+        )
+    )
+
+    assert clock.overruns == []
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    # Requests at +0s, +20s and +40s (the last one with only 5s left); none
+    # after the 45s budget.
+    assert mock_request.call_count == 3
+    assert mock_request.call_args_list[-1].kwargs["timeout"] == pytest.approx(5)
+    assert len(result["matches"]) == 3
+    assert "time limit" in result["error"]
+    assert any("older" in part for part in result["not_searched"])
+    assert clock.now - (clock.deadline - slack.SEARCH_BUDGET_SECONDS) <= 60
+    sleep.assert_not_called()
+
+
+def test_search_budget_also_bounds_thread_replies(monkeypatch):
+    clock = _FakeClock(monkeypatch, per_request=20)
+
+    def respond(*, url, params, **_kwargs):
+        if url.endswith("/conversations.history"):
+            return MockResponse(
+                {
+                    "ok": True,
+                    "messages": [
+                        {"ts": f"1.{i}", "text": "kickoff", "reply_count": 1}
+                        for i in range(1, 6)
+                    ],
+                }
+            )
+        return MockResponse(
+            {"ok": True, "messages": [{"ts": "2.1", "text": "deploy done"}]}
+        )
+
+    mock_request = clock.wrap(respond)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert clock.overruns == []
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    # history at +0s, replies at +20s and +40s; three threads never fetched.
+    assert _paths(mock_request) == [
+        "conversations.history",
+        "conversations.replies",
+        "conversations.replies",
+    ]
+    assert any("3 of 5 threads" in part for part in result["not_searched"])
+
+
+def test_search_name_lookups_share_the_search_budget(monkeypatch):
+    clock = _FakeClock(monkeypatch, per_request=44)
+    mock_request = clock.wrap(
+        lambda **kwargs: (
+            MockResponse(
+                {
+                    "ok": True,
+                    "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+                }
+            )
+            if kwargs["url"].endswith("/conversations.history")
+            else _readable_slack(read_payloads=[])(**kwargs)
+        )
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert clock.overruns == []
+    # The history call left 1s: at most one lookup fits, with a 1s timeout
+    # (the clock wrapper fails the test if any request could overrun).
+    assert result["status"] == "success"
+    assert result["matches"][0]["text"] == "deploy"
+    assert len(mock_request.call_args_list) <= 2
+
+
+def test_search_channel_name_resolution_shares_the_search_budget(monkeypatch):
+    clock = _FakeClock(monkeypatch, per_request=30)
+
+    def respond(**_kwargs):
+        return MockResponse(
+            {
+                "ok": True,
+                "channels": [{"id": "C9999999999", "name": "other"}],
+                "response_metadata": {"next_cursor": "more"},
+            }
+        )
+
+    mock_request = clock.wrap(respond)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_search_messages("#deploys", "deploy"))
+
+    assert clock.overruns == []
+    assert result["status"] == "error"
+    assert "time limit" in result["message"]
+    assert mock_request.call_count == 2
+
+
+def test_search_does_not_sleep_past_its_budget_on_a_rate_limit(monkeypatch):
+    clock = _FakeClock(monkeypatch)
+    sleep = Mock()
+    monkeypatch.setattr(slack.time, "sleep", sleep)
+    responses = iter(
+        [
+            MockResponse(
+                {
+                    "ok": True,
+                    "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+                    "response_metadata": {"next_cursor": "more"},
+                }
+            ),
+            MockResponse(status_code=429, headers={"Retry-After": "10"}),
+            # Only reached if the 429 was slept on and retried.
+            MockResponse({"ok": True, "messages": []}),
+        ]
+    )
+
+    def respond(**_kwargs):
+        response = next(responses)
+        if response.status_code == 200 and clock.now == 1000.0:
+            clock.now += 40  # the first page leaves 5s of budget
+        return response
+
+    monkeypatch.setattr(slack.requests, "request", Mock(side_effect=respond))
+
+    result = json.loads(
+        slack.slack_search_messages(
+            "C0123456789", "deploy", include_thread_replies=False
+        )
+    )
+
+    sleep.assert_not_called()
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert result["retry_after"] == 10
+    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert any("older" in part for part in result["not_searched"])
+
+
+def test_each_429_is_logged_with_method_and_retry_after(monkeypatch, caplog):
+    """Both the 429 that is waited out and the one that ends the call are
+    logged, so the log shows each wait; never message text or the token."""
+    request = Mock(
+        side_effect=[
+            MockResponse(status_code=429, headers={"Retry-After": "2"}),
+            MockResponse(status_code=429, headers={"Retry-After": "90"}),
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", request)
+    monkeypatch.setattr(slack.time, "sleep", Mock())
+    caplog.set_level("WARNING", logger="slack-mcp")
+
+    with pytest.raises(slack._SlackRateLimitError):
+        slack._request("GET", "conversations.history", params={"channel": "C1"})
+
+    rate_limit_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "WARNING" and "429" in r.getMessage()
+    ]
+    assert len(rate_limit_logs) == 2
+    assert all("conversations.history" in m for m in rate_limit_logs)
+    assert rate_limit_logs[0].endswith(" 2")
+    assert rate_limit_logs[1].endswith(" 90")
+    assert "xoxb-test-token" not in caplog.text
+
+
+def test_search_reports_retry_after_when_a_thread_is_rate_limited(monkeypatch):
+    request = Mock(
+        side_effect=[
+            MockResponse(
+                {
+                    "ok": True,
+                    "messages": [
+                        {"ts": f"1.{i}", "text": "kickoff", "reply_count": 1}
+                        for i in range(1, 4)
+                    ],
+                }
+            ),
+            MockResponse(status_code=429, headers={"Retry-After": "60"}),
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", request)
+
+    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert result["truncated"] is True
+    assert result["retry_after"] == 60
+    assert any("3 of 3 threads" in part for part in result["not_searched"])
+
+
+def test_search_description_explains_partial_results():
+    doc = " ".join(slack.slack_search_messages.__doc__.split())
+    assert "retry_after" in doc
+    assert "not_searched" in doc
+    assert "single most likely channel" in doc
+    assert "do not start another search" in doc
+    # Each tool call runs in a fresh process, so nothing remembers an earlier
+    # 429: the description must not promise that a re-call fails locally.
+    assert "fail at once" not in doc
+
+
+def test_search_returns_a_partial_result_when_the_budget_ends_before_history(
+    monkeypatch,
+):
+    clock = _FakeClock(monkeypatch, per_request=45)
+
+    def respond(**_kwargs):
+        return MockResponse(
+            {"ok": True, "channels": [{"id": "C0123456789", "name": "deploys"}]}
+        )
+
+    mock_request = clock.wrap(respond)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_search_messages("#deploys", "deploy"))
+
+    assert clock.overruns == []
+    assert _paths(mock_request) == ["conversations.list"]
+    assert result["status"] == "success"
+    assert result["matches"] == []
+    assert result["truncated"] is True
+    assert "time limit" in result["error"]
+    assert "retry_after" not in result
+    assert result["not_searched"] == ["the channel's history: no messages were scanned"]
+
+
+def test_search_first_page_membership_error_is_still_an_error(monkeypatch):
+    monkeypatch.setattr(
+        slack.requests,
+        "request",
+        Mock(return_value=MockResponse({"ok": False, "error": "not_in_channel"})),
+    )
+
+    result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert result["status"] == "error"
+    assert "not_in_channel" in result["message"]

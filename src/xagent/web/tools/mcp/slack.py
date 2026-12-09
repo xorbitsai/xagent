@@ -30,6 +30,12 @@ MAX_RETRY_AFTER_SECONDS = 30
 # for in one call — a channel history page can contain many threaded parents,
 # and each one is a separate conversations.replies call.
 MAX_SEARCH_THREADS = 20
+# Wall-clock budget for one slack_search_messages call, including channel
+# name resolution, history pages, thread replies and the name/permalink
+# lookups. A Toby question must be answered within 60 seconds; 45 leaves the
+# model about 15 seconds to write the answer. Each request's timeout is cut to
+# what is left, and a 429 is never waited out past it.
+SEARCH_BUDGET_SECONDS = 45
 _UPLOAD_ALLOWED_DIRS_ENV_VAR = "XAGENT_SLACK_FILE_ALLOWED_DIRS"
 _CHANNEL_ACCESS_POLICY_ENV_VAR = "XAGENT_SLACK_CHANNEL_ACCESS_POLICY"
 _READ_CAPABILITY = "read"
@@ -183,7 +189,7 @@ def _normalize_channel(channel: str) -> str:
     return f"#{value}"
 
 
-def _resolve_channel_id(channel: str) -> str:
+def _resolve_channel_id(channel: str, deadline: float | None = None) -> str:
     """Resolve a channel id, bare name, or "#name" to a real Slack channel id.
 
     Unlike chat.postMessage (which Slack resolves names for natively), the
@@ -191,6 +197,7 @@ def _resolve_channel_id(channel: str) -> str:
     channel id — a name has to be looked up via conversations.list first.
     DM and group-DM ids have no name form and always match
     _SLACK_ID_PATTERN, so they pass through unchanged.
+    deadline: see _request.
     """
     value = channel.strip()
     if _SLACK_ID_PATTERN.match(value):
@@ -207,7 +214,7 @@ def _resolve_channel_id(channel: str) -> str:
         }
         if cursor:
             params["cursor"] = cursor
-        result = _request("GET", "conversations.list", params=params)
+        result = _request("GET", "conversations.list", params=params, deadline=deadline)
         for candidate in result.get("channels") or []:
             if str(candidate.get("name") or "").lower() == name:
                 return _authorize_channel_id(str(candidate.get("id")))
@@ -336,6 +343,8 @@ class _SlackRateLimitError(_SlackActionableError):
     """Slack returned HTTP 429 and the connector has no retry left."""
 
     def __init__(self, method: str, retry_after: int | None) -> None:
+        self.method = method
+        self.retry_after = retry_after
         wait = (
             f" Retry-After: {retry_after} seconds." if retry_after is not None else ""
         )
@@ -347,6 +356,17 @@ class _SlackRateLimitError(_SlackActionableError):
         )
 
 
+class _SlackTimeBudgetError(_SlackActionableError):
+    """A call's overall time budget ran out before this request."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"Stopped at the {SEARCH_BUDGET_SECONDS}-second time limit for one "
+            "Slack search. Answer with the results already collected and tell "
+            "the user what was not searched."
+        )
+
+
 def _request(
     method: str,
     path: str,
@@ -355,6 +375,7 @@ def _request(
     json_data: dict[str, Any] | None = None,
     retry_on_429: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Call a Slack Web API method.
 
@@ -368,7 +389,11 @@ def _request(
     A 429 with a small Retry-After gets one retry, unless retry_on_429 is
     False (an optional lookup that should give up rather than wait). A
     terminal 429 becomes an actionable error that tells callers to wait.
+    Every 429 is logged with the method and its Retry-After.
     timeout bounds each HTTP attempt (seconds).
+    deadline (a time.monotonic() value) bounds the whole call: no request
+    starts after it, each attempt's timeout is cut to what is left, and a
+    429 whose Retry-After would run past it is not waited out.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -384,13 +409,20 @@ def _request(
                 request_channel = request_data.get(channel_key)
                 if isinstance(request_channel, str):
                     _authorize_channel_id(request_channel)
+        attempt_timeout: float = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("Slack %s not sent: time budget spent", path)
+                raise _SlackTimeBudgetError()
+            attempt_timeout = min(timeout, remaining)
         response = requests.request(
             method=method,
             url=f"{SLACK_BASE_URL}/{path}",
             headers=_headers(),
             params=params,
             json=json_data,
-            timeout=timeout,
+            timeout=attempt_timeout,
         )
         # Never consume a response received after the grant expired while the
         # request was in flight, including a 429 that would otherwise sleep.
@@ -403,11 +435,16 @@ def _request(
             retry_after = None
         if retry_after is not None and retry_after < 0:
             retry_after = None
+        logger.warning(
+            "Slack rate limited %s (HTTP 429), Retry-After: %s", path, retry_after
+        )
         if (
             attempt == 0
             and retry_on_429
             and retry_after is not None
             and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
+            # Never sleep past the caller's deadline.
+            and (deadline is None or time.monotonic() + retry_after < deadline)
         ):
             time.sleep(retry_after)
             continue
@@ -542,6 +579,7 @@ def _request_requiring_membership(
     params: dict[str, Any] | None = None,
     json_data: dict[str, Any] | None = None,
     membership_already_proven: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Call a Slack endpoint that can fail because the bot is not a member of
     the channel, and raise an actionable error if it does.
@@ -588,7 +626,9 @@ def _request_requiring_membership(
     if membership_already_proven:
         not_a_member_codes = not_a_member_codes - _AMBIGUOUS_NOT_A_MEMBER_CODES
     try:
-        return _request(method, path, params=params, json_data=json_data)
+        return _request(
+            method, path, params=params, json_data=json_data, deadline=deadline
+        )
     except _SlackAPIError as e:
         if e.code not in not_a_member_codes:
             raise
@@ -887,8 +927,11 @@ class _ReadableReferences:
     still stop the read.
     """
 
-    def __init__(self, channel_id: str) -> None:
+    def __init__(self, channel_id: str, deadline: float | None = None) -> None:
+        """deadline: an outer time.monotonic() limit (a search's budget) that
+        the lookups' own budget must not run past."""
         self._channel_id = channel_id
+        self._outer_deadline = deadline
         self._workspace_url: str | None = None
         self._workspace_url_loaded = False
         self._channel_name: str | None = None
@@ -904,6 +947,8 @@ class _ReadableReferences:
         now = time.monotonic()
         if self._deadline is None:
             self._deadline = now + LOOKUP_BUDGET_SECONDS
+            if self._outer_deadline is not None:
+                self._deadline = min(self._deadline, self._outer_deadline)
         remaining = self._deadline - now
         if remaining <= 0:
             logger.info("Slack reference lookups stopped: time budget spent")
@@ -1373,8 +1418,9 @@ def slack_search_messages(
     scan_limit: max messages to scan from the conversation's history to look
     for matches in (default 200, capped at 1000) — distinct from `limit`,
     which bounds the result count, not the scan depth. Each thread's replies
-    are scanned up to 200 per thread regardless of scan_limit; a thread with
-    more replies than that may under-report matches in its tail.
+    are scanned one page per thread regardless of scan_limit (Slack may
+    return as few as 15 replies per page); a thread with more replies than
+    that page may under-report matches in its tail.
     This only scans the given conversation's own history, up to scan_limit
     most recent messages — it is not a Slack workspace-wide search, which
     needs a user-token search:read scope this bot-token connector does not
@@ -1387,12 +1433,25 @@ def slack_search_messages(
     against the raw message text, where a mentioned person appears as
     "<@U…>", not as the "@name" the read results show; to find messages
     mentioning someone, search for their id (from "mentions" or "user").
+    Partial results: one call stops after about 45 seconds, and Slack may
+    allow this app as little as one history or thread request per minute.
+    A call cut short still succeeds with the matches found so far,
+    truncated=true, an "error" saying why, and "not_searched" listing what
+    was not scanned (older history, thread replies); when Slack rate
+    limited it, "retry_after" says how many seconds to wait. After such a
+    result, answer right away with what was found: do not start another
+    search (in this channel or any other) for the same answer, and do not
+    read the channel's history or threads instead. Tell the user which
+    channels, and which parts of them, were not searched (by channel name,
+    never by id), and that they can ask again later. When several channels
+    could hold the answer, search the single most likely channel first.
     """
     needle = query.strip().lower()
     if not needle:
         return _error("query must not be empty")
+    deadline = time.monotonic() + SEARCH_BUDGET_SECONDS
     try:
-        channel_id = _resolve_channel_id(channel)
+        channel_id = _resolve_channel_id(channel, deadline=deadline)
         max_scan = max(1, min(int(scan_limit), 1000))
         max_matches = max(1, min(int(limit), 1000))
         matches: list[dict[str, Any]] = []
@@ -1402,6 +1461,7 @@ def slack_search_messages(
         scanned = 0
         cursor: str | None = None
         scan_error: Exception | None = None
+        history_read = False
 
         for _ in range(MAX_PAGES):
             params: dict[str, Any] = {
@@ -1412,13 +1472,19 @@ def slack_search_messages(
                 params["cursor"] = cursor
             try:
                 result = _request_requiring_membership(
-                    "GET", "conversations.history", params=params
+                    "GET", "conversations.history", params=params, deadline=deadline
                 )
             except Exception as page_exc:
                 if isinstance(page_exc, _SlackChannelAccessDenied):
                     raise
-                if cursor is None:
+                if cursor is None and not isinstance(
+                    page_exc, (_SlackRateLimitError, _SlackTimeBudgetError)
+                ):
                     raise
+                # A rate limit or a spent budget on the first page is still a
+                # partial result (nothing scanned yet, and why), as the tool
+                # description promises; any other first-page failure (not a
+                # member, missing scope, ...) stays an error.
                 # Mirrors slack_list_channels/slack_list_direct_messages: a
                 # mid-pagination failure must not discard the matches
                 # already found on earlier pages. Unlike those two, this
@@ -1430,6 +1496,7 @@ def slack_search_messages(
                 )
                 scan_error = _prefer_actionable_error(scan_error, page_exc)
                 break
+            history_read = True
             for m in result.get("messages") or []:
                 scanned += 1
                 text = str(m.get("text") or "")
@@ -1449,6 +1516,7 @@ def slack_search_messages(
                 break
 
         threads_scanned = 0
+        threads_failed = 0
         thread_replies_truncated = False
         # Stop after an actionable history error. A membership or scope
         # problem can affect the whole search, and a rate limit asks callers
@@ -1474,10 +1542,12 @@ def slack_search_messages(
                         # succeeded for this same channel_id, which proves
                         # membership — see the parameter's docstring.
                         membership_already_proven=True,
+                        deadline=deadline,
                     )
                 except Exception as thread_exc:
                     if isinstance(thread_exc, _SlackChannelAccessDenied):
                         raise
+                    threads_failed += 1
                     logger.warning(
                         f"Slack thread search failed for {thread_ts}: {thread_exc}"
                     )
@@ -1524,7 +1594,8 @@ def slack_search_messages(
         # False the caller opted out, so leftover threaded parents are not
         # missing coverage.
         truncated = (
-            len(matches) > max_matches
+            not history_read
+            or len(matches) > max_matches
             or bool(cursor)
             or (
                 include_thread_replies
@@ -1535,16 +1606,50 @@ def slack_search_messages(
                 )
             )
         )
-        refs = _ReadableReferences(channel_id)
+        # What a truncated result left out, in words the model can pass on.
+        not_searched: list[str] = []
+        if not history_read:
+            not_searched.append("the channel's history: no messages were scanned")
+        if cursor:
+            not_searched.append(
+                f"older history: only the {scanned} most recent messages were scanned"
+            )
+        if include_thread_replies:
+            unscanned_threads = len(threaded_parents) - (
+                threads_scanned - threads_failed
+            )
+            if unscanned_threads > 0:
+                not_searched.append(
+                    f"replies in {unscanned_threads} of {len(threaded_parents)} "
+                    "threads in the scanned history"
+                )
+            if thread_replies_truncated:
+                not_searched.append(
+                    "later replies in threads that had more replies than one page"
+                )
+        partial: dict[str, Any] = {}
+        if scan_error is not None:
+            partial["error"] = str(scan_error)
+        if (
+            isinstance(scan_error, _SlackRateLimitError)
+            and scan_error.retry_after is not None
+        ):
+            partial["retry_after"] = scan_error.retry_after
+        if truncated and not_searched:
+            partial["not_searched"] = not_searched
+        if isinstance(scan_error, _SlackTimeBudgetError):
+            logger.warning("Slack search stopped at its time budget")
+        refs = _ReadableReferences(channel_id, deadline=deadline)
         if not matches or isinstance(scan_error, _SlackActionableError):
             # Nothing to cite, or Slack already said to wait / reconnect /
-            # add the bot: further lookups would only hit the same wall, so
-            # return the matches as Slack gave them.
+            # add the bot, or the time budget is spent: further lookups
+            # would only hit the same wall, so return the matches as Slack
+            # gave them.
             return _success(
                 **refs.channel_fields(with_name=False),
                 matches=matches[:max_matches],
                 truncated=truncated,
-                **({"error": str(scan_error)} if scan_error is not None else {}),
+                **partial,
             )
         readable_matches = [
             refs.message(
@@ -1557,7 +1662,7 @@ def slack_search_messages(
             **refs.channel_fields(),
             matches=readable_matches,
             truncated=truncated,
-            **({"error": str(scan_error)} if scan_error is not None else {}),
+            **partial,
         )
     except Exception as e:
         logger.error(f"Error searching Slack messages in {channel}: {e}")

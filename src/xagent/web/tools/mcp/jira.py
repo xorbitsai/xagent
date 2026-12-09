@@ -3262,6 +3262,13 @@ def _read_changelog_page(
     latest_page_complete = offset + len(result["values"]) >= result["total"]
     if not latest_page_complete and not result["values"]:
         return _error("Jira returned an empty changelog page before the end")
+    # Times of every history on the page, filtered or not, so a caller that
+    # keeps only some changes still knows how far back the page reaches.
+    times = [
+        history["created"]
+        for history in result["values"]
+        if isinstance(history, dict) and isinstance(history.get("created"), str)
+    ]
     return _ChangelogPage(
         histories=result["values"],
         cursors={
@@ -3273,6 +3280,8 @@ def _read_changelog_page(
             "next_start_at": (offset + len(result["values"]))
             if not latest_page_complete
             else None,
+            "oldest_history_at": times[0] if times else None,
+            "newest_history_at": times[-1] if times else None,
         },
     )
 
@@ -3290,7 +3299,9 @@ def jira_list_status_changes(
     pass it as start_at to inspect older history until the requested time
     window is covered. A page may have no status changes even when older
     pages do. If latest_page_complete is false, follow next_start_at on each
-    page until it is true, then page backward. This is historical data,
+    page until it is true, then page backward. oldest_history_at and
+    newest_history_at give the time span of the whole page, including
+    histories with no status change. This is historical data,
     unlike jira_list_transitions, which lists transitions currently available
     to perform.
     """
@@ -3360,6 +3371,7 @@ def _summarize_change(history: dict[str, Any], item: dict[str, Any]) -> dict[str
             start = min(window_start, len(value) - CHANGE_VALUE_MAX_CHARS)
             change[side] = value[start : start + CHANGE_VALUE_MAX_CHARS]
             change[f"{side}_truncated"] = True
+            change[f"{side}_length"] = len(value)
             if start:
                 change[f"{side}_offset"] = start
         else:
@@ -3367,9 +3379,15 @@ def _summarize_change(history: dict[str, Any], item: dict[str, Any]) -> dict[str
     return change
 
 
+def _field_key(name: str) -> str:
+    """A field name or id folded for matching: case, spaces, underscores and
+    hyphens ignored, so "Due date" finds the changelog's "duedate"."""
+    return re.sub(r"[\s_-]", "", name.casefold())
+
+
 def _change_matches(item: dict[str, Any], wanted: set[str]) -> bool:
     names = (item.get("field"), item.get("fieldId"))
-    return any(isinstance(name, str) and name.casefold() in wanted for name in names)
+    return any(isinstance(name, str) and _field_key(name) in wanted for name in names)
 
 
 @mcp.tool()
@@ -3385,30 +3403,38 @@ def jira_list_issue_changes(
     every field, such as description, due date, assignee, components,
     attachments, labels and status.
 
-    Pass fields to keep only some of them, by field name or id, ignoring case
-    (for example ["description", "duedate", "components"]). A value longer
-    than 300 characters is cut to a 300-character window and flagged with
-    from_truncated or to_truncated; when the window does not start at the
-    beginning, from_offset or to_offset gives its start. For text the window
-    opens just before the first character that differs, so it shows the
-    first difference only, not the whole old or new text.
+    Changes on a page are oldest first. Pass fields to keep only some of
+    them, by the field name or id Jira records in the changelog, ignoring
+    case, spaces, underscores and hyphens (for example ["description",
+    "duedate", "assignee", "components", "attachment"]). When no change on a
+    page matches, fields_on_page lists the field names that page does
+    change: if a name you passed is not one of the changelog's names, switch
+    to one of these; otherwise keep paging. A value longer than
+    300 characters is cut to a 300-character window and flagged with
+    from_truncated or to_truncated, with its full length in from_length or
+    to_length; when the window does not start at the beginning, from_offset
+    or to_offset gives its start. When both sides are text, the window opens
+    just before the first character that differs, so it shows the first
+    difference only, not the whole old or new text.
 
     Paging works like jira_list_status_changes: by default fetch the latest
     page, then pass previous_start_at as start_at to read older history until
-    the requested time window is covered. A page may have no matching changes
-    even when older pages do. If latest_page_complete is false, follow
+    oldest_history_at is earlier than the requested window. oldest_history_at
+    and newest_history_at cover every history on the page, so they are set
+    even when fields filtered all of its changes out, and a page may have no
+    matching changes even when older pages do. If latest_page_complete is false, follow
     next_start_at on each page until it is true, then page backward. The
     oldest page can repeat edits already seen on the next page: skip changes
     whose history_id was already read on a newer page. One edit (one
     history_id) can hold several changes to the same field, such as two
     attachments added at once. If a page exceeds the output limit, retry
-    with a smaller limit.
+    with a smaller limit or narrow with fields.
     """
     try:
         page = _read_changelog_page(issue_key, cloud_id, limit, start_at)
         if isinstance(page, str):
             return page
-        wanted = {name.casefold() for name in fields or () if isinstance(name, str)}
+        wanted = {_field_key(name) for name in fields or () if isinstance(name, str)}
         changes = [
             _summarize_change(history, item)
             for history in page.histories
@@ -3416,10 +3442,26 @@ def jira_list_issue_changes(
             for item in history.get("items", [])
             if isinstance(item, dict) and (not wanted or _change_matches(item, wanted))
         ]
-        response = _success(issue_key=issue_key, changes=changes, **page.cursors)
+        extra: dict[str, Any] = {}
+        if wanted and not changes:
+            # Nothing matched: name the fields this page does change, so a
+            # caller who guessed a name ("attachments") can correct it.
+            extra["fields_on_page"] = sorted(
+                {
+                    item["field"]
+                    for history in page.histories
+                    if isinstance(history, dict)
+                    for item in history.get("items", [])
+                    if isinstance(item, dict) and isinstance(item.get("field"), str)
+                }
+            )
+        response = _success(
+            issue_key=issue_key, changes=changes, **extra, **page.cursors
+        )
         if len(response) > get_tool_max_output_length():
             return _bounded_search_error(
-                "Change history page exceeds output limit; retry with a smaller limit",
+                "Change history page exceeds output limit; retry with a smaller "
+                "limit or narrow with fields",
                 get_tool_max_output_length(),
             )
         return response

@@ -3282,6 +3282,8 @@ def test_status_history_reads_latest_page_and_pages_backward(monkeypatch):
         {"at": "2026-10-03T10:00:00.000+0000", "from": "In Progress", "to": "Blocked"}
     ]
     assert latest["previous_start_at"] == 0
+    assert latest["oldest_history_at"] == "2026-10-03T10:00:00.000+0000"
+    assert latest["newest_history_at"] == "2026-10-04T10:00:00.000+0000"
     assert older["status_changes"] == [
         {"at": "2026-10-01T10:00:00.000+0000", "from": "Open", "to": "In Progress"}
     ]
@@ -3559,7 +3561,7 @@ def test_issue_changes_filter_by_field_name_or_id_ignoring_case(monkeypatch):
 
     result = json.loads(
         jira.jira_list_issue_changes(
-            "ENG-1", fields=["components", "DueDate", "fixversions"]
+            "ENG-1", fields=["components", "Due date", "fixversions"]
         )
     )
 
@@ -3568,6 +3570,7 @@ def test_issue_changes_filter_by_field_name_or_id_ignoring_case(monkeypatch):
         "duedate",
         "Fix Version",
     ]
+    assert "fields_on_page" not in result
 
 
 def test_issue_changes_cut_long_values_and_flag_them(monkeypatch):
@@ -3591,6 +3594,7 @@ def test_issue_changes_cut_long_values_and_flag_them(monkeypatch):
 
     assert change["from"] == "a" * limit
     assert change["from_truncated"] is True
+    assert change["from_length"] == limit + 50
     assert change["to"] == "short"
     assert "to_truncated" not in change
 
@@ -3698,6 +3702,73 @@ def test_issue_changes_fall_back_to_raw_values_without_display_strings(monkeypat
     assert (change["from"], change["to"]) == ("1", "2")
 
 
+def test_issue_changes_report_the_page_span_when_the_filter_drops_everything(
+    monkeypatch,
+):
+    history = [
+        {
+            "created": f"2026-12-0{day}T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "summary", "toString": f"v{day}"}],
+        }
+        for day in (1, 2)
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1", fields=["duedate"]))
+
+    assert result["changes"] == []
+    assert result["fields_on_page"] == ["summary"]
+    assert result["oldest_history_at"] == "2026-12-01T10:00:00.000+0000"
+    assert result["newest_history_at"] == "2026-12-02T10:00:00.000+0000"
+
+
+def test_issue_changes_window_starts_at_zero_when_one_side_is_not_text(monkeypatch):
+    long_text = "b" * (jira.CHANGE_VALUE_MAX_CHARS + 100)
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {"field": "description", "fromString": None, "toString": long_text}
+            ],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert change["from"] is None
+    assert change["to"] == long_text[: jira.CHANGE_VALUE_MAX_CHARS]
+    assert change["to_truncated"] is True
+    assert change["to_length"] == len(long_text)
+    assert "to_offset" not in change
+    assert "from_truncated" not in change
+
+
+def test_issue_changes_offsets_differ_when_one_side_is_shorter(monkeypatch):
+    shared = "c" * 390
+    old = shared + "o" * 10  # 400 characters
+    new = shared + "n" * 610  # 1000 characters
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "description", "fromString": old, "toString": new}],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    # The shorter side keeps a full window, so it starts earlier than the other.
+    assert change["from_offset"] == len(old) - jira.CHANGE_VALUE_MAX_CHARS
+    assert change["from"].endswith("o" * 10)
+    assert 0 < change["to_offset"] < 390
+    assert change["to_offset"] > change["from_offset"]
+    assert "n" in change["to"]
+
+
 def test_issue_changes_page_backward_from_the_latest_page(monkeypatch):
     history = [
         {
@@ -3742,6 +3813,7 @@ def test_issue_changes_return_bounded_json_when_page_exceeds_output_cap(monkeypa
     result = json.loads(response)
     assert result["status"] == "error"
     assert "smaller limit" in result["message"]
+    assert "narrow with fields" in result["message"]
 
 
 def test_transition_issue_matches_name_case_insensitively(monkeypatch):

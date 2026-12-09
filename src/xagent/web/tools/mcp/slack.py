@@ -354,6 +354,7 @@ def _request(
     params: dict[str, Any] | None = None,
     json_data: dict[str, Any] | None = None,
     retry_on_429: bool = True,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Call a Slack Web API method.
 
@@ -367,6 +368,7 @@ def _request(
     A 429 with a small Retry-After gets one retry, unless retry_on_429 is
     False (an optional lookup that should give up rather than wait). A
     terminal 429 becomes an actionable error that tells callers to wait.
+    timeout bounds each HTTP attempt (seconds).
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -388,7 +390,7 @@ def _request(
             headers=_headers(),
             params=params,
             json=json_data,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
         # Never consume a response received after the grant expired while the
         # request was in flight, including a 429 that would otherwise sleep.
@@ -848,7 +850,15 @@ def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
 # Bound on users.info lookups per read call: a busy channel page can name
 # many distinct people, and each one is a separate request.
 MAX_NAME_LOOKUPS = 50
-_SLACK_TS_PATTERN = re.compile(r"^\d+\.\d+$")
+# Lookups run after the messages are already in hand, so they get a short
+# per-request timeout and a total time budget per read: past it, the rest of
+# the read keeps raw ids rather than waiting.
+LOOKUP_TIMEOUT_SECONDS = 5
+LOOKUP_BUDGET_SECONDS = 10
+# Slack error codes that are about the one user looked up, not the token or
+# the service: only these let the next lookup go ahead.
+_PER_ITEM_LOOKUP_ERRORS = frozenset({"user_not_found", "user_not_visible"})
+_SLACK_TS_PATTERN = re.compile(r"\d+\.\d+")
 # A user mention inside message text: <@U123>, <@W123> (Enterprise Grid), or
 # with an inline label <@U123|alice>.
 _USER_MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)(?:\|([^>]*))?>")
@@ -865,11 +875,14 @@ class _ReadableReferences:
     it repeats them verbatim; given names and links, it cites those instead.
 
     Every lookup here is best effort: a failure leaves that field out and
-    keeps the raw id, never fails the read itself. A per-item answer (e.g.
-    user_not_found) only affects that item; anything else (missing users:read
-    scope, a rate limit, a timeout, an HTTP error) stops all further lookups
-    for this read, and a 429 is never waited out, so a slow or throttled
-    Slack cannot stretch a read that already has its messages. The one
+    keeps the raw id, never fails the read itself. A per-item answer
+    (user_not_found, user_not_visible) only affects that item; a missing
+    users:read scope stops only user-name lookups; anything else (another
+    Slack error such as invalid_auth, a rate limit, a timeout, an HTTP error)
+    stops all further lookups for this read. Each lookup has a short timeout,
+    all lookups share a per-read time budget, and a 429 is never waited out,
+    so a slow or throttled Slack cannot stretch a read that already has its
+    messages. The one
     exception is the runtime channel policy, which _request re-checks on
     every call: a policy that expired mid-read must still stop the read.
     """
@@ -883,17 +896,38 @@ class _ReadableReferences:
         self._user_names: dict[str, str | None] = {}
         self._lookups_disabled = False
         self._user_lookups_disabled = False
+        self._deadline: float | None = None
 
     def _best_effort(self, path: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self._lookups_disabled:
             return None
+        now = time.monotonic()
+        if self._deadline is None:
+            self._deadline = now + LOOKUP_BUDGET_SECONDS
+        remaining = self._deadline - now
+        if remaining <= 0:
+            logger.info("Slack reference lookups stopped: time budget spent")
+            self._lookups_disabled = True
+            return None
         try:
-            return _request("GET", path, params=params, retry_on_429=False)
+            return _request(
+                "GET",
+                path,
+                params=params,
+                retry_on_429=False,
+                timeout=min(LOOKUP_TIMEOUT_SECONDS, remaining),
+            )
         except _SlackChannelAccessDenied:
             raise
         except _SlackAPIError as exc:
-            # About this one item (e.g. user_not_found): try the next.
-            logger.info(f"Slack {path} lookup failed: {exc}")
+            if exc.code in _PER_ITEM_LOOKUP_ERRORS:
+                # About this one user: try the next.
+                logger.info(f"Slack {path} lookup failed: {exc}")
+                return None
+            # Token-wide or service-wide (invalid_auth, internal_error, …):
+            # every further lookup would get the same answer.
+            self._lookups_disabled = True
+            logger.warning(f"Slack {path} lookup failed: {exc}")
             return None
         except _SlackMissingScopeError as exc:
             # Only this kind of lookup needs the missing scope: a token
@@ -982,7 +1016,9 @@ class _ReadableReferences:
             return text
 
         def user(match: re.Match[str]) -> str:
-            name = match.group(2) or self.user_name(match.group(1))
+            # The resolved name wins: an inline label is whatever the poster
+            # wrote, and need not be that user's name.
+            name = self.user_name(match.group(1)) or match.group(2)
             if not name:
                 return match.group(0)
             mention = {"id": match.group(1), "name": name}
@@ -999,7 +1035,13 @@ class _ReadableReferences:
         return _CHANNEL_MENTION_RE.sub(channel, _USER_MENTION_RE.sub(user, text))
 
     def message(self, entry: dict[str, Any], thread_ts: Any = None) -> dict[str, Any]:
-        """``entry`` with readable text plus user_name/permalink when known."""
+        """``entry`` with readable text plus user_name/permalink when known.
+
+        thread_ts is the message's own thread (for the permalink's thread
+        query); it defaults to the entry's "thread_ts".
+        """
+        if thread_ts is None:
+            thread_ts = entry.get("thread_ts")
         readable = dict(entry)
         mentions: list[dict[str, str]] = []
         readable["text"] = self.text(entry.get("text"), mentions)
@@ -1013,9 +1055,10 @@ class _ReadableReferences:
             readable["permalink"] = permalink
         return readable
 
-    def channel_fields(self) -> dict[str, str]:
-        name = self.channel_name()
+    def channel_fields(self, *, with_name: bool = True) -> dict[str, str]:
+        """channel_id always; channel_name when asked for and known."""
         fields = {"channel_id": self.channel_id}
+        name = self.channel_name() if with_name else None
         if name:
             fields["channel_name"] = name
         return fields
@@ -1052,8 +1095,8 @@ def slack_get_channel_history(
     Citing rule: when your answer mentions a channel, person or message,
     write the channel as "#" + channel_name, the person by user_name, and the
     message as a Markdown link to its permalink (e.g. "[the deploy
-    thread](permalink)"). Never show the user a raw channel id ("C…"), user
-    id ("U…") or message "ts"; if a name or permalink is missing, describe
+    thread](permalink)"). Never show the user any raw Slack id (C…, G…, D…,
+    U…, W…) or a message "ts"; if a name or permalink is missing, describe
     the channel, person or message in words instead.
     Membership rule: this connector reads with a bot token, and a bot can
     read a public channel only while it is a member. A public channel that
@@ -1114,7 +1157,7 @@ def slack_get_channel_history(
         ]
         return _success(
             # An empty page has nothing to cite: skip the channel lookup.
-            **(refs.channel_fields() if messages else {}),
+            **refs.channel_fields(with_name=bool(messages)),
             messages=messages,
             has_more=bool(result.get("has_more")),
             next_cursor=(result.get("response_metadata") or {}).get("next_cursor")
@@ -1165,13 +1208,13 @@ def slack_get_thread_replies(
                     "user": m.get("user"),
                     "text": m.get("text"),
                 },
-                thread_ts=thread_ts,
+                thread_ts=m.get("thread_ts") or thread_ts,
             )
             for m in result.get("messages") or []
         ]
         return _success(
             # An empty page has nothing to cite: skip the channel lookup.
-            **(refs.channel_fields() if messages else {}),
+            **refs.channel_fields(with_name=bool(messages)),
             messages=messages,
             has_more=bool(result.get("has_more")),
             next_cursor=(result.get("response_metadata") or {}).get("next_cursor")
@@ -1340,7 +1383,10 @@ def slack_search_messages(
     conversations in scope (see slack_get_channel_history's scope rule),
     never as a sweep over everything a listing returned.
     Matches carry the same "channel_name", "user_name" and "permalink" fields
-    as slack_get_channel_history; follow its citing rule.
+    as slack_get_channel_history; follow its citing rule. `query` is matched
+    against the raw message text, where a mentioned person appears as
+    "<@U…>", not as the "@name" the read results show; to find messages
+    mentioning someone, search for their id (from "mentions" or "user").
     """
     needle = query.strip().lower()
     if not needle:
@@ -1351,6 +1397,7 @@ def slack_search_messages(
         max_matches = max(1, min(int(limit), 1000))
         matches: list[dict[str, Any]] = []
         matched_ts: set[str] = set()
+        match_threads: dict[str, Any] = {}
         threaded_parents: list[dict[str, Any]] = []
         scanned = 0
         cursor: str | None = None
@@ -1391,6 +1438,10 @@ def slack_search_messages(
                     matches.append({"ts": ts, "user": m.get("user"), "text": text})
                     if ts:
                         matched_ts.add(ts)
+                        if m.get("thread_ts"):
+                            # A thread-broadcast reply: its permalink needs
+                            # its thread (the match itself keeps its shape).
+                            match_threads[ts] = m.get("thread_ts")
                 if m.get("reply_count"):
                     threaded_parents.append(m)
             cursor = (result.get("response_metadata") or {}).get("next_cursor")
@@ -1484,18 +1535,22 @@ def slack_search_messages(
                 )
             )
         )
+        refs = _ReadableReferences(channel_id)
         if not matches or isinstance(scan_error, _SlackActionableError):
             # Nothing to cite, or Slack already said to wait / reconnect /
             # add the bot: further lookups would only hit the same wall, so
             # return the matches as Slack gave them.
             return _success(
+                **refs.channel_fields(with_name=False),
                 matches=matches[:max_matches],
                 truncated=truncated,
                 **({"error": str(scan_error)} if scan_error is not None else {}),
             )
-        refs = _ReadableReferences(channel_id)
         readable_matches = [
-            refs.message(match, thread_ts=match.get("thread_ts"))
+            refs.message(
+                match,
+                thread_ts=match.get("thread_ts") or match_threads.get(match["ts"]),
+            )
             for match in matches[:max_matches]
         ]
         return _success(

@@ -3286,3 +3286,188 @@ def test_missing_users_read_still_gives_channel_name_and_permalinks(monkeypatch)
         "https://acme.slack.com/archives/C0123456789/p12",
     ]
     assert _paths(mock_request).count("users.info") == 1
+
+
+def _history(*messages):
+    return {"ok": True, "messages": list(messages)}
+
+
+def test_a_per_item_lookup_failure_only_skips_that_user(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            _history(
+                {"ts": "1.1", "user": "U404", "text": "a"},  # user_not_found
+                {"ts": "1.2", "user": "U1", "text": "b"},
+            )
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    unknown, known = result["messages"]
+    assert "user_name" not in unknown
+    assert known["user_name"] == "alice"
+    assert "permalink" in known
+
+
+def test_a_token_wide_lookup_error_stops_all_lookups(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            _history(
+                {"ts": "1.1", "user": "U1", "text": "a"},
+                {"ts": "1.2", "user": "U2", "text": "b"},
+            )
+        ],
+        users={
+            "U1": MockResponse({"ok": False, "error": "invalid_auth"}),
+            "U2": _USERS["U2"],
+        },
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "success"
+    assert all("user_name" not in m for m in result["messages"])
+    assert _paths(mock_request) == ["conversations.history", "users.info"]
+
+
+def test_the_resolved_name_wins_over_a_mention_label(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[_history({"ts": "1.1", "user": "U2", "text": "ask <@U1|Bob>"})]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    (message,) = json.loads(slack.slack_get_channel_history("C0123456789"))["messages"]
+
+    assert message["text"] == "ask @alice"
+    assert message["mentions"] == [{"id": "U1", "name": "alice"}]
+
+
+def test_a_broadcast_reply_permalink_points_into_its_thread(monkeypatch):
+    parent = {"ts": "1710000000.000100", "user": "U1", "text": "deploy start"}
+    parent["thread_ts"] = parent["ts"]
+    broadcast = {
+        "ts": "1710000009.000900",
+        "user": "U2",
+        "text": "deploy done",
+        "thread_ts": "1710000000.000100",
+    }
+    mock_request = _readable_slack(read_payloads=[_history(parent, broadcast)])
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    history = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert history["messages"][0]["permalink"].endswith("/p1710000000000100")
+    assert history["messages"][1]["permalink"].endswith(
+        "/p1710000009000900?thread_ts=1710000000.000100&cid=C0123456789"
+    )
+
+    mock_request = _readable_slack(read_payloads=[_history(broadcast)])
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    search = json.loads(
+        slack.slack_search_messages("C0123456789", "done", include_thread_replies=False)
+    )
+
+    (match,) = search["matches"]
+    assert "thread_ts" not in match  # the match keeps its shape
+    assert match["permalink"].endswith("?thread_ts=1710000000.000100&cid=C0123456789")
+
+
+def test_thread_reply_permalinks_use_each_messages_own_thread(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[
+            _history(
+                {"ts": "1.1", "user": "U1", "text": "p", "thread_ts": "1.1"},
+                {"ts": "1.2", "user": "U2", "text": "r", "thread_ts": "1.1"},
+            )
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    # Called with a reply's ts rather than the parent's.
+    result = json.loads(slack.slack_get_thread_replies("C0123456789", "1.2"))
+
+    parent, reply = result["messages"]
+    assert parent["permalink"].endswith("/p11")
+    assert reply["permalink"].endswith("/p12?thread_ts=1.1&cid=C0123456789")
+
+
+def test_channel_id_is_always_returned(monkeypatch):
+    mock_request = _readable_slack(read_payloads=[_history()])
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    empty = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert empty["channel_id"] == "C0123456789"
+    assert "channel_name" not in empty
+    assert _paths(mock_request) == ["conversations.history"]
+
+    mock_request = _readable_slack(read_payloads=[_history()])
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    no_match = json.loads(slack.slack_search_messages("C0123456789", "x"))
+
+    assert no_match["channel_id"] == "C0123456789"
+    assert _paths(mock_request) == ["conversations.history"]
+
+
+def test_a_bot_message_without_user_is_not_looked_up(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[_history({"ts": "1.1", "bot_id": "B1", "text": "beep"})]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    (message,) = json.loads(slack.slack_get_channel_history("C0123456789"))["messages"]
+
+    assert "user_name" not in message
+    assert "users.info" not in _paths(mock_request)
+
+
+def test_a_group_dm_has_no_channel_name(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[_history({"ts": "1.1", "user": "U1", "text": "x"})],
+        channel={"id": "G0123456789", "is_mpim": True, "name": "mpdm-a--b-1"},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("G0123456789"))
+
+    assert result["channel_id"] == "G0123456789"
+    assert "channel_name" not in result
+
+
+def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
+    clock = [100.0]
+
+    def monotonic():
+        clock[0] += 4  # every lookup seems to take four seconds
+        return clock[0]
+
+    monkeypatch.setattr(slack.time, "monotonic", monotonic)
+    mock_request = _readable_slack(
+        read_payloads=[
+            _history(
+                *({"ts": f"1.{i}", "user": f"U{i}", "text": "x"} for i in range(9))
+            )
+        ],
+        users={f"U{i}": {"name": f"user{i}"} for i in range(9)},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    assert result["status"] == "success"
+    timeouts = {
+        call.kwargs["url"].rsplit("/", 1)[-1]: call.kwargs["timeout"]
+        for call in mock_request.call_args_list
+    }
+    assert timeouts["conversations.history"] == slack.DEFAULT_TIMEOUT_SECONDS
+    assert timeouts["users.info"] <= slack.LOOKUP_TIMEOUT_SECONDS
+    # 10s budget at 4s per lookup: the first three run, the rest are skipped.
+    lookups = [p for p in _paths(mock_request) if p != "conversations.history"]
+    assert len(lookups) == 3
+    named = [m for m in result["messages"] if "user_name" in m]
+    assert len(named) < len(result["messages"])

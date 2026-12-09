@@ -3400,6 +3400,350 @@ def test_status_history_returns_bounded_json_when_page_exceeds_output_cap(monkey
     assert "smaller limit" in result["message"]
 
 
+def _changelog_request(history):
+    def request(method, cloud_id, path, *, params):
+        assert method == "GET"
+        assert path == "/rest/api/2/issue/ENG-1/changelog"
+        offset = params["startAt"]
+        return {
+            "total": len(history),
+            "values": history[offset : offset + params["maxResults"]],
+        }
+
+    return request
+
+
+_MICHELLE = {
+    "accountId": "acc-m",
+    "displayName": "Michelle",
+    "emailAddress": "michelle@example.com",
+}
+
+
+def test_issue_changes_report_every_field_with_author_and_time(monkeypatch):
+    history = [
+        {
+            "id": "101",
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {
+                    "field": "description",
+                    "fieldId": "description",
+                    "fromString": "old text",
+                    "toString": "new text",
+                },
+                {
+                    "field": "Attachment",
+                    "fieldId": "attachment",
+                    "from": None,
+                    "fromString": None,
+                    "to": "10001",
+                    "toString": "mock.png",
+                },
+            ],
+        },
+        {
+            "id": "102",
+            "created": "2026-12-02T10:00:00.000+0000",
+            "author": {"accountId": "acc-z", "displayName": "Zhaoxin"},
+            "items": [
+                {
+                    "field": "duedate",
+                    "fieldId": "duedate",
+                    "from": None,
+                    "fromString": None,
+                    "to": "2026-12-11",
+                    "toString": "2026-12-11 00:00:00.0",
+                },
+                {
+                    "field": "assignee",
+                    "fieldId": "assignee",
+                    "from": "acc-a",
+                    "fromString": "Ann",
+                    "to": "acc-b",
+                    "toString": "Bob",
+                },
+                {
+                    "field": "Component",
+                    "fieldId": "components",
+                    "fromString": None,
+                    "toString": "Toby",
+                },
+                {
+                    "field": "status",
+                    "fieldId": "status",
+                    "fromString": "Backlog",
+                    "toString": "Scheduled",
+                },
+            ],
+        },
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1"))
+
+    assert result["status"] == "success"
+    michelle = {"account_id": "acc-m", "display_name": "Michelle"}
+    zhaoxin = {"account_id": "acc-z", "display_name": "Zhaoxin"}
+    at_1, at_2 = "2026-12-01T10:00:00.000+0000", "2026-12-02T10:00:00.000+0000"
+    assert result["changes"] == [
+        {
+            "history_id": "101",
+            "at": at_1,
+            "author": michelle,
+            "field": "description",
+            "from": "old text",
+            "to": "new text",
+        },
+        {
+            "history_id": "101",
+            "at": at_1,
+            "author": michelle,
+            "field": "Attachment",
+            "from": None,
+            "to": "mock.png",
+        },
+        {
+            "history_id": "102",
+            "at": at_2,
+            "author": zhaoxin,
+            "field": "duedate",
+            "from": None,
+            "to": "2026-12-11 00:00:00.0",
+        },
+        {
+            "history_id": "102",
+            "at": at_2,
+            "author": zhaoxin,
+            "field": "assignee",
+            "from": "Ann",
+            "to": "Bob",
+        },
+        {
+            "history_id": "102",
+            "at": at_2,
+            "author": zhaoxin,
+            "field": "Component",
+            "from": None,
+            "to": "Toby",
+        },
+        {
+            "history_id": "102",
+            "at": at_2,
+            "author": zhaoxin,
+            "field": "status",
+            "from": "Backlog",
+            "to": "Scheduled",
+        },
+    ]
+    assert "michelle@example.com" not in json.dumps(result)
+    assert result["latest_page_complete"] is True
+    assert result["previous_start_at"] is None
+
+
+def test_issue_changes_filter_by_field_name_or_id_ignoring_case(monkeypatch):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {"field": "Component", "fieldId": "components", "toString": "Toby"},
+                {"field": "labels", "fieldId": "labels", "toString": "urgent"},
+                {"field": "duedate", "fieldId": "duedate", "toString": "2026-12-11"},
+                {"field": "Fix Version", "fieldId": "fixVersions", "toString": "v2"},
+            ],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", fields=["components", "DueDate", "fixversions"]
+        )
+    )
+
+    assert [change["field"] for change in result["changes"]] == [
+        "Component",
+        "duedate",
+        "Fix Version",
+    ]
+
+
+def test_issue_changes_cut_long_values_and_flag_them(monkeypatch):
+    limit = jira.CHANGE_VALUE_MAX_CHARS
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {
+                    "field": "description",
+                    "fromString": "a" * (limit + 50),
+                    "toString": "short",
+                }
+            ],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert change["from"] == "a" * limit
+    assert change["from_truncated"] is True
+    assert change["to"] == "short"
+    assert "to_truncated" not in change
+
+
+def test_issue_changes_show_an_edit_near_the_end_of_long_text(monkeypatch):
+    opening = "x" * 1000
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {
+                    "field": "description",
+                    "fromString": opening + " old ending",
+                    "toString": opening + " new ending",
+                }
+            ],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert change["from"].endswith(" old ending")
+    assert change["to"].endswith(" new ending")
+    assert len(change["from"]) == jira.CHANGE_VALUE_MAX_CHARS
+    assert change["from_truncated"] is True and change["to_truncated"] is True
+    assert change["from_offset"] == change["to_offset"] > 0
+
+
+def test_issue_changes_open_the_window_just_before_the_first_difference(monkeypatch):
+    old = "a" * 500 + "old middle" + "z" * 500
+    new = "a" * 500 + "new middle, longer" + "z" * 700
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "description", "fromString": old, "toString": new}],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    offset = change["from_offset"]
+    assert change["to_offset"] == offset
+    assert 0 < offset < 500  # some unchanged text before the edit, for context
+    lead_in = "a" * (500 - offset)
+    assert change["from"].startswith(lead_in + "old middle")
+    assert change["to"].startswith(lead_in + "new middle")
+
+
+@pytest.mark.parametrize(
+    ("author", "expected"),
+    [
+        ({}, {"account_id": None, "display_name": None}),
+        (None, None),
+    ],
+    ids=["restricted", "automation"],
+)
+def test_issue_changes_keep_entries_whose_author_is_hidden_or_absent(
+    monkeypatch, author, expected
+):
+    history = {"created": "2026-12-01T10:00:00.000+0000", "items": []}
+    if author is not None:
+        history["author"] = author
+    history["items"] = [{"field": "Link", "toString": "blocks ENG-2"}]
+    monkeypatch.setattr(jira, "_request", _changelog_request([history]))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1", fields=["link"]))[
+        "changes"
+    ]
+
+    assert change["author"] == expected
+    assert change["to"] == "blocks ENG-2"
+
+
+def test_issue_changes_pass_non_text_values_through(monkeypatch):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "Story Points", "from": 3, "to": 5}],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert (change["from"], change["to"]) == (3, 5)
+
+
+def test_issue_changes_fall_back_to_raw_values_without_display_strings(monkeypatch):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "customfield_10050", "from": "1", "to": "2"}],
+        }
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert (change["from"], change["to"]) == ("1", "2")
+
+
+def test_issue_changes_page_backward_from_the_latest_page(monkeypatch):
+    history = [
+        {
+            "created": f"2026-12-{day:02d}T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [{"field": "summary", "toString": f"v{day}"}],
+        }
+        for day in (1, 2, 3)
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    latest = json.loads(jira.jira_list_issue_changes("ENG-1", limit=2))
+    older = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", limit=2, start_at=latest["previous_start_at"]
+        )
+    )
+
+    assert [change["to"] for change in latest["changes"]] == ["v2", "v3"]
+    assert latest["previous_start_at"] == 0
+    assert [change["to"] for change in older["changes"]] == ["v1", "v2"]
+    assert older["previous_start_at"] is None
+
+
+def test_issue_changes_return_bounded_json_when_page_exceeds_output_cap(monkeypatch):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00.000+0000",
+            "author": _MICHELLE,
+            "items": [
+                {"field": "description", "fromString": "A" * 200, "toString": "B" * 200}
+            ],
+        }
+        for _ in range(50)
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+    monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 4096)
+
+    response = jira.jira_list_issue_changes("ENG-1")
+
+    assert len(response) <= 4096
+    result = json.loads(response)
+    assert result["status"] == "error"
+    assert "smaller limit" in result["message"]
+
+
 def test_transition_issue_matches_name_case_insensitively(monkeypatch):
     mock_request = Mock(
         side_effect=[

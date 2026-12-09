@@ -1388,35 +1388,39 @@ def google_drive_search(
 ) -> str:
     """
     Search files visible to this connection: My Drive, files shared with the
-    user, member shared drives. Use Drive query syntax, e.g. "name contains
-    'meeting'" or "modifiedTime > '2025-01-31T00:00:00Z' and trashed = false"
+    user, member shared drives. Use Drive query syntax, e.g.
+    "name contains 'meeting'" or
+    "modifiedTime > '2025-01-31T00:00:00Z' and trashed = false"
     (RFC 3339 UTC; trashed = false skips trash). Inside single-quoted values
     write ' and \\ as \\' and \\\\, e.g. "name contains 'O\\'Brien'".
 
-    Results come newest modified first by default (order_by="modifiedTime
-    desc"); order_by="modifiedTime" is oldest first. A fullText query is
-    ranked by relevance and cannot be sorted: leave order_by empty, compare
-    modifiedTime among the returned files, and to look for newer matches
-    repeat it with "and modifiedTime > '<newest returned timestamp>'". "name
-    contains" matches names only. For Docs only add "and mimeType =
-    'application/vnd.google-apps.document'".
+    Results come newest modified first by default (order_by="modifiedTime desc");
+    order_by="modifiedTime" is oldest first. Leave order_by empty: a fullText
+    query is ranked by relevance and cannot be sorted. For the newest Doc about
+    X, search
+    "fullText contains 'X' and mimeType = 'application/vnd.google-apps.document' and trashed = false"
+    with order_by empty, take the largest modifiedTime in the result, then
+    search "(<original query>) and modifiedTime > '<that timestamp>'" for newer
+    matches. "name contains" matches names only.
 
     Each file has lastModifyingUser and owners (displayName, emailAddress,
     me). lastModifyingUser is only the last editor and cannot go in query: for
-    "what did others change in the last N days", use "modifiedTime > '<RFC
-    3339 timestamp>' and trashed = false" with a larger max_results (say 100;
-    own edits come back too) and keep files whose lastModifyingUser.me is
-    false. A missing lastModifyingUser means the editor is unknown: count it
-    as neither. emailAddress may be hidden; shared-drive files have no owners.
+    "what did others change in the last N days", use
+    "modifiedTime > '<RFC 3339 timestamp>' and trashed = false"
+    with a larger max_results (say 100; own edits come back too) and keep files
+    whose lastModifyingUser.me is false. A missing lastModifyingUser means the
+    editor is unknown: count it as neither. emailAddress may be hidden;
+    shared-drive files have no owners.
 
     One page per call: max_results defaults to 10 (max 1000). "more_results":
     true means more matches may exist: raise max_results if it is below 1000
     and the output was not truncated, otherwise narrow the query. "truncated":
     true means the output was too large and files were cut: narrow the query
     (e.g. a shorter modifiedTime range). "incomplete_search": true means Drive
-    skipped some shared drives. "note" explains these flags or an empty
-    result. With partial results, report the newest returned match, not the
-    newest overall. A missing file may still exist.
+    skipped some shared drives. "note" explains more_results, incomplete_search
+    or an empty result. With partial results, a "newest" answer is only the
+    newest returned match, and a list may be incomplete: say so. A missing file
+    may still exist.
     """
     try:
         page_size = clamp_limit(max_results, max_limit=_MAX_SEARCH_PAGE_SIZE)

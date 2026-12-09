@@ -1160,7 +1160,19 @@ async def test_search_tool_description_explains_the_order_and_the_last_editor():
 
     tool = tools["google_drive_search"]
     assert "order_by" in tool.inputSchema["properties"]
-    description = " ".join(tool.description.split())
+    # list_tools() returns the docstring as written, newlines included, so a
+    # value the model can copy must not be split across two lines.
+    raw = tool.description
+    assert 'order_by="modifiedTime desc"' in raw
+    assert 'order_by="modifiedTime" is oldest first' in raw
+    doc_query = (
+        "\"fullText contains 'X' and mimeType = "
+        "'application/vnd.google-apps.document' and trashed = false\""
+    )
+    assert doc_query in raw
+    assert "\"(<original query>) and modifiedTime > '<that timestamp>'\"" in raw
+
+    description = " ".join(raw.split())
     # The default order is now newest first, not "no order".
     assert "newest modified first by default" in description
     assert 'order_by="modifiedTime desc"' in description
@@ -1181,6 +1193,19 @@ async def test_search_tool_description_explains_the_order_and_the_last_editor():
     assert "truncated" in description
     assert "the output was too large and files were cut" in description
     assert "narrow the query" in description
+    # truncated adds no note of its own, so "note" names only the flags it
+    # explains.
+    assert '"note" explains more_results, incomplete_search or an empty result' in (
+        description
+    )
+    assert '"note" explains these flags' not in description
+    # Partial results bound a "newest" answer; a list question still reports
+    # the matching files it got and says the list may be incomplete.
+    partial_answer = (
+        'a "newest" answer is only the newest returned match, '
+        "and a list may be incomplete: say so"
+    )
+    assert partial_answer in description
     # The description must not claim a scope this app does not have.
     assert "drive.file" not in description
 

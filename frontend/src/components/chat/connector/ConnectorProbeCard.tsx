@@ -24,7 +24,7 @@ const FOUND_KEYS = {
 export function ConnectorProbeCard({ connector, animate }: { connector: ConnectorInfo; animate: boolean }) {
   const { t } = useI18n()
   const checks = (connector.probe?.checks ?? []).filter((c): c is keyof typeof CHECK_KEYS => Object.hasOwn(CHECK_KEYS, c))
-  const found = connector.probe?.found ?? connector.route
+  const found = connector.probe?.found ?? (connector.route === "custom_mcp" ? "mcp" : connector.route)
   const [step, setStep] = useState(0)
   // A replay (a reload) shows the final state at once.
   const done = !animate || step >= checks.length

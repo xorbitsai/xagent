@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 import { useI18n } from "@/contexts/i18n-context"
 import type { TranslationKey } from "@/i18n/translations"
 import { completeConnector, getConnectorState, resumeConnector, saveConnector, skipConnector } from "@/lib/connector-connect"
@@ -7,11 +7,12 @@ import { useOAuthAccountStep } from "@/components/mcp/oauth-account-dialog"
 import type { ConnectorConnectResult, ConnectorErrorCode } from "@/lib/page-extension-contracts"
 import { ConnectorLogo, CARD, CARD_W } from "./ConnectorLogo"
 import { ConnectorConnectedBody, LockIcon } from "./ConnectorConnectedBody"
+import { ConnectorCustomMcpForm } from "./ConnectorCustomMcpForm"
 import type { ConnectorInfo } from "./types"
 
 type ConnectorCardState = "idle" | "saving" | "signing" | "connected" | "failed" | "skipped" | "unavailable" | "stale"
 
-const ROUTE_KEYS = { native: "connector.connect.routeNative", mcp: "connector.connect.routeMcp", api: "connector.connect.routeApi" } as const
+const ROUTE_KEYS = { native: "connector.connect.routeNative", mcp: "connector.connect.routeMcp", api: "connector.connect.routeApi", custom_mcp: "connector.connect.routeCustomMcp" } as const
 const STATE_KEYS: Record<ConnectorCardState, TranslationKey> = {
   idle: "connector.connect.stateIdle",
   saving: "connector.connect.stateSaving",
@@ -244,6 +245,23 @@ export function ConnectorConnectCard({ connector, pending }: Props) {
       scope={result?.scope ?? "local"}
       tools={result?.tools ?? []}
     />
+  ) : connector.route === "custom_mcp" ? (
+    <>
+      <ConnectorCustomMcpForm
+        interactionId={connector.interaction_id}
+        agentName={connector.agent_name ?? null}
+        locked={locked}
+        saving={state === "saving"}
+        skipError={skipError}
+        onSkip={skip}
+        onActed={() => { actedRef.current = true; setSkipError(false); setFailure(null); setState("saving") }}
+        onEdited={() => { setFailure(null); setState((cur) => (cur === "failed" ? "idle" : cur)) }}
+        onUnavailable={() => setState("unavailable")}
+        onSaved={(res) => { setResult(res); setState("connected"); setNeedsContinue(res.taskResumed !== true) }}
+        onSaveFailed={(code) => { setFailure({ code, field: null }); setState("failed") }}
+      />
+      {failure && errorText && <p role="alert" className="mb-0 mt-[8px] text-[11.5px] text-[#C0322E]">{errorText}</p>}
+    </>
   ) : connector.route === "native" ? (
     <div className="grid gap-[10px]">
       <div className="flex flex-wrap items-center gap-2">

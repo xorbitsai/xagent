@@ -236,7 +236,8 @@ class DocumentPageHold:
                 or (held.text != text and (complete or not held.complete))
             ):
                 held = HeldDocument(text=text, sha256=sha256, complete=complete)
-            elif complete and held.text == text:
+            elif complete:
+                # Kept with a complete result: the text is the same one.
                 held.complete = True
             self._documents[path] = held
             self._documents.move_to_end(path)

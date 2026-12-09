@@ -13,7 +13,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, TextIO, Union
 
 from pydantic import BaseModel
 
@@ -85,6 +85,13 @@ class ExtractedDocument:
 
     text: str
     complete: bool
+
+
+def _read_text(handle: TextIO, start_line: int | None, end_line: int | None) -> str:
+    """Read an open text file whole, or the 1-based inclusive line range asked for."""
+    if start_line is not None or end_line is not None:
+        return _read_line_range(handle, start_line=start_line, end_line=end_line)
+    return handle.read()
 
 
 def extract_text_from_document(file_path: str) -> str:
@@ -391,9 +398,10 @@ class WorkspaceFileOperations:
                 adapters/vibe) computes it from the tool output limit with
                 spill_read_page_chars and exposes only path, start, end and
                 offset. read_spilled_result rejects a value outside 1 to
-                SPILL_READ_MAX_CHARS with ValueError on every read. The
-                model-facing read_file pages long documents within the same
-                limit; read_file here always returns a file whole.
+                SPILL_READ_MAX_CHARS with ValueError on every read.
+                read_file here returns a file whole, or the lines asked for;
+                the model-facing read_file pages long documents within the
+                same limit (see WorkspaceFileTools in adapters/vibe).
         """
         self.workspace = workspace
         self.read_page_chars = page_chars
@@ -528,14 +536,7 @@ class WorkspaceFileOperations:
         # Try to read as regular text file
         try:
             with open(resolved_path, "r", encoding=encoding) as f:
-                if start_line is not None or end_line is not None:
-                    content = _read_line_range(
-                        f,
-                        start_line=start_line,
-                        end_line=end_line,
-                    )
-                else:
-                    content = f.read()
+                content = _read_text(f, start_line, end_line)
                 logger.debug(
                     "Successfully read %d bytes from %s", len(content), resolved_path
                 )
@@ -545,14 +546,7 @@ class WorkspaceFileOperations:
             for fallback_encoding in ["utf-8-sig", "latin-1", "cp1252"]:
                 try:
                     with open(resolved_path, "r", encoding=fallback_encoding) as f:
-                        if start_line is not None or end_line is not None:
-                            content = _read_line_range(
-                                f,
-                                start_line=start_line,
-                                end_line=end_line,
-                            )
-                        else:
-                            content = f.read()
+                        content = _read_text(f, start_line, end_line)
                         logger.debug(
                             "Successfully read %d bytes from %s using %s encoding",
                             len(content),

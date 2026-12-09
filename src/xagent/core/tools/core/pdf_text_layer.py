@@ -25,9 +25,6 @@ _CID_PATTERN = re.compile(r"\(cid\s*:\s*\d+\s*\)")
 # Stands in for a page with nothing the model can read.
 _NO_TEXT = "[no readable text]"
 # The note ``format_pdf_text_layer`` puts first, up to the reason it names.
-# ``read_file`` recognises the text it parsed this way by it: the extraction
-# cache hands back a plain string, so the completeness of the parse is not
-# available from anywhere else.
 TEXT_LAYER_NOTE_PREFIX = "[Note: full recognition of this PDF was unavailable ("
 
 

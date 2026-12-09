@@ -107,7 +107,10 @@ class TestFormatPage:
         assert "about 8 more reads" in header
         assert "read_file(same file_path, offset=22668)" in header
         assert "does not parse the file again" in header
-        assert "22668 of 112603 characters (20%)" in header
+        assert (
+            "Pages returned from this text so far cover 22668 of 112603 "
+            "characters (20%)" in header
+        )
         assert "say which part of the document your answer covers" in header
         assert page.endswith("\nbody text\n[continues: next_offset=22668]")
 
@@ -144,7 +147,10 @@ class TestFormatPage:
         assert "characters 112000 to 112603 of 112603" in header
         assert "End of the available extracted text" in header
         assert "next_offset=null" in header
-        assert "112603 of 112603 characters (100%)" in header
+        assert (
+            "Pages returned from this text so far cover 112603 of 112603 "
+            "characters (100%)" in header
+        )
         assert "NOT been returned" not in header
         assert "[continues" not in page
         assert page == header + "\ntail"

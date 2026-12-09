@@ -1,8 +1,8 @@
 """Integration tests for ``PATCH /v1/agents/{agent_id}``.
 
 The route changes the name, description, instructions, execution mode, model
-slots, suggested prompts and prompt context fields through the write the web
-app uses. Every refusal leaves the agent
+slots, suggested prompts, prompt context fields, widget switch and allowed
+domains through the write the web app uses. Every refusal leaves the agent
 row, the agent cache and the log untouched. A failure inside the write is
 reported as an unknown outcome, a failure reading the response after the write
 is not, and in both the stored change stays.
@@ -77,6 +77,8 @@ UPDATE_FIELDS = (
     "models",
     "suggested_prompts",
     "prompt_context_fields",
+    "widget_enabled",
+    "allowed_domains",
 )
 UPDATE_LOG = "personal key agent update:"
 UNKNOWN_LOG = "personal key agent update outcome unknown:"
@@ -88,8 +90,6 @@ UNSUPPORTED_FIELDS = (
     "tool_categories",
     "logo_url",
     "status",
-    "widget_enabled",
-    "allowed_domains",
     "widget_key",
     "share_enabled",
     "share_token",
@@ -248,7 +248,12 @@ _REFUSALS = [
             400,
             f"{field} cannot be null; omit it to keep the stored value.",
         )
-        for field in ("suggested_prompts", "prompt_context_fields")
+        for field in (
+            "suggested_prompts",
+            "prompt_context_fields",
+            "widget_enabled",
+            "allowed_domains",
+        )
     ),
     (
         "suggested-prompts-over-1000",
@@ -263,6 +268,20 @@ _REFUSALS = [
         "at most 10000 characters",
     ),
     ("suggested-prompt-nul", {"suggested_prompts": ["a\x00b"]}, 422, "NUL"),
+    (
+        "allowed-domains-over-1000",
+        {"allowed_domains": ["a.com"] * 1001},
+        422,
+        "at most 1000 items",
+    ),
+    (
+        "allowed-domain-over-absolute",
+        {"allowed_domains": ["x" * 10_001]},
+        422,
+        "at most 10000 characters",
+    ),
+    ("allowed-domain-nul", {"allowed_domains": ["a\x00b"]}, 422, "NUL"),
+    ("widget-enabled-string", {"widget_enabled": "true"}, 422, "widget_enabled"),
     (
         "prompt-context-duplicate-name",
         {
@@ -436,7 +455,7 @@ _REFUSED_FIELD_BODIES = [{field: 1} for field in UNSUPPORTED_FIELDS]
     ids=["+".join(body) for body in _EXTRA_BODIES + _REFUSED_FIELD_BODIES],
 )
 def test_only_the_update_fields_are_accepted(caplog, body):
-    assert len(UNSUPPORTED_FIELDS) == 14
+    assert len(UNSUPPORTED_FIELDS) == 12
     # The request model declares exactly the update fields.
     assert set(V1AgentUpdateRequest.model_fields) == set(UPDATE_FIELDS)
     holder = Holder()

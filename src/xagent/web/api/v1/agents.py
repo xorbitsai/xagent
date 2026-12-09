@@ -5,6 +5,7 @@ from typing import Any, assert_never
 from fastapi import APIRouter, Depends, Path, Query, Request
 
 from ...schemas.v1 import (
+    V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
     AgentRuntimeKeyCreateRequest,
     AgentRuntimeKeyCreateResponse,
     AgentRuntimeKeyItem,
@@ -41,6 +42,7 @@ from ...services.agent_management import (
     InvalidAgentModelConfigError,
     InvalidAgentSkillNamesError,
     InvalidKnowledgeBaseError,
+    InvalidWidgetDomainError,
     ModelSlotsUnusableError,
     RuntimeKeySnapshot,
     TemplateNotFoundError,
@@ -324,10 +326,12 @@ async def update_agent(
     ),
 ) -> V1AgentDetail:
     """Change the name, description, instructions, execution mode, model
-    slots, suggested prompts or prompt context fields of an agent.
+    slots, suggested prompts, prompt context fields, widget switch or allowed
+    domains of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
-    ``suggested_prompts`` and ``prompt_context_fields`` are replaced as a whole.
+    ``suggested_prompts``, ``prompt_context_fields`` and ``allowed_domains``
+    are replaced as a whole.
     The response is the configuration after the change, read again once it is
     stored. It is 404 if the holder can no longer see the agent by then,
     although the change is stored.
@@ -373,6 +377,21 @@ async def update_agent(
         else:
             assert_never(e.kind)
         raise V1ApiError(V1ErrorCode.INVALID_INPUT, 400, message)
+    except InvalidWidgetDomainError as e:
+        raise V1ApiError(
+            V1ErrorCode.INVALID_INPUT,
+            400,
+            f"allowed_domains[{e.index}] must be * or a host name with an "
+            "optional port, such as example.com or localhost:3000, or an IPv6 "
+            "address in brackets with an optional port, such as [::1]:8080, "
+            "written in hexadecimal without a zone and not IPv4-mapped. A "
+            "host whose last label is a number must be an IPv4 address in "
+            "canonical dotted form, such as 127.0.0.1. The "
+            "entry cannot be null, a port must be 1 to 65535 without a leading "
+            "zero, and the entry must be at most "
+            f"{V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS} characters, without a scheme "
+            "or a path.",
+        )
     except DuplicateAgentNameError:
         raise V1ApiError(
             V1ErrorCode.INVALID_INPUT, 400, "Agent with this name already exists."

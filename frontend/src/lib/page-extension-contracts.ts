@@ -189,7 +189,7 @@ export type AgentChannelProfileSectionComponent =
 // as-is and defines no type for it.
 //
 // The module `lib/connector-connect.ts` is the extension point. It must export
-// the five functions of `ConnectorConnectExtension` as named exports. The OSS
+// the functions of `ConnectorConnectExtension` as named exports. The OSS
 // default has no host service behind it and answers every call with
 // `state: "unavailable"` without calling any endpoint; a distribution that
 // provides the service replaces the module. `parseConnectorConnectResult`
@@ -230,6 +230,31 @@ export interface ConnectorConnectResult {
   taskResumed: boolean | null
 }
 
+/** What the user typed to reach their own MCP server (`custom_mcp` cards). */
+export type CustomMcpAuth =
+  | { type: "none" }
+  | { type: "bearer"; token: string }
+  | { type: "header"; headerName: string; headerValue: string }
+
+export interface CustomMcpServerInput {
+  /** Typed by the user in the card; never taken from the model or a payload. */
+  url: string
+  auth: CustomMcpAuth
+}
+
+/** A tool a custom MCP server lists. `readOnlyHint` is server-declared and untrusted. */
+export interface CustomMcpTool {
+  name: string
+  description: string
+  readOnlyHint: boolean
+}
+
+export interface CustomMcpTestResult {
+  state: "ok" | "failed" | "unavailable"
+  errorCode: ConnectorErrorCode | null
+  tools: CustomMcpTool[]
+}
+
 export interface ConnectorConnectExtension {
   /** Field values go only in the request body, and are never echoed back. */
   saveConnector(interactionId: string, appId: string, values: Record<string, string>): Promise<ConnectorConnectResult>
@@ -244,4 +269,33 @@ export interface ConnectorConnectExtension {
    * state leaves the card pending.
    */
   completeConnector(interactionId: string): Promise<ConnectorConnectResult>
+  /**
+   * `custom_mcp` cards: connects to the server with the user's address and
+   * credentials and lists its tools. Credentials go only in the request body,
+   * are never echoed back, and the host must not store anything yet.
+   *
+   * The card checks the address only for display; the host must enforce it:
+   * https only and no embedded credentials, the same public-network-only,
+   * redirect-pinned connection policy as `/api/mcp/test-connection` (on both
+   * test and save), no reserved or hop-by-hop header names for `header` auth,
+   * and that `interactionId` is a pending `custom_mcp` interaction owned by the
+   * caller. The card sends no transport: the host tries `streamable_http`,
+   * falls back to `sse`, and must persist the one that worked, so test and
+   * save agree. Tool names should be unique and non-blank; the card drops
+   * any that are not.
+   */
+  testCustomMcpServer(interactionId: string, input: CustomMcpServerInput): Promise<CustomMcpTestResult>
+  /**
+   * `custom_mcp` cards: saves the server with only `allowedTools` enabled. The
+   * host re-checks the connection and that the names are tools the server
+   * lists; a `connected` result settles the interaction like `saveConnector`.
+   *
+   * The card promises "only added to <agent>" and "only you can use it": the
+   * host MUST save the server private to the caller (never shared with a team
+   * or anyone else) and attach it only to the interaction's agent. The checks
+   * listed for `testCustomMcpServer` apply here too.
+   */
+  saveCustomMcpServer(
+    interactionId: string, input: CustomMcpServerInput & { allowedTools: string[] },
+  ): Promise<ConnectorConnectResult>
 }

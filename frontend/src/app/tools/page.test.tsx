@@ -15,6 +15,7 @@ const routerMock = vi.hoisted(() => ({ replace: routerReplaceMock, push: routerP
 const authValue = vi.hoisted(() => ({
   token: "token",
   inTeam: true,
+  teamRole: "admin",
   user: { is_admin: true },
 }))
 const mcpAppsValue = vi.hoisted(() => ({ getAppIcon: () => null, apps: [] }))

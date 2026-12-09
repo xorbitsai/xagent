@@ -2,6 +2,7 @@ import type {
   ConnectorConnectResult,
   ConnectorConnectState,
   ConnectorErrorCode,
+  CustomMcpTestResult,
 } from "@/lib/page-extension-contracts"
 import { isJsonRecord } from "@/lib/api-wrapper"
 
@@ -42,5 +43,34 @@ export function parseConnectorConnectResult(data: unknown): ConnectorConnectResu
     agentName: str(data.agent_name),
     tools,
     taskResumed: typeof data.task_resumed === "boolean" ? data.task_resumed : null,
+  }
+}
+
+export const UNAVAILABLE_TEST_RESULT: CustomMcpTestResult = { state: "unavailable", errorCode: null, tools: [] }
+
+/**
+ * Parses a response body of a custom MCP test endpoint; null when it is not
+ * one. Tool names are unique and non-empty; `readOnlyHint` is true only for a
+ * literal `true`.
+ */
+export function parseCustomMcpTestResult(data: unknown): CustomMcpTestResult | null {
+  if (!isJsonRecord(data) || (data.state !== "ok" && data.state !== "failed" && data.state !== "unavailable")) return null
+  const seen = new Set<string>()
+  const tools: CustomMcpTestResult["tools"] = []
+  if (Array.isArray(data.tools)) {
+    for (const tool of data.tools) {
+      if (!isJsonRecord(tool) || typeof tool.name !== "string" || !tool.name || seen.has(tool.name)) continue
+      seen.add(tool.name)
+      tools.push({
+        name: tool.name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        readOnlyHint: tool.read_only_hint === true,
+      })
+    }
+  }
+  return {
+    state: data.state,
+    errorCode: ERROR_CODES.includes(String(data.error_code)) ? (data.error_code as ConnectorErrorCode) : null,
+    tools,
   }
 }

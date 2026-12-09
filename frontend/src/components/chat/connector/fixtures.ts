@@ -56,3 +56,17 @@ export const cosmosResultCard: ResultCardData = {
   footnote: "3 of 1,284 customers · read-only query",
   created_at: new Date().toISOString(),
 }
+
+/** A card for an app outside the catalog: the user types the MCP server address. */
+export const customMcpConnector: ConnectorInfo = {
+  interaction_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  app_id: "",
+  name: "Acme CRM",
+  logo: { mark: "A", bg: "#3D3D46", fg: "#fff", icon_url: null },
+  route: "custom_mcp",
+  what: "",
+  key_label: "",
+  how: [],
+  fields: [],
+  agent_name: "Cesar",
+}

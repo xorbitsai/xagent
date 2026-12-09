@@ -846,6 +846,9 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                             result,
                             attempt=attempt,
                         )
+        failure = BackgroundJobHandlerError(
+            result_payload["message"], result=result_payload, retryable=False
+        )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
@@ -853,6 +856,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             api_result=api_result,
             document_deleted=document_deleted,
             cleanup_context="background staged document ingest",
+            failure=failure,
         )
         if rollback_api_result is False:
             _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -861,11 +865,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background stale staged document ingest",
             )
             return _superseded_staged_document_result(payload)
-        raise BackgroundJobHandlerError(
-            result_payload["message"],
-            result=result_payload,
-            retryable=False,
-        )
+        raise failure
     if not _is_staged_document_generation_latest(db, payload):
         _cleanup_failed_staged_job_collection_metadata_if_current(
             db,
@@ -884,6 +884,11 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
         )
         return _superseded_staged_document_result(payload)
     except Exception as exc:  # noqa: BLE001
+        failure = BackgroundJobHandlerError(
+            f"Document ingestion succeeded but publishing uploaded file failed: {exc}",
+            result=result_payload,
+            retryable=False,
+        )
         rollback_api_result = _rollback_failed_staged_document_ingestion_if_current(
             db,
             payload,
@@ -891,6 +896,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
             api_result=api_result,
             cleanup_context="background staged document publish",
             successful_documents=0,
+            failure=failure,
         )
         if rollback_api_result is False:
             _cleanup_failed_staged_job_collection_metadata_if_current(
@@ -899,11 +905,7 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
                 context="background stale staged document publish rollback",
             )
             return _superseded_staged_document_result(payload)
-        raise BackgroundJobHandlerError(
-            f"Document ingestion succeeded but publishing uploaded file failed: {exc}",
-            result=result_payload,
-            retryable=False,
-        ) from exc
+        raise failure from exc
     # Reaching here means exactly one document landed, so publish the config.
     _save_job_collection_config_after_ingest(
         db,
@@ -1362,6 +1364,7 @@ def _rollback_failed_staged_document_ingestion_if_current(
     *,
     api_result: KBApiOperationResult[Any],
     cleanup_context: str,
+    failure: BackgroundJobHandlerError,
     document_deleted: bool = False,
     successful_documents: int | None = None,
 ) -> KBApiOperationResult[Any] | Literal[False]:
@@ -1379,6 +1382,9 @@ def _rollback_failed_staged_document_ingestion_if_current(
         a cleanup after it would let a new upload of the path publish in between
         and then delete the config it saved. On SQLite the fence is the path's
         file lock, which covers the whole block either way.
+
+        ``failure`` is what the caller reports once this finishes: a cleanup or
+        commit that cannot finish reports it rather than one of their own.
         """
         rollback_api_result = _rollback_failed_staged_document_ingestion(
             db,
@@ -1388,14 +1394,26 @@ def _rollback_failed_staged_document_ingestion_if_current(
             delete_found_document=delete_found_document,
             document_deleted=document_deleted,
         )
-        _cleanup_failed_job_collection_metadata_after_api_ingest(
-            db,
-            payload,
-            api_result=rollback_api_result,
-            context=cleanup_context,
-            successful_documents=successful_documents,
-        )
-        db.commit()
+        try:
+            _cleanup_failed_job_collection_metadata_after_api_ingest(
+                db,
+                payload,
+                api_result=rollback_api_result,
+                context=cleanup_context,
+                successful_documents=successful_documents,
+            )
+            db.commit()
+        except Exception as cleanup_error:  # noqa: BLE001
+            # Nothing here was ever written: the fence is all that is left.
+            db.rollback()
+            logger.warning(
+                "Could not finish the staged rollback for %s/user_%s: %s",
+                payload.get("collection"),
+                payload.get("user_id"),
+                cleanup_error,
+                exc_info=True,
+            )
+            raise failure from cleanup_error
         return rollback_api_result
 
     # The fence guards what an upload of the same path admitted here could come

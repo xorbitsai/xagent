@@ -3922,6 +3922,7 @@ def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait
         db.close()
 
 
+@pytest.mark.parametrize("breaking", [None, "cleanup", "commit"])
 @pytest.mark.parametrize(
     ("verdicts", "waits"),
     [
@@ -3938,12 +3939,18 @@ def test_kb_document_job_removes_its_document_when_publishing_fails_after_a_wait
     ],
 )
 def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
-    tmp_path, monkeypatch, verdicts: list[tuple[bool, str] | None], waits: int
+    tmp_path,
+    monkeypatch,
+    verdicts: list[tuple[bool, str] | None],
+    waits: int,
+    breaking: str | None,
 ):
     """A document the service will never parse fails at once and cleans up.
 
     Refused before or after a wait, the terminal rollback has to remove the
-    document the first run registered and the new collection it made.
+    document the first run registered and the new collection it made. A
+    ``breaking`` rollback -- its cleanup or commit failing after the
+    compensation -- reports the refusal too, and does not offer a retry.
     """
 
     _prepare_real_ingest(tmp_path, monkeypatch)
@@ -3951,7 +3958,9 @@ def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
         monkeypatch.setenv("XAGENT_KB_DEEPDOC_RETRY_MAX_ATTEMPTS", "1")
     _fail_recognition_on(monkeypatch, verdicts)
 
-    SessionLocal = _init_test_db(tmp_path / f"kb-recognition-refused-{waits}.db")
+    SessionLocal = _init_test_db(
+        tmp_path / f"kb-recognition-refused-{waits}-{breaking or 'no-break'}.db"
+    )
     db = SessionLocal()
     try:
         user, job, staged_file, target_file = _staged_document_job(
@@ -3962,12 +3971,34 @@ def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
             collection_existed_before=False,
             document_existed_before=False,
         )
+        fired: list[str] = []
+        if breaking is not None:
+            from sqlalchemy.exc import OperationalError
+
+            from xagent.web.jobs import kb_tasks as kb_tasks_module
+
+            name = "_cleanup_failed_job_collection_metadata_after_api_ingest"
+            real_cleanup, real_commit = getattr(kb_tasks_module, name), db.commit
+
+            def break_the_rollback(session, cleanup_payload, **kwargs):
+                if breaking == "cleanup":
+                    fired.append(breaking)
+                    raise RuntimeError("collection metadata store is unreachable")
+                real_cleanup(session, cleanup_payload, **kwargs)
+                if breaking == "commit":
+                    fired.append(breaking)
+                    # Only the commit that follows the cleanup fails.
+                    monkeypatch.setattr(db, "commit", real_commit)
+                    raise OperationalError("COMMIT", None, OSError("connection closed"))
+
+            monkeypatch.setattr(kb_tasks_module, name, break_the_rollback)
         for _ in range(waits):
             with pytest.raises(BackgroundJobDeferred):
                 handle_kb_ingest_document(db, job)
         with pytest.raises(BackgroundJobHandlerError) as raised:
             handle_kb_ingest_document(db, job)
 
+        assert fired == ([breaking] if breaking else []), "the rollback finished"
         assert raised.value.retryable is False
         assert raised.value.result["message"] == (
             f"Document recognition failed for this document: {TOO_MANY_PAGES_REASON}"

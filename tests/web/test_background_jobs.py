@@ -3980,16 +3980,20 @@ def test_kb_document_job_removes_a_new_collection_when_recognition_refuses_it(
             name = "_cleanup_failed_job_collection_metadata_after_api_ingest"
             real_cleanup, real_commit = getattr(kb_tasks_module, name), db.commit
 
+            def fail_the_commit():
+                # Only the commit right after the cleanup fails; the ones after
+                # it do not, so the session's own goes back before it raises.
+                monkeypatch.setattr(db, "commit", real_commit)
+                fired.append(breaking)
+                raise OperationalError("COMMIT", None, OSError("connection closed"))
+
             def break_the_rollback(session, cleanup_payload, **kwargs):
                 if breaking == "cleanup":
                     fired.append(breaking)
                     raise RuntimeError("collection metadata store is unreachable")
                 real_cleanup(session, cleanup_payload, **kwargs)
                 if breaking == "commit":
-                    fired.append(breaking)
-                    # Only the commit that follows the cleanup fails.
-                    monkeypatch.setattr(db, "commit", real_commit)
-                    raise OperationalError("COMMIT", None, OSError("connection closed"))
+                    monkeypatch.setattr(db, "commit", fail_the_commit)
 
             monkeypatch.setattr(kb_tasks_module, name, break_the_rollback)
         for _ in range(waits):

@@ -577,6 +577,7 @@ def _capped_list_response(
     *,
     truncated: bool = False,
     next_page_token: str | None = None,
+    extra_fields: Callable[[bool], dict[str, Any]] | None = None,
 ) -> str:
     def _build(items: list[Any], truncated: bool) -> str:
         response: dict[str, Any] = {
@@ -591,6 +592,13 @@ def _capped_list_response(
             # invalidates, so it's attached once here rather than threaded
             # through render/halve.
             response["next_page_token"] = next_page_token
+        if extra_fields:
+            # Called with this render's own `truncated`, so a hint that no
+            # longer applies once the halving loop cut files out (such as
+            # "raise max_results") is not repeated on the cut response.
+            # Merged inside _build, not appended to the returned JSON, so it
+            # is measured against the output cap and survives halving.
+            response.update(extra_fields(truncated))
         return json.dumps(response, ensure_ascii=False)
 
     return _capped_response(_build, items, truncated)
@@ -1202,6 +1210,65 @@ _EMPTY_PAGE_NOTE = (
     "exist. Retry with a larger max_results or a more specific query."
 )
 
+# The same empty page at the largest page size: there is no larger
+# max_results to retry with, so only a narrower query is left.
+_EMPTY_PAGE_AT_MAX_NOTE = (
+    "Google Drive returned no files in this page of results but reported "
+    "that more results may exist, so files matching this query may still "
+    "exist. Retry with a more specific query."
+)
+
+# One call fetches one page, so a non-empty page with a nextPageToken means
+# the caller got at most max_results files, not the whole result. This is the
+# wording for a page a larger max_results could still extend; _search_page_flags
+# picks it only when nothing was cut and the page is below the largest size.
+_MORE_RESULTS_NOTE = (
+    "Google Drive reported more results beyond this response, so these files "
+    "may not be all the matches. Narrow the query or raise max_results (up to "
+    "1000) before treating them as complete."
+)
+
+# The same page when a larger max_results cannot help -- the output was
+# already capped, or the page is at the largest page size -- so only the
+# narrower query is left to suggest.
+_MORE_RESULTS_NARROW_NOTE = (
+    "Google Drive reported more results beyond this response, so these files "
+    "may not be all the matches. Narrow the query before treating them as "
+    "complete."
+)
+
+_MAX_SEARCH_PAGE_SIZE = 1000
+
+# The only two orderings this tool offers. Drive itself accepts more (for
+# example "createdTime desc" and "name"), but a request for the most recently
+# changed file only needs these, so anything else is rejected here, before
+# get_drive_service() builds a client.
+_SEARCH_ORDER_BY = ("modifiedTime desc", "modifiedTime")
+
+# What an empty order_by sends for a query with no fullText term: an
+# unsorted page has no order to read "newest" from, so the default is newest
+# first.
+_DEFAULT_SEARCH_ORDER_BY = "modifiedTime desc"
+
+# lastModifyingUser and owners are nested: Drive's partial-response syntax
+# allows it (as permissions(...) in this module already does), so "who changed
+# this" needs no second call per file. incompleteSearch travels with them
+# because corpora="allDrives" below may leave some shared drive unsearched.
+_SEARCH_FIELDS = (
+    "nextPageToken, incompleteSearch, "
+    "files(id, name, mimeType, modifiedTime, "
+    "lastModifyingUser(displayName, emailAddress, me), "
+    "owners(displayName, emailAddress, me))"
+)
+
+# What incompleteSearch means for the caller: some shared drive was not
+# searched, so the results only cover the drives that were searched.
+_INCOMPLETE_SEARCH_NOTE = (
+    "Google Drive did not search every shared drive for this request, so "
+    "these results cover only the drives it searched and some matching files "
+    "may be missing."
+)
+
 
 def _unavailable_file_message(exc: Exception) -> str:
     note = _per_file_access_note()
@@ -1226,22 +1293,138 @@ def _file_read_error(exc: Exception) -> str:
     return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
 
 
-@mcp.tool()
-def google_drive_search(query: str = "", max_results: int = 10) -> str:
-    """
-    Search for files in Google Drive.
-    Use query parameter for Google Drive search syntax (e.g. "name contains 'meeting'").
-    The result's "truncated" field is true if the output was too large and
-    some matching files were cut to fit -- treat the "files" list as
-    possibly incomplete in that case rather than the full result set.
+# A single-quoted query value: the escaping the tool description gives the
+# model, where \' is a literal quote and \\ a literal backslash inside one.
+_QUOTED_SEARCH_VALUE = re.compile(r"'(?:[^'\\]|\\.)*'")
 
-    Results only include files this connection can access, so a file missing
-    from the results may still exist. An empty result carries a "note" field
-    explaining why it is empty; when Google reports that more results may
-    exist beyond an empty page, the note says so instead.
+# The fullText term, as a whole identifier: fullTextBackup is another field.
+_FULL_TEXT_TERM = re.compile(r"\bfulltext\b", re.IGNORECASE)
+
+
+def _full_text_in_query(query: str) -> bool | None:
+    """Whether ``query`` has a fullText condition outside its quoted values.
+
+    Drive ranks a fullText query by relevance and refuses to sort one, so the
+    caller's empty order_by only means "newest first" for the other queries.
+    The values go first, because a name or a property value that merely spells
+    "fullText" is not the term. ``None`` means the quotes could not be paired
+    up the way the tool description says (an unclosed single quote, or a
+    value in double quotes): Drive is the only authority on such a query, so
+    the caller leaves the order to it rather than guess.
+    """
+    without_values = _QUOTED_SEARCH_VALUE.sub("", query)
+    if "'" in without_values or '"' in without_values:
+        return None
+    return bool(_FULL_TEXT_TERM.search(without_values))
+
+
+def _resolve_search_order_by(query: str, order_by: str) -> str | None:
+    """The orderBy to send for this call, checked before get_drive_service().
+
+    An explicit order_by has to be one this tool offers, and Drive answers an
+    orderBy on a fullText query with a 400, so that combination is refused
+    here instead of sent. Empty means automatic: newest first, unless the
+    query has (or may have) a fullText term, which Drive already ranks by
+    relevance -- None then sends no orderBy at all.
+    """
+    if order_by and order_by not in _SEARCH_ORDER_BY:
+        raise ValueError(
+            'order_by must be "modifiedTime desc" (newest first), '
+            f'"modifiedTime" (oldest first), or empty; got {order_by!r}.'
+        )
+    full_text = _full_text_in_query(query)
+    if order_by:
+        if full_text:
+            raise ValueError(
+                "order_by cannot be used with a fullText query: Google Drive "
+                "returns fullText matches by relevance and cannot sort them. "
+                "Leave order_by empty and compare modifiedTime among the "
+                "returned files."
+            )
+        return order_by
+    return _DEFAULT_SEARCH_ORDER_BY if full_text is False else None
+
+
+def _search_page_flags(
+    results: dict[str, Any],
+    *,
+    page_size: int,
+    truncated: bool,
+    empty_note: str = "",
+) -> dict[str, Any]:
+    """The flags saying this page is not the whole answer, with their note.
+
+    incompleteSearch means Drive left some shared drive unsearched; false and
+    missing are treated the same: no flag. nextPageToken means Drive has
+    another page, so this response may not be the whole result -- an empty
+    page gets its own wording, since it has no files to point at. The "raise
+    max_results" suggestion only appears when a larger page could actually
+    have helped: not on a page the output cap already cut (``truncated``),
+    and not at the largest page size. ``empty_note`` explains an empty page
+    that came without a token, and follows whatever the flags say.
+    """
+    can_raise = not truncated and page_size < _MAX_SEARCH_PAGE_SIZE
+    flags: dict[str, Any] = {}
+    notes: list[str] = []
+    if results.get("incompleteSearch"):
+        flags["incomplete_search"] = True
+        notes.append(_INCOMPLETE_SEARCH_NOTE)
+    if results.get("nextPageToken"):
+        flags["more_results"] = True
+        if results.get("files"):
+            notes.append(_MORE_RESULTS_NOTE if can_raise else _MORE_RESULTS_NARROW_NOTE)
+        else:
+            notes.append(_EMPTY_PAGE_NOTE if can_raise else _EMPTY_PAGE_AT_MAX_NOTE)
+    elif empty_note:
+        notes.append(empty_note)
+    if notes:
+        flags["note"] = " ".join(notes)
+    return flags
+
+
+@mcp.tool()
+def google_drive_search(
+    query: str = "", max_results: int = 10, order_by: str = ""
+) -> str:
+    """
+    Search files visible to this connection: My Drive, files shared with the
+    user, member shared drives. Use Drive query syntax, e.g.
+    "name contains 'meeting'" or
+    "modifiedTime > '2025-01-31T00:00:00Z' and trashed = false"
+    (RFC 3339 UTC; trashed = false skips trash). Inside single-quoted values
+    write ' and \\ as \\' and \\\\, e.g. "name contains 'O\\'Brien'".
+
+    Results come newest modified first by default (order_by="modifiedTime desc");
+    order_by="modifiedTime" is oldest first. Leave order_by empty: a fullText
+    query is ranked by relevance and cannot be sorted. For the newest Doc about
+    X, search
+    "fullText contains 'X' and mimeType = 'application/vnd.google-apps.document' and trashed = false"
+    with order_by empty, take the largest modifiedTime in the result, then
+    search "(<original query>) and modifiedTime > '<that timestamp>'" for newer
+    matches. "name contains" matches names only.
+
+    Each file has lastModifyingUser and owners (displayName, emailAddress,
+    me). lastModifyingUser is only the last editor and cannot go in query: for
+    "what did others change in the last N days", use
+    "modifiedTime > '<RFC 3339 timestamp>' and trashed = false"
+    with a larger max_results (say 100; own edits come back too) and keep files
+    whose lastModifyingUser.me is false. A missing lastModifyingUser means the
+    editor is unknown: count it as neither. emailAddress may be hidden;
+    shared-drive files have no owners.
+
+    One page per call: max_results defaults to 10 (max 1000). "more_results":
+    true means more matches may exist: raise max_results if it is below 1000
+    and the output was not truncated, otherwise narrow the query. "truncated":
+    true means the output was too large and files were cut: narrow the query
+    (e.g. a shorter modifiedTime range). "incomplete_search": true means Drive
+    skipped some shared drives. "note" explains more_results, incomplete_search
+    or an empty result. With partial results, a "newest" answer is only the
+    newest returned match, and a list may be incomplete: say so. A missing file
+    may still exist.
     """
     try:
-        page_size = clamp_limit(max_results, max_limit=1000)
+        page_size = clamp_limit(max_results, max_limit=_MAX_SEARCH_PAGE_SIZE)
+        sent_order_by = _resolve_search_order_by(query, order_by)
         service = get_drive_service()
         results = (
             service.files()
@@ -1250,7 +1433,16 @@ def google_drive_search(query: str = "", max_results: int = 10) -> str:
                 pageSize=page_size,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
-                fields="nextPageToken, files(id, name, mimeType, modifiedTime)",
+                # Corpora defaults to "user": My Drive plus the files the user
+                # has accessed, which leaves out files in member shared drives
+                # they never opened. "allDrives" adds every shared drive they
+                # are a member of, at the risk of Drive reporting
+                # incompleteSearch.
+                corpora="allDrives",
+                # None (a fullText query) is dropped by googleapiclient rather
+                # than sent: an orderBy would make Drive reject it.
+                orderBy=sent_order_by,
+                fields=_SEARCH_FIELDS,
             )
             .execute()
         )
@@ -1261,19 +1453,34 @@ def google_drive_search(query: str = "", max_results: int = 10) -> str:
                     "status": "success",
                     "files": [],
                     "truncated": False,
-                    "note": (
-                        _EMPTY_PAGE_NOTE
-                        if results.get("nextPageToken")
-                        else _empty_search_note()
+                    **_search_page_flags(
+                        results,
+                        page_size=page_size,
+                        truncated=False,
+                        empty_note=_empty_search_note(),
                     ),
                 },
                 ensure_ascii=False,
             )
 
-        return _capped_list_response("files", items)
+        return _capped_list_response(
+            "files",
+            items,
+            extra_fields=lambda truncated: _search_page_flags(
+                results, page_size=page_size, truncated=truncated
+            ),
+        )
     except Exception as e:
         logger.error(f"Error searching drive: {e}")
-        return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
+        return json.dumps(
+            {
+                # The summary leaves out HttpError.uri, which carries the
+                # whole request URL, query included.
+                "status": "error",
+                "message": google_api_error_summary(e, with_reasons=True),
+            },
+            ensure_ascii=False,
+        )
 
 
 @mcp.tool()

@@ -720,6 +720,23 @@ async def test_a_seed_document_that_drifted_fails_its_read(drive: Drive) -> None
     assert reason == "equals"
 
 
+async def test_a_same_named_seed_folder_outside_the_root_is_not_the_seed(
+    drive: Drive,
+) -> None:
+    # The seed folder is unique in My Drive's root, and the check's query says
+    # so: a folder with the same name deeper in the tree is not a second seed
+    # folder, so the check still finds the one its fixture names.
+    drive.add("folder-nested", "xagent-smoke-seed", FOLDER_MIME, parent=SEED_FOLDER)
+
+    result = await _run(_adapter(), checks=["google-drive.search_seed_folder"])
+
+    assert _check_rows(result)["google-drive.search_seed_folder"] == (
+        "pass",
+        None,
+        None,
+    )
+
+
 async def test_a_seed_folder_that_is_gone_fails_its_read(drive: Drive) -> None:
     del drive.items[SEED_FOLDER]
 
@@ -767,6 +784,13 @@ async def test_the_sweep_deletes_only_old_leftovers_in_the_write_folder(
     assert elsewhere in drive.items
     assert set(drive.items) == set(seeded) | {young, elsewhere}
     assert ("list", FIXTURES["google-drive.write_sweep_query"]) in drive.requests
+    # Oldest first: the find asks for the order whose page the newer leftovers
+    # cannot fill, so an old one is what the sweep judges.
+    assert tools["google_drive_search"].calls[-1] == {
+        "query": FIXTURES["google-drive.write_sweep_query"],
+        "max_results": 100,
+        "order_by": "modifiedTime",
+    }
 
 
 @pytest.mark.usefixtures("writes_on")

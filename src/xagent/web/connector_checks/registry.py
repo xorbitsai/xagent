@@ -1103,6 +1103,11 @@ def _google_drive_write_checks() -> tuple[WriteCheck, Sweep]:
             {
                 "query": FixtureRef("google-drive.write_sweep_query"),
                 "max_results": 100,
+                # Oldest first: the search's own default is newest first, and
+                # 100 newer leftovers would keep an older one out of the page
+                # the sweep judges. Only the page matters; whether an item is
+                # deletable still rests on its run-scoped name.
+                "order_by": "modifiedTime",
             },
             assertions=(StatusSuccess(), HasKeys((), ("files",))),
         ),
@@ -1469,6 +1474,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
                     "query": (
                         "name = 'xagent-smoke-seed' and "
                         "mimeType = 'application/vnd.google-apps.folder' and "
+                        "'root' in parents and "
                         "trashed = false"
                     ),
                     "max_results": 10,

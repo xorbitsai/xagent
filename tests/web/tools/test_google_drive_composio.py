@@ -458,7 +458,48 @@ def test_search_sends_the_query_and_fields_through_the_proxy(http):
     assert query["pageSize"] == "5"
     assert query["supportsAllDrives"] == "true"
     assert query["includeItemsFromAllDrives"] == "true"
-    assert query["fields"] == "nextPageToken, files(id, name, mimeType, modifiedTime)"
+    assert query["corpora"] == "allDrives"
+    assert query["fields"] == (
+        "nextPageToken, incompleteSearch, "
+        "files(id, name, mimeType, modifiedTime, "
+        "lastModifyingUser(displayName, emailAddress, me), "
+        "owners(displayName, emailAddress, me))"
+    )
+    # A sortable query carries the tool's default newest-first order.
+    assert query["orderBy"] == "modifiedTime desc"
+
+
+def test_search_leaves_a_fulltext_query_to_relevance_through_the_proxy(http):
+    http.proxy(
+        "/drive/v3/files",
+        200,
+        {"files": [{"id": "f1", "name": "notes.txt", "mimeType": "text/plain"}]},
+    )
+
+    google_drive.google_drive_search("fullText contains 'budget'", 5)
+
+    query = _query(http.proxy_calls[0])
+    # Drive refuses an orderBy on a fullText query, so the tool sends none of
+    # its own: the key is absent from the proxied request.
+    assert "orderBy" not in query
+    assert query["q"] == "fullText contains 'budget'"
+
+
+def test_search_forwards_the_requested_order_through_the_proxy(http):
+    http.proxy(
+        "/drive/v3/files",
+        200,
+        {"files": [{"id": "f1", "name": "notes.txt", "mimeType": "text/plain"}]},
+    )
+
+    google_drive.google_drive_search(
+        "name contains 'notes'", 5, order_by="modifiedTime desc"
+    )
+
+    query = _query(http.proxy_calls[0])
+    # Both travel as plain query parameters; the proxy forwards them as given.
+    assert query["orderBy"] == "modifiedTime desc"
+    assert query["corpora"] == "allDrives"
 
 
 def test_a_create_folder_sends_its_body_and_parameters_through_the_proxy(http):
@@ -499,7 +540,34 @@ def test_an_upstream_404_still_becomes_the_same_tool_error(http):
     result = json.loads(google_drive.google_drive_search("name = 'x'"))
 
     assert result["status"] == "error"
-    assert "404" in result["message"]
+    assert result["message"] == "HTTP 404 File not found: deck1."
+
+
+def test_a_google_rejection_keeps_its_status_without_the_request_url(http):
+    """The proxied answer carries Google's own error body, so the tool can
+    report its status, message and reason without the proxied request URL."""
+    api_message = "Sorting is not supported for queries with fullText terms."
+    http.proxy(
+        "/drive/v3/files",
+        400,
+        {
+            "error": {
+                "code": 400,
+                "message": api_message,
+                "errors": [
+                    {"domain": "global", "reason": "badRequest", "message": api_message}
+                ],
+            }
+        },
+    )
+
+    result = json.loads(
+        google_drive.google_drive_search("fullText contains 'budget'", 5)
+    )
+
+    assert result["status"] == "error"
+    assert result["message"] == f"HTTP 400 {api_message} (reason: badRequest)"
+    assert "googleapis.com" not in result["message"]
 
 
 def test_a_file_read_sends_the_resource_key_header(http):

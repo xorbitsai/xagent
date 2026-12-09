@@ -158,7 +158,9 @@ export function OfficialMcpSettingsDialog({
 
   // Toggle team-sharing for the connector. server_id is the numeric connector
   // id. Unshare is only offered to team admins (see the button gate below), so
-  // an unshare 403 here means a team agent still references the connector.
+  // the expected unshare 403 is a team agent still referencing the connector.
+  // A role that changed after the page loaded also yields a 403 here, and the
+  // response carries no stable code that tells the two apart.
   const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
     if (!Number.isInteger(appToShare.server_id)) return
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
@@ -235,7 +237,10 @@ export function OfficialMcpSettingsDialog({
   // disconnect is the only sensible action.
   const isKeyless = app.auth_type === "keyless"
   // Team tool the viewer doesn't own: they can use it, but the backend
-  // rejects edit/delete/unshare (403), so don't render those buttons.
+  // rejects edit and delete (403), so don't render those buttons. Unshare is
+  // hidden here too, although the downstream backend that serves this route
+  // accepts it from any team admin: this dialog offers it only on connectors
+  // the viewer owns.
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
   // A builtin OAuth row whose grant needs a reconnect (#2931). Connect and
   // Configure keep their own gates and both already re-run the app's login;

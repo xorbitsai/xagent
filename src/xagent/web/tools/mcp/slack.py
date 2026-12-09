@@ -418,7 +418,10 @@ def _request(
         attempt_timeout: float = timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining < MIN_REQUEST_SECONDS:
+            # The retry after a 429 was only waited for because it had
+            # MIN_REQUEST_SECONDS left; a sleep that ran a few milliseconds
+            # long must not then refuse it, so it only needs time left.
+            if remaining < (MIN_REQUEST_SECONDS if attempt == 0 else 0.001):
                 logger.warning("Slack %s not sent: time budget spent", path)
                 raise _SlackTimeBudgetError()
             attempt_timeout = min(timeout, remaining)

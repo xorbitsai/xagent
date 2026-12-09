@@ -3756,6 +3756,39 @@ def test_a_429_is_waited_out_only_if_the_retry_still_has_time(
     assert clock.overruns == []
 
 
+def test_a_retry_after_a_slightly_long_sleep_is_still_sent(monkeypatch):
+    """A real sleep runs a few milliseconds long. The retry that was waited
+    for must still go out, not be refused for leaving just under
+    MIN_REQUEST_SECONDS after the whole wait was spent."""
+    clock = _FakeClock(monkeypatch)
+    sleep = Mock(
+        side_effect=lambda seconds: setattr(clock, "now", clock.now + seconds + 0.01)
+    )
+    monkeypatch.setattr(slack.time, "sleep", sleep)
+    mock_request = clock.wrap(
+        Mock(
+            side_effect=[
+                MockResponse(status_code=429, headers={"Retry-After": "30"}),
+                MockResponse({"ok": True, "messages": []}),
+            ]
+        )
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+    clock.now += 10
+
+    result = slack._request(
+        "GET",
+        "conversations.history",
+        params={"channel": "C0123456789"},
+        deadline=clock.deadline,
+    )
+
+    assert result["ok"] is True
+    sleep.assert_called_once_with(30)
+    assert mock_request.call_count == 2
+    assert clock.overruns == []
+
+
 def test_each_429_is_logged_with_method_and_retry_after(monkeypatch, caplog):
     """Both the 429 that is waited out and the one that ends the call are
     logged, so the log shows each wait; never message text or the token."""

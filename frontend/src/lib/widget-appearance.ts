@@ -5,7 +5,8 @@
 
 export const WELCOME_MESSAGE_MAX_LENGTH = 500
 
-const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
+// The only color form the server stores (`#rrggbb`).
+export const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
 const UPLOADED_IMAGE_PATH =
   /^\/uploads\/widget_appearance\/(agent|workforce)_\d+_[0-9a-f]{32}\.(png|jpg|webp)$/
 

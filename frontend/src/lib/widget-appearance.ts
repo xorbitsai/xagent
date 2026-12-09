@@ -1,5 +1,6 @@
-// The owner-set widget appearance the widget login returns (`appearance` in
-// POST /api/widget/auth). The server validates every field; the chat page
+// The owner-set widget appearance: `appearance` in the widget login
+// (POST /api/widget/auth), and `agent.appearance` in a signed session's
+// payload. The server validates every field; the chat page
 // checks them again here and drops anything else, so a missing or malformed
 // value always falls back to the default look.
 

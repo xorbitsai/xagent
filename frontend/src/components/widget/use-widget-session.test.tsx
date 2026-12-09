@@ -2,6 +2,7 @@ import { act, cleanup, renderHook } from "@testing-library/react"
 import { StrictMode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { DEFAULT_WIDGET_CHAT_APPEARANCE } from "@/lib/widget-appearance"
 import { uploadWidgetSessionFile } from "@/lib/widget-session-upload"
 
 import {
@@ -481,7 +482,50 @@ describe("useWidgetSession", () => {
       id: 42,
       name: "Support Agent",
       suggestedPrompts: [],
+      appearance: DEFAULT_WIDGET_CHAT_APPEARANCE,
     })
+  })
+
+  it("reads the owner appearance and drops what does not pass its checks", () => {
+    const logo = `/uploads/widget_appearance/agent_42_${"b".repeat(32)}.webp`
+    const { result } = renderHook(() => useWidgetSession())
+
+    dispatchFromParent(updateMessage({
+      agent: {
+        id: 42,
+        name: "Support Agent",
+        suggested_prompts: [],
+        appearance: {
+          welcome_message: "  Hi, how can we help?  ",
+          header_color: "#AABBCC",
+          header_logo_url: logo,
+          launcher_color: "#000000",
+        },
+      },
+    }))
+    expect(result.current.status).toBe("active")
+    expect(result.current.agent?.appearance).toEqual({
+      welcomeMessage: "Hi, how can we help?",
+      headerColor: "#aabbcc",
+      headerLogoPath: logo,
+    })
+
+    dispatchFromParent(updateMessage({
+      session_delivery_id: "delivery-b",
+      agent: {
+        id: 42,
+        name: "Support Agent",
+        suggested_prompts: [],
+        appearance: {
+          welcome_message: 7,
+          header_color: "red",
+          header_logo_url: "https://evil.example/logo.png",
+        },
+      },
+    }))
+    // A malformed appearance is the default look, not a refused session.
+    expect(result.current.status).toBe("active")
+    expect(result.current.agent?.appearance).toEqual(DEFAULT_WIDGET_CHAT_APPEARANCE)
   })
 
   it("requests one refresh instead of exposing a token with less than one minute remaining", () => {
@@ -719,6 +763,7 @@ describe("useWidgetSession", () => {
         description: "Helps with schedules",
         logoUrl: "https://cdn.example/logo.png",
         suggestedPrompts: ["Show my schedule"],
+        appearance: DEFAULT_WIDGET_CHAT_APPEARANCE,
       },
     })
   })

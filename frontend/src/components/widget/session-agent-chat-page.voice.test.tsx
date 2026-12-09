@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { useVoiceCallView } from "@/contexts/voice-call-store"
 import { classifyWidgetVoiceEvent, type WidgetVoiceCallOptions } from "@/hooks/use-widget-voice-call"
 import type { VoiceAudioTransport } from "@/lib/voice-audio"
+import { DEFAULT_WIDGET_CHAT_APPEARANCE } from "@/lib/widget-appearance"
 import type { WidgetSession, WidgetSessionStatus } from "./use-widget-session"
 
 const bridge = vi.hoisted(() => ({
@@ -142,10 +143,13 @@ function Composer({ where, open }: { where: string; open?: () => void }) {
     </div>
   )
 }
-vi.mock("@/components/chat/ChatStartScreen", () => ({
-  ChatStartScreen: (props: Opener & { onSend?: typeof start.onSend }) => {
+vi.mock("@/components/widget/widget-chat-start", async () => ({
+  ...await vi.importActual<typeof import("@/components/widget/widget-chat-start")>(
+    "@/components/widget/widget-chat-start",
+  ),
+  WidgetChatStartScreen: (props: Opener & { onSend?: typeof start.onSend }) => {
     start.onSend = props.onSend ?? null
-    return <Composer where="start" open={props.voiceConversationSource === "provided" ? props.onVoiceConversation : undefined} />
+    return <Composer where="start" open={props.onVoiceConversation} />
   },
 }))
 vi.mock("@/lib/widget-parent-message", async () => ({
@@ -165,7 +169,7 @@ vi.mock("@/components/task/task-conversation-panel", () => ({
 import { SessionAgentChatPage } from "./session-agent-chat-page"
 
 const TOKEN = "st_voice_session_token"
-const agent = { id: 42, name: "Support Agent", suggestedPrompts: [] }
+const agent = { id: 42, name: "Support Agent", suggestedPrompts: [], appearance: DEFAULT_WIDGET_CHAT_APPEARANCE }
 const session = (capabilities: unknown, token = TOKEN): WidgetSession => ({
   token, tokenExpiresAt: "2026-11-14T01:00:00.000Z", absoluteExpiresAt: "2026-11-14T02:00:00.000Z",
   generation: 1, agent, ...(capabilities === undefined ? {} : { capabilities: capabilities as WidgetSession["capabilities"] }),

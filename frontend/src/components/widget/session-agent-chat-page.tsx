@@ -2,10 +2,10 @@
 
 import React, { useCallback, useMemo, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
-import { ChatStartScreen } from "@/components/chat/ChatStartScreen"
 import { WidgetVoiceConversation } from "@/components/chat/widget-voice-conversation"
 import { TaskConversationPanel } from "@/components/task/task-conversation-panel"
-import { WidgetChromeControls } from "@/components/widget/widget-chrome-controls"
+import { WidgetChatStartScreen, WidgetWelcomeMessage } from "@/components/widget/widget-chat-start"
+import { tintedIconButtonClassName, WidgetChromeControls } from "@/components/widget/widget-chrome-controls"
 import {
   AppProvider,
   type AppProviderTransportConfig,
@@ -23,7 +23,9 @@ import {
   clientErrorTranslationKey,
   type ClientErrorCode,
 } from "@/lib/client-errors"
+import { getApiUrl } from "@/lib/utils"
 import type { VoiceAudioTransport } from "@/lib/voice-audio"
+import { readableTextColor } from "@/lib/widget-appearance"
 import type { WidgetSessionHistoryAuth } from "@/lib/widget-session-history"
 import { pageMayUseMicrophone } from "@/lib/widget-microphone"
 import {
@@ -197,6 +199,10 @@ function SessionConversationContent({
   const [continueRequest, setContinueRequest] = useState<HistoryContinueRequest | null>(null)
   const continueSeqRef = useRef(0)
   const [continueNotice, setContinueNotice] = useState<"not_sent" | null>(null)
+  // The owner logo that failed to load (deleted, unreachable): the agent's own
+  // logo stands in for it. Kept by path, so a session update that names
+  // another logo tries that one.
+  const [failedOwnerLogoPath, setFailedOwnerLogoPath] = useState<string | null>(null)
 
   // The failure line belongs to the current start-page visit only: whenever
   // the conversation becomes established or returns to the start page, the
@@ -556,9 +562,6 @@ function SessionConversationContent({
     stopTask()
     return true
   }, [canStopTask, stopTask])
-  const voiceOffer = voiceTransport
-    ? { onVoiceConversation: openVoiceCall, voiceConversationSource: "provided" as const }
-    : {}
   // The call lives above every view of the page, so it outlasts a switch
   // between the start page and the panel and sees the session go down.
   const withVoiceCall = (node: React.ReactNode) => (
@@ -616,6 +619,23 @@ function SessionConversationContent({
   }
 
   const reloadRequired = isSessionInteractionLocked
+  // The owner-set appearance, as on a widget-key widget: the header color
+  // (with black or white text, whichever reads better), the header logo in
+  // the header and beside the welcome message (the agent's logo without
+  // one), and the welcome message (the default greeting without one).
+  const { appearance } = agent
+  const ownerLogoPath = appearance.headerLogoPath !== failedOwnerLogoPath
+    ? appearance.headerLogoPath
+    : null
+  const avatarSrc = ownerLogoPath ? `${getApiUrl()}${ownerLogoPath}` : agent.logoUrl ?? null
+  const handleAvatarError = ownerLogoPath ? () => setFailedOwnerLogoPath(ownerLogoPath) : undefined
+  const headerStyle = appearance.headerColor
+    ? { backgroundColor: appearance.headerColor, color: readableTextColor(appearance.headerColor) }
+    : undefined
+  // On a header in the owner's color a notice keeps the header's text color,
+  // so it stays readable whatever the color is.
+  const headerErrorClassName = headerStyle ? "mt-2 text-xs font-medium" : "mt-2 text-xs text-destructive"
+  const welcomeMessage = appearance.welcomeMessage || t("widgetChat.messages.welcome")
   const showHistoryEntry = historyAvailable && !reloadRequired && !historyBlocked
   const resetDisabled =
     reloadRequired
@@ -625,16 +645,23 @@ function SessionConversationContent({
 
   return withVoiceCall(
     <div className="flex h-screen flex-col bg-background">
-      <header className="flex-none border-b bg-card p-4 text-card-foreground shadow-sm">
+      <header
+        className={headerStyle
+          ? "flex-none p-4 shadow-sm"
+          : "flex-none border-b bg-card p-4 text-card-foreground shadow-sm"}
+        style={headerStyle}
+        data-testid="widget-chat-header"
+      >
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center overflow-hidden rounded-full bg-primary/10 text-primary">
-            {agent.logoUrl ? (
+            {avatarSrc ? (
               // Session metadata may name an arbitrary remote logo host.
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={agent.logoUrl}
+                src={avatarSrc}
                 alt={agent.name}
                 className="h-full w-full object-cover"
+                onError={handleAvatarError}
               />
             ) : (
               <div className="h-5 w-5 rounded-full bg-primary/20" />
@@ -644,7 +671,9 @@ function SessionConversationContent({
             <h1 className="truncate text-sm font-semibold">
               {agent.name}
             </h1>
-            <p className="text-xs text-muted-foreground">
+            {/* Full text color on an owner header: the contrast choice only
+                just clears AA on a mid-tone color, with nothing to spare. */}
+            <p className={headerStyle ? "text-xs" : "text-xs text-muted-foreground"}>
               {status === "active" && isConnected
                 ? t("widgetChat.status.online")
                 : t("widgetChat.status.connecting")}
@@ -668,6 +697,7 @@ function SessionConversationContent({
             } : undefined}
             expanded={isExpanded}
             onExpandedChange={onExpandedChange}
+            buttonClassName={headerStyle ? tintedIconButtonClassName : undefined}
           />
         </div>
         {isAbsoluteExpiryWarningVisible ? (
@@ -679,12 +709,12 @@ function SessionConversationContent({
           </p>
         ) : null}
         {resetError && !reloadRequired ? (
-          <p className="mt-2 text-xs text-destructive" role="alert">
+          <p className={headerErrorClassName} role="alert">
             {t("widgetSession.resetFailed")}
           </p>
         ) : null}
         {startMessageFailure && !reloadRequired && !conversationEstablished ? (
-          <p className="mt-2 text-xs text-destructive" role="alert">
+          <p className={headerErrorClassName} role="alert">
             {startMessageFailure.continued && startMessageFailure.code === "task_unavailable"
               ? t("widgetSession.history.continueUnavailable")
               : startMessageFailure.code
@@ -693,12 +723,12 @@ function SessionConversationContent({
           </p>
         ) : null}
         {continueNotice && !reloadRequired ? (
-          <p className="mt-2 text-xs text-destructive" role="alert">
+          <p className={headerErrorClassName} role="alert">
             {t("widgetSession.history.continueNotSent")}
           </p>
         ) : null}
         {reloadRequired ? (
-          <p className="mt-2 text-xs text-destructive" role="alert">
+          <p className={headerErrorClassName} role="alert">
             {t("widgetSession.reloadRequired")}
           </p>
         ) : null}
@@ -741,35 +771,35 @@ function SessionConversationContent({
               attachmentFiles={attachments ? panelFiles : []}
               onAttachmentFilesChange={attachments ? onPanelFilesChange : undefined}
               {...(voiceTransport ? { onProvidedVoiceConversation: openVoiceCall } : {})}
+              leadingContent={(
+                <WidgetWelcomeMessage
+                  text={welcomeMessage}
+                  agentName={agent.name}
+                  avatarUrl={avatarSrc}
+                  onAvatarError={handleAvatarError}
+                />
+              )}
             />
           ) : (
-            <div className="h-full overflow-y-auto">
-              <main className="container mx-auto max-w-4xl px-4 py-8">
-                <ChatStartScreen
-                  title={agent.name}
-                  description={agent.description}
-                  prompts={agent.suggestedPrompts}
-                  onSend={handleStartMessage}
-                  sendPromptOnClick={true}
-                  isSending={sendHeld || reloadRequired}
-                  files={attachments ? startFiles : []}
-                  onFilesChange={attachments ? onStartFilesChange : () => undefined}
-                  attachments={attachments}
-                  attachmentStatuses={attachments ? attachmentStatuses : undefined}
-                  onRetryAttachment={attachments ? retryAttachment : undefined}
-                  attachmentsBusy={isAttachmentBusy}
-                  readOnlyConfig={true}
-                  hideConfig={true}
-                  compactInput={true}
-                  deferFileUpload={true}
-                  filesDisabled={filesDisabled}
-                  voiceInputEnabled={voiceInputEnabled}
-                  {...voiceOffer}
-                  autoFocus={view.kind === "chat"}
-                  inputMinHeightClass="min-h-[44px]"
-                />
-              </main>
-            </div>
+            <WidgetChatStartScreen
+              welcomeMessage={welcomeMessage}
+              agentName={agent.name}
+              avatarUrl={avatarSrc}
+              onAvatarError={handleAvatarError}
+              prompts={agent.suggestedPrompts}
+              onSend={handleStartMessage}
+              isSending={sendHeld || reloadRequired}
+              files={attachments ? startFiles : []}
+              onFilesChange={attachments ? onStartFilesChange : () => undefined}
+              attachments={attachments}
+              attachmentStatuses={attachments ? attachmentStatuses : undefined}
+              onRetryAttachment={attachments ? retryAttachment : undefined}
+              attachmentsBusy={isAttachmentBusy}
+              filesDisabled={filesDisabled}
+              voiceInputEnabled={voiceInputEnabled}
+              onVoiceConversation={voiceTransport ? openVoiceCall : undefined}
+              autoFocus={view.kind === "chat"}
+            />
           )}
         </div>
         {view.kind === "chat" ? null : (

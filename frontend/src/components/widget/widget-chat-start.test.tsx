@@ -13,6 +13,11 @@ const chatInputProps = vi.hoisted(() => ({
     onVoiceConversation?: () => void
     voiceConversationSource?: string
     inputValue?: string
+    onFilesChange?: (files: File[]) => void
+    hideFileUpload?: boolean
+    filesDisabled?: boolean
+    attachments?: unknown
+    autoFocus?: boolean
   },
 }))
 
@@ -94,6 +99,30 @@ describe("WidgetChatStartScreen", () => {
     expect(chatInputProps.current?.autoSendRequest).toEqual({ id: 1, text: "Talk to a human" })
     fireEvent.click(screen.getByRole("button", { name: "Track my order" }))
     expect(chatInputProps.current?.autoSendRequest).toEqual({ id: 2, text: "Track my order" })
+  })
+
+  it("offers no file control when files are closed and no upload-only attachments are given", () => {
+    const { props } = renderStart({ filesDisabled: true, files: [new File(["x"], "a.pdf")] })
+
+    expect(chatInputProps.current?.hideFileUpload).toBe(true)
+    expect(chatInputProps.current?.files).toEqual([])
+    expect(chatInputProps.current?.onFilesChange).toBeUndefined()
+    // A file held from before is not sent either.
+    act(() => chatInputProps.current?.onSend("hello"))
+    expect(props.onSend).toHaveBeenCalledWith("hello", [], undefined)
+  })
+
+  it("keeps upload-only attachments and focus choice for a session composer", () => {
+    const attachments = { accept: ".pdf", maxFiles: 3, maxFileBytes: 1024 }
+    const file = new File(["x"], "a.pdf")
+    const { props } = renderStart({ filesDisabled: true, attachments, files: [file], autoFocus: false })
+
+    expect(chatInputProps.current?.hideFileUpload).toBe(false)
+    expect(chatInputProps.current?.filesDisabled).toBe(true)
+    expect(chatInputProps.current?.attachments).toBe(attachments)
+    expect(chatInputProps.current?.files).toEqual([file])
+    expect(chatInputProps.current?.onFilesChange).toBe(props.onFilesChange)
+    expect(chatInputProps.current?.autoFocus).toBe(false)
   })
 
   it("leaves out the quick replies when there are no prompts", () => {

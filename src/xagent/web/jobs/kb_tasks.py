@@ -897,6 +897,7 @@ def _handle_web_file(
 ) -> FileHandlerResult:
     from ..api.kb import (
         _create_new_web_file_handler_result,
+        _find_existing_web_file_record,
         _normalize_web_title_for_filename,
         _recreate_missing_existing_file,
         _refresh_existing_file_if_changed,
@@ -933,13 +934,12 @@ def _handle_web_file(
                 if result is not None:
                     return result
 
-        existing_record = (
-            db_session.query(UploadedFile)
-            .filter(
-                UploadedFile.user_id == user_id,
-                UploadedFile.filename == filename,
-            )
-            .first()
+        existing_record = _find_existing_web_file_record(
+            db_session,
+            user_id=user_id,
+            url_hash=url_hash,
+            filename=filename,
+            collection_name=collection_name,
         )
         if existing_record:
             result = _refresh_existing_file_if_changed(

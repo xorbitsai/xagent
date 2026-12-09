@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import mimetypes
+import os
 import re
 import shutil
 import threading
@@ -46,6 +47,7 @@ from filelock import Timeout
 from googleapiclient.discovery import build  # type: ignore
 from googleapiclient.http import MediaIoBaseDownload  # type: ignore
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import func
 from sqlalchemy.orm import Session, sessionmaker
 
 from ...config import (
@@ -1671,6 +1673,103 @@ def _get_file_sha256(file_path: Path) -> str:
     return hash_obj.hexdigest()
 
 
+def _web_page_comparison_sha256(file_path: Path) -> str:
+    """Hash a stored web page for change detection, ignoring its crawl time.
+
+    Web pages start with a metadata block that ends at the first line that is
+    exactly ``---``. The ``**Crawled:** ...`` line inside that block changes on
+    every crawl, so it is left out of the hash; every other byte counts. A
+    ``**Crawled:** `` line after the block is page content and is hashed. A file
+    without a ``---`` line has no metadata block, so nothing is skipped.
+    """
+    crawled_prefix = b"**Crawled:** "
+    skipping = hashlib.sha256()
+    complete = hashlib.sha256()
+    in_metadata = True
+    crawled_skipped = False
+    has_metadata_block = False
+    with file_path.open("rb") as file_obj:
+        for line in file_obj:
+            complete.update(line)
+            if in_metadata:
+                if line.rstrip(b"\r\n") == b"---":
+                    in_metadata = False
+                    has_metadata_block = True
+                elif not crawled_skipped and line.startswith(crawled_prefix):
+                    crawled_skipped = True
+                    continue
+            skipping.update(line)
+    return (skipping if has_metadata_block else complete).hexdigest()
+
+
+def _escape_like(value: str) -> str:
+    """Escape ``\\``, ``_`` and ``%`` for a LIKE pattern using ``ESCAPE '\\'``."""
+    return value.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+
+
+def _find_existing_web_file_record(
+    db_session: Session,
+    *,
+    user_id: int,
+    url_hash: str,
+    filename: str,
+    collection_name: str,
+) -> Optional[UploadedFile]:
+    """Find the stored record of a crawled page from an earlier run.
+
+    An exact ``filename`` match wins. Otherwise the page may have been stored
+    under a different title: the file name is ``<url_hash>_<title>.md`` and
+    ``url_hash`` identifies the page, so look for the same user's file with that
+    prefix inside this knowledge base's upload directory. The directory
+    condition keeps a renamed knowledge base's files from being claimed by a new
+    one that happens to produce the same ``url_hash``.
+    """
+    exact = (
+        db_session.query(UploadedFile)
+        .filter(
+            UploadedFile.user_id == user_id,
+            UploadedFile.filename == filename,
+        )
+        .first()
+    )
+    if exact is not None:
+        return exact
+
+    collection_dir = str(
+        get_upload_path(
+            "",
+            user_id=user_id,
+            collection=collection_name,
+            create_if_not_exists=False,
+            collection_is_sanitized=True,
+        )
+    )
+    candidates = (
+        db_session.query(UploadedFile)
+        .filter(
+            UploadedFile.user_id == user_id,
+            UploadedFile.filename.like(f"{_escape_like(url_hash)}\\_%.md", escape="\\"),
+            UploadedFile.storage_path.like(
+                f"{_escape_like(collection_dir)}{os.sep}%", escape="\\"
+            ),
+        )
+        .order_by(
+            func.coalesce(UploadedFile.updated_at, UploadedFile.created_at).desc(),
+            UploadedFile.id.desc(),
+        )
+        .all()
+    )
+    if len(candidates) > 1:
+        logger.warning(
+            "Several stored files match one crawled page; using the most recently "
+            "updated: user_id=%s, url_hash=%s, matches=%d",
+            user_id,
+            url_hash,
+            len(candidates),
+        )
+    return candidates[0] if candidates else None
+
+
 def _background_job_idempotency_key(namespace: str, payload: Dict[str, Any]) -> str:
     """Build a bounded idempotency key from stable request payload fields."""
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
@@ -2296,8 +2395,8 @@ def _refresh_existing_file_if_changed(
             )
             return None
 
-    old_hash = _get_file_sha256(existing_path)
-    new_hash = _get_file_sha256(temp_file_path)
+    old_hash = _web_page_comparison_sha256(existing_path)
+    new_hash = _web_page_comparison_sha256(temp_file_path)
 
     if old_hash == new_hash:
         return _existing_web_file_result_with_rollback(
@@ -5539,13 +5638,12 @@ async def ingest_web(
                     )
 
                 # Check database for existing file with same URL hash (cross-session deduplication)
-                existing_record = (
-                    db_session.query(UploadedFile)
-                    .filter(
-                        UploadedFile.user_id == int(_user.id),
-                        UploadedFile.filename == filename,
-                    )
-                    .first()
+                existing_record = _find_existing_web_file_record(
+                    db_session,
+                    user_id=int(_user.id),
+                    url_hash=url_hash,
+                    filename=filename,
+                    collection_name=collection_name,
                 )
 
                 if existing_record:

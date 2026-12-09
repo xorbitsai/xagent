@@ -1249,6 +1249,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             assert collection_is_sanitized is True
             return uploads_root / f"user_{user_id}" / collection / filename
@@ -1348,6 +1349,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             assert filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1424,6 +1426,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["collection_sanitized"] = collection_is_sanitized
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1544,6 +1547,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1680,6 +1684,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1830,6 +1835,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg

@@ -13,7 +13,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, TextIO, Union
 
 from pydantic import BaseModel
 
@@ -48,7 +48,7 @@ from ..tool_result_spill import (
     spill_dir_for_workspace,
     spill_read_unavailable,
 )
-from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction
+from .document_cache import READ_FILE_CACHE_VARIANT, cached_extraction_result
 from .document_parser import DocumentCapabilities, DocumentParseArgs, parse_document
 from .file_tool import (
     EditOperation,
@@ -85,6 +85,13 @@ class ExtractedDocument:
 
     text: str
     complete: bool
+
+
+def _read_text(handle: TextIO, start_line: int | None, end_line: int | None) -> str:
+    """Read an open text file whole, or the 1-based inclusive line range asked for."""
+    if start_line is not None or end_line is not None:
+        return _read_line_range(handle, start_line=start_line, end_line=end_line)
+    return handle.read()
 
 
 def extract_text_from_document(file_path: str) -> str:
@@ -392,6 +399,9 @@ class WorkspaceFileOperations:
                 spill_read_page_chars and exposes only path, start, end and
                 offset. read_spilled_result rejects a value outside 1 to
                 SPILL_READ_MAX_CHARS with ValueError on every read.
+                read_file here returns a file whole, or the lines asked for;
+                the model-facing read_file pages long documents within the
+                same limit (see WorkspaceFileTools in adapters/vibe).
         """
         self.workspace = workspace
         self.read_page_chars = page_chars
@@ -416,6 +426,73 @@ class WorkspaceFileOperations:
             )
             raise ValueError("File Operation unavailable") from exc
 
+    def resolve_read_path(self, file_path: str) -> Path:
+        """Resolve a read selector, waiting briefly for the file to appear.
+
+        The search looks in the input directory first and then the output
+        directory. A file another call has just written may take a moment to
+        materialize, so a path that is still absent on the last attempt raises
+        with the directories that were searched instead of being returned.
+        """
+        resolved_path = self._resolve_path_with_search(file_path)
+        logger.debug("Resolved path: %s", resolved_path)
+
+        # Simple retry mechanism for potential timing issues
+        max_retries = 3
+        retry_delay = 0.1  # 100ms
+
+        for attempt in range(1, max_retries + 1):
+            if resolved_path.exists():
+                logger.debug("File found on attempt %d", attempt)
+                return resolved_path
+
+            logger.debug(
+                "File not found on attempt %d, retrying in %.3fs",
+                attempt,
+                retry_delay,
+            )
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+
+        workspace_dirs = [
+            str(self.workspace.input_dir),
+            str(self.workspace.output_dir),
+            str(self.workspace.temp_dir),
+        ]
+        error_msg = (
+            f"File not found: {file_path} "
+            f"(search path: {resolved_path}, "
+            f"workspace directories: {workspace_dirs}, "
+            f"retry attempts: {max_retries})"
+        )
+        logger.error("FileNotFoundError: %s", error_msg)
+        raise FileNotFoundError(error_msg)
+
+    def document_text(self, resolved_path: Path) -> str:
+        """Return a document's extracted text, cached per workspace."""
+        return self.document_extraction(resolved_path).text
+
+    def document_extraction(self, resolved_path: Path) -> ExtractedDocument:
+        """Return a document's extracted text and whether it is complete.
+
+        The text is cached per workspace: the cache hides a recognition pass
+        from the next read of the same bytes, so this is what every caller uses
+        instead of extracting the document itself. ``complete`` is the one the
+        extraction reported, kept with a cached entry too.
+        """
+        text, complete = cached_extraction_result(
+            self.workspace,
+            resolved_path,
+            READ_FILE_CACHE_VARIANT,
+            extract_document,
+        )
+        logger.debug(
+            "Successfully extracted %d characters from document %s",
+            len(text),
+            resolved_path,
+        )
+        return ExtractedDocument(text=text, complete=complete)
+
     def read_file(
         self,
         file_path: str,
@@ -430,59 +507,24 @@ class WorkspaceFileOperations:
             self.workspace.id,
         )
 
-        # Smart search: first look in input directory, then in output directory
-        resolved_path = self._resolve_path_with_search(file_path)
-        logger.debug("Resolved path: %s", resolved_path)
+        resolved_path = self.resolve_read_path(file_path)
+        return self.read_resolved_file(resolved_path, encoding, start_line, end_line)
 
-        # Simple retry mechanism for potential timing issues
-        max_retries = 3
-        retry_delay = 0.1  # 100ms
-
-        for attempt in range(max_retries):
-            if resolved_path.exists():
-                logger.debug("File found on attempt %d", attempt + 1)
-                break
-
-            logger.debug(
-                "File not found on attempt %d, retrying in %.3fs",
-                attempt + 1,
-                retry_delay,
-            )
-
-            if attempt == max_retries - 1:
-                # Last attempt failed, raise detailed error
-                workspace_dirs = [
-                    str(self.workspace.input_dir),
-                    str(self.workspace.output_dir),
-                    str(self.workspace.temp_dir),
-                ]
-                error_msg = (
-                    f"File not found: {file_path} "
-                    f"(search path: {resolved_path}, "
-                    f"workspace directories: {workspace_dirs}, "
-                    f"retry attempts: {max_retries})"
-                )
-                logger.error("FileNotFoundError: %s", error_msg)
-                raise FileNotFoundError(error_msg)
-
-            time.sleep(retry_delay)
-
+    def read_resolved_file(
+        self,
+        resolved_path: Path,
+        encoding: str = "utf-8",
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a path that :meth:`resolve_read_path` returned, without resolving
+        it again."""
         logger.debug("Reading file: %s", resolved_path)
 
         # Check if this is a document file that requires special parsing
         if is_document_file(str(resolved_path)):
             logger.debug("Detected document file, using document parser")
-            content = cached_extraction(
-                self.workspace,
-                resolved_path,
-                READ_FILE_CACHE_VARIANT,
-                extract_document,
-            )
-            logger.debug(
-                "Successfully extracted %d characters from document %s",
-                len(content),
-                resolved_path,
-            )
+            content = self.document_text(resolved_path)
             if start_line is not None or end_line is not None:
                 return _slice_lines(
                     content,
@@ -494,14 +536,7 @@ class WorkspaceFileOperations:
         # Try to read as regular text file
         try:
             with open(resolved_path, "r", encoding=encoding) as f:
-                if start_line is not None or end_line is not None:
-                    content = _read_line_range(
-                        f,
-                        start_line=start_line,
-                        end_line=end_line,
-                    )
-                else:
-                    content = f.read()
+                content = _read_text(f, start_line, end_line)
                 logger.debug(
                     "Successfully read %d bytes from %s", len(content), resolved_path
                 )
@@ -511,14 +546,7 @@ class WorkspaceFileOperations:
             for fallback_encoding in ["utf-8-sig", "latin-1", "cp1252"]:
                 try:
                     with open(resolved_path, "r", encoding=fallback_encoding) as f:
-                        if start_line is not None or end_line is not None:
-                            content = _read_line_range(
-                                f,
-                                start_line=start_line,
-                                end_line=end_line,
-                            )
-                        else:
-                            content = f.read()
+                        content = _read_text(f, start_line, end_line)
                         logger.debug(
                             "Successfully read %d bytes from %s using %s encoding",
                             len(content),

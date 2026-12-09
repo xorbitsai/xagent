@@ -29,6 +29,7 @@ from xagent.core.tools.core.document_cache import (
     cache_dir_for_scope,
     cache_dir_for_workspace,
     cached_extraction,
+    cached_extraction_result,
     prune_expired_documents,
     remove_cached_document,
     remove_cached_documents,
@@ -1017,6 +1018,63 @@ class TestCacheExpiry:
 
         assert len(extract.calls) == 1
         assert expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT).exists()
+
+
+class TestCompleteness:
+    """cached_extraction_result says whether its text covers the document."""
+
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_a_miss_and_a_hit_report_what_the_extraction_said(
+        self, tmp_path, cache_root, clock, complete
+    ):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract(ExtractedDocument(text="pages", complete=complete))
+
+        miss = cached_extraction_result(
+            workspace, path, READ_FILE_CACHE_VARIANT, extract
+        )
+        hit = cached_extraction_result(
+            workspace, path, READ_FILE_CACHE_VARIANT, extract
+        )
+
+        assert miss == hit == ("pages", complete)
+        assert len(extract.calls) == 1
+
+    def test_a_plain_string_is_complete(self, tmp_path, cache_root, clock):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+
+        assert cached_extraction_result(
+            workspace, path, READ_FILE_CACHE_VARIANT, CountingExtract("pages")
+        ) == ("pages", True)
+
+    def test_a_partial_result_stays_partial_with_the_cache_off(
+        self, tmp_path, cache_root, monkeypatch
+    ):
+        monkeypatch.setenv("XAGENT_READ_FILE_DOCUMENT_CACHE_TTL_SECONDS", "0")
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract(ExtractedDocument(text="pages", complete=False))
+
+        assert cached_extraction_result(
+            workspace, path, READ_FILE_CACHE_VARIANT, extract
+        ) == ("pages", False)
+
+    def test_a_partial_result_stays_partial_without_a_snapshot(
+        self, tmp_path, cache_root, clock, monkeypatch
+    ):
+        monkeypatch.setattr(
+            document_cache.shutil, "copyfile", raising(OSError("no space left"))
+        )
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.pdf", b"bytes")
+        extract = CountingExtract(ExtractedDocument(text="pages", complete=False))
+
+        assert cached_extraction_result(
+            workspace, path, READ_FILE_CACHE_VARIANT, extract
+        ) == ("pages", False)
+        assert extract.calls == [str(path)]
 
 
 class TestCacheFailures:

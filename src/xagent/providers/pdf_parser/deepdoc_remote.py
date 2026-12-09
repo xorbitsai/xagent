@@ -432,26 +432,12 @@ def _error_details(response: httpx.Response) -> tuple[Optional[str], Optional[st
     return None, _short_text(payload.get("detail"))
 
 
-def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
-    """Return the cause of a 400 refusal the service named, if it named a known one.
+def _error_object(response: httpx.Response) -> Optional[dict[str, Any]]:
+    """Return the ``error`` object of a refused request, when the body carries one.
 
-    Two shapes are read, both taken from ``response.json()["error"]`` when that
-    is an object:
-
-    * the gateway's own pre-flight refusal, ``code ==
-      "invalid_ocr_document"``, whose ``message`` is one of four sentences the
-      gateway writes itself -- matched whole, because a sentence it did not
-      write says nothing this client can classify;
-    * one of the four ``pdf_*`` reason codes. Which field carries the code is
-      not settled on the service side: it may replace ``error.code`` or arrive
-      in a field of its own. Every top-level string field of ``error`` but
-      ``message`` is therefore checked, against those four fixed values and
-      nothing else -- no lists, numbers, other cases or near-misses.
-
-    ``message`` is only ever compared, never quoted: the wording is the
-    service's, and the model gets this client's. Anything unrecognized --
-    another code, an unexpected shape, a body that is not the documented error
-    object -- returns None, which leaves the generic rejection reason in place.
+    A managed gateway reports ``{"error": {...}}``. A body that is not JSON, a
+    top-level list, an ``error`` that is not an object -- none of them names a
+    cause, which is what None says.
     """
     try:
         payload = response.json()
@@ -460,9 +446,28 @@ def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
     if not isinstance(payload, dict):
         return None
     error = payload.get("error")
-    if not isinstance(error, dict):
-        return None
+    return error if isinstance(error, dict) else None
 
+
+def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
+    """Return the cause of a 400 refusal the service named, if it named a known one.
+
+    Two shapes are read, both taken from the failure's ``error`` object:
+
+    * the gateway's own pre-flight refusal, ``code ==
+      "invalid_ocr_document"``, whose ``message`` is one of four sentences the
+      gateway writes itself -- matched whole, because a sentence it did not
+      write says nothing this client can classify;
+    * one of the four ``pdf_*`` reason codes.
+
+    ``message`` is only ever compared, never quoted: the wording is the
+    service's, and the model gets this client's. Anything unrecognized --
+    another code, an unexpected shape, a body that is not the documented error
+    object -- returns None, which leaves the generic rejection reason in place.
+    """
+    error = _error_object(response)
+    if error is None:
+        return None
     if error.get("code") == INVALID_OCR_DOCUMENT_CODE:
         message = error.get("message")
         return (
@@ -470,7 +475,18 @@ def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
             if isinstance(message, str)
             else None
         )
+    return _reason_from_codes(error)
 
+
+def _reason_from_codes(error: dict[str, Any]) -> Optional[str]:
+    """Return the cause named by one of the known ``pdf_*`` reason codes.
+
+    Which field carries the code is not settled on the service side: it may
+    replace ``error.code`` or arrive in a field of its own. Every top-level
+    string field of ``error`` but ``message`` is therefore checked, against
+    those four fixed values and nothing else -- no lists, numbers, other cases
+    or near-misses.
+    """
     for key, value in error.items():
         if key != "message" and isinstance(value, str):
             reason = PDF_REJECTION_REASONS.get(value)

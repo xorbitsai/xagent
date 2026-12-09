@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react"
+import React, { useEffect, useRef, useState } from "react"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { getApiUrl } from "@/lib/utils"
@@ -67,13 +67,24 @@ export function OfficialMcpSettingsDialog({
   const { inTeam, teamRole } = useAuth()
   const { t } = useI18n()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
-  // Set when unshare is refused because team agents still use the connector.
-  const [referenceConflict, setReferenceConflict] =
-    useState<TeamReferenceConflict | null>(null)
-  // Mirrors the latest render for the popup poll below, whose closure outlives
-  // the render that started it.
-  const liveRef = useRef({ open, appId: app?.id })
-  liveRef.current = { open, appId: app?.id }
+  // Set when unshare is refused because team agents still use the connector,
+  // together with the connector the request was sent for: the list is titled
+  // from that entry, and it is kept only while this dialog stays open on that
+  // connector.
+  const [referenceRefusal, setReferenceRefusal] = useState<{
+    conflict: TeamReferenceConflict
+    app: AppIntegration
+  } | null>(null)
+  // Mirrors the latest render for callbacks whose closure outlives the render
+  // that started them: the OAuth popup poll and the unshare response below.
+  const liveRef = useRef({ open, appId: app?.id, serverId: app?.server_id })
+  liveRef.current = { open, appId: app?.id, serverId: app?.server_id }
+
+  // Closing this dialog or moving it to another connector drops a reference
+  // list that is still showing, so it never reappears for a later connector.
+  useEffect(() => {
+    setReferenceRefusal(null)
+  }, [open, app?.id, app?.server_id])
 
   // Only reached without onConnectStart (the Tools page and the agent
   // builder's reconnect): a provider hosted
@@ -171,7 +182,8 @@ export function OfficialMcpSettingsDialog({
   // agents that still use the connector opens the reference list; a backend
   // that predates the list answers 403 with the legacy reference string; any
   // other 403 is a permission refusal, such as a role that changed after the
-  // page loaded.
+  // page loaded. The reference list is dropped when this dialog was closed or
+  // moved to another connector while the request was in flight.
   const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
     if (!Number.isInteger(appToShare.server_id)) return
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
@@ -189,7 +201,13 @@ export function OfficialMcpSettingsDialog({
         const body = await response.json().catch(() => null)
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
-          setReferenceConflict(classified)
+          if (
+            liveRef.current.open &&
+            liveRef.current.appId === appToShare.id &&
+            liveRef.current.serverId === appToShare.server_id
+          ) {
+            setReferenceRefusal({ conflict: classified, app: appToShare })
+          }
         } else if (isLegacyConnectorReferenceRefusal(response.status, body)) {
           toast.error(t('tools.mcp.sharing.stillUsedByAgent'))
         } else if (response.status === 403) {
@@ -455,11 +473,11 @@ export function OfficialMcpSettingsDialog({
     </Dialog>
     {accountDialog}
     <TeamReferenceConflictDialog
-      conflict={referenceConflict}
+      conflict={referenceRefusal?.conflict ?? null}
       resourceKind="connector"
-      resourceName={app.name}
+      resourceName={referenceRefusal?.app.name ?? ""}
       onOpenChange={(next) => {
-        if (!next) setReferenceConflict(null)
+        if (!next) setReferenceRefusal(null)
       }}
     />
     </>

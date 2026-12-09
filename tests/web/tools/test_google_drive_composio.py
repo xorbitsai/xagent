@@ -458,7 +458,31 @@ def test_search_sends_the_query_and_fields_through_the_proxy(http):
     assert query["pageSize"] == "5"
     assert query["supportsAllDrives"] == "true"
     assert query["includeItemsFromAllDrives"] == "true"
-    assert query["fields"] == "nextPageToken, files(id, name, mimeType, modifiedTime)"
+    assert query["corpora"] == "allDrives"
+    assert query["fields"] == (
+        "nextPageToken, incompleteSearch, "
+        "files(id, name, mimeType, modifiedTime, "
+        "lastModifyingUser(displayName, emailAddress, me), "
+        "owners(displayName, emailAddress, me))"
+    )
+    assert "orderBy" not in query
+
+
+def test_search_forwards_the_requested_order_through_the_proxy(http):
+    http.proxy(
+        "/drive/v3/files",
+        200,
+        {"files": [{"id": "f1", "name": "notes.txt", "mimeType": "text/plain"}]},
+    )
+
+    google_drive.google_drive_search(
+        "name contains 'notes'", 5, order_by="modifiedTime desc"
+    )
+
+    query = _query(http.proxy_calls[0])
+    # Both travel as plain query parameters; the proxy forwards them as given.
+    assert query["orderBy"] == "modifiedTime desc"
+    assert query["corpora"] == "allDrives"
 
 
 def test_a_create_folder_sends_its_body_and_parameters_through_the_proxy(http):

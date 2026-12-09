@@ -720,6 +720,218 @@ def test_search_adds_no_note_when_files_are_found(monkeypatch):
     assert "note" not in result
 
 
+@pytest.mark.parametrize("order_by", ["modifiedTime desc", "modifiedTime"])
+def test_search_sends_the_order_by_it_was_given(monkeypatch, order_by):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {"files": []}
+
+    google_drive.google_drive_search("name contains 'plan'", order_by=order_by)
+
+    kwargs = service.files.return_value.list.call_args.kwargs
+    assert kwargs["orderBy"] == order_by
+
+
+def test_search_sends_no_order_by_by_default(monkeypatch):
+    """No order_by means no orderBy request parameter: Drive refuses to sort
+    a query with a fullText term, so an empty one has to stay empty. A None
+    value is what googleapiclient drops before building the request."""
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {"files": []}
+
+    google_drive.google_drive_search("fullText contains 'budget'")
+
+    kwargs = service.files.return_value.list.call_args.kwargs
+    assert kwargs["orderBy"] is None
+
+
+@pytest.mark.parametrize("order_by", ["createdTime desc", "modifiedTime DESC", "name"])
+def test_search_rejects_an_order_by_drive_would_refuse(monkeypatch, order_by):
+    """Drive's own orderBy takes many keys, and its syntax is case-sensitive;
+    only the two orderings that answer "what changed most recently" are
+    offered here. The value is rejected before any service is built, like
+    max_results."""
+    get_service = Mock()
+    monkeypatch.setattr(google_drive, "get_drive_service", get_service)
+
+    result = json.loads(google_drive.google_drive_search("x", order_by=order_by))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert f"got {order_by!r}." in message
+    assert '"modifiedTime desc" (newest first)' in message
+    assert '"modifiedTime" (oldest first)' in message
+    get_service.assert_not_called()
+
+
+def test_search_covers_member_shared_drives_and_asks_who_changed_each_file(
+    monkeypatch,
+):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {"files": []}
+
+    google_drive.google_drive_search("x")
+
+    kwargs = service.files.return_value.list.call_args.kwargs
+    # corpora defaults to "user", which holds only shared-drive files the user
+    # has opened; "allDrives" adds every shared drive they are a member of,
+    # and incompleteSearch is that wider search's own answer for "I skipped
+    # some".
+    assert kwargs["corpora"] == "allDrives"
+    fields = kwargs["fields"]
+    assert "incompleteSearch" in fields
+    assert "lastModifyingUser(displayName, emailAddress, me)" in fields
+    assert "owners(displayName, emailAddress, me)" in fields
+
+
+def test_search_returns_the_user_and_owner_details_drive_reported(monkeypatch):
+    """The file entries are passed through exactly as Drive returned them:
+    no added defaults where Drive left a field out, no rewriting of the
+    nested objects. Each of these three shapes is one Drive really produces:
+    an ordinary My Drive file, a shared-drive file (no owners), and a last
+    change Drive does not attribute to any signed-in user (no
+    lastModifyingUser)."""
+    service = _mock_drive_service(monkeypatch)
+    files = [
+        {
+            "id": "f1",
+            "name": "plan.txt",
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-12-03T10:00:00.000Z",
+            "lastModifyingUser": {
+                "displayName": "Dana Reed",
+                "emailAddress": "dana@example.com",
+                "me": False,
+            },
+            "owners": [
+                {
+                    "displayName": "Sam Lee",
+                    "emailAddress": "sam@example.com",
+                    "me": True,
+                }
+            ],
+        },
+        {
+            "id": "f2",
+            "name": "budget.xlsx",
+            "mimeType": (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            "modifiedTime": "2026-12-02T09:00:00.000Z",
+            "lastModifyingUser": {"displayName": "Dana Reed", "me": False},
+        },
+        {
+            "id": "f3",
+            "name": "scan.pdf",
+            "mimeType": "application/pdf",
+            "modifiedTime": "2026-12-01T08:00:00.000Z",
+        },
+    ]
+    service.files.return_value.list.return_value.execute.return_value = {"files": files}
+
+    result = json.loads(google_drive.google_drive_search("x"))
+
+    assert result["files"] == files
+
+
+def test_search_says_when_drive_skipped_some_shared_drives(monkeypatch):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "plan.txt"}],
+        "incompleteSearch": True,
+    }
+
+    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+
+    assert result["files"] == [{"id": "f1", "name": "plan.txt"}]
+    assert result["truncated"] is False
+    assert result["incomplete_search"] is True
+    assert result["note"].startswith(
+        "Google Drive did not search every shared drive for this request"
+    )
+
+
+def test_search_explains_an_empty_result_when_shared_drives_were_skipped(monkeypatch):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [],
+        "incompleteSearch": True,
+    }
+
+    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+
+    assert result["files"] == []
+    assert result["incomplete_search"] is True
+    note = result["note"]
+    assert note.startswith("Google Drive did not search every shared drive")
+    assert "No files matched." in note
+    assert "does not mean the file does not exist" in note
+
+
+def test_search_adds_no_flag_when_drive_completed_the_search(monkeypatch):
+    service = _mock_drive_service(monkeypatch)
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": [{"id": "f1", "name": "plan.txt"}],
+        "incompleteSearch": False,
+    }
+
+    result = json.loads(google_drive.google_drive_search("name contains 'plan'"))
+
+    assert "incomplete_search" not in result
+    assert "note" not in result
+
+
+def test_search_keeps_the_incomplete_flag_when_the_output_is_capped(monkeypatch):
+    # Pinned for the same reason as test_search_caps_oversized_output above.
+    monkeypatch.setattr(google_drive, "get_tool_max_output_length", lambda: 3000)
+    service = _mock_drive_service(monkeypatch)
+    huge_files = [
+        {
+            "id": f"f{i}",
+            "name": "x" * 200,
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-12-03T10:00:00.000Z",
+            "lastModifyingUser": {
+                "displayName": "Dana Reed",
+                "emailAddress": "dana@example.com",
+                "me": False,
+            },
+            "owners": [{"displayName": "Sam Lee", "me": True}],
+        }
+        for i in range(2000)
+    ]
+    service.files.return_value.list.return_value.execute.return_value = {
+        "files": huge_files,
+        "incompleteSearch": True,
+    }
+
+    response = google_drive.google_drive_search("x")
+    result = json.loads(response)
+
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert 0 < len(result["files"]) < len(huge_files)
+    # Inside the cap, not appended after it.
+    assert result["incomplete_search"] is True
+    assert result["note"].startswith(
+        "Google Drive did not search every shared drive for this request"
+    )
+    assert len(response) <= 3000
+
+
+async def test_search_tool_description_explains_the_order_and_the_last_editor():
+    tools = {tool.name: tool for tool in await google_drive.mcp.list_tools()}
+
+    tool = tools["google_drive_search"]
+    assert "order_by" in tool.inputSchema["properties"]
+    description = " ".join(tool.description.split())
+    assert "modifiedTime desc" in description
+    # lastModifyingUser is the last editor only, not every editor.
+    assert "lastModifyingUser" in description
+    assert "changed the file last, not everyone who edited it" in description
+    # The sort Drive refuses to combine with an order.
+    assert "fullText" in description
+
+
 # Example texts for these errors. The code keys on the status and the reason,
 # never on the message.
 _FILE_NOT_FOUND = (404, "File not found: f1.", "notFound")

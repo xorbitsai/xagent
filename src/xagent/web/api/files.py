@@ -7,7 +7,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Annotated, Any, Dict, NamedTuple, NoReturn, Optional, Tuple, cast
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
@@ -34,6 +34,7 @@ from ...config import (
     get_file_delivery_redirect_enabled,
     get_file_delivery_signed_url_ttl_seconds,
     get_file_stream_ticket_ttl_seconds,
+    get_read_file_document_cache_ttl_seconds,
     get_storage_root,
     get_uploads_dir,
 )
@@ -43,6 +44,11 @@ from ...core.execution_scope import resolve_execution_scope
 from ...core.file_storage import get_user_file_storage, normalize_storage_key
 from ...core.tools.adapters.vibe.file_tool import read_file
 from ...core.tools.core import pptx_conversion
+from ...core.tools.core.document_cache import (
+    cache_dir_for_scope,
+    content_sha256,
+    remove_cached_document,
+)
 from ...core.tools.core.file_analysis import collect_pptx_slide_blocks
 from ...core.utils.svg import rasterize_svg_bytes
 from ...core.workspace import scoped_user_root
@@ -102,10 +108,12 @@ from ..services.managed_file_ref import (
     DurableStorageOperationError,
     ManagedFileRef,
     UploadedFileLocalPathRecord,
+    checksum_to_sha256_hex,
     guess_media_type,
     log_durable_storage_fault,
 )
 from ..services.orphan_upload_gc import TASKLESS_SHARE_UPLOAD_SOURCE
+from ..services.task_workspace_cleanup import capture_workspace_cleanup_target
 from ..services.uploaded_file_cleanup_publication import (
     FilePublicationUnavailable,
     async_managed_copy,
@@ -122,6 +130,7 @@ from ..services.uploaded_file_store import (
     register_local_uploads_sync,
     upload_path_is_registered_sync,
 )
+from ..services.writer_workers import run_tracked, run_tracked_to_completion
 from .auth import create_access_token
 from .legacy_file import (
     infer_user_id_from_legacy_path,
@@ -2669,6 +2678,151 @@ async def backfill_files(
         raise HTTPException(status_code=500, detail=f"Backfill failed: {str(e)}") from e
 
 
+def _document_cache_log_subject(file_record: Optional[UploadedFile]) -> str:
+    """Name the upload a cache warning is about, without its path.
+
+    Only the canonical 36-character spelling of a UUID this system writes is
+    repeated: it points at nothing on disk. ``uuid.UUID`` also parses spellings
+    the system never writes, and a row from before UUIDs may carry the file's
+    own name as its id, just as a legacy route id *is* the deleted file's path.
+    Everything else is named the way a row with no id at all is.
+    """
+    if file_record is None:
+        return "a legacy upload"
+    file_id = str(file_record.file_id)
+    if not is_valid_uuid(file_id) or str(UUID(file_id)) != file_id:
+        return "a legacy upload"
+    return f"file {file_id}"
+
+
+def _document_cache_local_sha256(
+    file_path: Path,
+    subject: str,
+    owner_user_id: int,
+    task_id: Optional[int],
+) -> Optional[str]:
+    """Hash the local file a delete is about to remove, in a worker thread.
+
+    This is the fallback for a record from before checksums and for a legacy
+    path with no record at all: the whole file is streamed through the hash,
+    so it runs off the event loop and only after the connection the row was
+    read through has been returned.
+
+    The hash names the entries a delete clears, so it is skipped when there is
+    nothing for it to name: a cache that is off stores nothing a read would
+    find, and a directory that is not there holds no entry. A file that belongs
+    to a task may have been read under that task's scope, which is only known
+    once the scope resolves, so such a file is judged by the cache root those
+    scope directories live under rather than by the unscoped one.
+
+    Hashing is cache work, so a probe that cannot answer -- a directory that
+    cannot be searched, a storage root that cannot be resolved -- is taken as
+    no answer at all, and a local file that cannot be read does not fail the
+    delete either. All either costs is the ability to name the entries here,
+    and a file that is not there names nothing: there is nothing left to hash.
+
+    Args:
+        file_path: The local file to hash.
+        subject: The upload as a warning names it.
+        owner_user_id: The owner whose cache directories the reads wrote to.
+        task_id: The file's task, or None when it belongs to none.
+
+    Returns:
+        The digest, or None when the cache holds nothing to name for these
+        bytes or the local file cannot be hashed -- not there, or not readable.
+    """
+    if get_read_file_document_cache_ttl_seconds() <= 0:
+        return None
+    try:
+        # Both directories come from the cache itself, so no private path name
+        # is spelled out here.
+        probe = cache_dir_for_scope(owner_user_id, ())
+        if task_id is not None:
+            probe = probe.parent
+        if not probe.is_dir():
+            return None
+    except (OSError, RuntimeError):
+        # A directory that cannot be probed says nothing about what is in it,
+        # so the file is hashed as it would be without the probe.
+        pass
+    try:
+        # ``is_file`` is inside the guard with the hash: a missing file is
+        # False, but a directory that cannot be traversed or a volume error
+        # raises, and either would fail the delete.
+        if not file_path.is_file():
+            return None
+        return content_sha256(file_path)
+    except OSError as exc:
+        logger.warning(
+            "Could not hash the local file of %s for the document cache (%s)",
+            subject,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _remove_document_cache_entries(
+    subject: str,
+    owner_user_id: int,
+    task_id: Optional[int],
+    sha256: str,
+) -> None:
+    """Delete the entries that hold a deleted file's text.
+
+    The owner is the file's, not the caller's: an admin may be deleting someone
+    else's file, and it was that owner's reads that wrote the entries. Those
+    reads ran under the owner's unscoped directory or, when the file belongs to
+    a task, under that task's scope, so both are cleared with the same scope
+    capture the other deletion paths use. Two candidate scopes can name one
+    directory, which is then visited once.
+
+    A scope that will not resolve, and a removal that fails, do not reach the
+    caller: the file and its row are already deleted, so a retry finds nothing
+    and answers 404, and -- unlike the files-only task deletion, which reports a
+    failure the host can re-run -- there is nothing left here to re-run. One
+    directory that cannot be cleared does not skip the next, which may be the
+    one holding the text; naming a directory is part of that same per-directory
+    guard, since a directory that cannot be named cannot be cleared. Each
+    failure is one warning naming the upload but never its name or path.
+    """
+    scopes: list[tuple[str, ...]] = [()]
+    if task_id is not None:
+        try:
+            target = capture_workspace_cleanup_target(
+                task_id, owner_user_id, prefer_active_scope=False
+            )
+        except Exception as exc:
+            # Not raised to the caller even for a driver error: the file and
+            # its row are already deleted, and a retry of the request would
+            # only find 404, so this one deletion is reported as done.
+            logger.warning(
+                "Task %s scope did not resolve (%s); the document cache entries "
+                "of %s in that scope were not removed",
+                task_id,
+                type(exc).__name__,
+                subject,
+            )
+        else:
+            # A fresh capture always records the scope as a tuple; only a
+            # target read back from a removal obligation carries None, and
+            # this is not one of those.
+            scopes.append(cast(tuple[str, ...], target.scope_segments))
+    cleared: set[Path] = set()
+    for scope_segments in scopes:
+        try:
+            scope_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+            if scope_dir in cleared:
+                continue
+            cleared.add(scope_dir)
+            remove_cached_document(owner_user_id, scope_segments, sha256)
+        except Exception as exc:
+            logger.warning(
+                "Could not remove the document cache entries of %s in one scope (%s)",
+                subject,
+                type(exc).__name__,
+            )
+
+
 @file_router.delete("/{file_id:path}")
 async def delete_file(
     file_id: str,
@@ -2688,6 +2842,49 @@ async def delete_file(
 
     _ensure_under_uploads(file_path, owner_user_id)
     legacy_cache_source = file_path.resolve() if file_record is None else None
+    # The document cache entries are addressed by content and live under the
+    # file owner's scopes, so the digest, the task whose scope holds them and
+    # the name a warning uses are all taken before anything is deleted. The
+    # cache owner is the row's when there is one: a row can outlive a move of
+    # its file under another user's directory, and it is the row's owner whose
+    # reads the entries belong to. Every path check above stays with the
+    # directory's owner.
+    document_cache_owner_user_id = (
+        _file_user_id_value(file_record) if file_record is not None else owner_user_id
+    )
+    document_cache_subject = _document_cache_log_subject(file_record)
+    document_cache_task_id = (
+        int(file_record.task_id)
+        if file_record is not None and file_record.task_id is not None
+        else None
+    )
+    # A stored checksum is parsed, not hashed, so this runs in the request's
+    # event loop.
+    document_cache_sha256 = (
+        checksum_to_sha256_hex(str(file_record.checksum or ""))
+        if file_record is not None
+        else None
+    )
+    if document_cache_sha256 is None:
+        # Only a record from before checksums and a legacy path with no record
+        # read the local file through the hash. That walks the whole file, so
+        # the connection the row was read through is returned first, as the
+        # upload route does; the session re-acquires one when the row is next
+        # read.
+        row_id = file_record.id if file_record is not None else None
+        release_db_connection_if_clean(db)
+        document_cache_sha256 = await run_tracked(
+            _document_cache_local_sha256,
+            file_path,
+            document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
+        )
+        # Returning the connection rolled the session back, which expired the
+        # row, and another request may have deleted it while this one waited on
+        # the worker; a row that is gone now is a file that is gone.
+        if file_record is not None and db.get(UploadedFile, row_id) is None:
+            raise HTTPException(status_code=404, detail="File not found")
 
     if file_record:
         storage_key = str(file_record.storage_key or "")
@@ -2735,6 +2932,27 @@ async def delete_file(
     else:
         assert legacy_cache_source is not None
         delete_legacy_preview_caches(legacy_cache_source)
+
+    # Runs after the source file is gone, so a read that asks for this upload
+    # path and has not reached the write's check yet cannot publish its entry
+    # back (``document_cache._write_entry`` stores nothing once the path it was
+    # given is gone). A path the deletion leaves in place -- a workspace copy
+    # -- still exists and stores what it parses, and the instant between that
+    # check and the write stays outside this.
+    #
+    # It deletes files under the shared storage root, so it runs as a tracked
+    # writer and to completion: the file and its row are already deleted, so a
+    # request cancelled while it waits for the worker settles the removal first
+    # and raises the cancellation after it, and the text does not stay on disk
+    # for its whole lifetime.
+    if document_cache_sha256 is not None:
+        await run_tracked_to_completion(
+            _remove_document_cache_entries,
+            document_cache_subject,
+            document_cache_owner_user_id,
+            document_cache_task_id,
+            document_cache_sha256,
+        )
 
     return {
         "success": True,

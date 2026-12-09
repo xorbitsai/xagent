@@ -29,7 +29,12 @@ whose uploaded files are deleted all remove the whole owner-and-scope
 directory their reads wrote to. The cache is not inside the workspace -- it is
 shared by every task of that scope -- so it is removed by the deletion paths
 themselves, from the same owner and scope they captured
-(:func:`remove_cached_documents`). What no deletion reaches is bounded in
+(:func:`remove_cached_documents`). Deleting one uploaded file removes the
+entries holding that file's content instead, from the file owner's unscoped
+directory and from the scope of the task the file belongs to
+(:func:`remove_cached_document`); an entry read in another scope, and one
+written by a host that scopes its tasks while the file belongs to none, is
+left to its lifetime and the sweep. What no deletion reaches is bounded in
 time: a sweep the web application runs about once an hour removes entries
 older than the longer of the two lifetimes and the abandoned temporary files a
 killed write left behind (:func:`prune_expired_documents`), so document text
@@ -47,7 +52,9 @@ sibling task in the same scope may publish entries while the directory is
 being removed, so a directory can reappear afterwards holding what the tasks
 still reading there parse, and a file that appears in the middle of the
 removal can make it fail -- its caller reports the cleanup as failed and
-retries, which every deletion path here allows.
+retries, which every deletion path that removes a whole directory allows. A
+single upload's deletion is not one of those: it reports no failed removal and
+has nothing to re-run, so what it leaves behind is left to the sweep.
 
 A read still in flight when its task is deleted does not put a deleted
 file's text back: a write stores nothing once the path it was given is gone
@@ -88,12 +95,15 @@ out. The check that runs before the key's lock reports a miss and leaves such
 a file alone: another reader may be replacing it at that moment. The check
 under that lock logs one line -- the entry's name and the exception's type,
 never its contents -- and removes the file, best effort, before the read parses
-the document and replaces it. Removal happens only under the key's lock, never
-in the check that runs before taking it, so one reader cannot delete an entry
-another reader has just written for the same key. Pruning follows that rule
-too: a write that finds an expired sibling takes that sibling's lock without
-waiting -- skipping it while a reader holds it -- and looks at its age again
-before removing it.
+the document and replaces it. A reader's removal of a corrupt entry happens
+only under the key's lock, never in the check that runs before taking it, so
+one reader cannot delete an entry another reader has just written for the same
+key. Pruning follows that rule too: a write that finds an expired sibling takes
+that sibling's lock without waiting -- skipping it while a reader holds it --
+and looks at its age again before removing it. The deletion paths take no key's
+lock: a whole scope directory goes at once (:func:`remove_cached_documents`)
+and one document's entries go one by one (:func:`remove_cached_document`), as
+each function says.
 
 Writing is best effort in the same way. An entry is written atomically next to
 its final name, so a reader sees either the previous entry or the complete new
@@ -292,9 +302,9 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
     published in the middle of it makes ``shutil.rmtree`` end on a directory
     that is not empty, and a name it had listed going away -- a writer
     renaming its temporary file onto the final name, a write's own prune
-    removing a sibling -- makes it fail on that name. Both reach the caller,
-    which reports the cleanup as failed and retries it, and the retry removes
-    whatever grew back.
+    removing a sibling, a single upload's deletion removing an entry -- makes
+    it fail on that name. Both reach the caller, which reports the cleanup as
+    failed and retries it, and the retry removes whatever grew back.
 
     Args:
         owner_user_id: The workspace owner whose entries to delete.
@@ -318,6 +328,56 @@ def remove_cached_documents(owner_user_id: int, scope_segments: Sequence[str]) -
         # One of the names the removal listed went away while it ran, and the
         # directory itself is still there: the removal did not finish.
         raise
+
+
+def remove_cached_document(
+    owner_user_id: int, scope_segments: Sequence[str], sha256: str
+) -> None:
+    """Delete every entry holding one document's text from one scope.
+
+    This is the single-file half of :func:`remove_cached_documents`. An entry
+    is named by the sha256 of the bytes it was parsed from, so a document's
+    entries are the names in the scope directory that start with that digest,
+    whatever the suffix and variant each of them is for. Because the name is
+    addressed by content rather than by file, a second file in the same owner
+    and scope holding the same bytes has its entry removed too, and its next
+    read parses the document again.
+
+    The directory itself stays, even when this leaves it empty, and temporary
+    files a killed write left behind are not this call's to remove. Nothing
+    here takes a key's lock, so a read running now can publish its entry while
+    or after this runs.
+
+    The directory is listed here rather than matched with ``Path.glob``, which
+    answers a directory it cannot enumerate as an empty one and hides the
+    failure from the caller: an entry that is there would then outlive the
+    removal without a warning. A directory that is not there is a success.
+
+    Args:
+        owner_user_id: The owner whose scope directory to remove entries from.
+        scope_segments: The execution scope's ``workspace_segments``, with or
+            without the trailing per-task segment.
+        sha256: Lowercase hex digest of the document's bytes -- the first field
+            of every entry name that belongs to it.
+
+    Raises:
+        OSError: from listing the scope directory or removing a matching entry
+            -- a directory that cannot be enumerated, a read-only directory,
+            an entry that cannot be unlinked. A scope directory that is not
+            there does not raise.
+    """
+    cache_dir = cache_dir_for_scope(owner_user_id, scope_segments)
+    try:
+        entries = list(cache_dir.iterdir())
+    except FileNotFoundError:
+        # Nothing was ever written under this owner and scope, or a sweep or
+        # another deletion removed the directory first: the outcome asked for
+        # is the one on disk.
+        return
+    prefix = f"{sha256}-"
+    for entry in entries:
+        if entry.name.startswith(prefix) and entry.name.endswith(".json"):
+            entry.unlink(missing_ok=True)
 
 
 def prune_expired_documents() -> None:
@@ -567,7 +627,7 @@ def _prepared_snapshot(
         temp_dir = tempfile.TemporaryDirectory()
         snapshot = Path(temp_dir.name) / source.name
         shutil.copyfile(source, snapshot)
-        return temp_dir, snapshot, _content_sha256(snapshot)
+        return temp_dir, snapshot, content_sha256(snapshot)
     except Exception as exc:
         logger.warning(
             "Reading %s without the document cache (%s)",
@@ -600,8 +660,12 @@ def _discard_snapshot(temp_dir: tempfile.TemporaryDirectory) -> None:
         )
 
 
-def _content_sha256(path: Path) -> str:
-    """Return the hex sha256 of a file's bytes, read in bounded chunks."""
+def content_sha256(path: Path) -> str:
+    """Return the lowercase hex sha256 of a file's bytes, in bounded chunks.
+
+    This is the digest an entry is named by, so a caller that has to name a
+    file's entries -- a deletion -- computes it the same way a read does.
+    """
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):

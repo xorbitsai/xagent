@@ -1009,6 +1009,7 @@ class KBCoordinator:
         doc_ids: list[str] | None = None,
         warnings_out: list[str] | None = None,
         delete_orphaned_metadata: bool = True,
+        require_writable: bool = True,
     ) -> CollectionOperationResult:
         """Delete a collection by routing through the collection handle.
 
@@ -1021,6 +1022,10 @@ class KBCoordinator:
 
         ``delete_orphaned_metadata=True`` (default) additionally removes the
         collection config row via :meth:`KBCollectionHandle.delete_collection_config`.
+
+        ``require_writable=False`` skips the global migration fence. Only a caller
+        that owns no data (so the delete mutates no data plane rows) may pass it;
+        the fence would otherwise disclose another tenant's migration state.
 
         Returns:
             :class:`CollectionOperationResult` with status ``success``,
@@ -1041,7 +1046,11 @@ class KBCoordinator:
             collection, operation="collection-delete", store=store
         ):
             return await self._delete_collection_body(
-                request, doc_ids, warnings_out, delete_orphaned_metadata
+                request,
+                doc_ids,
+                warnings_out,
+                delete_orphaned_metadata,
+                require_writable,
             )
 
     async def _delete_collection_body(
@@ -1050,11 +1059,13 @@ class KBCoordinator:
         doc_ids: list[str] | None,
         warnings_out: list[str] | None,
         delete_orphaned_metadata: bool,
+        require_writable: bool,
     ) -> CollectionOperationResult:
         collection = request.collection
         int_user_id = request.user_id
         is_admin = request.is_admin
-        await self._ensure_writable(request, collection)
+        if require_writable:
+            await self._ensure_writable(request, collection)
 
         handle = await self.open_collection(request)
 
@@ -1131,6 +1142,7 @@ class KBCoordinator:
                 if isinstance(raw_counts, dict):
                     _merge_positive_counts(deleted_counts, raw_counts)
 
+        config_error: Exception | None = None
         if delete_orphaned_metadata and data_error is None:
             # Always remove the current tenant's config row so it does not
             # become orphaned when other tenants still have documents.
@@ -1139,22 +1151,40 @@ class KBCoordinator:
             # Skip config cleanup when the data-plane delete failed — removing
             # config while data rows remain would lose the user's KB state.
             try:
-                remaining = await run_blocking(
-                    handle.count_documents,
-                    user_id=None,
-                    is_admin=True,
-                )
-            except (RagCoreException, OSError):
-                remaining = 1
-            try:
-                if is_admin and remaining == 0:
-                    # Admin caller + collection fully empty: remove all tenant rows.
-                    await handle.delete_collection_config()
+                if is_admin:
+                    try:
+                        remaining = await run_blocking(
+                            handle.count_documents,
+                            user_id=None,
+                            is_admin=True,
+                        )
+                    except (RagCoreException, OSError):
+                        remaining = 1
+                    if remaining == 0:
+                        # Admin caller + collection fully empty: remove all tenant rows.
+                        await handle.delete_collection_config()
+                    else:
+                        # Other tenants still have data: only remove the current
+                        # tenant's config row to preserve tenant isolation.
+                        await handle.delete_collection_config(tenant_only=True)
                 else:
-                    # Non-admin caller, or other tenants still have data: only remove
-                    # the current tenant's config row to preserve tenant isolation.
-                    await handle.delete_collection_config(tenant_only=True)
-            except Exception as cfg_exc:  # noqa: BLE001 - best-effort
+                    # Zero config rows does not mean the collection is empty: other
+                    # tenants' documents may outlive it. Gate on a global document scan.
+                    try:
+                        remaining_docs = await run_blocking(
+                            handle.list_collection_documents,
+                            user_id=None,
+                            is_admin=True,
+                            max_results=1,
+                        )
+                    except (RagCoreException, OSError):
+                        remaining_docs = ["unknown"]
+                    await handle.delete_collection_config(
+                        tenant_only=True,
+                        delete_orphaned_metadata=not remaining_docs,
+                    )
+            except Exception as cfg_exc:  # noqa: BLE001 - classified below
+                config_error = cfg_exc
                 warnings.append(
                     f"Failed to delete collection config for {collection!r}: {cfg_exc}"
                 )
@@ -1207,6 +1237,20 @@ class KBCoordinator:
         # the caller is not told the operation fully succeeded — mirroring the
         # legacy ``_delete_collection_impl`` status semantics.
         something_deleted = bool(deleted_counts) or bool(affected_doc_ids)
+        if config_error is not None and not something_deleted:
+            # Config cleanup was the only work requested; reporting success would
+            # leave the caller's entry in place while telling them it is gone.
+            return CollectionOperationResult(
+                status="error",
+                collection=collection,
+                message=(
+                    f"Failed to delete collection {collection!r}: "
+                    f"collection configuration cleanup failed: {config_error}"
+                ),
+                warnings=list(warnings),
+                affected_documents=[],
+                deleted_counts={},
+            )
         status = "partial_success" if warnings and something_deleted else "success"
         message = (
             f"Partially deleted collection {collection!r}."

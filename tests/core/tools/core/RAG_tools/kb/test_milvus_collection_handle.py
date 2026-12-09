@@ -369,7 +369,9 @@ def test_the_config_rows_and_the_kb_ids_are_deleted_together() -> None:
 
     assert asyncio.run(handle.delete_collection_config(tenant_only=True)) == 3
     assert _kb_names(None, True) == {"kb": [ids[2]]}
-    ledger.delete_collection_config.assert_awaited_once_with(tenant_only=True)
+    ledger.delete_collection_config.assert_awaited_once_with(
+        tenant_only=True, delete_orphaned_metadata=False
+    )
 
     assert asyncio.run(handle.delete_collection_config()) == 3
     assert _kb_names(None, True) == {}

@@ -139,6 +139,7 @@ from ..models.background_job import (
     BackgroundJobType,
 )
 from ..models.database import get_db, get_session_local
+from ..models.kb_ingest_target import KBIngestTarget
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
@@ -512,12 +513,14 @@ def delete_collection(
     collection: str,
     user_id: Optional[int] = None,
     is_admin: bool = False,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """API compatibility wrapper for collection deletion."""
     return _get_api_compatibility_facade().delete_collection(
         collection=collection,
         user_id=user_id,
         is_admin=is_admin,
+        require_writable=require_writable,
     )
 
 
@@ -5947,8 +5950,6 @@ class ResolvedDocumentMatch(TypedDict):
     source_path: Optional[str]
 
 
-_CONFIG_ONLY_SENTINEL_KEY = "__config_only__"
-_DeleteMode = Literal["full", "config_only"]
 _CollectionMutationMode = Literal["tenant", "global"]
 
 
@@ -6002,36 +6003,6 @@ def _get_collection_document_counts(
         ) from exc
 
     return total_count, own_count
-
-
-def _resolve_delete_mode_from_counts(
-    total_count: int,
-    own_count: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Decide full|config_only from precomputed total/own counts."""
-    if is_admin:
-        return "full"
-    if total_count > 0 and own_count == 0:
-        return "config_only"
-    return "full"
-
-
-def _get_collection_delete_mode(
-    collection_name: str,
-    user_id: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Return full|config_only for collection delete."""
-    if not collection_name or not collection_name.strip():
-        raise HTTPException(status_code=422, detail="Collection name cannot be empty")
-    if is_admin:
-        return "full"
-
-    total_count, own_count = _get_collection_document_counts(
-        collection_name, user_id, is_admin=False
-    )
-    return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
 
 
 def _get_document_record_owner_id(
@@ -6150,39 +6121,6 @@ def _resolve_collection_mutation_scope(
     )
 
 
-def _remove_user_collection_config(
-    collection_name: str,
-    user_id: int,
-    *,
-    delete_orphaned_metadata: bool = False,
-) -> dict[str, int]:
-    """Remove only the caller's collection config entry.
-
-    Returns the number of rows removed so the caller can distinguish a real
-    stale-list cleanup from a delete request for a collection the user never
-    had in their KB list.
-    """
-    try:
-        cleanup_counts = delete_collection_metadata_sync(
-            collection_name=collection_name,
-            user_id=user_id,
-            is_admin=False,
-            delete_orphaned_metadata=delete_orphaned_metadata,
-        )
-    except Exception as exc:
-        logger.exception(
-            "Failed to delete collection config for %s/user_%s",
-            collection_name,
-            user_id,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to delete collection configuration: {exc}",
-        ) from exc
-
-    return cleanup_counts
-
-
 def _cleanup_collection_config_if_no_owned_documents(
     collection_name: str,
     user_id: int,
@@ -6223,61 +6161,66 @@ def _cleanup_collection_config_if_no_owned_documents(
     return cleanup_counts
 
 
-def _is_config_only_delete_result(result: CollectionOperationResult) -> bool:
-    """Return True when collection delete only removed user visibility config."""
-    return bool((result.deleted_counts or {}).get(_CONFIG_ONLY_SENTINEL_KEY))
+def _collection_has_caller_owned_state(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether a non-admin delete would mutate anything this caller owns.
 
-
-def _strip_config_only_sentinel(
-    result: CollectionOperationResult,
-) -> CollectionOperationResult:
-    """Return ``result`` without the internal config-only sentinel key."""
-    deleted_counts = dict(result.deleted_counts or {})
-    if _CONFIG_ONLY_SENTINEL_KEY not in deleted_counts:
-        return result
-    deleted_counts.pop(_CONFIG_ONLY_SENTINEL_KEY, None)
-    return CollectionOperationResult(
-        status=result.status,
-        collection=result.collection,
-        message=result.message,
-        warnings=list(result.warnings or []),
-        affected_documents=list(result.affected_documents or []),
-        deleted_counts=deleted_counts,
-    )
-
-
-def _build_config_only_delete_result(
-    safe_collection: str,
-    cleanup_counts: dict[str, int],
-) -> CollectionOperationResult:
-    """Construct a CollectionOperationResult for config-only delete paths."""
-    removed_rows = int(cleanup_counts.get("config_rows", 0))
-    if removed_rows > 0:
-        message = (
-            f"Removed collection '{safe_collection}' from your knowledge base list."
+    Config rows are excluded: clearing a stale list entry touches no collection
+    data, and the migration fence protects data-plane writes, not visibility rows.
+    """
+    if list_document_records(
+        collection_name=collection_name, user_id=user_id, is_admin=False
+    ):
+        return True
+    active_target = (
+        db.query(KBIngestTarget.id)
+        .filter(
+            KBIngestTarget.user_id == user_id,
+            KBIngestTarget.collection == collection_name,
+            KBIngestTarget.deleted_at.is_(None),
         )
-    else:
-        message = f"Collection '{safe_collection}' is not in your knowledge base list."
-    return CollectionOperationResult(
-        status="success",
-        collection=safe_collection,
-        message=message,
-        deleted_counts={**cleanup_counts, _CONFIG_ONLY_SENTINEL_KEY: 1},
+        .first()
     )
+    if active_target is not None:
+        return True
+    if user_id in list_collection_uploaded_file_owner_ids(
+        db, collection_name=collection_name
+    ):
+        return True
+    collection_dir = get_upload_path(
+        "", user_id=user_id, collection=collection_name, create_if_not_exists=False
+    )
+    try:
+        return collection_dir.is_dir() and any(collection_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to inspect caller storage for {collection_name!r}: {exc}"
+        ) from exc
 
 
-def _perform_config_only_collection_delete(
-    safe_collection: str,
-    user_id: int,
-) -> CollectionOperationResult:
-    """Remove a stale user KB-list entry without touching collection documents."""
-    cleanup_counts = _remove_user_collection_config(safe_collection, user_id)
-    if int(cleanup_counts.get("config_rows", 0)) <= 0:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Collection '{safe_collection}' is not in your knowledge base list.",
+def _delete_requires_global_writable(
+    db: Session, collection_name: str, user: Optional[Any]
+) -> bool:
+    """Whether the global migration fence applies to this non-admin delete.
+
+    Only a delete that touches no caller-owned state may skip it; otherwise a
+    foreign name's freeze row would change the response. A caller-scope probe
+    that fails keeps the fence.
+    """
+    if user is not None and bool(getattr(user, "is_admin", False)):
+        return True
+    if user is None:
+        return True
+    try:
+        return _collection_has_caller_owned_state(db, collection_name, int(user.id))
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning(
+            "Failed to establish delete scope for %s; keeping the migration fence",
+            collection_name,
+            exc_info=True,
         )
-    return _build_config_only_delete_result(safe_collection, cleanup_counts)
+        return True
 
 
 def _perform_kb_collection_delete(
@@ -6285,6 +6228,8 @@ def _perform_kb_collection_delete(
     user_id: int,
     is_admin: bool,
     db: Session,
+    *,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """Delete one KB collection through the same pipeline as the single API."""
     try:
@@ -6295,17 +6240,8 @@ def _perform_kb_collection_delete(
                 status_code=422, detail=f"Invalid collection name: {str(e)}"
             ) from e
 
-        if is_admin:
-            delete_mode = "full"
-        else:
-            delete_mode = _get_collection_delete_mode(
-                safe_collection, user_id, is_admin=False
-            )
-
-        if delete_mode == "config_only":
-            return _perform_config_only_collection_delete(safe_collection, user_id)
-        # The mode can turn full after the route's snapshot; check before any tombstone.
-        ensure_collection_writable(safe_collection)
+        if require_writable:
+            ensure_collection_writable(safe_collection)
 
         mutation_scope = _resolve_collection_mutation_scope(
             collection_name=safe_collection,
@@ -6320,7 +6256,12 @@ def _perform_kb_collection_delete(
                 collection=safe_collection,
             )
 
-        result = delete_collection(safe_collection, user_id, is_admin)
+        result = delete_collection(
+            safe_collection,
+            user_id,
+            is_admin,
+            require_writable=require_writable,
+        )
 
         physical_cleanup_by_owner = {}
         # An error result deleted no document, so nothing under the directory moves.
@@ -6448,13 +6389,8 @@ async def delete_collection_api(
     _user, access = _effective_knowledge_base_user(
         db, _user, safe_collection, action="delete"
     )
-    delete_mode: _DeleteMode = (
-        "full"
-        if _user.is_admin
-        else _get_collection_delete_mode(safe_collection, int(_user.id), is_admin=False)
-    )
-    # A config-only delete removes just the caller's config row; only the data path is gated.
-    if delete_mode == "full":
+    require_writable = _delete_requires_global_writable(db, safe_collection, _user)
+    if require_writable:
         await ensure_collection_writable_async(safe_collection)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
@@ -6462,12 +6398,13 @@ async def delete_collection_api(
         int(_user.id),
         bool(_user.is_admin),
         db,
+        require_writable=require_writable,
     )
     if result.status in ("success", "partial_success"):
         db.commit()
     else:
         db.rollback()
-    return _strip_config_only_sentinel(result)
+    return result
 
 
 @kb_router.post(
@@ -6509,16 +6446,11 @@ async def batch_delete_collections_api(
                 effective_user, access = _effective_knowledge_base_user(
                     db, _user, safe_name, action="delete"
                 )
-                delete_mode: _DeleteMode = (
-                    "full"
-                    if effective_user.is_admin
-                    else _get_collection_delete_mode(
-                        safe_name, int(effective_user.id), is_admin=False
-                    )
+                require_writable = _delete_requires_global_writable(
+                    db, safe_name, effective_user
                 )
                 async with pending_collection_async(safe_name):
-                    # A config-only delete removes just the caller's config row; gate data deletes only.
-                    if delete_mode == "full":
+                    if require_writable:
                         await ensure_collection_writable_async(safe_name)
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
@@ -6526,6 +6458,7 @@ async def batch_delete_collections_api(
                         int(effective_user.id),
                         bool(effective_user.is_admin),
                         db,
+                        require_writable=require_writable,
                     )
                 if result.status in ("success", "partial_success"):
                     db.commit()

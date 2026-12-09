@@ -14,7 +14,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from xagent.core.tools.core.RAG_tools.core.exceptions import DatabaseOperationError
+from xagent.core.tools.core.RAG_tools.core.exceptions import (
+    DatabaseOperationError,
+    RagCoreException,
+)
 from xagent.core.tools.core.RAG_tools.core.schemas import CollectionOperationResult
 from xagent.core.tools.core.RAG_tools.kb.api_compatibility import (
     KBApiCompatibilityFacade,
@@ -438,26 +441,26 @@ class TestManagementFacadeDeleteRoutingSwitch:
 
 
 # ---------------------------------------------------------------------------
-# Cycle 5.4 – config-only invariant
+# Cycle 5.4 – tenant delete invariant
 # ---------------------------------------------------------------------------
 
 
-class TestConfigOnlyInvariant:
-    """Cycle 5.4: config-only delete must not touch shared vector data."""
+class TestTenantDeleteInvariant:
+    """Tenant delete must stay inside the caller's rows."""
 
-    def test_config_only_delete_does_not_touch_shared_vectors(self) -> None:
-        """Tenant delete with own_count==0 and total>0 must not call delete_collection_data/delete_documents_data."""
+    def test_tenant_delete_without_owned_docs_does_not_touch_shared_vectors(
+        self,
+    ) -> None:
+        """A tenant with no owned docs must not call delete_collection_data/delete_documents_data."""
         handle = _make_mock_handle()
         coordinator = _make_coordinator_with_mock_handle(handle)
 
-        # Simulate config-only scenario:
-        # is_admin=False, doc_ids=None (no own docs to delete)
         result = asyncio.run(
             coordinator.delete_collection(
                 collection="shared_coll",
                 user_id=1,
                 is_admin=False,
-                doc_ids=None,  # caller says: I have no owned docs to delete
+                doc_ids=None,
                 delete_orphaned_metadata=True,
             )
         )
@@ -466,51 +469,33 @@ class TestConfigOnlyInvariant:
         handle.delete_collection_data.assert_not_called()
         handle.delete_documents_data.assert_not_called()
         # Config cleanup is scoped to this tenant only (non-admin must not delete other tenants' rows)
-        handle.delete_collection_config.assert_called_once_with(tenant_only=True)
+        handle.delete_collection_config.assert_called_once_with(
+            tenant_only=True, delete_orphaned_metadata=True
+        )
+        # Shared metadata may only be dropped after a global empty check.
+        handle.list_collection_documents.assert_any_call(
+            user_id=None, is_admin=True, max_results=1
+        )
         assert isinstance(result, CollectionOperationResult)
 
-    def test_resolve_delete_mode_returns_config_only_for_shared_collection(
-        self,
-    ) -> None:
-        """The config-only rule: own_count==0 and total>0 and not is_admin → config_only.
+    def test_admin_delete_still_reads_global_counts(self) -> None:
+        """Admin delete keeps the empty-collection global cleanup decision."""
+        handle = _make_mock_handle()
+        handle.count_documents.return_value = 0
+        coordinator = _make_coordinator_with_mock_handle(handle)
 
-        This logic lives in web/api/kb.py::_resolve_delete_mode_from_counts.
-        We test the business rule inline here (same logic) to avoid importing
-        the web layer which requires fastapi.
-        """
+        result = asyncio.run(
+            coordinator.delete_collection(
+                collection="shared_coll",
+                user_id=1,
+                is_admin=True,
+                delete_orphaned_metadata=True,
+            )
+        )
 
-        def _resolve(total_count: int, own_count: int, is_admin: bool) -> str:
-            if is_admin:
-                return "full"
-            if total_count > 0 and own_count == 0:
-                return "config_only"
-            return "full"
-
-        assert _resolve(5, 0, False) == "config_only"
-
-    def test_resolve_delete_mode_returns_full_for_admin(self) -> None:
-        """Admin always gets full delete mode."""
-
-        def _resolve(total_count: int, own_count: int, is_admin: bool) -> str:
-            if is_admin:
-                return "full"
-            if total_count > 0 and own_count == 0:
-                return "config_only"
-            return "full"
-
-        assert _resolve(5, 0, True) == "full"
-
-    def test_resolve_delete_mode_returns_full_when_tenant_owns_docs(self) -> None:
-        """When the tenant owns at least some docs, mode is full (delete own docs)."""
-
-        def _resolve(total_count: int, own_count: int, is_admin: bool) -> str:
-            if is_admin:
-                return "full"
-            if total_count > 0 and own_count == 0:
-                return "config_only"
-            return "full"
-
-        assert _resolve(5, 3, False) == "full"
+        handle.count_documents.assert_called_once_with(user_id=None, is_admin=True)
+        handle.delete_collection_config.assert_called_once_with()
+        assert isinstance(result, CollectionOperationResult)
 
     def test_coordinator_delete_with_empty_doc_ids_is_noop_on_data(self) -> None:
         """delete_collection called with empty doc_ids=[] is a no-op on data."""
@@ -543,10 +528,10 @@ class TestCoordinatorDeleteOrphanedMetadataGuard:
     def test_delete_collection_config_tenant_only_when_remaining_records_exist(
         self,
     ) -> None:
-        """When count_documents > 0 after deletion, only the current tenant's config row is removed."""
+        """When the collection still holds documents, only the current tenant's config row is removed."""
         handle = _make_mock_handle()
         # Simulate another tenant still having rows
-        handle.count_documents = MagicMock(return_value=5)
+        handle.list_collection_documents = MagicMock(return_value=["doc-x"])
         coordinator = _make_coordinator_with_mock_handle(handle)
 
         asyncio.run(
@@ -561,7 +546,10 @@ class TestCoordinatorDeleteOrphanedMetadataGuard:
 
         # Data was deleted; tenant's own config row is removed but other tenants' rows are preserved.
         handle.delete_documents_data.assert_called_once()
-        handle.delete_collection_config.assert_called_once_with(tenant_only=True)
+        # Other tenants still own documents, so the shared metadata row must survive.
+        handle.delete_collection_config.assert_called_once_with(
+            tenant_only=True, delete_orphaned_metadata=False
+        )
 
     def test_delete_collection_config_admin_scope_when_admin_and_empty(
         self,
@@ -587,9 +575,8 @@ class TestCoordinatorDeleteOrphanedMetadataGuard:
     def test_delete_collection_config_tenant_only_when_non_admin_and_empty(
         self,
     ) -> None:
-        """Non-admin caller + remaining == 0: only the current tenant's config row is removed."""
+        """Non-admin caller + no documents left: only the current tenant's config row is removed."""
         handle = _make_mock_handle()
-        handle.count_documents = MagicMock(return_value=0)
         coordinator = _make_coordinator_with_mock_handle(handle)
 
         asyncio.run(
@@ -603,8 +590,33 @@ class TestCoordinatorDeleteOrphanedMetadataGuard:
         )
 
         handle.delete_documents_data.assert_called_once()
-        # Non-admin must not escalate to admin-scope cleanup even when collection appears empty
-        handle.delete_collection_config.assert_called_once_with(tenant_only=True)
+        # Non-admin must not escalate to admin-scope cleanup even when collection appears empty.
+        # The global document scan is empty, so this tenant's cleanup may drop the shared metadata row.
+        handle.delete_collection_config.assert_called_once_with(
+            tenant_only=True, delete_orphaned_metadata=True
+        )
+
+    def test_delete_collection_keeps_metadata_when_global_scan_fails(self) -> None:
+        """A failed emptiness check must leave the shared metadata row alone."""
+        handle = _make_mock_handle()
+        handle.list_collection_documents = MagicMock(
+            side_effect=RagCoreException("scan failed")
+        )
+        coordinator = _make_coordinator_with_mock_handle(handle)
+
+        asyncio.run(
+            coordinator.delete_collection(
+                collection="shared_coll",
+                user_id=1,
+                is_admin=False,
+                doc_ids=["doc-a"],
+                delete_orphaned_metadata=True,
+            )
+        )
+
+        handle.delete_collection_config.assert_called_once_with(
+            tenant_only=True, delete_orphaned_metadata=False
+        )
 
 
 class TestCoordinatorDeleteAutoDiscoversDocIds:

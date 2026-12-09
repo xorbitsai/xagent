@@ -3209,6 +3209,83 @@ def jira_update_issue(
         return _error(safe_message)
 
 
+class _ChangelogPage(NamedTuple):
+    """One page of an issue's changelog plus the cursors a caller needs to
+    move from it: backward to older history, or forward while the tail is
+    still moving."""
+
+    histories: list[Any]
+    cursors: dict[str, Any]
+
+
+def _read_changelog_page(
+    issue_key: str, cloud_id: str, limit: int, start_at: int | None
+) -> _ChangelogPage | str:
+    """Fetch one changelog page, the latest one when start_at is None.
+
+    Jira returns the changelog oldest first, so the latest page is found from
+    `total`; the read is retried up to twice when new history lands between
+    the count and the read. Returns an _error(...) string on a bad cursor or
+    an unexpected response.
+    """
+    page_size = clamp_limit(limit, max_limit=MAX_LIMIT)
+    if start_at is not None and (not isinstance(start_at, int) or start_at < 0):
+        return _error("start_at must be a non-negative integer")
+    path = _issue_path(issue_key, "/changelog")
+    latest_requested = start_at is None
+    if latest_requested:
+        first = _request("GET", cloud_id, path, params={"startAt": 0, "maxResults": 1})
+        if not isinstance(first, dict) or not isinstance(first.get("total"), int):
+            return _error("Unexpected response format from Jira changelog API")
+        offset = max(0, first["total"] - page_size)
+    else:
+        offset = start_at
+
+    for relocation in range(3 if latest_requested else 1):
+        result = _request(
+            "GET",
+            cloud_id,
+            path,
+            params={"startAt": offset, "maxResults": page_size},
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("values"), list)
+            or not isinstance(result.get("total"), int)
+        ):
+            return _error("Unexpected response format from Jira changelog API")
+        desired_offset = max(0, result["total"] - page_size)
+        if not latest_requested or desired_offset == offset or relocation == 2:
+            break
+        offset = desired_offset
+
+    latest_page_complete = offset + len(result["values"]) >= result["total"]
+    if not latest_page_complete and not result["values"]:
+        return _error("Jira returned an empty changelog page before the end")
+    # Times of every history on the page, filtered or not, so a caller that
+    # keeps only some changes still knows how far back the page reaches.
+    times = [
+        history["created"]
+        for history in result["values"]
+        if isinstance(history, dict) and isinstance(history.get("created"), str)
+    ]
+    return _ChangelogPage(
+        histories=result["values"],
+        cursors={
+            "start_at": offset,
+            "returned_history_count": len(result["values"]),
+            "total_history_count": result.get("total"),
+            "previous_start_at": max(0, offset - page_size) if offset else None,
+            "latest_page_complete": latest_page_complete,
+            "next_start_at": (offset + len(result["values"]))
+            if not latest_page_complete
+            else None,
+            "oldest_history_at": times[0] if times else None,
+            "newest_history_at": times[-1] if times else None,
+        },
+    )
+
+
 @mcp.tool()
 def jira_list_status_changes(
     issue_key: str,
@@ -3222,70 +3299,28 @@ def jira_list_status_changes(
     pass it as start_at to inspect older history until the requested time
     window is covered. A page may have no status changes even when older
     pages do. If latest_page_complete is false, follow next_start_at on each
-    page until it is true, then page backward. This is historical data,
+    page until it is true, then page backward. oldest_history_at and
+    newest_history_at give the time span of the whole page, including
+    histories with no status change. This is historical data,
     unlike jira_list_transitions, which lists transitions currently available
     to perform.
     """
     try:
-        page_size = clamp_limit(limit, max_limit=MAX_LIMIT)
-        if start_at is not None and (not isinstance(start_at, int) or start_at < 0):
-            return _error("start_at must be a non-negative integer")
-        path = _issue_path(issue_key, "/changelog")
-        latest_requested = start_at is None
-        if latest_requested:
-            first = _request(
-                "GET", cloud_id, path, params={"startAt": 0, "maxResults": 1}
-            )
-            if not isinstance(first, dict) or not isinstance(first.get("total"), int):
-                return _error("Unexpected response format from Jira changelog API")
-            offset = max(0, first["total"] - page_size)
-        else:
-            offset = start_at
-
-        for relocation in range(3 if latest_requested else 1):
-            result = _request(
-                "GET",
-                cloud_id,
-                path,
-                params={"startAt": offset, "maxResults": page_size},
-            )
-            if (
-                not isinstance(result, dict)
-                or not isinstance(result.get("values"), list)
-                or not isinstance(result.get("total"), int)
-            ):
-                return _error("Unexpected response format from Jira changelog API")
-            desired_offset = max(0, result["total"] - page_size)
-            if not latest_requested or desired_offset == offset or relocation == 2:
-                break
-            offset = desired_offset
-
-        latest_page_complete = offset + len(result["values"]) >= result["total"]
-        if not latest_page_complete and not result["values"]:
-            return _error("Jira returned an empty changelog page before the end")
+        page = _read_changelog_page(issue_key, cloud_id, limit, start_at)
+        if isinstance(page, str):
+            return page
         changes = [
             {
                 "at": history.get("created"),
                 "from": item.get("fromString"),
                 "to": item.get("toString"),
             }
-            for history in result["values"]
+            for history in page.histories
             if isinstance(history, dict)
             for item in history.get("items", [])
             if isinstance(item, dict) and item.get("field") == "status"
         ]
-        response = _success(
-            issue_key=issue_key,
-            status_changes=changes,
-            start_at=offset,
-            returned_history_count=len(result["values"]),
-            total_history_count=result.get("total"),
-            previous_start_at=max(0, offset - page_size) if offset else None,
-            latest_page_complete=latest_page_complete,
-            next_start_at=(offset + len(result["values"]))
-            if not latest_page_complete
-            else None,
-        )
+        response = _success(issue_key=issue_key, status_changes=changes, **page.cursors)
         if len(response) > get_tool_max_output_length():
             return _bounded_search_error(
                 "Status history page exceeds output limit; retry with a smaller limit",
@@ -3296,6 +3331,144 @@ def jira_list_status_changes(
         safe_message = _safe_text(e)
         logger.error(
             f"Error listing Jira status history for {issue_key}: {safe_message}"
+        )
+        return _error(safe_message)
+
+
+# A changelog item carries the whole old and new value, so a description
+# rewritten a few times can fill a page on its own. Each side is cut to a
+# window of this many characters, flagged as cut.
+CHANGE_VALUE_MAX_CHARS = 300
+# When both sides are text, the window opens this many characters before the
+# first character that differs, so an edit near the end of a long description
+# stays visible instead of both sides showing the same unchanged opening.
+CHANGE_CONTEXT_CHARS = 60
+
+
+def _change_value(item: dict[str, Any], side: str) -> Any:
+    """The readable value on one side ("from"/"to") of a changelog item:
+    Jira's display string when it sends one (a name rather than an account
+    or option id), else the raw value."""
+    value = item.get(f"{side}String")
+    return item.get(side) if value is None else value
+
+
+def _summarize_change(history: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    change: dict[str, Any] = {
+        "history_id": history.get("id"),
+        "at": history.get("created"),
+        "author": _summarize_person(history.get("author")),
+        "field": item.get("field"),
+    }
+    values = {side: _change_value(item, side) for side in ("from", "to")}
+    old, new = values["from"], values["to"]
+    window_start = 0
+    if isinstance(old, str) and isinstance(new, str):
+        first_difference = len(os.path.commonprefix([old, new]))
+        window_start = max(0, first_difference - CHANGE_CONTEXT_CHARS)
+    for side, value in values.items():
+        if isinstance(value, str) and len(value) > CHANGE_VALUE_MAX_CHARS:
+            start = min(window_start, len(value) - CHANGE_VALUE_MAX_CHARS)
+            change[side] = value[start : start + CHANGE_VALUE_MAX_CHARS]
+            change[f"{side}_truncated"] = True
+            change[f"{side}_length"] = len(value)
+            if start:
+                change[f"{side}_offset"] = start
+        else:
+            change[side] = value
+    return change
+
+
+def _field_key(name: str) -> str:
+    """A field name or id folded for matching: case, spaces, underscores and
+    hyphens ignored, so "Due date" finds the changelog's "duedate"."""
+    return re.sub(r"[\s_-]", "", name.casefold())
+
+
+def _change_matches(item: dict[str, Any], wanted: set[str]) -> bool:
+    names = (item.get("field"), item.get("fieldId"))
+    return any(isinstance(name, str) and _field_key(name) in wanted for name in names)
+
+
+@mcp.tool()
+def jira_list_issue_changes(
+    issue_key: str,
+    cloud_id: str = "",
+    fields: list[str] | None = None,
+    limit: int = 20,
+    start_at: int | None = None,
+) -> str:
+    """Read an issue's edit history from its Jira changelog: which field
+    changed, the value before and after, who changed it and when. Covers
+    every field, such as description, due date, assignee, components,
+    attachments, labels and status.
+
+    Changes on a page are oldest first. Pass fields to keep only some of
+    them, by the field name or id Jira records in the changelog, ignoring
+    case, spaces, underscores and hyphens (for example ["description",
+    "duedate", "assignee", "components", "attachment"]). When no change on a
+    page matches, fields_on_page lists the field names that page does
+    change: if a name you passed is not one of the changelog's names, switch
+    to one of these; otherwise keep paging. A value longer than
+    300 characters is cut to a 300-character window and flagged with
+    from_truncated or to_truncated, with its full length in from_length or
+    to_length; when the window does not start at the beginning, from_offset
+    or to_offset gives its start. When both sides are text, the window opens
+    just before the first character that differs, so it shows the first
+    difference only, not the whole old or new text.
+
+    Paging works like jira_list_status_changes: by default fetch the latest
+    page, then pass previous_start_at as start_at to read older history until
+    oldest_history_at is earlier than the requested window. oldest_history_at
+    and newest_history_at cover every history on the page, so they are set
+    even when fields filtered all of its changes out, and a page may have no
+    matching changes even when older pages do. If latest_page_complete is false, follow
+    next_start_at on each page until it is true, then page backward. The
+    oldest page can repeat edits already seen on the next page: skip changes
+    whose history_id was already read on a newer page. One edit (one
+    history_id) can hold several changes to the same field, such as two
+    attachments added at once. If a page exceeds the output limit, retry
+    with a smaller limit or narrow with fields.
+    """
+    try:
+        page = _read_changelog_page(issue_key, cloud_id, limit, start_at)
+        if isinstance(page, str):
+            return page
+        wanted = {_field_key(name) for name in fields or () if isinstance(name, str)}
+        changes = [
+            _summarize_change(history, item)
+            for history in page.histories
+            if isinstance(history, dict)
+            for item in history.get("items", [])
+            if isinstance(item, dict) and (not wanted or _change_matches(item, wanted))
+        ]
+        extra: dict[str, Any] = {}
+        if wanted and not changes:
+            # Nothing matched: name the fields this page does change, so a
+            # caller who guessed a name ("attachments") can correct it.
+            extra["fields_on_page"] = sorted(
+                {
+                    item["field"]
+                    for history in page.histories
+                    if isinstance(history, dict)
+                    for item in history.get("items", [])
+                    if isinstance(item, dict) and isinstance(item.get("field"), str)
+                }
+            )
+        response = _success(
+            issue_key=issue_key, changes=changes, **extra, **page.cursors
+        )
+        if len(response) > get_tool_max_output_length():
+            return _bounded_search_error(
+                "Change history page exceeds output limit; retry with a smaller "
+                "limit or narrow with fields",
+                get_tool_max_output_length(),
+            )
+        return response
+    except Exception as e:
+        safe_message = _safe_text(e)
+        logger.error(
+            f"Error listing Jira change history for {issue_key}: {safe_message}"
         )
         return _error(safe_message)
 

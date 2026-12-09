@@ -4367,7 +4367,7 @@ async def resume_task(
 
         actor_resume_kwargs: dict[str, Any] = {}
         if mcp_runtime_authorization_policy_required(
-            task_fields.agent_config
+            getattr(task_fields, "agent_config", None)
         ) and task_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}:
             resolution = await _resolve_actor_resume_policy(
                 task_id, task_owner_user_id, task_fields, message_data

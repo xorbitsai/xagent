@@ -23,20 +23,19 @@ from xagent.db.config import create_alembic_config
 from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 
-REVISION = "20261120_config_operations"
+REVISION = "20261209_config_operations"
 DOWN_REVISION = "20261208_mcp_allowed_tools"
 TABLE = "config_operations"
 MIGRATION = (
     Path(__file__).parents[2]
-    / "src/xagent/migrations/versions/20261120_add_config_operations.py"
+    / "src/xagent/migrations/versions/20261209_add_config_operations.py"
 )
-INDEXED = {
-    "created_at",
-    "actor_user_id",
-    "agent_id",
-    "skill_id",
-    "owner_user_id",
-    "team_id",
+INDEXES = {
+    "ix_config_operations_actor_user_id": ("actor_user_id",),
+    "ix_config_operations_skill_id": ("skill_id",),
+    "ix_config_operations_owner_user_id": ("owner_user_id",),
+    "ix_config_operations_agent_id_created_at_id": ("agent_id", "created_at", "id"),
+    "ix_config_operations_team_id_created_at_id": ("team_id", "created_at", "id"),
 }
 
 
@@ -90,13 +89,20 @@ def _assert_table_shape(connection: sa.Connection) -> None:
         ("actor_user_id",): ("users", "SET NULL"),
         ("owner_user_id",): ("users", "SET NULL"),
     }
-    # Every foreign key column, and created_at (lists order by it), leads
-    # an index, in the models and in the database.
-    assert {fk.parent.name for fk in ConfigOperation.__table__.foreign_keys} < INDEXED
-    model_indexes = {i.columns[0].name for i in ConfigOperation.__table__.indexes}
-    assert model_indexes == INDEXED
-    indexes = {tuple(i["column_names"]) for i in inspector.get_indexes(TABLE)}
-    assert {(column,) for column in INDEXED} <= indexes
+    # Every foreign key column leads an index, and each list (an agent's
+    # rows, a team's rows, newest first) has one index for its filter and
+    # order. The models and the database have exactly these indexes.
+    leading = {columns[0] for columns in INDEXES.values()}
+    assert {fk.parent.name for fk in ConfigOperation.__table__.foreign_keys} < leading
+    model_indexes = {
+        str(i.name): tuple(c.name for c in i.columns)
+        for i in ConfigOperation.__table__.indexes
+    }
+    assert model_indexes == INDEXES
+    indexes = {
+        i["name"]: tuple(i["column_names"]) for i in inspector.get_indexes(TABLE)
+    }
+    assert indexes == INDEXES
     if connection.dialect.name == "sqlite":
         ddl = connection.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE name = 'config_operations'"

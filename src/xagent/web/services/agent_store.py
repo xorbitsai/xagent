@@ -547,7 +547,7 @@ class AgentStore:
         _record_agent_created(
             self.db,
             agent,
-            actor=actor if actor is not None else ConfigActor.unspecified(),
+            actor=_actor_or_unspecified(actor),
         )
         return agent
 
@@ -628,7 +628,7 @@ class AgentStore:
                 self.db,
                 agent_id,
                 change,
-                actor=actor if actor is not None else ConfigActor.unspecified(),
+                actor=_actor_or_unspecified(actor),
                 authority=OwnedBy(user_id, team_scope),
                 validate=validate,
             )

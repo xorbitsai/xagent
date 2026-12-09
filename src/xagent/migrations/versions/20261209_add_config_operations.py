@@ -2,9 +2,9 @@
 
 Existing agents get no rows: operations are recorded from now on.
 
-Revision ID: 20261120_config_operations
+Revision ID: 20261209_config_operations
 Revises: 20261208_mcp_allowed_tools
-Create Date: 2026-11-20
+Create Date: 2026-12-09
 
 """
 
@@ -13,24 +13,20 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "20261120_config_operations"
+revision: str = "20261209_config_operations"
 down_revision: Union[str, None] = "20261208_mcp_allowed_tools"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 TABLE = "config_operations"
-INDEXED_COLUMNS = (
-    "created_at",
-    "actor_user_id",
-    "agent_id",
-    "skill_id",
-    "owner_user_id",
-    "team_id",
-)
-
-
-def _index(column: str) -> str:
-    return f"ix_{TABLE}_{column}"
+# Index name -> columns; the same indexes as the model.
+INDEXES = {
+    f"ix_{TABLE}_actor_user_id": ("actor_user_id",),
+    f"ix_{TABLE}_skill_id": ("skill_id",),
+    f"ix_{TABLE}_owner_user_id": ("owner_user_id",),
+    f"ix_{TABLE}_agent_id_created_at_id": ("agent_id", "created_at", "id"),
+    f"ix_{TABLE}_team_id_created_at_id": ("team_id", "created_at", "id"),
+}
 
 
 def upgrade() -> None:
@@ -83,13 +79,13 @@ def upgrade() -> None:
         sa.Column("changed_fields", sa.JSON(), nullable=True),
         sqlite_autoincrement=True,
     )
-    for column in INDEXED_COLUMNS:
-        op.create_index(_index(column), TABLE, [column])
+    for name, columns in INDEXES.items():
+        op.create_index(name, TABLE, list(columns))
 
 
 def downgrade() -> None:
     if not sa.inspect(op.get_bind()).has_table(TABLE):
         return
-    for column in INDEXED_COLUMNS:
-        op.drop_index(_index(column), table_name=TABLE)
+    for name in INDEXES:
+        op.drop_index(name, table_name=TABLE)
     op.drop_table(TABLE)

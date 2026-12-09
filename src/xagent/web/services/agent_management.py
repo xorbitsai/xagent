@@ -49,6 +49,7 @@ from ..schemas.v1 import (
 from ..services.agent_store import (
     AgentStore,
     UnsharedConnectorsError,
+    _actor_or_unspecified,
     invalidate_agent_cache,
 )
 from ..utils.db_timezone import normalize_datetime_from_db
@@ -804,11 +805,7 @@ class AgentManagementService:
             record_agent_operation(
                 self.db,
                 action="delete",
-                actor=(
-                    config_actor
-                    if config_actor is not None
-                    else ConfigActor.unspecified()
-                ),
+                actor=_actor_or_unspecified(config_actor),
                 agent_id=agent_id,
                 target_name=str(agent.name),
                 owner_user_id=agent_owner_user_id,

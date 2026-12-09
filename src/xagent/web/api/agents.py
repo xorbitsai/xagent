@@ -1124,7 +1124,10 @@ async def list_agent_operations(
     """Operations recorded for an agent, newest first.
 
     Readable by whoever may read the agent's detail (``read_agent_detail``);
-    anyone else gets the same 404 as the detail endpoint.
+    anyone else gets the same 404 as the detail endpoint. Whoever may read
+    the agent now reads all of its operations, including rows recorded while
+    it was personal, ``admins``-only, or in another team. The rows do not
+    record the visibility in force when they were written.
     """
     try:
         response, _readonly = read_agent_detail(db, current_user, agent_id)

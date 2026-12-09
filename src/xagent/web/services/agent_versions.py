@@ -415,31 +415,34 @@ def _record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> N
     agent_id = int(agent.id)
     _refuse_pending(db, agent_id)
     with db.no_autoflush:
+        stored = (
+            db.execute(
+                select(
+                    *(_AGENTS.c[field] for field in VERSIONED_FIELDS),
+                    _AGENTS.c.name,
+                    _AGENTS.c.user_id,
+                    _AGENTS.c.team_id,
+                ).where(_AGENTS.c.id == agent_id)
+            )
+            .mappings()
+            .one()
+        )
         _insert_version(
             db,
             agent_id=agent_id,
             version_no=1,
             kind=_CREATE_VERSION_KIND,
             actor=actor,
-            content=_read_versioned_fields(db, agent_id),
-        )
-        target = (
-            db.execute(
-                select(_AGENTS.c.name, _AGENTS.c.user_id, _AGENTS.c.team_id).where(
-                    _AGENTS.c.id == agent_id
-                )
-            )
-            .mappings()
-            .one()
+            content={field: stored[field] for field in VERSIONED_FIELDS},
         )
         record_agent_operation(
             db,
             action="create",
             actor=actor,
             agent_id=agent_id,
-            target_name=target["name"],
-            owner_user_id=target["user_id"],
-            team_id=target["team_id"],
+            target_name=stored["name"],
+            owner_user_id=stored["user_id"],
+            team_id=stored["team_id"],
             version_no=1,
         )
 

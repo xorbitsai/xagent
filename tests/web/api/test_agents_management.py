@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, func
 from sqlalchemy.exc import IntegrityError
 
 from xagent.config import get_uploads_dir
@@ -32,18 +32,21 @@ from xagent.web.api.widget import (
 from xagent.web.auth_config import JWT_ALGORITHM, JWT_SECRET_KEY
 from xagent.web.models.agent import Agent, AgentOrigin, AgentStatus
 from xagent.web.models.agent_api_key import AgentApiKey
+from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.task import Task, TaskStatus
 from xagent.web.models.template_stats import TemplateStats
 from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.models.workforce import Workforce, WorkforceAgent, WorkforceRun
 from xagent.web.services import agent_prompt as _agent_prompt_services
+from xagent.web.services import agent_team_scope
 from xagent.web.services.agent_management import (
     AgentManagementService,
     AgentWorkforceConflictError,
     AgentWorkforceReference,
     TemplateQuickAccessRaceError,
 )
+from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.task_runtime import (
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
     TASK_RUNTIME_BINDINGS_AGENT_CONFIG_KEY,
@@ -745,6 +748,87 @@ def test_resolve_from_template_reports_409_when_a_race_hit_precedes_final_name_c
     )
     assert resolved.status_code == 409, resolved.text
     assert "name" not in resolved.json()["detail"].lower()
+
+
+def _last_operation_id() -> int:
+    db = _direct_db_session()
+    try:
+        return int(db.query(func.max(ConfigOperation.id)).scalar() or 0)
+    finally:
+        db.close()
+
+
+def _operations_after(baseline: int) -> list[tuple[str, str, int | None, str | None]]:
+    """``(action, actor_kind, actor_user_id, actor_source)`` of the operation
+    rows written after ``baseline``, oldest first."""
+    db = _direct_db_session()
+    try:
+        rows = (
+            db.query(ConfigOperation)
+            .filter(ConfigOperation.id > baseline)
+            .order_by(ConfigOperation.id)
+            .all()
+        )
+        return [
+            (row.action, row.actor_kind, row.actor_user_id, row.actor_source)
+            for row in rows
+        ]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("route", "actions"),
+    [
+        ("promote-team", ["promote_team"]),
+        ("demote-personal", ["demote_personal"]),
+        ("publish", ["publish"]),
+        ("unpublish", ["unpublish"]),
+        ("delete", ["delete"]),
+        ("from-template/resolve", ["create", "publish"]),
+    ],
+)
+def test_web_route_records_the_caller_as_the_actor(
+    monkeypatch: pytest.MonkeyPatch, route: str, actions: list[str]
+) -> None:
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    bob_id = _user_id("bob")
+    monkeypatch.setattr(
+        agent_team_scope,
+        "_agent_team_scope_hook",
+        lambda _db, user_id: AgentTeamScope(team_id=7, is_team_admin=True),
+    )
+    _install_resolve_template_stub(monkeypatch)
+    agent_id = _create_agent(bob)
+    # Bring the agent to the state the route acts on.
+    if route == "demote-personal":
+        assert (
+            client.post(f"/api/agents/{agent_id}/promote-team", headers=bob).status_code
+            == 200
+        )
+    if route == "unpublish":
+        assert (
+            client.post(f"/api/agents/{agent_id}/publish", headers=bob).status_code
+            == 200
+        )
+    baseline = _last_operation_id()
+
+    if route == "delete":
+        response = client.delete(f"/api/agents/{agent_id}", headers=bob)
+    elif route == "from-template/resolve":
+        response = client.post(
+            "/api/agents/from-template/resolve",
+            headers=bob,
+            json={"template_id": "resolve-template"},
+        )
+    else:
+        response = client.post(f"/api/agents/{agent_id}/{route}", headers=bob)
+
+    assert response.status_code == 200, response.text
+    assert _operations_after(baseline) == [
+        (action, "user", bob_id, "web") for action in actions
+    ]
 
 
 def test_manually_created_agent_has_no_template_id() -> None:

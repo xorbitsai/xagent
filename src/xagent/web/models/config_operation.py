@@ -12,7 +12,7 @@ happened, and outlive the agent: deleting it sets ``agent_id`` to NULL.
 ``changed_fields`` holds field names only, never values.
 """
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.sql import func
 
 from .database import Base
@@ -20,12 +20,25 @@ from .database import Base
 
 class ConfigOperation(Base):  # type: ignore
     __tablename__ = "config_operations"
-    __table_args__ = ({"sqlite_autoincrement": True},)
+    __table_args__ = (
+        # One per list: an agent's rows and a team's rows, newest first
+        # (``created_at``, then ``id``, descending). Deleting an agent finds
+        # the rows to clear by ``agent_id`` alone, through the first index.
+        Index(
+            "ix_config_operations_agent_id_created_at_id",
+            "agent_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_config_operations_team_id_created_at_id", "team_id", "created_at", "id"
+        ),
+        {"sqlite_autoincrement": True},
+    )
 
     id = Column(Integer, primary_key=True)
-    # Indexed: lists are ordered by it, newest first.
     created_at = Column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     # ``user``, ``api_key``, ``workspace_key``, ``system`` or ``unspecified``.
     actor_kind = Column(String(16), nullable=False)
@@ -48,7 +61,6 @@ class ConfigOperation(Base):  # type: ignore
         Integer,
         ForeignKey("agents.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     # No foreign key: the row outlives the skill.
     skill_id = Column(Integer, nullable=True, index=True)
@@ -65,7 +77,7 @@ class ConfigOperation(Base):  # type: ignore
         index=True,
     )
     # The target's team when the action happened.
-    team_id = Column(Integer, nullable=True, index=True)
+    team_id = Column(Integer, nullable=True)
     action = Column(String(40), nullable=False)
     # The version the action produced or left the agent at, when it has one.
     version_no = Column(Integer, nullable=True)

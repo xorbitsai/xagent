@@ -830,7 +830,7 @@ jobs:
         if: needs.detect-migration-changes.outputs.should-test == 'true'
         shell: bash
         run: |
-          pytest tests/alembic/test_20261120_add_config_operations.py -m postgresql 2>&1 | tee pg-config-operations-migration.log
+          pytest tests/alembic/test_20261209_add_config_operations.py -m postgresql 2>&1 | tee pg-config-operations-migration.log
           if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-config-operations-migration.log; then
             echo "::error::Postgres-only cells were skipped; skipped is not passed"
             exit 1

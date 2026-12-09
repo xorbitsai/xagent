@@ -663,7 +663,7 @@ def test_lifecycle_call_uses_the_row_another_session_committed(
 @pytest.mark.parametrize(
     "action", ["publish", "unpublish", "promote_team", "demote_personal"]
 )
-def test_lifecycle_call_holds_the_row_lock_until_commit(
+def test_lifecycle_call_holds_the_row_lock_while_recording(
     sessions: sessionmaker[Session], action: str
 ) -> None:
     case = CASES[action]

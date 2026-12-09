@@ -362,19 +362,102 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     expect(screen.getByRole("button", { name: "tools.mcp.sharing.share" })).toBeInTheDocument()
   })
 
-  it("offers Make personal to a team admin and explains an agent-reference refusal", async () => {
+  it("offers Make personal to a team admin and posts the unshare", async () => {
     authState.teamRole = "admin"
     apiRequestMock.mockResolvedValue(new Response(null, { status: 403 }))
     renderDialog({ app: ownedConnector(true) })
 
     fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
 
-    await vi.waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("tools.mcp.sharing.stillUsedByAgent"),
-    )
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled())
     expect(apiRequestMock).toHaveBeenCalledWith(
       "http://api.local/api/connectors/mcp/9/unshare",
       { method: "POST" },
     )
+  })
+
+  describe.each([
+    {
+      name: "409 with a reference list opens the list",
+      status: 409,
+      body: {
+        detail: {
+          code: "team_agents_still_reference",
+          message: "connector still used by a team agent",
+          references: [
+            { id: 12, name: "Support Helper", status: "published", visibility: "team", origin: null },
+          ],
+          has_hidden_references: false,
+        },
+      },
+      toastKey: null,
+      listOpen: true,
+    },
+    {
+      name: "403 with the legacy reference string keeps the in-use message",
+      status: 403,
+      body: { detail: "connector still used by a team agent" },
+      toastKey: "tools.mcp.sharing.stillUsedByAgent",
+      listOpen: false,
+    },
+    {
+      name: "any other 403 explains the admin-only rule",
+      status: 403,
+      body: { detail: "Team admin required" },
+      toastKey: "tools.mcp.sharing.onlyAdminMakePersonal",
+      listOpen: false,
+    },
+    {
+      name: "a 403 without a readable body explains the admin-only rule",
+      status: 403,
+      body: undefined,
+      toastKey: "tools.mcp.sharing.onlyAdminMakePersonal",
+      listOpen: false,
+    },
+    {
+      name: "a 500 keeps the generic failure message",
+      status: 500,
+      body: { detail: "boom" },
+      toastKey: "tools.mcp.alerts.saveFailed",
+      listOpen: false,
+    },
+    {
+      name: "a 409 with a string detail keeps the generic failure message",
+      status: 409,
+      body: { detail: "busy" },
+      toastKey: "tools.mcp.alerts.saveFailed",
+      listOpen: false,
+    },
+  ])("when unshare is refused", ({ name, status, body, toastKey, listOpen }) => {
+    it(name, async () => {
+      authState.teamRole = "admin"
+      apiRequestMock.mockResolvedValue(
+        new Response(body === undefined ? null : JSON.stringify(body), { status }),
+      )
+      renderDialog({ app: ownedConnector(true) })
+
+      fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+
+      if (listOpen) {
+        expect(await screen.findByRole("link", { name: "Support Helper" })).toHaveAttribute(
+          "href",
+          "/build/12",
+        )
+        expect(toast.error).not.toHaveBeenCalled()
+      } else {
+        await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(toastKey))
+        expect(screen.queryByRole("alertdialog")).toBeNull()
+      }
+    })
+  })
+
+  it("shows the share-consequence note beside Make team only for a personal connector", () => {
+    authState.teamRole = "admin"
+    const { unmount } = renderDialog({ app: ownedConnector(false) })
+    expect(screen.getByText("teamReferences.shareHint")).toBeInTheDocument()
+    unmount()
+
+    renderDialog({ app: ownedConnector(true) })
+    expect(screen.queryByText("teamReferences.shareHint")).toBeNull()
   })
 })

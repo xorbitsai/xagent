@@ -37,6 +37,11 @@ import { FeatureEmptyState } from "@/components/ui/feature-empty-state"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { toast } from "@/components/ui/sonner"
 import { userDisplayLabel } from "@/lib/user-display"
+import {
+  classifyTeamReferenceResponse,
+  type TeamReferenceConflict,
+} from "@/lib/team-reference-conflict"
+import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
 
 interface Collection {
   name: string
@@ -79,6 +84,12 @@ export function KnowledgeBasePage() {
   const [isManageMode, setIsManageMode] = useState(false)
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [ownershipChanging, setOwnershipChanging] = useState<Set<string>>(new Set())
+  // Set when demote-personal is refused because team agents still use the
+  // knowledge base; the name is kept because the list outlives the selection.
+  const [referenceConflict, setReferenceConflict] = useState<{
+    conflict: TeamReferenceConflict
+    collectionName: string
+  } | null>(null)
 
   useEffect(() => {
     fetchCollections()
@@ -189,6 +200,14 @@ export function KnowledgeBasePage() {
       )
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
+        // A 409 listing the team agents that still use the knowledge base opens
+        // the reference list. Every other refusal, including a 409 whose
+        // detail is a plain string, keeps the message-toast handling.
+        const classified = classifyTeamReferenceResponse(response.status, body)
+        if (classified.kind === "references") {
+          setReferenceConflict({ conflict: classified, collectionName: collection.name })
+          return
+        }
         throw new Error(typeof body.detail === "string" ? body.detail : t("kb.ownership.failed"))
       }
       // 202 means the transfer runs as a durable background job: the physical
@@ -556,6 +575,11 @@ export function KnowledgeBasePage() {
                                 <Trash2 className="h-4 w-4" />
                               </Button>
                             </div>
+                            {inTeam && collection.ownership !== "team" && (
+                              <p className="max-w-xs text-right text-xs text-muted-foreground">
+                                {t("teamReferences.shareHint")}
+                              </p>
+                            )}
                             {user?.is_admin && collection.owners && collection.owners.length > 0 && (
                               <p className="text-xs text-muted-foreground">
                                 {adminUsersLoadFailed
@@ -653,6 +677,14 @@ export function KnowledgeBasePage() {
         onConfirm={handleDeleteCollection}
         isLoading={isDeletingCollection}
         description={t("kb.actions.deleteConfirm", { name: collectionToDelete || "" })}
+      />
+      <TeamReferenceConflictDialog
+        conflict={referenceConflict?.conflict ?? null}
+        resourceKind="knowledge_base"
+        resourceName={referenceConflict?.collectionName ?? ""}
+        onOpenChange={(open) => {
+          if (!open) setReferenceConflict(null)
+        }}
       />
     </div>
   )

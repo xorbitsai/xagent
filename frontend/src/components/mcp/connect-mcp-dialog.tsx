@@ -1199,6 +1199,9 @@ export function ConnectMcpDialog({
           </Label>
         </div>
       </RadioGroup>
+      <p className="text-xs text-muted-foreground">
+        {t('teamReferences.shareHint')}
+      </p>
     </div>
   )
 

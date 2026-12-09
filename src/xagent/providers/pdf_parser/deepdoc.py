@@ -633,8 +633,10 @@ class DeepDocParser(
     async def _parse_impl(
         self, file_path: str | BytesIO, progress_callback: Any = None, **kwargs: Any
     ) -> ParseResult:
-        # A read_file knob, not a document option: taken out here so neither the
-        # result metadata nor a local parser call ever sees it.
+        # An extract_document knob, not a document option: taken out here so
+        # neither the result metadata nor a local parser call ever sees it. Its
+        # value is the HTTP read and write timeout of one upload -- a bound on
+        # each wait for data, not on the transfer as a whole.
         remote_timeout_seconds = kwargs.pop("remote_timeout_seconds", None)
 
         # Handle Excel/CSV file compatibility - convert to BytesIO if needed

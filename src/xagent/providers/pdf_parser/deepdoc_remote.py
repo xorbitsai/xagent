@@ -201,15 +201,17 @@ REASON_PDF_UNREADABLE = (
 # The service's own finding, not a fact this side can vouch for: the page tree it
 # walked may be one a reader here could still repair.
 REASON_PDF_NO_PAGES = "the recognition service found no pages in the PDF"
-# The gateway's own answer about a PDF it could not get through. Any step of its
-# pre-flight that raises lands here: opening the file, decrypting it (an
+# The gateway's own answer for a PDF whose page count it could not read. It is
+# what its page-count step raises: opening the file, decrypting it (an
 # encryption it has no support for raises rather than returning "still
 # encrypted"; an empty password that leaves it encrypted returns, and that case
-# has its own sentence below), reaching the page tree, walking it, converting
-# its /Count to an integer, and the walk's own limits -- a page tree of more
-# than 10,000 nodes is refused as "page tree too large", which a big but
-# perfectly sound PDF can reach. So it is not a verdict that the file is
-# damaged, and the wording says no more than that.
+# has its own sentence below), getting the page tree, walking it, and converting
+# its /Count to an integer. The gateway's other pre-flight checks have codes of
+# their own -- a bad kwarg, for one -- so this sentence is not the whole of a
+# 400. The walk has limits of its own, too: a page tree with a cycle is refused
+# as "page tree cycle", and one of more than 10,000 nodes as "page tree too
+# large", which a big but perfectly sound PDF can reach. So it is not a verdict
+# that the file is damaged, and the wording says no more than that.
 REASON_PDF_CANNOT_OPEN = (
     "the recognition service could not read the PDF "
     "(it may be damaged, malformed, too large, or encrypted in a way the service "
@@ -689,8 +691,10 @@ def _post_pdf(
         zoomin: PDF render scale forwarded to the server.
         transport: Optional transport override. This is the seam tests use to
             install an ``httpx.MockTransport`` instead of reaching the network.
-        timeout_seconds: Read and write budget for this one request. None keeps
-            the configured ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``.
+        timeout_seconds: The HTTP read and write timeout for this upload -- a
+            bound on each wait for data, not on the transfer as a whole. None
+            keeps the configured ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``;
+            the ``extract_document`` read path passes its own wait budget.
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.
@@ -965,10 +969,11 @@ def parse_document_remote(
             local DeepDoc emits, so the existing progress adapter strips the
             timing suffix and dedupes statuses without any change.
         zoomin: PDF render scale forwarded to the server.
-        timeout_seconds: Read and write budget for this request. None keeps
-            ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``; a caller that cannot
-            wait that long (a reader-facing request, rather than an ingest)
-            passes its own.
+        timeout_seconds: The HTTP read and write timeout for this upload -- a
+            bound on each wait for data, not on the transfer as a whole. None
+            keeps ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``; the
+            ``extract_document`` read path passes what its own wait budget has
+            left.
         _transport: Test-only transport override.
 
     Returns:

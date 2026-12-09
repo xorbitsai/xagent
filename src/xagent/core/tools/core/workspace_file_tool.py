@@ -69,10 +69,11 @@ from .pdf_text_layer import (
 
 logger = logging.getLogger(__name__)
 
-# How much of its wait budget read_file keeps for the one retry a capacity
-# refusal earns. Below this the retry would most likely be abandoned mid-parse,
-# and a request the caller dropped may still be running -- and billed -- on the
-# service, so the text layer is the better answer than an attempt that short.
+# How much of its wait budget extract_document keeps for the one retry a
+# capacity refusal earns. Below this the retry would most likely be abandoned
+# mid-parse, and a request the caller dropped may still be running -- and
+# billed -- on the service, so the text layer is the better answer than an
+# attempt that short.
 _CAPACITY_RETRY_MIN_SECONDS = 30.0
 
 
@@ -354,13 +355,12 @@ def _recognize_pdf(file_path: str) -> ParseResult:
 
 
 def _recognize_remotely(file_path: str, *, timeout_seconds: float) -> ParseResult:
-    """Run one remote recognition of a PDF within ``timeout_seconds``.
+    """Run one remote PDF recognition with the given HTTP read and write timeout.
 
-    That is the HTTP read and write timeout of this one request: it bounds each
-    wait for data -- writing the document, then reading the answer -- and not
-    the transfer as a whole, so a large PDF that keeps moving can take longer
-    than that. The token exchange, connecting and waiting for a pool slot keep
-    their own budgets, as they do for every remote parse.
+    It bounds each wait for data -- writing the document, then reading the
+    answer -- and not the transfer as a whole, so a large PDF that keeps moving
+    can take longer than that. The token exchange, connecting and waiting for a
+    pool slot keep their own budgets, as they do for every remote parse.
     """
     return _run_parse(
         DocumentParseArgs(

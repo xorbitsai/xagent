@@ -2206,6 +2206,11 @@ class TestPDFRejectionReasons:
             pytest.param(
                 "Something else entirely.", REASON_REJECTED, id="unknown-sentence"
             ),
+            pytest.param(
+                "The uploaded PDF requires a password. Extra detail.",
+                REASON_REJECTED,
+                id="known-sentence-with-an-addendum",
+            ),
         ],
     )
     def test_the_gateways_own_preflight_refusal_is_matched_whole(
@@ -2444,8 +2449,10 @@ class TestPDFRejectionReasons:
     ) -> None:
         """These sentences are the model-visible contract, so they are spelled out.
 
-        Everything else here compares against the constant, which would let a
-        rewording through; these are the words a model reads and may act on, so
+        Most of this class compares against the constants, which would let a
+        rewording through; a few cases here already write the sentence out in
+        full (a 413, 422 or 500 status, and the token exchange's). These seven
+        are the words a model reads about a refused document and may act on, so
         changing one has to change this test too. The payloads still go through
         both ways a cause is read: a ``pdf_*`` code in ``error.code``, and one
         of the gateway's four whole sentences on ``invalid_ocr_document``.

@@ -26,10 +26,10 @@ Two facts shape this design:
 - Users run DeepDoc PDF parsing on their own GPU machine through Xinference.
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service, one upload of the whole document per
-  attempt — `extract_document` may make a second attempt, which is `read_file`,
-  or `extract_text_from_document` (in the SaaS build, reading a file shared in
-  Teams), when the service was only out of concurrency slots and its wait
-  budget allows (see
+  attempt — `extract_document` — the entry point of `read_file` and of
+  `extract_text_from_document` (in the SaaS build, reading a file shared in
+  Teams) — may make a second attempt when the service was only out of
+  concurrency slots and its wait budget allows (see
   [the local-models switch](#the-local-models-switch)).
 - On remote failure, parsing automatically falls back to local inference so
   ingestion never breaks — unless the local models are switched off (see
@@ -58,44 +58,60 @@ Two facts shape this design:
 
 ### 4.1 Routing and fallback
 
+**Parsing a file.** `DeepDocParser` parses one file this way whoever asked for
+it. The entry is a parse request, and the only two outcomes are a `ParseResult`
+returned to the caller and a `DeepDocRemoteUnavailableError` raised to it.
+
 ```mermaid
 flowchart TD
-    A[KB upload / parse request] --> B[Parser registry selects deepdoc]
+    A[parse request] --> B[Parser registry selects deepdoc]
     B --> G{ext == .pdf?}
     G -- no --> U[Existing per-format local parse<br/>docx/xlsx/csv/md/txt/json/html]
     G -- yes --> C{XAGENT_DEEPDOC_XINFERENCE_URL<br/>set and valid?}
     C -- no --> N{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     N -- "true (default)" --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
-    N -- "false" --> X[DeepDocRemoteUnavailableError<br/>carrying the reason]
+    N -- "false" --> X[DeepDocRemoteUnavailableError<br/>raised to the caller]
     C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
     R --> S{Remote succeeded?}
     S -- yes --> T[Translate elements<br/>decode base64 crops to artifacts/]
-    S -- "no (unreachable / timeout / 429 / other 4xx / 5xx / bad body)" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
-    F -- "true (default)" --> W[warning log + progress notice] --> L
+    S -- "no: unreachable, timeout, non-2xx, bad body, or translating the elements" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
+    F -- "true (default)" --> W[warning log<br/>progress notice if the caller gave a callback] --> L
     F -- "false" --> X
-    T --> D{"Called through extract_document?<br/>(read_file, extract_text_from_document<br/>such as a file shared in Teams)"}
-    D -- "no: knowledge base import" --> P[ParseResult -> ParsedParagraph -> LanceDB<br/>knowledge base destination only]
-    D -- yes --> M{"Any text in the result?"}
-    M -- yes --> O[Return the recognised text<br/>to the calling reader]
-    M -- "no, with the local models off" --> Y[Answer from the PDF text layer<br/>reason: REASON_NO_TEXT after a textless<br/>success, the refusal otherwise]
-    X --> H{"Called through extract_document?<br/>(read_file, extract_text_from_document<br/>such as a file shared in Teams)"}
-    H -- "no: knowledge base import, other callers" --> K[The parse fails with that reason]
-    H -- "yes" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
+    T --> O[ParseResult returned to the caller]
+    L --> O
+    U --> O
+```
+
+**Reading a PDF.** With the local models off, `extract_document` — the entry
+point of `read_file` and of `extract_text_from_document` — parses the PDF
+through the graph above and, when that returns no text, answers from the PDF's
+own text layer instead:
+
+```mermaid
+flowchart TD
+    A[extract_document reads a PDF<br/>with the local models off] --> B[First remote parse<br/>the DeepDocParser flow above]
+    B -- "ParseResult" --> M{Any text in the result?}
+    B -- "DeepDocRemoteUnavailableError" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
+    M -- yes --> O[Recognition result returned<br/>complete]
+    M -- no --> Y[Answer from the PDF's own text layer<br/>reason: REASON_NO_TEXT after a textless<br/>success, the failure's reason otherwise]
     Q -- "no: any other failure, or too little left" --> Y
     Q -- yes --> E[Wait Retry-After] --> Z{"30 s of the budget still left<br/>after the wake?"}
     Z -- no --> Y
-    Z -- yes --> V[Upload the whole PDF once more<br/>read and write timeout: what the wake left] --> S2{Retried attempt succeeded?}
-    S2 -- yes --> T
-    S2 -- no --> Y
-    L --> P
-    U --> P
+    Z -- yes --> V[Upload the whole PDF once more<br/>read and write timeout: what the wake left] --> S2{Retried upload succeeded?}
+    S2 -- yes --> M
+    S2 -- "no: the retry's own reason" --> Y
+    Y --> D{Text layer readable?}
+    D -- "yes: pages carry text" --> P[Return the text layer with a note<br/>complete = false]
+    D -- "no: cannot open, no pages, or no readable text" --> X[Read error raised<br/>with the reason]
 ```
 
-`P` is where a knowledge-base import ends: its parse result is chunked, embedded
-and stored in LanceDB. A read — `read_file`, or `extract_text_from_document` as
-Teams reads a shared file — never ends there: it gets the recognised text back,
-or the PDF's own text layer, which is the answer only with the local models off
-(with them on, a read whose parse produces no text fails instead).
+What the caller does with those outcomes is its own business. Knowledge base
+import chunks the `ParseResult`, embeds the chunks and stores them in LanceDB;
+on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
+and a background import follows its own retry policy. The `document_parse` tool
+hands the `ParseResult` straight back. `extract_document` uses the parser's
+result as it is while the local models are on — the text layer in the second
+graph is the local-models-off path only.
 
 ### 4.2 Sequence (remote success path)
 
@@ -118,7 +134,7 @@ sequenceDiagram
     RC-->>DP: elements (image replaced by local path)
     DP->>DP: _translate_remote_elements -> ParseResult
     DP-->>W: ParseResult
-    Note over DP,RC: any failure -> DeepDocRemoteError -><br/>warning -> local fallback<br/>(with the local models off: DeepDocRemoteUnavailableError)
+    Note over DP,RC: a failed request, or a translation of the 200's elements that raises,<br/>becomes DeepDocRemoteError -> warning -> local fallback<br/>(with the local models off: DeepDocRemoteUnavailableError)
 ```
 
 ## 5. Configuration (xagent side)
@@ -181,8 +197,8 @@ instantiated. What a read through `extract_document` does with that differs:
   more attempt, which waits as long as the service's `Retry-After` asks and then
   gets what is left of the budget as its HTTP read and write timeout — that
   bounds each wait for data, not the transfer as a whole, so a document that
-  keeps moving can outlast it. Waiting is skipped when less than 30 s of
-  the budget would remain for that retry — measured before the wait and again
+  keeps moving can outlast it. The retry is skipped when less than 30 s of
+  the budget would remain for it — measured before the wait and again
   when it ends, so a thread that woke late does not start an attempt too short
   to be worth making. That is not a total deadline: the token exchange,
   connecting and waiting for a pool slot add to it. The text
@@ -331,8 +347,8 @@ classification and `positions`, not byte-identical metadata dicts.
 The earlier design of this document listed a capability gap — no table HTML, no
 images, no paragraph merging, no cross-page coordinates — that applied to an
 OCR-stitching approach built on the per-page `task="ocr"`. `task="parse"`
-provides all four, so that gap no longer exists and each attempt is one request
-with nothing to stitch.
+provides all four, so that gap no longer exists and each attempt is one upload
+of the whole PDF with nothing to stitch.
 
 ## 8. Acceptance criteria
 
@@ -343,8 +359,9 @@ with nothing to stitch.
    failed is now validated where it previously went straight to
    `_parse_xlsx_rows`. Parsed content itself is unchanged.
 2. **Non-PDF, env set** — parsed locally with **zero HTTP requests**.
-3. **PDF, env set, service healthy** — parsed remotely in one request; local
-   ONNX models are **not loaded** and no ModelScope download is triggered;
+3. **PDF, env set, service healthy** — parsed remotely in one upload of the
+   whole PDF; local ONNX models are **not loaded** and no ModelScope download is
+   triggered;
    text segments, tables, figures, their metadata, `positions` and saved images
    are equivalent to local output within the bounds of section 7 — same element
    count, same classification, same pages — so downstream
@@ -352,12 +369,14 @@ with nothing to stitch.
    `deepdoc_backend=remote`.
 4. **PDF, env set, service unreachable / timing out / 4xx / 5xx / bad body /
    failed token exchange** — with the local models on (the default), a warning
-   is logged, a progress notice is emitted, parsing falls back to local and
-   succeeds, and metadata carries `deepdoc_backend=local`. With them off the
-   parse fails with the reason instead (section 5).
-5. **Malformed URL** — degrades to local mode with a warning, so no parse fails
-   while the local models are on; with them off, "local mode" means the parse
-   fails.
+   is logged, progress is reported when the caller gave a callback, and parsing
+   is retried locally; a PDF local parsing cannot read still fails there, and a
+   successful local parse carries `deepdoc_backend=local` in its metadata. With
+   them off the parse fails with the reason instead (section 5).
+5. **Malformed URL** — degrades to local mode with a warning, so no parse is
+   refused for want of a remote server while the local models are on (local
+   parsing can still fail on the file itself); with them off, "local mode" means
+   the parse fails.
 6. **Progress** — remote mode reports "Uploading…" and "Remote parse finished";
    on fallback the failure notice is followed by the normal local progress
    stream.

@@ -1446,6 +1446,11 @@ class TestRefusalPageCount:
         pdf = write_pdf(
             tmp_path / "report.pdf", ["First page", "Second page", "Third page"]
         )
+        # The caps decide how far the text layer gets, and tests/conftest.py
+        # loads a developer .env with override=True, so the shipped values are
+        # pinned rather than inherited: this test needs all three pages read.
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "500")
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS", "10")
         monkeypatch.setattr(
             workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
         )
@@ -1557,6 +1562,11 @@ class TestRefusalPageCount:
             tmp_path / "report.pdf",
             ["First page of the layer", "Second page of the layer"],
         )
+        # Both pages have to be read for the assertions below, so the text
+        # layer's caps are pinned instead of inherited from a developer .env
+        # (tests/conftest.py loads it with override=True).
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "500")
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS", "10")
 
         def handler(request):
             return httpx.Response(

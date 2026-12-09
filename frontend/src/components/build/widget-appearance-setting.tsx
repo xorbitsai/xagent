@@ -15,11 +15,11 @@ import {
   type WidgetAppearance,
 } from "@/lib/agent-widget-config"
 import { getApiUrl, resolveAgentLogoUrl } from "@/lib/utils"
+// The same rules the widget applies, so the preview matches what visitors see.
+import { HEX_COLOR, WELCOME_MESSAGE_MAX_LENGTH, readableTextColor } from "@/lib/widget-appearance"
 
-export const WELCOME_MESSAGE_MAX_LENGTH = 500
 export const IMAGE_MAX_BYTES = 1024 * 1024
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"]
-const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
 
 // The widget's own defaults, shown when a color is left empty.
 const DEFAULT_LAUNCHER_COLOR = "#000000"
@@ -85,20 +85,6 @@ function sameAppearance(a: WidgetAppearance, b: WidgetAppearance) {
 
 function validColor(value: string) {
   return !value.trim() || HEX_COLOR.test(value.trim())
-}
-
-function channel(value: number) {
-  const c = value / 255
-  return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
-}
-
-// Black or white, whichever reads better on `hex`, as the widget picks it.
-function readableTextColor(hex: string) {
-  const value = parseInt(hex.slice(1), 16)
-  const luminance = 0.2126 * channel((value >> 16) & 255)
-    + 0.7152 * channel((value >> 8) & 255)
-    + 0.0722 * channel(value & 255)
-  return 1.05 / (luminance + 0.05) >= (luminance + 0.05) / 0.05 ? "#ffffff" : "#000000"
 }
 
 function imageSrc(path: string | null) {

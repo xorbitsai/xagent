@@ -66,7 +66,7 @@ def register_actor_resume_resolver(resolver: ActorResumeResolver) -> None:
     if inspect.iscoroutinefunction(resolver):
         raise TypeError("actor resume resolver must be synchronous")
     with _lock:
-        if _resolver is resolver:
+        if _resolver == resolver:
             return
         if _resolver is not None:
             raise RuntimeError("An actor resume resolver is already registered")

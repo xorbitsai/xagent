@@ -3770,8 +3770,9 @@ async def _resolve_actor_resume_policy(
 ) -> Any:
     """Ask the host for the current policy of an actor-marked task.
 
-    Returns the policy, or a terminal REJECTED result. Every failure is
-    terminal: the host cannot be reached again by retrying the same command.
+    Returns the policy or a result. A host that is unavailable right now
+    (``ActorResumeUnavailable`` or a database fault) gives DEFERRED; every
+    other failure is a terminal REJECTED.
     """
 
     def _rejected(code: str, reason: str) -> ResumeCommandResult:
@@ -4397,7 +4398,7 @@ async def resume_task(
                 ResumeCommandOutcome.REJECTED,
                 "Actor task is waiting for the user and resumes only through "
                 "its channel",
-                reason_code=ACTOR_POLICY_UNAVAILABLE,
+                reason_code="actor_waiting_for_user",
             )
         if actor_marked_resume and task_status is TaskStatus.PAUSED:
             resolution = await _resolve_actor_resume_policy(

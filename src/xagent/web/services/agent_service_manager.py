@@ -2651,26 +2651,12 @@ class AgentServiceManager:
                     )
 
             bound_policy = self._mcp_actor_policies.get(task_id)
+            # ACTOR_RESUME leaves a differing binding alone here and lets the
+            # scheduled run replace it (``rebind_actor_policy``) once it owns
+            # the lease; every other mode refuses it.
             if (
-                task_mode is ChannelTaskMode.ACTOR_RESUME
+                task_mode is not ChannelTaskMode.ACTOR_RESUME
                 and bound_policy is not None
-                and bound_policy != mcp_runtime_authorization_policy
-            ):
-                # The host recomputed this policy and it already passed the
-                # identity and stdio checks above, so it replaces the one an
-                # earlier resume bound. A cached agent was built under the old
-                # policy; rebuild its tools under the new one.
-                self._mcp_actor_policies[task_id] = mcp_runtime_authorization_policy
-                cached_agent = self._agents.get(task_id)
-                if cached_agent is not None:
-                    if cached_agent.tool_config is not None:
-                        cached_agent.tool_config.set_mcp_runtime_authorization_policy(
-                            mcp_runtime_authorization_policy
-                        )
-                    cached_agent.invalidate_tools()
-                bound_policy = mcp_runtime_authorization_policy
-            if (
-                bound_policy is not None
                 and bound_policy != mcp_runtime_authorization_policy
             ):
                 raise MCPBuiltinOAuthActorPolicyMismatchError(
@@ -3871,6 +3857,25 @@ class AgentServiceManager:
                 task_id,
                 connector_runtime_turn_id,
             )
+
+    def rebind_actor_policy(
+        self, task_id: int, policy: MCPBuiltinOAuthActorPolicy
+    ) -> None:
+        """Replace the task's actor policy with an already validated one.
+
+        Called by a resumed run that holds its lease. A cached agent was built
+        under the previous policy, so its tool config is switched and its
+        tools invalidated.
+        """
+
+        if self._mcp_actor_policies.get(task_id) == policy:
+            return
+        self._mcp_actor_policies[task_id] = policy
+        cached_agent = self._agents.get(task_id)
+        if cached_agent is not None:
+            if cached_agent.tool_config is not None:
+                cached_agent.tool_config.set_mcp_runtime_authorization_policy(policy)
+            cached_agent.invalidate_tools()
 
     def _sync_mcp_actor_execution_identity(
         self,

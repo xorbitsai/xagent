@@ -2569,7 +2569,7 @@ class AgentServiceManager:
         channel boundary claims the exact waiting actor task as a new run.
 
         ``task_mode=ACTOR_RESUME`` is reserved for ``resume_task``: it permits
-        reconstruction of a PAUSED or WAITING_FOR_USER actor task, but only
+        reconstruction of a PAUSED actor task, but only
         with a host-recomputed policy whose identity matches the persisted one
         and whose stdio capability does not exceed the persisted one.
         """
@@ -2662,15 +2662,11 @@ class AgentServiceManager:
                 # policy; rebuild its tools under the new one.
                 self._mcp_actor_policies[task_id] = mcp_runtime_authorization_policy
                 cached_agent = self._agents.get(task_id)
-                cached_config = getattr(cached_agent, "tool_config", None)
-                if (
-                    cached_agent is not None
-                    and cached_config is not None
-                    and hasattr(cached_config, "set_mcp_runtime_authorization_policy")
-                ):
-                    cached_config.set_mcp_runtime_authorization_policy(
-                        mcp_runtime_authorization_policy
-                    )
+                if cached_agent is not None:
+                    if cached_agent.tool_config is not None:
+                        cached_agent.tool_config.set_mcp_runtime_authorization_policy(
+                            mcp_runtime_authorization_policy
+                        )
                     cached_agent.invalidate_tools()
                 bound_policy = mcp_runtime_authorization_policy
             if (
@@ -2708,7 +2704,7 @@ class AgentServiceManager:
             )
             actor_resume_reconstruction = (
                 task_mode is ChannelTaskMode.ACTOR_RESUME
-                and marked_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}
+                and marked_status is TaskStatus.PAUSED
             )
             if not (
                 fresh_direct_build

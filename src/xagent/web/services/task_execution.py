@@ -211,6 +211,7 @@ from .file_turn import (
     resolve_turn_file_infos,
 )
 from .mcp_runtime import (
+    MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
@@ -3892,6 +3893,45 @@ async def publish_message_outcome_unknown_notice(task_id: int, turn_id: str) -> 
         )
 
 
+def _bind_actor_resume_execution_identity(
+    agent_service: Any,
+    *,
+    task_id: int,
+    lease: TaskLease,
+    turn_id: str | None,
+    policy: MCPActorAuthorizationPolicy,
+) -> None:
+    """Give a resumed actor run the exact identity of its own lease and turn.
+
+    The identity is built only from this run's lease and turn, and only when
+    the agent is bound to the policy ``resume_task`` validated; anything else
+    raises so the run takes the ordinary failure path.
+    """
+
+    from .agent_service_manager import get_agent_manager
+
+    if get_agent_manager()._mcp_actor_policies.get(task_id) != policy:
+        raise RuntimeError(
+            f"Task {task_id} resume is not bound to the validated actor policy"
+        )
+    try:
+        identity = MCPActorExecutionIdentity(
+            task_id=task_id,
+            run_id=lease.run_id,  # type: ignore[arg-type]
+            turn_id=turn_id,  # type: ignore[arg-type]
+            lease_attempt_id=lease.attempt_id,  # type: ignore[arg-type]
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Task {task_id} resume has no exact actor execution identity"
+        ) from exc
+    tool_config = getattr(agent_service, "tool_config", None)
+    if tool_config is not None and tool_config.set_mcp_actor_execution_identity(
+        identity
+    ):
+        agent_service.invalidate_tools()
+
+
 async def execute_resume_background(
     task_id: int,
     agent_service: Any,
@@ -3942,6 +3982,12 @@ async def execute_resume_background(
     # Appended for the same reason. The facts bag this resume's settlement
     # report is built from; None means this function creates its own.
     turn_facts: TurnFacts | None = None,
+    # Appended for the same reason. Set only by ``resume_task`` for an
+    # actor-marked task, with the host policy it already checked against the
+    # persisted identity. It makes this run mint the exact execution identity
+    # for its own lease and turn and bind it to the agent; without a complete
+    # identity the run fails instead of continuing without one.
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4728,6 +4774,14 @@ async def execute_resume_background(
                 )
 
         assert lease_heartbeat_task is not None
+        if actor_resume_policy is not None:
+            _bind_actor_resume_execution_identity(
+                agent_service,
+                task_id=task_id,
+                lease=lease,
+                turn_id=history_turn_id,
+                policy=actor_resume_policy,
+            )
         with (
             UserContext(task_owner_user_id),
             ExecutionScopeContext(execution_scope),

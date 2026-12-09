@@ -30,17 +30,20 @@ from xagent.web.services.channel_runtime import (
 )
 from xagent.web.services.mcp_runtime import (
     MCPActorAuthorizationPolicy,
+    MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicyMismatchError,
     MCPBuiltinOAuthActorPolicyRequiredError,
 )
 from xagent.web.services.task_actor_resume import (
     ActorResumeRefused,
     ActorResumeRequest,
+    ActorResumeUnavailable,
     clear_actor_resume_resolver,
     register_actor_resume_resolver,
 )
 from xagent.web.services.task_auto_recovery import auto_recovery_eligibility
 from xagent.web.services.task_command_execution import ResumeCommandOutcome
+from xagent.web.services.task_lease_service import TaskLease
 from xagent.web.services.task_runtime import (
     MCP_RUNTIME_AUTHORIZATION_POLICY_IDENTITY_KEY,
     MCP_RUNTIME_AUTHORIZATION_POLICY_REQUIRED_KEY,
@@ -114,7 +117,7 @@ class _Harness:
         self.scheduled = asyncio.Event()
         self.replies: list[dict[str, Any]] = []
 
-    async def run(self) -> Any:
+    async def run(self, capture: dict[str, Any] | None = None) -> Any:
         manager = self.manager
         manager._default_llm = MagicMock()
         background_manager = MagicMock()
@@ -129,7 +132,9 @@ class _Harness:
             )
         )
 
-        async def _stub_execute(**kwargs: object) -> None:
+        async def _stub_execute(**kwargs: Any) -> None:
+            if capture is not None:
+                capture.update(kwargs)
             self.scheduled.set()
 
         async def _reply(payload: dict[str, Any]) -> None:
@@ -294,6 +299,7 @@ async def test_resolver_error_rejects_immediately() -> None:
     assert result.outcome is ResumeCommandOutcome.REJECTED
     assert result.reason_code == "actor_policy_unavailable"
     assert TASK_ID not in harness.manager._agents
+    assert "workspace lookup failed" not in str(harness.replies)
 
 
 @pytest.mark.asyncio
@@ -313,11 +319,18 @@ async def test_host_refusal_rejects_immediately() -> None:
 
 @pytest.mark.asyncio
 async def test_missing_persisted_identity_is_rejected() -> None:
-    register_actor_resume_resolver(lambda request: _policy())
+    calls: list[ActorResumeRequest] = []
+
+    def resolver(request: ActorResumeRequest) -> Any:
+        calls.append(request)
+        return _policy()
+
+    register_actor_resume_resolver(resolver)
     harness = _Harness(_snapshot(identity=None))
 
     result = await harness.run()
 
+    assert calls == []
     assert result.outcome is ResumeCommandOutcome.REJECTED
     assert result.reason_code == "actor_policy_mismatch"
 
@@ -449,8 +462,15 @@ async def test_second_resume_rebinds_a_changed_stdio_policy() -> None:
     first = _Harness(_snapshot(stdio=True))
     assert (await first.run()).outcome is ResumeCommandOutcome.SCHEDULED
     assert first.manager._mcp_actor_policies[TASK_ID].allow_builtin_stdio is True
+    order: list[str] = []
     tool_config = MagicMock()
+    tool_config.set_mcp_runtime_authorization_policy.side_effect = lambda policy: (
+        order.append("swap")
+    )
     first.manager._agents[TASK_ID].tool_config = tool_config
+    first.manager._agents[TASK_ID].invalidate_tools = (  # type: ignore[method-assign]
+        lambda: order.append("invalidate")
+    )
 
     second = _Harness(_snapshot(stdio=True), manager=first.manager)
     result = await second.run()
@@ -460,6 +480,8 @@ async def test_second_resume_rebinds_a_changed_stdio_policy() -> None:
     tool_config.set_mcp_runtime_authorization_policy.assert_called_once_with(
         _policy(stdio=False)
     )
+    # The swap is followed at once by the tool invalidation that applies it.
+    assert order[order.index("swap") + 1] == "invalidate"
 
 
 @pytest.mark.asyncio
@@ -523,3 +545,300 @@ async def test_transient_resolver_fault_defers_instead_of_rejecting(
     assert result.outcome is ResumeCommandOutcome.DEFERRED
     assert harness.replies == []
     assert TASK_ID not in harness.manager._agents
+
+
+@pytest.mark.asyncio
+async def test_resolver_unavailable_signal_defers() -> None:
+    def warming_up(request: ActorResumeRequest) -> Any:
+        raise ActorResumeUnavailable("auth service is starting")
+
+    register_actor_resume_resolver(warming_up)
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.DEFERRED
+    assert harness.replies == []
+    assert TASK_ID not in harness.manager._agents
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_user_actor_task_is_not_resumed_by_command() -> None:
+    calls: list[ActorResumeRequest] = []
+
+    def resolver(request: ActorResumeRequest) -> Any:
+        calls.append(request)
+        return _policy()
+
+    register_actor_resume_resolver(resolver)
+    harness = _Harness(_snapshot(status=TaskStatus.WAITING_FOR_USER))
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert calls == []
+    assert TASK_ID not in harness.manager._agents
+    assert harness.replies[0]["task"]["id"] == TASK_ID
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_mode_refuses_waiting_for_user_directly() -> None:
+    manager = AgentServiceManager()
+    snapshot = _snapshot(status=TaskStatus.WAITING_FOR_USER)
+    with pytest.raises(MCPBuiltinOAuthActorPolicyRequiredError):
+        await manager.get_agent_for_task(
+            TASK_ID,
+            None,
+            user=snapshot.runtime_user,
+            task_setup_snapshot=snapshot,
+            task_owner_user_id=OWNER_ID,
+            mcp_runtime_authorization_policy=_policy(),
+            task_mode=ChannelTaskMode.ACTOR_RESUME,
+        )
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_mode_requires_a_persisted_identity_directly() -> None:
+    manager = AgentServiceManager()
+    snapshot = _snapshot(identity=None)
+    with pytest.raises(MCPBuiltinOAuthActorPolicyRequiredError):
+        await manager.get_agent_for_task(
+            TASK_ID,
+            None,
+            user=snapshot.runtime_user,
+            task_setup_snapshot=snapshot,
+            task_owner_user_id=OWNER_ID,
+            mcp_runtime_authorization_policy=_policy(),
+            task_mode=ChannelTaskMode.ACTOR_RESUME,
+        )
+
+
+@pytest.mark.asyncio
+async def test_engine_policy_refusal_maps_to_a_terminal_rejection() -> None:
+    register_actor_resume_resolver(lambda request: _policy())
+    harness = _Harness(_snapshot())
+    harness.manager.get_agent_for_task = AsyncMock(  # type: ignore[method-assign]
+        side_effect=MCPBuiltinOAuthActorPolicyMismatchError("binding")
+    )
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert result.reason_code == "actor_policy_mismatch"
+
+
+def test_async_resolver_is_refused_at_registration() -> None:
+    async def resolver(request: ActorResumeRequest) -> Any:
+        return None
+
+    with pytest.raises(TypeError, match="synchronous"):
+        register_actor_resume_resolver(resolver)  # type: ignore[arg-type]
+
+
+def test_registering_the_same_resolver_again_is_idempotent() -> None:
+    def resolver(request: ActorResumeRequest) -> Any:
+        return None
+
+    register_actor_resume_resolver(resolver)
+    register_actor_resume_resolver(resolver)
+
+
+@pytest.mark.asyncio
+async def test_resume_hands_the_validated_policy_to_the_scheduled_run() -> None:
+    register_actor_resume_resolver(lambda request: _policy())
+    harness = _Harness(_snapshot())
+    seen: dict[str, Any] = {}
+
+    result = await harness.run(capture=seen)
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert seen["actor_resume_policy"] == _policy()
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_binds_an_identity_from_its_own_lease_and_turn() -> None:
+    manager = AgentServiceManager()
+    policy = _policy()
+    manager._mcp_actor_policies[TASK_ID] = policy
+    tool_config = MagicMock()
+    tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent = MagicMock()
+    agent.tool_config = tool_config
+    lease = TaskLease(
+        task_id=TASK_ID, runner_id="r", run_id="run-9", attempt_id="attempt-3"
+    )
+
+    with patch.object(agent_runtime_service, "get_agent_manager", lambda: manager):
+        task_execution_service._bind_actor_resume_execution_identity(
+            agent, task_id=TASK_ID, lease=lease, turn_id="turn-5", policy=policy
+        )
+
+    tool_config.set_mcp_actor_execution_identity.assert_called_once_with(
+        MCPActorExecutionIdentity(
+            task_id=TASK_ID,
+            run_id="run-9",
+            turn_id="turn-5",
+            lease_attempt_id="attempt-3",
+        )
+    )
+    agent.invalidate_tools.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["other-policy", "missing"])
+async def test_resumed_run_refuses_an_unvalidated_binding(bound: str) -> None:
+    manager = AgentServiceManager()
+    if bound == "other-policy":
+        manager._mcp_actor_policies[TASK_ID] = _policy("toby:ws:other")
+    agent = MagicMock()
+    lease = TaskLease(
+        task_id=TASK_ID, runner_id="r", run_id="run-9", attempt_id="attempt-3"
+    )
+
+    with patch.object(agent_runtime_service, "get_agent_manager", lambda: manager):
+        with pytest.raises(RuntimeError, match="validated actor policy"):
+            task_execution_service._bind_actor_resume_execution_identity(
+                agent,
+                task_id=TASK_ID,
+                lease=lease,
+                turn_id="turn-5",
+                policy=_policy(),
+            )
+
+    agent.tool_config.set_mcp_actor_execution_identity.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_id", [None, ""])
+async def test_resumed_run_without_an_exact_turn_fails_instead_of_running(
+    turn_id: str | None,
+) -> None:
+    manager = AgentServiceManager()
+    manager._mcp_actor_policies[TASK_ID] = _policy()
+    agent = MagicMock()
+    lease = TaskLease(
+        task_id=TASK_ID, runner_id="r", run_id="run-9", attempt_id="attempt-3"
+    )
+
+    with patch.object(agent_runtime_service, "get_agent_manager", lambda: manager):
+        with pytest.raises(RuntimeError, match="exact actor execution identity"):
+            task_execution_service._bind_actor_resume_execution_identity(
+                agent,
+                task_id=TASK_ID,
+                lease=lease,
+                turn_id=turn_id,
+                policy=_policy(),
+            )
+
+    agent.tool_config.set_mcp_actor_execution_identity.assert_not_called()
+
+
+async def _run_real_resume_background(
+    *, turn_id: str | None, agent_service: MagicMock | None = None
+) -> tuple[MagicMock, Any]:
+    from xagent.web.services.task_lease_service import (
+        TaskLease,
+        TaskLeaseHeartbeatOutcome,
+    )
+    from xagent.web.services.task_settlement_report import SettlementReport
+
+    manager = AgentServiceManager()
+    manager._mcp_actor_policies[TASK_ID] = _policy()
+    lease = TaskLease(
+        task_id=TASK_ID,
+        runner_id="runner-a",
+        run_id="run-a",
+        attempt_id="attempt-a",
+    )
+    heartbeat_stop = asyncio.Event()
+
+    async def transferred_heartbeat() -> TaskLeaseHeartbeatOutcome:
+        await heartbeat_stop.wait()
+        return TaskLeaseHeartbeatOutcome()
+
+    heartbeat_task = asyncio.create_task(transferred_heartbeat())
+    if agent_service is None:
+        agent_service = MagicMock()
+    tool_config = MagicMock()
+    tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent_service.tool_config = tool_config
+    agent_service.resume_execution_by_id = AsyncMock(
+        return_value={"status": "completed", "success": True, "output": "ok"}
+    )
+    finalized: dict[str, Any] = {
+        "task_title": "t",
+        "task_description": "x",
+        "task_execution_mode": "flash",
+        "task_agent_id": None,
+        "agent_name": None,
+        "agent_logo_url": None,
+        "final_status": TaskStatus.COMPLETED.value,
+        "lease_released": True,
+        "report": SettlementReport(),
+        "normalized_outputs": [],
+        "output": "ok",
+        "late_result": False,
+    }
+    with ExitStack() as stack:
+        for target in (
+            patch.object(agent_runtime_service, "get_agent_manager", lambda: manager),
+            patch.object(
+                task_execution_service,
+                "load_routine_history_turn_id",
+                return_value=turn_id,
+            ),
+            patch.object(
+                task_execution_service, "_finalize_resumed_task", return_value=finalized
+            ),
+            patch(
+                "xagent.web.api.websocket.manager",
+                MagicMock(broadcast_to_task=AsyncMock()),
+            ),
+            patch.object(
+                task_execution_service.background_task_manager, "promote_resume_task"
+            ),
+        ):
+            stack.enter_context(target)
+        try:
+            await task_execution_service.execute_resume_background(
+                task_id=TASK_ID,
+                agent_service=agent_service,
+                task_owner_user_id=OWNER_ID,
+                expected_run_id="run-a",
+                resolved_execution_scope=None,
+                preacquired_lease=lease,
+                preacquired_heartbeat_stop=heartbeat_stop,
+                preacquired_heartbeat_task=heartbeat_task,
+                actor_resume_policy=_policy(),
+            )
+        finally:
+            heartbeat_stop.set()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+    return agent_service, tool_config
+
+
+@pytest.mark.asyncio
+async def test_real_resume_run_carries_the_identity_of_its_lease_and_turn() -> None:
+    agent_service, tool_config = await _run_real_resume_background(turn_id="turn-5")
+
+    tool_config.set_mcp_actor_execution_identity.assert_called_once_with(
+        MCPActorExecutionIdentity(
+            task_id=TASK_ID,
+            run_id="run-a",
+            turn_id="turn-5",
+            lease_attempt_id="attempt-a",
+        )
+    )
+    agent_service.resume_execution_by_id.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_real_resume_run_without_a_turn_never_runs_the_agent() -> None:
+    from contextlib import suppress
+
+    agent_service = MagicMock()
+    with suppress(Exception):
+        await _run_real_resume_background(turn_id=None, agent_service=agent_service)
+
+    assert agent_service.resume_execution_by_id.await_count == 0
+    agent_service.tool_config.set_mcp_actor_execution_identity.assert_not_called()

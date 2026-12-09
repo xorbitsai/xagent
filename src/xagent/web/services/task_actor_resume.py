@@ -12,6 +12,7 @@ if it names the same identity and does not widen stdio.
 
 from __future__ import annotations
 
+import inspect
 import threading
 from dataclasses import dataclass
 from typing import Callable
@@ -27,6 +28,14 @@ class ActorResumeRefused(Exception):
     """The host declines to authorize this resume (terminal, not retryable)."""
 
 
+class ActorResumeUnavailable(Exception):
+    """The host cannot answer right now (retryable, bounded by the defer budget).
+
+    Raise it for a transient fault such as a dependency that is still coming
+    up after recovery. Any other exception is a terminal rejection.
+    """
+
+
 @dataclass(frozen=True)
 class ActorResumeRequest:
     """What the host needs to recompute the policy for one resume."""
@@ -36,9 +45,10 @@ class ActorResumeRequest:
     run_id: str | None
     persisted_identity: str | None
     persisted_allow_builtin_stdio: bool
-    purpose: str = "resume"
 
 
+# The resolver is synchronous and is called on a worker thread, so it must be
+# thread-safe. ``async def`` resolvers are rejected at registration.
 ActorResumeResolver = Callable[[ActorResumeRequest], MCPActorAuthorizationPolicy | None]
 
 _lock = threading.Lock()
@@ -46,12 +56,18 @@ _resolver: ActorResumeResolver | None = None
 
 
 def register_actor_resume_resolver(resolver: ActorResumeResolver) -> None:
-    """Install the host resolver; a second registration is a wiring error."""
+    """Install the host resolver.
+
+    Registering the same callable again is a no-op so startup wiring can run
+    in every process role; a different callable is a wiring error.
+    """
 
     global _resolver
-    if not callable(resolver):
-        raise TypeError("actor resume resolver must be callable")
+    if inspect.iscoroutinefunction(resolver):
+        raise TypeError("actor resume resolver must be synchronous")
     with _lock:
+        if _resolver is resolver:
+            return
         if _resolver is not None:
             raise RuntimeError("An actor resume resolver is already registered")
         _resolver = resolver
@@ -73,7 +89,7 @@ def policy_within_persisted_authority(
     policy: object,
     *,
     persisted_identity: str | None,
-    persisted_allow_builtin_stdio: bool | None,
+    persisted_allow_builtin_stdio: bool,
 ) -> bool:
     """Whether a resolved policy may stand in for the persisted one.
 
@@ -84,6 +100,6 @@ def policy_within_persisted_authority(
         return False
     if not persisted_identity or policy.resource_owner_key != persisted_identity:
         return False
-    if policy.allow_builtin_stdio and persisted_allow_builtin_stdio is not True:
+    if policy.allow_builtin_stdio and not persisted_allow_builtin_stdio:
         return False
     return True

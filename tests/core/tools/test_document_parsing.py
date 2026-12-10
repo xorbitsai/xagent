@@ -593,7 +593,7 @@ def failing_run_parse(reason):
 
 
 class FakeRetryClock:
-    """The clock ``read_file`` reads while deciding whether to wait.
+    """The clock ``extract_document`` reads while deciding whether to wait.
 
     The wait is arithmetic on a budget, so a test owns both halves of it: a
     parse moves the clock forward by its own duration, and a sleep moves it by
@@ -1047,7 +1047,7 @@ class TestExtractDocumentWithoutLocalDeepdoc:
 
 
 class TestCapacityRetry:
-    """extract_document waits out exactly one capacity refusal.
+    """extract_document waits out at most one capacity refusal.
 
     A 429 that only says the service is out of slots is not a verdict on the
     document, so a reader with nothing to fall back on would lose a perfectly

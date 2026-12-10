@@ -26,11 +26,15 @@ Two facts shape this design:
 - Users run DeepDoc PDF parsing on their own GPU machine through Xinference.
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service, one upload of the whole document per
-  attempt. One more attempt exists in one place only: `extract_document` — the
-  entry point of `read_file` and of `extract_text_from_document` (in the SaaS
-  build, reading a file shared in Teams) — makes it, and only with the local
-  models off, when the service was just out of concurrency slots and the wait
-  budget allows (see [the local-models switch](#the-local-models-switch)).
+  attempt. Within one call, waiting out a busy service and trying again happens
+  in one place only: `extract_document` — the entry point of `read_file` and of
+  `extract_text_from_document` (in the SaaS build, reading a file shared in
+  Teams) — does it, and only with the local models off, when the service was
+  just out of concurrency slots, gave a usable `Retry-After`, and the wait
+  budget leaves enough for another attempt (see
+  [the local-models switch](#the-local-models-switch)). A background knowledge
+  base import may instead re-run the whole job later under its own retry
+  policy.
 - On remote failure, parsing automatically falls back to local inference, so an
   outage of the remote service costs a warning rather than the ingest. That is
   not a promise that the local pass succeeds: a file local parsing cannot read
@@ -62,10 +66,10 @@ Two facts shape this design:
 
 **Parsing a file.** `DeepDocParser` parses one file this way whoever asked for
 it. The entry is a parse request. The graph ends in two places: a `ParseResult`
-returned to the caller and a `DeepDocRemoteUnavailableError` raised to it. A
-local parser's own error is not drawn: it propagates to the caller as it is, so
-a PDF that defeats local parsing too ends outside this graph, as does a file
-the Office format check rejects before dispatch.
+returned to the caller and a `DeepDocRemoteUnavailableError` raised to it. How
+local parsing itself fails is not drawn, so a PDF that defeats local parsing
+too ends outside this graph, as does a file the Office format check rejects
+before dispatch.
 
 ```mermaid
 flowchart TD
@@ -76,7 +80,7 @@ flowchart TD
     C -- no --> N{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     N -- "true (default)" --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
     N -- "false" --> X[DeepDocRemoteUnavailableError<br/>raised to the caller]
-    C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
+    C -- yes --> R["POST /token when a username and password are set,<br/>then POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
     R --> S{"Request succeeded and its elements<br/>translated into a ParseResult?"}
     S -- yes --> O[ParseResult returned to the caller]
     S -- "no: the request failed (DeepDocRemoteError), or translating<br/>the 200's elements raised" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
@@ -107,8 +111,8 @@ flowchart TD
     B -- "a DeepDocRemoteUnavailableError<br/>in the cause chain" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
     B -- "any other exception" --> T[Raised to the caller<br/>the text layer is never read]
     M -- yes --> O[Recognition result returned<br/>complete]
-    M -- no --> Y["Answer from the PDF's own text layer<br/>REASON_NO_TEXT after a textless success,<br/>a refusal's own reason otherwise"]
-    Q -- "no: not a capacity refusal, or too little left" --> Y
+    M -- no --> Y["Answer from the PDF's own text layer<br/>REASON_NO_TEXT after a textless success,<br/>the failure's own reason otherwise"]
+    Q -- "no: not a capacity refusal, no usable Retry-After,<br/>or too little left" --> Y
     Q -- yes --> E[Wait Retry-After] --> Z{"30 s of the budget still left<br/>after the wake?"}
     Z -- no --> Y
     Z -- yes --> V["Second remote parse<br/>the same flow, the read and write<br/>timeout being what the wake left"]
@@ -117,7 +121,7 @@ flowchart TD
     V -- "any other exception" --> T
     Y --> D{Text layer readable?}
     D -- "yes: pages carry text" --> P[Return the text layer with a note<br/>complete = false]
-    D -- "no: cannot open, no pages, or no readable text" --> X[Read error raised<br/>with the reason]
+    D -- "no: reading it failed, no pages, or no readable text" --> X[Read error raised<br/>with the reason]
 ```
 
 What the caller does with those outcomes is its own business. Knowledge base
@@ -126,8 +130,9 @@ on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
 and a background import follows its own retry policy. `extract_document` uses
 the parser's result as it is while the local models are on: it joins the
 recognized text, each table's HTML and each figure's real caption into one
-string, and an empty join is an error rather than an empty document. The text
-layer in the second graph is the local-models-off path only.
+string, and an empty join is an error rather than an empty document, except
+that a `.docx` gets one more try through python-docx first. The text layer in
+the second graph is the local-models-off path only.
 
 ### 4.2 Sequence (remote success path)
 
@@ -191,7 +196,7 @@ runs:
 
 | Caller | With the switch off in that process |
 |---|---|
-| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer when the remote service is unavailable or not configured, after the wait budget below, which its remote parses share |
+| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer as soon as the remote service turns out unavailable or is not configured; its remote parses share the wait budget below |
 | the "create a knowledge base from a file" tool (`create_knowledge_base_from_file`), which ingests in a thread of the web process | the ingest fails with the reason: a busy service, a timeout or a document over the per-request page limit fails that file. A document the failing step had already registered stays in the collection as an empty document, and the tool says so |
 | the synchronous `POST /api/kb/ingest` fallback, used when no background worker is available | that upload is rolled back and the request returns an error carrying the reason |
 | `POST /api/kb/ingest-cloud` | that file's ingest is rolled back and its result is an error carrying the reason |

@@ -2467,8 +2467,8 @@ class TestPDFRejectionReasons:
 class TestCapacityRefusal:
     """A 429 saying "no free slot" is not a verdict on the document.
 
-    ``extract_document`` waits exactly one of these out; any other 429 keeps its
-    old meaning, so only the two capacity codes set the flag.
+    ``extract_document`` waits out at most one of these; any other 429 keeps
+    its old meaning, so only the two capacity codes set the flag.
     """
 
     @pytest.mark.parametrize(

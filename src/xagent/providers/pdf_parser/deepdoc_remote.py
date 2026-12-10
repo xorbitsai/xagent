@@ -245,8 +245,8 @@ INVALID_OCR_DOCUMENT_REASONS = {
 }
 
 # A 429 carrying one of these codes means the service has no concurrency slot
-# left, which is nothing about the document and nothing about a quota: its
-# ``Retry-After`` is when a slot is expected to free up.
+# left, which says nothing about the document and nothing about a quota: its
+# ``Retry-After`` is the gateway's suggested wait before trying again.
 AT_CAPACITY_CODES = frozenset({"model_at_capacity", "organization_at_capacity"})
 
 # How much of the gateway's error message reaches the log line and the
@@ -284,8 +284,9 @@ class DeepDocRemoteError(Exception):
 
     ``at_capacity`` says the service refused the request for want of a
     concurrency slot (HTTP 429 with ``error.code`` ``model_at_capacity`` or
-    ``organization_at_capacity``). Nothing is wrong with the document, and the
-    ``Retry-After`` that came with it is when a slot is expected to free up.
+    ``organization_at_capacity``). The refusal says nothing about the document,
+    and the ``Retry-After`` that came with it is the gateway's suggested wait
+    before trying again.
     """
 
     def __init__(
@@ -320,9 +321,9 @@ class DeepDocRemoteUnavailableError(Exception):
     fail the document outright can tell a busy service from a rejected one.
     ``at_capacity`` is that error's flag for a refusal that only means the
     service was out of concurrency slots (HTTP 429 with ``error.code``
-    ``model_at_capacity`` or ``organization_at_capacity``): nothing is wrong
-    with the document, and the ``Retry-After`` that came with it is when a slot
-    is expected to free up.
+    ``model_at_capacity`` or ``organization_at_capacity``): the refusal says
+    nothing about the document, and the ``Retry-After`` that came with it is
+    the gateway's suggested wait before trying again.
     """
 
     def __init__(

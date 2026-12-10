@@ -527,6 +527,41 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       }
     }
 
+    // A refusal for connector A naming the given agents, ids from 31 upward.
+    function refusalNaming(...agents: string[]) {
+      return {
+        detail: {
+          ...refusalForA.detail,
+          references: agents.map((name, index) => ({
+            id: 31 + index,
+            name,
+            status: "published",
+            visibility: "team",
+            origin: null,
+          })),
+        },
+      }
+    }
+
+    // Holds every unshare POST open. answer(n, refusal) answers the n-th POST
+    // (counting from 0) with that refusal, in whatever order the test picks.
+    function holdEachUnshare() {
+      const answers: Array<(response: Response) => void> = []
+      apiRequestMock.mockImplementation((url: string) =>
+        url.endsWith("/unshare")
+          ? new Promise<Response>((resolve) => {
+              answers.push(resolve)
+            })
+          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+      )
+      return async (index: number, refusal: object) => {
+        await act(async () => {
+          answers[index](new Response(JSON.stringify(refusal), { status: 409 }))
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+      }
+    }
+
     function show(target: AppIntegration | null, open = target !== null) {
       return (
         <OfficialMcpSettingsDialog
@@ -602,6 +637,68 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       expect(screen.queryByRole("dialog")).toBeNull()
       expect(screen.queryByRole("alertdialog")).toBeNull()
       expect(screen.queryByText("Agent of A")).toBeNull()
+    })
+
+    it("keeps the newer list when A was closed and reopened and the older answer comes last", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+
+      await answer(1, refusalNaming("Agent X"))
+      expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      await answer(0, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+      // Not even for one render: the older list never replaced the newer one.
+      expect(referenceListRenders.length).toBeGreaterThan(0)
+      expect(
+        referenceListRenders.every(
+          (render) => render.resourceName === "ConnA" && render.agents.join() === "Agent X",
+        ),
+      ).toBe(true)
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("keeps the newer list when one dialog sent two requests and the older answer comes last", async () => {
+      const answer = holdEachUnshare()
+      render(show(connectorA))
+      await clickUnshare()
+      await clickUnshare()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+
+      await answer(1, refusalNaming("Agent X"))
+      expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      await answer(0, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+      expect(referenceListRenders.length).toBeGreaterThan(0)
+      expect(
+        referenceListRenders.every(
+          (render) => render.resourceName === "ConnA" && render.agents.join() === "Agent X",
+        ),
+      ).toBe(true)
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("drops it when A was closed and reopened before the only answer", async () => {
+      const answerA = holdUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await answerA()
+
+      expect(screen.getByRole("heading", { name: "ConnA" })).toBeInTheDocument()
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      expect(referenceListRenders).toEqual([])
+      expect(toast.error).not.toHaveBeenCalled()
     })
 
     it.each([

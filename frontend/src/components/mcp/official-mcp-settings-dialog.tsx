@@ -68,9 +68,8 @@ export function OfficialMcpSettingsDialog({
   const { t } = useI18n()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
   // Set when unshare is refused because team agents still use the connector,
-  // together with the connector the request was sent for: the list is titled
-  // from that entry, and it is kept only while this dialog stays open on that
-  // connector.
+  // together with the connector the request was sent for, whose name titles
+  // the list. Which refusals are accepted is decided in handleToggleShare.
   const [referenceRefusal, setReferenceRefusal] = useState<{
     conflict: TeamReferenceConflict
     app: AppIntegration
@@ -79,10 +78,17 @@ export function OfficialMcpSettingsDialog({
   // that started them: the OAuth popup poll and the unshare response below.
   const liveRef = useRef({ open, appId: app?.id, serverId: app?.server_id })
   liveRef.current = { open, appId: app?.id, serverId: app?.server_id }
+  // Numbers the unshare requests. Each unshare request takes the next number,
+  // and so does closing this dialog or moving it to another connector, so only
+  // the latest unshare request sent since the dialog last opened on its
+  // connector still holds the current number.
+  const shareRequestRef = useRef(0)
 
-  // Closing this dialog or moving it to another connector drops a reference
-  // list that is still showing, so it never reappears for a later connector.
+  // Closing this dialog or moving it to another connector supersedes every
+  // unshare request still in flight and drops a reference list that is still
+  // showing, so neither reappears for a later opening.
   useEffect(() => {
+    shareRequestRef.current += 1
     setReferenceRefusal(null)
   }, [open, app?.id, app?.server_id])
 
@@ -182,10 +188,16 @@ export function OfficialMcpSettingsDialog({
   // agents that still use the connector opens the reference list; a backend
   // that predates the list answers 403 with the legacy reference string; any
   // other 403 is a permission refusal, such as a role that changed after the
-  // page loaded. The reference list is dropped when this dialog was closed or
-  // moved to another connector while the request was in flight.
+  // page loaded. A reference list is accepted only from the latest unshare
+  // request: its number must still be current, so no later unshare request was
+  // sent and the dialog was not closed or moved to another connector meanwhile.
+  // The open/connector check covers a response that arrives after the render
+  // that closes or moves the dialog but before the effect above takes a new
+  // number.
+  // The toasts below depend on neither check.
   const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
     if (!Number.isInteger(appToShare.server_id)) return
+    const request = share ? null : ++shareRequestRef.current
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
     const action = share ? "share" : "unshare"
     try {
@@ -202,6 +214,7 @@ export function OfficialMcpSettingsDialog({
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
           if (
+            request === shareRequestRef.current &&
             liveRef.current.open &&
             liveRef.current.appId === appToShare.id &&
             liveRef.current.serverId === appToShare.server_id

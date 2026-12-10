@@ -164,6 +164,9 @@ def test_patch_visibility_matrix(caplog, role, owner, team_id, stored, sent, sta
     versions = _version_count(agent_id)
     operations = _operations(agent_id)
 
+    # caplog keeps every record of the test, so the update logged by the setup
+    # is cleared before the request under test.
+    caplog.clear()
     with patch(CACHE_CLEAR) as cleared, caplog.at_level(logging.INFO):
         resp = _patch(holder, agent_id, {"visibility": sent})
 
@@ -225,6 +228,7 @@ def test_unchanged_visibility_is_not_written(
     versions = _version_count(agent_id)
     operations = _operations(agent_id)
 
+    caplog.clear()
     with patch(CACHE_CLEAR) as cleared, caplog.at_level(logging.INFO):
         resp = _patch(holder, agent_id, {"visibility": sent})
 
@@ -248,6 +252,7 @@ def test_forbidden_visibility_change_writes_nothing_else(caplog):
     versions = _version_count(agent_id)
     operations = _operations(agent_id)
 
+    caplog.clear()
     with patch(CACHE_CLEAR) as cleared, caplog.at_level(logging.INFO):
         resp = _patch(
             holder,
@@ -274,6 +279,7 @@ def test_personal_visibility_refusal_writes_nothing_else(caplog):
     versions = _version_count(agent_id)
     operations = _operations(agent_id)
 
+    caplog.clear()
     with patch(CACHE_CLEAR) as cleared, caplog.at_level(logging.INFO):
         resp = _patch(holder, agent_id, {"visibility": "admins", "name": "renamed"})
 

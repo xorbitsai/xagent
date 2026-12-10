@@ -63,6 +63,7 @@ _FACTORY_MODEL_VALUE_FIELDS = (
     "music_model",
 )
 _FACTORY_MODEL_MAPPING_FIELDS = (
+    "vision_models",
     "image_models",
     "video_models",
     "asr_models",
@@ -1452,6 +1453,7 @@ async def test_handoff_retains_loaded_model_values_without_database_fallback():
         "load_video",
         "load_audio",
         "vision_model",
+        "vision_models",
         "image_models",
         "image_generate_model",
         "image_edit_model",
@@ -1468,6 +1470,7 @@ async def test_handoff_retains_loaded_model_values_without_database_fallback():
     }
     mapping_proxy_type = type(MappingProxyType({}))
     for name in (
+        "vision_models",
         "image_models",
         "video_models",
         "asr_models",
@@ -2242,6 +2245,7 @@ async def test_factory_prepare_snapshots_selected_sync_factory_inputs(
 
     model_values = {
         "get_default_vision_model": object(),
+        "get_vision_models": {"vision": object()},
         "get_image_models": {"image": object()},
         "get_default_image_generate_model": object(),
         "get_default_image_edit_model": object(),
@@ -2306,6 +2310,7 @@ async def test_factory_prepare_snapshots_selected_sync_factory_inputs(
     )
     assert cfg.get_music_model() is model_values["get_default_music_model"]
     mapping_getters = (
+        (cfg.get_vision_models, "get_vision_models"),
         (cfg.get_image_models, "get_image_models"),
         (cfg.get_video_models, "get_video_models"),
         (cfg.get_asr_models, "get_asr_models"),
@@ -2981,6 +2986,7 @@ async def test_default_model_prefetch_returns_every_pool_checkout(
     event.listen(engine, "checkin", record_checkin)  # codespell:ignore checkin
 
     collection_getters = (
+        "get_vision_models",
         "get_image_models",
         "get_video_models",
         "get_asr_models",
@@ -3826,3 +3832,208 @@ def test_a_default_inside_the_allow_list_is_kept_without_loading_a_mapping(
 
     assert cfg.get_video_model() is default
     assert loads == []
+
+
+def test_vision_catalog_and_default_use_task_model_constraints():
+    from dataclasses import replace
+
+    snapshot, _ = _factory_model_snapshot("vision-policy")
+    available = _MediaModel("permitted", ("vision",))
+    blocked = _MediaModel("blocked-default", ("vision",))
+    unlisted = _MediaModel("unlisted", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        excluded_model_ids=frozenset({blocked.model_id}),
+        allowed_model_ids=frozenset({available.model_id, blocked.model_id}),
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=blocked,
+        vision_models={
+            model.model_id: model for model in (blocked, available, unlisted)
+        },
+    )
+    assert cfg.get_vision_model() is None
+    assert cfg.get_vision_models() == {available.model_id: available}
+
+    cfg.handoff_factory_runtime()
+    assert cfg.get_vision_model() is None
+    assert cfg.get_vision_models() == {available.model_id: available}
+
+
+def test_non_vision_explicit_model_exposes_selectable_catalog():
+    """A non-vision model supplied by task resolution (general fallback)
+    must not suppress the selectable vision catalog.
+
+    Regression for PR #4061 review feedback: when ``resolve_llms_from_names``
+    falls back to the general model ``G`` for the vision slot, the catalog
+    should still be populated so callers can pick a vision-capable model.
+    """
+    from dataclasses import replace
+
+    snapshot, _ = _factory_model_snapshot("non-vision-fallback")
+    general_fallback = _MediaModel("general-g", ("chat",))  # no vision ability
+    vision_capable = _MediaModel("vision-ok", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        excluded_model_ids=frozenset(),
+        allowed_model_ids=frozenset(
+            {general_fallback.model_id, vision_capable.model_id}
+        ),
+        vision_model=general_fallback,
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=general_fallback,
+        vision_models={vision_capable.model_id: vision_capable},
+    )
+    # Non-vision explicit model is NOT authoritative: catalog stays open.
+    # get_vision_model() still returns the explicit model (by design);
+    # VisionTool.__init__ handles the non-vision case by not creating a core.
+    assert cfg.get_vision_model() is general_fallback
+    assert cfg.get_vision_models() == {vision_capable.model_id: vision_capable}
+
+    # After handoff, same behaviour should hold
+    cfg.handoff_factory_runtime()
+    assert cfg.get_vision_model() is general_fallback
+    assert cfg.get_vision_models() == {vision_capable.model_id: vision_capable}
+
+
+def test_unavailable_vision_model_suppresses_selectable_catalog():
+    """``UnavailableVisionModel`` is a deliberate stand-in: it must suppress
+    the catalog (return empty) because the owner explicitly opted out.
+    """
+    from dataclasses import replace
+
+    from xagent.core.model.chat.basic.call_boundary import UnavailableVisionModel
+
+    snapshot, _ = _factory_model_snapshot("unavailable")
+    sentinel = UnavailableVisionModel()
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        vision_model=sentinel,
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=sentinel,
+        vision_models={},
+    )
+    # UnavailableVisionModel IS authoritative: catalog suppressed
+    assert cfg.get_vision_model() is sentinel
+    assert cfg.get_vision_models() == {}
+
+    cfg.handoff_factory_runtime()
+    assert cfg.get_vision_model() is sentinel
+    assert cfg.get_vision_models() == {}
+
+
+def test_vision_capable_explicit_model_suppresses_catalog():
+    """A genuine vision-capable model explicitly selected is authoritative
+    and suppresses the selectable catalog.
+    """
+    from dataclasses import replace
+
+    snapshot, _ = _factory_model_snapshot("vision-authoritative")
+    vision_model = _MediaModel("explicit-vision", ("vision",))
+    other = _MediaModel("other-vision", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        vision_model=vision_model,
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=vision_model,
+        vision_models={other.model_id: other},
+    )
+    assert cfg.get_vision_model() is vision_model
+    assert cfg.get_vision_models() == {}
+
+
+def test_none_explicit_vision_model_exposes_catalog():
+    """``None`` explicit vision model (no fallback supplied) exposes catalog."""
+    from dataclasses import replace
+
+    snapshot, _ = _factory_model_snapshot("none-vision")
+    available = _MediaModel("available-vision", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        excluded_model_ids=frozenset(),
+        allowed_model_ids=frozenset({available.model_id}),
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=None,
+        vision_models={available.model_id: available},
+    )
+    assert cfg.get_vision_model() is None
+    assert cfg.get_vision_models() == {available.model_id: available}
+
+
+def test_auto_router_explicit_vision_model_suppresses_catalog():
+    """An Auto router never advertises ``vision`` but reads images through its
+    candidates.  Explicitly selected, it is a genuine vision model and keeps
+    the catalog suppressed, mirroring ``VisionCore``.
+    """
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    snapshot, _ = _factory_model_snapshot("auto-router")
+    router = SimpleNamespace(
+        model_id="auto",
+        has_ability=lambda ability: False,
+        accepts_image_input=True,
+    )
+    other = _MediaModel("other-vision", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        vision_model=router,
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=router,
+        vision_models={other.model_id: other},
+    )
+    assert cfg.get_vision_model() is router
+    assert cfg.get_vision_models() == {}
+
+
+def test_auto_router_without_image_candidates_exposes_catalog():
+    """An Auto whose candidates are all text-only cannot read images; as the
+    task-resolution fallback it must leave the catalog open."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    snapshot, _ = _factory_model_snapshot("auto-router-text-only")
+    router = SimpleNamespace(
+        model_id="auto",
+        has_ability=lambda ability: False,
+        accepts_image_input=False,
+    )
+    vision_capable = _MediaModel("vision-ok", ("vision",))
+    cfg = WebToolConfig(
+        db=object(),
+        request=None,
+        user_id=1,
+        excluded_model_ids=frozenset(),
+        allowed_model_ids=frozenset({vision_capable.model_id}),
+        vision_model=router,
+    )
+    cfg._factory_runtime_snapshot = replace(
+        snapshot,
+        vision_model=router,
+        vision_models={vision_capable.model_id: vision_capable},
+    )
+    assert cfg.get_vision_model() is router
+    assert cfg.get_vision_models() == {vision_capable.model_id: vision_capable}

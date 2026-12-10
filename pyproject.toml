@@ -54,7 +54,7 @@ dependencies = [
   "azure-cosmos >= 4.17.1, < 5",  # Azure Cosmos DB built-in MCP connector (cosmos.py); uses the SDK's transport, retry and paging kwargs
   "celery[redis]>=5.4.0,<6.0.0",
   "redis>=5.0.0",
-  "pillow >= 12.3.0",
+  "pillow >= 13.0.0",
   "defusedxml>=0.7.1",
   "python-docx>=1.1.0",  # Built-in Word MCP connector runtime
   "pypinyin>=0.53.0",
@@ -143,7 +143,7 @@ document-processing = [
 ]
 
 # AI-related document processing
-ai-document = ["docling>=2.140.0"]
+ai-document = ["docling>=2.143.1"]
 
 # PostgreSQL driver (uses psycopg2-binary for convenience)
 # Note: For production, consider installing psycopg2 from source instead
@@ -179,7 +179,7 @@ all = [
   "openpyxl>=3.1.0",
   "python-pptx>=0.6.0",
   "pypdf2>=3.0.1",
-  "docling>=2.140.0",
+  "docling>=2.143.1",
   "psycopg2-binary>=2.9.0",
   "psycopg[binary]>=3.2.0",
   "greenlet>=3.0",
@@ -219,7 +219,7 @@ backend-image = [
   "openpyxl>=3.1.0",
   "python-pptx>=0.6.0",
   "pypdf2>=3.0.1",
-  "docling>=2.140.0",
+  "docling>=2.143.1",
   "psycopg2-binary>=2.9.0",
   "psycopg[binary]>=3.2.0",
   "playwright>=1.40.0",

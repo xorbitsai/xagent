@@ -263,11 +263,17 @@ class MigrationLoader:
         write is delegated to Skill Hub's ``_write_personal_skill`` so
         migration inherits its name validation, path-traversal checks and
         total-size budget, and records version 1 of the skill (kind
-        ``import``). Returns the stored name, or ``None`` when a conflict
-        caused a skip.
+        ``import``). Overwriting locks the existing skill, deletes it and its
+        history and records a ``skill_delete`` operation, all in one
+        transaction; a skill deleted after it was found is no conflict and
+        gets no ``skill_delete``. Returns the stored name, or ``None`` when a
+        conflict caused a skip.
         """
         from ..web.api.skill_hub import _write_personal_skill
+        from ..web.services.config_operations import record_skill_operation
+        from ..web.services.skill_versions import _lock_skill
 
+        actor = ConfigActor.user(self.user_id, entry_point="import")
         existing = (
             self.db.query(UserSkill)
             .filter(UserSkill.user_id == self.user_id, UserSkill.name == target_name)
@@ -277,8 +283,30 @@ class MigrationLoader:
             if self.skill_conflict == "skip":
                 return None
             if self.skill_conflict == "overwrite":
-                self.db.delete(existing)
-                self.db.flush()
+                # Lock and read the skill again. One deleted since it was read
+                # (or whose id another skill has taken since) is no conflict:
+                # the imported skill is written as a new one and no deletion
+                # is recorded.
+                if _lock_skill(self.db, int(existing.id), for_delete=True) == (
+                    self.user_id,
+                    target_name,
+                ):
+                    # The delete takes the skill's versions with it; the new
+                    # skill starts again at version 1.
+                    record_skill_operation(
+                        self.db,
+                        action="skill_delete",
+                        actor=actor,
+                        skill_id=int(existing.id),
+                        target_name=str(existing.name),
+                        owner_user_id=int(existing.user_id),
+                    )
+                    self.db.delete(existing)
+                    self.db.flush()
+                else:
+                    # Drop the stale object: on SQLite the new skill may get
+                    # its id.
+                    self.db.expunge(existing)
             elif self.skill_conflict == "rename":
                 target_name = self._unique_skill_name(target_name)
 
@@ -289,7 +317,7 @@ class MigrationLoader:
             files=files,
             origin="imported",
             clawhub_slug=slug[:128] if slug else None,
-            actor=ConfigActor.user(self.user_id, entry_point="import"),
+            actor=actor,
             version_kind="import",
         )
         return target_name

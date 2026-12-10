@@ -6,7 +6,10 @@ from sqlalchemy import Table
 
 
 def personal_skill_tables() -> list[Table]:
-    """Users, personal skills and their files, and the skills' version history."""
+    """Users, personal skills and their files, the skills' version history,
+    and the operation log (with ``agents``, which it references)."""
+    from xagent.web.models.agent import Agent
+    from xagent.web.models.config_operation import ConfigOperation
     from xagent.web.models.skill import UserSkill, UserSkillFile
     from xagent.web.models.skill_version import (
         SkillBlob,
@@ -22,4 +25,6 @@ def personal_skill_tables() -> list[Table]:
         SkillBlob.__table__,
         SkillVersion.__table__,
         SkillVersionFile.__table__,
+        Agent.__table__,
+        ConfigOperation.__table__,
     ]

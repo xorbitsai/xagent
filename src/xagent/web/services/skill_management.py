@@ -243,6 +243,11 @@ class SkillManagementRuntime:
 
     async def delete_skill(self, *, user_id: int, key_prefix: str, name: str) -> None:
         def operation(db: Any, user: User) -> None:
-            skill_hub._delete_personal_skill(db=db, user=user, name=name)
+            skill_hub._delete_personal_skill(
+                db=db,
+                user=user,
+                name=name,
+                actor=ConfigActor.api_key(user_id, key_prefix),
+            )
 
         await self._write("delete", user_id, key_prefix, name, operation)

@@ -47,13 +47,19 @@ _VERSION_FILES = SkillVersionFile.__table__
 _BLOB_COLUMNS = ["skill_id", "sha256", "size_bytes", "content"]
 
 
-def _lock_skill(db: Session, skill_id: int) -> tuple[int, str] | None:
+def _lock_skill(
+    db: Session, skill_id: int, *, for_delete: bool = False
+) -> tuple[int, str] | None:
     """Lock the skill row; its owner and name, or ``None`` if not found.
 
     SQLite ignores ``FOR UPDATE``; a no-op write takes its database write lock
     instead (raw SQL, so ``updated_at``'s ``onupdate`` does not fire).
     PostgreSQL takes ``FOR NO KEY UPDATE``, which serializes writers of the
-    row without blocking the inserts below that reference it.
+    row without blocking the inserts below that reference it. ``for_delete``
+    takes plain ``FOR UPDATE`` instead, the lock the ``DELETE`` takes anyway,
+    so rows that would reference the skill are not inserted until the
+    deletion ends. The lock is held until the session's transaction ends,
+    also when ``None`` is returned.
     """
     query = select(_SKILLS.c.user_id, _SKILLS.c.name).where(_SKILLS.c.id == skill_id)
     if db.get_bind().dialect.name == "sqlite":
@@ -62,7 +68,7 @@ def _lock_skill(db: Session, skill_id: int) -> tuple[int, str] | None:
             {"skill_id": skill_id},
         )
     else:
-        query = query.with_for_update(key_share=True)
+        query = query.with_for_update(key_share=not for_delete)
     row = db.execute(query).first()
     return None if row is None else (int(row.user_id), str(row.name))
 

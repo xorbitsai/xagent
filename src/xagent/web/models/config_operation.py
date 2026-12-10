@@ -4,11 +4,14 @@ A content change to an agent is answered by its ``agent_versions`` row: who
 made it, when, and which version it produced. This table records the rest:
 that the change was a save or a system rewrite, renames, logo and visibility
 changes, moves between personal and team ownership, enabling, disabling and
-deleting. Each row is written in the transaction of the action it records,
-by ``xagent.web.services.config_operations.record_agent_operation``.
+deleting; for a skill, its deletion. Each row is written in the transaction
+of the action it records, by
+``xagent.web.services.config_operations.record_agent_operation`` or
+``record_skill_operation``.
 
 Rows keep their target's name, owner and team as they were when the action
-happened, and outlive the agent: deleting it sets ``agent_id`` to NULL.
+happened, and outlive the target: deleting an agent sets ``agent_id`` to
+NULL, and ``skill_id`` has no foreign key.
 ``changed_fields`` holds field names only, never values.
 """
 

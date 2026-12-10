@@ -928,13 +928,25 @@ def _update_personal_skill_md(
     db.commit()
 
 
-def _delete_personal_skill(*, db: Any, user: User, name: str) -> None:
+def _delete_personal_skill(
+    *, db: Any, user: User, name: str, actor: ConfigActor | None = None
+) -> None:
     """Delete one personal skill the caller owns, addressed by name.
 
-    The row is locked first, so on PostgreSQL the second of two concurrent
-    deletes gets a 404. SQLite takes no row locks.
+    The row is locked and read again before anything is written: on PostgreSQL
+    the lookup itself locks it, on SQLite ``_lock_skill`` takes the database
+    write lock. So the second of two concurrent deletes gets a 404 and writes
+    no operation row. The lock is held until the commit, or, after a 404, until
+    the caller's Session ends.
+
+    A ``skill_delete`` operation attributed to ``actor`` (``unspecified``
+    when not given) is written in the same transaction; when it cannot be
+    written, nothing is deleted. The skill's versions are deleted by the
+    database with the row.
     """
     from xagent.web.models.skill import UserSkill
+    from xagent.web.services.config_operations import record_skill_operation
+    from xagent.web.services.skill_versions import _lock_skill
 
     skill = (
         db.query(UserSkill)
@@ -944,6 +956,19 @@ def _delete_personal_skill(*, db: Any, user: User, name: str) -> None:
     )
     if skill is None:
         raise HTTPException(status_code=404, detail="Personal skill not found")
+    skill_id = int(skill.id)
+    # SQLite takes its lock only here. A skill deleted since it was read, or
+    # whose id another skill has taken since, is not the one asked for.
+    if _lock_skill(db, skill_id, for_delete=True) != (int(user.id), name):
+        raise HTTPException(status_code=404, detail="Personal skill not found")
+    record_skill_operation(
+        db,
+        action="skill_delete",
+        actor=_actor_or_unspecified(actor),
+        skill_id=skill_id,
+        target_name=str(skill.name),
+        owner_user_id=int(skill.user_id),
+    )
     db.delete(skill)
     db.commit()
 
@@ -1351,10 +1376,14 @@ async def delete_installed(
             ),
         )
 
-    def delete(worker_db: Any, user: User) -> None:
-        _delete_personal_skill(db=worker_db, user=user, name=name)
+    user_id = int(_user.id)
 
-    await _run_personal_write(db, int(_user.id), delete)
+    def delete(worker_db: Any, user: User) -> None:
+        _delete_personal_skill(
+            db=worker_db, user=user, name=name, actor=_web_actor(user_id)
+        )
+
+    await _run_personal_write(db, user_id, delete)
     logger.info("Skill Hub: deleted user skill %r", name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

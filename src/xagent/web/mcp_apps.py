@@ -668,6 +668,7 @@ _CANONICAL_EMPTY_SERVER_FIELDS = (
     "runtime_bindings",
     "signed_uploads",
     "allowed_tools",
+    "pending_connect_until",
     "docker_url",
     "docker_image",
     "docker_environment",

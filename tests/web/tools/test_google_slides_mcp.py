@@ -1575,6 +1575,68 @@ def test_get_presentation_returns_slide_summaries(monkeypatch):
     assert result["slides"][0]["text"] == ["Hello"]
 
 
+def _notes_page(notes_id, elements):
+    return {
+        "notesPage": {
+            "notesProperties": {"speakerNotesObjectId": notes_id},
+            "pageElements": elements,
+        }
+    }
+
+
+def _text_shape(object_id, text):
+    return {
+        "objectId": object_id,
+        "shape": {"text": {"textElements": [{"textRun": {"content": text}}]}},
+    }
+
+
+def test_get_presentation_returns_speaker_notes_per_slide(monkeypatch):
+    presentations = Mock()
+    presentations.get.return_value.execute.return_value = {
+        "presentationId": "pres1",
+        "title": "My Deck",
+        "slides": [
+            {
+                "objectId": "slide1",
+                "pageElements": [_text_shape("shape1", "Hello")],
+                "slideProperties": _notes_page(
+                    "notes1",
+                    [
+                        # The slide thumbnail and other shapes on the notes
+                        # page are not the notes.
+                        _text_shape("thumb1", "Hello"),
+                        _text_shape("notes1", "Mention Q3 numbers\n"),
+                    ],
+                ),
+            },
+            {
+                "objectId": "slide2",
+                "pageElements": [_text_shape("shape2", "Bye")],
+                "slideProperties": _notes_page("notes2", [_text_shape("notes2", "\n")]),
+            },
+            {
+                "objectId": "slide3",
+                "pageElements": [],
+                # Google may leave out the notes shape: no speaker notes.
+                "slideProperties": _notes_page("notes3", []),
+            },
+            {"objectId": "slide4", "pageElements": []},
+        ],
+    }
+    _mock_slides_service(monkeypatch, presentations)
+
+    result = json.loads(google_slides.google_slides_get_presentation("pres1"))
+
+    assert [slide["speaker_notes"] for slide in result["slides"]] == [
+        "Mention Q3 numbers",
+        "",
+        "",
+        "",
+    ]
+    assert result["slides"][0]["text"] == ["Hello"]
+
+
 def test_get_presentation_resolves_full_presentation_url(monkeypatch):
     presentations = Mock()
     presentations.get.return_value.execute.return_value = {

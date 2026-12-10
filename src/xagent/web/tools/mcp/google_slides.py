@@ -570,6 +570,23 @@ def _contains_text_tokens(expected: str, actual: str) -> bool:
     return not (expected_tokens - _text_tokens(actual))
 
 
+def _speaker_notes(slide: dict[str, Any]) -> str:
+    """Return the text of a slide's speaker notes, or "" when it has none.
+
+    The notes are in the shape on the slide's notes page whose id is
+    ``notesProperties.speakerNotesObjectId``. Google notes that this shape
+    may not exist, which means the slide has no speaker notes.
+    """
+    notes_page = (slide.get("slideProperties") or {}).get("notesPage") or {}
+    notes_id = (notes_page.get("notesProperties") or {}).get("speakerNotesObjectId")
+    if not notes_id:
+        return ""
+    for element in notes_page.get("pageElements", []):
+        if element.get("objectId") == notes_id:
+            return _element_text(element).strip()
+    return ""
+
+
 def _slide_summary(slide: dict[str, Any], index: int) -> dict[str, Any]:
     texts = [
         text
@@ -580,6 +597,7 @@ def _slide_summary(slide: dict[str, Any], index: int) -> dict[str, Any]:
         "slide_number": index + 1,
         "object_id": slide.get("objectId"),
         "text": texts,
+        "speaker_notes": _speaker_notes(slide),
     }
 
 
@@ -671,7 +689,8 @@ def _slide_is_titled_default(slide: dict[str, Any], deck_title: object) -> bool:
 def google_slides_get_presentation(presentation_id: str) -> str:
     """
     Read a Google Slides presentation by id or full URL.
-    Returns the title and the text content of each slide.
+    Returns the title and, for each slide, its text content and its speaker
+    notes (speaker_notes, "" when the slide has none).
 
     Presentations are opened only by link or id; this connector cannot
     search for or list presentations by name. When the user names a presentation

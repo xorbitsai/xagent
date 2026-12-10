@@ -27,6 +27,7 @@ import {
   getKnowledgeBaseErrorToastContent,
   KnowledgeBaseIngestionResultLike,
   normalizeKnowledgeBaseIngestionResult,
+  readKnowledgeBaseErrorCode,
 } from "@/lib/kb-ingest-feedback"
 import { useI18n } from "@/contexts/i18n-context"
 import type { TranslationKey } from "@/i18n/translations"
@@ -544,6 +545,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
     setIsUploading(true)
     // Classify on the status code, not on the backend's English wording.
     let failedStatus: number | undefined
+    let failedCode: string | undefined
     setUploadProgress(0)
     setUploadProgressDetail(null)
     setIngestionResults([])
@@ -589,6 +591,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
 
         if (!response.ok) {
           failedStatus = response.status
+          failedCode = readKnowledgeBaseErrorCode(parsed.data)
           const errorData = isJsonRecord(parsed.data) ? parsed.data : {}
           if (errorData.status === 'error') {
             setIngestionResults(prev => [
@@ -676,9 +679,9 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
       const toastContent = getKnowledgeBaseErrorToastContent(
         rawMessage,
         getKnowledgeBaseToastCopy(t, t("kb.errors.uploadFailed")),
-        // Creating a knowledge base: the ingest endpoints answer 409 only when the
-        // chosen name is already taken.
-        { status: failureStatus(err, failedStatus), adviseRename: true }
+        // Creating a knowledge base: a 409 without a reason code means the chosen
+        // name is taken; one with a code has another cause and shows its message.
+        { status: failureStatus(err, failedStatus), adviseRename: true, reasonCode: failedCode }
       )
       toast.error(toastContent.title, {
         description: toastContent.description,
@@ -710,6 +713,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
 
     setIsWebIngesting(true)
     let failedStatus: number | undefined
+    let failedCode: string | undefined
     setWebIngestionProgress(0)
     setWebIngestionResult(null)
     setUploadProgressDetail(null)
@@ -767,6 +771,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
 
       if (!response.ok) {
         failedStatus = response.status
+        failedCode = readKnowledgeBaseErrorCode(parsed.data)
         const errorData = isJsonRecord(parsed.data) ? parsed.data : {}
         if (errorData.status === 'error') {
           setWebIngestionResult(errorData as unknown as WebIngestionResult)
@@ -826,7 +831,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
       const toastContent = getKnowledgeBaseErrorToastContent(
         rawMessage,
         getKnowledgeBaseToastCopy(t, t("kb.errors.webIngestFailed")),
-        { status: failureStatus(err, failedStatus), adviseRename: true }
+        { status: failureStatus(err, failedStatus), adviseRename: true, reasonCode: failedCode }
       )
       toast.error(toastContent.title, {
         description: toastContent.description,
@@ -846,6 +851,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
 
     setIsCloudConnecting(true)
     let failedStatus: number | undefined
+    let failedCode: string | undefined
     setIngestionResults([])
     setUploadProgressDetail(null)
 
@@ -908,6 +914,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
 
       if (!response.ok) {
         failedStatus = response.status
+        failedCode = readKnowledgeBaseErrorCode(parsed.data)
         const errorMessage = getUploadErrorMessage(response, parsed, {
           generic: t("kb.errors.cloudIngestFailed") || "Cloud ingest failed",
           ...UPLOAD_ERROR_MESSAGES,
@@ -962,7 +969,7 @@ export function KnowledgeBaseCreationDialog({ open, onOpenChange, onSuccess }: K
           t,
           t("kb.errors.cloudIngestFailed")
         ),
-        { status: failureStatus(error, failedStatus), adviseRename: true }
+        { status: failureStatus(error, failedStatus), adviseRename: true, reasonCode: failedCode }
       )
       toast.error(toastContent.title, {
         description: toastContent.description,

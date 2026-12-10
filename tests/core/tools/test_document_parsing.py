@@ -1047,7 +1047,7 @@ class TestExtractDocumentWithoutLocalDeepdoc:
 
 
 class TestCapacityRetry:
-    """read_file waits out exactly one capacity refusal.
+    """extract_document waits out exactly one capacity refusal.
 
     A 429 that only says the service is out of slots is not a verdict on the
     document, so a reader with nothing to fall back on would lose a perfectly
@@ -1104,6 +1104,56 @@ class TestCapacityRetry:
         assert len(recognition.calls) == 2
         assert clock.sleeps == [15.0]
         assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{REASON_BUSY}).")
+
+    def test_the_retry_reports_its_own_refusal_not_the_capacity_one(
+        self, monkeypatch, pdf, clock
+    ):
+        """One wait, two requests, and the note names what the retry was refused for.
+
+        Both refusals in the case above are about capacity, so a note written
+        from the first one would read the same. Here the retry is refused for a
+        reason about the document itself, and that is the one the note carries:
+        the retry is a fresh answer from the service, not a repeat of the first.
+        """
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        requests = []
+        responses = [
+            (
+                429,
+                {"error": {"message": "busy", "code": "model_at_capacity"}},
+                {"Retry-After": "15"},
+            ),
+            (
+                400,
+                {
+                    "error": {
+                        "message": "The uploaded PDF requires a password.",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "invalid_ocr_document",
+                    }
+                },
+                {},
+            ),
+        ]
+
+        def handler(request):
+            requests.append(request)
+            status, payload, headers = responses.pop(0)
+            return httpx.Response(
+                status, json=payload, headers=headers, request=request
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert len(requests) == 2
+        assert clock.sleeps == [15.0]
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_PDF_PASSWORD})."
+        )
 
     def test_a_retry_that_fails_otherwise_is_not_swallowed(
         self, monkeypatch, pdf, clock

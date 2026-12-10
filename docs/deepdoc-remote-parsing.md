@@ -26,15 +26,17 @@ Two facts shape this design:
 - Users run DeepDoc PDF parsing on their own GPU machine through Xinference.
 - xagent opts in purely through environment variables. Once configured, PDF
   parsing is routed to the remote service, one upload of the whole document per
-  attempt — `extract_document` — the entry point of `read_file` and of
-  `extract_text_from_document` (in the SaaS build, reading a file shared in
-  Teams) — may make a second attempt when the service was only out of
-  concurrency slots and its wait budget allows (see
-  [the local-models switch](#the-local-models-switch)).
-- On remote failure, parsing automatically falls back to local inference so
-  ingestion never breaks — unless the local models are switched off (see
-  [the local-models switch](#the-local-models-switch)), where the parse fails
-  with the reason instead.
+  attempt. One more attempt exists in one place only: `extract_document` — the
+  entry point of `read_file` and of `extract_text_from_document` (in the SaaS
+  build, reading a file shared in Teams) — makes it, and only with the local
+  models off, when the service was just out of concurrency slots and the wait
+  budget allows (see [the local-models switch](#the-local-models-switch)).
+- On remote failure, parsing automatically falls back to local inference, so an
+  outage of the remote service costs a warning rather than the ingest. That is
+  not a promise that the local pass succeeds: a file local parsing cannot read
+  fails there too. With the local models switched off (see
+  [the local-models switch](#the-local-models-switch)), the parse fails with
+  the reason instead.
 - Zero user-facing change: no new `ParseMethod`, no frontend change. Existing
   knowledge bases already set to `deepdoc` get the speedup for free.
 
@@ -59,47 +61,60 @@ Two facts shape this design:
 ### 4.1 Routing and fallback
 
 **Parsing a file.** `DeepDocParser` parses one file this way whoever asked for
-it. The entry is a parse request, and the only two outcomes are a `ParseResult`
-returned to the caller and a `DeepDocRemoteUnavailableError` raised to it.
+it. The entry is a parse request. The graph ends in two places: a `ParseResult`
+returned to the caller and a `DeepDocRemoteUnavailableError` raised to it. A
+local parser's own error is not drawn: it propagates to the caller as it is, so
+a PDF that defeats local parsing too ends outside this graph, as does a file
+the Office format check rejects before dispatch.
 
 ```mermaid
 flowchart TD
     A[parse request] --> B[Parser registry selects deepdoc]
     B --> G{ext == .pdf?}
-    G -- no --> U[Existing per-format local parse<br/>docx/xlsx/csv/md/txt/json/html]
+    G -- no --> U[Existing per-format local parse<br/>docx/xlsx/xls/csv/md/txt/json/html]
     G -- yes --> C{XAGENT_DEEPDOC_XINFERENCE_URL<br/>set and valid?}
     C -- no --> N{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     N -- "true (default)" --> L[Local parse_into_bboxes<br/>OCR/Layout/TSR ONNX on CPU]
     N -- "false" --> X[DeepDocRemoteUnavailableError<br/>raised to the caller]
     C -- yes --> R["POST /v1/images/ocr<br/>kwargs={'task':'parse'}"]
-    R --> S{Remote succeeded?}
-    S -- yes --> T[Translate elements<br/>decode base64 crops to artifacts/]
-    S -- "no: unreachable, timeout, non-2xx, bad body, or translating the elements" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
+    R --> S{"Request succeeded and its elements<br/>translated into a ParseResult?"}
+    S -- yes --> O[ParseResult returned to the caller]
+    S -- "no: the request failed (DeepDocRemoteError), or translating<br/>the 200's elements raised" --> F{XAGENT_DEEPDOC_LOCAL_PDF_ENABLED?}
     F -- "true (default)" --> W[warning log<br/>progress notice if the caller gave a callback] --> L
     F -- "false" --> X
-    T --> O[ParseResult returned to the caller]
     L --> O
     U --> O
 ```
 
+The upload and the translation of its answer run inside one `try`, so either
+failure takes the same branch: with the local models on, a warning and then
+local parsing; with them off, a `DeepDocRemoteUnavailableError`. The reason
+differs by where the failure came from — the client's own for a failed request,
+the unusable-response reason for a translation that raised.
+
 **Reading a PDF.** With the local models off, `extract_document` — the entry
 point of `read_file` and of `extract_text_from_document` — parses the PDF
-through the graph above and, when that returns no text, answers from the PDF's
-own text layer instead:
+through the graph above and, when that fails or returns no text, answers from
+the PDF's own text layer instead. Each remote parse it makes has three
+outcomes: a `ParseResult`, an exception with a `DeepDocRemoteUnavailableError`
+in its cause chain, and any other exception, which is raised to the caller
+without the text layer being read at all.
 
 ```mermaid
 flowchart TD
     A[extract_document reads a PDF<br/>with the local models off] --> B[First remote parse<br/>the DeepDocParser flow above]
     B -- "ParseResult" --> M{Any text in the result?}
-    B -- "DeepDocRemoteUnavailableError" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
+    B -- "a DeepDocRemoteUnavailableError<br/>in the cause chain" --> Q{"Capacity 429 with a usable Retry-After,<br/>and 30 s of the budget left after the wait?"}
+    B -- "any other exception" --> T[Raised to the caller<br/>the text layer is never read]
     M -- yes --> O[Recognition result returned<br/>complete]
-    M -- no --> Y[Answer from the PDF's own text layer<br/>reason: REASON_NO_TEXT after a textless<br/>success, the failure's reason otherwise]
-    Q -- "no: any other failure, or too little left" --> Y
+    M -- no --> Y["Answer from the PDF's own text layer<br/>REASON_NO_TEXT after a textless success,<br/>a refusal's own reason otherwise"]
+    Q -- "no: not a capacity refusal, or too little left" --> Y
     Q -- yes --> E[Wait Retry-After] --> Z{"30 s of the budget still left<br/>after the wake?"}
     Z -- no --> Y
-    Z -- yes --> V[Upload the whole PDF once more<br/>read and write timeout: what the wake left] --> S2{Retried upload succeeded?}
-    S2 -- yes --> M
-    S2 -- "no: the retry's own reason" --> Y
+    Z -- yes --> V["Second remote parse<br/>the same flow, the read and write<br/>timeout being what the wake left"]
+    V -- "ParseResult" --> M
+    V -- "a DeepDocRemoteUnavailableError<br/>in the cause chain" --> Y
+    V -- "any other exception" --> T
     Y --> D{Text layer readable?}
     D -- "yes: pages carry text" --> P[Return the text layer with a note<br/>complete = false]
     D -- "no: cannot open, no pages, or no readable text" --> X[Read error raised<br/>with the reason]
@@ -108,10 +123,11 @@ flowchart TD
 What the caller does with those outcomes is its own business. Knowledge base
 import chunks the `ParseResult`, embeds the chunks and stores them in LanceDB;
 on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
-and a background import follows its own retry policy. The `document_parse` tool
-hands the `ParseResult` straight back. `extract_document` uses the parser's
-result as it is while the local models are on — the text layer in the second
-graph is the local-models-off path only.
+and a background import follows its own retry policy. `extract_document` uses
+the parser's result as it is while the local models are on: it joins the
+recognized text, each table's HTML and each figure's real caption into one
+string, and an empty join is an error rather than an empty document. The text
+layer in the second graph is the local-models-off path only.
 
 ### 4.2 Sequence (remote success path)
 
@@ -134,7 +150,7 @@ sequenceDiagram
     RC-->>DP: elements (image replaced by local path)
     DP->>DP: _translate_remote_elements -> ParseResult
     DP-->>W: ParseResult
-    Note over DP,RC: a failed request, or a translation of the 200's elements that raises,<br/>becomes DeepDocRemoteError -> warning -> local fallback<br/>(with the local models off: DeepDocRemoteUnavailableError)
+    Note over DP,RC: a failed request (DeepDocRemoteError), or any exception from<br/>translating the 200's elements -> warning -> local fallback. With the local<br/>models off: DeepDocRemoteUnavailableError, which carries the unusable-response<br/>reason when the translation is what raised.
 ```
 
 ## 5. Configuration (xagent side)
@@ -147,7 +163,7 @@ sequenceDiagram
 | `XAGENT_DEEPDOC_XINFERENCE_USERNAME` / `_PASSWORD` | no | unset | Exchanged for a JWT at `POST /token`. Takes precedence over the API key when the username is set and the password is not blank. The password itself is sent unstripped, since whitespace can be significant in a secret, but a whitespace-only value is treated as unset so it cannot shadow a working API key. |
 | `XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS` | no | `1800` | Read and write timeout for one whole-document parse, matching the `timeout=1800` precedent in deepdoc-lib's own MinerU API client. Connect and pool stay pinned at 10 s and the token exchange at 30 s, so an unreachable host fails fast instead of hanging for the parse budget. |
 | `XAGENT_DEEPDOC_LOCAL_PDF_ENABLED` | no | `true` | Whether DeepDoc may parse a PDF with the local models. See below. |
-| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `extract_document` only (`read_file` and `extract_text_from_document`, such as reading a file shared in Teams), and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt, which waits as long as the service's `Retry-After` asks and then gets what is left of the budget as its HTTP read and write timeout — that bounds each wait for data, not the transfer as a whole, so a transfer that keeps data moving can outlast it — and the retry is skipped when the wait would leave under 30 s. The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
+| `XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS` | no | `90` | `extract_document` only (`read_file` and `extract_text_from_document`, such as reading a file shared in Teams), and only with the local models off: read and write budget shared by its remote parses. One parse uses it; a refusal for want of concurrency slots earns one more attempt when the service gave a usable `Retry-After` and at least 30 s of the budget would be left for it, measured before the wait and again when it ends. That attempt gets what is left of the budget as its HTTP read and write timeout — that bounds each wait for data, not the transfer as a whole, so a transfer that keeps data moving can outlast it. The budget covers those attempts and the wait between them; the token exchange (30 s), connecting and waiting for a pool slot have their own budgets, but whatever time the first attempt spent on them comes out of what the retry has left. The whole call can therefore take longer than the budget. |
 | `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` | no | `500` | `extract_document` only (`read_file` and `extract_text_from_document`), and only with the local models off: how many pages of a PDF's embedded text layer it reads. |
 | `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` | no | `10` | `extract_document` only (`read_file` and `extract_text_from_document`), and only with the local models off: how long reading the embedded text layer may take. |
 
@@ -175,7 +191,7 @@ runs:
 
 | Caller | With the switch off in that process |
 |---|---|
-| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer when the remote service is unavailable or not configured, after the request budget below |
+| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer when the remote service is unavailable or not configured, after the wait budget below, which its remote parses share |
 | the "create a knowledge base from a file" tool (`create_knowledge_base_from_file`), which ingests in a thread of the web process | the ingest fails with the reason: a busy service, a timeout or a document over the per-request page limit fails that file. A document the failing step had already registered stays in the collection as an empty document, and the tool says so |
 | the synchronous `POST /api/kb/ingest` fallback, used when no background worker is available | that upload is rolled back and the request returns an error carrying the reason |
 | `POST /api/kb/ingest-cloud` | that file's ingest is rolled back and its result is an error carrying the reason |
@@ -197,11 +213,12 @@ instantiated. What a read through `extract_document` does with that differs:
   more attempt, which waits as long as the service's `Retry-After` asks and then
   gets what is left of the budget as its HTTP read and write timeout — that
   bounds each wait for data, not the transfer as a whole, so a document that
-  keeps moving can outlast it. The retry is skipped when less than 30 s of
-  the budget would remain for it — measured before the wait and again
-  when it ends, so a thread that woke late does not start an attempt too short
-  to be worth making. That is not a total deadline: the token exchange,
-  connecting and waiting for a pool slot add to it. The text
+  keeps moving can outlast it. Both conditions have to hold for it: a usable
+  `Retry-After`, and at least 30 s of the budget left for the attempt —
+  measured before the wait and again when it ends, so a thread that woke late
+  does not start an attempt too short to be worth making. That is not a total
+  deadline: the token exchange, connecting and waiting for a pool slot add to
+  it. The text
   layer is the embedded text, no OCR: at most
   `XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES` pages (default 500), read within
   `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds (default 10). The text

@@ -4528,15 +4528,17 @@ def get_read_file_pdf_remote_wait_seconds() -> int:
     local inference; ``read_file`` and ``extract_text_from_document`` (in the
     SaaS build, reading a file shared in Teams) both go through that entry
     point. One remote parse uses it; a refusal that only says the service is out
-    of concurrency slots earns one more attempt, which waits as long as the
-    service asked and then gets what is left of the budget as its HTTP read and
-    write timeout -- a bound on each wait for data, not on the transfer as a
-    whole, so a document that keeps moving can take longer than that. The budget
-    covers those attempts and the wait between them: the token exchange has its
-    own 30 s budget, and connecting and waiting for a pool slot are added on
-    top, but the time the first attempt spent on them is gone from what the
-    retry has left, so it is not a total deadline. The default stays well inside
-    a 600 s gateway timeout.
+    of concurrency slots earns one more attempt when the service gave a usable
+    ``Retry-After`` and at least 30 s of the budget would be left after the
+    wait -- measured before it and again when it ends, so a thread that woke
+    late does not start an attempt too short to hold. That attempt gets what is
+    left of the budget as its HTTP read and write timeout -- a bound on each
+    wait for data, not on the transfer as a whole, so a document that keeps
+    moving can take longer than that. The budget covers those attempts and the
+    wait between them: the token exchange has its own 30 s budget, and
+    connecting and waiting for a pool slot are added on top, but the time the
+    first attempt spent on them is gone from what the retry has left, so it is
+    not a total deadline. The default stays well inside a 600 s gateway timeout.
     """
     return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
 

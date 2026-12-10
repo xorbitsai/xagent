@@ -206,12 +206,14 @@ REASON_PDF_NO_PAGES = "the recognition service found no pages in the PDF"
 # encryption it has no support for raises rather than returning "still
 # encrypted"; an empty password that leaves it encrypted returns, and that case
 # has its own sentence below), getting the page tree, walking it, and converting
-# its /Count to an integer. The gateway's other pre-flight checks have codes of
-# their own -- a bad kwarg, for one -- so this sentence is not the whole of a
-# 400. The walk has limits of its own, too: a page tree with a cycle is refused
-# as "page tree cycle", and one of more than 10,000 nodes as "page tree too
-# large", which a big but perfectly sound PDF can reach. So it is not a verdict
-# that the file is damaged, and the wording says no more than that.
+# its /Count to an integer. The gateway's other pre-flight checks have codes or
+# sentences of their own -- a bad kwarg has a code, and a locked PDF, a
+# mismatched page count and a document with no pages have sentences -- so this
+# sentence is not the whole of a 400. The walk has limits of its own, too: a
+# page tree with a cycle is refused as "page tree cycle", and one of more than
+# 10,000 nodes as "page tree too large", which a big but perfectly sound PDF can
+# reach. So it is not a verdict that the file is damaged, and the wording says
+# no more than that.
 REASON_PDF_CANNOT_OPEN = (
     "the recognition service could not read the PDF "
     "(it may be damaged, malformed, too large, or encrypted in a way the service "
@@ -694,7 +696,8 @@ def _post_pdf(
         timeout_seconds: The HTTP read and write timeout for this upload -- a
             bound on each wait for data, not on the transfer as a whole. None
             keeps the configured ``XAGENT_DEEPDOC_XINFERENCE_TIMEOUT_SECONDS``;
-            the ``extract_document`` read path passes its own wait budget.
+            the ``extract_document`` read path passes what its own wait budget
+            has left.
 
     Raises:
         httpx.HTTPError: On any transport failure or non-2xx status.

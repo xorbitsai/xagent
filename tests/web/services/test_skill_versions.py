@@ -1065,6 +1065,85 @@ def test_a_lock_that_finds_another_skill_under_the_id_is_treated_as_gone(
         assert _delete_operations(db) == []
 
 
+def test_an_import_overwrite_of_a_skill_re_created_meanwhile_overwrites_it(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the importer's lookup and its lock, alpha is deleted and
+    created again under the same name with another id."""
+    with sessions() as db:
+        user = User(username="owner", password_hash="x", is_admin=False)
+        db.add(user)
+        db.commit()
+        user_id = int(user.id)
+        old_id = _seed(db, user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
+        # On SQLite the re-created alpha would otherwise take the old id.
+        _seed(db, user_id, "beta", {"SKILL.md": SKILL_MD.encode()})
+    real_lock = skill_versions._lock_skill
+    locked_ids: list[int] = []
+    recreated_ids: list[int] = []
+    importer_sessions: list[Session] = []
+    raced = False
+
+    def lock_after_the_re_creation(db: Session, skill_id: int, **kwargs: Any) -> Any:
+        nonlocal raced
+        if not raced:
+            # Set first: re-creating alpha takes this lock too.
+            raced = True
+            with sessions() as other:
+                other.execute(
+                    text("DELETE FROM user_skills WHERE id = :i"), {"i": skill_id}
+                )
+                other.commit()
+                skill_hub._write_personal_skill(
+                    db=other,
+                    user=other.get(User, user_id),
+                    name="alpha",
+                    files={"SKILL.md": SKILL_MD.encode()},
+                )
+                recreated_ids.append(_skill_id(other, user_id, "alpha"))
+        if db in importer_sessions:
+            locked_ids.append(skill_id)
+        return real_lock(db, skill_id, **kwargs)
+
+    monkeypatch.setattr(skill_versions, "_lock_skill", lock_after_the_re_creation)
+
+    with sessions() as db:
+        importer_sessions.append(db)
+        bundle = MigrationBundle(
+            source="test",
+            source_root="/",
+            skills=[
+                SkillItem(
+                    name="alpha", files={"SKILL.md": EDITED_MD.encode()}, source_path=""
+                )
+            ],
+        )
+        report = MigrationLoader(
+            db, user=db.get(User, user_id), skill_conflict="overwrite"
+        ).load(bundle)
+
+    assert report.errors == []
+    assert report.skills_imported == ["alpha"]
+    [recreated_id] = recreated_ids
+    assert recreated_id != old_id
+    # The importer locked the old id, then the re-created skill, then the
+    # imported skill to record its version.
+    assert locked_ids[:2] == [old_id, recreated_id]
+    with sessions() as db:
+        skill_id = _skill_id(db, user_id, "alpha")
+        assert _current(db, skill_id) == {"SKILL.md": EDITED_MD.encode()}
+        assert [(v.version_no, v.kind) for v in _versions(db, skill_id)] == [
+            (1, "import")
+        ]
+        [operation] = _delete_operations(db)
+        assert (
+            operation.skill_id,
+            operation.target_name,
+            operation.owner_user_id,
+            operation.actor_source,
+        ) == (recreated_id, "alpha", user_id, "import")
+
+
 def _refuse_storing_a_blob_again(db: Session) -> None:
     if db.get_bind().dialect.name == "sqlite":
         db.execute(

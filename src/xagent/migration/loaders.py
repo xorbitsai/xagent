@@ -263,11 +263,13 @@ class MigrationLoader:
         write is delegated to Skill Hub's ``_write_personal_skill`` so
         migration inherits its name validation, path-traversal checks and
         total-size budget, and records version 1 of the skill (kind
-        ``import``). Overwriting locks the existing skill, deletes it and its
-        history and records a ``skill_delete`` operation, all in one
-        transaction; a skill deleted after it was found is no conflict and
-        gets no ``skill_delete``. Returns the stored name, or ``None`` when a
-        conflict caused a skip.
+        ``import``). Overwriting deletes the existing skill with its history
+        and records a ``skill_delete`` operation, in the transaction of the
+        write (``_delete_locked_personal_skill``). When the skill found first
+        changed before its lock, the name is looked up again under the lock
+        and the skill found then is overwritten; when there is none, nothing
+        is deleted and no ``skill_delete`` is recorded. Returns the stored
+        name, or ``None`` when a conflict caused a skip.
         """
         from ..web.api.skill_hub import (
             _delete_locked_personal_skill,
@@ -284,11 +286,26 @@ class MigrationLoader:
             if self.skill_conflict == "skip":
                 return None
             if self.skill_conflict == "overwrite":
-                # Lock and read the skill again. One deleted since it was read
-                # (or whose id another skill has taken since) is no conflict:
-                # the imported skill is written as a new one and no deletion
-                # is recorded.
-                _delete_locked_personal_skill(self.db, existing, actor)
+                if not _delete_locked_personal_skill(self.db, existing, actor):
+                    # Since it was read, the skill was deleted (and maybe
+                    # created again under this name with another id), or its
+                    # id went to another skill. Look the name up again while
+                    # holding the lock: on SQLite the database write lock
+                    # taken above, on PostgreSQL this lookup's own. Overwrite
+                    # the skill it finds; if that one does not match its lock
+                    # either, the write below answers 409.
+                    current = (
+                        self.db.query(UserSkill)
+                        .filter(
+                            UserSkill.user_id == self.user_id,
+                            UserSkill.name == target_name,
+                        )
+                        .with_for_update()
+                        .populate_existing()
+                        .first()
+                    )
+                    if current is not None:
+                        _delete_locked_personal_skill(self.db, current, actor)
             elif self.skill_conflict == "rename":
                 target_name = self._unique_skill_name(target_name)
 

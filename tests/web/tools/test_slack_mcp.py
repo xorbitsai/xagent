@@ -3468,12 +3468,7 @@ def test_a_group_dm_has_no_channel_name(monkeypatch):
 
 def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
     clock = [100.0]
-
-    def monotonic():
-        clock[0] += 4  # every lookup seems to take four seconds
-        return clock[0]
-
-    monkeypatch.setattr(slack.time, "monotonic", monotonic)
+    monkeypatch.setattr(slack.time, "monotonic", lambda: clock[0])
     mock_request = _readable_slack(
         read_payloads=[
             _history(
@@ -3482,7 +3477,12 @@ def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
         ],
         users={f"U{i}": {"name": f"user{i}"} for i in range(9)},
     )
-    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    def four_seconds_each(**kwargs):
+        clock[0] += 4  # every request seems to take four seconds
+        return mock_request(**kwargs)
+
+    monkeypatch.setattr(slack.requests, "request", four_seconds_each)
 
     result = json.loads(slack.slack_get_channel_history("C0123456789"))
 
@@ -4172,6 +4172,55 @@ def test_a_slow_reference_lookup_cannot_hold_a_search_past_its_deadline(
     assert result["status"] == "success"
     assert [m["text"] for m in result["matches"]] == ["deploy"]
     assert slow_lookup.finished_reading.wait(1)
+
+
+@pytest.mark.parametrize(
+    ("read", "read_path"),
+    [
+        (
+            lambda: slack.slack_get_channel_history("C0123456789"),
+            "conversations.history",
+        ),
+        (
+            lambda: slack.slack_get_thread_replies("C0123456789", "1.1"),
+            "conversations.replies",
+        ),
+    ],
+    ids=["history", "replies"],
+)
+def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
+    monkeypatch, read, read_path
+):
+    """Outside a search, the lookups' own per-read budget bounds each
+    lookup's body too: a name or permalink lookup whose body keeps arriving
+    is cut off, and the messages already fetched are returned."""
+    monkeypatch.setattr(slack, "LOOKUP_BUDGET_SECONDS", _SHORT_BUDGET)
+    monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
+    slow_lookup = _SlowBodyResponse(body_seconds=5)
+
+    def respond(*, url, stream=False, **_kwargs):
+        if url.endswith("/" + read_path):
+            return MockResponse(
+                {
+                    "ok": True,
+                    "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+                }
+            )
+        if not stream:
+            # As requests does without stream=True: the whole body is read
+            # before the response is returned.
+            slow_lookup.content
+        return slow_lookup
+
+    monkeypatch.setattr(slack.requests, "request", Mock(side_effect=respond))
+
+    started = time.monotonic()
+    result = json.loads(read())
+
+    assert time.monotonic() - started < _SHORT_BUDGET + 0.5
+    assert result["status"] == "success"
+    assert [m["text"] for m in result["messages"]] == ["deploy"]
+    slow_lookup.raw.shutdown.assert_called_once_with()
 
 
 # The same deadline against a real HTTP server on this machine, through

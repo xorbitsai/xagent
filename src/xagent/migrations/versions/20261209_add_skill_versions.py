@@ -42,16 +42,38 @@ def _index(table: str, column: str) -> str:
     return f"ix_{table}_{column}"
 
 
+def _existing_indexes(inspector: sa.Inspector, tables: set[str]) -> set[str]:
+    """Names of every index on the tables of ``INDEXES`` among ``tables``."""
+    names: set[str] = set()
+    for table in {table for table, _ in INDEXES} & tables:
+        names |= {index["name"] for index in inspector.get_indexes(table)}
+    return names
+
+
 def upgrade() -> None:
     inspector = sa.inspect(op.get_bind())
     # ``users`` and ``user_skills`` are metadata-owned in Alembic-only
     # installations; these tables are then created from the models with them.
-    if (
-        not inspector.has_table("users")
-        or not inspector.has_table("user_skills")
-        or inspector.has_table(VERSIONS)
-    ):
+    if not inspector.has_table("users") or not inspector.has_table("user_skills"):
         return
+    # Each table and index is created only when missing, so a run that
+    # stopped part way (on SQLite each create is committed as it runs) is
+    # completed by the next one. Everything is read before the first create:
+    # the inspector caches what it reads.
+    tables = set(inspector.get_table_names())
+    indexes = _existing_indexes(inspector, tables)
+    if BLOBS not in tables:
+        _create_blobs()
+    if VERSIONS not in tables:
+        _create_versions()
+    if VERSION_FILES not in tables:
+        _create_version_files()
+    for table, column in INDEXES:
+        if _index(table, column) not in indexes:
+            op.create_index(_index(table, column), table, [column])
+
+
+def _create_blobs() -> None:
     op.create_table(
         BLOBS,
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -68,6 +90,9 @@ def upgrade() -> None:
             "skill_id", "sha256", name="uq_skill_blobs_skill_id_sha256"
         ),
     )
+
+
+def _create_versions() -> None:
     op.create_table(
         VERSIONS,
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -106,6 +131,9 @@ def upgrade() -> None:
         ),
         sqlite_autoincrement=True,
     )
+
+
+def _create_version_files() -> None:
     op.create_table(
         VERSION_FILES,
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -128,16 +156,18 @@ def upgrade() -> None:
             name="uq_skill_version_files_skill_version_id_path",
         ),
     )
-    for table, column in INDEXES:
-        op.create_index(_index(table, column), table, [column])
 
 
 def downgrade() -> None:
     inspector = sa.inspect(op.get_bind())
+    # Drops whatever a partial run left: missing tables and indexes are
+    # skipped.
+    tables = set(inspector.get_table_names())
+    indexes = _existing_indexes(inspector, tables)
     for table in (VERSION_FILES, VERSIONS, BLOBS):
-        if not inspector.has_table(table):
+        if table not in tables:
             continue
         for index_table, column in INDEXES:
-            if index_table == table:
+            if index_table == table and _index(table, column) in indexes:
                 op.drop_index(_index(table, column), table_name=table)
         op.drop_table(table)

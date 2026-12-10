@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -244,3 +245,86 @@ def test_upgrade_skips_without_user_skills(tmp_path: Path) -> None:
             assert sa.inspect(connection).get_table_names() == ["users"]
     finally:
         engine.dispose()
+
+
+class _Crash(Exception):
+    """Stands for the process dying between two statements of a revision."""
+
+
+class _CrashingOperations:
+    """Runs the revision's first ``budget`` creates, then raises ``_Crash``."""
+
+    def __init__(self, operations: Operations, budget: int) -> None:
+        self._operations = operations
+        self._budget = budget
+
+    def get_bind(self) -> sa.Connection:
+        return self._operations.get_bind()
+
+    def create_table(self, *args: Any, **kwargs: Any) -> Any:
+        self._spend()
+        return self._operations.create_table(*args, **kwargs)
+
+    def create_index(self, *args: Any, **kwargs: Any) -> Any:
+        self._spend()
+        return self._operations.create_index(*args, **kwargs)
+
+    def _spend(self) -> None:
+        if self._budget == 0:
+            raise _Crash
+        self._budget -= 1
+
+
+# Every create the revision runs: three tables, then one per index.
+CREATES = len(TABLES) + len(load_migration_module(MIGRATION).INDEXES)
+
+
+@pytest.mark.parametrize("budget", range(1, CREATES))
+def test_a_partial_run_is_dropped_by_downgrade_and_completed_by_upgrade(
+    engine: sa.Engine, budget: int
+) -> None:
+    migration = load_migration_module(MIGRATION)
+    config = create_alembic_config(engine)
+    with engine.connect() as connection:
+        _create_schema_before_revision(connection)
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+
+        def crash() -> None:
+            operations = Operations(MigrationContext.configure(connection))
+            migration.op = _CrashingOperations(operations, budget)
+            with pytest.raises(_Crash):
+                migration.upgrade()
+            # SQLite has committed each create as it ran; on PostgreSQL, where
+            # the revision runs in one transaction, this stands for objects
+            # an earlier run or a person left behind.
+            _commit(connection)
+            assert set(sa.inspect(connection).get_table_names()) & TABLES
+
+        crash()
+        migration.op = Operations(MigrationContext.configure(connection))
+        migration.downgrade()
+        _commit(connection)
+        assert not set(sa.inspect(connection).get_table_names()) & TABLES
+
+        crash()
+        command.upgrade(config, REVISION)
+        _commit(connection)
+        _assert_table_shape(connection)
+        _assert_matches_models(connection)
+        _assert_foreign_keys_indexed(connection)
+
+
+def test_the_revision_runs_every_create_once(engine: sa.Engine) -> None:
+    """A full run fits in ``CREATES`` creates; with the partial-run cases,
+    whose last budget must still stop the run, it makes exactly that many."""
+    migration = load_migration_module(MIGRATION)
+    with engine.connect() as connection:
+        _create_schema_before_revision(connection)
+        operations = Operations(MigrationContext.configure(connection))
+        migration.op = _CrashingOperations(operations, CREATES)
+        migration.upgrade()
+        _commit(connection)
+        _assert_table_shape(connection)

@@ -2780,10 +2780,10 @@ class TestFailedParserRefusal:
         """Both marks, on every status around the one that is final.
 
         Nothing here is new behaviour: each status answers as it did before the
-        marks existed. 499 and 600 are outside the RFC's error range and the
-        client's own ``_is_retryable_status`` decides them -- 499 is below 500
-        and final, 600 is above it and retryable -- while a 502 would have named
-        the parser instead.
+        marks existed. 499 is an unassigned 4xx and 600 is past the RFC's status
+        range; the client's own ``_is_retryable_status`` decides both -- 499 is
+        below 500 and final, 600 is above it and retryable -- while a 502 would
+        have named the parser instead.
         """
         payload = {"error": {"message": "refused", "code": "pdf_parse_failed"}}
 
@@ -2818,7 +2818,7 @@ class TestFailedParserRefusal:
     def test_a_429_is_not_read_for_the_final_marks(
         self, tmp_path: Path, code: str
     ) -> None:
-        """A 429 is about a concurrency slot, so neither mark applies to it."""
+        """A 429 is about load or quota, so neither mark applies to it."""
         payload = {"error": {"message": "slow down", "code": code}}
 
         exc = _refused_upload(

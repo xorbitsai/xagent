@@ -129,14 +129,14 @@ import chunks the `ParseResult`, embeds the chunks and stores them in LanceDB;
 on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
 and a background import waits and runs the job again when the error says the
 next attempt may succeed: a busy or unreachable service, a read that timed out,
-or a 5xx that did not mark itself final. Only a 502 is read for that mark — it
-says the service's own parser gave up on the document when it carries
-`pdf_parse_failed`, and `x-should-retry: false` alone marks it final whatever
-the body says — and such a failure is reported at once instead. A 503 carrying
-that same header says nothing about the document, so it is still retried.
-`extract_document` uses the parser's result as it is while the local models are
-on: it joins the recognized text, each table's HTML and each figure's real
-caption into one string, and an empty join is an error rather than an empty
+an unusable response, or any 5xx other than a 502 marked final. Only a 502 is
+read for that mark — it says the service's own parser gave up on the document
+when it carries `pdf_parse_failed`, and `x-should-retry: false` alone marks it
+final whatever the body says — and such a failure is reported at once instead. A
+503 carrying that same header says nothing about the document, so it is still
+retried. `extract_document` uses the parser's result as it is while the local
+models are on: it joins the recognized text, each table's HTML and each figure's
+real caption into one string, and an empty join is an error rather than an empty
 document, except that a `.docx` gets one more try through python-docx first. The
 text layer in the second graph is the local-models-off path only.
 
@@ -202,10 +202,10 @@ runs:
 
 | Caller | With the switch off in that process |
 |---|---|
-| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer as soon as the remote service turns out unavailable or is not configured; its remote parses share the wait budget below |
+| `read_file`, and anything else reading a document through `extract_text_from_document` (in the SaaS build, the tool that reads files from Teams) | answers from the PDF's text layer as soon as the remote service turns out unavailable or is not configured, after at most one wait for a capacity 429 (see below); its remote parses share the wait budget below |
 | the "create a knowledge base from a file" tool (`create_knowledge_base_from_file`), which ingests in a thread of the web process | the ingest fails with the reason: a busy service, a timeout or a document over the per-request page limit fails that file. A document the failing step had already registered stays in the collection as an empty document, and the tool says so |
-| the synchronous `POST /api/kb/ingest` fallback, used when no background worker is available | that upload is rolled back and the request returns an error carrying the reason |
-| `POST /api/kb/ingest-cloud` | that file's ingest is rolled back and its result is an error carrying the reason |
+| the synchronous `POST /api/kb/ingest` fallback, used when no background worker is available | that upload is rolled back and the request returns a 503 carrying the reason, with `Retry-After` only when another attempt could succeed |
+| `POST /api/kb/ingest-cloud` | that file's ingest is rolled back; the response is still a 200, and that file's result is `partial` (the document was registered before parsing) with the reason and `retryable` |
 
 The Celery worker keeps its own copy of the setting: left at the default `true`,
 background knowledge base ingests there still fall back to local parsing. There

@@ -8,8 +8,9 @@ parsing" unless the deployment switched the local models off (see
 into :class:`DeepDocRemoteUnavailableError` instead. Each error carries a short
 ``reason`` for the model, alongside the detail that stays in the log, and says
 whether the same document could parse on a later attempt (``retryable``, with
-the server's ``retry_after_seconds`` when it asked for one). A caller with
-nothing to fall back on defers on a retryable failure instead of giving up.
+the server's ``retry_after_seconds`` when it asked for one). Knowledge base
+background import, which has nothing to fall back on, defers on a retryable
+failure instead of giving up; the synchronous entry points report it at once.
 
 This module deliberately depends on nothing but ``httpx`` and
 ``xagent.config``. In particular it must not import ``deepdoc.py``: the
@@ -59,11 +60,11 @@ stitch together on this side.
             used only to explain a refusal, and the render-scale limit
             ``MAX_ZOOMIN``, which refuses an out-of-range request before it is
             uploaded. Also 401 auth failure, and 5xx for a failure on the
-            service's side. A 502 is the one status that can be final: it names
-            ``pdf_parse_failed`` when the service's own parser gave up on this
-            document, and either that code or ``x-should-retry: false`` says the
-            same document would fail again. No other 5xx is read for those
-            marks, so a 503 carrying that header is still retryable.
+            service's side. Among the 5xx, only the upload's 502 can be final:
+            it names ``pdf_parse_failed`` when the service's own parser gave up
+            on this document, and either that code or ``x-should-retry: false``
+            says the same document would fail again. No other 5xx is read for
+            those marks, so a 503 carrying that header is still retryable.
 
 A managed gateway names a cause for a refusal with a reason code, carried in
 ``error.code``. The client recognizes the codes it knows and tells the model what
@@ -590,8 +591,8 @@ def _is_retryable_status(status: int) -> bool:
     A 5xx only says the service failed, not whether it failed on this document,
     so :func:`_pdf_parse_failed` and :func:`_says_not_to_retry` narrow this for
     the upload that could name the difference -- and only for its 502, the one
-    status the service marks final. Neither touches a 400 or a 429, and no other
-    5xx changes its verdict here.
+    status whose marks this client honours. Neither touches a 400 or a 429, and
+    no other 5xx changes its verdict here.
     """
     return status == httpx.codes.TOO_MANY_REQUESTS or status >= 500
 
@@ -622,11 +623,11 @@ def _says_not_to_retry(response: httpx.Response) -> bool:
     leaves the status's own verdict in place.
 
     Only a 502 is read, and the header is read without the body: a body this
-    client cannot decode must not cost the mark. A 429's own retry is about a
-    concurrency slot and keeps its wait, a 400 is already final, and the other
-    5xx keep the retry the status gives them -- the gateway sends this same
-    header with 503s about the deployment (an unsupported billing account, a
-    model that is not ready) that say nothing about the document.
+    client cannot decode must not cost the mark. A 429 is about load or quota
+    rather than the document and keeps its own retry, a 400 is already final,
+    and the other 5xx keep the retry the status gives them -- the gateway sends
+    this same header with 503s about the deployment (an unsupported billing
+    account, a model that is not ready) that say nothing about the document.
     """
     if response.status_code != httpx.codes.BAD_GATEWAY:
         return False
@@ -669,11 +670,11 @@ def _report_failure(
     credential exchange names a misrouted deployment where a refused parse names
     the document. The rest is the same for both -- only a busy (429) or failing
     (5xx) service is worth asking again, and the wait it named is what the
-    caller's own wait should match instead of guessing. A 5xx the service marked
-    as final is the one exception, and only the upload can read that mark, so
-    :func:`_report_http_error` applies it. Raises nothing: the caller turns this
-    into a :class:`DeepDocRemoteError` so the whole client keeps one failure
-    type.
+    caller's own wait should match instead of guessing. A 502 the service marked
+    as final is the one exception, and only the upload's 502 is read for that
+    mark, so :func:`_report_http_error` applies it. Raises nothing: the caller
+    turns this into a :class:`DeepDocRemoteError` so the whole client keeps one
+    failure type.
     """
     code, message = _error_details(response)
     detail = _http_error_detail(response.status_code, code, message)

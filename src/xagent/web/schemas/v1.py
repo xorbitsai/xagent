@@ -491,9 +491,9 @@ class V1AgentUpdateRequest(BaseModel):
 
     Send only the fields to change (``name``, ``description``,
     ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts``,
-    ``prompt_context_fields``, ``widget_enabled`` and ``allowed_domains``); a
-    field that is left out keeps its stored value, and a field sent as null is
-    refused. Any other field is refused.
+    ``prompt_context_fields``, ``widget_enabled``, ``allowed_domains`` and
+    ``visibility``); a field that is left out keeps its stored value, and a
+    field sent as null is refused. Any other field is refused.
     There is no conflict detection: of two concurrent changes to one field or
     one model slot, the later one wins.
 
@@ -726,6 +726,23 @@ class V1AgentUpdateRequest(BaseModel):
             "visitor starts a widget session; removing a website from it does "
             "not end a session that website already started. To end those "
             "sessions, set `widget_enabled` to `false`."
+        ),
+    )
+    visibility: Optional[Literal["team", "admins"]] = Field(
+        default=None,
+        description=(
+            "Who in the agent's team can manage the agent: `team` (every team "
+            "member) or `admins` (only team admins). Only a team admin can set "
+            "it to `admins` or change it while it is `admins`; for anyone else "
+            "the request returns 403 `agent_forbidden` with `details.reason` "
+            "`team_admin_required` and changes nothing. It applies only to "
+            "team agents: on a personal agent (`team_id` null), a value that "
+            "differs from the stored one returns 400 `invalid_input` and "
+            "changes nothing. A value equal to the stored one is not written. "
+            "Once a team agent is `admins`, team members who are not team "
+            "admins, its creator included, get 404 from "
+            "`GET /v1/agents/{agent_id}` and from this route for it. Omit the "
+            "field to keep it; null returns 400; any other value returns 422."
         ),
     )
 

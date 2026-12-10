@@ -27,6 +27,7 @@ from ...schemas.v1 import (
 )
 from ...services.agent_management import (
     AddedRuntimeKeySnapshot,
+    AgentChangeForbiddenError,
     AgentConnectorsNotSharedError,
     AgentConnectorsSnapshot,
     AgentCreateSpec,
@@ -46,6 +47,7 @@ from ...services.agent_management import (
     ModelSlotsUnusableError,
     RuntimeKeySnapshot,
     TemplateNotFoundError,
+    VisibilityNotApplicableError,
     WorkforceTemplateNotSupportedError,
 )
 from ...services.agent_versions import ConfigActor
@@ -326,8 +328,8 @@ async def update_agent(
     ),
 ) -> V1AgentDetail:
     """Change the name, description, instructions, execution mode, model
-    slots, suggested prompts, prompt context fields, widget switch or allowed
-    domains of an agent.
+    slots, suggested prompts, prompt context fields, widget switch, allowed
+    domains or visibility of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
     ``suggested_prompts``, ``prompt_context_fields`` and ``allowed_domains``
@@ -402,6 +404,21 @@ async def update_agent(
             400,
             _unusable_models_message(e.rejections),
             details={"models": e.rejections},
+        )
+    except VisibilityNotApplicableError:
+        raise V1ApiError(
+            V1ErrorCode.INVALID_INPUT,
+            400,
+            "visibility applies only to team agents; this agent is personal "
+            "(team_id is null).",
+        )
+    except AgentChangeForbiddenError as e:
+        raise V1ApiError(
+            V1ErrorCode.AGENT_FORBIDDEN,
+            403,
+            "Only a team admin can set visibility to admins or change the "
+            "visibility of an admins-only agent.",
+            details={"reason": e.reason},
         )
     if detail is None:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)

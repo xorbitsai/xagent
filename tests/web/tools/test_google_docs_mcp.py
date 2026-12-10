@@ -692,58 +692,82 @@ def test_append_text_keeps_the_raw_400_after_the_document_opened(monkeypatch, li
     assert result["message"] == str(error)
 
 
-def _mock_comment_services(monkeypatch, pages=None, list_error=None):
-    docs, _ = _mock_docs_service(monkeypatch)
-    docs.documents.return_value.get.return_value.execute.return_value = {
-        "documentId": "doc123",
-        "title": "Plan",
-    }
-    drive = Mock()
-    monkeypatch.setattr(google_docs, "get_drive_service", Mock(return_value=drive))
-    execute = drive.comments.return_value.list.return_value.execute
-    if list_error is not None:
-        execute.side_effect = list_error
+_COMMENT_GET_KWARGS = {
+    "documentId": "doc123",
+    "commentsViewMode": "COMMENTS_VIEW_MODE_INCLUDED",
+    "suggestionsViewMode": "SUGGESTIONS_INLINE",
+    "includeTabsContent": True,
+    "fields": "documentId,title,comments,tabs.tabProperties.tabId",
+}
+
+
+def _mock_comment_document(monkeypatch, comments=(), error=None):
+    service, _ = _mock_docs_service(monkeypatch)
+    execute = service.documents.return_value.get.return_value.execute
+    if error is not None:
+        execute.side_effect = error
     else:
-        execute.side_effect = list(pages or [{"comments": []}])
-    return docs, drive
+        execute.return_value = {
+            "documentId": "doc123",
+            "title": "Plan",
+            "comments": list(comments),
+        }
+    return service
 
 
-def _comment(comment_id, *, resolved=False, deleted=False, replies=()):
-    comment = {
-        "id": comment_id,
-        "author": {"displayName": "Ana"},
-        "createdTime": "2026-12-01T00:00:00.000Z",
-        "modifiedTime": "2026-12-02T00:00:00.000Z",
-        "resolved": resolved,
-        "replies": list(replies),
+def _post(post_id, *, content=None, deleted=False, action=None):
+    post = {
+        "postId": post_id,
+        "createTime": "2026-12-01T00:00:00Z",
+        "updateTime": "2026-12-02T00:00:00Z",
     }
     if deleted:
-        comment["deleted"] = True
+        post["deleted"] = True
     else:
-        comment["content"] = f"comment {comment_id}"
-        comment["quotedFileContent"] = {"mimeType": "text/html", "value": "Q3"}
-    return comment
+        post["author"] = {"displayName": "Ana", "me": False}
+        post["content"] = content if content is not None else f"post {post_id}"
+    if action:
+        post["commentAction"] = action
+    return post
 
 
-def test_list_comments_returns_comments_with_resolved_status_and_replies(
+def _thread(comment_id, *, status="OPEN", head=None, replies=()):
+    return {
+        "commentId": comment_id,
+        "anchorId": f"anchor-{comment_id}",
+        "headPost": head or _post(f"{comment_id}-head"),
+        "replies": list(replies),
+        "status": status,
+        "plainTextQuote": "Q3",
+    }
+
+
+def _forbidden(reasons=()):
+    return _http_error(
+        403,
+        {
+            "error": {
+                "code": 403,
+                "message": "The caller does not have permission",
+                "status": "PERMISSION_DENIED",
+                "errors": [{"reason": reason} for reason in reasons],
+            }
+        },
+    )
+
+
+def test_list_comments_returns_comment_threads_with_status_and_replies(
     monkeypatch,
 ):
-    resolving_reply = {
-        "id": "r1",
-        "author": {"displayName": "Ben"},
-        "content": "Done",
-        "createdTime": "2026-12-03T00:00:00.000Z",
-        "action": "resolve",
-    }
-    docs, drive = _mock_comment_services(
+    service = _mock_comment_document(
         monkeypatch,
-        pages=[
-            {
-                "comments": [
-                    _comment("c1", resolved=True, replies=[resolving_reply]),
-                    _comment("c2"),
-                ]
-            }
+        comments=[
+            _thread(
+                "c1",
+                status="RESOLVED",
+                replies=[_post("r1", content="Done", action="RESOLVE")],
+            ),
+            _thread("c2"),
         ],
     )
 
@@ -764,96 +788,88 @@ def test_list_comments_returns_comments_with_resolved_status_and_replies(
     assert first == {
         "id": "c1",
         "author": "Ana",
-        "content": "comment c1",
+        "content": "post c1-head",
+        "created_time": "2026-12-01T00:00:00Z",
+        "modified_time": "2026-12-02T00:00:00Z",
         "quoted_text": "Q3",
-        "created_time": "2026-12-01T00:00:00.000Z",
-        "modified_time": "2026-12-02T00:00:00.000Z",
         "resolved": True,
         "replies": [
             {
                 "id": "r1",
-                "author": "Ben",
+                "author": "Ana",
                 "content": "Done",
-                "created_time": "2026-12-03T00:00:00.000Z",
-                "modified_time": None,
+                "created_time": "2026-12-01T00:00:00Z",
+                "modified_time": "2026-12-02T00:00:00Z",
                 "action": "resolve",
             }
         ],
     }
     assert second["resolved"] is False
-    assert docs.documents.return_value.get.call_args.kwargs == {
-        "documentId": "doc123",
-        "fields": "documentId,title",
-    }
-    list_kwargs = drive.comments.return_value.list.call_args.kwargs
-    assert list_kwargs["fileId"] == "doc123"
-    assert list_kwargs["includeDeleted"] is False
-    # comments.list fails without a field mask.
-    assert "resolved" in list_kwargs["fields"]
-    assert "replies(" in list_kwargs["fields"]
+    assert second["replies"] == []
+    assert service.documents.return_value.get.call_args.kwargs == (_COMMENT_GET_KWARGS)
 
 
-def test_list_comments_follows_pages_up_to_max_results(monkeypatch):
-    _, drive = _mock_comment_services(
+def test_list_comments_request_is_accepted_by_the_google_client(monkeypatch):
+    """The Docs discovery bundled with google-api-python-client must know
+    commentsViewMode (added in 2.201.0); an older client raises TypeError
+    before any request is sent."""
+    from googleapiclient.http import HttpRequest
+
+    sent = []
+
+    def fake_execute(request, *args, **kwargs):
+        sent.append(request.uri)
+        return {"documentId": "doc123", "title": "Plan", "comments": []}
+
+    monkeypatch.setattr(HttpRequest, "execute", fake_execute)
+
+    result = json.loads(google_docs.google_docs_list_comments("doc123"))
+
+    assert result["status"] == "success"
+    assert "commentsViewMode=COMMENTS_VIEW_MODE_INCLUDED" in sent[0]
+    assert "suggestionsViewMode=SUGGESTIONS_INLINE" in sent[0]
+    assert "includeTabsContent=true" in sent[0]
+
+
+def test_list_comments_leaves_out_deleted_comments_and_replies(monkeypatch):
+    _mock_comment_document(
         monkeypatch,
-        pages=[
-            {"comments": [_comment("c1"), _comment("c2")], "nextPageToken": "p2"},
-            {"comments": [_comment("c3")], "nextPageToken": "p3"},
+        comments=[
+            _thread("c1", replies=[_post("r1", deleted=True), _post("r2")]),
+            _thread("c2", head=_post("c2-head", deleted=True)),
         ],
-    )
-
-    result = json.loads(google_docs.google_docs_list_comments("doc123", max_results=3))
-
-    assert [c["id"] for c in result["comments"]] == ["c1", "c2", "c3"]
-    assert result["has_more"] is True
-    calls = drive.comments.return_value.list.call_args_list
-    assert [call.kwargs["pageToken"] for call in calls] == [None, "p2"]
-    assert [call.kwargs["pageSize"] for call in calls] == [3, 1]
-
-
-def test_list_comments_includes_deleted_only_when_asked(monkeypatch):
-    deleted_reply = {"id": "r1", "author": {"displayName": "Ben"}, "deleted": True}
-    _, drive = _mock_comment_services(
-        monkeypatch,
-        pages=[
-            {
-                "comments": [
-                    _comment("c1", replies=[deleted_reply]),
-                    _comment("c2", deleted=True),
-                ]
-            }
-        ],
-    )
-
-    result = json.loads(
-        google_docs.google_docs_list_comments("doc123", include_deleted=True)
-    )
-
-    assert drive.comments.return_value.list.call_args.kwargs["includeDeleted"]
-    first, second = result["comments"]
-    assert first["replies"][0]["deleted"] is True
-    assert second["deleted"] is True
-    assert second["content"] == ""
-    # A deleted comment is not counted as an open one.
-    assert result["unresolved_count"] == 1
-
-
-def test_list_comments_leaves_out_deleted_replies_by_default(monkeypatch):
-    deleted_reply = {"id": "r1", "author": {"displayName": "Ben"}, "deleted": True}
-    _mock_comment_services(
-        monkeypatch, pages=[{"comments": [_comment("c1", replies=[deleted_reply])]}]
     )
 
     result = json.loads(google_docs.google_docs_list_comments("doc123"))
 
-    assert result["comments"][0]["replies"] == []
+    assert [comment["id"] for comment in result["comments"]] == ["c1"]
+    assert [reply["id"] for reply in result["comments"][0]["replies"]] == ["r2"]
+    assert result["unresolved_count"] == 1
+
+
+def test_list_comments_keeps_an_anonymous_author_as_none(monkeypatch):
+    head = _post("c1-head")
+    head["author"] = {"anonymous": True}
+    _mock_comment_document(monkeypatch, comments=[_thread("c1", head=head)])
+
+    result = json.loads(google_docs.google_docs_list_comments("doc123"))
+
+    assert result["comments"][0]["author"] is None
+
+
+def test_list_comments_caps_at_max_results(monkeypatch):
+    _mock_comment_document(monkeypatch, comments=[_thread(f"c{i}") for i in range(5)])
+
+    result = json.loads(google_docs.google_docs_list_comments("doc123", max_results=3))
+
+    assert [comment["id"] for comment in result["comments"]] == ["c0", "c1", "c2"]
+    assert result["has_more"] is True
+    assert result["truncated"] is False
 
 
 def test_list_comments_truncates_to_the_output_limit(monkeypatch):
     monkeypatch.setattr(google_docs, "get_tool_max_output_length", lambda: 1500)
-    _mock_comment_services(
-        monkeypatch, pages=[{"comments": [_comment(f"c{i}") for i in range(20)]}]
-    )
+    _mock_comment_document(monkeypatch, comments=[_thread(f"c{i}") for i in range(20)])
 
     raw = google_docs.google_docs_list_comments("doc123")
 
@@ -865,13 +881,11 @@ def test_list_comments_truncates_to_the_output_limit(monkeypatch):
 
 
 def test_list_comments_maps_a_document_that_cannot_be_opened(monkeypatch):
-    docs, drive = _mock_comment_services(monkeypatch)
-    docs.documents.return_value.get.return_value.execute.side_effect = _not_found()
+    _mock_comment_document(monkeypatch, error=_not_found())
 
     result = json.loads(google_docs.google_docs_list_comments("doc123"))
 
     assert result["message"].startswith("Google Docs could not open this document")
-    drive.comments.return_value.list.assert_not_called()
 
 
 def test_list_comments_rejects_a_title_without_calling_the_api(monkeypatch):
@@ -883,75 +897,62 @@ def test_list_comments_rejects_a_title_without_calling_the_api(monkeypatch):
     get_service.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        _not_found(),
-        _http_error(
-            403,
-            {
-                "error": {
-                    "code": 403,
-                    "message": "The user has not granted the app access.",
-                    "errors": [{"reason": "appNotAuthorizedToFile"}],
-                }
-            },
-        ),
-    ],
-)
-def test_list_comments_explains_drive_access_that_does_not_cover_the_document(
-    monkeypatch, error
-):
-    _mock_comment_services(monkeypatch, list_error=error)
+def test_list_comments_explains_an_account_that_cannot_see_comments(monkeypatch):
+    service, _ = _mock_docs_service(monkeypatch)
+    get = service.documents.return_value.get
+    # Refused with comments, opened without them.
+    get.return_value.execute.side_effect = [_forbidden(), {"documentId": "doc123"}]
 
     result = json.loads(google_docs.google_docs_list_comments("doc123"))
 
     assert result["status"] == "error"
     message = result["message"]
     assert message.startswith("The document opened, but its comments could not")
-    assert "only documents created through this app or granted to it" in message
+    assert "may have only view access" in message
     assert "google_docs_get_document" in message
-    assert "Google API response: HTTP " in message
+    assert get.call_args_list[1].kwargs == {
+        "documentId": "doc123",
+        "fields": "documentId",
+    }
 
 
-def test_list_comments_explains_an_account_without_comment_access(monkeypatch):
-    _mock_comment_services(
-        monkeypatch,
-        list_error=_http_error(
-            403,
-            {
-                "error": {
-                    "code": 403,
-                    "message": "Insufficient permissions for this file.",
-                    "errors": [{"reason": "insufficientFilePermissions"}],
-                }
-            },
-        ),
-    )
+def test_list_comments_maps_a_403_for_a_document_that_cannot_be_opened(
+    monkeypatch,
+):
+    service, _ = _mock_docs_service(monkeypatch)
+    service.documents.return_value.get.return_value.execute.side_effect = [
+        _forbidden(),
+        _forbidden(),
+    ]
 
     result = json.loads(google_docs.google_docs_list_comments("doc123"))
 
-    assert "may have only view access" in result["message"]
+    assert result["message"].startswith("Google Docs could not open this document")
 
 
 def test_list_comments_keeps_the_raw_error_for_other_failures(monkeypatch):
-    _mock_comment_services(
+    _mock_comment_document(
         monkeypatch,
-        list_error=_http_error(
-            403,
-            {
-                "error": {
-                    "code": 403,
-                    "message": "Rate limit exceeded",
-                    "errors": [{"reason": "userRateLimitExceeded"}],
-                }
-            },
+        error=_http_error(
+            429,
+            {"error": {"code": 429, "message": "Quota exceeded"}},
         ),
     )
 
     result = json.loads(google_docs.google_docs_list_comments("doc123"))
 
-    assert result["message"] == (
-        "Could not read the document's comments: HTTP 403 Rate limit exceeded "
-        "(reason: userRateLimitExceeded)"
-    )
+    assert result["status"] == "error"
+    assert "429" in result["message"]
+
+
+def test_list_comments_keeps_the_error_for_a_rate_limited_403(monkeypatch):
+    service, _ = _mock_docs_service(monkeypatch)
+    get = service.documents.return_value.get
+    get.return_value.execute.side_effect = _forbidden(["userRateLimitExceeded"])
+
+    result = json.loads(google_docs.google_docs_list_comments("doc123"))
+
+    assert "view access" not in result["message"]
+    assert "userRateLimitExceeded" in result["message"]
+    # No second request to tell access problems apart.
+    assert get.call_count == 1

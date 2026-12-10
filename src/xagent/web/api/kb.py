@@ -113,7 +113,11 @@ from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
 from ...core.tools.core.RAG_tools.pipelines.document_search import (
     resolve_search_model_ids,
 )
-from ...core.tools.core.RAG_tools.pipelines.web_ingestion import FileHandlerResult
+from ...core.tools.core.RAG_tools.pipelines.web_ingestion import (
+    WEB_PAGE_CRAWLED_PREFIX,
+    WEB_PAGE_METADATA_END,
+    FileHandlerResult,
+)
 from ...core.tools.core.RAG_tools.progress import get_progress_manager
 from ...core.tools.core.RAG_tools.storage.contracts import DocumentRecord
 from ...core.tools.core.RAG_tools.storage.factory import (
@@ -1661,28 +1665,18 @@ async def _rollback_failed_cloud_ingestion(
         raise RollbackFailureError(message) from exc
 
 
-def _get_file_sha256(file_path: Path) -> str:
-    """Compute SHA256 hash for a local file."""
-    hash_obj = hashlib.sha256()
-    with file_path.open("rb") as file_obj:
-        while True:
-            chunk = file_obj.read(1024 * 1024)
-            if not chunk:
-                break
-            hash_obj.update(chunk)
-    return hash_obj.hexdigest()
-
-
 def _web_page_comparison_sha256(file_path: Path) -> str:
     """Hash a stored web page for change detection, ignoring its crawl time.
 
-    Web pages start with a metadata block that ends at the first line that is
-    exactly ``---``. The ``**Crawled:** ...`` line inside that block changes on
-    every crawl, so it is left out of the hash; every other byte counts. A
-    ``**Crawled:** `` line after the block is page content and is hashed. A file
-    without a ``---`` line has no metadata block, so nothing is skipped.
+    Web pages are written by ``render_web_page_markdown`` and start with a
+    metadata block that ends at the first line that is exactly ``---``. The
+    ``**Crawled:** ...`` line inside that block changes on every crawl, so it is
+    left out of the hash; every other byte counts. A ``**Crawled:** `` line after
+    the block is page content and is hashed. A file without a ``---`` line has no
+    metadata block, so nothing is skipped.
     """
-    crawled_prefix = b"**Crawled:** "
+    crawled_prefix = WEB_PAGE_CRAWLED_PREFIX.encode("utf-8")
+    metadata_end = WEB_PAGE_METADATA_END.encode("utf-8")
     skipping = hashlib.sha256()
     complete = hashlib.sha256()
     in_metadata = True
@@ -1692,7 +1686,7 @@ def _web_page_comparison_sha256(file_path: Path) -> str:
         for line in file_obj:
             complete.update(line)
             if in_metadata:
-                if line.rstrip(b"\r\n") == b"---":
+                if line.rstrip(b"\r\n") == metadata_end:
                     in_metadata = False
                     has_metadata_block = True
                 elif not crawled_skipped and line.startswith(crawled_prefix):
@@ -1705,6 +1699,20 @@ def _web_page_comparison_sha256(file_path: Path) -> str:
 def _escape_like(value: str) -> str:
     """Escape ``\\``, ``_`` and ``%`` for a LIKE pattern using ``ESCAPE '\\'``."""
     return value.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+
+
+def _hex_prefix_upper_bound(prefix: str) -> Optional[str]:
+    """Return the smallest hex string of the same length that is greater than ``prefix``.
+
+    ``prefix`` is lowercase hex. A string starting with ``prefix`` sorts at or
+    above ``prefix`` and below the result, because the bounds differ from it only
+    in hex digits, which collations order as 0-9, a-f and never skip. Returns
+    ``None`` when ``prefix`` is all ``f`` and no such string exists.
+    """
+    value = int(prefix, 16) + 1
+    if value >= 16 ** len(prefix):
+        return None
+    return f"{value:0{len(prefix)}x}"
 
 
 def _find_existing_web_file_record(
@@ -1720,7 +1728,8 @@ def _find_existing_web_file_record(
     An exact ``filename`` match wins. Otherwise the page may have been stored
     under a different title: the file name is ``<url_hash>_<title>.md`` and
     ``url_hash`` identifies the page, so look for the same user's file with that
-    prefix inside this knowledge base's upload directory. The directory
+    prefix inside this knowledge base's upload directory. The prefix is matched
+    with a hex range on the filename index plus an exact LIKE. The directory
     condition keeps a renamed knowledge base's files from being claimed by a new
     one that happens to produce the same ``url_hash``.
     """
@@ -1744,13 +1753,23 @@ def _find_existing_web_file_record(
             collection_is_sanitized=True,
         )
     )
+    upper_bound = _hex_prefix_upper_bound(url_hash)
+    filename_filters = [
+        # LIKE cannot use ix_uploaded_files_filename under the database's
+        # collation, so a hex-only range bounds the lookup on the index; the
+        # LIKE keeps exactly "<url_hash>_*.md".
+        UploadedFile.filename >= url_hash,
+        UploadedFile.filename.like(f"{_escape_like(url_hash)}\\_%.md", escape="\\"),
+    ]
+    if upper_bound is not None:
+        filename_filters.append(UploadedFile.filename < upper_bound)
     candidates = (
         db_session.query(UploadedFile)
         .filter(
             UploadedFile.user_id == user_id,
-            UploadedFile.filename.like(f"{_escape_like(url_hash)}\\_%.md", escape="\\"),
+            *filename_filters,
             UploadedFile.storage_path.like(
-                f"{_escape_like(collection_dir)}{os.sep}%", escape="\\"
+                f"{_escape_like(collection_dir + os.sep)}%", escape="\\"
             ),
         )
         .order_by(

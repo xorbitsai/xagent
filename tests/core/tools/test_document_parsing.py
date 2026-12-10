@@ -42,6 +42,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_BUSY,
     REASON_NO_TEXT,
     REASON_PDF_NO_PAGES,
+    REASON_PDF_PARSE_FAILED,
     REASON_PDF_PASSWORD,
     REASON_PDF_TOO_MANY_PAGES,
     REASON_REJECTED,
@@ -1825,6 +1826,91 @@ class TestParseDocumentWithoutLocalDeepdoc:
         assert result.metadata["deepdoc_backend"] == "local"
         assert len(local_parser.calls) == 1
 
+    async def test_a_502_that_judged_the_document_reaches_the_caller_as_final(
+        self, monkeypatch, pdf
+    ):
+        """The service's own verdict survives the trip out of the client.
+
+        A 502 ``pdf_parse_failed`` says its parser gave up on this document, so
+        a knowledge base import that has nothing to fall back on is told not to
+        wait for the same answer again.
+        """
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+
+        def handler(request):
+            return httpx.Response(
+                502,
+                headers={"x-should-retry": "false"},
+                json={
+                    "error": {
+                        "message": "DeepDoc failed to parse the document: boom",
+                        "type": "server_error",
+                        "param": None,
+                        "code": "pdf_parse_failed",
+                    }
+                },
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        def tripwire(self, ext):
+            raise AssertionError("local DeepDoc must not be used for this PDF")
+
+        monkeypatch.setattr(DeepDocParser, "_get_parser_for_ext", tripwire)
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        causes = []
+        cause = excinfo.value.__cause__
+        while cause is not None:
+            if isinstance(cause, DeepDocRemoteUnavailableError):
+                causes.append(cause)
+            cause = cause.__cause__
+
+        assert [(error.reason, error.retryable) for error in causes] == [
+            (REASON_PDF_PARSE_FAILED, False)
+        ]
+
+    async def test_a_502_that_judged_the_document_still_falls_back_locally(
+        self, monkeypatch, pdf
+    ):
+        """The verdict only matters where there is no local parser to fall back on."""
+        monkeypatch.delenv(LOCAL_PDF_SWITCH_ENV, raising=False)
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        local_parser = FakeLocalPdfParser(
+            [
+                {
+                    "layout_type": "text",
+                    "text": "Locally recognised",
+                    "positions": [[1, 10, 20, 30, 40]],
+                }
+            ]
+        )
+        monkeypatch.setattr(
+            DeepDocParser, "_get_parser_for_ext", lambda self, ext: local_parser
+        )
+
+        def handler(request):
+            return httpx.Response(
+                502,
+                headers={"x-should-retry": "false"},
+                json={"error": {"message": "refused", "code": "pdf_parse_failed"}},
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        result = await parse_document(kb_parse_args(pdf))
+
+        assert result.metadata["deepdoc_backend"] == "local"
+        assert [segment.text for segment in result.text_segments] == [
+            "Locally recognised"
+        ]
+        assert len(local_parser.calls) == 1
+
 
 class TestEndToEndRemoteRejection:
     """The real parser chain, with only the HTTP transport faked."""
@@ -1865,6 +1951,54 @@ class TestEndToEndRemoteRejection:
             "one request" in document.text
         )
         assert "--- Page 1 ---\nRecognisable first page" in document.text
+
+    def test_a_failed_parser_is_not_asked_again(self, monkeypatch, tmp_path):
+        """A 502 that judged the document costs one upload and no wait.
+
+        The whole chain runs for real -- the client, the parser and
+        ``extract_document`` -- with only the transport faked, so the note the
+        model reads is what the service's own verdict turns into.
+        """
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        monkeypatch.setenv(WAIT_SECONDS_ENV, "90")
+        pdf = write_pdf(tmp_path / "report.pdf", ["Text layer first page", None])
+        clock = FakeRetryClock()
+        monkeypatch.setattr(workspace_file_tool, "time", clock)
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(
+                502,
+                headers={"x-should-retry": "false"},
+                json={
+                    "error": {
+                        "message": "DeepDoc failed to parse the document: boom",
+                        "type": "server_error",
+                        "param": None,
+                        "code": "pdf_parse_failed",
+                    }
+                },
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        def tripwire(self, ext):
+            raise AssertionError("local DeepDoc must not be used for this PDF")
+
+        monkeypatch.setattr(DeepDocParser, "_get_parser_for_ext", tripwire)
+
+        document = extract_document(str(pdf))
+
+        assert len(requests) == 1
+        assert clock.sleeps == []
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_PDF_PARSE_FAILED})."
+        )
+        assert "--- Page 1 ---\nText layer first page" in document.text
 
 
 class TestPythonDocxFallback:

@@ -34,7 +34,7 @@ Two facts shape this design:
   budget leaves enough for another attempt (see
   [the local-models switch](#the-local-models-switch)). A background knowledge
   base import may instead re-run the whole job later under its own retry
-  policy.
+  policy, when the failure was one another attempt could fix.
 - On remote failure, parsing automatically falls back to local inference, so an
   outage of the remote service costs a warning rather than the ingest. That is
   not a promise that the local pass succeeds: a file local parsing cannot read
@@ -127,12 +127,14 @@ flowchart TD
 What the caller does with those outcomes is its own business. Knowledge base
 import chunks the `ParseResult`, embeds the chunks and stores them in LanceDB;
 on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
-and a background import follows its own retry policy. `extract_document` uses
-the parser's result as it is while the local models are on: it joins the
-recognized text, each table's HTML and each figure's real caption into one
-string, and an empty join is an error rather than an empty document, except
-that a `.docx` gets one more try through python-docx first. The text layer in
-the second graph is the local-models-off path only.
+and a background import waits and runs the job again when the error says the
+next attempt may succeed — a busy or unreachable service. A failure the service
+marked as final, its own parser giving up on the document, is reported at once
+instead. `extract_document` uses the parser's result as it is while the local
+models are on: it joins the recognized text, each table's HTML and each figure's
+real caption into one string, and an empty join is an error rather than an empty
+document, except that a `.docx` gets one more try through python-docx first. The
+text layer in the second graph is the local-models-off path only.
 
 ### 4.2 Sequence (remote success path)
 
@@ -230,14 +232,19 @@ instantiated. What a read through `extract_document` does with that differs:
   handed to the model says why full recognition was unavailable, which pages
   have no readable text (scanned pages, typically), and which pages were not
   read at all.
-  The reason itself is the client's own wording: a gateway reason code the
-  client recognizes becomes a sentence naming the cause (too many pages, pixel
-  budget, unreadable, no pages, password, damaged page structure), and a 400
-  whose cause the client could not name — an unknown code, an unknown gateway
-  sentence, or a body it cannot read — becomes that same generic refusal plus
-  the page count read from the text layer, with the service's page limit added
-  when the PDF is over it. The count is background, not a diagnosis. The
-  service's original message is never passed on.
+  The reason itself is the client's own wording: a cause the service names —
+  with a reason code in the error's `code`, or with one of its own fixed
+  sentences on `invalid_ocr_document` — becomes a sentence naming it (too many
+  pages, pixel budget, unreadable, no pages, password, damaged page structure),
+  and a 400 whose cause the client could not name — an unknown code, an unknown
+  gateway sentence, or a body it cannot read — becomes that same generic refusal
+  plus the page count read from the text layer, with the service's page limit
+  added when the PDF is over it. The count is background, not a diagnosis.
+  The service's original message is never passed on.
+  A 5xx is normally retryable, but one that says its own parser gave up on this
+  PDF — `pdf_parse_failed`, or the `x-should-retry: false` the service sends
+  with it — is final, so the read answers from the text layer without a second
+  upload and the note names the parser's failure.
 - Every other caller, knowledge base import included, **fails** with that
   reason: no local pass and no text-layer fallback. The parser logs the reason
   on the way out.
@@ -280,7 +287,9 @@ Response 200 application/json:
 }
 
 Errors: 400 non-PDF upload, invalid kwargs, or a render exceeding the size
-        budget; 401 auth failure; 500 inference failure.
+        budget; 401 auth failure; 5xx for a failure on the service's side,
+        among them 502 with ``pdf_parse_failed`` and ``x-should-retry: false``
+        when its own parser gave up on the document.
 ```
 
 Details the client codes against, all verified against a live server:

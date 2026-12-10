@@ -3069,15 +3069,17 @@ def _fail_recognition_on(
 
 
 def _refuse_recognition_at_http(
-    monkeypatch, answers: list[tuple[int, dict[str, str]]]
+    monkeypatch,
+    answers: list[tuple[int, dict[str, str]] | tuple[int, dict[str, str], object]],
 ) -> list[object]:
     """Answer the remote client's requests from ``answers``, one per request.
 
     Only the HTTP transport is faked: the client, the parser's routing and the
     job's handling of each answer are the real ones, so a test here sees the
-    same ``Retry-After`` the service would have sent. A request past the answers
-    is an error rather than a silent success: every test using this counts how
-    often recognition was really asked.
+    same ``Retry-After`` the service would have sent. A third element, when
+    given, is the JSON body; without one the answer is a bare ``detail``. A
+    request past the answers is an error rather than a silent success: every
+    test using this counts how often recognition was really asked.
     """
     import httpx
 
@@ -3093,9 +3095,12 @@ def _refuse_recognition_at_http(
 
     def handler(request):
         requests.append(request)
-        status, headers = remaining.pop(0)
+        status, headers, *body = remaining.pop(0)
         return httpx.Response(
-            status, headers=headers, json={"detail": "refused"}, request=request
+            status,
+            headers=headers,
+            json=body[0] if body else {"detail": "refused"},
+            request=request,
         )
 
     def with_mock_transport(*args, **kwargs):
@@ -3211,6 +3216,71 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
             target_path=str(target_file),
             generation_id=generation_id,
         )
+    finally:
+        db.close()
+
+
+def test_kb_document_job_fails_at_once_when_the_parser_failed_on_the_document(
+    tmp_path, monkeypatch
+):
+    """A 502 that judged the document is final: the job reports, it does not wait.
+
+    The service answers a document its own parser gave up on with
+    ``pdf_parse_failed`` and ``x-should-retry: false``, so waiting would only
+    re-upload a document that fails the same way. Nothing is deferred and no
+    attempt is counted; the import fails with the reason the client reported.
+    """
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    requests = _refuse_recognition_at_http(
+        monkeypatch,
+        [
+            (
+                502,
+                {"x-should-retry": "false"},
+                {
+                    "error": {
+                        "message": "DeepDoc failed to parse the document: boom",
+                        "type": "server_error",
+                        "param": None,
+                        "code": "pdf_parse_failed",
+                    }
+                },
+            )
+        ],
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-parser-failed.db")
+    db = SessionLocal()
+    try:
+        user, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-parser-failed",
+            collection="parser_failed_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobHandlerError) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.retryable is False
+        assert raised.value.result["message"] == (
+            "Document recognition failed for this document: "
+            "the recognition service's parser failed on this PDF, and retrying "
+            "would fail the same way"
+        )
+        # Asked once, no wait booked, and the upload rolled back like any other
+        # terminal recognition failure.
+        assert len(requests) == 1
+        assert _listed_document_ids("parser_failed_kb", int(user.id)) == []
+        assert _collection_metadata("parser_failed_kb") is None
+        assert not staged_file.exists()
+        assert not target_file.exists()
+        db.refresh(job)
+        assert _DEEPDOC_REMOTE_ATTEMPTS_KEY not in job.payload
     finally:
         db.close()
 

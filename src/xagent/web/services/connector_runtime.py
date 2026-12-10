@@ -1033,7 +1033,11 @@ def _load_visible_runtime_connectors(
     own_mcp = (
         db.query(MCPServer)
         .join(UserMCPServer, MCPServer.id == UserMCPServer.mcpserver_id)
-        .filter(UserMCPServer.user_id == user_id, UserMCPServer.is_active)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            UserMCPServer.is_active,
+            MCPServer.pending_connect_until.is_(None),
+        )
         .all()
     )
     mcp_by_id = {int(s.id): s for s in own_mcp}

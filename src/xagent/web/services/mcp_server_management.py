@@ -141,7 +141,10 @@ def _visible_mcp_listing(
     own = (
         db.query(MCPServer, UserMCPServer)
         .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(UserMCPServer.user_id == user_id)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            MCPServer.pending_connect_until.is_(None),
+        )
         .all()
     )
     own_ids = {int(server.id) for server, _link in own}
@@ -241,7 +244,11 @@ def resolve_holder_connector(
     row = (
         db.query(MCPServer, UserMCPServer)
         .join(UserMCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-        .filter(UserMCPServer.user_id == user_id, MCPServer.id == server_id)
+        .filter(
+            UserMCPServer.user_id == user_id,
+            MCPServer.id == server_id,
+            MCPServer.pending_connect_until.is_(None),
+        )
         .one_or_none()
     )
     if row is not None:

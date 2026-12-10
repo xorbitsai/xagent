@@ -6582,6 +6582,8 @@ class WebToolConfig(BaseToolConfig):
         self,
         team_mcp_ids: frozenset[int],
         actor_private_servers: Mapping[int, str] | None = None,
+        *,
+        include_pending: bool = False,
     ) -> Any:
         """Compile the production semi-join query for visible MCP servers.
 
@@ -6596,6 +6598,11 @@ class WebToolConfig(BaseToolConfig):
         lives here so every caller of this query gets it. A caller that already
         resolved the hook passes its answer; otherwise it is resolved here,
         and a hook failure raises the seam's typed error.
+
+        A provisional server (``pending_connect_until`` set) is left out, so a
+        task never loads it, whatever grant it holds and whatever the agent
+        selects. Only a caller that starts one server on purpose to list its
+        tools passes ``include_pending``; no task path does.
         """
         from ...web.models.mcp import MCPServer
         from ..services.actor_private_mcp import (
@@ -6618,9 +6625,13 @@ class WebToolConfig(BaseToolConfig):
         )
         if excluded:
             query = query.filter(MCPServer.id.notin_(excluded))
+        if not include_pending:
+            query = query.filter(MCPServer.pending_connect_until.is_(None))
         return query.order_by(MCPServer.id)
 
-    async def load_mcp_server_config(self, server_id: int) -> Dict[str, Any] | None:
+    async def load_mcp_server_config(
+        self, server_id: int, *, include_pending: bool = False
+    ) -> Dict[str, Any] | None:
         """Build one visible server's config exactly as a task would, uncached.
 
         Returns None when the server is not visible to this config's user.
@@ -6629,7 +6640,12 @@ class WebToolConfig(BaseToolConfig):
         """
         if self._user_id is None:
             return None
-        for config in await self._load_mcp_server_configs(only_server_id=server_id):
+        # The extra keyword is passed only when asked for, so a caller that
+        # replaces the loader keeps working.
+        extra: dict[str, Any] = {"include_pending": True} if include_pending else {}
+        for config in await self._load_mcp_server_configs(
+            only_server_id=server_id, **extra
+        ):
             inner = config.get("config")
             unavailable_id = inner.get("server_id") if isinstance(inner, dict) else None
             if server_id in (config.get("id"), unavailable_id):
@@ -6637,7 +6653,7 @@ class WebToolConfig(BaseToolConfig):
         return None
 
     async def _load_mcp_server_configs(
-        self, *, only_server_id: int | None = None
+        self, *, only_server_id: int | None = None, include_pending: bool = False
     ) -> List[Dict[str, Any]]:
         """Load MCP server configurations visible to this run: the user's
         personal servers, unioned with the governing agent's team-owned
@@ -6650,7 +6666,8 @@ class WebToolConfig(BaseToolConfig):
         ``only_server_id`` narrows the visible set to that one server before
         any credential is resolved, for a caller that starts a single
         connector outside a task (services/mcp_connector_session.py). Tasks
-        never pass it."""
+        never pass it, nor ``include_pending``, which lets that caller start a
+        provisional server (``MCPServer.pending_connect_until``)."""
         self._mcp_oauth_diagnostics = []
         self._mcp_actor_stdio_session_identities = {}
         self._reset_mcp_config_load_cache_state()
@@ -6691,8 +6708,11 @@ class WebToolConfig(BaseToolConfig):
                 warn_team_env_hook_missing_once,
             )
 
+            visible_extra: dict[str, Any] = (
+                {"include_pending": True} if include_pending else {}
+            )
             visible_query = self._visible_mcp_server_query(
-                team_mcp_ids, actor_private_servers
+                team_mcp_ids, actor_private_servers, **visible_extra
             )
             if only_server_id is not None:
                 from ...web.models.mcp import MCPServer

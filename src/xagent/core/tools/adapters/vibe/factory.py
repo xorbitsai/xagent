@@ -1503,6 +1503,8 @@ class ToolFactory:
                 query = query.join(
                     UserMCPServer, MCPServer.id == UserMCPServer.mcpserver_id
                 ).filter(UserMCPServer.user_id == user_id, UserMCPServer.is_active)
+            # A provisional server (pending_connect_until) is never loaded.
+            query = query.filter(MCPServer.pending_connect_until.is_(None))
 
             # This shared layer is resolved purely on user_id and is
             # outside team governance: the query above is already

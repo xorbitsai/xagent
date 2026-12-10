@@ -4478,7 +4478,10 @@ def get_mcp_servers(
         user_mcps = (
             db.query(UserMCPServer, MCPServer)
             .join(MCPServer, UserMCPServer.mcpserver_id == MCPServer.id)
-            .filter(UserMCPServer.user_id == effective_user_id)
+            .filter(
+                UserMCPServer.user_id == effective_user_id,
+                MCPServer.pending_connect_until.is_(None),
+            )
             .order_by(MCPServer.created_at.desc())
             .all()
         )

@@ -209,6 +209,9 @@ interface ProcessedStep {
   filePath?: string;
   actions: StepAction[];
   agentExecution?: AgentExecutionSummary;
+  // Set where the step is given the generic "Thinking" name because it has no
+  // name of its own (a ReAct turn's step).
+  isGenericName?: boolean;
 }
 
 interface TraceEventRendererProps {
@@ -221,11 +224,11 @@ interface TraceEventRendererProps {
   // Steps that would open on mount (running, failed, paused, interrupted) start
   // folded instead. `defaultExpandSteps` still wins for a caller that sets both.
   collapseSteps?: boolean;
-  // Set by a caller that shows the turn's live state itself (the chat's status
-  // line, then the streaming answer). A running step titled only with the
-  // generic "Thinking" label then waits until it has a process to show, and is
-  // titled "Thought process" instead, so the state is not shown twice.
-  holdGenericLiveStep?: boolean;
+  // Set by a caller that shows the turn's state itself (the chat's status line,
+  // then the answer). A step with only the generic "Thinking" name is then
+  // drawn only once it has a process to show, and is titled "Thought process"
+  // whatever its status, so the state is not shown twice.
+  holdGenericStep?: boolean;
 }
 
 export interface AgentExecutionSummary {
@@ -526,6 +529,7 @@ export function processTraceEvents(
 
       if (toolCallsOnly && !step.stepName) {
         step.stepName = t('traceEventRenderer.toolCallsLabel');
+        step.isGenericName = false;
         step.status = 'running';
       }
 
@@ -556,9 +560,9 @@ export function processTraceEvents(
         const delegatedAgentName = isDelegatedChildEvent && typeof eventData.agent_name === 'string'
           ? eventData.agent_name
           : '';
-        step.stepName = delegatedAgentName
-          || (eventData.step_name as string)
-          || (event.event_type === 'react_task_start' ? t('traceEventRenderer.taskExecution') : '');
+        const ownName = delegatedAgentName || (eventData.step_name as string) || '';
+        step.isGenericName = !ownName && event.event_type === 'react_task_start';
+        step.stepName = ownName || (step.isGenericName ? t('traceEventRenderer.taskExecution') : '');
         step.description = (eventData.description as string) || (eventData.task as string) || '';
         step.status = 'running';
 
@@ -617,6 +621,7 @@ export function processTraceEvents(
         if (message) {
           if (!step.stepName) {
             step.stepName = t('traceEventRenderer.taskExecution');
+            step.isGenericName = true;
           }
           if (step.status === 'pending') {
             step.status = 'running';
@@ -645,6 +650,7 @@ export function processTraceEvents(
           t('traceEventRenderer.unknownWorker')
         );
         step.stepName = t('traceEventRenderer.workforceDelegation');
+        step.isGenericName = false;
         step.description = t('traceEventRenderer.delegateToWorker', { worker: workerName });
         step.status = 'running';
         step.actions.push({
@@ -753,6 +759,7 @@ export function processTraceEvents(
           // A truncated history may omit the original task start. Keep the
           // terminal outcome in a visible, named fallback step.
           step.stepName = t('traceEventRenderer.taskExecution');
+          step.isGenericName = true;
         }
 
         if (toolName && !settlementStartTarget) {
@@ -854,6 +861,7 @@ export function processTraceEvents(
             (!endInvocationId ? findLastRunningAction(step, 'tool') : null);
         if (isSettlementEvent(event) && !action && !step.stepName) {
           step.stepName = t('traceEventRenderer.taskExecution');
+          step.isGenericName = true;
         }
         if (action) {
           action.status = 'completed';
@@ -987,6 +995,7 @@ export function processTraceEvents(
               delete settlementTarget.data.output;
             } else if (!step.stepName) {
               step.stepName = t('traceEventRenderer.taskExecution');
+              step.isGenericName = true;
             }
           } else {
             const lastTool =
@@ -1661,7 +1670,7 @@ function StepActionItem({
   if (displayAction.type === 'llm') {
     return (
       <div className="group transition-all duration-300">
-        {displayAction.data.reasoning && (
+        {llmActionShowsReasoning(displayAction) && (
           <MarkdownRenderer
             content={formatActionContent(
               displayAction.data.reasoning,
@@ -1676,7 +1685,7 @@ function StepActionItem({
               "
           />
         )}
-        {displayAction.status === 'failed' && displayAction.data.error && (
+        {llmActionShowsError(displayAction) && (
           <div className="text-red-400 text-sm mt-1 whitespace-pre-wrap">
             {t('traceEventRenderer.errorLabel')}{formatActionContent(
               displayAction.data.error,
@@ -1812,38 +1821,33 @@ function StepActionItem({
   );
 }
 
-// A ReAct turn's step has no name of its own, so it is titled with the generic
-// "Thinking" label. See `holdGenericLiveStep` for what a caller does with it.
-function isLiveGenericStep(step: ProcessedStep, genericTitle: string): boolean {
-  return (
-    (step.status === 'running' || step.status === 'pending') &&
-    step.stepName === genericTitle &&
-    !step.description &&
-    !step.agentExecution
-  );
+// A step with no name of its own (a ReAct turn's step) is titled with the
+// generic "Thinking" name. See `holdGenericStep` for what a caller does with it.
+function isGenericStep(step: ProcessedStep): boolean {
+  return Boolean(step.isGenericName) && !step.description && !step.agentExecution;
 }
 
-// An LLM action draws only its reasoning or its error, so one with neither
-// draws nothing: a held live generic step holding only such calls has nothing
-// to show yet.
-function isBlankLlmAction(action: StepAction): boolean {
-  return (
-    action.type === 'llm' &&
-    !action.data.reasoning &&
-    !(action.status === 'failed' && action.data.error)
-  );
+// What an LLM action draws: its reasoning, and the error of a failed call.
+// StepActionItem renders from these, and a held generic step is shown only
+// once one of its actions draws something.
+function llmActionShowsReasoning(action: StepAction): boolean {
+  return Boolean(action.data.reasoning);
 }
 
-function getProcessActions(
-  step: ProcessedStep,
-  genericTitle: string,
-  holdGenericLiveStep: boolean,
-): StepAction[] {
-  const isLiveGeneric = holdGenericLiveStep && isLiveGenericStep(step, genericTitle);
+function llmActionShowsError(action: StepAction): boolean {
+  return action.status === 'failed' && Boolean(action.data.error);
+}
+
+function llmActionHasVisibleContent(action: StepAction): boolean {
+  return llmActionShowsReasoning(action) || llmActionShowsError(action);
+}
+
+function getProcessActions(step: ProcessedStep, holdGenericStep: boolean): StepAction[] {
+  const dropsBlankLlmCalls = holdGenericStep && isGenericStep(step);
   return step.actions.filter(
     (action) =>
       !action.data.workforceSummary &&
-      !(isLiveGeneric && isBlankLlmAction(action)),
+      !(dropsBlankLlmCalls && action.type === 'llm' && !llmActionHasVisibleContent(action)),
   );
 }
 
@@ -1856,14 +1860,71 @@ function getWorkforceSummaries(step: ProcessedStep): StepAction[] {
   );
 }
 
-// A live generic step with nothing to show yet would render as a lone spinner
-// labelled "Thinking", so a held one waits until it has a process of its own.
-function isEmptyLiveGenericStep(step: ProcessedStep, genericTitle: string): boolean {
+// A generic step with nothing to show would render as a bare spinner or status
+// icon next to the generic name, so a held one is left out until it has some.
+function isBlankGenericStep(step: ProcessedStep): boolean {
   return (
-    isLiveGenericStep(step, genericTitle) &&
-    getProcessActions(step, genericTitle, true).length === 0 &&
+    isGenericStep(step) &&
+    getProcessActions(step, true).length === 0 &&
     getWorkforceSummaries(step).length === 0
   );
+}
+
+interface VisibleTraceOptions {
+  events: TraceEvent[];
+  taskStatus?: string;
+  toolCallsOnly?: boolean;
+  holdGenericStep?: boolean;
+  hasExecutionPlanAction?: boolean;
+}
+
+function useVisibleTrace({
+  events,
+  taskStatus,
+  toolCallsOnly = false,
+  holdGenericStep = false,
+  hasExecutionPlanAction = false,
+}: VisibleTraceOptions) {
+  const sanitizedEvents = useMemo(() => sanitizeTraceEvents(events), [events]);
+  const processStatus = resolveTraceProcessStatus({
+    taskStatus,
+    traceEvents: sanitizedEvents,
+  });
+  const processedSteps = useProcessedSteps(sanitizedEvents, processStatus, toolCallsOnly);
+  const steps = useMemo(
+    () => holdGenericStep
+      ? processedSteps.filter((step) => !isBlankGenericStep(step))
+      : processedSteps,
+    [processedSteps, holdGenericStep],
+  );
+
+  const skillSelection = useMemo(() => {
+    for (let i = sanitizedEvents.length - 1; i >= 0; i--) {
+      const event = sanitizedEvents[i];
+      if (event.event_type === 'skill_select_end') {
+        if (event.data?.selected && event.data?.skill_name) {
+          return event.data.skill_name as string;
+        }
+        return null;
+      }
+    }
+    return null;
+  }, [sanitizedEvents]);
+
+  const hasExecutionPlan = useMemo(
+    () => sanitizedEvents.some(isDagExecutionEvent),
+    [sanitizedEvents],
+  );
+
+  const hasVisibleContent =
+    steps.length > 0 || Boolean(skillSelection) || (hasExecutionPlan && hasExecutionPlanAction);
+
+  return { sanitizedEvents, steps, skillSelection, hasExecutionPlan, hasVisibleContent };
+}
+
+/** Whether TraceEventRenderer, given the same props, draws anything at all. */
+export function useTraceHasVisibleContent(options: VisibleTraceOptions): boolean {
+  return useVisibleTrace(options).hasVisibleContent;
 }
 
 // Step Item Component
@@ -1879,7 +1940,7 @@ interface StepItemProps {
   onAgentExecutionClick?: (execution: AgentExecutionSummary) => void;
   defaultExpanded?: boolean;
   startCollapsed?: boolean;
-  holdGenericLiveStep?: boolean;
+  holdGenericStep: boolean;
 }
 
 function StepItem({
@@ -1894,7 +1955,7 @@ function StepItem({
   onAgentExecutionClick,
   defaultExpanded = false,
   startCollapsed = false,
-  holdGenericLiveStep = false,
+  holdGenericStep,
 }: StepItemProps) {
   const { t } = useI18n();
   const isCompleted = step.status === 'completed';
@@ -1911,14 +1972,12 @@ function StepItem({
   const rawTitle = filesDisabled
     ? sanitizeFilesDisabledPresentationText(step.description || step.stepName)
     : step.description || step.stepName;
-  const genericTitle = t('traceEventRenderer.taskExecution');
   const displayTitle =
-    (isCompleted && step.stepName === genericTitle && !step.description) ||
-    (holdGenericLiveStep && isLiveGenericStep(step, genericTitle))
+    isGenericStep(step) && (isCompleted || holdGenericStep)
       ? t('traceEventRenderer.thoughtProcess')
       : rawTitle;
   const workforceSummaries = getWorkforceSummaries(step);
-  const processActions = getProcessActions(step, genericTitle, holdGenericLiveStep);
+  const processActions = getProcessActions(step, holdGenericStep);
   const usesAgentInspector = Boolean(step.agentExecution && onAgentExecutionClick);
   const canExpandProcess = processActions.length > 0 && !usesAgentInspector;
   const stepTitleContent = (
@@ -2054,46 +2113,22 @@ function StepItem({
 }
 
 // Main TraceEventRenderer Component
-export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false, toolCallsOnly = false, holdGenericLiveStep = false }: TraceEventRendererProps) {
+export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, onAgentExecutionClick, defaultExpandSteps = false, collapseSteps = false, toolCallsOnly = false, holdGenericStep = false }: TraceEventRendererProps) {
   const { t } = useI18n();
   const { filesDisabled, openFilePreview, dispatch } = useApp();
-  const sanitizedEvents = useMemo(() => sanitizeTraceEvents(events), [events]);
-  const processStatus = resolveTraceProcessStatus({
+  const { sanitizedEvents, steps, skillSelection, hasExecutionPlan, hasVisibleContent } = useVisibleTrace({
+    events,
     taskStatus,
-    traceEvents: sanitizedEvents,
+    toolCallsOnly,
+    holdGenericStep,
+    hasExecutionPlanAction: Boolean(onOpenExecutionPlan),
   });
-  const processedSteps = useProcessedSteps(sanitizedEvents, processStatus, toolCallsOnly);
-  const genericStepTitle = t('traceEventRenderer.taskExecution');
-  const steps = useMemo(
-    () => holdGenericLiveStep
-      ? processedSteps.filter((step) => !isEmptyLiveGenericStep(step, genericStepTitle))
-      : processedSteps,
-    [processedSteps, genericStepTitle, holdGenericLiveStep],
-  );
   const router = useRouter();
 
 
   const handleAgentClick = useCallback((agentId: string, agentName: string) => {
     router.push(getAgentTaskHref(agentId));
   }, [router]);
-
-  const skillSelection = useMemo(() => {
-    for (let i = sanitizedEvents.length - 1; i >= 0; i--) {
-      const event = sanitizedEvents[i];
-      if (event.event_type === 'skill_select_end') {
-        if (event.data?.selected && event.data?.skill_name) {
-          return event.data.skill_name as string;
-        }
-        return null;
-      }
-    }
-    return null;
-  }, [sanitizedEvents]);
-
-  const hasExecutionPlan = useMemo(
-    () => sanitizedEvents.some(isDagExecutionEvent),
-    [sanitizedEvents],
-  );
 
   const executionPlanStepCount = useMemo(() => {
     for (let index = sanitizedEvents.length - 1; index >= 0; index -= 1) {
@@ -2186,7 +2221,7 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
 
   // With every step held back there is nothing to draw, and an empty wrapper
   // would still take its gap in the message's space-y-* stack.
-  if (steps.length === 0 && !skillSelection && !(hasExecutionPlan && onOpenExecutionPlan)) {
+  if (!hasVisibleContent) {
     return null;
   }
 
@@ -2235,7 +2270,7 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
               onAgentExecutionClick={onAgentExecutionClick}
               defaultExpanded={defaultExpandSteps || toolCallsOnly}
               startCollapsed={collapseSteps}
-              holdGenericLiveStep={holdGenericLiveStep}
+              holdGenericStep={holdGenericStep}
             />
           ))}
         </div>

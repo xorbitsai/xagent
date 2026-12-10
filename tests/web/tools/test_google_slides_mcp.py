@@ -3451,3 +3451,63 @@ def test_add_slide_adds_next_steps_to_a_400_when_it_did_not_read_the_presentatio
         "from a Google Drive link"
     )
     assert "To make this change with these tools" in result["message"]
+
+
+def test_get_presentation_shortens_speaker_notes_to_the_output_limit(monkeypatch):
+    monkeypatch.setattr(google_slides, "get_tool_max_output_length", lambda: 2000)
+    presentations = Mock()
+    presentations.get.return_value.execute.return_value = {
+        "presentationId": "pres1",
+        "title": "My Deck",
+        "slides": [
+            {
+                "objectId": f"slide{i}",
+                "pageElements": [_text_shape(f"shape{i}", f"Slide {i}")],
+                "slideProperties": _notes_page(
+                    f"notes{i}", [_text_shape(f"notes{i}", notes)]
+                ),
+            }
+            for i, notes in enumerate(["x" * 3000, "short", "y" * 3000])
+        ],
+    }
+    _mock_slides_service(monkeypatch, presentations)
+
+    raw = google_slides.google_slides_get_presentation("pres1")
+
+    assert len(raw) <= 2000
+    result = json.loads(raw)
+    # Every slide is still there, with its own text.
+    assert [slide["text"] for slide in result["slides"]] == [
+        ["Slide 0"],
+        ["Slide 1"],
+        ["Slide 2"],
+    ]
+    first, second, third = result["slides"]
+    assert first["speaker_notes_truncated"] is True
+    assert 0 < len(first["speaker_notes"]) < 3000
+    assert second["speaker_notes"] == "short"
+    assert second["speaker_notes_truncated"] is False
+    assert third["speaker_notes_truncated"] is True
+
+
+def test_get_presentation_keeps_full_notes_that_fit(monkeypatch):
+    presentations = Mock()
+    presentations.get.return_value.execute.return_value = {
+        "presentationId": "pres1",
+        "title": "My Deck",
+        "slides": [
+            {
+                "objectId": "slide1",
+                "pageElements": [],
+                "slideProperties": _notes_page(
+                    "notes1", [_text_shape("notes1", "z" * 1000)]
+                ),
+            }
+        ],
+    }
+    _mock_slides_service(monkeypatch, presentations)
+
+    result = json.loads(google_slides.google_slides_get_presentation("pres1"))
+
+    assert result["slides"][0]["speaker_notes"] == "z" * 1000
+    assert result["slides"][0]["speaker_notes_truncated"] is False

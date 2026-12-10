@@ -77,6 +77,12 @@ PNG_1X1 = base64.b64decode(
 )
 PNG_1X1_BASE64 = base64.b64encode(PNG_1X1).decode("ascii")
 
+# A JSON body nested past what the decoder can unwind, so ``response.json()``
+# raises ``RecursionError`` rather than returning a value. It is a shape a
+# gateway can produce by accident, and one this client must survive.
+DEEP_JSON_DEPTH = 100_000
+DEEP_JSON_BODY = ("[" * DEEP_JSON_DEPTH + "]" * DEEP_JSON_DEPTH).encode()
+
 
 @pytest.fixture(autouse=True)
 def remote_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -604,7 +610,11 @@ def error_transport(exc: Exception) -> httpx.MockTransport:
 
 
 def raw_transport(
-    body: bytes, *, status_code: int = 200, content_type: str = "application/json"
+    body: bytes,
+    *,
+    status_code: int = 200,
+    content_type: str = "application/json",
+    headers: Optional[dict[str, str]] = None,
 ) -> httpx.MockTransport:
     """Return a transport answering with an exact byte body."""
 
@@ -612,7 +622,7 @@ def raw_transport(
         return httpx.Response(
             status_code,
             content=body,
-            headers={"content-type": content_type},
+            headers={"content-type": content_type, **(headers or {})},
             request=request,
         )
 
@@ -1272,10 +1282,15 @@ def _parse_failure(source: Path, transport: httpx.MockTransport) -> DeepDocRemot
 def status_transport(
     status_code: int,
     *,
-    headers: Optional[dict[str, str]] = None,
+    headers: Optional[dict[str, str] | list[tuple[str, str]]] = None,
     payload: Any = None,
 ) -> httpx.MockTransport:
-    """Return a transport answering every request with ``status_code``."""
+    """Return a transport answering every request with ``status_code``.
+
+    ``headers`` is a mapping for the usual case and a list of pairs for the one
+    a repeated header needs: ``httpx`` joins two ``x-should-retry`` fields into
+    the single value ``"false, false"``.
+    """
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -2526,12 +2541,13 @@ class TestPDFRejectionReasons:
 
 
 class TestFailedParserRefusal:
-    """A 5xx the service has judged final is not worth uploading again.
+    """Only a 502 is final, and only because the service said so.
 
     The service reports its own parser giving up on a document as a 502 with
-    ``pdf_parse_failed``, and marks it with ``x-should-retry: false``. Other 5xx
-    answers keep their retry: they say the service failed, not that this
-    document will fail again.
+    ``pdf_parse_failed``, and marks it with ``x-should-retry: false``. That one
+    status is the only one read for either mark. The gateway already sends the
+    same header with 503s about the deployment rather than the document, and
+    every other 5xx keeps the retry it has always had.
     """
 
     def test_the_sentence_for_a_failed_parser_is_pinned(self, tmp_path: Path) -> None:
@@ -2611,12 +2627,26 @@ class TestFailedParserRefusal:
             pytest.param({}, id="no-header"),
             pytest.param({"x-should-retry": "true"}, id="header-says-retry"),
             pytest.param({"x-should-retry": "maybe"}, id="header-says-nothing"),
+            pytest.param({"x-should-retry": '"false"'}, id="header-value-is-quoted"),
+            pytest.param(
+                [("x-should-retry", "false"), ("x-should-retry", "false")],
+                id="header-sent-twice",
+            ),
         ],
     )
-    def test_any_other_5xx_keeps_its_retry(
-        self, tmp_path: Path, status: int, headers: dict[str, str]
+    def test_a_5xx_without_a_usable_mark_keeps_its_retry(
+        self,
+        tmp_path: Path,
+        status: int,
+        headers: dict[str, str] | list[tuple[str, str]],
     ) -> None:
-        """A 5xx without the mark is still the service's own trouble."""
+        """A 5xx without the mark is still the service's own trouble.
+
+        The last two parameters are the values that look like the mark without
+        being it: a quoted ``"false"``, and the ``"false, false"`` httpx makes
+        of a repeated field. Neither counts, so the status decides as it always
+        has -- which keeps this client from reading an intent into a header.
+        """
         payload = {"error": {"message": "refused", "code": "upstream_error"}}
 
         exc = _refused_upload(
@@ -2629,33 +2659,134 @@ class TestFailedParserRefusal:
         assert exc.retryable is True
 
     @pytest.mark.parametrize(
-        ("status", "payload", "expected_reason", "expected_retryable"),
+        ("status", "code", "headers", "expected_reason"),
         [
             pytest.param(
-                400,
-                {"error": {"message": "refused", "code": "upstream_error"}},
-                REASON_REJECTED,
-                False,
-                id="a-400",
+                503,
+                "credit_account_not_initialized",
+                {"x-should-retry": "false"},
+                "the document recognition service failed (HTTP 503)",
+                id="503-credit-account-not-initialized",
             ),
             pytest.param(
-                413,
-                {"error": {"message": "refused", "code": "upstream_error"}},
-                "the document recognition service rejected the document (HTTP 413)",
-                False,
-                id="a-413",
+                503,
+                "model_unavailable",
+                {"x-should-retry": "false"},
+                "the document recognition service failed (HTTP 503)",
+                id="503-model-unavailable",
+            ),
+            pytest.param(
+                500,
+                "pdf_parse_failed",
+                {"x-should-retry": "false"},
+                "the document recognition service failed (HTTP 500)",
+                id="500-the-code-and-the-header",
+            ),
+            pytest.param(
+                500,
+                "pdf_parse_failed",
+                {},
+                "the document recognition service failed (HTTP 500)",
+                id="500-the-code-alone",
+            ),
+            pytest.param(
+                503,
+                "pdf_parse_failed",
+                {"x-should-retry": "false"},
+                "the document recognition service failed (HTTP 503)",
+                id="503-the-code-and-the-header",
+            ),
+            pytest.param(
+                503,
+                "pdf_parse_failed",
+                {},
+                "the document recognition service failed (HTTP 503)",
+                id="503-the-code-alone",
             ),
         ],
     )
-    def test_the_header_is_only_read_on_a_5xx(
+    def test_another_5xx_is_retryable_whatever_it_carries(
         self,
         tmp_path: Path,
         status: int,
-        payload: Any,
+        code: str,
+        headers: dict[str, str],
+        expected_reason: str,
+    ) -> None:
+        """The marks are read on a 502 alone, so no other 5xx changes.
+
+        Two of the 503s are the ones today's gateway already marks with
+        ``x-should-retry: false``: the deployment has no billing account, or the
+        model is not available. Neither is about the document, so neither may
+        turn into a final failure of the upload.
+        """
+        payload = {"error": {"message": "refused", "code": code}}
+
+        exc = _refused_upload(
+            tmp_path, status_transport(status, payload=payload, headers=headers)
+        )
+
+        assert exc.reason == expected_reason
+        assert exc.retryable is True
+
+    @pytest.mark.parametrize(
+        ("status", "expected_reason", "expected_retryable"),
+        [
+            pytest.param(
+                499,
+                "the document recognition service rejected the document (HTTP 499)",
+                False,
+                id="499",
+            ),
+            pytest.param(
+                500,
+                "the document recognition service failed (HTTP 500)",
+                True,
+                id="500",
+            ),
+            pytest.param(
+                501,
+                "the document recognition service failed (HTTP 501)",
+                True,
+                id="501",
+            ),
+            pytest.param(
+                503,
+                "the document recognition service failed (HTTP 503)",
+                True,
+                id="503",
+            ),
+            pytest.param(
+                599,
+                "the document recognition service failed (HTTP 599)",
+                True,
+                id="599",
+            ),
+            pytest.param(
+                600,
+                "the document recognition service failed (HTTP 600)",
+                True,
+                id="600",
+            ),
+        ],
+    )
+    def test_the_statuses_around_502_keep_the_baseline_behaviour(
+        self,
+        tmp_path: Path,
+        status: int,
         expected_reason: str,
         expected_retryable: bool,
     ) -> None:
-        """A non-5xx keeps its own verdict: the header says nothing about it."""
+        """Both marks, on every status around the one that is final.
+
+        Nothing here is new behaviour: each status answers as it did before the
+        marks existed. 499 and 600 are outside the RFC's error range and the
+        client's own ``_is_retryable_status`` decides them -- 499 is below 500
+        and final, 600 is above it and retryable -- while a 502 would have named
+        the parser instead.
+        """
+        payload = {"error": {"message": "refused", "code": "pdf_parse_failed"}}
+
         exc = _refused_upload(
             tmp_path,
             status_transport(
@@ -2665,6 +2796,38 @@ class TestFailedParserRefusal:
 
         assert exc.reason == expected_reason
         assert exc.retryable is expected_retryable
+
+    def test_a_400_that_carries_the_final_code_is_still_a_rejection(
+        self, tmp_path: Path
+    ) -> None:
+        """The code alone means nothing on a 400, which is final on its own."""
+        payload = {"error": {"message": "refused", "code": "pdf_parse_failed"}}
+
+        exc = _refused_upload(tmp_path, status_transport(400, payload=payload))
+
+        assert exc.reason == REASON_REJECTED
+        assert exc.retryable is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            pytest.param("pdf_parse_failed", id="the-final-code"),
+            pytest.param("upstream_rate_limited", id="an-ordinary-429"),
+        ],
+    )
+    def test_a_429_is_not_read_for_the_final_marks(
+        self, tmp_path: Path, code: str
+    ) -> None:
+        """A 429 is about a concurrency slot, so neither mark applies to it."""
+        payload = {"error": {"message": "slow down", "code": code}}
+
+        exc = _refused_upload(
+            tmp_path,
+            status_transport(429, payload=payload, headers={"x-should-retry": "false"}),
+        )
+
+        assert exc.reason == REASON_BUSY
+        assert exc.retryable is True
 
     def test_a_429_at_capacity_keeps_its_flag_whatever_the_header_says(
         self, tmp_path: Path
@@ -2731,6 +2894,45 @@ class TestFailedParserRefusal:
         assert exc.reason == REASON_PDF_PARSE_FAILED
         assert "libpng" not in exc.reason
         assert "libpng error" in str(exc)
+
+
+class TestUndecodableErrorBody:
+    """A body the decoder cannot finish is no body, not a different failure.
+
+    A malformed body raises ``ValueError`` and one nested past the decoder's
+    depth raises ``RecursionError``; both leave the status and the headers as
+    the only facts there are. Reading a refusal must not depend on decoding it:
+    a 502 that says ``x-should-retry: false`` stays final, and a 400 stays the
+    rejection it is rather than being reported as an unusable response.
+    """
+
+    def test_a_deep_body_on_a_400_is_still_a_rejection(self, tmp_path: Path) -> None:
+        exc = _refused_upload(tmp_path, raw_transport(DEEP_JSON_BODY, status_code=400))
+
+        assert exc.reason == REASON_REJECTED
+        assert exc.retryable is False
+
+    def test_a_deep_body_does_not_hide_a_502s_mark(self, tmp_path: Path) -> None:
+        """The header is read without the body, so the body cannot cost it."""
+        exc = _refused_upload(
+            tmp_path,
+            raw_transport(
+                DEEP_JSON_BODY,
+                status_code=502,
+                headers={"x-should-retry": "false"},
+            ),
+        )
+
+        assert exc.reason == "the document recognition service failed (HTTP 502)"
+        assert exc.retryable is False
+
+    def test_a_deep_body_on_an_unmarked_502_keeps_the_retry(
+        self, tmp_path: Path
+    ) -> None:
+        exc = _refused_upload(tmp_path, raw_transport(DEEP_JSON_BODY, status_code=502))
+
+        assert exc.reason == "the document recognition service failed (HTTP 502)"
+        assert exc.retryable is True
 
 
 class TestCapacityRefusal:

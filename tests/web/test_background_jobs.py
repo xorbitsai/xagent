@@ -3080,6 +3080,12 @@ def _refuse_recognition_at_http(
     given, is the JSON body; without one the answer is a bare ``detail``. A
     request past the answers is an error rather than a silent success: every
     test using this counts how often recognition was really asked.
+
+    The credentials are cleared and the upload path is written out here rather
+    than imported: a deployment with a username and password configured mints a
+    token at ``/token`` before uploading, and an answer written for the upload
+    would then be read as that exchange's own response. A request that is not
+    the upload fails the test rather than being answered.
     """
     import httpx
 
@@ -3087,6 +3093,11 @@ def _refuse_recognition_at_http(
 
     monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_URL", "http://deepdoc.invalid")
     monkeypatch.setenv("XAGENT_DEEPDOC_LOCAL_PDF_ENABLED", "false")
+    for name in (
+        "XAGENT_DEEPDOC_XINFERENCE_USERNAME",
+        "XAGENT_DEEPDOC_XINFERENCE_PASSWORD",
+    ):
+        monkeypatch.delenv(name, raising=False)
     # An API key needs no exchange, so every request is the parse request.
     monkeypatch.setenv("XAGENT_DEEPDOC_XINFERENCE_API_KEY", "test-key")
     real_parse_document_remote = deepdoc_remote.parse_document_remote
@@ -3094,6 +3105,11 @@ def _refuse_recognition_at_http(
     requests: list[object] = []
 
     def handler(request):
+        if request.url.path != "/v1/images/ocr":
+            pytest.fail(
+                f"the remote call reached {request.url.path}, not /v1/images/ocr; "
+                "this fixture answers the upload only"
+            )
         requests.append(request)
         status, headers, *body = remaining.pop(0)
         return httpx.Response(
@@ -3216,6 +3232,64 @@ def test_kb_document_job_defers_when_recognition_is_unavailable(tmp_path, monkey
             target_path=str(target_file),
             generation_id=generation_id,
         )
+    finally:
+        db.close()
+
+
+def test_kb_document_job_still_defers_on_a_503_that_carries_the_final_header(
+    tmp_path, monkeypatch
+):
+    """A 503 marked final says nothing about the document, so the job waits.
+
+    The gateway already sends ``x-should-retry: false`` with 503s about the
+    deployment -- a billing account it cannot use, a model that is not up -- and
+    only a 502 is read for that mark. This import is therefore deferred, exactly
+    as it was before the mark was read at all, instead of failing the upload.
+    """
+
+    _prepare_real_ingest(tmp_path, monkeypatch)
+    _clear_recognition_retry_overrides(monkeypatch)
+    requests = _refuse_recognition_at_http(
+        monkeypatch,
+        [
+            (
+                503,
+                {"x-should-retry": "false"},
+                {
+                    "error": {
+                        "message": "the billing account is not initialized",
+                        "type": "server_error",
+                        "param": None,
+                        "code": "credit_account_not_initialized",
+                    }
+                },
+            )
+        ],
+    )
+
+    SessionLocal = _init_test_db(tmp_path / "kb-recognition-503-deferred.db")
+    db = SessionLocal()
+    try:
+        _, job, staged_file, target_file = _staged_document_job(
+            db,
+            tmp_path,
+            username="kb-recognition-503-deferred",
+            collection="deferred_503_kb",
+            collection_existed_before=False,
+            document_existed_before=False,
+        )
+
+        with pytest.raises(BackgroundJobDeferred) as raised:
+            handle_kb_ingest_document(db, job)
+
+        assert raised.value.delay_seconds == 60
+        assert "retrying in 60 s (retry 1 of 5)" in str(raised.value)
+        # Asked once, one wait booked, and the upload held for the retry.
+        assert len(requests) == 1
+        db.refresh(job)
+        assert job.payload[_DEEPDOC_REMOTE_ATTEMPTS_KEY] == 1
+        assert staged_file.read_bytes() == b"%PDF-1.4 staged content"
+        assert not target_file.exists()
     finally:
         db.close()
 

@@ -55,6 +55,10 @@ LOCAL_PDF_SWITCH_ENV = "XAGENT_DEEPDOC_LOCAL_PDF_ENABLED"
 REMOTE_URL_ENV = "XAGENT_DEEPDOC_XINFERENCE_URL"
 WAIT_SECONDS_ENV = "XAGENT_READ_FILE_PDF_REMOTE_WAIT_SECONDS"
 
+# A JSON body nested past what the decoder can unwind: ``response.json()``
+# raises ``RecursionError`` rather than returning a value.
+DEEP_JSON_BODY = ("[" * 100_000 + "]" * 100_000).encode()
+
 
 @pytest.fixture(autouse=True)
 def local_pdf_switch_unset(monkeypatch):
@@ -1567,6 +1571,37 @@ class TestRefusalPageCount:
             "the PDF has 3 pages)."
         )
 
+    def test_a_400_whose_body_will_not_decode_still_adds_the_page_count(
+        self, monkeypatch, tmp_path
+    ):
+        """A body nested past the decoder is unusable, not a different refusal.
+
+        It reaches the note as the generic 400 with the count the text layer
+        found -- the same sentence a body that is not JSON at all produces.
+        """
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+        pdf = write_pdf(
+            tmp_path / "report.pdf", ["First page", "Second page", "Third page"]
+        )
+
+        def handler(request):
+            return httpx.Response(
+                400,
+                content=DEEP_JSON_BODY,
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert document.text.startswith(
+            f"{TEXT_LAYER_NOTE_PREFIX}{REASON_REJECTED} without saying why; "
+            "the PDF has 3 pages)."
+        )
+
     def test_a_real_preflight_400_reaches_the_note_with_its_own_reason(
         self, monkeypatch, tmp_path
     ):
@@ -1874,6 +1909,47 @@ class TestParseDocumentWithoutLocalDeepdoc:
             (REASON_PDF_PARSE_FAILED, False)
         ]
 
+    async def test_a_502_that_only_marks_itself_final_reaches_the_caller_too(
+        self, monkeypatch, pdf
+    ):
+        """The header alone is enough, and the reason stays the status's own.
+
+        Only the code names the parser's failure, so a 502 carrying just
+        ``x-should-retry: false`` tells the caller not to wait without claiming
+        to know why: the reason is the one any 502 has.
+        """
+        monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
+        monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")
+
+        def handler(request):
+            return httpx.Response(
+                502,
+                headers={"x-should-retry": "false"},
+                json={"error": {"message": "refused", "code": "upstream_error"}},
+                request=request,
+            )
+
+        fake_remote_transport(monkeypatch, handler)
+
+        def tripwire(self, ext):
+            raise AssertionError("local DeepDoc must not be used for this PDF")
+
+        monkeypatch.setattr(DeepDocParser, "_get_parser_for_ext", tripwire)
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await parse_document(kb_parse_args(pdf))
+
+        causes = []
+        cause = excinfo.value.__cause__
+        while cause is not None:
+            if isinstance(cause, DeepDocRemoteUnavailableError):
+                causes.append(cause)
+            cause = cause.__cause__
+
+        assert [(error.reason, error.retryable) for error in causes] == [
+            ("the document recognition service failed (HTTP 502)", False)
+        ]
+
     async def test_a_502_that_judged_the_document_still_falls_back_locally(
         self, monkeypatch, pdf
     ):
@@ -1952,12 +2028,17 @@ class TestEndToEndRemoteRejection:
         )
         assert "--- Page 1 ---\nRecognisable first page" in document.text
 
-    def test_a_failed_parser_is_not_asked_again(self, monkeypatch, tmp_path):
-        """A 502 that judged the document costs one upload and no wait.
+    def test_a_failed_parser_reaches_the_note_in_its_own_words(
+        self, monkeypatch, tmp_path
+    ):
+        """The note says the parser failed, and the read still uploads once.
 
         The whole chain runs for real -- the client, the parser and
         ``extract_document`` -- with only the transport faked, so the note the
-        model reads is what the service's own verdict turns into.
+        model reads is what the service's own verdict turns into. The single
+        upload and the missing wait are not what this test distinguishes: a
+        read never retries a 5xx, before or after the verdict existed. The
+        wording is, and the two assertions beside it keep that true.
         """
         monkeypatch.setenv(LOCAL_PDF_SWITCH_ENV, "false")
         monkeypatch.setenv(REMOTE_URL_ENV, "http://deepdoc.invalid")

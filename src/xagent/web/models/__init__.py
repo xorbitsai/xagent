@@ -28,6 +28,7 @@ from .sandbox import DurableSandboxLifecycle, SandboxInfo, SandboxSnapshot
 from .serving_generation import ServingGeneration
 from .shopify_store_lock import ShopifyStoreLock
 from .skill import UserSkill, UserSkillFile
+from .skill_version import SkillBlob, SkillVersion, SkillVersionFile
 from .system_setting import SystemSetting
 from .task import DAGExecution, Task, TaskConnectorRuntimeContext
 from .task_admission import TaskAdmissionBucket, TaskAdmissionTicket
@@ -141,6 +142,9 @@ __all__ = [
     "DurableSandboxLifecycle",
     "UserSkill",
     "UserSkillFile",
+    "SkillBlob",
+    "SkillVersion",
+    "SkillVersionFile",
     "OAuthProvider",
     "OAuthRevocationFence",
     "OidcConsumedToken",

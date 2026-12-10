@@ -497,26 +497,42 @@ async def test_a_write_for_a_user_deleted_meanwhile_is_404(
 
 
 def test_an_edit_of_a_skill_gone_before_its_lock_is_404(
-    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from xagent.web.services import skill_versions
-
-    with sessions() as db:
+    """On SQLite the edit's lookup takes no lock; the skill is deleted before
+    the version lock. (On PostgreSQL the lookup locks the row.)"""
+    with sqlite_sessions() as db:
         user = User(username="owner", password_hash="x", is_admin=False)
         db.add(user)
         db.commit()
         user_id = int(user.id)
         skill_id = _seed(db, user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
-    # What ``record_skill_version`` answers once the row is gone.
-    monkeypatch.setattr(skill_versions, "record_skill_version", lambda db, **kw: None)
+    real_lock = skill_versions._lock_skill
+    answers: list[Any] = []
 
-    with sessions() as db, pytest.raises(HTTPException) as exc:
+    def lock_after_the_delete(db: Session, locked_id: int, **kwargs: Any) -> Any:
+        if not answers:
+            with sqlite_sessions() as other:
+                other.execute(
+                    text("DELETE FROM user_skills WHERE id = :i"), {"i": locked_id}
+                )
+                other.commit()
+        answers.append(real_lock(db, locked_id, **kwargs))
+        return answers[-1]
+
+    monkeypatch.setattr(skill_versions, "_lock_skill", lock_after_the_delete)
+
+    with sqlite_sessions() as db, pytest.raises(HTTPException) as exc:
         skill_hub._update_personal_skill_md(
             db=db, user=SimpleNamespace(id=user_id), name="alpha", skill_md=EDITED_MD
         )
     assert exc.value.status_code == 404
-    with sessions() as db:
-        assert _current(db, skill_id) == {"SKILL.md": SKILL_MD.encode()}
+    assert answers == [None]
+    with sqlite_sessions() as db:
+        assert db.get(UserSkill, skill_id) is None
+        assert _current(db, skill_id) == {}
+        assert _versions(db, skill_id) == []
+        assert _blob_count(db, skill_id) == 0
 
 
 def test_concurrent_edits_of_one_skill_number_their_versions_in_order(

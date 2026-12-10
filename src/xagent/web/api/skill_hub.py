@@ -876,9 +876,13 @@ def _update_personal_skill_md(
     again, so an edit does not start failing because of a file it never
     touched.
 
-    The row is then locked, so on PostgreSQL a concurrent delete that commits
-    first leaves this call with a 404 instead of a write to a vanished row.
-    SQLite takes no row locks.
+    The row is then locked. On PostgreSQL the lookup locks it, so a
+    concurrent delete that commits first leaves this call with a 404 instead
+    of a write to a vanished row. On SQLite the lookup takes no lock; the
+    first ``record_skill_version`` below takes the database write lock, and a
+    skill deleted before then is a 404 too. That check is only that a row
+    with the skill's id still exists, not that it is still the caller's skill
+    of this name.
 
     Before the change, the files as they are are recorded when they are not
     the newest version (``initial`` or ``untracked``); the change is recorded

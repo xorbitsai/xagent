@@ -553,6 +553,52 @@ async def test_computer_tool_lifts_action_scoped_expected_frame_id() -> None:
 
 
 @pytest.mark.asyncio
+async def test_computer_tool_lifts_expected_frame_id_out_of_metadata() -> None:
+    """Some models file the frame under metadata; it still guards the action."""
+    factory = EnvironmentFactory()
+    tool = ComputerTool(
+        task_id="task-1",
+        workspace=object(),  # type: ignore[arg-type]
+        environment_factory=factory,
+    )
+    await tool.run_json_async({})
+
+    result = await tool.run_json_async(
+        {
+            "action": "click",
+            "target": {"point": {"x": 0.5, "y": 0.5}},
+            "metadata": {"expected_frame_id": "frame-1", "note": "kept"},
+        }
+    )
+
+    assert result["success"] is True
+    batch = factory.environments[0].executed[0]
+    assert batch.expected_frame_id == "frame-1"
+    assert batch.actions[0].metadata == {"note": "kept"}
+
+    stale = await tool.run_json_async(
+        {
+            "action": "click",
+            "target": {"point": {"x": 0.5, "y": 0.5}},
+            "metadata": {"expected_frame_id": "frame-1"},
+        }
+    )
+    assert stale["success"] is False
+    assert len(factory.environments[0].executed) == 1
+
+
+def test_computer_tool_rejects_conflicting_metadata_frame_id() -> None:
+    with pytest.raises(ValueError, match="metadata expected_frame_id conflicts"):
+        ComputerToolArgs.model_validate(
+            {
+                "expected_frame_id": "frame-1",
+                "action": "click",
+                "metadata": {"expected_frame_id": "frame-2"},
+            }
+        )
+
+
+@pytest.mark.asyncio
 async def test_computer_tool_rejects_action_before_first_observation() -> None:
     factory = EnvironmentFactory()
     tool = ComputerTool(

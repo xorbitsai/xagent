@@ -182,11 +182,15 @@ RECOGNITION_MAX_PAGES = 200
 # has always seen for such a refusal.
 REASON_REJECTED = "the document recognition service rejected the document (HTTP 400)"
 
-# The codes the service uses when it refuses a PDF on the document's own merits,
-# and what the model is told for each. Only the code is translated. The service's
-# message is third-party text and can carry the recognition library's raw error,
-# so it is only ever compared, never quoted: the model gets this client's
-# wording, and the original stays in the log.
+# Reason codes for a PDF refused on the document's own merits, and what the
+# model is told for each. The service is adding ``pdf_too_many_pages`` and
+# ``pdf_pixel_budget``. It reports an unreadable PDF and one with no pages with
+# the ``invalid_ocr_document`` sentences below instead, so ``pdf_unreadable`` and
+# ``pdf_no_pages`` are recognized in advance, in case it ever names either cause
+# with a code. Only the code is translated. The service's message is third-party
+# text and can carry the recognition library's raw error, so it is only ever
+# compared, never quoted: the model gets this client's wording, and the original
+# stays in the log.
 REASON_PDF_TOO_MANY_PAGES = (
     "the PDF has more pages than the recognition service accepts in one "
     f"request (at most {RECOGNITION_MAX_PAGES})"
@@ -514,11 +518,11 @@ def _pdf_rejection_reason(response: httpx.Response) -> Optional[str]:
 def _reason_from_codes(error: dict[str, Any]) -> Optional[str]:
     """Return the cause named by one of the known ``pdf_*`` reason codes.
 
-    Which field carries the code is not settled on the service side: it may
-    replace ``error.code`` or arrive in a field of its own. Every top-level
-    string field of ``error`` but ``message`` is therefore checked, against
-    those four fixed values and nothing else -- no lists, numbers, other cases
-    or near-misses.
+    The service carries its codes in ``error.code``. A code in any other
+    top-level string field of ``error`` but ``message`` is read too, so the
+    client does not depend on that placement; every such field is checked
+    against those four fixed values and nothing else -- no lists, numbers,
+    other cases or near-misses.
     """
     for key, value in error.items():
         if key != "message" and isinstance(value, str):

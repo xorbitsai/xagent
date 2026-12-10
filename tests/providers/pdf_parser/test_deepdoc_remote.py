@@ -2134,7 +2134,7 @@ class TestPDFRejectionReasons:
     def test_a_known_code_becomes_this_clients_wording(
         self, tmp_path: Path, field: str, value: str, expected: str
     ) -> None:
-        """The field a code travels in is not settled, so both are read."""
+        """A code is read in ``error.code`` and in a field of another name."""
         error: dict[str, Any] = {"message": "The model rejected the request."}
         if field == "code":
             error["code"] = value
@@ -2165,7 +2165,7 @@ class TestPDFRejectionReasons:
         assert exc.reason == REASON_REJECTED
 
     def test_a_code_in_a_field_of_its_own_is_read(self, tmp_path: Path) -> None:
-        """Which field carries the code is not settled, so any name is checked.
+        """A code is not tied to one field, so a field of any name is checked.
 
         ``detail_code`` is a name this client has never seen; the value is one of
         the four fixed codes, which is the only part that decides.

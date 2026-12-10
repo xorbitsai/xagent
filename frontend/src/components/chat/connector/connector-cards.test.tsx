@@ -716,7 +716,7 @@ describe("ConnectorConnectCard custom MCP", () => {
       pickOAuth()
       signIn()
       expect(await screen.findByText(/Popup blocked/)).toBeInTheDocument()
-      expect(api.startCustomMcpOAuth).not.toHaveBeenCalled()
+      expect(api.listCustomMcpOAuthTools).not.toHaveBeenCalled()
     })
 
     it("shows the backend's own reason when the connect POST fails", async () => {

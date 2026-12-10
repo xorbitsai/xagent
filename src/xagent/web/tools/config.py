@@ -6620,13 +6620,12 @@ class WebToolConfig(BaseToolConfig):
             actor_private_servers,
             resource_owner_key=(policy.resource_owner_key if policy else None),
         )
-        query = self.db.query(MCPServer).filter(
-            visible_mcp_server_clause(self._user_id, team_mcp_ids)
-        )
+        conditions = [visible_mcp_server_clause(self._user_id, team_mcp_ids)]
+        if not include_pending:
+            conditions.append(MCPServer.pending_connect_until.is_(None))
+        query = self.db.query(MCPServer).filter(*conditions)
         if excluded:
             query = query.filter(MCPServer.id.notin_(excluded))
-        if not include_pending:
-            query = query.filter(MCPServer.pending_connect_until.is_(None))
         return query.order_by(MCPServer.id)
 
     async def load_mcp_server_config(

@@ -1471,6 +1471,188 @@ describe("TraceEventRenderer", () => {
     expect(container.querySelector(".animate-spin")).toBeNull()
   })
 
+  describe("generic ReAct step held by the chat", () => {
+    const start = [
+      { event_id: "start", event_type: "react_task_start", step_id: "react", timestamp: 1000, data: {} },
+      { event_id: "llm-1", event_type: "llm_call_start", step_id: "react", timestamp: 2000, data: { model_name: "gpt-test" } },
+    ]
+    const pickedTools = [
+      ...start,
+      {
+        event_id: "llm-1-end",
+        event_type: "llm_call_end",
+        step_id: "react",
+        timestamp: 3000,
+        data: { tools: [{ function: { name: "web_search" } }] },
+      },
+    ]
+    const afterTool = [
+      ...pickedTools,
+      {
+        event_id: "tool",
+        event_type: "tool_execution_start",
+        step_id: "react",
+        timestamp: 4000,
+        data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "probe" } },
+      },
+      {
+        event_id: "tool-end",
+        event_type: "tool_execution_end",
+        step_id: "react",
+        timestamp: 5000,
+        data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "ok" },
+      },
+      { event_id: "llm-2", event_type: "llm_call_start", step_id: "react", timestamp: 6000, data: { model_name: "gpt-test" } },
+    ]
+    const ended = { event_id: "end", event_type: "react_task_end", step_id: "react", timestamp: 9000, data: {} }
+
+    const renderHeld = (events: unknown[], taskStatus: string) => render(
+      <TraceEventRenderer
+        events={events as React.ComponentProps<typeof TraceEventRenderer>["events"]}
+        taskStatus={taskStatus}
+        holdGenericStep
+      />,
+    )
+
+    it("renders nothing while the step is only thinking", () => {
+      const { container } = renderHeld(start, "running")
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("stays hidden after a call that only picked tools", () => {
+      const { container } = renderHeld(pickedTools, "running")
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("shows the model's reasoning as soon as a call returns some", () => {
+      renderHeld([
+        ...start,
+        {
+          event_id: "llm-1-end",
+          event_type: "llm_call_end",
+          step_id: "react",
+          timestamp: 3000,
+          data: { response: { reasoning: "Looking at the pricing page first." } },
+        },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("Looking at the pricing page first.")).toBeInTheDocument()
+    })
+
+    it("shows a failed call's error", () => {
+      renderHeld([
+        ...start,
+        { event_id: "llm-1-failed", event_type: "llm_call_failed", step_id: "react", timestamp: 3000, data: { error: "Model refused the request" } },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText(/Model refused the request/)).toBeInTheDocument()
+    })
+
+    it("shows a step that has only narration", () => {
+      renderHeld([
+        start[0],
+        {
+          event_id: "narration",
+          event_type: "agent_progress",
+          step_id: "react",
+          timestamp: 2000,
+          data: { message: "Checking the pricing page.", message_type: "progress" },
+        },
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("Checking the pricing page.")).toBeInTheDocument()
+    })
+
+    it("shows its process once it has one, titled without Thinking", () => {
+      const { container } = renderHeld(afterTool, "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("traceEventRenderer.executeTool:Web Search")).toBeInTheDocument()
+      expect(container).not.toHaveTextContent("traceEventRenderer.taskExecution")
+    })
+
+    it("does not appear when a blank step completes, so the answer is not pushed down", () => {
+      const { container, rerender } = renderHeld(start, "running")
+      expect(container).toBeEmptyDOMElement()
+
+      rerender(<TraceEventRenderer events={[...start, ended]} taskStatus="completed" holdGenericStep />)
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    it("keeps the Thought process title when the step completes", () => {
+      const { rerender } = renderHeld(afterTool, "running")
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+
+      rerender(<TraceEventRenderer events={[...afterTool, ended]} taskStatus="completed" holdGenericStep />)
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(document.body).not.toHaveTextContent("traceEventRenderer.taskExecution")
+    })
+
+    it.each(["paused", "waiting_for_user", "interrupted", "failed"])(
+      "keeps the Thought process title once the process is %s",
+      (status) => {
+        const { rerender } = renderHeld(afterTool, "running")
+
+        rerender(<TraceEventRenderer events={afterTool} taskStatus={status} holdGenericStep />)
+
+        expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+        expect(document.body).not.toHaveTextContent("traceEventRenderer.taskExecution")
+      },
+    )
+
+    it.each(["paused", "waiting_for_user", "interrupted"])(
+      "does not appear for a blank step once the process is %s",
+      (status) => {
+        const { container } = renderHeld(start, status)
+
+        expect(container).toBeEmptyDOMElement()
+      },
+    )
+
+    it("shows a blank step once the process fails, since its pending call then carries an error", () => {
+      renderHeld(start, "failed")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText(/traceEventRenderer\.unknownError/)).toBeInTheDocument()
+    })
+
+    it("still shows a step that has a name of its own while it runs", () => {
+      const { container } = renderHeld([
+        { ...start[0], data: { step_name: "Research", description: "Search the web" } },
+        start[1],
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /Search the web/ })).toBeInTheDocument()
+      expect(container.querySelector(".animate-spin")).not.toBeNull()
+    })
+
+    it("tells a step named like the generic label from one with no name", () => {
+      // The i18n mock returns keys, so this step's own name equals the generic
+      // label; it is still a named step and is not held.
+      renderHeld([
+        { ...start[0], data: { step_name: "traceEventRenderer.taskExecution" } },
+        start[1],
+      ], "running")
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.taskExecution/ })).toBeInTheDocument()
+    })
+
+    it("is left as it is for a caller that does not hold it", () => {
+      const { rerender } = render(<TraceEventRenderer events={start} taskStatus="running" />)
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.taskExecution/ })).toBeInTheDocument()
+
+      rerender(<TraceEventRenderer events={[...start, ended]} taskStatus="completed" />)
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+    })
+  })
+
   it("stops spinning when a step-local trace error has no explicit status", () => {
     const { container } = render(
       <TraceEventRenderer

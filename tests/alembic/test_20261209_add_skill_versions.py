@@ -21,6 +21,7 @@ from tests.shared.postgres_disposable import (
     load_migration_module,
 )
 from xagent.db.config import create_alembic_config
+from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
 from xagent.web.models.database import Base
 from xagent.web.models.skill_version import SkillBlob, SkillVersion, SkillVersionFile
 
@@ -66,6 +67,8 @@ NULLABLE = {
 def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[sa.Engine]:
     if request.param == "sqlite":
         sqlite_engine = sa.create_engine(f"sqlite:///{tmp_path / 'm.db'}")
+        # The production engine's pragmas, foreign key enforcement among them.
+        apply_sqlite_concurrency_pragmas(sqlite_engine)
         try:
             yield sqlite_engine
         finally:
@@ -233,16 +236,23 @@ def test_upgrade_skips_tables_created_from_the_models(engine: sa.Engine) -> None
         assert not set(sa.inspect(connection).get_table_names()) & TABLES
 
 
-def test_upgrade_skips_without_user_skills(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing", ["users", "user_skills"])
+def test_upgrade_skips_without_users_or_user_skills(
+    tmp_path: Path, missing: str
+) -> None:
+    existing = ({"users", "user_skills"} - {missing}).pop()
     migration = load_migration_module(MIGRATION)
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
     try:
         with engine.begin() as connection:
-            connection.exec_driver_sql("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+            connection.exec_driver_sql(
+                f"CREATE TABLE {existing} (id INTEGER PRIMARY KEY)"
+            )
             migration.op = Operations(MigrationContext.configure(connection))
             migration.upgrade()
+            assert sa.inspect(connection).get_table_names() == [existing]
             migration.downgrade()
-            assert sa.inspect(connection).get_table_names() == ["users"]
+            assert sa.inspect(connection).get_table_names() == [existing]
     finally:
         engine.dispose()
 
@@ -328,3 +338,78 @@ def test_the_revision_runs_every_create_once(engine: sa.Engine) -> None:
         migration.upgrade()
         _commit(connection)
         _assert_table_shape(connection)
+
+
+DELETES = {
+    "skill": ("DELETE FROM user_skills WHERE id = 10", False),
+    "owner": ("DELETE FROM users WHERE id = 1", False),
+    "actor": ("DELETE FROM users WHERE id = 2", True),
+}
+
+
+@pytest.mark.parametrize("deleted", sorted(DELETES))
+def test_deletes_follow_the_foreign_keys(engine: sa.Engine, deleted: str) -> None:
+    """Rows in the tables the revision built: deleting the skill or its owner
+    deletes the history; deleting a user who only recorded a version keeps
+    the version and clears its ``actor_user_id``."""
+    statement, history_kept = DELETES[deleted]
+    users = Base.metadata.tables["users"]
+    skills = Base.metadata.tables["user_skills"]
+    config = create_alembic_config(engine)
+    with engine.connect() as connection:
+        _create_schema_before_revision(connection)
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+        command.upgrade(config, REVISION)
+        _commit(connection)
+
+        connection.execute(
+            users.insert(),
+            [
+                {"id": 1, "username": "owner", "password_hash": "x"},
+                {"id": 2, "username": "actor", "password_hash": "x"},
+            ],
+        )
+        connection.execute(skills.insert().values(id=10, user_id=1, name="alpha"))
+        connection.execute(
+            SkillBlob.__table__.insert().values(
+                id=100, skill_id=10, sha256="a" * 64, size_bytes=1, content=b"x"
+            )
+        )
+        connection.execute(
+            SkillVersion.__table__.insert().values(
+                id=1000,
+                skill_id=10,
+                user_id=1,
+                skill_name="alpha",
+                version_no=1,
+                kind="create",
+                actor_kind="user",
+                actor_user_id=2,
+            )
+        )
+        connection.execute(
+            SkillVersionFile.__table__.insert().values(
+                skill_version_id=1000, path="SKILL.md", blob_id=100
+            )
+        )
+        _commit(connection)
+
+        connection.exec_driver_sql(statement)
+        _commit(connection)
+        counts = {
+            table: connection.exec_driver_sql(
+                f"SELECT count(*) FROM {table}"
+            ).scalar_one()
+            for table in TABLES
+        }
+        assert counts == dict.fromkeys(TABLES, 1 if history_kept else 0)
+        if history_kept:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT actor_user_id FROM skill_versions"
+                ).scalar_one()
+                is None
+            )

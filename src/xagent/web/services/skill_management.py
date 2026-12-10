@@ -21,6 +21,7 @@ from ..api import skill_hub
 from ..models.database import get_session_local
 from ..models.skill import UserSkill
 from ..models.user import User
+from .agent_versions import ConfigActor
 from .db_runtime import run_db_io_cancellation_safe
 from .skill_runtime import build_detached_skill_scope
 
@@ -120,12 +121,18 @@ def _log_write(action: str, key_prefix: str, user_id: int, name: str) -> None:
 
 
 def _write_or_accept_repeat(
-    *, db: Any, user: User, name: str, files: dict[str, bytes], origin: str
+    *,
+    db: Any,
+    user: User,
+    name: str,
+    files: dict[str, bytes],
+    origin: str,
+    actor: ConfigActor,
 ) -> None:
     """Store a new personal skill, treating a repeat of the same write as done."""
     try:
         skill_hub._write_personal_skill(
-            db=db, user=user, name=name, files=files, origin=origin
+            db=db, user=user, name=name, files=files, origin=origin, actor=actor
         )
     except HTTPException as exc:
         if exc.status_code != 409 or not skill_hub._personal_upload_matches_bundle(
@@ -190,7 +197,12 @@ class SkillManagementRuntime:
                 {"SKILL.md": skill_md.encode("utf-8")}
             )
             _write_or_accept_repeat(
-                db=db, user=user, name=name, files=files, origin="custom"
+                db=db,
+                user=user,
+                name=name,
+                files=files,
+                origin="custom",
+                actor=ConfigActor.api_key(user_id, key_prefix),
             )
             return _personal_summary_from_bundle(name, files)
 
@@ -201,7 +213,12 @@ class SkillManagementRuntime:
     ) -> SkillSummarySnapshot:
         def operation(db: Any, user: User) -> SkillSummarySnapshot:
             _write_or_accept_repeat(
-                db=db, user=user, name=name, files=files, origin="upload"
+                db=db,
+                user=user,
+                name=name,
+                files=files,
+                origin="upload",
+                actor=ConfigActor.api_key(user_id, key_prefix),
             )
             return _personal_summary_from_bundle(name, files)
 
@@ -212,7 +229,11 @@ class SkillManagementRuntime:
     ) -> SkillSummarySnapshot:
         def operation(db: Any, user: User) -> SkillSummarySnapshot:
             skill_hub._update_personal_skill_md(
-                db=db, user=user, name=name, skill_md=skill_md
+                db=db,
+                user=user,
+                name=name,
+                skill_md=skill_md,
+                actor=ConfigActor.api_key(user_id, key_prefix),
             )
             return _personal_summary_from_bundle(
                 name, {"SKILL.md": skill_md.encode("utf-8")}

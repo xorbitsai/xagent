@@ -262,8 +262,9 @@ class MigrationLoader:
         ``target_name`` is the already-normalized Skill Hub name. The actual
         write is delegated to Skill Hub's ``_write_personal_skill`` so
         migration inherits its name validation, path-traversal checks and
-        total-size budget. Returns the stored name, or ``None`` when a
-        conflict caused a skip.
+        total-size budget, and records version 1 of the skill (kind
+        ``import``). Returns the stored name, or ``None`` when a conflict
+        caused a skip.
         """
         from ..web.api.skill_hub import _write_personal_skill
 
@@ -288,6 +289,8 @@ class MigrationLoader:
             files=files,
             origin="imported",
             clawhub_slug=slug[:128] if slug else None,
+            actor=ConfigActor.user(self.user_id, entry_point="import"),
+            version_kind="import",
         )
         return target_name
 

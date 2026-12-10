@@ -51,7 +51,7 @@ import logging
 import re
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, TypeVar
 
 from fastapi import (
     APIRouter,
@@ -84,7 +84,11 @@ from xagent.web.services.skill_runtime import (
     invoke_skill_write_provider,
 )
 
+if TYPE_CHECKING:
+    from xagent.web.services.agent_versions import ConfigActor
+
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 router = APIRouter(prefix="/api/skill-hub", tags=["skill-hub"])
 
@@ -713,6 +717,52 @@ def _check_skill_md_content(skill_md: bytes) -> None:
         )
 
 
+def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
+    from xagent.web.services.agent_versions import ConfigActor
+
+    return actor if actor is not None else ConfigActor.unspecified()
+
+
+def _web_actor(user_id: int) -> ConfigActor:
+    from xagent.web.services.agent_versions import ConfigActor
+
+    return ConfigActor.user(user_id, entry_point="web")
+
+
+async def _run_personal_write(
+    db: Any, user_id: int, operation: Callable[[Any, User], _T]
+) -> _T:
+    """Run one personal-skill write in a worker with its own Session.
+
+    Shaped like the key-authenticated writes
+    (``SkillManagementRuntime._write``): the worker opens a Session on the
+    engine of the request's Session, loads the user, runs ``operation`` and
+    closes the Session before returning, so none of the write's database I/O
+    runs on the event loop and the row locks it takes are held by the worker
+    alone. The request Session's clean read transaction is released first.
+    ``operation`` returns only detached values. A user deleted since the
+    request was authenticated is a 404, like a missing skill: a 401 would
+    sign out whoever is acting through an embedding host's account.
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    from xagent.web.services.db_runtime import run_db_io_cancellation_safe
+
+    handoff_skill_runtime_session(db)
+    worker_sessions = sessionmaker(bind=db.get_bind().engine, autoflush=False)
+
+    def run() -> _T:
+        with worker_sessions() as worker_db:
+            user = worker_db.get(User, user_id)
+            if user is None:
+                raise HTTPException(
+                    status_code=404, detail="Personal skill owner not found"
+                )
+            return operation(worker_db, user)
+
+    return await run_db_io_cancellation_safe(run)
+
+
 def _write_personal_skill(
     *,
     db: Any,
@@ -722,6 +772,8 @@ def _write_personal_skill(
     origin: str = "custom",
     clawhub_slug: str | None = None,
     clawhub_version: str | None = None,
+    actor: ConfigActor | None = None,
+    version_kind: str = "create",
 ) -> None:
     """Persist one personal skill, refusing anything that would not load.
 
@@ -729,9 +781,13 @@ def _write_personal_skill(
     way of ``_normalize_skill_files`` below -- so a committed row is one the
     skill machinery can read and nothing here has to be undone afterwards. See
     that function for why undoing is the thing worth avoiding.
+
+    Version 1 of the skill (kind ``version_kind``, attributed to ``actor``,
+    ``unspecified`` when not given) is recorded in the same transaction.
     """
     from xagent.skills.library import guess_media_type
     from xagent.web.models.skill import UserSkill, UserSkillFile
+    from xagent.web.services.skill_versions import record_skill_version
 
     _validate_skill_name(name)
     user_id = int(user.id)
@@ -786,6 +842,9 @@ def _write_personal_skill(
                     media_type=guess_media_type(path),
                 )
             )
+        record_skill_version(
+            db, skill_id=skill_id, actor=_actor_or_unspecified(actor), kind=version_kind
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -797,14 +856,20 @@ def _write_personal_skill(
         ) from exc
 
 
-def _update_personal_skill_md(*, db: Any, user: User, name: str, skill_md: str) -> None:
+def _update_personal_skill_md(
+    *,
+    db: Any,
+    user: User,
+    name: str,
+    skill_md: str,
+    actor: ConfigActor | None = None,
+) -> None:
     """Replace the SKILL.md of one personal skill the caller owns.
 
     The new SKILL.md is validated before the row is looked up. The checks read
     only the new content, and parsing a frontmatter near the size cap takes
-    about a quarter of a second, which must not be spent holding the row lock:
-    the web edit and delete routes call these helpers on the event loop, so a
-    request waiting for the lock holds up the loop. Invalid content is
+    about a quarter of a second, which must not be spent holding the row lock
+    while other writers of the skill wait for it. Invalid content is
     therefore a 400 for any name, including one the caller has no personal
     skill under; the answer depends only on the request, so it says nothing
     about which skills exist. Attachments stored earlier are not validated
@@ -814,9 +879,18 @@ def _update_personal_skill_md(*, db: Any, user: User, name: str, skill_md: str) 
     The row is then locked, so on PostgreSQL a concurrent delete that commits
     first leaves this call with a 404 instead of a write to a vanished row.
     SQLite takes no row locks.
+
+    Before the change, the files as they are are recorded when they are not
+    the newest version (``initial`` or ``untracked``); the change is recorded
+    as a ``save`` version attributed to ``actor`` (``unspecified`` when not
+    given) unless it left the files as they were.
     """
     from xagent.skills.library import guess_media_type
     from xagent.web.models.skill import UserSkill, UserSkillFile
+    from xagent.web.services.skill_versions import (
+        BASELINE_ACTOR,
+        record_skill_version,
+    )
 
     content = skill_md.encode("utf-8")
     _check_skill_md_content(content)
@@ -829,6 +903,16 @@ def _update_personal_skill_md(*, db: Any, user: User, name: str, skill_md: str) 
     )
     if skill is None:
         raise HTTPException(status_code=404, detail="Personal skill not found")
+    skill_id = int(skill.id)
+    # ``None``: the skill was deleted after it was read (SQLite takes its lock
+    # only here), so there is nothing to edit.
+    if (
+        record_skill_version(
+            db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="untracked"
+        )
+        is None
+    ):
+        raise HTTPException(status_code=404, detail="Personal skill not found")
     file = next((item for item in skill.files if item.path == "SKILL.md"), None)
     if file is None:
         file = UserSkillFile(skill_id=skill.id, path="SKILL.md")
@@ -838,6 +922,9 @@ def _update_personal_skill_md(*, db: Any, user: User, name: str, skill_md: str) 
     file.sha256 = hashlib.sha256(content).hexdigest()
     file.media_type = guess_media_type("SKILL.md")
     skill.updated_by_user_id = int(user.id)
+    record_skill_version(
+        db, skill_id=skill_id, actor=_actor_or_unspecified(actor), kind="save"
+    )
     db.commit()
 
 
@@ -1263,7 +1350,11 @@ async def delete_installed(
                 "can be removed."
             ),
         )
-    _delete_personal_skill(db=db, user=_user, name=name)
+
+    def delete(worker_db: Any, user: User) -> None:
+        _delete_personal_skill(db=worker_db, user=user, name=name)
+
+    await _run_personal_write(db, int(_user.id), delete)
     logger.info("Skill Hub: deleted user skill %r", name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -1300,12 +1391,18 @@ async def create_skill(
             files={"SKILL.md": body.skill_md.encode("utf-8")},
         )
     else:
-        _write_personal_skill(
-            db=db,
-            user=_user,
-            name=body.name,
-            files={"SKILL.md": body.skill_md.encode("utf-8")},
-        )
+        user_id = int(_user.id)
+
+        def create(worker_db: Any, user: User) -> None:
+            _write_personal_skill(
+                db=worker_db,
+                user=user,
+                name=body.name,
+                files={"SKILL.md": body.skill_md.encode("utf-8")},
+                actor=_web_actor(user_id),
+            )
+
+        await _run_personal_write(db, user_id, create)
 
     files = {"SKILL.md": body.skill_md.encode("utf-8")}
     mgr = await _get_scoped_manager(request, context, db)
@@ -1379,7 +1476,18 @@ async def edit_installed(
             detail="Only user-installed skills can be edited via the Hub.",
         )
     else:
-        _update_personal_skill_md(db=db, user=_user, name=name, skill_md=body.skill_md)
+        user_id = int(_user.id)
+
+        def edit(worker_db: Any, user: User) -> None:
+            _update_personal_skill_md(
+                db=worker_db,
+                user=user,
+                name=name,
+                skill_md=body.skill_md,
+                actor=_web_actor(user_id),
+            )
+
+        await _run_personal_write(db, user_id, edit)
     mgr = await _get_scoped_manager(request, context, db)
     reloaded = await mgr.get_skill(name)
     if reloaded is None:
@@ -1515,9 +1623,8 @@ async def upload_skill(
     if lower.endswith(".zip"):
         # Off the event loop: inflating and normalizing an archive is pure CPU
         # over untrusted input, bounded but not free (thousands of members,
-        # tens of MiB). Only this step moves -- it touches no ORM object, so
-        # the request-bound Session stays on its own thread, which is why the
-        # persistence below is deliberately left where it is.
+        # tens of MiB). It touches no ORM object; the personal write below
+        # runs in its own worker with its own Session (_run_personal_write).
         files, zip_root = await asyncio.to_thread(
             functools.partial(
                 _safe_zip_extract, data, bad_zip_status=400, max_bytes=limit
@@ -1557,22 +1664,31 @@ async def upload_skill(
             origin="upload",
         )
     else:
-        try:
-            _write_personal_skill(
-                db=db,
-                user=_user,
-                name=skill_name,
-                files=files,
-                origin="upload",
-            )
-        except HTTPException as exc:
-            if exc.status_code != 409 or not _personal_upload_matches_bundle(
-                db=db,
-                user=_user,
-                name=skill_name,
-                files=files,
-            ):
-                raise
+        user_id = int(_user.id)
+
+        def upload(worker_db: Any, user: User) -> bool:
+            """Write the skill; ``True`` when this repeats a committed upload."""
+            try:
+                _write_personal_skill(
+                    db=worker_db,
+                    user=user,
+                    name=skill_name,
+                    files=files,
+                    origin="upload",
+                    actor=_web_actor(user_id),
+                )
+            except HTTPException as exc:
+                if exc.status_code != 409 or not _personal_upload_matches_bundle(
+                    db=worker_db,
+                    user=user,
+                    name=skill_name,
+                    files=files,
+                ):
+                    raise
+                return True
+            return False
+
+        if await _run_personal_write(db, user_id, upload):
             logger.info(
                 "Skill Hub: replayed upload of personal skill %r from %r",
                 skill_name,
@@ -1792,15 +1908,21 @@ async def install_skill(
             },
         )
     else:
-        _write_personal_skill(
-            db=db,
-            user=_user,
-            name=body.slug,
-            files=files,
-            origin=registry.id,
-            clawhub_slug=body.slug,
-            clawhub_version=body.version,
-        )
+        user_id = int(_user.id)
+
+        def install(worker_db: Any, user: User) -> None:
+            _write_personal_skill(
+                db=worker_db,
+                user=user,
+                name=body.slug,
+                files=files,
+                origin=registry.id,
+                clawhub_slug=body.slug,
+                clawhub_version=body.version,
+                actor=_web_actor(user_id),
+            )
+
+        await _run_personal_write(db, user_id, install)
 
     mgr = await _get_scoped_manager(request, context, db)
     skill = await mgr.get_skill(body.slug)

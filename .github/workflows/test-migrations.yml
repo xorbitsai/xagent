@@ -213,6 +213,11 @@ on:
       - 'src/xagent/web/services/config_operations.py'
       - 'tests/web/services/test_config_operations.py'
       - 'src/xagent/web/models/skill_version.py'
+      - 'src/xagent/web/services/skill_versions.py'
+      - 'src/xagent/web/api/skill_hub.py'
+      - 'src/xagent/web/services/skill_management.py'
+      - 'src/xagent/migration/loaders.py'
+      - 'tests/web/services/test_skill_versions.py'
   pull_request:
     branches: [main]
   # An approval starts the migration tests of a pull request that has only had
@@ -546,6 +551,11 @@ jobs:
             src/xagent/web/services/config_operations.py
             tests/web/services/test_config_operations.py
             src/xagent/web/models/skill_version.py
+            src/xagent/web/services/skill_versions.py
+            src/xagent/web/api/skill_hub.py
+            src/xagent/web/services/skill_management.py
+            src/xagent/migration/loaders.py
+            tests/web/services/test_skill_versions.py
           )
 
           case "$EVENT_NAME" in
@@ -864,6 +874,19 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' pg-config-operations.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test skill version recording (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/web/services/test_skill_versions.py -m postgresql 2>&1 | tee pg-skill-versions.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-skill-versions.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-skill-versions.log
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

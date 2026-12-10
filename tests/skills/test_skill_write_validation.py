@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from tests.shared.personal_skill_tables import personal_skill_tables
 from xagent.skills.library import SkillRecord, SkillScopeContext
 from xagent.web.api import skill_hub
 from xagent.web.api.skill_hub import (
@@ -35,13 +36,10 @@ def _factory(tmp_path, name="skills.db", user_ids=(7,)):
     from sqlalchemy.orm import sessionmaker
 
     from xagent.web.models.database import Base
-    from xagent.web.models.skill import UserSkill, UserSkillFile
     from xagent.web.models.user import User
 
     engine = create_engine(f"sqlite:///{tmp_path / name}")
-    Base.metadata.create_all(
-        engine, tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__]
-    )
+    Base.metadata.create_all(engine, tables=personal_skill_tables())
     factory = sessionmaker(bind=engine)
     with factory() as db:
         for uid in user_ids:

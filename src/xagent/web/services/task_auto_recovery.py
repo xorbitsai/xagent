@@ -66,6 +66,7 @@ from ..models.task_auto_recovery import (
 from ..models.trigger import TriggerType
 from ..models.workforce import WorkforceRun
 from ..utils.db_timezone import format_datetime_for_api
+from .task_actor_resume import get_actor_resume_resolver
 from .task_auto_recovery_policy import (
     auto_resume_policy,
     auto_resume_recovery_state,
@@ -94,6 +95,7 @@ from .task_lease_service import (
     task_lease_attempt_predicate,
     utc_now,
 )
+from .task_runtime import mcp_runtime_authorization_policy_required
 from .task_settlement_report import RecordedInterruption
 from .workforce_runtime import extract_workforce_run_id
 
@@ -235,6 +237,14 @@ def auto_recovery_eligibility(db: Session, task: Task) -> AutoRecoveryEligibilit
         source == "external" and host_marked_channel_reply(task)
     ):
         return _ineligible(f"source_{source}")
+
+    if (
+        mcp_runtime_authorization_policy_required(task.agent_config)
+        and get_actor_resume_resolver() is None
+    ):
+        # The engine refuses to rebuild an actor task without a host-recomputed
+        # policy; with no resolver registered a resume can only fail.
+        return _ineligible("actor_policy")
 
     workforce_run_id = extract_workforce_run_id(task)
     if workforce_run_id is not None:

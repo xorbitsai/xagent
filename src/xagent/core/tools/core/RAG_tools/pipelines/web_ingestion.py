@@ -51,6 +51,26 @@ _REJECTION_LABELS = {
     REJECTED_ROBOTS: "blocked by robots.txt rules",
 }
 
+WEB_PAGE_CRAWLED_PREFIX = "**Crawled:** "
+WEB_PAGE_METADATA_END = "---"
+
+
+def render_web_page_markdown(
+    *, title: str, url: str, crawled_at: datetime, content: str
+) -> str:
+    """Render a crawled page as the markdown file stored in the knowledge base.
+
+    The metadata block ends at the ``WEB_PAGE_METADATA_END`` line; change
+    detection skips the ``WEB_PAGE_CRAWLED_PREFIX`` line inside it.
+    """
+    return (
+        f"# {title}\n\n"
+        f"**Source:** {url}\n\n"
+        f"{WEB_PAGE_CRAWLED_PREFIX}{crawled_at.isoformat()}\n\n"
+        f"{WEB_PAGE_METADATA_END}\n\n"
+        f"{content}"
+    )
+
 
 def _blocked_crawl_explanation(
     crawl_stats: dict, documents_created: int, pages_crawled: int
@@ -496,7 +516,7 @@ async def _run_web_ingestion_body(
             nonlocal documents_created, successful_page_ingestions
             nonlocal total_chunks, total_embeddings, pages_started
 
-            page_title = crawl_result.title or f"page_{i + 1}"
+            page_title = crawl_result.title or crawl_result.url
             with pipeline_facade.web_page_operation(
                 collection=collection,
                 url=crawl_result.url,
@@ -521,14 +541,14 @@ async def _run_web_ingestion_body(
                     temp_file = Path(temp_dir) / f"{i}_{filename}.md"
 
                     with open(temp_file, "w", encoding="utf-8") as f:
-                        # Add metadata header
-                        f.write(f"# {page_title}\n\n")
-                        f.write(f"**Source:** {crawl_result.url}\n\n")
                         f.write(
-                            f"**Crawled:** {crawl_result.timestamp.isoformat()}\n\n"
+                            render_web_page_markdown(
+                                title=page_title,
+                                url=crawl_result.url,
+                                crawled_at=crawl_result.timestamp,
+                                content=crawl_result.content_markdown,
+                            )
                         )
-                        f.write("---\n\n")
-                        f.write(crawl_result.content_markdown)
 
                     logger.debug("Saved %s to %s", crawl_result.url, temp_file)
 

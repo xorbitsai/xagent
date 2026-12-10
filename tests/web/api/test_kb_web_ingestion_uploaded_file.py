@@ -47,7 +47,6 @@ from xagent.web.api.kb import (
     _create_status_compensation,
     _create_web_uploaded_file_record,
     _delete_web_rag_side_effects_for_file_id,
-    _get_file_sha256,
     _mark_uploaded_file_for_reindex,
     _normalize_web_title_for_filename,
     _RagDocumentSnapshot,
@@ -1249,6 +1248,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             assert collection_is_sanitized is True
             return uploads_root / f"user_{user_id}" / collection / filename
@@ -1348,6 +1348,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             assert filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1424,6 +1425,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["collection_sanitized"] = collection_is_sanitized
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1544,6 +1546,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1680,6 +1683,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -1830,6 +1834,7 @@ class TestIngestWebHandleWebFile:
             user_id: int,
             collection: str,
             collection_is_sanitized: bool,
+            create_if_not_exists: bool = True,
         ) -> Path:
             captured["upload_filename_ok"] = filename_arg == filename
             return uploads_root / f"user_{user_id}" / collection / filename_arg
@@ -2035,17 +2040,6 @@ class TestWebFileRefreshHelpers:
             user_id=1,
             is_admin=False,
         )
-
-    def test_get_file_sha256_changes_with_content(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            file_path = Path(temp_dir) / "sample.md"
-            file_path.write_text("old-content", encoding="utf-8")
-            old_hash = _get_file_sha256(file_path)
-
-            file_path.write_text("new-content", encoding="utf-8")
-            new_hash = _get_file_sha256(file_path)
-
-            assert old_hash != new_hash
 
     def test_atomic_replace_file_overwrites_target(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

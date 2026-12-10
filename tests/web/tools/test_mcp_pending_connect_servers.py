@@ -27,8 +27,10 @@ from xagent.web.models.mcp import MCPServer, UserMCPServer
 from xagent.web.models.mcp_oauth import MCPOAuthClient, MCPOAuthGrant
 from xagent.web.models.user import User
 from xagent.web.services.connector_runtime import _load_visible_runtime_connectors
+from xagent.web.services import mcp_connector_session
 from xagent.web.services.mcp_connector_session import (
     ConnectorToolsOutcome,
+    ConnectorToolsResult,
     find_visible_server,
     list_connector_tools,
 )
@@ -179,6 +181,66 @@ def test_runtime_connector_views_leave_out_a_pending_server(seeded) -> None:
     assert int(seeded.pending.id) not in ids
 
 
+def _team_answer(seeded) -> dict[str, set[int]]:
+    # A team hook that reports the pending server's id as team-shared.
+    return {"mcp": {int(seeded.pending.id)}, "custom_api": set()}
+
+
+def test_a_team_hook_reporting_a_pending_id_does_not_re_add_it(seeded) -> None:
+    user_id = int(seeded.user.id)
+    pending_id = int(seeded.pending.id)
+    # Another holder, so the pending row is not the caller's own link.
+    other = User(username="other", password_hash="x", is_admin=False)
+    seeded.db.add(other)
+    seeded.db.commit()
+    seeded.db.query(UserMCPServer).filter(
+        UserMCPServer.mcpserver_id == pending_id
+    ).update({"user_id": int(other.id)})
+    seeded.db.commit()
+    answer = _team_answer(seeded)
+
+    with (
+        patch(
+            "xagent.web.services.mcp_server_management.visible_team_connector_ids",
+            return_value=answer,
+        ),
+        patch(
+            "xagent.web.services.connector_team_scope.visible_team_connector_ids",
+            return_value=answer,
+        ),
+    ):
+        rows, _ = _visible_mcp_listing(seeded.db, user_id)
+        assert {server.name for server, _link in rows} == {"open-server"}
+        assert resolve_holder_connector(seeded.db, user_id, pending_id) is None
+        listed = get_mcp_servers(current_user=seeded.user, db=seeded.db)
+        assert {item.name for item in listed} == {"open-server"}
+        with patch(
+            "xagent.web.services.connector_team_scope.team_connector_hook_installed",
+            return_value=True,
+        ):
+            visible = _load_visible_runtime_connectors(seeded.db, user_id=user_id)
+        assert pending_id not in {ref.connector_id for ref in visible}
+
+
+def test_an_access_hook_cannot_reach_a_pending_server_by_id(seeded) -> None:
+    pending_id = int(seeded.pending.id)
+    other = User(username="other", password_hash="x", is_admin=False)
+    seeded.db.add(other)
+    seeded.db.commit()
+
+    with (
+        patch(
+            "xagent.web.services.mcp_server_management.connector_access_hook_installed",
+            return_value=True,
+        ),
+        patch(
+            "xagent.web.services.mcp_server_management.resolve_one_connector_access_or_raise",
+            return_value=object(),
+        ),
+    ):
+        assert resolve_holder_connector(seeded.db, int(other.id), pending_id) is None
+
+
 # --- The three ways a task loads MCP tools ---------------------------------
 
 
@@ -309,3 +371,24 @@ async def test_listing_the_tools_of_a_pending_server_needs_the_flag(seeded) -> N
         name_prefix="p_",
     )
     assert refused.outcome is ConnectorToolsOutcome.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_include_pending_hands_the_pending_config_to_the_session(seeded) -> None:
+    started = AsyncMock(
+        return_value=ConnectorToolsResult(
+            ConnectorToolsOutcome.OK, int(seeded.pending.id), "pending-server"
+        )
+    )
+    with patch.object(mcp_connector_session, "_start_and_list", started):
+        found = await list_connector_tools(
+            seeded.db,
+            user=seeded.user,
+            server_id=int(seeded.pending.id),
+            name_prefix="p_",
+            include_pending=True,
+        )
+
+    assert found.outcome is ConnectorToolsOutcome.OK
+    started.assert_awaited_once()
+    assert started.await_args.args[1]["name"] == "pending-server"

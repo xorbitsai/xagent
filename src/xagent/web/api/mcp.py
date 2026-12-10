@@ -4231,7 +4231,10 @@ def list_mcp_apps(
             local_mcps.extend(
                 (server, None)
                 for server in db.query(MCPServer)
-                .filter(MCPServer.id.in_(missing_mcp))
+                .filter(
+                    MCPServer.id.in_(missing_mcp),
+                    MCPServer.pending_connect_until.is_(None),
+                )
                 .all()
             )
 
@@ -4528,7 +4531,12 @@ def get_mcp_servers(
         missing_mcp = [sid for sid in team_ids["mcp"] if sid not in own_mcp_ids]
         if missing_mcp:
             for server in (
-                db.query(MCPServer).filter(MCPServer.id.in_(missing_mcp)).all()
+                db.query(MCPServer)
+                .filter(
+                    MCPServer.id.in_(missing_mcp),
+                    MCPServer.pending_connect_until.is_(None),
+                )
+                .all()
             ):
                 app_id, provider, connected_account, connection_status = (
                     _enrich_oauth_server_info(db, server, oauth_account_summaries)

@@ -44,8 +44,13 @@ FOREIGN_KEYS = {
     },
 }
 UNIQUE = {
-    "skill_blobs": ("skill_id", "sha256"),
-    "skill_versions": ("skill_id", "version_no"),
+    "skill_blobs": {"uq_skill_blobs_skill_id_sha256": ("skill_id", "sha256")},
+    "skill_versions": {
+        "uq_skill_versions_skill_id_version_no": ("skill_id", "version_no")
+    },
+    "skill_version_files": {
+        "uq_skill_version_files_skill_version_id_path": ("skill_version_id", "path")
+    },
 }
 NULLABLE = {
     "skill_blobs": set(),
@@ -74,6 +79,13 @@ def _create_schema_before_revision(connection: sa.Connection) -> None:
     Base.metadata.create_all(connection, tables=tables)
 
 
+def _reflected_uniques(inspector: sa.Inspector, table: str) -> dict[str, tuple]:
+    return {
+        u["name"]: tuple(u["column_names"])
+        for u in inspector.get_unique_constraints(table)
+    }
+
+
 def _leading_columns(inspector: sa.Inspector, table: str) -> set[str]:
     """First column of every index and unique constraint of ``table``."""
     leading = {i["column_names"][0] for i in inspector.get_indexes(table)}
@@ -97,12 +109,7 @@ def _assert_table_shape(connection: sa.Connection) -> None:
             for fk in inspector.get_foreign_keys(table)
         }
         assert foreign_keys == FOREIGN_KEYS[table]
-        if table in UNIQUE:
-            uniques = {
-                tuple(u["column_names"])
-                for u in inspector.get_unique_constraints(table)
-            }
-            assert UNIQUE[table] in uniques
+        assert _reflected_uniques(inspector, table) == UNIQUE[table]
 
 
 def _assert_foreign_keys_indexed(connection: sa.Connection) -> None:
@@ -122,7 +129,8 @@ def _assert_foreign_keys_indexed(connection: sa.Connection) -> None:
 
 
 def _assert_matches_models(connection: sa.Connection) -> None:
-    """Indexes, column types and server defaults equal the models'."""
+    """Indexes, unique constraints, column types and server defaults equal
+    the models'."""
     inspector = sa.inspect(connection)
     dialect = connection.dialect
     for model in MODELS:
@@ -137,6 +145,12 @@ def _assert_matches_models(connection: sa.Connection) -> None:
             if not i.get("duplicates_constraint")
         }
         assert indexes == model_indexes, table.name
+        model_uniques = {
+            str(c.name): tuple(column.name for column in c.columns)
+            for c in table.constraints
+            if isinstance(c, sa.UniqueConstraint)
+        }
+        assert _reflected_uniques(inspector, table.name) == model_uniques, table.name
         columns = {c["name"]: c for c in inspector.get_columns(table.name)}
         types = {
             name: str(column["type"].compile(dialect=dialect))

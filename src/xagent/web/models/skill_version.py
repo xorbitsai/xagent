@@ -90,13 +90,21 @@ class SkillVersion(Base):  # type: ignore
 
 class SkillVersionFile(Base):  # type: ignore
     __tablename__ = "skill_version_files"
+    __table_args__ = (
+        # A path appears once per version. Leading ``skill_version_id`` also
+        # serves the foreign key and the "files of this version" lookup.
+        UniqueConstraint(
+            "skill_version_id",
+            "path",
+            name="uq_skill_version_files_skill_version_id_path",
+        ),
+    )
 
     id = Column(Integer, primary_key=True)
     skill_version_id = Column(
         Integer,
         ForeignKey("skill_versions.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     path = Column(String(500), nullable=False)
     blob_id = Column(

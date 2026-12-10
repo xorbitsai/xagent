@@ -34,7 +34,6 @@ VERSION_FILES = "skill_version_files"
 INDEXES = (
     (VERSIONS, "user_id"),
     (VERSIONS, "actor_user_id"),
-    (VERSION_FILES, "skill_version_id"),
     (VERSION_FILES, "blob_id"),
 )
 
@@ -122,6 +121,11 @@ def upgrade() -> None:
             sa.Integer(),
             sa.ForeignKey(f"{BLOBS}.id", ondelete="CASCADE"),
             nullable=False,
+        ),
+        sa.UniqueConstraint(
+            "skill_version_id",
+            "path",
+            name="uq_skill_version_files_skill_version_id_path",
         ),
     )
     for table, column in INDEXES:

@@ -854,6 +854,19 @@ jobs:
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 
+      - name: Test KB web recrawl schedules migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/migrations/test_kb_web_recrawl_schedules_migration.py -m postgresql 2>&1 | tee pg-kb-web-recrawl-schedules-migration.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-kb-web-recrawl-schedules-migration.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-kb-web-recrawl-schedules-migration.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
       - name: Test agent operation recording (Postgres-only)
         if: needs.detect-migration-changes.outputs.should-test == 'true'
         shell: bash

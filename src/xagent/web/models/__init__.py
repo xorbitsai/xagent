@@ -17,6 +17,7 @@ from .global_memory_embedding_authority import GlobalMemoryEmbeddingAuthority
 from .gmail_watch import GmailWatchState
 from .google_oauth_grant import GoogleOAuthAppAssociation, GoogleOAuthGrant
 from .kb_ingest_target import KBIngestTarget
+from .kb_web_recrawl_schedule import KBWebRecrawlSchedule
 from .mcp import MCPServer, UserMCPServer
 from .mcp_oauth import MCPOAuthClient, MCPOAuthFlowState, MCPOAuthGrant
 from .model import Model
@@ -134,6 +135,7 @@ __all__ = [
     "GoogleOAuthGrant",
     "GoogleOAuthAppAssociation",
     "KBIngestTarget",
+    "KBWebRecrawlSchedule",
     "TaskChatMessage",
     "UploadedFile",
     "UploadedFileCleanupFence",

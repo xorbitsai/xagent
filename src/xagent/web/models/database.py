@@ -428,6 +428,7 @@ def init_db(db_url: str | None = None) -> None:
         GlobalMemoryEmbeddingAuthority,
         GmailWatchState,
         KBIngestTarget,
+        KBWebRecrawlSchedule,
         MCPServer,
         Model,
         OAuthProvider,

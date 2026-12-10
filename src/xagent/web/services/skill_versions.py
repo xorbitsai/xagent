@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Integer, and_, insert, literal, select, text
+from sqlalchemy import Integer, and_, exists, insert, literal, select, text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -76,10 +76,15 @@ def _lock_skill(
 def _copy_missing_blobs(db: Session, skill_id: int) -> None:
     """Copy the skill's file contents not yet in ``skill_blobs``, in the database.
 
-    Files with the same ``sha256`` share one blob, including files whose
-    content an earlier version already stored.
+    Only contents whose ``sha256`` the skill has no blob for are selected, so
+    contents an earlier version stored are not read again. Files with the same
+    ``sha256`` share one blob. The conflict clause only covers a blob inserted
+    concurrently; the caller holds the skill's lock, so none is expected.
     """
     files = _FILES
+    stored = exists().where(
+        _BLOBS.c.skill_id == skill_id, _BLOBS.c.sha256 == files.c.sha256
+    )
     statement: Any
     if db.get_bind().dialect.name == "postgresql":
         source = (
@@ -89,7 +94,7 @@ def _copy_missing_blobs(db: Session, skill_id: int) -> None:
                 files.c.size_bytes,
                 files.c.content,
             )
-            .where(files.c.skill_id == skill_id)
+            .where(files.c.skill_id == skill_id, ~stored)
             .distinct(files.c.sha256)
             .order_by(files.c.sha256, files.c.id)
         )
@@ -103,7 +108,7 @@ def _copy_missing_blobs(db: Session, skill_id: int) -> None:
                 func.min(files.c.size_bytes),
                 func.min(files.c.content),
             )
-            .where(files.c.skill_id == skill_id)
+            .where(files.c.skill_id == skill_id, ~stored)
             .group_by(files.c.sha256)
         )
         statement = sqlite_insert(_BLOBS)

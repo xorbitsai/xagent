@@ -1,7 +1,8 @@
 """Versions recorded for personal skills.
 
-Every case runs on SQLite (with the repository's connection pragmas, so
-foreign keys are enforced) and on PostgreSQL. The PostgreSQL half comes from
+Cases run on SQLite (with the repository's connection pragmas, so foreign
+keys are enforced) and on PostgreSQL, except the few that build a race only
+SQLite allows, which say so. The PostgreSQL half comes from
 ``disposable_database_factory``, which reads ``XAGENT_TEST_POSTGRES_URL`` and
 skips when it is unset.
 """
@@ -1062,3 +1063,62 @@ def test_a_lock_that_finds_another_skill_under_the_id_is_treated_as_gone(
         # The case only exists while gamma really took alpha's id.
         assert taken_ids == [int(gamma.id)]
         assert _delete_operations(db) == []
+
+
+def _refuse_storing_a_blob_again(db: Session) -> None:
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(
+            text(
+                "CREATE TRIGGER refuse_stored_blobs BEFORE INSERT ON skill_blobs "
+                "WHEN EXISTS (SELECT 1 FROM skill_blobs b WHERE "
+                "b.skill_id = NEW.skill_id AND b.sha256 = NEW.sha256) "
+                "BEGIN SELECT RAISE(ABORT, 'stored again'); END"
+            )
+        )
+    else:
+        db.execute(
+            text(
+                "CREATE FUNCTION refuse_stored_blobs() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN IF EXISTS (SELECT 1 FROM skill_blobs b "
+                "WHERE b.skill_id = NEW.skill_id AND b.sha256 = NEW.sha256) THEN "
+                "RAISE EXCEPTION 'stored again'; END IF; RETURN NEW; END $$"
+            )
+        )
+        db.execute(
+            text(
+                "CREATE TRIGGER refuse_stored_blobs BEFORE INSERT ON skill_blobs "
+                "FOR EACH ROW EXECUTE FUNCTION refuse_stored_blobs()"
+            )
+        )
+    db.commit()
+
+
+def test_a_new_version_does_not_offer_stored_contents_again(
+    sessions: sessionmaker[Session],
+) -> None:
+    """Only contents not yet in the skill's own ``skill_blobs`` rows are
+    selected for the copy; the trigger fires for every row offered, also for
+    one the conflict clause would discard. Another skill holding the same
+    contents does not count as stored."""
+    with sessions() as db:
+        user = User(username="owner", password_hash="x", is_admin=False)
+        db.add(user)
+        db.commit()
+        user_id = int(user.id)
+        files = {"SKILL.md": SKILL_MD.encode(), "a.bin": b"a" * 1024}
+        other_id = _seed(db, user_id, "beta", files)
+        record_skill_version(db, skill_id=other_id, actor=BASELINE_ACTOR, kind="create")
+        db.commit()
+        skill_id = _seed(db, user_id, "alpha", files)
+        record_skill_version(db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="create")
+        db.commit()
+        _refuse_storing_a_blob_again(db)
+        _set_files(db, skill_id, {**files, "SKILL.md": EDITED_MD.encode()})
+        assert (
+            record_skill_version(
+                db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="save"
+            )
+            == 2
+        )
+        db.commit()
+        assert _blob_count(db, skill_id) == 3

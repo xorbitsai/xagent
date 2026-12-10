@@ -39,6 +39,13 @@ def _credentials(monkeypatch):
     monkeypatch.setenv("GOOGLE_ACCESS_TOKEN", "access-token")
 
 
+@pytest.fixture(autouse=True)
+def _clear_property_cache():
+    google_analytics._property_cache.clear()
+    yield
+    google_analytics._property_cache.clear()
+
+
 def test_headers_require_access_token(monkeypatch):
     monkeypatch.delenv("GOOGLE_ACCESS_TOKEN")
 
@@ -1410,7 +1417,7 @@ def test_run_report_flags_empty_result_as_no_data_not_zero(monkeypatch):
 
     assert result["status"] == "success"
     assert result["rows"] == []
-    assert "not a measured zero" in result["note"]
+    assert "cannot tell a real zero from missing tracking" in result["note"]
     assert "tracking may be missing" in result["note"]
 
 
@@ -1440,7 +1447,9 @@ def test_run_report_omits_empty_result_note_past_the_last_page(monkeypatch):
     [
         ("landingPagePlusQueryString", "landingPage"),
         ("pagePathPlusQueryString", "pagePath"),
-        ("pageLocation", "pagePath"),
+        ("unifiedPageScreen", "unifiedPagePathScreen"),
+        ("pageLocation", "hostName + pagePath"),
+        ("fullPageUrl", "hostName + pagePath"),
     ],
 )
 def test_run_report_flags_query_string_page_dimensions(
@@ -1489,3 +1498,174 @@ def test_resolve_date_bound_ignores_out_of_range_relative_term():
         google_analytics._resolve_date_bound("2daysAgo", today)
         == datetime(2026, 12, 8).date()
     )
+
+
+def _report_calls(mock_request):
+    return [c for c in mock_request.call_args_list if c.kwargs["method"] == "POST"]
+
+
+def _property_calls(mock_request):
+    return [c for c in mock_request.call_args_list if c.kwargs["method"] == "GET"]
+
+
+def test_run_report_caches_property_lookup_with_short_timeout(monkeypatch):
+    mock_request = _route_requests(
+        property_resource={"createTime": "2026-06-02T00:00:00Z", "timeZone": "UTC"}
+    )
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+    kwargs = {
+        "metrics": ["sessions"],
+        "date_ranges": [{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+    }
+
+    first = json.loads(google_analytics.google_analytics_run_report("42", **kwargs))
+    second = json.loads(google_analytics.google_analytics_run_report("42", **kwargs))
+
+    assert first["property_create_date"] == second["property_create_date"]
+    property_calls = _property_calls(mock_request)
+    assert len(property_calls) == 1
+    assert property_calls[0].kwargs["timeout"] == (
+        google_analytics.PROPERTY_LOOKUP_TIMEOUT_SECONDS
+    )
+    assert len(_report_calls(mock_request)) == 2
+
+
+def test_run_report_caches_a_failed_property_lookup_briefly(monkeypatch):
+    mock_request = _route_requests(property_status=403)
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+    clock = [1000.0]
+    monkeypatch.setattr(google_analytics.time, "monotonic", lambda: clock[0])
+    kwargs = {
+        "metrics": ["sessions"],
+        "date_ranges": [{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+    }
+
+    google_analytics.google_analytics_run_report("42", **kwargs)
+    google_analytics.google_analytics_run_report("42", **kwargs)
+    assert len(_property_calls(mock_request)) == 1
+
+    clock[0] += google_analytics.PROPERTY_LOOKUP_FAILURE_TTL_SECONDS + 1
+    google_analytics.google_analytics_run_report("42", **kwargs)
+    assert len(_property_calls(mock_request)) == 2
+
+
+def test_run_report_skips_property_lookup_for_later_pages(monkeypatch):
+    mock_request = _route_requests()
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+            offset=100,
+        )
+    )
+
+    assert result["status"] == "success"
+    assert _property_calls(mock_request) == []
+
+
+def _two_range_report(range_names, row_count=None):
+    rows = [
+        {
+            "dimensionValues": [{"value": name}],
+            "metricValues": [{"value": "10"}],
+        }
+        for name in range_names
+    ]
+    return {
+        "dimensionHeaders": [{"name": "dateRange"}],
+        "metricHeaders": [{"name": "totalRevenue", "type": "TYPE_CURRENCY"}],
+        "rows": rows,
+        "totals": rows,
+        "rowCount": len(rows) if row_count is None else row_count,
+    }
+
+
+def test_run_report_flags_a_date_range_with_no_rows(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report=_two_range_report(["Q3"])),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["totalRevenue"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30", "name": "Q3"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30", "name": "Q2"},
+            ],
+        )
+    )
+
+    assert "no rows for date_range(s) Q2." in result["note"]
+    assert "cannot tell a real zero from missing tracking" in result["note"]
+
+
+def test_run_report_names_unnamed_missing_range_by_zero_based_index(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report=_two_range_report(["date_range_0"])),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["totalRevenue"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30"},
+            ],
+        )
+    )
+
+    assert "no rows for date_range(s) date_range_1." in result["note"]
+
+
+def test_run_report_omits_missing_range_note_when_every_range_has_rows(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report=_two_range_report(["Q3", "Q2"])),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["totalRevenue"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30", "name": "Q3"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30", "name": "Q2"},
+            ],
+        )
+    )
+
+    assert "no rows for date_range" not in result.get("note", "")
+
+
+def test_run_report_omits_missing_range_note_when_more_rows_remain(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report=_two_range_report(["Q3"], row_count=40)),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["totalRevenue"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30", "name": "Q3"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30", "name": "Q2"},
+            ],
+        )
+    )
+
+    assert result["has_more"] is True
+    assert "no rows for date_range" not in result.get("note", "")

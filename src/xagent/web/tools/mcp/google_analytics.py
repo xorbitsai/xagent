@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -97,6 +98,7 @@ def _request(
     *,
     params: dict[str, Any] | None = None,
     body: dict[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
     response = requests.request(
         method=method,
@@ -104,7 +106,7 @@ def _request(
         headers=_headers(),
         params=params,
         json=body,
-        timeout=DEFAULT_TIMEOUT_SECONDS,
+        timeout=timeout,
     )
     try:
         response.raise_for_status()
@@ -334,16 +336,26 @@ def _pre_creation_range_notes(
                 "growth: tell the user the baseline is partial, or compare "
                 "only days on or after the creation date."
             )
+    if notes:
+        notes.append(
+            "The creation date is only the earliest day data can start: if "
+            "the tag or the events being measured went live later, the "
+            "baseline is partial from that later day too."
+        )
     return notes
 
 
 # Dimensions that keep the URL query string (UTM tags, gclid, ...): one page
 # is split across many rows, one per distinct query string. Each maps to the
-# path-only dimension to use when ranking or totalling pages.
+# dimension(s) without the query string to use when ranking or totalling
+# pages; the ones that also carry the hostname keep it via hostName, so pages
+# on different hostnames of one property stay apart.
 _QUERY_STRING_DIMENSIONS = {
     "landingPagePlusQueryString": "landingPage",
     "pagePathPlusQueryString": "pagePath",
-    "pageLocation": "pagePath",
+    "unifiedPageScreen": "unifiedPagePathScreen",
+    "pageLocation": "hostName + pagePath",
+    "fullPageUrl": "hostName + pagePath",
 }
 
 
@@ -363,28 +375,97 @@ def _query_string_dimension_note(dimensions: list[str]) -> str | None:
     )
 
 
+# createTime and timeZone of a property do not change, so one lookup serves
+# the life of the process. A failed lookup is cached for a short while, so a
+# persistent 403 or an Admin API outage costs one attempt per window rather
+# than one per report.
+PROPERTY_LOOKUP_TIMEOUT_SECONDS = 5
+PROPERTY_LOOKUP_FAILURE_TTL_SECONDS = 300
+_property_cache: dict[str, tuple[dict[str, Any], float | None]] = {}
+
+
 def _fetch_property(property_id: str) -> dict[str, Any]:
-    """The Admin API Property resource (createTime, timeZone, ...), or {} if
-    it cannot be read. accountSummaries carries no createTime, so this is a
-    separate properties.get call."""
+    """createTime and timeZone from the Admin API Property resource, or {}
+    if it cannot be read. accountSummaries carries no createTime, so this is
+    a separate properties.get call: best effort, with a short timeout."""
+    cached = _property_cache.get(property_id)
+    if cached is not None:
+        resource, expires_at = cached
+        if expires_at is None or time.monotonic() < expires_at:
+            return resource
     try:
-        result = _request("GET", f"{ADMIN_API_BASE_URL}/properties/{property_id}")
+        result = _request(
+            "GET",
+            f"{ADMIN_API_BASE_URL}/properties/{property_id}",
+            timeout=PROPERTY_LOOKUP_TIMEOUT_SECONDS,
+        )
     except Exception as e:
         logger.warning(f"Could not read GA4 property {property_id}: {e}")
+        _property_cache[property_id] = (
+            {},
+            time.monotonic() + PROPERTY_LOOKUP_FAILURE_TTL_SECONDS,
+        )
         return {}
-    return result if isinstance(result, dict) else {}
+    resource = {
+        key: result[key]
+        for key in ("createTime", "timeZone")
+        if isinstance(result, dict) and key in result
+    }
+    _property_cache[property_id] = (resource, None)
+    return resource
 
 
-_EMPTY_RESULT_NOTE = (
-    "GA4 returned no rows for this query. That means no data matched -- it is "
-    "not a measured zero. Do not report it as zero or as a confirmed absence "
-    '(e.g. "no purchases" or "no revenue"). Possible causes: the event or '
-    "metric is not tracked on this property (for example ecommerce/purchase "
-    "events were never set up), the filters excluded everything, or the "
-    "property had no data in this range. Tell the user no data was returned "
-    "and that tracking may be missing; to check whether an event is tracked "
-    "at all, query eventCount by eventName over a wider range."
+_NO_ROWS_CAUSES = (
+    "GA4 leaves out rows whose metrics are all zero and has no rows at all "
+    "for data it never recorded, so this cannot tell a real zero from missing "
+    "tracking. Do not report it as a confirmed zero or absence (e.g. "
+    '"no purchases" or "no revenue"). Possible causes: the event or metric '
+    "is not tracked on this property (for example ecommerce/purchase events "
+    "were never set up), the filters excluded everything, the property had "
+    "no data then, or the true value was zero. Tell the user no data was "
+    "returned and that tracking may be missing; to check whether an event is "
+    "tracked at all, query eventCount by eventName over a wider range."
 )
+
+_EMPTY_RESULT_NOTE = "GA4 returned no rows for this query. " + _NO_ROWS_CAUSES
+
+
+def _missing_date_range_note(
+    date_ranges: list[dict[str, Any]],
+    dimension_headers: list[Any],
+    rows: list[Any],
+) -> str | None:
+    """With several date_ranges GA4 tags each row with a dateRange value (the
+    range's name, or date_range_N by zero-based position) and simply omits a
+    range that has no rows. Call only with the complete result."""
+    names = [
+        date_range.get("name") or f"date_range_{i}"
+        for i, date_range in enumerate(date_ranges)
+    ]
+    index = next(
+        (
+            i
+            for i, header in enumerate(dimension_headers)
+            if isinstance(header, dict) and header.get("name") == "dateRange"
+        ),
+        None,
+    )
+    if index is None:
+        return None
+    seen = set()
+    for row in rows:
+        values = row.get("dimensionValues") if isinstance(row, dict) else None
+        if isinstance(values, list) and index < len(values):
+            value = values[index]
+            if isinstance(value, dict):
+                seen.add(value.get("value"))
+    missing = [name for name in names if name not in seen]
+    if not missing:
+        return None
+    return (
+        f"GA4 returned no rows for date_range(s) {', '.join(missing)}. "
+        + _NO_ROWS_CAUSES
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -529,8 +610,9 @@ def google_analytics_run_report(
       "landingPage"]. Use google_analytics_get_metadata to discover valid
       names for this property. To rank or total pages use the path-only
       landingPage / pagePath: landingPagePlusQueryString,
-      pagePathPlusQueryString and pageLocation split one page into a row per
-      query string (UTM tags, ad click IDs).
+      pagePathPlusQueryString, unifiedPageScreen, pageLocation and
+      fullPageUrl split one page into a row per query string (UTM tags, ad
+      click IDs).
     dimension_filter: a raw GA4 FilterExpression dict, for narrowing results
       (e.g. to one campaign or landing page). Optional.
     metric_filter: a raw GA4 FilterExpression dict applied to metric values
@@ -555,8 +637,9 @@ def google_analytics_run_report(
 
     The response's "note" field also flags a date_range that starts before
     the property was created (a partial baseline: GA4 has no data before
-    property_create_date) and a report that returned no rows (no data
-    matched, which is not the same as a zero).
+    property_create_date, the earliest day data can start) and a report,
+    or one of several date_ranges, that returned no rows (which cannot be
+    read as a confirmed zero).
 
     Pagination fields distinguish an incomplete GA4 page from local output
     trimming. When output_truncated is true and next_offset is present,
@@ -601,7 +684,10 @@ def google_analytics_run_report(
         # The property's creation date tells whether a date_range predates
         # the property's data. Best effort: a failed lookup must not cost the
         # caller the report itself.
-        property_resource = _fetch_property(normalized_property_id)
+        # Later pages carry no new notes about the date ranges, so skip it.
+        property_resource = (
+            _fetch_property(normalized_property_id) if offset == 0 else {}
+        )
 
         result = _require_dict_result(
             _request(
@@ -691,6 +777,12 @@ def google_analytics_run_report(
         # the end of a non-empty result is ordinary pagination.
         if offset == 0 and api_returned_count == 0 and row_count == 0:
             notes.append(_EMPTY_RESULT_NOTE)
+        elif offset == 0 and not has_more and len(date_ranges) > 1:
+            missing_range_note = _missing_date_range_note(
+                date_ranges, dimension_headers, rows
+            )
+            if missing_range_note:
+                notes.append(missing_range_note)
         extra_kwargs: dict[str, Any] = {}
         property_create_date = _property_create_date(property_resource)
         if property_create_date is not None:

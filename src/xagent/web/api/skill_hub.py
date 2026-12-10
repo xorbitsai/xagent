@@ -928,16 +928,51 @@ def _update_personal_skill_md(
     db.commit()
 
 
+def _delete_locked_personal_skill(db: Any, skill: Any, actor: ConfigActor) -> bool:
+    """Lock ``skill`` and delete it unless it changed since it was read.
+
+    ``skill`` is a ``UserSkill`` the caller read in this transaction. Its row
+    is locked (``_lock_skill``, ``for_delete``) and read again. When the row
+    is gone, or now holds another owner or name (on SQLite a deleted skill's
+    id can go to a new skill), nothing is written, ``skill`` is expunged from
+    the session so a new skill can take its id, and ``False`` is returned.
+    Otherwise a ``skill_delete`` operation attributed to ``actor`` is
+    written, the skill is deleted and the session flushed, and ``True`` is
+    returned. The database deletes the skill's versions with the row.
+
+    Never commits; the lock is held until the caller's transaction ends.
+    """
+    from xagent.web.services.config_operations import record_skill_operation
+    from xagent.web.services.skill_versions import _lock_skill
+
+    skill_id, owner_user_id, name = int(skill.id), int(skill.user_id), str(skill.name)
+    if _lock_skill(db, skill_id, for_delete=True) != (owner_user_id, name):
+        db.expunge(skill)
+        return False
+    record_skill_operation(
+        db,
+        action="skill_delete",
+        actor=actor,
+        skill_id=skill_id,
+        target_name=name,
+        owner_user_id=owner_user_id,
+    )
+    db.delete(skill)
+    db.flush()
+    return True
+
+
 def _delete_personal_skill(
     *, db: Any, user: User, name: str, actor: ConfigActor | None = None
 ) -> None:
     """Delete one personal skill the caller owns, addressed by name.
 
-    The row is locked and read again before anything is written: on PostgreSQL
-    the lookup itself locks it, on SQLite ``_lock_skill`` takes the database
-    write lock. So the second of two concurrent deletes gets a 404 and writes
-    no operation row. The lock is held until the commit, or, after a 404, until
-    the caller's Session ends.
+    The row is locked and read again before anything is written
+    (``_delete_locked_personal_skill``): on PostgreSQL the lookup itself
+    locks it, on SQLite ``_lock_skill`` takes the database write lock. So the
+    second of two concurrent deletes gets a 404 and writes no operation row.
+    The lock is held until the commit, or, after a 404, until the caller's
+    Session ends.
 
     A ``skill_delete`` operation attributed to ``actor`` (``unspecified``
     when not given) is written in the same transaction; when it cannot be
@@ -945,8 +980,6 @@ def _delete_personal_skill(
     database with the row.
     """
     from xagent.web.models.skill import UserSkill
-    from xagent.web.services.config_operations import record_skill_operation
-    from xagent.web.services.skill_versions import _lock_skill
 
     skill = (
         db.query(UserSkill)
@@ -956,20 +989,10 @@ def _delete_personal_skill(
     )
     if skill is None:
         raise HTTPException(status_code=404, detail="Personal skill not found")
-    skill_id = int(skill.id)
-    # SQLite takes its lock only here. A skill deleted since it was read, or
-    # whose id another skill has taken since, is not the one asked for.
-    if _lock_skill(db, skill_id, for_delete=True) != (int(user.id), name):
+    # A skill deleted since it was read, or whose id another skill has taken
+    # since, is not the one asked for.
+    if not _delete_locked_personal_skill(db, skill, _actor_or_unspecified(actor)):
         raise HTTPException(status_code=404, detail="Personal skill not found")
-    record_skill_operation(
-        db,
-        action="skill_delete",
-        actor=_actor_or_unspecified(actor),
-        skill_id=skill_id,
-        target_name=str(skill.name),
-        owner_user_id=int(skill.user_id),
-    )
-    db.delete(skill)
     db.commit()
 
 

@@ -395,10 +395,13 @@ def test_web_import_is_refused_while_another_web_import_runs(db: Session, web_cl
     _add_job(db, status="pending", payload={"collection": "kb", "crawl_config": {}})
     response = web_client({**FORM, "max_pages": "7"})
     assert response.status_code == 409
-    assert response.json()["detail"] == (
-        "This knowledge base is already importing from a website; "
-        "try again after it finishes."
-    )
+    assert response.json()["detail"] == {
+        "code": "kb_collection_importing",
+        "message": (
+            "This knowledge base is already importing from a website; "
+            "try again after it finishes."
+        ),
+    }
     assert _job_count(db) == 1
 
 

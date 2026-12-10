@@ -4,6 +4,7 @@ import {
   buildKnowledgeBaseErrorResult,
   getKnowledgeBaseErrorToastContent,
   normalizeKnowledgeBaseIngestionResult,
+  readKnowledgeBaseErrorCode,
 } from "./kb-ingest-feedback"
 
 const COPY = {
@@ -21,7 +22,7 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "Model 'text-embedding-v4' not found in hub and no environment configuration available for embedding.",
       COPY,
-      { status: undefined, adviseRename: true }
+      { status: undefined, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result).toEqual({
@@ -34,7 +35,7 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "Knowledge base name unavailable: test.",
       COPY,
-      { status: 409, adviseRename: true }
+      { status: 409, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result).toEqual({
@@ -47,7 +48,7 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "some entirely different sentence the backend may switch to",
       COPY,
-      { status: 409, adviseRename: true }
+      { status: 409, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result).toEqual({
@@ -56,11 +57,23 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     })
   })
 
+  it("shows the backend message for a 409 that carries a reason code", () => {
+    const detail = "This knowledge base is already importing from a website; try again after it finishes."
+    const result = getKnowledgeBaseErrorToastContent(detail, COPY, {
+      status: 409,
+      adviseRename: true,
+      reasonCode: "kb_collection_importing",
+    })
+
+    expect(result.title).toBe(COPY.genericTitle)
+    expect(result.description).toBe(detail)
+  })
+
   it("does not treat the conflict wording as a conflict without a 409", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "Knowledge base name unavailable: test.",
       COPY,
-      { status: 500, adviseRename: true }
+      { status: 500, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result.title).toBe(COPY.genericTitle)
@@ -115,7 +128,7 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "Failed to fully roll back ingest for demo/file.txt: delete failed. Original ingestion error: Model 'text-embedding-v4' not found in hub and no environment configuration available for embedding.",
       COPY,
-      { status: undefined, adviseRename: true }
+      { status: undefined, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result).toEqual({
@@ -128,11 +141,24 @@ describe("getKnowledgeBaseErrorToastContent", () => {
     const result = getKnowledgeBaseErrorToastContent(
       "A very long upload failure happened while processing the document and there are many more technical details that should not become the toast title for end users.",
       COPY,
-      { status: undefined, adviseRename: true }
+      { status: undefined, adviseRename: true, reasonCode: undefined }
     )
 
     expect(result.title).toBe(COPY.genericTitle)
     expect(result.description).toContain("A very long upload failure happened")
+  })
+})
+
+describe("readKnowledgeBaseErrorCode", () => {
+  it.each([
+    [{ detail: { code: "kb_collection_importing", message: "m" } }, "kb_collection_importing"],
+    [{ detail: "Knowledge base name unavailable: test." }, undefined],
+    [{ detail: { message: "m" } }, undefined],
+    [{ detail: { code: "" } }, undefined],
+    [null, undefined],
+    [[{ detail: { code: "x" } }], undefined],
+  ])("reads the reason code from %j", (body, expected) => {
+    expect(readKnowledgeBaseErrorCode(body)).toBe(expected)
   })
 })
 

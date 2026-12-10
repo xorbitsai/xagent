@@ -5891,12 +5891,16 @@ async def create_ingest_web_job(
         )
         is not None
     ):
+        # The code tells clients this is not a name conflict.
         raise HTTPException(
             status_code=409,
-            detail=(
-                "This knowledge base is already importing from a website; "
-                "try again after it finishes."
-            ),
+            detail={
+                "code": "kb_collection_importing",
+                "message": (
+                    "This knowledge base is already importing from a website; "
+                    "try again after it finishes."
+                ),
+            },
         )
 
     try:

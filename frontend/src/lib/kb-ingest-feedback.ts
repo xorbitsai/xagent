@@ -17,20 +17,21 @@ export interface KnowledgeBaseErrorToastCopy {
  * covers storage collisions and lock contention, so "did the user type a name"
  * cannot be answered usefully there.
  *
- * Pass `true` only where a 409 has exactly one possible cause -- the name just
- * entered is taken. Everywhere else pass `false` and the backend's own message
- * is shown, which stays accurate whichever cause actually fired. `false` is
- * always the safe answer.
+ * Pass `adviseRename: true` only where a name conflict is the only 409 the
+ * response can carry without a reason code. Everywhere else pass `false` and
+ * the backend's own message is shown, which stays accurate whichever cause
+ * actually fired. `false` is always the safe answer.
+ *
+ * `status` is the HTTP status of the failed response, or `undefined` when the
+ * failure did not come from one. It is required rather than optional so a call
+ * site that checks `response.ok` cannot forget to pass `response.status` with
+ * it. `reasonCode` is required alongside `adviseRename: true` for the same
+ * reason: it is the response's `detail.code` (see `readKnowledgeBaseErrorCode`),
+ * and a 409 that carries one has a cause other than the name.
  */
-export interface KnowledgeBaseErrorSource {
-  /**
-   * HTTP status of the failed response, or ``undefined`` when the failure did
-   * not come from one. Required rather than optional so a call site that checks
-   * ``response.ok`` cannot forget to pass ``response.status`` with it.
-   */
-  status: number | undefined
-  adviseRename: boolean
-}
+export type KnowledgeBaseErrorSource =
+  | { status: number | undefined; adviseRename: false }
+  | { status: number | undefined; adviseRename: true; reasonCode: string | undefined }
 
 export interface KnowledgeBaseErrorToastContent {
   title: string
@@ -164,6 +165,18 @@ function isRollbackFailure(message: string): boolean {
   )
 }
 
+/**
+ * The machine-readable reason in an error body shaped `{detail: {code}}`, or
+ * `undefined` when the body carries none (for example a plain-string detail).
+ */
+export function readKnowledgeBaseErrorCode(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail !== "object" || detail === null || Array.isArray(detail)) return undefined
+  const code = (detail as { code?: unknown }).code
+  return typeof code === "string" && code ? code : undefined
+}
+
 export function getKnowledgeBaseErrorToastContent(
   message: string,
   copy: KnowledgeBaseErrorToastCopy,
@@ -173,10 +186,12 @@ export function getKnowledgeBaseErrorToastContent(
   const originalError = extractOriginalIngestionError(normalized)
   const rootCause = originalError ?? normalized
 
-  // Classifying on the status keeps this independent of the backend's English
-  // wording. A 409 without that advice falls through to the backend's own message:
-  // inventing one sentence for every conflict cause would misstate most of them.
-  if (source.status === 409 && source.adviseRename) {
+  // Classifying on the status and reason code keeps this independent of the
+  // backend's English wording. A 409 carrying a reason code has a known cause
+  // other than the name, and one without the advice falls through to the
+  // backend's own message: inventing one sentence for every conflict cause
+  // would misstate most of them.
+  if (source.status === 409 && source.adviseRename && source.reasonCode === undefined) {
     return {
       title: copy.nameUnavailableTitle,
       description: copy.nameUnavailableDescription,

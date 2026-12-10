@@ -65,8 +65,8 @@ def _columns() -> list[sa.Column]:
         sa.Column(
             "enabled_by_user_id",
             sa.Integer(),
-            sa.ForeignKey("users.id", ondelete="CASCADE"),
-            nullable=False,
+            sa.ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
         ),
         sa.Column("start_url", sa.Text(), nullable=True),
         sa.Column("crawl_config", sa.JSON(), nullable=False),
@@ -100,15 +100,22 @@ def _columns() -> list[sa.Column]:
     ]
 
 
-def _render(*constructs: Any) -> list[str]:
-    dialect = postgresql.dialect()
-    return [str(c.compile(dialect=dialect)).strip() for c in constructs]
+# The tables a statement can wait on, named by an exhausted lock retry.
+_CREATE_TABLE_LOCKS = "users or background_jobs"
+_DROP_TABLE_LOCKS = f"{TABLE}, users or background_jobs"
+
+
+def _render(construct: Any) -> str:
+    return str(construct.compile(dialect=postgresql.dialect())).strip()
 
 
 def _postgresql_create_statements(
     *, create_table: bool = True, indexes: tuple[str, ...] = (ID_INDEX, DUE_INDEX)
-) -> list[str]:
-    """The PostgreSQL DDL that creates the table and the named indexes."""
+) -> list[tuple[str, str]]:
+    """The PostgreSQL DDL that creates the table and the named indexes.
+
+    Each statement comes with the tables its lock can wait on.
+    """
     metadata = sa.MetaData()
     # Stand-ins for the referenced tables, so the foreign keys can be rendered.
     sa.Table("users", metadata, sa.Column("id", sa.Integer(), primary_key=True))
@@ -122,30 +129,35 @@ def _postgresql_create_statements(
         ID_INDEX: (table.c.id,),
         DUE_INDEX: (table.c.frequency, table.c.next_run_at),
     }
-    constructs: list[Any] = [CreateTable(table)] if create_table else []
-    constructs += [CreateIndex(sa.Index(n, *index_columns[n])) for n in indexes]
-    return _render(*constructs)
-
-
-def _postgresql_drop_statements(
-    indexes: tuple[str, ...] = (DUE_INDEX, ID_INDEX),
-) -> list[str]:
-    """The PostgreSQL DDL that drops the named indexes, then the table."""
-    table = sa.Table(TABLE, sa.MetaData(), sa.Column("id", sa.Integer()))
-    return _render(
-        *(DropIndex(sa.Index(n, table.c.id)) for n in indexes), DropTable(table)
+    statements = (
+        [(_render(CreateTable(table)), _CREATE_TABLE_LOCKS)] if create_table else []
     )
+    statements += [
+        (_render(CreateIndex(sa.Index(n, *index_columns[n]))), TABLE) for n in indexes
+    ]
+    return statements
 
 
-def _run_postgresql(statements: list[str]) -> None:
+def _postgresql_drop_statements(indexes: tuple[str, ...]) -> list[tuple[str, str]]:
+    """The PostgreSQL DDL that drops the named indexes, then the table.
+
+    Each statement comes with the tables its lock can wait on.
+    """
+    table = sa.Table(TABLE, sa.MetaData(), sa.Column("id", sa.Integer()))
+    return [(_render(DropIndex(sa.Index(n, table.c.id))), TABLE) for n in indexes] + [
+        (_render(DropTable(table)), _DROP_TABLE_LOCKS)
+    ]
+
+
+def _run_postgresql(statements: list[tuple[str, str]]) -> None:
     """Run each statement under the lock timeout, online or as offline SQL."""
-    for statement in statements:
+    for statement, locks in statements:
         if op.get_context().as_sql:
             offline_ddl_with_lock_timeout(statement, lock_timeout=_LOCK_TIMEOUT)
         else:
             run_ddl_with_lock_retry(
                 statement,
-                table=TABLE,
+                table=locks,
                 lock_timeout=_LOCK_TIMEOUT,
                 retry_delays=_LOCK_RETRY_DELAYS,
             )
@@ -170,9 +182,6 @@ def upgrade() -> None:
             existing = {ix["name"] for ix in inspector.get_indexes(TABLE)}
             indexes = tuple(n for n in indexes if n not in existing)
     if context.dialect.name == "postgresql":
-        # The foreign keys lock the referenced tables briefly; the lock timeout
-        # and retries keep the migration from queueing behind a long
-        # transaction on either of them.
         _run_postgresql(
             _postgresql_create_statements(create_table=create_table, indexes=indexes)
         )

@@ -37,8 +37,11 @@ class KBWebRecrawlSchedule(Base):  # type: ignore
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     frequency = Column(String(16), nullable=False, default="off")
+    # The user whose edit access, quota and job ownership a scheduled run
+    # uses. NULL once that user is deleted: the row and its recorded import
+    # stay, and the scan turns the schedule off as lost access.
     enabled_by_user_id = Column(
-        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     start_url = Column(Text, nullable=True)
     crawl_config = Column(JSON, nullable=False)

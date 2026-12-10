@@ -1,4 +1,5 @@
 import json
+import logging
 import socket
 import threading
 import time
@@ -3478,11 +3479,19 @@ def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
         users={f"U{i}": {"name": f"user{i}"} for i in range(9)},
     )
 
-    def four_seconds_each(**kwargs):
-        clock[0] += 4  # every request seems to take four seconds
-        return mock_request(**kwargs)
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+    real_request = slack._request
 
-    monkeypatch.setattr(slack.requests, "request", four_seconds_each)
+    def four_seconds_each(*args, **kwargs):
+        # Advanced on this thread once the call returns, not inside the
+        # request (which may run on a worker), so the deadline never sees a
+        # request's time before the request is done.
+        try:
+            return real_request(*args, **kwargs)
+        finally:
+            clock[0] += 4  # every request seems to take four seconds
+
+    monkeypatch.setattr(slack, "_request", four_seconds_each)
 
     result = json.loads(slack.slack_get_channel_history("C0123456789"))
 
@@ -4200,11 +4209,12 @@ def test_a_slow_reference_lookup_cannot_hold_a_search_past_its_deadline(
     ids=["history", "replies", "search"],
 )
 def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
-    monkeypatch, read, read_path, field
+    monkeypatch, caplog, read, read_path, field
 ):
     """The lookups' own per-read budget bounds each lookup's body too: a
     name or permalink lookup whose body keeps arriving is cut off, and the
     messages already fetched are returned."""
+    caplog.set_level(logging.INFO, logger="slack-mcp")
     monkeypatch.setattr(slack, "LOOKUP_BUDGET_SECONDS", _SHORT_BUDGET)
     monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
     slow_lookup = _SlowBodyResponse(body_seconds=5)
@@ -4230,8 +4240,15 @@ def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
 
     assert time.monotonic() - started < _SHORT_BUDGET + 0.5
     assert result["status"] == "success"
+    # The raw message without names or a permalink: the read's degraded
+    # output, as for any failed lookup.
     assert [m["text"] for m in result[field]] == ["deploy"]
+    assert not {"user_name", "permalink"} & set(result[field][0])
+    assert "channel_name" not in result
+    # Cut off once (no lookup after it), and logged as the lookups' budget.
     slow_lookup.raw.shutdown.assert_called_once_with()
+    assert "Slack reference lookups stopped: time budget spent" in caplog.text
+    assert slow_lookup.closed.wait(1)
 
 
 # The same deadline against a real HTTP server on this machine, through

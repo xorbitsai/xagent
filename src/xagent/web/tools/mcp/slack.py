@@ -555,10 +555,13 @@ def _request(
             and retry_after is not None
             and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
             # Wait only if the retry still has time to run before the
-            # caller's deadline.
+            # caller's deadline, and could still finish by body_deadline.
             and (
                 deadline is None
                 or time.monotonic() + retry_after + MIN_REQUEST_SECONDS <= deadline
+            )
+            and (
+                body_deadline is None or time.monotonic() + retry_after < body_deadline
             )
         ):
             time.sleep(retry_after)
@@ -1087,8 +1090,10 @@ class _ReadableReferences:
         except _SlackChannelAccessDenied:
             raise
         except _SlackTimeBudgetError:
-            # The lookups' budget (not a search's limit, whose message this
-            # error carries) ran out during this lookup.
+            # The lookups' budget ran out during this lookup, or within a
+            # search the search's deadline left no time to start or finish
+            # it. Either way the error's message is about a search's limit,
+            # which a history or replies read does not have.
             logger.info("Slack reference lookups stopped: time budget spent")
             self._lookups_disabled = True
             return None

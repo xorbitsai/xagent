@@ -4175,25 +4175,36 @@ def test_a_slow_reference_lookup_cannot_hold_a_search_past_its_deadline(
 
 
 @pytest.mark.parametrize(
-    ("read", "read_path"),
+    ("read", "read_path", "field"),
     [
         (
             lambda: slack.slack_get_channel_history("C0123456789"),
             "conversations.history",
+            "messages",
         ),
         (
             lambda: slack.slack_get_thread_replies("C0123456789", "1.1"),
             "conversations.replies",
+            "messages",
+        ),
+        (
+            # The search's own budget stays long: the lookups' budget, not
+            # the search's deadline, cuts the lookup off.
+            lambda: slack.slack_search_messages(
+                "C0123456789", "deploy", include_thread_replies=False
+            ),
+            "conversations.history",
+            "matches",
         ),
     ],
-    ids=["history", "replies"],
+    ids=["history", "replies", "search"],
 )
 def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
-    monkeypatch, read, read_path
+    monkeypatch, read, read_path, field
 ):
-    """Outside a search, the lookups' own per-read budget bounds each
-    lookup's body too: a name or permalink lookup whose body keeps arriving
-    is cut off, and the messages already fetched are returned."""
+    """The lookups' own per-read budget bounds each lookup's body too: a
+    name or permalink lookup whose body keeps arriving is cut off, and the
+    messages already fetched are returned."""
     monkeypatch.setattr(slack, "LOOKUP_BUDGET_SECONDS", _SHORT_BUDGET)
     monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
     slow_lookup = _SlowBodyResponse(body_seconds=5)
@@ -4219,7 +4230,7 @@ def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
 
     assert time.monotonic() - started < _SHORT_BUDGET + 0.5
     assert result["status"] == "success"
-    assert [m["text"] for m in result["messages"]] == ["deploy"]
+    assert [m["text"] for m in result[field]] == ["deploy"]
     slow_lookup.raw.shutdown.assert_called_once_with()
 
 

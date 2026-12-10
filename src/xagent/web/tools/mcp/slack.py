@@ -1086,6 +1086,12 @@ class _ReadableReferences:
             )
         except _SlackChannelAccessDenied:
             raise
+        except _SlackTimeBudgetError:
+            # The lookups' budget (not a search's limit, whose message this
+            # error carries) ran out during this lookup.
+            logger.info("Slack reference lookups stopped: time budget spent")
+            self._lookups_disabled = True
+            return None
         except _SlackAPIError as exc:
             if exc.code in _PER_ITEM_LOOKUP_ERRORS:
                 # About this one user: try the next.

@@ -317,22 +317,30 @@ export interface ConnectorConnectExtension {
    * caller's own sign-in. Nothing is shown in Tools and apps and nothing is
    * added to the agent. The card then opens the popup on
    * `POST /api/mcp/{serverId}/oauth/connect`. The same `interactionId` checks
-   * as `testCustomMcpServer` apply; a second start for the card replaces the
-   * provisional server of the first.
+   * as `testCustomMcpServer` apply.
+   *
+   * A card holds at most one provisional server. The host must delete it,
+   * together with the sign-in grants made for it, when the card is skipped,
+   * when it is settled by anything but `saveCustomMcpOAuth` (another auth type
+   * saved, the task abandoned or cancelled), and when a later start names a
+   * different address; a start for the same address may reuse it. It must also
+   * expire one the user walked away from.
    */
   startCustomMcpOAuth(interactionId: string, input: { url: string }): Promise<CustomMcpOAuthStartResult>
   /**
-   * `custom_mcp` cards, OAuth: called after the popup closed. The host checks
-   * on its own that the caller holds a usable sign-in (the popup is not
-   * trusted) and lists the server's tools; `errorCode: "oauth_incomplete"`
+   * `custom_mcp` cards, OAuth: called after the popup closed. `serverId` is the
+   * one `startCustomMcpOAuth` answered; the host must refuse any other (it is
+   * only a check against a stale card, never the source of the server). The
+   * host checks on its own that the caller holds a usable sign-in (the popup is
+   * not trusted) and lists the server's tools; `errorCode: "oauth_incomplete"`
    * when there is none. Writes nothing the user could see.
    */
-  listCustomMcpOAuthTools(interactionId: string): Promise<CustomMcpTestResult>
+  listCustomMcpOAuthTools(interactionId: string, input: { serverId: number }): Promise<CustomMcpTestResult>
   /**
-   * `custom_mcp` cards, OAuth: makes the provisional server a normal one with
-   * only `allowedTools` enabled, adds it to the interaction's agent and settles
-   * the interaction. The server and the sign-in belong to the caller alone;
-   * the same promises as `saveCustomMcpServer` hold.
+   * `custom_mcp` cards, OAuth: makes the provisional server `serverId` a normal
+   * one with only `allowedTools` enabled, adds it to the interaction's agent
+   * and settles the interaction. The server and the sign-in belong to the
+   * caller alone; the same promises and `serverId` check as above hold.
    */
-  saveCustomMcpOAuth(interactionId: string, input: { allowedTools: string[] }): Promise<ConnectorConnectResult>
+  saveCustomMcpOAuth(interactionId: string, input: { serverId: number; allowedTools: string[] }): Promise<ConnectorConnectResult>
 }

@@ -643,9 +643,9 @@ describe("ConnectorConnectCard custom MCP", () => {
     const ok = { state: "ok", errorCode: null, tools }
     // Runs the card's `prepare` the way the popup helper does, then reports a closed popup.
     const openPopup = (over: Record<string, unknown> = {}) =>
-      popup.openMcpServerOAuthPopup.mockImplementation(async ({ prepare }: { prepare: () => Promise<number | null> }) => {
-        const serverId = await prepare()
-        return serverId === null ? { started: false } : { started: true, ...over }
+      popup.openMcpServerOAuthPopup.mockImplementation(async ({ prepare }: { prepare: () => Promise<{ serverId: number } | { rejected: unknown }> }) => {
+        const prepared = await prepare()
+        return "rejected" in prepared ? { started: false, rejected: prepared.rejected } : { started: true, serverId: prepared.serverId, ...over }
       })
     const pickOAuth = () => fireEvent.change(screen.getByLabelText("Authentication"), { target: { value: "oauth" } })
     const signIn = () => fireEvent.click(screen.getByRole("button", { name: "Sign in and list tools" }))
@@ -664,7 +664,7 @@ describe("ConnectorConnectCard custom MCP", () => {
       signIn()
       await screen.findByText(/Tools this server offers/)
       expect(api.startCustomMcpOAuth).toHaveBeenCalledWith(customMcpConnector.interaction_id, { url: "https://mcp.acme.test/mcp" })
-      expect(api.listCustomMcpOAuthTools).toHaveBeenCalledWith(customMcpConnector.interaction_id)
+      expect(api.listCustomMcpOAuthTools).toHaveBeenCalledWith(customMcpConnector.interaction_id, { serverId: 7 })
       expect(api.testCustomMcpServer).not.toHaveBeenCalled()
       expect(screen.getByLabelText(/list_items/)).toBeChecked()
       expect(screen.getByLabelText(/delete_item/)).not.toBeChecked()
@@ -683,7 +683,7 @@ describe("ConnectorConnectCard custom MCP", () => {
       fireEvent.click(screen.getByLabelText(/get_item/))
       fireEvent.click(screen.getByRole("button", { name: "Save securely" }))
       await waitFor(() => expect(screen.getByTestId("connector-connect-card")).toHaveAttribute("data-s", "connected"))
-      expect(api.saveCustomMcpOAuth).toHaveBeenCalledWith(customMcpConnector.interaction_id, { allowedTools: ["list_items"] })
+      expect(api.saveCustomMcpOAuth).toHaveBeenCalledWith(customMcpConnector.interaction_id, { serverId: 7, allowedTools: ["list_items"] })
       expect(api.saveCustomMcpServer).not.toHaveBeenCalled()
     })
 
@@ -717,6 +717,27 @@ describe("ConnectorConnectCard custom MCP", () => {
       signIn()
       expect(await screen.findByText(/Popup blocked/)).toBeInTheDocument()
       expect(api.startCustomMcpOAuth).not.toHaveBeenCalled()
+    })
+
+    it("shows the backend's own reason when the connect POST fails", async () => {
+      popup.openMcpServerOAuthPopup.mockResolvedValue({ started: false, message: "Slow down" })
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      expect(await screen.findByText("Slow down")).toBeInTheDocument()
+      expect(api.listCustomMcpOAuthTools).not.toHaveBeenCalled()
+    })
+
+    it("locks the address, the auth type and Skip while a sign-in is running", async () => {
+      popup.openMcpServerOAuthPopup.mockReturnValue(new Promise(() => {}))
+      renderCard()
+      typeUrl()
+      pickOAuth()
+      signIn()
+      await waitFor(() => expect(screen.getByLabelText("MCP server address")).toBeDisabled())
+      expect(screen.getByLabelText("Authentication")).toBeDisabled()
+      expect(screen.getByRole("button", { name: "Not now" })).toBeDisabled()
     })
 
     it("says so when the popup closed without a sign-in the host can use", async () => {

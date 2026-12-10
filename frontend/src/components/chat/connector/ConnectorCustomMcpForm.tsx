@@ -77,6 +77,10 @@ export function ConnectorCustomMcpForm({
   const [headerValue, setHeaderValue] = useState("")
   const [testState, setTestState] = useState<TestState>("idle")
   const [testError, setTestError] = useState<ConnectorErrorCode | "generic" | "popup_blocked" | null>(null)
+  // The backend's own reason a sign-in could not start, when it gave one.
+  const [testMessage, setTestMessage] = useState<string | null>(null)
+  // The provisional server the sign-in popup connected; the host checks it against the card.
+  const [oauthServerId, setOauthServerId] = useState<number | null>(null)
   const [tools, setTools] = useState<CustomMcpTool[]>([])
   const [selected, setSelected] = useState<string[]>([])
   const [invalid, setInvalid] = useState(false)
@@ -92,11 +96,11 @@ export function ConnectorCustomMcpForm({
     authType === "none" || oauth ? { type: "none" }
     : authType === "bearer" ? (token.trim() ? { type: "bearer", token: token.trim() } : null)
     : HEADER_TOKEN.test(trimmedHeaderName) && headerValue.trim() ? { type: "header", headerName: trimmedHeaderName, headerValue: headerValue.trim() } : null
-  const input: CustomMcpServerInput | null = host && auth ? { url: url.trim(), auth: oauth ? { type: "none" } : auth } : null
+  const input: CustomMcpServerInput | null = host && auth ? { url: url.trim(), auth } : null
   const stale = () => {
     generationRef.current += 1
     onEdited()
-    setTestState("idle"); setTestError(null); setTools([]); setSelected([])
+    setTestState("idle"); setTestError(null); setTestMessage(null); setOauthServerId(null); setTools([]); setSelected([])
   }
   const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
     set(e.target.value)
@@ -122,30 +126,32 @@ export function ConnectorCustomMcpForm({
   const signIn = async () => {
     if (!host) { setInvalid(true); return }
     const generation = (generationRef.current += 1)
+    const isCurrent = () => mountedRef.current && generation === generationRef.current
     onEdited()
-    setTestState("testing"); setTestError(null)
-    const started: { value: CustomMcpOAuthStartResult | null } = { value: null }
+    setTestState("testing"); setTestError(null); setTestMessage(null); setOauthServerId(null)
     try {
-      const popup = await openMcpServerOAuthPopup({
+      const popup = await openMcpServerOAuthPopup<CustomMcpOAuthStartResult>({
+        isCurrent,
         prepare: async () => {
           const res = await startCustomMcpOAuth(interactionId, { url: url.trim() })
-          started.value = res
-          return res.state === "ok" ? res.serverId : null
+          return res.state === "ok" && res.serverId !== null ? { serverId: res.serverId } : { rejected: res }
         },
       })
-      if (!mountedRef.current || generation !== generationRef.current) return
+      if (!isCurrent()) return
       if (popup.popupBlocked) { setTestError("popup_blocked"); setTestState("failed"); return }
-      const start = started.value
-      if (start?.state === "unavailable") { onUnavailable(); return }
-      if (!popup.started) {
-        setTestError(start?.state === "failed" && start.errorCode ? start.errorCode : "generic")
+      if (popup.rejected?.state === "unavailable") { onUnavailable(); return }
+      if (!popup.started || popup.serverId === undefined) {
+        setTestError(popup.rejected?.state === "failed" && popup.rejected.errorCode ? popup.rejected.errorCode : "generic")
+        setTestMessage(popup.message ?? null)
         setTestState("failed")
         return
       }
-      const res = await listCustomMcpOAuthTools(interactionId)
-      if (show(res, generation)) listTools(res)
+      const res = await listCustomMcpOAuthTools(interactionId, { serverId: popup.serverId })
+      if (!show(res, generation)) return
+      setOauthServerId(popup.serverId)
+      listTools(res)
     } catch {
-      if (!mountedRef.current || generation !== generationRef.current) return
+      if (!isCurrent()) return
       setTestError("generic"); setTestState("failed")
     }
   }
@@ -189,12 +195,13 @@ export function ConnectorCustomMcpForm({
     event.preventDefault()
     if (locked) return
     if (!input || selected.length === 0) return
+    if (oauth && oauthServerId === null) return
     onActed()
     // Only names the test listed, in the server's order.
     const allowedTools = tools.filter((tool) => selected.includes(tool.name)).map((tool) => tool.name)
     try {
-      const res = oauth
-        ? await saveCustomMcpOAuth(interactionId, { allowedTools })
+      const res = oauth && oauthServerId !== null
+        ? await saveCustomMcpOAuth(interactionId, { serverId: oauthServerId, allowedTools })
         : await saveCustomMcpServer(interactionId, { ...input, allowedTools })
       if (!mountedRef.current) return
       if (res.state === "unavailable") onUnavailable()
@@ -208,7 +215,7 @@ export function ConnectorCustomMcpForm({
   const tested = testState === "ok"
   const canSave = tested && selected.length > 0
   const errorText = testError
-    ? t(testError === "generic" ? "connector.connect.errorGeneric" : testError === "popup_blocked" ? "connector.connect.nativePopupBlocked" : ERROR_KEYS[testError])
+    ? testError === "generic" && testMessage ? testMessage : t(testError === "generic" ? "connector.connect.errorGeneric" : testError === "popup_blocked" ? "connector.connect.nativePopupBlocked" : ERROR_KEYS[testError])
     : null
   const agent = agentName ?? ""
 
@@ -223,7 +230,7 @@ export function ConnectorCustomMcpForm({
           placeholder="https://mcp.example.com/mcp"
           autoComplete="off"
           spellCheck={false}
-          disabled={locked}
+          disabled={locked || testState === "testing"}
           value={url}
           aria-invalid={invalid && !host ? true : undefined}
           aria-describedby={invalid && !host ? `${errorId}-url` : undefined}
@@ -237,7 +244,7 @@ export function ConnectorCustomMcpForm({
         {t("connector.custom.authLabel")}
         <select
           name="mcp_auth_type"
-          disabled={locked}
+          disabled={locked || testState === "testing"}
           value={authType}
           onChange={(e) => { setAuthType(e.target.value as AuthType); setInvalid(false); stale() }}
           className={INPUT}
@@ -334,7 +341,7 @@ export function ConnectorCustomMcpForm({
         >
           {saving ? t("connector.connect.saving") : t("connector.connect.save")}
         </button>
-        <button type="button" disabled={locked} onClick={onSkip} className="rounded-[9px] px-[11px] py-[8px] text-[12.5px] text-[#6B6B76] hover:bg-[#F5F5F7]">
+        <button type="button" disabled={locked || testState === "testing"} onClick={onSkip} className="rounded-[9px] px-[11px] py-[8px] text-[12.5px] text-[#6B6B76] hover:bg-[#F5F5F7]">
           {t("connector.connect.skip")}
         </button>
       </div>

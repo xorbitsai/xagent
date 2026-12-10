@@ -174,46 +174,54 @@ function waitForPopupClose(popup: Window): Promise<void> {
   });
 }
 
-export interface OpenMcpServerOAuthPopupResult {
+export interface OpenMcpServerOAuthPopupResult<T = never> {
   /** True once the popup was navigated to the authorization page and has since closed. */
   started: boolean;
+  /** The server row the popup signed in, when `started`. */
+  serverId?: number;
   /** True when window.open() itself returned null (the browser's popup blocker). */
   popupBlocked?: boolean;
   /** The backend's own reason the connect POST failed, when it gave one. */
   message?: string;
+  /** What `prepare` answered when it gave up, so the caller can say why. */
+  rejected?: T;
 }
 
 /**
  * Opens the remote-MCP OAuth popup for one server row and resolves once the
  * popup closes. The popup is opened synchronously, before `prepare` runs, so a
  * click handler that awaits first is not taken for a script-opened popup.
- * `prepare` makes the row ready and answers its id, or null to give up; the
- * connect POST is then the same one the Tools and apps page sends. A closed
- * popup can mean success or a cancelled login: the caller asks the host which.
+ * `prepare` makes the row ready and answers its id, or `{ rejected }` to give
+ * up; the connect POST is then the same one the Tools and apps page sends.
+ * `isCurrent` is asked once `prepare` is done: a caller that has moved on (new
+ * input, unmounted) gets the popup closed and no connect POST. A closed popup
+ * can mean success or a cancelled login: the caller asks the host which.
  */
-export async function openMcpServerOAuthPopup(options: {
-  prepare: () => Promise<number | null>;
-}): Promise<OpenMcpServerOAuthPopupResult> {
+export async function openMcpServerOAuthPopup<T = never>(options: {
+  prepare: () => Promise<{ serverId: number } | { rejected: T }>;
+  isCurrent?: () => boolean;
+}): Promise<OpenMcpServerOAuthPopupResult<T>> {
   const popup = openBlankMcpPopup();
   if (!popup) {
     return { started: false, popupBlocked: true };
   }
-  let serverId: number | null = null;
+  let prepared: { serverId: number } | { rejected: T } | null = null;
   try {
-    serverId = await options.prepare();
+    prepared = await options.prepare();
   } catch {
-    serverId = null;
+    prepared = null;
   }
-  if (serverId === null) {
+  if (prepared === null || "rejected" in prepared || (options.isCurrent && !options.isCurrent())) {
     popup.close();
-    return { started: false };
+    return { started: false, ...(prepared && "rejected" in prepared ? { rejected: prepared.rejected } : {}) };
   }
+  const { serverId } = prepared;
   const connect = await connectInMcpPopup(popup, `/api/mcp/${serverId}/oauth/connect`);
   if (!connect.ok) {
     return { started: false, ...(connect.message ? { message: connect.message } : {}) };
   }
   await waitForPopupClose(popup);
-  return { started: true };
+  return { started: true, serverId };
 }
 
 export interface OpenMcpOAuthPopupResult {

@@ -1516,6 +1516,28 @@ describe("ConnectMcpDialog Custom API detail loading", () => {
     expect(capturedInit?.signal).toBeInstanceOf(AbortSignal)
   })
 
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])("with inTeam=%s shows the share-consequence note %s times per ownership radio", async (inTeam, perRadio) => {
+    useAuthMock.mockReturnValue({ token: "token", inTeam })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.includes("/api/mcp/apps?")) {
+        return Promise.resolve({ ok: true, json: async () => [] })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+
+    const { container } = render(
+      <ConnectMcpDialog open onOpenChange={vi.fn()} selectedMcpServers={selectedMcpServers} />,
+    )
+
+    // The Tabs mock renders every tab, so the radio and its note repeat.
+    const radios = container.querySelectorAll("#ownership-team").length
+    expect(screen.queryAllByText("teamReferences.shareHint")).toHaveLength(radios * perRadio)
+    if (inTeam) expect(radios).toBeGreaterThan(0)
+  })
+
   it("times out shareConnector independently, so a hang there cannot wedge the close guard open forever", async () => {
     // Round-7 MAJOR: shareConnector previously had no signal at all. Awaited
     // from inside connectCatalogApp's success branch, ahead of the finally

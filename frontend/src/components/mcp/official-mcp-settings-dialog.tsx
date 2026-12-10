@@ -1,4 +1,4 @@
-import React, { useRef } from "react"
+import React, { useEffect, useRef, useState } from "react"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { getApiUrl } from "@/lib/utils"
@@ -9,6 +9,12 @@ import { useAuth } from "@/contexts/auth-context"
 import { useI18n } from "@/contexts/i18n-context"
 import { needsReconnect } from "@/lib/mcp-connection-status"
 import { isOAuthSuccessMessage, openOAuthAuthorizationPopup } from "@/lib/oauth-launch"
+import {
+  classifyTeamReferenceResponse,
+  isLegacyConnectorReferenceRefusal,
+  type TeamReferenceConflict,
+} from "@/lib/team-reference-conflict"
+import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
 
 import type { AppIntegration } from "./types"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
@@ -61,10 +67,30 @@ export function OfficialMcpSettingsDialog({
   const { inTeam, teamRole } = useAuth()
   const { t } = useI18n()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
-  // Mirrors the latest render for the popup poll below, whose closure outlives
-  // the render that started it.
-  const liveRef = useRef({ open, appId: app?.id })
-  liveRef.current = { open, appId: app?.id }
+  // Set when unshare is refused because team agents still use the connector,
+  // together with the connector the request was sent for, whose name titles
+  // the list. Which refusals are accepted is decided in handleToggleShare.
+  const [referenceRefusal, setReferenceRefusal] = useState<{
+    conflict: TeamReferenceConflict
+    app: AppIntegration
+  } | null>(null)
+  // Mirrors the latest render for callbacks whose closure outlives the render
+  // that started them: the OAuth popup poll and the unshare response below.
+  const liveRef = useRef({ open, appId: app?.id, serverId: app?.server_id })
+  liveRef.current = { open, appId: app?.id, serverId: app?.server_id }
+  // Numbers the unshare requests. Each unshare request takes the next number,
+  // and so does closing this dialog or moving it to another connector, so only
+  // the latest unshare request sent since the dialog last opened on its
+  // connector still holds the current number.
+  const shareRequestRef = useRef(0)
+
+  // Closing this dialog or moving it to another connector supersedes every
+  // unshare request still in flight and drops a reference list that is still
+  // showing, so neither reappears for a later opening.
+  useEffect(() => {
+    shareRequestRef.current += 1
+    setReferenceRefusal(null)
+  }, [open, app?.id, app?.server_id])
 
   // Only reached without onConnectStart (the Tools page and the agent
   // builder's reconnect): a provider hosted
@@ -157,12 +183,21 @@ export function OfficialMcpSettingsDialog({
   }
 
   // Toggle team-sharing for the connector. server_id is the numeric connector
-  // id. Unshare is only offered to team admins (see the button gate below), so
-  // the expected unshare 403 is a team agent still referencing the connector.
-  // A role that changed after the page loaded also yields a 403 here, and the
-  // response carries no stable code that tells the two apart.
+  // id. Unshare is only offered to team admins (see the button gate below). A
+  // refused unshare is told apart by its response: a 409 body listing the team
+  // agents that still use the connector opens the reference list; a backend
+  // that predates the list answers 403 with the legacy reference string; any
+  // other 403 is a permission refusal, such as a role that changed after the
+  // page loaded. A reference list is accepted only from the latest unshare
+  // request: its number must still be current, so no later unshare request was
+  // sent and the dialog was not closed or moved to another connector meanwhile.
+  // The open/connector check covers a response that arrives after the render
+  // that closes or moves the dialog but before the effect above takes a new
+  // number.
+  // The toasts below depend on neither check.
   const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
     if (!Number.isInteger(appToShare.server_id)) return
+    const request = share ? null : ++shareRequestRef.current
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
     const action = share ? "share" : "unshare"
     try {
@@ -174,9 +209,26 @@ export function OfficialMcpSettingsDialog({
         toast.success(share ? t('tools.mcp.sharing.shared') : t('tools.mcp.sharing.private'))
         if (onSuccess) onSuccess()
         onOpenChange(false)
-      } else if (!share && response.status === 403) {
-        toast.error(t('tools.mcp.sharing.stillUsedByAgent'))
-      } else if (share && response.status === 403) {
+      } else if (!share) {
+        const body = await response.json().catch(() => null)
+        const classified = classifyTeamReferenceResponse(response.status, body)
+        if (classified.kind === "references") {
+          if (
+            request === shareRequestRef.current &&
+            liveRef.current.open &&
+            liveRef.current.appId === appToShare.id &&
+            liveRef.current.serverId === appToShare.server_id
+          ) {
+            setReferenceRefusal({ conflict: classified, app: appToShare })
+          }
+        } else if (isLegacyConnectorReferenceRefusal(response.status, body)) {
+          toast.error(t('tools.mcp.sharing.stillUsedByAgent'))
+        } else if (response.status === 403) {
+          toast.error(t('tools.mcp.sharing.onlyAdminMakePersonal'))
+        } else {
+          toast.error(t('tools.mcp.alerts.saveFailed'))
+        }
+      } else if (response.status === 403) {
         toast.error(t('tools.mcp.sharing.onlyOwnerOrAdmin'))
       } else {
         toast.error(t('tools.mcp.alerts.saveFailed'))
@@ -409,6 +461,11 @@ export function OfficialMcpSettingsDialog({
                 )}
               </Button>
             )}
+            {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && !app.shared && (
+              <p className="max-w-xs text-xs text-slate-500">
+                {t('teamReferences.shareHint')}
+              </p>
+            )}
             {/* Disconnect deletes the row outright (DELETE .../servers/{id} or
                 .../custom-apis/{id}), so it is meaningful even with zero
                 grants — unlike Configure it keeps its own is_connected-based
@@ -428,6 +485,14 @@ export function OfficialMcpSettingsDialog({
       </DialogContent>
     </Dialog>
     {accountDialog}
+    <TeamReferenceConflictDialog
+      conflict={referenceRefusal?.conflict ?? null}
+      resourceKind="connector"
+      resourceName={referenceRefusal?.app.name ?? ""}
+      onOpenChange={(next) => {
+        if (!next) setReferenceRefusal(null)
+      }}
+    />
     </>
   )
 }

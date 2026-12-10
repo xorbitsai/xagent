@@ -1,5 +1,5 @@
 import React from "react"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { toast } from "@/components/ui/sonner"
@@ -32,6 +32,30 @@ vi.mock("@/contexts/i18n-context", () => ({
 vi.mock("@/components/ui/sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }))
+
+// Every render of the reference list that carries a conflict, including one
+// replaced before the test can look at the document.
+const referenceListRenders = vi.hoisted(
+  () => [] as Array<{ resourceName: string; agents: string[] }>,
+)
+vi.mock("@/components/team/team-reference-conflict-dialog", async () => {
+  const actual = await vi.importActual<
+    typeof import("@/components/team/team-reference-conflict-dialog")
+  >("@/components/team/team-reference-conflict-dialog")
+  return {
+    TeamReferenceConflictDialog: (
+      props: React.ComponentProps<typeof actual.TeamReferenceConflictDialog>,
+    ) => {
+      if (props.conflict) {
+        referenceListRenders.push({
+          resourceName: props.resourceName,
+          agents: props.conflict.references.map((reference) => reference.name),
+        })
+      }
+      return <actual.TeamReferenceConflictDialog {...props} />
+    },
+  }
+})
 
 vi.mock("@/components/ui/dialog", () => ({
   Dialog: ({ open, children }: { open: boolean; children: React.ReactNode }) =>
@@ -362,19 +386,378 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     expect(screen.getByRole("button", { name: "tools.mcp.sharing.share" })).toBeInTheDocument()
   })
 
-  it("offers Make personal to a team admin and explains an agent-reference refusal", async () => {
+  it("offers Make personal to a team admin and posts the unshare without a body", async () => {
     authState.teamRole = "admin"
     apiRequestMock.mockResolvedValue(new Response(null, { status: 403 }))
     renderDialog({ app: ownedConnector(true) })
 
     fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
 
-    await vi.waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("tools.mcp.sharing.stillUsedByAgent"),
-    )
+    await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalled())
     expect(apiRequestMock).toHaveBeenCalledWith(
       "http://api.local/api/connectors/mcp/9/unshare",
       { method: "POST" },
     )
+  })
+
+  describe.each([
+    {
+      name: "409 with a reference list opens the list",
+      status: 409,
+      body: {
+        detail: {
+          code: "team_agents_still_reference",
+          message: "connector still used by a team agent",
+          references: [
+            { id: 12, name: "Support Helper", status: "published", visibility: "team", origin: null },
+          ],
+          has_hidden_references: false,
+        },
+      },
+      toastKey: null,
+      listOpen: true,
+    },
+    {
+      name: "403 with the legacy reference string keeps the in-use message",
+      status: 403,
+      body: { detail: "connector still used by a team agent" },
+      toastKey: "tools.mcp.sharing.stillUsedByAgent",
+      listOpen: false,
+    },
+    {
+      name: "any other 403 explains the admin-only rule",
+      status: 403,
+      body: { detail: "Team admin required" },
+      toastKey: "tools.mcp.sharing.onlyAdminMakePersonal",
+      listOpen: false,
+    },
+    {
+      name: "a 403 without a readable body explains the admin-only rule",
+      status: 403,
+      body: undefined,
+      toastKey: "tools.mcp.sharing.onlyAdminMakePersonal",
+      listOpen: false,
+    },
+    {
+      name: "a 500 keeps the generic failure message",
+      status: 500,
+      body: { detail: "boom" },
+      toastKey: "tools.mcp.alerts.saveFailed",
+      listOpen: false,
+    },
+    {
+      name: "a 409 with a string detail keeps the generic failure message",
+      status: 409,
+      body: { detail: "busy" },
+      toastKey: "tools.mcp.alerts.saveFailed",
+      listOpen: false,
+    },
+  ])("when unshare is refused", ({ name, status, body, toastKey, listOpen }) => {
+    it(name, async () => {
+      authState.teamRole = "admin"
+      apiRequestMock.mockResolvedValue(
+        new Response(body === undefined ? null : JSON.stringify(body), { status }),
+      )
+      renderDialog({ app: ownedConnector(true) })
+
+      fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+
+      if (listOpen) {
+        expect(await screen.findByRole("link", { name: "Support Helper" })).toHaveAttribute(
+          "href",
+          "/build/12",
+        )
+        expect(toast.error).not.toHaveBeenCalled()
+      } else {
+        await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(toastKey))
+        expect(screen.queryByRole("alertdialog")).toBeNull()
+      }
+    })
+  })
+
+  describe("a reference refusal that arrives after the dialog moved on", () => {
+    // Two team connectors the viewer owns. Each test renders the dialog the
+    // way the connector picker does (open={!!selected} app={selected}) or the
+    // way the Tools page does (open toggled, app kept), and rerenders the
+    // same instance to close it or switch it to another connector.
+    function teamConnector(id: string, name: string, serverId: number) {
+      return app({
+        id,
+        name,
+        server_id: serverId,
+        transport: "streamable_http",
+        auth_type: "mcp_oauth",
+        is_custom: true,
+        shared: true,
+        is_owner: true,
+      })
+    }
+    const connectorA = teamConnector("conn-a", "ConnA", 9)
+
+    const refusalForA = {
+      detail: {
+        code: "team_agents_still_reference",
+        message: "connector still used by a team agent",
+        references: [
+          { id: 21, name: "Agent of A", status: "published", visibility: "team", origin: null },
+        ],
+        has_hidden_references: false,
+      },
+    }
+
+    // Holds the unshare POST open until the returned function answers it with
+    // the refusal for connector A.
+    function holdUnshare() {
+      let answer!: (response: Response) => void
+      const pending = new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+      apiRequestMock.mockImplementation((url: string) =>
+        url.endsWith("/unshare")
+          ? pending
+          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+      )
+      return async () => {
+        await act(async () => {
+          answer(new Response(JSON.stringify(refusalForA), { status: 409 }))
+          // A macrotask runs only after every queued microtask, so the
+          // handler's body read and classification have finished here.
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+      }
+    }
+
+    // A refusal for connector A naming the given agents, ids from 31 upward.
+    function refusalNaming(...agents: string[]) {
+      return {
+        detail: {
+          ...refusalForA.detail,
+          references: agents.map((name, index) => ({
+            id: 31 + index,
+            name,
+            status: "published",
+            visibility: "team",
+            origin: null,
+          })),
+        },
+      }
+    }
+
+    // Holds every unshare POST open. answer(n, refusal) answers the n-th POST
+    // (counting from 0) with that refusal, in whatever order the test picks.
+    function holdEachUnshare() {
+      const answers: Array<(response: Response) => void> = []
+      apiRequestMock.mockImplementation((url: string) =>
+        url.endsWith("/unshare")
+          ? new Promise<Response>((resolve) => {
+              answers.push(resolve)
+            })
+          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+      )
+      return async (index: number, refusal: object) => {
+        await act(async () => {
+          answers[index](new Response(JSON.stringify(refusal), { status: 409 }))
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+      }
+    }
+
+    function show(target: AppIntegration | null, open = target !== null) {
+      return (
+        <OfficialMcpSettingsDialog
+          open={open}
+          onOpenChange={vi.fn()}
+          app={target}
+          isGloballyConnected
+        />
+      )
+    }
+
+    async function clickUnshare() {
+      fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+      await vi.waitFor(() =>
+        expect(apiRequestMock).toHaveBeenCalledWith(
+          "http://api.local/api/connectors/mcp/9/unshare",
+          { method: "POST" },
+        ),
+      )
+    }
+
+    beforeEach(() => {
+      authState.teamRole = "admin"
+      referenceListRenders.length = 0
+    })
+
+    it.each([
+      ["another connector", teamConnector("conn-b", "ConnB", 10)],
+      ["another connection of the same app", teamConnector("conn-a", "ConnB", 10)],
+      // Same server as A, different connector id: only the id tells them apart.
+      ["a connector that shares A's server", teamConnector("conn-x", "ConnX", 9)],
+    ])(
+      "drops it when the picker closed A and opened %s before the answer",
+      async (_label, connectorB) => {
+        const answerA = holdUnshare()
+        const { rerender } = render(show(connectorA))
+        await clickUnshare()
+
+        rerender(show(null))
+        rerender(show(connectorB))
+        await answerA()
+
+        expect(screen.getByRole("heading", { name: connectorB.name })).toBeInTheDocument()
+        expect(screen.queryByRole("alertdialog")).toBeNull()
+        expect(screen.queryByText("Agent of A")).toBeNull()
+        expect(toast.error).not.toHaveBeenCalled()
+      },
+    )
+
+    it("drops it when the picker had closed A, so opening B later shows nothing", async () => {
+      const answerA = holdUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+
+      rerender(show(null))
+      await answerA()
+      rerender(show(teamConnector("conn-b", "ConnB", 10)))
+
+      expect(screen.getByRole("heading", { name: "ConnB" })).toBeInTheDocument()
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      // Not even for one render: a stored refusal would be drawn when B opens.
+      expect(referenceListRenders).toEqual([])
+    })
+
+    it("drops it when the Tools page closed the dialog but kept A", async () => {
+      const answerA = holdUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+
+      rerender(show(connectorA, false))
+      await answerA()
+
+      expect(screen.queryByRole("dialog")).toBeNull()
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      expect(screen.queryByText("Agent of A")).toBeNull()
+    })
+
+    it("keeps the newer list when A was closed and reopened and the older answer comes last", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+
+      await answer(1, refusalNaming("Agent X"))
+      expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      await answer(0, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+      // Not even for one render: the older list never replaced the newer one.
+      expect(referenceListRenders.length).toBeGreaterThan(0)
+      expect(
+        referenceListRenders.every(
+          (render) => render.resourceName === "ConnA" && render.agents.join() === "Agent X",
+        ),
+      ).toBe(true)
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("keeps the newer list when one dialog sent two requests and the older answer comes last", async () => {
+      const answer = holdEachUnshare()
+      render(show(connectorA))
+      await clickUnshare()
+      await clickUnshare()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+
+      await answer(1, refusalNaming("Agent X"))
+      expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      await answer(0, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+      expect(referenceListRenders.length).toBeGreaterThan(0)
+      expect(
+        referenceListRenders.every(
+          (render) => render.resourceName === "ConnA" && render.agents.join() === "Agent X",
+        ),
+      ).toBe(true)
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("drops it when A was closed and reopened before the only answer", async () => {
+      const answerA = holdUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await answerA()
+
+      expect(screen.getByRole("heading", { name: "ConnA" })).toBeInTheDocument()
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      expect(referenceListRenders).toEqual([])
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [
+        "the picker closes A and opens B",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(null))
+          rerender(show(teamConnector("conn-b", "ConnB", 10)))
+        },
+        "ConnB",
+      ],
+      [
+        "the Tools page closes the dialog but keeps A",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(connectorA, false))
+        },
+        null,
+      ],
+      [
+        "the dialog switches straight to another connection of the same app",
+        (rerender: (ui: React.ReactElement) => void) => {
+          rerender(show(teamConnector("conn-a", "ConnA2", 10)))
+        },
+        "ConnA2",
+      ],
+    ])("clears a list it showed once %s", async (_label, moveOn, heading) => {
+      const answerA = holdUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answerA()
+
+      expect(await screen.findByRole("link", { name: "Agent of A" })).toBeInTheDocument()
+      expect(referenceListRenders.at(-1)).toEqual({
+        resourceName: "ConnA",
+        agents: ["Agent of A"],
+      })
+
+      moveOn(rerender)
+
+      if (heading) {
+        expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument()
+      } else {
+        expect(screen.queryByRole("dialog")).toBeNull()
+      }
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      expect(screen.queryByText("Agent of A")).toBeNull()
+      // No frame of the list was titled after anything but the connector
+      // that sent the request.
+      expect(referenceListRenders.every((render) => render.resourceName === "ConnA")).toBe(true)
+    })
+  })
+
+  it("shows the share-consequence note beside Make team only for a personal connector", () => {
+    authState.teamRole = "admin"
+    const { unmount } = renderDialog({ app: ownedConnector(false) })
+    expect(screen.getByText("teamReferences.shareHint")).toBeInTheDocument()
+    unmount()
+
+    renderDialog({ app: ownedConnector(true) })
+    expect(screen.queryByText("teamReferences.shareHint")).toBeNull()
   })
 })

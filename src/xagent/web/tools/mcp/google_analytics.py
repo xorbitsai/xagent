@@ -2,8 +2,9 @@ import json
 import logging
 import os
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -249,6 +250,143 @@ def _date_ranges_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return False
 
 
+def _property_create_date(property_resource: dict[str, Any]) -> date | None:
+    """The calendar day a GA4 property was created, in the property's own
+    reporting time zone (the day boundary GA4 reports use), or None if the
+    Admin API Property resource lacks a parseable createTime."""
+    raw = property_resource.get("createTime")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        # createTime is RFC 3339 ("2014-10-02T15:01:23Z", optionally with
+        # fractional seconds); fromisoformat accepts "Z" on Python 3.11+, but
+        # normalise it so older parsers and offsets behave the same.
+        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    time_zone = property_resource.get("timeZone")
+    if isinstance(time_zone, str) and time_zone:
+        try:
+            return created.astimezone(ZoneInfo(time_zone)).date()
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return created.astimezone(timezone.utc).date()
+
+
+def _property_today(property_resource: dict[str, Any]) -> date:
+    time_zone = property_resource.get("timeZone")
+    if isinstance(time_zone, str) and time_zone:
+        try:
+            return datetime.now(ZoneInfo(time_zone)).date()
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return datetime.now(timezone.utc).date()
+
+
+def _resolve_date_bound(value: str, today: date) -> date | None:
+    """An explicit YYYY-MM-DD or a GA4 relative term ("today", "yesterday",
+    "NdaysAgo") resolved against `today`; None if unrecognized."""
+    offset = _relative_day_offset(value)
+    if offset is not None:
+        try:
+            return today - timedelta(days=offset)
+        except OverflowError:
+            # e.g. "99999999daysAgo": no real date; let GA4 judge it.
+            return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
+def _pre_creation_range_notes(
+    date_ranges: list[dict[str, Any]], property_resource: dict[str, Any]
+) -> list[str]:
+    """Notes for date_ranges that start before the property existed. GA4
+    returns no data for days before a property was created, so such a range
+    is a partial (or empty) baseline, and a period-over-period change against
+    it overstates growth."""
+    created = _property_create_date(property_resource)
+    if created is None:
+        return []
+    today = _property_today(property_resource)
+    notes: list[str] = []
+    for i, date_range in enumerate(date_ranges):
+        name = date_range.get("name") or f"range {i + 1}"
+        start = _resolve_date_bound(str(date_range.get("start_date", "")), today)
+        end = _resolve_date_bound(str(date_range.get("end_date", "")), today)
+        if start is None or start >= created:
+            continue
+        if end is not None and end < created:
+            notes.append(
+                f'date_range "{name}" ends before this property was created '
+                f"on {created.isoformat()}, so GA4 has no data for any of it; "
+                "its zero or missing values are not real measurements."
+            )
+        else:
+            notes.append(
+                f'date_range "{name}" starts on {start.isoformat()}, before '
+                f"this property was created on {created.isoformat()}; GA4 "
+                "has no data before that day, so this range is only partly "
+                "covered. Do not present a change against it as like-for-like "
+                "growth: tell the user the baseline is partial, or compare "
+                "only days on or after the creation date."
+            )
+    return notes
+
+
+# Dimensions that keep the URL query string (UTM tags, gclid, ...): one page
+# is split across many rows, one per distinct query string. Each maps to the
+# path-only dimension to use when ranking or totalling pages.
+_QUERY_STRING_DIMENSIONS = {
+    "landingPagePlusQueryString": "landingPage",
+    "pagePathPlusQueryString": "pagePath",
+    "pageLocation": "pagePath",
+}
+
+
+def _query_string_dimension_note(dimensions: list[str]) -> str | None:
+    used = [d for d in dimensions if d in _QUERY_STRING_DIMENSIONS]
+    if not used:
+        return None
+    detail = ", ".join(f"{d} -> {_QUERY_STRING_DIMENSIONS[d]}" for d in used)
+    return (
+        f"Dimension(s) {', '.join(used)} include the URL query string, so one "
+        "page is split into a separate row for every distinct query string "
+        "(UTM tags, gclid and other ad parameters). Per-page counts are "
+        "understated and page rankings are wrong, worst for ad landing pages. "
+        f"To rank or total pages, rerun with the path-only dimension ({detail}); "
+        "keep the query-string form only when the query string itself is "
+        "what the user asked about."
+    )
+
+
+def _fetch_property(property_id: str) -> dict[str, Any]:
+    """The Admin API Property resource (createTime, timeZone, ...), or {} if
+    it cannot be read. accountSummaries carries no createTime, so this is a
+    separate properties.get call."""
+    try:
+        result = _request("GET", f"{ADMIN_API_BASE_URL}/properties/{property_id}")
+    except Exception as e:
+        logger.warning(f"Could not read GA4 property {property_id}: {e}")
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+_EMPTY_RESULT_NOTE = (
+    "GA4 returned no rows for this query. That means no data matched -- it is "
+    "not a measured zero. Do not report it as zero or as a confirmed absence "
+    '(e.g. "no purchases" or "no revenue"). Possible causes: the event or '
+    "metric is not tracked on this property (for example ecommerce/purchase "
+    "events were never set up), the filters excluded everything, or the "
+    "property had no data in this range. Tell the user no data was returned "
+    "and that tracking may be missing; to check whether an event is tracked "
+    "at all, query eventCount by eventName over a wider range."
+)
+
+
 @mcp.tool(annotations=READ_ONLY)
 def google_analytics_list_properties() -> str:
     """
@@ -388,8 +526,11 @@ def google_analytics_run_report(
       non-overlapping days — the response's "note" field flags it if either
       isn't the case.
     dimensions: dimension names, e.g. ["sessionDefaultChannelGroup",
-      "landingPagePlusQueryString"]. Use google_analytics_get_metadata to
-      discover valid names for this property.
+      "landingPage"]. Use google_analytics_get_metadata to discover valid
+      names for this property. To rank or total pages use the path-only
+      landingPage / pagePath: landingPagePlusQueryString,
+      pagePathPlusQueryString and pageLocation split one page into a row per
+      query string (UTM tags, ad click IDs).
     dimension_filter: a raw GA4 FilterExpression dict, for narrowing results
       (e.g. to one campaign or landing page). Optional.
     metric_filter: a raw GA4 FilterExpression dict applied to metric values
@@ -411,6 +552,11 @@ def google_analytics_run_report(
     interpret totals[0] as a grand total across ranges. The response echoes
     the normalized property ID and the other request inputs as supplied so
     values from concurrent calls cannot be attributed to the wrong query.
+
+    The response's "note" field also flags a date_range that starts before
+    the property was created (a partial baseline: GA4 has no data before
+    property_create_date) and a report that returned no rows (no data
+    matched, which is not the same as a zero).
 
     Pagination fields distinguish an incomplete GA4 page from local output
     trimming. When output_truncated is true and next_offset is present,
@@ -451,6 +597,11 @@ def google_analytics_run_report(
             body["orderBys"] = order_bys
         if offset > 0:
             body["offset"] = str(offset)
+
+        # The property's creation date tells whether a date_range predates
+        # the property's data. Best effort: a failed lookup must not cost the
+        # caller the report itself.
+        property_resource = _fetch_property(normalized_property_id)
 
         result = _require_dict_result(
             _request(
@@ -532,7 +683,18 @@ def google_analytics_run_report(
                 f"date_ranges {detail} overlap (share at least one day) -- "
                 "a period comparison should use non-overlapping date_ranges."
             )
+        notes.extend(_pre_creation_range_notes(date_ranges, property_resource))
+        query_string_note = _query_string_dimension_note(dimensions or [])
+        if query_string_note:
+            notes.append(query_string_note)
+        # Only the first page can tell "nothing matched": an empty page past
+        # the end of a non-empty result is ordinary pagination.
+        if offset == 0 and api_returned_count == 0 and row_count == 0:
+            notes.append(_EMPTY_RESULT_NOTE)
         extra_kwargs: dict[str, Any] = {}
+        property_create_date = _property_create_date(property_resource)
+        if property_create_date is not None:
+            extra_kwargs["property_create_date"] = property_create_date.isoformat()
         if notes:
             # Prepended (not appended) so it isn't the first thing an
             # output-length truncation cuts off a large report's response.

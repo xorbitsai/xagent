@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -21,6 +22,16 @@ class MockResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"{self.status_code} Client Error", response=self)
+
+
+# A non-empty report, for tests about notes that must not be confused with
+# the empty-result note.
+_ONE_ROW_REPORT = {
+    "metricHeaders": [{"name": "sessions", "type": "TYPE_INTEGER"}],
+    "rows": [{"metricValues": [{"value": "5"}]}],
+    "totals": [{"metricValues": [{"value": "5"}]}],
+    "rowCount": 1,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -510,7 +521,7 @@ def test_run_report_flags_note_when_a_date_range_ends_today(monkeypatch):
 
 
 def test_run_report_omits_note_when_no_date_range_ends_today(monkeypatch):
-    mock_request = Mock(return_value=MockResponse(json_data={"rowCount": 0}))
+    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -623,7 +634,7 @@ def test_run_report_omits_length_note_when_compared_date_ranges_match(monkeypatc
     """Also covers the overlap check via the same fixture: "yesterday" and
     "8daysAgo" are adjacent, distinct days, so this correct back-to-back
     pairing must not false-positive into an overlap note either."""
-    mock_request = Mock(return_value=MockResponse(json_data={"rowCount": 0}))
+    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -655,7 +666,7 @@ def test_run_report_omits_length_note_when_a_bound_is_unrecognized(monkeypatch):
     knowing "today"'s actual date -- it must not be false-compared against
     the first range's real 7-day span (which, if it were, would report a
     mismatch here since the two clearly differ in practice)."""
-    mock_request = Mock(return_value=MockResponse(json_data={"rowCount": 0}))
+    mock_request = Mock(return_value=MockResponse(json_data=_ONE_ROW_REPORT))
     monkeypatch.setattr(google_analytics.requests, "request", mock_request)
 
     result = json.loads(
@@ -1242,3 +1253,239 @@ def test_run_report_returns_error_payload_on_api_failure(monkeypatch):
 
     assert result["status"] == "error"
     assert "bad metric name" in result["message"]
+
+
+def _route_requests(property_resource=None, report=None, property_status=200):
+    """A requests.request stand-in that answers the Admin API properties.get
+    call with `property_resource` and the Data API runReport with `report`."""
+
+    def _request(method, url, **kwargs):
+        if method == "GET" and "/properties/" in url and ":runReport" not in url:
+            return MockResponse(
+                json_data=property_resource or {}, status_code=property_status
+            )
+        return MockResponse(json_data=report or _ONE_ROW_REPORT)
+
+    return Mock(side_effect=_request)
+
+
+def test_run_report_flags_range_that_starts_before_property_creation(monkeypatch):
+    mock_request = _route_requests(
+        property_resource={
+            # 15:30 UTC on 1 June is 2 June in Sydney, the reporting zone.
+            "createTime": "2026-06-01T15:30:00.123Z",
+            "timeZone": "Australia/Sydney",
+        }
+    )
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[
+                {"start_date": "2026-07-01", "end_date": "2026-09-30", "name": "Q3"},
+                {"start_date": "2026-04-01", "end_date": "2026-06-30", "name": "Q2"},
+            ],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["property_create_date"] == "2026-06-02"
+    assert 'date_range "Q2" starts on 2026-04-01' in result["note"]
+    assert "created on 2026-06-02" in result["note"]
+    assert "partly covered" in result["note"]
+    assert '"Q3"' not in result["note"]
+    get_call = mock_request.call_args_list[0]
+    assert get_call.kwargs["method"] == "GET"
+    assert get_call.kwargs["url"] == (
+        f"{google_analytics.ADMIN_API_BASE_URL}/properties/42"
+    )
+    assert mock_request.call_args.kwargs["url"].endswith("/properties/42:runReport")
+
+
+def test_run_report_skips_creation_note_from_the_creation_day_on(monkeypatch):
+    mock_request = _route_requests(
+        property_resource={
+            "createTime": "2026-06-01T15:30:00Z",
+            "timeZone": "Australia/Sydney",
+        }
+    )
+    monkeypatch.setattr(google_analytics.requests, "request", mock_request)
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-06-02", "end_date": "2026-06-30"}],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["property_create_date"] == "2026-06-02"
+    assert "note" not in result
+
+
+def test_run_report_flags_range_that_ends_before_property_creation(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(
+            property_resource={"createTime": "2026-06-02T00:00:00Z", "timeZone": "UTC"}
+        ),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-05-01", "end_date": "2026-05-31"}],
+        )
+    )
+
+    assert (
+        'date_range "range 1" ends before this property was created' in (result["note"])
+    )
+
+
+def test_run_report_resolves_relative_dates_for_creation_note(monkeypatch):
+    created = datetime.now(timezone.utc) - timedelta(days=3)
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(
+            property_resource={
+                "createTime": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timeZone": "UTC",
+            }
+        ),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "7daysAgo", "end_date": "yesterday"}],
+        )
+    )
+
+    assert "partly covered" in result["note"]
+
+
+def test_run_report_still_succeeds_when_property_lookup_fails(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(property_status=403),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-04-01", "end_date": "2026-06-30"}],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["rows"] == _ONE_ROW_REPORT["rows"]
+    assert "property_create_date" not in result
+    assert "note" not in result
+
+
+def test_run_report_flags_empty_result_as_no_data_not_zero(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report={"metricHeaders": [{"name": "totalRevenue"}]}),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["totalRevenue"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["rows"] == []
+    assert "not a measured zero" in result["note"]
+    assert "tracking may be missing" in result["note"]
+
+
+def test_run_report_omits_empty_result_note_past_the_last_page(monkeypatch):
+    monkeypatch.setattr(
+        google_analytics.requests,
+        "request",
+        _route_requests(report={"rowCount": 120}),
+    )
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+            dimensions=["landingPage"],
+            offset=150,
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "note" not in result
+
+
+@pytest.mark.parametrize(
+    ("dimension", "replacement"),
+    [
+        ("landingPagePlusQueryString", "landingPage"),
+        ("pagePathPlusQueryString", "pagePath"),
+        ("pageLocation", "pagePath"),
+    ],
+)
+def test_run_report_flags_query_string_page_dimensions(
+    monkeypatch, dimension, replacement
+):
+    monkeypatch.setattr(google_analytics.requests, "request", _route_requests())
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+            dimensions=[dimension],
+        )
+    )
+
+    assert f"{dimension} -> {replacement}" in result["note"]
+    assert "gclid" in result["note"]
+
+
+def test_run_report_omits_query_string_note_for_path_only_dimension(monkeypatch):
+    monkeypatch.setattr(google_analytics.requests, "request", _route_requests())
+
+    result = json.loads(
+        google_analytics.google_analytics_run_report(
+            "42",
+            metrics=["sessions"],
+            date_ranges=[{"start_date": "2026-11-01", "end_date": "2026-11-30"}],
+            dimensions=["landingPage"],
+        )
+    )
+
+    assert "note" not in result
+
+
+def test_run_report_docstring_does_not_suggest_query_string_dimension():
+    doc = google_analytics.google_analytics_run_report.__doc__
+    assert '"landingPage"]' in doc
+    assert '"landingPagePlusQueryString"]' not in doc
+
+
+def test_resolve_date_bound_ignores_out_of_range_relative_term():
+    today = datetime(2026, 12, 10).date()
+    assert google_analytics._resolve_date_bound("99999999daysAgo", today) is None
+    assert (
+        google_analytics._resolve_date_bound("2daysAgo", today)
+        == datetime(2026, 12, 8).date()
+    )

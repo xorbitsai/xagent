@@ -464,6 +464,7 @@ def _request(
     retry_on_429: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     deadline: float | None = None,
+    body_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Call a Slack Web API method.
 
@@ -485,6 +486,10 @@ def _request(
     budget being spent), each attempt including its whole body must finish
     by the deadline (see _request_by_deadline), and a 429 is waited out only
     if the retry still gets MIN_REQUEST_SECONDS afterwards.
+    body_deadline (a time.monotonic() value) only requires each attempt,
+    body included, to finish by then, without deadline's other rules: an
+    optional lookup with its own short budget may still start with little
+    of it left, but must not run past it.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -519,10 +524,11 @@ def _request(
             "timeout": attempt_timeout,
         }
         try:
-            if deadline is None:
+            bounds = [d for d in (deadline, body_deadline) if d is not None]
+            if not bounds:
                 response = requests.request(**request_kwargs)
             else:
-                response = _request_by_deadline(path, request_kwargs, deadline)
+                response = _request_by_deadline(path, request_kwargs, min(bounds))
         except requests.Timeout:
             if deadline is None or attempt_timeout >= timeout:
                 raise
@@ -549,10 +555,13 @@ def _request(
             and retry_after is not None
             and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
             # Wait only if the retry still has time to run before the
-            # caller's deadline.
+            # caller's deadline, and could still finish by body_deadline.
             and (
                 deadline is None
                 or time.monotonic() + retry_after + MIN_REQUEST_SECONDS <= deadline
+            )
+            and (
+                body_deadline is None or time.monotonic() + retry_after < body_deadline
             )
         ):
             time.sleep(retry_after)
@@ -1070,12 +1079,24 @@ class _ReadableReferences:
                 params=params,
                 retry_on_429=False,
                 timeout=min(LOOKUP_TIMEOUT_SECONDS, remaining),
-                # Within a search, the search's deadline bounds each
-                # lookup's body too, not only when it may start.
+                # Within a search, the search's deadline decides whether a
+                # lookup may still start. Whether in a search or not, the
+                # lookups' own budget (never past the search's deadline)
+                # bounds each lookup's body too, so a body that keeps
+                # arriving cannot hold back a read that has its messages.
                 deadline=self._outer_deadline,
+                body_deadline=self._deadline,
             )
         except _SlackChannelAccessDenied:
             raise
+        except _SlackTimeBudgetError:
+            # The lookups' budget ran out during this lookup, or within a
+            # search the search's deadline left no time to start or finish
+            # it. Either way the error's message is about a search's limit,
+            # which a history or replies read does not have.
+            logger.info("Slack reference lookups stopped: time budget spent")
+            self._lookups_disabled = True
+            return None
         except _SlackAPIError as exc:
             if exc.code in _PER_ITEM_LOOKUP_ERRORS:
                 # About this one user: try the next.

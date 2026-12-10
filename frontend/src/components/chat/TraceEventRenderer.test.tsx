@@ -1471,6 +1471,106 @@ describe("TraceEventRenderer", () => {
     expect(container.querySelector(".animate-spin")).toBeNull()
   })
 
+  describe("live generic ReAct step held by the chat", () => {
+    const start = [
+      { event_id: "start", event_type: "react_task_start", step_id: "react", timestamp: 1000, data: {} },
+      { event_id: "llm-1", event_type: "llm_call_start", step_id: "react", timestamp: 2000, data: { model_name: "gpt-test" } },
+    ]
+    const afterTool = [
+      ...start,
+      {
+        event_id: "llm-1-end",
+        event_type: "llm_call_end",
+        step_id: "react",
+        timestamp: 3000,
+        data: { tools: [{ function: { name: "web_search" } }] },
+      },
+      {
+        event_id: "tool",
+        event_type: "tool_execution_start",
+        step_id: "react",
+        timestamp: 4000,
+        data: { tool_name: "web_search", tool_call_id: "call", tool_args: { query: "probe" } },
+      },
+      {
+        event_id: "tool-end",
+        event_type: "tool_execution_end",
+        step_id: "react",
+        timestamp: 5000,
+        data: { tool_name: "web_search", tool_call_id: "call", success: true, result: "ok" },
+      },
+      { event_id: "llm-2", event_type: "llm_call_start", step_id: "react", timestamp: 6000, data: { model_name: "gpt-test" } },
+    ]
+
+    it("renders nothing before the step has a process of its own", () => {
+      const { container } = render(<TraceEventRenderer events={start} taskStatus="running" holdGenericLiveStep />)
+
+      expect(container).toBeEmptyDOMElement()
+      expect(container).not.toHaveTextContent("traceEventRenderer.taskExecution")
+      expect(container).not.toHaveTextContent("traceEventRenderer.callLLM")
+    })
+
+    it("stays hidden while its calls have only picked tools", () => {
+      const { container } = render(
+        <TraceEventRenderer events={afterTool.slice(0, 3)} taskStatus="running" holdGenericLiveStep />,
+      )
+
+      expect(container.querySelector("[data-step-id]")).toBeNull()
+    })
+
+    it("shows the model's reasoning as soon as a call returns some", () => {
+      render(
+        <TraceEventRenderer
+          events={[
+            ...start,
+            {
+              event_id: "llm-1-end",
+              event_type: "llm_call_end",
+              step_id: "react",
+              timestamp: 3000,
+              data: { response: { reasoning: "Looking at the pricing page first." } },
+            },
+          ]}
+          taskStatus="running"
+          holdGenericLiveStep
+        />,
+      )
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("Looking at the pricing page first.")).toBeInTheDocument()
+    })
+
+    it("shows its process once it has one, titled without Thinking", () => {
+      const { container } = render(<TraceEventRenderer events={afterTool} taskStatus="running" holdGenericLiveStep />)
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.thoughtProcess/ })).toBeInTheDocument()
+      expect(screen.getByText("traceEventRenderer.executeTool:Web Search")).toBeInTheDocument()
+      expect(container).not.toHaveTextContent("traceEventRenderer.taskExecution")
+    })
+
+    it("still shows a step that has a name of its own while it runs", () => {
+      const { container } = render(
+        <TraceEventRenderer
+          events={[
+            { ...start[0], data: { step_name: "Research", description: "Search the web" } },
+            start[1],
+          ]}
+          taskStatus="running"
+          holdGenericLiveStep
+        />,
+      )
+
+      expect(screen.getByRole("button", { name: /Search the web/ })).toBeInTheDocument()
+      expect(container.querySelector(".animate-spin")).not.toBeNull()
+    })
+
+    it("is left as it is for a caller that does not hold it", () => {
+      render(<TraceEventRenderer events={start} taskStatus="running" />)
+
+      expect(screen.getByRole("button", { name: /traceEventRenderer\.taskExecution/ })).toBeInTheDocument()
+    })
+  })
+
   it("stops spinning when a step-local trace error has no explicit status", () => {
     const { container } = render(
       <TraceEventRenderer

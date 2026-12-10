@@ -28,10 +28,15 @@ vi.mock("./TraceEventRenderer", async () => {
   )
   return {
     ...actual,
-    TraceEventRenderer: ({ collapseSteps, events }: { collapseSteps?: boolean; events?: unknown[] }) => (
+    TraceEventRenderer: ({
+      collapseSteps,
+      events,
+      holdGenericLiveStep,
+    }: { collapseSteps?: boolean; events?: unknown[]; holdGenericLiveStep?: boolean }) => (
       <div
         data-testid="trace-renderer"
         data-collapse-steps={String(!!collapseSteps)}
+        data-hold-generic-live-step={String(!!holdGenericLiveStep)}
         data-events={JSON.stringify(events)}
       />
     ),
@@ -120,6 +125,19 @@ describe("ChatMessage process view", () => {
 
     expect(screen.getByTestId("trace-renderer")).toBeTruthy()
     expect(screen.getByText("Here is the answer")).toBeTruthy()
+  })
+
+  it("lets its own status line stand for a step that is only thinking", () => {
+    render(
+      <ChatMessage
+        role="assistant"
+        content={null}
+        traceEvents={TRACE_EVENTS}
+        showProcessView={true}
+      />
+    )
+
+    expect(screen.getByTestId("trace-renderer").dataset.holdGenericLiveStep).toBe("true")
   })
 
   it("renders the answer without the trace when the process view is off", () => {

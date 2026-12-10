@@ -631,6 +631,7 @@ export function ChatMessage({
           taskStatus={resolvedProcessStatus}
           toolCallsOnly={toolCallsOnly}
           collapseSteps={collapseProcessSteps}
+          holdGenericLiveStep
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}
         />

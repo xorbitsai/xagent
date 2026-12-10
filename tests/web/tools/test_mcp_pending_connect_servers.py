@@ -26,8 +26,8 @@ from xagent.web.models.database import Base
 from xagent.web.models.mcp import MCPServer, UserMCPServer
 from xagent.web.models.mcp_oauth import MCPOAuthClient, MCPOAuthGrant
 from xagent.web.models.user import User
-from xagent.web.services.connector_runtime import _load_visible_runtime_connectors
 from xagent.web.services import mcp_connector_session
+from xagent.web.services.connector_runtime import _load_visible_runtime_connectors
 from xagent.web.services.mcp_connector_session import (
     ConnectorToolsOutcome,
     ConnectorToolsResult,

@@ -11,9 +11,14 @@ from googleapiclient.http import MediaIoBaseUpload  # type: ignore[import-not-fo
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from ....config import get_tool_max_output_length
 from .utils import (
     GoogleFileKind,
+    clamp_limit,
+    google_api_error_summary,
     google_file_error_message,
+    is_google_file_access_error,
+    is_google_file_unavailable_error,
     resolve_google_file_id,
     setup_proxy_env,
 )
@@ -180,6 +185,183 @@ def google_docs_get_document(document_id: str) -> str:
         )
     except Exception as e:
         logger.error(f"Error getting document: {e}")
+        return _document_error(e, document_id)
+
+
+# Drive's comments.list returns an error when no field mask is given.
+_COMMENT_LIST_FIELDS = (
+    "nextPageToken,"
+    "comments(id,author/displayName,content,quotedFileContent/value,"
+    "createdTime,modifiedTime,resolved,deleted,"
+    "replies(id,author/displayName,content,createdTime,modifiedTime,action,"
+    "deleted))"
+)
+_COMMENT_PAGE_SIZE = 100
+_MAX_COMMENTS = 500
+
+
+def _comment_reply(reply: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": reply.get("id"),
+        "author": reply.get("author", {}).get("displayName"),
+        "content": reply.get("content", ""),
+        "created_time": reply.get("createdTime"),
+        "modified_time": reply.get("modifiedTime"),
+    }
+    # "resolve" or "reopen": the reply that changed the comment's state.
+    if reply.get("action"):
+        entry["action"] = reply["action"]
+    if reply.get("deleted"):
+        entry["deleted"] = True
+    return entry
+
+
+def _comment_entry(comment: dict[str, Any], include_deleted: bool) -> dict[str, Any]:
+    replies = [
+        _comment_reply(reply)
+        for reply in comment.get("replies", [])
+        if include_deleted or not reply.get("deleted")
+    ]
+    entry: dict[str, Any] = {
+        "id": comment.get("id"),
+        "author": comment.get("author", {}).get("displayName"),
+        "content": comment.get("content", ""),
+        "quoted_text": comment.get("quotedFileContent", {}).get("value"),
+        "created_time": comment.get("createdTime"),
+        "modified_time": comment.get("modifiedTime"),
+        "resolved": bool(comment.get("resolved", False)),
+        "replies": replies,
+    }
+    if comment.get("deleted"):
+        entry["deleted"] = True
+    return entry
+
+
+def _comments_error(exc: Exception) -> str:
+    """Describe a failed comments.list for a document the Docs API has
+    already opened, so the document exists and the account can read it."""
+    summary = google_api_error_summary(exc, with_reasons=True)
+    if is_google_file_unavailable_error(exc):
+        # Drive answers 404 (or 403 appNotAuthorizedToFile) when the
+        # connection's per-file drive.file access does not cover this
+        # document, even though the Docs API opened it by its link.
+        message = (
+            "The document opened, but its comments could not be read. "
+            "Comments are read through Google Drive, and this connection's "
+            "Drive access covers only documents created through this app or "
+            "granted to it, which this document is not. Tell the user that "
+            "the comments on this document cannot be read with the current "
+            "Google connection; its text can still be read with "
+            "google_docs_get_document. "
+            f"Google API response: {summary}"
+        )
+    elif is_google_file_access_error(exc):
+        message = (
+            "The document opened, but its comments could not be read: the "
+            "connected Google account may have only view access, and comments "
+            "are shown only to people with comment or edit access. Ask the "
+            "user to check this account's access to the document (its owner "
+            "can share it with comment access). "
+            f"Google API response: {summary}"
+        )
+    else:
+        message = f"Could not read the document's comments: {summary}"
+    return json.dumps({"status": "error", "message": message}, ensure_ascii=False)
+
+
+def _capped_comments_response(
+    base: dict[str, Any], comments: list[dict[str, Any]], has_more: bool
+) -> str:
+    """Drop comments from the end until the response fits the tool output
+    limit, marking it truncated."""
+    max_output_length = get_tool_max_output_length()
+    truncated = False
+    while True:
+        response = json.dumps(
+            {
+                **base,
+                "comments": comments,
+                "returned_count": len(comments),
+                "unresolved_count": sum(
+                    1
+                    for comment in comments
+                    if not comment["resolved"] and not comment.get("deleted")
+                ),
+                "has_more": has_more or truncated,
+                "truncated": truncated,
+            },
+            ensure_ascii=False,
+        )
+        if len(response) <= max_output_length or not comments:
+            return response
+        comments = comments[: len(comments) // 2]
+        truncated = True
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def google_docs_list_comments(
+    document_id: str, include_deleted: bool = False, max_results: int = 100
+) -> str:
+    """
+    List the comments on a Google Doc, by document id or full document URL.
+
+    Returns each comment's author, text, the document text it is attached
+    to (quoted_text), whether it is resolved, and its replies in order.
+    unresolved_count counts the returned comments that are still open.
+    Deleted comments are left out unless include_deleted is true; Google
+    keeps no text for them. max_results (1-500, default 100) caps how many
+    comments are fetched; has_more says whether any were left out.
+
+    Use google_docs_get_document for the document text itself.
+    """
+    opened = False
+    try:
+        doc_id = _resolve_document_id(document_id)
+        limit = clamp_limit(max_results, max_limit=_MAX_COMMENTS)
+        # Opening the document first separates "this document cannot be
+        # opened" from "its comments cannot be read", which need different
+        # next steps.
+        document = (
+            get_docs_service()
+            .documents()
+            .get(documentId=doc_id, fields="documentId,title")
+            .execute()
+        )
+        opened = True
+
+        comments_api = get_drive_service().comments()
+        comments: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            response = comments_api.list(
+                fileId=doc_id,
+                fields=_COMMENT_LIST_FIELDS,
+                includeDeleted=include_deleted,
+                pageSize=min(_COMMENT_PAGE_SIZE, limit - len(comments)),
+                pageToken=page_token,
+            ).execute()
+            comments.extend(
+                _comment_entry(comment, include_deleted)
+                for comment in response.get("comments", [])
+            )
+            page_token = response.get("nextPageToken")
+            if not page_token or len(comments) >= limit:
+                break
+
+        has_more = bool(page_token) or len(comments) > limit
+        return _capped_comments_response(
+            {
+                "status": "success",
+                "document_id": document.get("documentId", doc_id),
+                "title": document.get("title"),
+            },
+            comments[:limit],
+            has_more,
+        )
+    except Exception as e:
+        logger.error(f"Error listing document comments: {e}")
+        if opened:
+            return _comments_error(e)
         return _document_error(e, document_id)
 
 

@@ -1,7 +1,7 @@
 """add kb_web_recrawl_schedules for scheduled website re-imports
 
 Revision ID: 20261209_kb_web_recrawl
-Revises: 20261209_config_operations
+Revises: 20261209_skill_versions
 Create Date: 2026-12-09
 
 One row per knowledge base holds the parameters of its latest successful
@@ -38,7 +38,7 @@ from xagent.migrations.ddl_lock_retry import (
 )
 
 revision: str = "20261209_kb_web_recrawl"
-down_revision: Union[str, None] = "20261209_config_operations"
+down_revision: Union[str, None] = "20261209_skill_versions"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

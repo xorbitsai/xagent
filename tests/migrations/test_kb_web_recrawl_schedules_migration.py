@@ -23,7 +23,7 @@ from xagent.db.config import create_alembic_config
 from xagent.web.models.database import Base
 
 REVISION = "20261209_kb_web_recrawl"
-DOWN_REVISION = "20261209_config_operations"
+DOWN_REVISION = "20261209_skill_versions"
 migration = importlib.import_module(
     "xagent.migrations.versions.20261209_add_kb_web_recrawl_schedules"
 )

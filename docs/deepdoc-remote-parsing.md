@@ -128,11 +128,15 @@ What the caller does with those outcomes is its own business. Knowledge base
 import chunks the `ParseResult`, embeds the chunks and stores them in LanceDB;
 on `DeepDocRemoteUnavailableError` its synchronous entries report the failure,
 and a background import waits and runs the job again when the error says the
-next attempt may succeed — a busy or unreachable service. A failure the service
-marked as final, its own parser giving up on the document, is reported at once
-instead. `extract_document` uses the parser's result as it is while the local
-models are on: it joins the recognized text, each table's HTML and each figure's
-real caption into one string, and an empty join is an error rather than an empty
+next attempt may succeed: a busy or unreachable service, a read that timed out,
+or a 5xx that did not mark itself final. Only a 502 is read for that mark — it
+says the service's own parser gave up on the document when it carries
+`pdf_parse_failed`, and `x-should-retry: false` alone marks it final whatever
+the body says — and such a failure is reported at once instead. A 503 carrying
+that same header says nothing about the document, so it is still retried.
+`extract_document` uses the parser's result as it is while the local models are
+on: it joins the recognized text, each table's HTML and each figure's real
+caption into one string, and an empty join is an error rather than an empty
 document, except that a `.docx` gets one more try through python-docx first. The
 text layer in the second graph is the local-models-off path only.
 
@@ -241,10 +245,13 @@ instantiated. What a read through `extract_document` does with that differs:
   plus the page count read from the text layer, with the service's page limit
   added when the PDF is over it. The count is background, not a diagnosis.
   The service's original message is never passed on.
-  A 5xx is normally retryable, but one that says its own parser gave up on this
-  PDF — `pdf_parse_failed`, or the `x-should-retry: false` the service sends
-  with it — is final, so the read answers from the text layer without a second
-  upload and the note names the parser's failure.
+  A 5xx is normally retryable, and the other 5xx stay that way. A 502 is the one
+  exception: `pdf_parse_failed` is the service's own parser giving up on this
+  PDF, which makes the answer final and names the parser's failure in the note,
+  while `x-should-retry: false` on its own makes it final and leaves the note
+  with the status's own wording. Either way the read answers from the text
+  layer, and only that wording changes: `read_file` never uploads a 5xx twice,
+  because only a capacity 429 earns a second attempt.
 - Every other caller, knowledge base import included, **fails** with that
   reason: no local pass and no text-layer fallback. The parser logs the reason
   on the way out.

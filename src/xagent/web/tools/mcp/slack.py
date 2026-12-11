@@ -1040,6 +1040,15 @@ def _message_time(ts: Any) -> str | None:
     return posted.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _with_time(entry: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``entry`` with its "time" when its ts gives one."""
+    timed = dict(entry)
+    posted_at = _message_time(entry.get("ts"))
+    if posted_at:
+        timed["time"] = posted_at
+    return timed
+
+
 class _ReadableReferences:
     """Turns the ids and timestamps a read returns into what a reader can use:
     the channel's name, each sender's name, and a permalink to each message.
@@ -1236,7 +1245,7 @@ class _ReadableReferences:
         """
         if thread_ts is None:
             thread_ts = entry.get("thread_ts")
-        readable = dict(entry)
+        readable = _with_time(entry)
         mentions: list[dict[str, str]] = []
         readable["text"] = self.text(entry.get("text"), mentions)
         if mentions:
@@ -1247,9 +1256,6 @@ class _ReadableReferences:
         permalink = self.permalink(entry.get("ts"), thread_ts)
         if permalink:
             readable["permalink"] = permalink
-        posted_at = _message_time(entry.get("ts"))
-        if posted_at:
-            readable["time"] = posted_at
         return readable
 
     def channel_fields(self, *, with_name: bool = True) -> dict[str, str]:
@@ -1294,8 +1300,9 @@ def slack_get_channel_history(
     Citing rule: when your answer mentions a channel, person or message,
     write the channel as "#" + channel_name, the person by user_name, and the
     message as a Markdown link to its permalink (e.g. "[the deploy
-    thread](permalink)"). To say when a message was posted, use its "time",
-    converted to the user's timezone when you know it. Never show the user
+    thread](permalink)"). To say when a message was posted, use its "time":
+    in the user's timezone when you know it, otherwise in UTC (e.g. "Mar 9,
+    16:00 UTC"). Never show the user
     any raw Slack id (C…, G…, D…, U…, W…) or a message "ts"; if a name or
     permalink is missing, describe the channel, person or message in words
     instead.
@@ -1384,8 +1391,8 @@ def slack_get_thread_replies(
     the next page of replies.
     If the bot isn't a member of the channel, see
     slack_get_channel_history's membership rule.
-    The result carries the same "channel_name", "user_name" and "permalink"
-    fields as slack_get_channel_history; follow its citing rule.
+    The result carries the same "channel_name", "user_name", "permalink" and
+    "time" fields as slack_get_channel_history; follow its citing rule.
     """
     try:
         channel_id = _resolve_channel_id(channel)
@@ -1584,8 +1591,8 @@ def slack_search_messages(
     (see slack_list_channels / slack_list_direct_messages) — but only for
     conversations in scope (see slack_get_channel_history's scope rule),
     never as a sweep over everything a listing returned.
-    Matches carry the same "channel_name", "user_name" and "permalink" fields
-    as slack_get_channel_history; follow its citing rule. `query` is matched
+    Matches carry the same "channel_name", "user_name", "permalink" and "time"
+    fields as slack_get_channel_history; follow its citing rule. `query` is matched
     against the raw message text, where a mentioned person appears as
     "<@U…>", not as the "@name" the read results show; to find messages
     mentioning someone, search for their id (from "mentions" or "user").
@@ -1803,11 +1810,12 @@ def slack_search_messages(
             # as Slack gave them. After a rate limit the channel name is
             # still looked up (another method, one bounded request that is
             # never retried): the model has to name what was not searched.
+            # "time" needs no Slack call, so the matches still get it.
             return _success(
                 **refs.channel_fields(
                     with_name=isinstance(scan_error, _SlackRateLimitError)
                 ),
-                matches=matches[:max_matches],
+                matches=[_with_time(match) for match in matches[:max_matches]],
                 truncated=truncated,
                 **partial,
             )

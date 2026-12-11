@@ -1782,9 +1782,19 @@ def test_search_messages_stops_at_rate_limited_thread_and_keeps_matches(monkeypa
     assert result["truncated"] is True
     assert "conversations.replies" in result["error"]
     assert "Retry-After: 90 seconds" in result["error"]
+    # Cut short, the matches skip name/link lookups but still carry "time"
+    # (derived from ts, no Slack call): the model must not fall back to ts.
     assert result["matches"] == [
-        {"ts": "1.4", "user": "U2", "text": "deploy finished", "thread_ts": "1.1"}
+        {
+            "ts": "1.4",
+            "user": "U2",
+            "text": "deploy finished",
+            "thread_ts": "1.1",
+            "time": "1970-01-01T00:00:01Z",
+        }
     ]
+    # Three reads plus the one channel-name lookup: "time" adds no call.
+    assert request.call_count == 4
     assert [call.kwargs["params"].get("ts") for call in _scan_calls(request)] == [
         None,
         "1.1",
@@ -3729,7 +3739,9 @@ def test_search_does_not_sleep_past_its_budget_on_a_rate_limit(monkeypatch):
     assert result["status"] == "success"
     assert result["truncated"] is True
     assert result["retry_after"] == 10
-    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert result["matches"] == [
+        {"ts": "1.1", "user": "U1", "text": "deploy", "time": "1970-01-01T00:00:01Z"}
+    ]
     assert any("older" in part for part in result["not_searched"])
 
 
@@ -4151,7 +4163,9 @@ def test_a_slow_body_ends_a_search_with_its_partial_results(monkeypatch):
     assert time.monotonic() - started < _SHORT_BUDGET + 0.5
     assert result["status"] == "success"
     assert result["truncated"] is True
-    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert result["matches"] == [
+        {"ts": "1.1", "user": "U1", "text": "deploy", "time": "1970-01-01T00:00:01Z"}
+    ]
     assert "time limit" in result["error"]
 
 
@@ -4357,10 +4371,13 @@ def test_a_real_prompt_body_is_returned_whole(_real_transport):
 def test_history_replies_and_search_give_each_message_a_utc_time(monkeypatch):
     kickoff = {"ts": "1710000000.000100", "user": "U1", "text": "deploy kickoff"}
     reply = {"ts": "1710003723.000300", "user": "U2", "text": "deploy failed"}
+    thread_parent = {**kickoff, "thread_ts": kickoff["ts"], "reply_count": 1}
     mock_request = _readable_slack(
         read_payloads=[
             _history(kickoff),
             _history(kickoff, reply),
+            # search: the history page, then the thread's replies
+            _history(thread_parent),
             _history(kickoff, reply),
         ]
     )
@@ -4377,10 +4394,11 @@ def test_history_replies_and_search_give_each_message_a_utc_time(monkeypatch):
         "2024-03-09T16:00:00Z",
         "2024-03-09T17:02:03Z",
     ]
-    assert {m["time"] for m in search["matches"]} == {
-        "2024-03-09T16:00:00Z",
-        "2024-03-09T17:02:03Z",
-    }
+    # One match from the channel history, one from the thread's replies.
+    assert [(m["ts"], m["time"]) for m in search["matches"]] == [
+        ("1710000000.000100", "2024-03-09T16:00:00Z"),
+        ("1710003723.000300", "2024-03-09T17:02:03Z"),
+    ]
     # ts stays for follow-up tool calls.
     assert history["messages"][0]["ts"] == "1710000000.000100"
 
@@ -4414,5 +4432,7 @@ def test_a_missing_or_malformed_ts_gets_no_time(monkeypatch, ts):
 
 def test_citing_rule_says_to_use_time_not_ts():
     doc = " ".join(slack.slack_get_channel_history.__doc__.split())
-    assert '"time"' in doc
-    assert "UTC" in doc
+    assert 'To say when a message was posted, use its "time"' in doc
+    assert "otherwise in UTC" in doc
+    for tool in (slack.slack_get_thread_replies, slack.slack_search_messages):
+        assert '"time"' in " ".join(tool.__doc__.split())

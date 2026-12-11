@@ -354,15 +354,17 @@ def _thread(
 
 @mcp.tool()
 def facebook_list_post_comments(page_id: str, post_id: str, limit: int = 10) -> str:
-    """List the newest top-level comments on a Facebook Page post, with replies.
+    """List top-level comments on a Facebook Page post, with replies.
 
     post_id is the composite Graph API id ("{page_id}_{post_id}"), e.g. the
     "id" field returned by facebook_list_page_posts — not the numeric post
-    suffix alone. Returns at most ``limit`` (1-100) of the newest top-level
-    comments (as Graph orders them newest first), oldest first. "complete"
-    is false when the post has more top-level comments than were returned:
-    call again with a larger limit (up to 100) if older ones may matter; if
-    "complete" is still false, say that older comments were not checked.
+    suffix alone. Returns at most ``limit`` (1-100) top-level comments,
+    oldest first. Graph is asked for the newest first but may rank them
+    instead, so the comments not returned are not necessarily older than
+    those returned. "complete" is false when the post has more top-level
+    comments than were returned: call again with a larger limit (up to 100);
+    if "complete" is still false, say that this post's comments were not all
+    checked, and do not say that none of them matches a question.
 
     Each comment carries "reply_count" (as Graph counts it) and
     "page_replied":

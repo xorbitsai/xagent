@@ -238,32 +238,205 @@ def facebook_list_page_posts(page_id: str, limit: int = 10) -> str:
         return _error(str(e))
 
 
+_TOP_LEVEL_COMMENT_FIELDS = "id,message,created_time,from,comment_count"
+_REPLY_FIELDS = "id,message,created_time,from,parent"
+_COMMENT_PAGE_SIZE = 100
+# Bounds on one call. Top-level comments are read up to this many pages; a
+# post with more is reported with complete=false.
+_MAX_TOP_LEVEL_PAGES = 3
+# Replies are read for at most this many of the returned comments, one page
+# each; a comment left unread or with more replies than one page gets
+# page_replied=null unless a Page reply was found.
+_MAX_REPLY_READS = 25
+# Replies shown per comment (the newest); page_replied is decided first.
+_MAX_REPLIES_SHOWN = 20
+
+
+def _next_comment_cursor(result: Any) -> tuple[bool, str | None]:
+    """Whether Graph has more comments, and the cursor to read them with.
+
+    ``paging.next`` is the only "more data" signal; ``cursors.after`` can be
+    set on the last page too. More data without a cursor is returned as
+    (True, None): the caller cannot read on and must treat the list as
+    incomplete.
+    """
+    paging = result.get("paging") if isinstance(result, dict) else None
+    if not isinstance(paging, dict) or not paging.get("next"):
+        return False, None
+    cursors = paging.get("cursors")
+    after = cursors.get("after") if isinstance(cursors, dict) else None
+    return True, after if isinstance(after, str) and after else None
+
+
+def _read_comments(
+    page_token: str, object_id: str, name: str, params: dict[str, Any], max_pages: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Comments on a post or comment, and whether every page was read."""
+    path = _graph_path(object_id, name, "comments")
+    comments: list[dict[str, Any]] = []
+    for _ in range(max_pages):
+        result = _graph_request("GET", path, token=page_token, params=params)
+        data = result.get("data") if isinstance(result, dict) else None
+        if isinstance(data, list):
+            comments.extend(
+                item
+                for item in data
+                if isinstance(item, dict) and item.get("id") is not None
+            )
+        has_more, after = _next_comment_cursor(result)
+        if not has_more:
+            return comments, True
+        if after is None:
+            return comments, False
+        params = {**params, "after": after}
+    return comments, False
+
+
+def _author_id(comment: dict[str, Any]) -> str | None:
+    author = comment.get("from")
+    if isinstance(author, dict) and author.get("id") is not None:
+        return str(author["id"])
+    return None
+
+
+def _comment_fields(comment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: comment[key]
+        for key in ("id", "message", "created_time", "from")
+        if key in comment
+    }
+
+
+def _reply_count(comment: dict[str, Any]) -> int | None:
+    count = comment.get("comment_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    return None
+
+
+def _thread(
+    page_token: str, page_id: str, comment: dict[str, Any], may_read: bool
+) -> tuple[dict[str, Any], bool]:
+    """One top-level comment with its replies; also whether replies were read."""
+    thread = _comment_fields(comment)
+    if _author_id(comment) == page_id:
+        # The Page's own comment: "has the Page replied" does not apply.
+        thread["from_page"] = True
+        thread["page_replied"] = None
+        thread["replies"] = []
+        return thread, False
+    count = _reply_count(comment)
+    if count == 0:
+        thread["page_replied"] = False
+        thread["replies"] = []
+        return thread, False
+    if not may_read:
+        thread["page_replied"] = None
+        thread["replies"] = []
+        thread["replies_not_read"] = True
+        return thread, False
+    try:
+        replies, complete = _read_comments(
+            page_token,
+            str(comment["id"]),
+            "comment_id",
+            {
+                "fields": _REPLY_FIELDS,
+                "filter": "stream",
+                "limit": _COMMENT_PAGE_SIZE,
+            },
+            max_pages=1,
+        )
+    except GraphAPIError as error:
+        if _is_permission_error(error):
+            raise
+        # A non-permission failure on one comment's replies (for example the
+        # comment was deleted meanwhile) leaves that comment unknown instead
+        # of failing the whole call. Graph rate limits are OAuthException
+        # errors and, like timeouts, still fail the call.
+        logger.warning("Error reading replies to comment %s: %s", comment["id"], error)
+        thread["page_replied"] = None
+        thread["replies"] = []
+        thread["replies_not_read"] = True
+        return thread, True
+    authors = [_author_id(reply) for reply in replies]
+    if page_id in authors:
+        page_replied: bool | None = True
+    elif complete and None not in authors and (count is None or len(replies) >= count):
+        page_replied = False
+    else:
+        page_replied = None
+    thread["page_replied"] = page_replied
+    shown = replies[-_MAX_REPLIES_SHOWN:]
+    thread["replies"] = []
+    for reply in shown:
+        item = _comment_fields(reply)
+        parent = reply.get("parent")
+        if isinstance(parent, dict) and parent.get("id") is not None:
+            item["parent_id"] = str(parent["id"])
+        thread["replies"].append(item)
+    omitted = max(len(replies), count or 0) - len(shown)
+    if omitted > 0:
+        thread["omitted_replies"] = omitted
+    return thread, True
+
+
 @mcp.tool()
 def facebook_list_post_comments(page_id: str, post_id: str, limit: int = 10) -> str:
-    """List comments on a Facebook Page post.
+    """List the newest top-level comments on a Facebook Page post, with replies.
 
     post_id is the composite Graph API id ("{page_id}_{post_id}"), e.g. the
     "id" field returned by facebook_list_page_posts — not the numeric post
-    suffix alone. Returns the full flattened comment stream, including
-    replies to other comments, not just top-level ones; each comment's
-    "parent" field distinguishes a reply (its "id") from a top-level comment
-    (absent).
+    suffix alone. Returns at most ``limit`` (max 100) of the newest top-level
+    comments, oldest first; "omitted_older_comments" counts older ones that
+    were read but left out (call again with a larger limit, max 100, to see
+    them). "complete" is false when the post has more top-level comments than
+    one call reads, so some older ones are missing from the result.
+
+    Each comment carries "page_replied":
+    - true: the Page has replied in that comment's thread;
+    - false: all its replies were read and none is from the Page;
+    - null: its replies could not all be read ("replies_not_read": true when
+      none were read), or the comment is the Page's own ("from_page": true).
+      Say the reply status is unknown; do not call the comment unanswered.
+    For questions about comments the Page has or has not answered, decide
+    from "page_replied" only, and list a comment only if its value matches.
+    "replies" holds up to 20 of the newest replies read (replies to replies
+    included); "omitted_replies" counts the replies not shown.
     """
     try:
         page_token = _page_access_token(page_id)
-        result = _graph_request(
-            "GET",
-            _graph_path(post_id, "post_id", "comments"),
-            token=page_token,
-            params={
-                "fields": "id,message,created_time,from,parent",
-                "filter": "stream",
-                "limit": _bounded_limit(limit),
+        page = str(page_id)
+        top_level, complete = _read_comments(
+            page_token,
+            post_id,
+            "post_id",
+            {
+                "fields": _TOP_LEVEL_COMMENT_FIELDS,
+                "filter": "toplevel",
+                "order": "reverse_chronological",
+                "limit": _COMMENT_PAGE_SIZE,
             },
+            max_pages=_MAX_TOP_LEVEL_PAGES,
         )
+        top_level.sort(key=lambda comment: str(comment.get("created_time") or ""))
+        bounded_limit = _bounded_limit(limit)
+        omitted = max(0, len(top_level) - bounded_limit)
+        threads = []
+        reads = 0
+        # Newest first, so the reply-read budget goes to the newest comments.
+        for comment in reversed(top_level[omitted:]):
+            thread, read = _thread(
+                page_token, page, comment, may_read=reads < _MAX_REPLY_READS
+            )
+            reads += read
+            threads.append(thread)
+        threads.reverse()
         return _success(
-            comments=result.get("data", []),
-            next_link=(result.get("paging") or {}).get("next"),
+            page_id=page,
+            complete=complete,
+            comments=threads,
+            omitted_older_comments=omitted,
         )
     except GraphAPIError as e:
         logger.error("Error listing comments for post %s: %s", post_id, e)

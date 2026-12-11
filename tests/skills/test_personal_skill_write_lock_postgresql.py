@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.async_waits import DB_PROGRESS_TIMEOUT
+from tests.shared.personal_skill_tables import personal_skill_tables
 from tests.shared.postgres_disposable import disposable_database_factory
 from xagent.web.api.skill_hub import (
     _delete_personal_skill,
@@ -46,7 +47,7 @@ def session_factory():
         engine = make_database("skill_lock")
         Base.metadata.create_all(
             bind=engine,
-            tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__],
+            tables=personal_skill_tables(),
         )
         yield sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

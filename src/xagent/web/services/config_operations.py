@@ -1,7 +1,8 @@
-"""Write and read ``config_operations`` rows for agents.
+"""Write and read ``config_operations`` rows for agents and skills.
 
-:func:`record_agent_operation` is the single writer. It runs in the caller's
-transaction and never commits or catches: when the row cannot be written the
+:func:`record_agent_operation` is the single writer of agent rows and
+:func:`record_skill_operation` of skill rows. Both run in the caller's
+transaction and never commit or catch: when the row cannot be written the
 action it records fails with it.
 
 Writers, one per kind of action:
@@ -15,6 +16,12 @@ Writers, one per kind of action:
 - ``AgentStore.publish_agent`` / ``unpublish_agent``: ``publish`` /
   ``unpublish``.
 - ``AgentManagementService.delete_agent``: ``delete``.
+
+Skill rows: ``skill_delete``, written by
+``xagent.web.api.skill_hub._delete_locked_personal_skill``, which both the
+delete of a personal skill (``_delete_personal_skill``, used by the web and
+``/v1`` routes) and the importer's overwrite (``xagent.migration.loaders``)
+call. A user deleted with their skills gets none.
 
 Rows written by ``apply_agent_change`` and ``_record_agent_created`` carry the
 agent's version number after the call (``rename``, ``avatar`` and
@@ -62,6 +69,11 @@ AGENT_ACTIONS: tuple[str, ...] = (
     "unpublish",
 )
 
+SKILL_TARGET = "skill"
+
+# Every action written for a skill today.
+SKILL_ACTIONS: tuple[str, ...] = ("skill_delete",)
+
 _OPERATIONS = ConfigOperation.__table__
 
 
@@ -100,6 +112,39 @@ def record_agent_operation(
             action=action,
             version_no=version_no,
             changed_fields=list(changed_fields) if changed_fields else None,
+        )
+    )
+
+
+def record_skill_operation(
+    db: Session,
+    *,
+    action: str,
+    actor: ConfigActor,
+    skill_id: int,
+    target_name: str,
+    owner_user_id: int,
+    team_id: int | None = None,
+) -> None:
+    """Insert one skill operation row in the caller's transaction.
+
+    ``target_name`` and ``owner_user_id`` are the skill's values when the
+    action happened; ``team_id`` is empty for a personal skill.
+    """
+    if action not in SKILL_ACTIONS:
+        raise ValueError(f"Unsupported skill operation: {action}")
+    db.execute(
+        insert(_OPERATIONS).values(
+            actor_kind=actor.kind,
+            actor_user_id=actor.user_id,
+            actor_key_prefix=actor.key_prefix,
+            actor_source=actor.entry_point,
+            target_type=SKILL_TARGET,
+            skill_id=int(skill_id),
+            target_name=target_name,
+            owner_user_id=int(owner_user_id),
+            team_id=team_id,
+            action=action,
         )
     )
 

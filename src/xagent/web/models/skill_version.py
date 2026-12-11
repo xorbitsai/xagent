@@ -11,6 +11,9 @@ purpose: a delete never loads the history into memory.
 - ``skill_versions``: one row per recorded state of the skill's files.
 - ``skill_version_files``: the files of a version, each path pointing at the
   blob holding its content.
+
+Rows are written only by
+``xagent.web.services.skill_versions.record_skill_version``.
 """
 
 from sqlalchemy import (

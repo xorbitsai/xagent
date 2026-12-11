@@ -237,8 +237,16 @@ def test_list_page_posts_does_not_mask_non_permission_errors(monkeypatch):
     assert len(feed_calls) == 1
 
 
-def test_list_post_comments_uses_page_access_token(monkeypatch):
-    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+GRAPH = "https://graph.facebook.com/v25.0"
+
+
+def _comments_request(top_pages, replies, calls):
+    """Serve /me/accounts, a post's top-level comments and each comment's replies.
+
+    ``top_pages`` maps the ``after`` cursor of a top-level read (None for the
+    first) to its Graph body; ``replies`` maps a comment id to the body of its
+    reply read. Every comment read is recorded in ``calls`` as (url, params).
+    """
 
     def request(method, url, **kwargs):
         if url.endswith("/me/accounts"):
@@ -254,43 +262,416 @@ def test_list_post_comments_uses_page_access_token(monkeypatch):
                 }
             )
         assert method == "GET"
-        assert url == "https://graph.facebook.com/v25.0/page-1_post-1/comments"
         assert kwargs["headers"]["Authorization"] == "Bearer page-token"
-        assert kwargs["params"] == {
-            "fields": "id,message,created_time,from,parent",
-            "filter": "stream",
-            "limit": 5,
-        }
-        return MockResponse(
-            {
-                "data": [
-                    {
-                        "id": "comment-1",
-                        "message": "Great news!",
-                        "from": {"id": "fan-1", "name": "A Fan"},
-                    }
-                ],
-                "paging": {"next": "https://graph.facebook.com/next"},
-            }
-        )
+        params = dict(kwargs["params"])
+        calls.append((url, params))
+        if url == f"{GRAPH}/page-1_post-1/comments":
+            return MockResponse(top_pages[params.get("after")])
+        comment_id = url.removeprefix(f"{GRAPH}/").removesuffix("/comments")
+        return MockResponse(replies[comment_id])
 
-    monkeypatch.setattr(facebook.requests, "request", Mock(side_effect=request))
+    return request
 
-    result = _payload(
-        facebook.facebook_list_post_comments("page-1", "page-1_post-1", limit=5)
+
+def _comment(comment_id, author_id, created, parent=None, replies=None):
+    comment = {
+        "id": comment_id,
+        "message": "text",
+        "created_time": created,
+        "from": {"id": author_id, "name": author_id},
+    }
+    if parent:
+        comment["parent"] = {"id": parent}
+    if replies is not None:
+        comment["comment_count"] = replies
+    return comment
+
+
+def _day(n):
+    return f"2026-12-{n:02d}T00:00:00+0000"
+
+
+def _list(monkeypatch, top_pages, replies=None, calls=None, **kwargs):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    monkeypatch.setattr(
+        facebook.requests,
+        "request",
+        Mock(
+            side_effect=_comments_request(
+                top_pages, replies or {}, calls if calls is not None else []
+            )
+        ),
+    )
+    return _payload(
+        facebook.facebook_list_post_comments("page-1", "page-1_post-1", **kwargs)
     )
 
+
+def test_list_post_comments_uses_page_access_token(monkeypatch):
+    calls = []
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=0)]}},
+        calls=calls,
+        limit=5,
+    )
+
+    assert calls == [
+        (
+            f"{GRAPH}/page-1_post-1/comments",
+            {
+                "fields": "id,message,created_time,from,comment_count",
+                "filter": "toplevel",
+                "order": "reverse_chronological",
+                "limit": 100,
+            },
+        )
+    ]
     assert result == {
         "status": "success",
+        "page_id": "page-1",
+        "complete": True,
         "comments": [
             {
-                "id": "comment-1",
-                "message": "Great news!",
-                "from": {"id": "fan-1", "name": "A Fan"},
+                "id": "c1",
+                "message": "text",
+                "created_time": _day(1),
+                "from": {"id": "fan-1", "name": "fan-1"},
+                "page_replied": False,
+                "replies": [],
             }
         ],
-        "next_link": "https://graph.facebook.com/next",
+        "omitted_older_comments": 0,
     }
+
+
+def test_list_post_comments_marks_threads_the_page_answered(monkeypatch):
+    """ITDEV-1698: a comment the Page replied to is not reported unanswered."""
+    calls = []
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [
+                    _comment("c1", "fan-1", _day(1), replies=2),
+                    _comment("c2", "fan-2", _day(2), replies=1),
+                ]
+            }
+        },
+        {
+            "c1": {
+                "data": [
+                    _comment("r1", "fan-3", _day(2), parent="c1"),
+                    _comment("r2", "page-1", _day(3), parent="c1"),
+                ]
+            },
+            "c2": {"data": [_comment("r3", "fan-1", _day(3), parent="c2")]},
+        },
+        calls,
+    )
+
+    assert (
+        f"{GRAPH}/c1/comments",
+        {
+            "fields": "id,message,created_time,from,parent",
+            "filter": "stream",
+            "limit": 100,
+        },
+    ) in calls
+    threads = {thread["id"]: thread for thread in result["comments"]}
+    assert threads["c1"]["page_replied"] is True
+    assert [reply["id"] for reply in threads["c1"]["replies"]] == ["r1", "r2"]
+    assert threads["c1"]["replies"][1]["parent_id"] == "c1"
+    assert threads["c2"]["page_replied"] is False
+
+
+def test_list_post_comments_counts_a_page_reply_to_a_reply(monkeypatch):
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=2)]}},
+        {
+            "c1": {
+                "data": [
+                    _comment("r1", "fan-2", _day(2), parent="c1"),
+                    _comment("r2", "page-1", _day(3), parent="r1"),
+                ]
+            }
+        },
+    )
+
+    thread = result["comments"][0]
+    assert thread["page_replied"] is True
+    assert thread["replies"][1]["parent_id"] == "r1"
+
+
+def test_list_post_comments_skips_reply_read_when_there_are_no_replies(monkeypatch):
+    calls = []
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=0)]}},
+        calls=calls,
+    )
+
+    assert len(calls) == 1
+    assert result["comments"][0]["page_replied"] is False
+
+
+def test_list_post_comments_unread_replies_make_status_unknown(monkeypatch):
+    """A Page reply may sit on an unread page, so the comment is not unanswered."""
+    more = {"next": f"{GRAPH}/next", "cursors": {"after": "r-2"}}
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=101)]}},
+        {
+            "c1": {
+                "data": [_comment("r1", "fan-2", _day(2), parent="c1")],
+                "paging": more,
+            }
+        },
+    )
+
+    thread = result["comments"][0]
+    assert thread["page_replied"] is None
+    assert thread["omitted_replies"] == 100
+
+
+def test_list_post_comments_reply_without_author_makes_status_unknown(monkeypatch):
+    reply = _comment("r1", "fan-2", _day(2), parent="c1")
+    del reply["from"]
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=1)]}},
+        {"c1": {"data": [reply]}},
+    )
+
+    assert result["comments"][0]["page_replied"] is None
+
+
+def test_list_post_comments_page_own_comment_is_not_unanswered(monkeypatch):
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "page-1", _day(1), replies=0)]}},
+    )
+
+    thread = result["comments"][0]
+    assert thread["from_page"] is True
+    assert thread["page_replied"] is None
+
+
+def test_list_post_comments_returns_newest_threads(monkeypatch):
+    """Graph's order is not guaranteed; the newest comments are kept by time."""
+    calls = []
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [
+                    _comment("c3", "fan-3", _day(3), replies=0),
+                    _comment("c1", "fan-1", _day(1), replies=1),
+                    _comment("c2", "fan-2", _day(2), replies=0),
+                ]
+            }
+        },
+        calls=calls,
+        limit=2,
+    )
+
+    assert [thread["id"] for thread in result["comments"]] == ["c2", "c3"]
+    assert result["omitted_older_comments"] == 1
+    # The omitted comment's replies are not read.
+    assert len(calls) == 1
+
+
+def test_list_post_comments_reads_later_top_level_pages(monkeypatch):
+    calls = []
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [_comment("c1", "fan-1", _day(1), replies=0)],
+                "paging": {"next": f"{GRAPH}/next", "cursors": {"after": "t-2"}},
+            },
+            "t-2": {
+                "data": [_comment("c2", "fan-2", _day(2), replies=0)],
+                "paging": {"cursors": {"after": "t-3"}},
+            },
+        },
+        calls=calls,
+    )
+
+    assert [params.get("after") for _, params in calls] == [None, "t-2"]
+    assert result["complete"] is True
+    assert [thread["id"] for thread in result["comments"]] == ["c1", "c2"]
+
+
+def test_list_post_comments_too_many_top_level_pages_is_incomplete(monkeypatch):
+    monkeypatch.setattr(facebook, "_MAX_TOP_LEVEL_PAGES", 2)
+    more = {"next": f"{GRAPH}/next"}
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [_comment("c1", "fan-1", _day(1), replies=0)],
+                "paging": {**more, "cursors": {"after": "t-2"}},
+            },
+            "t-2": {
+                "data": [_comment("c2", "fan-2", _day(2), replies=0)],
+                "paging": {**more, "cursors": {"after": "t-3"}},
+            },
+        },
+    )
+
+    assert result["complete"] is False
+
+
+def test_list_post_comments_last_allowed_page_without_next_is_complete(monkeypatch):
+    monkeypatch.setattr(facebook, "_MAX_TOP_LEVEL_PAGES", 2)
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [_comment("c1", "fan-1", _day(1), replies=0)],
+                "paging": {"next": f"{GRAPH}/next", "cursors": {"after": "t-2"}},
+            },
+            "t-2": {"data": [_comment("c2", "fan-2", _day(2), replies=0)]},
+        },
+    )
+
+    assert result["complete"] is True
+
+
+def test_list_post_comments_next_without_cursor_is_incomplete(monkeypatch):
+    calls = []
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [_comment("c1", "fan-1", _day(1), replies=0)],
+                "paging": {"next": f"{GRAPH}/next"},
+            }
+        },
+        calls=calls,
+    )
+
+    assert len(calls) == 1
+    assert result["complete"] is False
+
+
+def test_list_post_comments_caps_reply_reads(monkeypatch):
+    monkeypatch.setattr(facebook, "_MAX_REPLY_READS", 1)
+    calls = []
+    result = _list(
+        monkeypatch,
+        {
+            None: {
+                "data": [
+                    _comment("c1", "fan-1", _day(1), replies=1),
+                    _comment("c2", "fan-2", _day(2), replies=1),
+                ]
+            }
+        },
+        {"c2": {"data": [_comment("r1", "page-1", _day(3), parent="c2")]}},
+        calls,
+    )
+
+    # The one allowed read goes to the newest comment.
+    assert len(calls) == 2
+    assert calls[1][0] == f"{GRAPH}/c2/comments"
+    assert [thread["id"] for thread in result["comments"]] == ["c1", "c2"]
+    threads = {thread["id"]: thread for thread in result["comments"]}
+    assert threads["c2"]["page_replied"] is True
+    assert threads["c1"]["page_replied"] is None
+    assert threads["c1"]["replies_not_read"] is True
+
+
+def test_list_post_comments_fewer_replies_than_counted_is_unknown(monkeypatch):
+    """Replies Graph counts but does not return may include the Page's."""
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=3)]}},
+        {"c1": {"data": [_comment("r1", "fan-2", _day(2), parent="c1")]}},
+    )
+
+    thread = result["comments"][0]
+    assert thread["page_replied"] is None
+    assert thread["omitted_replies"] == 2
+
+
+def _failing_reply_request(top_pages, error_body):
+    def request(method, url, **kwargs):
+        if url.endswith("/page-1_post-1/comments") or url.endswith("/me/accounts"):
+            return _comments_request(top_pages, {}, [])(method, url, **kwargs)
+        if url == f"{GRAPH}/c1/comments":
+            return MockResponse(
+                error_body, text=json.dumps(error_body), status_code=400
+            )
+        return MockResponse({"data": []})
+
+    return request
+
+
+def test_list_post_comments_one_failed_reply_read_leaves_that_comment_unknown(
+    monkeypatch,
+):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    top = {
+        None: {
+            "data": [
+                _comment("c1", "fan-1", _day(1), replies=1),
+                _comment("c2", "fan-2", _day(2), replies=0),
+            ]
+        }
+    }
+    error = {"error": {"type": "GraphMethodException", "code": 100}}
+    monkeypatch.setattr(
+        facebook.requests,
+        "request",
+        Mock(side_effect=_failing_reply_request(top, error)),
+    )
+
+    result = _payload(facebook.facebook_list_post_comments("page-1", "page-1_post-1"))
+
+    assert result["status"] == "success"
+    threads = {thread["id"]: thread for thread in result["comments"]}
+    assert threads["c1"]["page_replied"] is None
+    assert threads["c1"]["replies_not_read"] is True
+    assert threads["c2"]["page_replied"] is False
+
+
+def test_list_post_comments_permission_error_on_replies_fails_the_call(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    top = {None: {"data": [_comment("c1", "fan-1", _day(1), replies=1)]}}
+    error = {"error": {"type": "OAuthException", "code": 10}}
+    monkeypatch.setattr(
+        facebook.requests,
+        "request",
+        Mock(side_effect=_failing_reply_request(top, error)),
+    )
+
+    result = _payload(facebook.facebook_list_post_comments("page-1", "page-1_post-1"))
+
+    assert result["status"] == "error"
+
+
+def test_list_post_comments_shows_newest_replies_but_decides_on_all(monkeypatch):
+    monkeypatch.setattr(facebook, "_MAX_REPLIES_SHOWN", 1)
+    result = _list(
+        monkeypatch,
+        {None: {"data": [_comment("c1", "fan-1", _day(1), replies=2)]}},
+        {
+            "c1": {
+                "data": [
+                    _comment("r1", "page-1", _day(2), parent="c1"),
+                    _comment("r2", "fan-2", _day(3), parent="c1"),
+                ]
+            }
+        },
+    )
+
+    thread = result["comments"][0]
+    assert thread["page_replied"] is True
+    assert [reply["id"] for reply in thread["replies"]] == ["r2"]
+    assert thread["omitted_replies"] == 1
 
 
 def test_publish_text_post_uses_page_access_token_and_message_payload(monkeypatch):

@@ -192,7 +192,8 @@ def test_list_media_reads_recent_instagram_media(monkeypatch):
     )
     assert mock_request.call_args.kwargs["params"] == {
         "fields": (
-            "id,caption,media_type,media_url,permalink,timestamp,username,thumbnail_url"
+            "id,caption,media_type,media_url,permalink,timestamp,username,"
+            "thumbnail_url,like_count,comments_count"
         ),
         "limit": 5,
     }
@@ -668,3 +669,699 @@ def test_instagram_login_publish_runs_every_step_on_the_instagram_host(
             {"creation_id": "container-1"},
         ),
     ]
+
+
+# Insights (ITDEV-1701, xagent-saas#4005): per-post metrics and audience.
+
+
+def _insight(name, value):
+    """A media insight as Graph returns it (period lifetime)."""
+    return {"name": name, "period": "lifetime", "values": [{"value": value}]}
+
+
+def _graph_error(code, message, status_code=400):
+    body = {"error": {"message": message, "type": "OAuthException", "code": code}}
+    return MockResponse(body, text=json.dumps(body), status_code=status_code)
+
+
+def test_list_media_includes_like_and_comment_counts(monkeypatch):
+    """Likes and comments are media fields, readable without insights access."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(return_value=MockResponse({"data": []}))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    instagram.instagram_list_media("ig-1")
+
+    fields = mock_request.call_args.kwargs["params"]["fields"].split(",")
+    assert {"like_count", "comments_count"} <= set(fields)
+
+
+def test_get_media_insights_reads_default_metrics(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        return_value=MockResponse(
+            {
+                "data": [
+                    _insight("reach", 520),
+                    _insight("saved", 14),
+                    _insight("likes", 80),
+                    _insight("comments", 6),
+                    _insight("shares", 3),
+                    _insight("views", 900),
+                    _insight("total_interactions", 103),
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_get_media_insights("media-1"))
+
+    assert result == {
+        "status": "success",
+        "media_id": "media-1",
+        "metrics": {
+            "reach": 520,
+            "saved": 14,
+            "likes": 80,
+            "comments": 6,
+            "shares": 3,
+            "views": 900,
+            "total_interactions": 103,
+        },
+    }
+    assert mock_request.call_args.kwargs["url"] == (
+        "https://graph.facebook.com/v25.0/media-1/insights"
+    )
+    assert mock_request.call_args.kwargs["params"] == {
+        "metric": "reach,saved,likes,comments,shares,views,total_interactions"
+    }
+
+
+def test_get_media_insights_passes_requested_metrics(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        return_value=MockResponse({"data": [_insight("ig_reels_avg_watch_time", 7)]})
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_media_insights(
+            "reel-1", metrics=[" ig_reels_avg_watch_time ", ""]
+        )
+    )
+
+    assert result["metrics"] == {"ig_reels_avg_watch_time": 7}
+    assert mock_request.call_args.kwargs["params"] == {
+        "metric": "ig_reels_avg_watch_time"
+    }
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "plays",
+        "impressions",
+        "video_views",
+        "clips_replays_count",
+        "ig_reels_aggregated_all_plays_count",
+    ],
+)
+def test_get_media_insights_explains_retired_metrics(monkeypatch, metric):
+    """Meta removed these in v22.0 (April 2025); views replaces them."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock()
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_media_insights("reel-1", metrics=["reach", metric])
+    )
+
+    assert result["status"] == "error"
+    assert "views" in result["message"]
+    mock_request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "code, message, is_permission",
+    [
+        (10, "(#10) Application does not have permission", True),
+        (200, "(#200) Permissions error", True),
+        (299, "(#299) Permissions error", True),
+        (10, "(#10) Not enough viewers for the media to show insights", False),
+        (199, "(#199) Something else", False),
+        (300, "(#300) Something else", False),
+    ],
+)
+def test_insights_permission_error_says_what_to_grant(
+    monkeypatch, code, message, is_permission
+):
+    """Codes 200-299, and 10 with a permission message; 10 alone also means
+    a story had too few viewers."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    monkeypatch.setattr(
+        instagram.requests,
+        "request",
+        Mock(return_value=_graph_error(code, message, 403)),
+    )
+
+    result = _payload(instagram.instagram_get_media_insights("media-1"))
+
+    assert result["status"] == "error"
+    assert result["details"]["error"]["code"] == code
+    hint = "instagram_manage_insights" in result["message"]
+    assert hint is is_permission
+    assert ("reconnect" in result["message"].lower()) is is_permission
+
+
+def test_list_media_insights_attaches_metrics_to_each_post(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+
+    def respond(**kwargs):
+        url = kwargs["url"]
+        if url.endswith("/ig-1/media"):
+            return MockResponse(
+                {
+                    "data": [
+                        {"id": "m1", "caption": "first", "like_count": 5},
+                        {"id": "m2", "caption": "second", "like_count": 9},
+                    ],
+                    "paging": {"next": "https://graph.facebook.com/next"},
+                }
+            )
+        if url.endswith("/m1/insights"):
+            return MockResponse({"data": [_insight("reach", 40)]})
+        if url.endswith("/m2/insights"):
+            return _graph_error(100, "(#100) Unsupported metric for this media")
+        raise AssertionError(url)
+
+    mock_request = Mock(side_effect=respond)
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_list_media_insights("ig-1", limit=2, metrics=["reach"])
+    )
+
+    assert result["status"] == "success"
+    assert result["next_link"] == "https://graph.facebook.com/next"
+    assert result["complete"] is True
+    first, second = result["media"]
+    assert first["id"] == "m1" and first["insights"] == {"reach": 40}
+    assert second["id"] == "m2" and "insights" not in second
+    assert "Unsupported metric" in second["insights_error"]
+    assert mock_request.call_args_list[0].kwargs["params"]["limit"] == 2
+
+
+def test_list_media_insights_stops_at_a_permission_error(monkeypatch):
+    """One permission refusal means all the rest would be refused too."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+
+    def respond(**kwargs):
+        if kwargs["url"].endswith("/media"):
+            return MockResponse({"data": [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}]})
+        return _graph_error(10, "(#10) Application does not have permission", 403)
+
+    mock_request = Mock(side_effect=respond)
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1"))
+
+    assert result["status"] == "error"
+    assert "instagram_manage_insights" in result["message"]
+    assert mock_request.call_count == 2
+
+
+def test_list_media_insights_caps_the_post_count(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(return_value=MockResponse({"data": []}))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    instagram.instagram_list_media_insights("ig-1", limit=500)
+
+    assert (
+        mock_request.call_args.kwargs["params"]["limit"]
+        == instagram.MAX_MEDIA_INSIGHTS_POSTS
+    )
+
+
+def test_list_media_insights_returns_partial_results_past_its_time_budget(
+    monkeypatch,
+):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    clock = iter([0.0, 1.0, instagram.MEDIA_INSIGHTS_BUDGET_SECONDS + 1])
+    monkeypatch.setattr(instagram.time, "monotonic", lambda: next(clock))
+
+    def respond(**kwargs):
+        if kwargs["url"].endswith("/media"):
+            return MockResponse({"data": [{"id": "m1"}, {"id": "m2"}]})
+        return MockResponse({"data": [_insight("reach", 1)]})
+
+    mock_request = Mock(side_effect=respond)
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["complete"] is False
+    assert result["media"][0]["insights"] == {"reach": 1}
+    assert "insights" not in result["media"][1]
+    assert result["stopped_reason"] == "time budget spent"
+    assert mock_request.call_count == 2
+
+
+def _demographics(breakdown, rows):
+    return MockResponse(
+        {
+            "data": [
+                {
+                    "name": "follower_demographics",
+                    "period": "lifetime",
+                    "total_value": {
+                        "breakdowns": [
+                            {
+                                "dimension_keys": ["timeframe", breakdown],
+                                "results": [
+                                    {
+                                        "dimension_values": ["THIS_MONTH", key],
+                                        "value": value,
+                                    }
+                                    for key, value in rows
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+
+
+def test_audience_demographics_reads_each_breakdown(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    rows = {
+        "age": [("18-24", 10), ("25-34", 30)],
+        "gender": [("F", 25), ("M", 15)],
+        "country": [("AU", 33), ("PH", 7)],
+        "city": [("Sydney, New South Wales", 20)],
+    }
+
+    def respond(**kwargs):
+        breakdown = kwargs["params"]["breakdown"]
+        return _demographics(breakdown, rows[breakdown])
+
+    mock_request = Mock(side_effect=respond)
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_get_audience_demographics("ig-1"))
+
+    assert result["status"] == "success"
+    assert result["timeframe"] == "this_month"
+    assert result["demographics"]["age"] == [
+        {"value": "25-34", "followers": 30},
+        {"value": "18-24", "followers": 10},
+    ]
+    assert result["demographics"]["country"][0] == {"value": "AU", "followers": 33}
+    assert result["unavailable"] == []
+    assert [c.kwargs["params"]["breakdown"] for c in mock_request.call_args_list] == [
+        "age",
+        "gender",
+        "country",
+        "city",
+    ]
+    assert mock_request.call_args.kwargs["url"] == (
+        "https://graph.facebook.com/v25.0/ig-1/insights"
+    )
+    assert mock_request.call_args.kwargs["params"] == {
+        "metric": "follower_demographics",
+        "period": "lifetime",
+        "metric_type": "total_value",
+        "timeframe": "this_month",
+        "breakdown": "city",
+    }
+
+
+def test_audience_demographics_reports_missing_data_as_unavailable(monkeypatch):
+    """Meta returns nothing for an account under 100 followers."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(return_value=MockResponse({"data": []}))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_audience_demographics(
+            "ig-1", breakdowns=["country"], timeframe="this_week"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["demographics"] == {}
+    assert result["unavailable"] == ["country"]
+    assert "100 followers" in result["note"]
+    assert mock_request.call_args.kwargs["params"]["timeframe"] == "this_week"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"breakdowns": ["income"]},
+        {"timeframe": "last_90_days"},
+    ],
+)
+def test_audience_demographics_rejects_unsupported_options(monkeypatch, kwargs):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock()
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_get_audience_demographics("ig-1", **kwargs))
+
+    assert result["status"] == "error"
+    mock_request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "call, endpoint",
+    [
+        (
+            lambda: instagram.instagram_get_media_insights("m1"),
+            "/m1/insights",
+        ),
+        (
+            lambda: instagram.instagram_get_audience_demographics(
+                "1784140000", breakdowns=["age"]
+            ),
+            "/1784140000/insights",
+        ),
+    ],
+)
+def test_instagram_login_insights_go_to_the_instagram_host(
+    monkeypatch, instagram_login_env, call, endpoint
+):
+    mock_request = Mock(return_value=_proxied({"data": []}))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    assert _payload(call())["status"] == "success"
+
+    ((called_endpoint, method, _, _),) = _graph_calls(mock_request)
+    assert (called_endpoint, method) == (f"{IG_HOST}{endpoint}", "GET")
+
+
+def test_instagram_login_permission_error_names_the_business_scope(
+    monkeypatch, instagram_login_env
+):
+    body = {
+        "error": {
+            "message": "(#10) Application does not have permission for this action",
+            "type": "OAuthException",
+            "code": 10,
+        }
+    }
+    proxied = {"data": body, "status": 403, "headers": {}}
+    monkeypatch.setattr(
+        instagram.requests,
+        "request",
+        Mock(return_value=MockResponse(proxied, text=json.dumps(proxied))),
+    )
+
+    result = _payload(instagram.instagram_get_media_insights("m1"))
+
+    assert result["status"] == "error"
+    assert "instagram_business_manage_insights" in result["message"]
+
+
+def _media_then(insight_responses):
+    """Respond to the media list with m1..mN, then each post's insights."""
+    responses = iter(insight_responses)
+
+    def respond(**kwargs):
+        if kwargs["url"].endswith("/media"):
+            return MockResponse(
+                {"data": [{"id": f"m{i + 1}"} for i in range(len(insight_responses))]}
+            )
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    "failure, reason",
+    [
+        (requests.ReadTimeout("read timed out"), "read timed out"),
+        (requests.ConnectionError("connection reset"), "connection reset"),
+        (_graph_error(4, "(#4) Application request limit reached"), "limit reached"),
+        (_graph_error(613, "(#613) Calls within one hour exceeded"), "exceeded"),
+        (_graph_error(80002, "Instagram account request limit"), "request limit"),
+        (_graph_error(1, "An unknown error occurred", 500), "unknown error"),
+    ],
+)
+def test_list_media_insights_keeps_what_it_read_when_the_next_call_cannot_work(
+    monkeypatch, failure, reason
+):
+    """A failure every later post would hit too stops the loop, not the result."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 7)]}),
+                failure,
+                MockResponse({"data": [_insight("reach", 9)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=3))
+
+    assert result["status"] == "success"
+    assert result["complete"] is False
+    assert reason in result["stopped_reason"]
+    first, second, third = result["media"]
+    assert first["insights"] == {"reach": 7}
+    assert "insights" not in second and "insights_error" not in second
+    assert "insights" not in third
+    assert mock_request.call_count == 3
+
+
+def test_list_media_insights_completes_when_every_call_works(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 7)]}),
+                MockResponse({"data": [_insight("reach", 9)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["complete"] is True
+    assert "stopped_reason" not in result
+    assert [item["insights"] for item in result["media"]] == [
+        {"reach": 7},
+        {"reach": 9},
+    ]
+
+
+def test_list_media_insights_starts_no_call_it_cannot_finish(monkeypatch):
+    """Less than the minimum left: the call would only time out."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    budget = instagram.MEDIA_INSIGHTS_BUDGET_SECONDS
+    floor = instagram.MIN_MEDIA_INSIGHTS_CALL_SECONDS
+    clock = iter([0.0, budget - floor, budget - floor + 0.5])
+    monkeypatch.setattr(instagram.time, "monotonic", lambda: next(clock))
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 1)]}),
+                MockResponse({"data": [_insight("reach", 2)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["media"][0]["insights"] == {"reach": 1}
+    assert "insights" not in result["media"][1]
+    assert result["stopped_reason"] == "time budget spent"
+    assert mock_request.call_args.kwargs["timeout"] == floor
+
+
+def test_list_media_insights_redacts_tokens_in_post_errors(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [_graph_error(100, "(#100) Bad request for token user-token")]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["media"][0]["insights_error"]
+
+
+def test_instagram_login_list_insights_stops_when_composio_refuses(
+    monkeypatch, instagram_login_env
+):
+    """A Composio refusal (rate limit, bad key) would repeat for every post."""
+    refusal = MockResponse(
+        {"error": {"slug": "rate_limited", "message": "Too many requests"}},
+        status_code=429,
+    )
+    responses = iter(
+        [
+            _proxied({"data": [{"id": "m1"}, {"id": "m2"}]}),
+            _proxied({"data": [_insight("reach", 3)]}),
+            refusal,
+        ]
+    )
+    mock_request = Mock(side_effect=lambda **kwargs: next(responses))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("1784140000"))
+
+    assert result["complete"] is False
+    assert "rate_limited" in result["stopped_reason"]
+    assert result["media"][0]["insights"] == {"reach": 3}
+    assert "insights_error" not in result["media"][1]
+
+
+def test_audience_demographics_reads_keys_without_a_timeframe_dimension(
+    monkeypatch,
+):
+    """dimension_keys may list the breakdown alone; values follow its position."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    body = {
+        "data": [
+            {
+                "name": "follower_demographics",
+                "total_value": {
+                    "breakdowns": [
+                        {
+                            "dimension_keys": ["gender"],
+                            "results": [
+                                {"dimension_values": ["M"], "value": 4},
+                                {"dimension_values": ["F"], "value": 6},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    mock_request = Mock(return_value=MockResponse(body))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_audience_demographics(
+            "ig-1", breakdowns=["Gender"], timeframe="THIS_WEEK"
+        )
+    )
+
+    assert result["demographics"] == {
+        "gender": [{"value": "F", "followers": 6}, {"value": "M", "followers": 4}]
+    }
+    assert mock_request.call_args.kwargs["params"]["timeframe"] == "this_week"
+
+
+def test_list_media_insights_redacts_tokens_in_the_stop_reason(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                _graph_error(4, "(#4) limit for user-token"),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["stopped_reason"]
+
+
+def test_list_media_insights_redacts_tokens_in_a_network_stop_reason(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then([requests.ConnectionError("reset for user-token")])
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["stopped_reason"]
+
+
+def test_list_media_insights_records_too_few_viewers_on_the_post(monkeypatch):
+    """Code 10 without a permission message is about that post only."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                _graph_error(10, "(#10) Not enough viewers for the media"),
+                MockResponse({"data": [_insight("reach", 2)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["complete"] is True
+    assert "Not enough viewers" in result["media"][0]["insights_error"]
+    assert result["media"][1]["insights"] == {"reach": 2}
+
+
+def test_new_insights_tools_are_read_only():
+    """Read-only tools have their error results mapped to failed calls."""
+    import asyncio
+
+    tools = {tool.name: tool for tool in asyncio.run(instagram.mcp.list_tools())}
+    for name in (
+        "instagram_get_media_insights",
+        "instagram_list_media_insights",
+        "instagram_get_audience_demographics",
+    ):
+        assert tools[name].annotations is not None
+        assert tools[name].annotations.readOnlyHint is True
+
+
+def test_get_media_insights_reads_total_value_metrics(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    monkeypatch.setattr(
+        instagram.requests,
+        "request",
+        Mock(
+            return_value=MockResponse(
+                {"data": [{"name": "views", "total_value": {"value": 1234}}]}
+            )
+        ),
+    )
+
+    result = _payload(instagram.instagram_get_media_insights("m1", metrics=["views"]))
+
+    assert result["metrics"] == {"views": 1234}
+
+
+def test_list_media_insights_reports_a_media_list_refusal_as_it_is(monkeypatch):
+    """Listing posts needs instagram_basic; do not blame the insights scope."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        return_value=_graph_error(10, "(#10) Application does not have permission", 403)
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1"))
+
+    assert result["status"] == "error"
+    assert "instagram_manage_insights" not in result["message"]
+    assert result["details"]["error"]["code"] == 10
+    assert mock_request.call_count == 1
+
+
+def test_audience_demographics_fails_when_a_later_breakdown_fails(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    responses = iter(
+        [
+            _demographics("age", [("25-34", 3)]),
+            _graph_error(200, "(#200) Permissions error", 403),
+        ]
+    )
+    mock_request = Mock(side_effect=lambda **kwargs: next(responses))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_audience_demographics(
+            "ig-1", breakdowns=["age", "gender", "country"]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "instagram_manage_insights" in result["message"]
+    assert mock_request.call_count == 2

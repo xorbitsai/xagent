@@ -3370,6 +3370,15 @@ def _zoned_time(value: Any) -> datetime | None:
         return None
 
 
+def _has_offset(value: str) -> bool:
+    """Whether a value reads as an ISO 8601 time with a UTC offset, even one
+    that _zoned_time rejects because it cannot be moved to UTC."""
+    try:
+        return datetime.fromisoformat(value.strip()).tzinfo is not None
+    except ValueError:
+        return False
+
+
 def _utc_text(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -3492,18 +3501,23 @@ def jira_list_issue_changes(
     for each question rather than reusing an earlier one. Only changes inside
     the window are returned (to the second, both ends included; a change
     whose time Jira sent in an unreadable form is kept), so do not judge
-    times yourself; window echoes it in UTC. With since, window_start_reached says whether older pages can
-    still hold changes in the window: while it is false, page backward with
+    times yourself; window echoes it in UTC. With since,
+    window_start_reached says whether older pages can still hold changes in
+    the window: while it is false, page backward with
     previous_start_at (keeping since and until).
 
-    change_count is the number of entries in changes. Report every one of
-    them, attachments included, and say how many there are.
+    change_count is the number of entries in changes on this page only.
+    Report every change, attachments included, and say how many there are;
+    for a total across pages, count the changes after dropping those whose
+    history_id was already read on a newer page.
     """
     window: dict[str, datetime] = {}
     for name, value in (("since", since), ("until", until)):
         if not value:
             continue
         bound = _zoned_time(value)
+        if bound is None and _has_offset(value):
+            return _error(f"{name} is out of the supported date range")
         if bound is None:
             return _error(
                 f"{name} must be a date and time with a UTC offset, such as "

@@ -3953,6 +3953,88 @@ def test_issue_changes_name_no_fields_when_the_window_holds_nothing(monkeypatch)
     assert "fields_on_page" not in result
 
 
+def test_issue_changes_keep_an_unreadable_time_inside_any_window(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "outside"),
+        _edit("yesterday", "unreadable"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", since="2026-12-05T00:00:00Z", until="2026-12-06T00:00:00Z"
+        )
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["unreadable"]
+
+
+def test_issue_changes_name_only_in_window_fields_when_the_filter_misses(
+    monkeypatch,
+):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00Z",
+            "author": _MICHELLE,
+            "items": [{"field": "labels", "toString": "old"}],
+        },
+        _edit("2026-12-06T10:00:00Z", "a"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", fields=["assignee"], since="2026-12-05T00:00:00Z"
+        )
+    )
+
+    assert result["fields_on_page"] == ["duedate"]
+
+
+def test_issue_changes_take_until_alone(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "before"),
+        _edit("2026-12-06T10:00:00Z", "after"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", until="2026-12-05T00:00:00Z")
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["before"]
+    assert result["window"] == {"until": "2026-12-05T00:00:00Z"}
+    assert "window_start_reached" not in result
+
+
+def test_issue_changes_window_start_unknown_when_the_oldest_time_is_unreadable(
+    monkeypatch,
+):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "older"),
+        _edit("yesterday", "unreadable"),
+        _edit("2026-12-06T10:00:00Z", "newer"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-05T00:00:00Z")
+    )
+
+    assert result["window_start_reached"] is False
+
+
+def test_issue_changes_name_an_out_of_range_window_as_such(monkeypatch):
+    monkeypatch.setattr(jira, "_request", _changelog_request([]))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", since="0001-01-01T00:00:00+01:00")
+    )
+
+    assert result["status"] == "error"
+    assert "out of the supported date range" in result["message"]
+
+
 @pytest.mark.parametrize(
     "window",
     [

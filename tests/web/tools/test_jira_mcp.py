@@ -8860,6 +8860,7 @@ def test_create_issue_docstring_asks_for_the_link_in_the_reply():
     doc = jira.jira_create_issue.__doc__ or ""
     assert "issue_url" in doc
     assert "existing_issue.url" in doc
+    assert "issue.self" in doc
 
 
 def test_create_issue_site_address_lookup_does_not_wait_out_a_429(monkeypatch):
@@ -8888,3 +8889,108 @@ def test_create_issue_site_address_lookup_does_not_wait_out_a_429(monkeypatch):
     lookup = mock_request.call_args_list[2]
     assert lookup.kwargs["url"] == jira.ACCESSIBLE_RESOURCES_URL
     assert lookup.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
+
+
+def test_create_issue_link_drops_a_trailing_slash_on_the_site_address(monkeypatch):
+    site = {"id": "site-a", "name": "Acme", "url": "https://acme.atlassian.net/"}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[site]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-2"
+
+
+@pytest.mark.parametrize("key", ["ENG-2/x", "ENG-2 ", "eng-2", "ENG-"])
+def test_create_issue_link_needs_the_whole_key_to_be_an_issue_key(monkeypatch, key):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": key, "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_duplicate_with_explicit_cloud_id_links_that_site(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+            MockResponse(json_data=[_SITE_A, _SITE_B]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["url"] == "https://beta.atlassian.net/browse/ENG-5"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_leaves_out_the_link_when_the_cloud_id_is_not_listed(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_retry_without_description_links_the_created_issue(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            _screen_rejects_description(),
+            MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-12"
+    assert mock_request.call_count == 4

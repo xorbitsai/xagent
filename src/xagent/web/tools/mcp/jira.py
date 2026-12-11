@@ -2964,8 +2964,10 @@ def jira_create_issue(
     """
     Create one new issue. Call it once per issue the user asked for: if it
     returns status "success", the issue exists -- do not call it again for
-    the same issue. issue_url is the new issue's web link: give it to the
-    user in the reply, not only the key.
+    the same issue. When issue_url is present it is the new issue's web
+    link: give it to the user in the reply, not only the key. Without it,
+    give the key only -- do not build a link yourself or pass on issue.self
+    (an API address, not a page).
     project_key: the target project's key (e.g. "ENG"), from jira_list_projects.
     summary: the issue title.
     description: the issue body (plain text), required. Write it from the
@@ -2994,8 +2996,8 @@ def jira_create_issue(
     title's meaningful words all in the other, such as a shortened title). If
     there is one, nothing is created: status "duplicate" (same summary) or
     "possible_duplicate" (similar) returns that issue, with its status,
-    when it was created, the start of its description and its web link
-    (existing_issue.url, to give the user). Compare that
+    when it was created, the start of its description and, when present,
+    its web link (existing_issue.url, to give the user). Compare that
     description with this one: if it is the same request, tell the user it
     already exists instead of creating another. Pass true when the existing
     issue is clearly about something else (including an earlier copy of an

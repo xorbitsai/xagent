@@ -10,7 +10,9 @@ MIGRATION_OVERLAP_REVIEW: data only, no schema change. It rewrites the
 built-in ``instagram`` row's ``oauth_scopes`` to the registry's new value and,
 on a deployment that asks Meta for the registry's scopes (no Meta Login
 Configuration, not Composio-backed), clears stored Instagram access tokens so
-users reconnect and see the new permission. The older release never reads
+users reconnect and see the new permission (Composio-backed rows are
+kept: their token is Composio's connected account id). The older release never
+reads
 ``oauth_scopes`` from this row at authorize time (it takes the registry's), so
 it keeps requesting its own scopes and only logs catalog drift; a cleared token
 reads as disconnected on both releases, the same as any expired grant.
@@ -41,7 +43,11 @@ USER_OAUTH_TABLE = sa.table(
     "user_oauth",
     sa.column("provider", sa.String),
     sa.column("access_token", sa.String),
+    sa.column("token_type", sa.String),
 )
+# A Composio-backed row stores Composio's connected account id as its access
+# token (composio_auth); clearing it would orphan the Composio connection.
+COMPOSIO_TOKEN_TYPE = "composio"
 
 APP_ID = "instagram"
 NEW_SCOPE = "instagram_manage_insights"
@@ -84,16 +90,20 @@ def _set_scopes(bind: sa.engine.Connection, scopes: list[str]) -> None:
 
 
 def _scopes_come_from_elsewhere() -> str | None:
-    """Why a reconnect would not offer the new scope, if it would not."""
-    for env_var in _LOGIN_CONFIGURATION_ENV_VARS:
-        if os.environ.get(env_var):
-            return f"{env_var} is set: add {NEW_SCOPE} to that Meta Login Configuration"
+    """Why a reconnect would not offer the new scope, if it would not.
+
+    The Composio backend is checked first: new connections then go through
+    Composio even where a Login Configuration is also set.
+    """
     if os.environ.get(_INSTAGRAM_AUTH_BACKEND_ENV, "").strip().lower() == "composio":
         return (
             f"{_INSTAGRAM_AUTH_BACKEND_ENV}=composio: add "
             "instagram_business_manage_insights to the Composio Instagram auth "
             "config"
         )
+    for env_var in _LOGIN_CONFIGURATION_ENV_VARS:
+        if os.environ.get(env_var):
+            return f"{env_var} is set: add {NEW_SCOPE} to that Meta Login Configuration"
     return None
 
 
@@ -116,11 +126,16 @@ def upgrade() -> None:
         return
     # Meta's token response carries no scope, so a stored grant cannot be
     # checked for the new permission; every one predates it.
-    bind.execute(
-        sa.update(USER_OAUTH_TABLE)
-        .where(USER_OAUTH_TABLE.c.provider == APP_ID)
-        .values(access_token="")
-    )
+    statement = sa.update(USER_OAUTH_TABLE).where(USER_OAUTH_TABLE.c.provider == APP_ID)
+    # A table that predates token_type holds no Composio rows.
+    if _has_columns(bind, "user_oauth", {"token_type"}):
+        statement = statement.where(
+            sa.or_(
+                USER_OAUTH_TABLE.c.token_type.is_(None),
+                USER_OAUTH_TABLE.c.token_type != COMPOSIO_TOKEN_TYPE,
+            )
+        )
+    bind.execute(statement.values(access_token=""))
 
 
 def downgrade() -> None:

@@ -62,12 +62,13 @@ def connection(tmp_path, monkeypatch):
             text(
                 "CREATE TABLE user_oauth (id INTEGER PRIMARY KEY, "
                 "user_id INTEGER NOT NULL, provider VARCHAR(50) NOT NULL, "
-                "access_token VARCHAR NOT NULL)"
+                "access_token VARCHAR NOT NULL, token_type VARCHAR(50))"
             )
         )
         conn.execute(
             text(
                 "INSERT INTO user_oauth (user_id, provider, access_token) VALUES "
+                # token_type NULL: rows written before the column was used.
                 "(1, 'instagram', 'old-instagram-token'), "
                 "(1, 'facebook', 'old-facebook-token')"
             )
@@ -93,7 +94,12 @@ def _scopes(connection, app_id="instagram"):
 
 def _tokens(connection):
     return dict(
-        connection.execute(text("SELECT provider, access_token FROM user_oauth")).all()
+        connection.execute(
+            text(
+                "SELECT provider, access_token FROM user_oauth "
+                "WHERE token_type IS NULL OR token_type != 'composio'"
+            )
+        ).all()
     )
 
 
@@ -150,3 +156,61 @@ def test_downgrade_restores_the_previous_scopes(connection):
     _run(connection, "downgrade")
 
     assert _scopes(connection) == _PREVIOUS
+
+
+def test_upgrade_keeps_composio_backed_instagram_rows(connection):
+    """Their token is Composio's account id; clearing it orphans the account."""
+    connection.execute(
+        text(
+            "INSERT INTO user_oauth (user_id, provider, access_token, token_type) "
+            "VALUES (2, 'instagram', 'ca_composio_account', 'composio'), "
+            "(3, 'instagram', 'native-token', 'bearer')"
+        )
+    )
+
+    _run(connection, "upgrade")
+
+    rows = dict(
+        connection.execute(
+            text(
+                "SELECT user_id, access_token FROM user_oauth "
+                "WHERE provider = 'instagram'"
+            )
+        ).all()
+    )
+    assert rows == {1: "", 2: "ca_composio_account", 3: ""}
+
+
+def test_upgrade_clears_grants_in_a_table_without_token_type(tmp_path, monkeypatch):
+    for env_var in _ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE user_oauth (id INTEGER PRIMARY KEY, "
+                "provider VARCHAR(50) NOT NULL, access_token VARCHAR NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO user_oauth (provider, access_token) "
+                "VALUES ('instagram', 't')"
+            )
+        )
+        _run(conn, "upgrade")
+        token = conn.execute(text("SELECT access_token FROM user_oauth")).scalar_one()
+        assert token == ""
+
+
+def test_composio_backend_wins_over_a_login_configuration(
+    connection, monkeypatch, caplog
+):
+    """US sets both; its new connections go through Composio."""
+    monkeypatch.setenv("META_INSTAGRAM_CONFIG_ID", "2411406349598886")
+    monkeypatch.setenv("XAGENT_INSTAGRAM_AUTH_BACKEND", " Composio ")
+
+    _run(connection, "upgrade")
+
+    assert "instagram_business_manage_insights" in caplog.text
+    assert _tokens(connection)["instagram"] == "old-instagram-token"

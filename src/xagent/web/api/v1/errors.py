@@ -115,10 +115,10 @@ class V1ErrorCode(str, Enum):
     # to a workforce is reported the same way as an id that does not exist.
     API_KEY_NOT_FOUND = "api_key_not_found"
 
-    # The agent is readable by the key holder but has no version with the
-    # requested number; an agent without any version answers this for every
-    # number. 404 -- distinct from agent_not_found so SDK clients can tell
-    # "bad version number" from "bad agent id".
+    # The agent (or skill) is readable by the key holder but has no version
+    # with the requested number; one without any version answers this for
+    # every number. 404 -- distinct from agent_not_found / skill_not_found so
+    # SDK clients can tell "bad version number" from "bad agent id or name".
     VERSION_NOT_FOUND = "version_not_found"
 
     # No skill the key holder can see has this name (GET), or the name does

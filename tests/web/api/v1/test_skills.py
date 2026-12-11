@@ -187,6 +187,9 @@ _ROUTES = [
     ("POST", "/v1/skills/upload"),
     ("PUT", "/v1/skills/{name}"),
     ("DELETE", "/v1/skills/{name}"),
+    ("GET", "/v1/skills/{name}/versions"),
+    ("GET", "/v1/skills/{name}/versions/{version_no}"),
+    ("POST", "/v1/skills/{name}/restore"),
     ("GET", "/v1/agents/{agent_id}/skills"),
     ("PUT", "/v1/agents/{agent_id}/skills"),
 ]
@@ -220,11 +223,15 @@ def test_skill_routes_accept_only_a_live_personal_key(method, path, kind):
         or (template.startswith("/v1/agents/") and template.endswith("/skills"))
         for verb in operations
     )
-    assert len(mounted) == 8
+    assert len(mounted) == 11
     assert mounted == sorted(_ROUTES)
 
     headers = _headers_for(kind)
-    url = path.replace("{name}", "alpha").replace("{agent_id}", "1")
+    url = (
+        path.replace("{name}", "alpha")
+        .replace("{agent_id}", "1")
+        .replace("{version_no}", "1")
+    )
     if path.endswith("/upload"):
         resp = client.request(
             method, url, headers=headers, files={"file": ("a.md", b"x")}

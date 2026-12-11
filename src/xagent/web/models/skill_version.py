@@ -70,7 +70,8 @@ class SkillVersion(Base):  # type: ignore
     )
     skill_name = Column(String(100), nullable=False)
     version_no = Column(Integer, nullable=False)
-    # ``initial``, ``create``, ``save``, ``untracked`` or ``import``.
+    # ``initial``, ``create``, ``save``, ``untracked``, ``import`` or
+    # ``restore``.
     kind = Column(String(32), nullable=False)
     # ``user``, ``api_key``, ``workspace_key``, ``system`` or ``unspecified``.
     actor_kind = Column(String(16), nullable=False)

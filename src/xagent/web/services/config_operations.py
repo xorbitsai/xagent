@@ -33,7 +33,7 @@ row written by ``promote_agent_to_team``.
 Readers: :func:`list_agent_operations` lists one agent's rows (the caller
 checks that the agent's detail is readable); :func:`list_team_agent_operations`
 lists, for a team admin, every agent row recorded under the admin's current
-team.
+team; :func:`list_skill_deletions` lists an owner's personal skill deletions.
 """
 
 from __future__ import annotations
@@ -217,6 +217,24 @@ def list_team_agent_operations(
     query = select(_OPERATIONS).where(
         _OPERATIONS.c.target_type == AGENT_TARGET,
         _OPERATIONS.c.team_id == scope.team_id,
+    )
+    return _fetch(db, query, page, size)
+
+
+def list_skill_deletions(
+    db: Session, owner_user_id: int, *, page: int, size: int
+) -> list[dict[str, Any]]:
+    """Deletion rows of ``owner_user_id``'s personal skills, newest first.
+
+    A skill's row keeps the name and owner it had when it was deleted, so the
+    list survives the skill itself. Deletions of team skills are not listed
+    here: their rows carry a ``team_id``.
+    """
+    query = select(_OPERATIONS).where(
+        _OPERATIONS.c.target_type == SKILL_TARGET,
+        _OPERATIONS.c.action == "skill_delete",
+        _OPERATIONS.c.owner_user_id == int(owner_user_id),
+        _OPERATIONS.c.team_id.is_(None),
     )
     return _fetch(db, query, page, size)
 

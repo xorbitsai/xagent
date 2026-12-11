@@ -309,7 +309,13 @@ def _resolve_cloud_id(cloud_id: str) -> str:
     """
     if cloud_id:
         return cloud_id
-    sites = _accessible_resources()
+    return _single_site_id(_accessible_resources())
+
+
+def _single_site_id(sites: list[dict[str, Any]]) -> str:
+    """The id of the one site in an accessible-resources listing; raises
+    when there are none or several (see _resolve_cloud_id).
+    """
     if not sites:
         raise ValueError("No accessible Jira sites found for this account")
     if len(sites) == 1:
@@ -344,6 +350,39 @@ def _resolve_cloud_id(cloud_id: str) -> str:
         f"Multiple Jira sites are accessible ({site_list}) -- call "
         "jira_list_accessible_sites and pass cloud_id explicitly"
     )
+
+
+#: A Jira issue key as Jira returns it (project key, hyphen, number). Only a
+#: key of this shape is put into a browse link.
+_ISSUE_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+
+
+def _site_web_url(sites: list[dict[str, Any]], cloud_id: str) -> str | None:
+    """The web address (e.g. "https://acme.atlassian.net") of the site with
+    this id in an accessible-resources listing, or None when it is missing
+    or not an https address.
+    """
+    for site in sites:
+        if not isinstance(site, dict) or str(site.get("id")) != cloud_id:
+            continue
+        url = site.get("url")
+        if isinstance(url, str) and url.startswith("https://"):
+            return url.rstrip("/")
+        return None
+    return None
+
+
+def _is_issue_key(key: Any) -> bool:
+    return isinstance(key, str) and _ISSUE_KEY_RE.fullmatch(key) is not None
+
+
+def _issue_web_url(site_url: str | None, key: Any) -> str | None:
+    """The browse link a person opens for an issue, or None when the site
+    address or the key is unusable.
+    """
+    if not site_url or not _is_issue_key(key):
+        return None
+    return f"{site_url}/browse/{key}"
 
 
 def _request(
@@ -2925,7 +2964,8 @@ def jira_create_issue(
     """
     Create one new issue. Call it once per issue the user asked for: if it
     returns status "success", the issue exists -- do not call it again for
-    the same issue.
+    the same issue. issue_url is the new issue's web link: give it to the
+    user in the reply, not only the key.
     project_key: the target project's key (e.g. "ENG"), from jira_list_projects.
     summary: the issue title.
     description: the issue body (plain text), required. Write it from the
@@ -2954,7 +2994,8 @@ def jira_create_issue(
     title's meaningful words all in the other, such as a shortened title). If
     there is one, nothing is created: status "duplicate" (same summary) or
     "possible_duplicate" (similar) returns that issue, with its status,
-    when it was created and the start of its description. Compare that
+    when it was created, the start of its description and its web link
+    (existing_issue.url, to give the user). Compare that
     description with this one: if it is the same request, tell the user it
     already exists instead of creating another. Pass true when the existing
     issue is clearly about something else (including an earlier copy of an
@@ -2985,8 +3026,42 @@ def jira_create_issue(
         if status and (err := _clean_text_error(status, "status")):
             return err
         # Resolved once so the duplicate check and the create hit the same
-        # site with one accessible-resources lookup.
-        cloud_id = _resolve_cloud_id(cloud_id)
+        # site with one accessible-resources lookup, which also gives the
+        # site's web address for the issue link.
+        site_url: str | None = None
+        site_looked_up = False
+        if not cloud_id:
+            sites = _accessible_resources()
+            cloud_id = _single_site_id(sites)
+            site_url = _site_web_url(sites, cloud_id)
+            site_looked_up = True
+
+        def web_url(key: Any) -> str | None:
+            # A cloud_id the caller passed needs one more lookup for the
+            # address, made only once there is an issue to link. Best effort:
+            # the issue exists either way, so a failure leaves the link out.
+            nonlocal site_url, site_looked_up
+            if not _is_issue_key(key):
+                return None
+            if not site_looked_up:
+                site_looked_up = True
+                try:
+                    # Advisory like the duplicate check: a short budget and no
+                    # waiting out a 429.
+                    sites = _request_absolute(
+                        "GET",
+                        ACCESSIBLE_RESOURCES_URL,
+                        timeout=DUPLICATE_CHECK_TIMEOUT_SECONDS,
+                        allow_retry=False,
+                    )
+                    if isinstance(sites, list):
+                        site_url = _site_web_url(sites, cloud_id)
+                except Exception as e:
+                    logger.warning(
+                        f"Could not look up the Jira site address: {_safe_text(e)}"
+                    )
+            return _issue_web_url(site_url, key)
+
         extra: dict[str, Any] = {}
         if not allow_duplicate:
             try:
@@ -3001,6 +3076,8 @@ def jira_create_issue(
             else:
                 if existing is not None:
                     kind, issue = existing
+                    if url := web_url(issue.get("key")):
+                        issue["url"] = url
                     how = (
                         "the same summary"
                         if kind == "duplicate"
@@ -3037,7 +3114,8 @@ def jira_create_issue(
                                 "still open. Compare its description_excerpt "
                                 "with what the user asked for: if it is the "
                                 "same request, tell the user it already "
-                                "exists and point them to it; if it is "
+                                "exists and give them existing_issue.url "
+                                "(the link) when present; if it is "
                                 "clearly about something else (such as an "
                                 "earlier copy of a scheduled, recurring "
                                 "issue), or the user still wants a second "
@@ -3104,6 +3182,8 @@ def jira_create_issue(
                     f"The issue was created, but it was not moved to '{status}': "
                     "Jira did not return the new issue's key"
                 )
+        if url := web_url(result.get("key") if isinstance(result, dict) else None):
+            extra["issue_url"] = url
         return _success(issue=result, **extra)
     except Exception as e:
         safe_message = _safe_text(e)

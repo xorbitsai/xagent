@@ -1,9 +1,13 @@
 """SDK management endpoints for user-owned agents."""
 
+import logging
 from typing import Any, assert_never
 
 from fastapi import APIRouter, Depends, Path, Query, Request
+from sqlalchemy.orm import Session
 
+from ...models.database import get_session_local
+from ...schemas.agent import AgentVersionDetail, AgentVersionList
 from ...schemas.v1 import (
     V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
     AgentRuntimeKeyCreateRequest,
@@ -25,6 +29,7 @@ from ...schemas.v1 import (
     V1AgentUpdateRequest,
     V1ModelForAgent,
 )
+from ...services import agent_versions
 from ...services.agent_management import (
     AddedRuntimeKeySnapshot,
     AgentChangeForbiddenError,
@@ -50,6 +55,8 @@ from ...services.agent_management import (
     VisibilityNotApplicableError,
     WorkforceTemplateNotSupportedError,
 )
+from ...services.agent_store import AgentStore
+from ...services.agent_team_scope import get_agent_team_scope
 from ...services.agent_versions import ConfigActor
 from ...services.api_keys import (
     AgentKeyMetadata,
@@ -57,12 +64,16 @@ from ...services.api_keys import (
     AgentRuntimeKeyNotFoundError,
     KeyRotationConflict,
 )
+from ...services.db_runtime import run_db_io_cancellation_safe
+from ..agents import OPERATIONS_MAX_PAGE, VERSION_NO_MAX
 from .deps import (
     PersonalApiKeySnapshot,
     UserPrincipalSnapshot,
     get_user_from_personal_key,
 )
 from .errors import V1ApiError, V1ErrorCode
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agents")
 
@@ -743,3 +754,88 @@ async def set_agent_connectors(
     if selection is None:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
     return _connectors_response(agent_id, selection)
+
+
+def _owned_agent_exists(db: Session, user_id: int, agent_id: int) -> bool:
+    team_scope = get_agent_team_scope(db, user_id)
+    return AgentStore(db).get_owned_agent(user_id, agent_id, team_scope) is not None
+
+
+def _version_page_sync(
+    user_id: int, agent_id: int, page: int, size: int
+) -> AgentVersionList | None:
+    SessionLocal = get_session_local()
+    with SessionLocal() as db:
+        if not _owned_agent_exists(db, user_id, agent_id):
+            return None
+        return AgentVersionList.model_validate(
+            agent_versions.version_page(db, agent_id, page=page, size=size)
+        )
+
+
+def _version_sync(
+    user_id: int, agent_id: int, version_no: int
+) -> tuple[bool, AgentVersionDetail | None]:
+    """Whether the agent is visible, and its version ``version_no``."""
+    SessionLocal = get_session_local()
+    with SessionLocal() as db:
+        if not _owned_agent_exists(db, user_id, agent_id):
+            return False, None
+        version = agent_versions.get_agent_version(db, agent_id, version_no)
+        if version is None:
+            return True, None
+        return True, AgentVersionDetail.model_validate(version)
+
+
+@router.get("/{agent_id}/versions", response_model=AgentVersionList)
+async def list_agent_versions(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> AgentVersionList:
+    """Versions of an agent the key holder can see, newest first.
+
+    Readable by the agent's owner and its team, like the other ``/v1`` agent
+    reads; an agent without versions answers an empty list and
+    ``current_version_no`` 0.
+    """
+    user, _key = authed
+    try:
+        result = await run_db_io_cancellation_safe(
+            lambda: _version_page_sync(int(user.id), agent_id, page, size)
+        )
+    except Exception as exc:
+        logger.exception("Failed to list versions of agent %s", agent_id)
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    if result is None:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    return result
+
+
+@router.get("/{agent_id}/versions/{version_no}", response_model=AgentVersionDetail)
+async def get_agent_version(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    version_no: int = Path(gt=0, le=VERSION_NO_MAX),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> AgentVersionDetail:
+    """One version of an agent with its content; access as for the list."""
+    user, _key = authed
+    try:
+        visible, version = await run_db_io_cancellation_safe(
+            lambda: _version_sync(int(user.id), agent_id, version_no)
+        )
+    except Exception as exc:
+        logger.exception("Failed to read version %s of agent %s", version_no, agent_id)
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    if not visible:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404)
+    if version is None:
+        raise V1ApiError(V1ErrorCode.VERSION_NOT_FOUND, 404)
+    return version

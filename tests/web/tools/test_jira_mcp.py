@@ -7456,6 +7456,7 @@ def test_create_issue_retries_without_description_the_screen_lacks(monkeypatch):
             _recent_page(),
             _screen_rejects_description(),
             MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7470,7 +7471,7 @@ def test_create_issue_retries_without_description_the_screen_lacks(monkeypatch):
     assert result["issue"]["key"] == "ENG-12"
     assert "created without it" in result["description_dropped"]
     assert "not on the appropriate screen" in result["description_dropped"]
-    first, retry = mock_request.call_args_list[1:]
+    first, retry = mock_request.call_args_list[1:3]
     assert first.kwargs["json"]["fields"]["description"] == "Steps"
     assert "description" not in retry.kwargs["json"]["fields"]
     assert retry.kwargs["json"]["fields"]["summary"] == "New bug"
@@ -7601,6 +7602,7 @@ def test_create_issue_duplicate_check_does_not_wait_out_a_429(monkeypatch):
         side_effect=[
             MockResponse(status_code=429, headers={"Retry-After": "20"}),
             MockResponse(json_data={"key": "ENG-14", "id": "10014"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7614,7 +7616,8 @@ def test_create_issue_duplicate_check_does_not_wait_out_a_429(monkeypatch):
     assert result["status"] == "success"
     assert "429" in result["duplicate_check"]
     sleep.assert_not_called()
-    assert mock_request.call_count == 2
+    # The search, the create and the site-address lookup for the link.
+    assert mock_request.call_count == 3
 
 
 def test_create_issue_does_not_retry_when_other_fields_are_refused_too(monkeypatch):
@@ -7658,6 +7661,7 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
         side_effect=[
             _recent_page(_hit("ENG-5", "New bug")),
             MockResponse(status_code=429, headers={"Retry-After": "20"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7671,7 +7675,8 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
     assert result["status"] == "duplicate"
     assert "429" in result["existing_issue"]["description_excerpt_error"]
     sleep.assert_not_called()
-    assert mock_request.call_count == 2
+    # The search, the excerpt read and the site-address lookup for the link.
+    assert mock_request.call_count == 3
 
 
 # ---------------------------------------------------------------------------
@@ -7991,6 +7996,8 @@ def _create_with_status(monkeypatch, status, *after_create):
             MockResponse(json_data={"issues": []}),
             MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
             *after_create,
+            # The site-address lookup for the link comes last.
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -8247,7 +8254,8 @@ def test_create_issue_does_not_move_an_issue_already_in_the_status(monkeypatch):
     assert result["status_set"] == "Backlog"
     assert "status_error" not in result
     assert len(_posts(mock_request)) == 1
-    assert mock_request.call_count == 3
+    # Search, create, status read and the site-address lookup for the link.
+    assert mock_request.call_count == 4
 
 
 def test_create_issue_reports_status_it_could_not_reach(monkeypatch):
@@ -8694,3 +8702,295 @@ def test_create_issue_duplicate_note_names_what_was_not_applied(
     )
 
     assert phrase in result["not_applied"]
+
+
+# --- The created or existing issue's web link (ITDEV-1623 UAT) ---------------
+
+
+def test_create_issue_returns_the_new_issues_web_link(monkeypatch):
+    # The site's own address comes from the accessible-resources lookup that
+    # already resolves an omitted cloud_id, so the link costs no extra call.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(
+                json_data={
+                    "key": "ENG-2",
+                    "id": "10002",
+                    "self": "https://api.atlassian.com/ex/jira/site-a/rest/api/2/issue/10002",
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-2"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_duplicate_returns_the_existing_issues_web_link(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["url"] == "https://acme.atlassian.net/browse/ENG-5"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_with_explicit_cloud_id_looks_up_the_site_address(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(json_data=[_SITE_A, _SITE_B]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            cloud_id="site-b",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue_url"] == "https://beta.atlassian.net/browse/ENG-2"
+    assert mock_request.call_args_list[2].kwargs["url"] == jira.ACCESSIBLE_RESOURCES_URL
+
+
+def test_create_issue_still_succeeds_when_the_site_address_is_unavailable(
+    monkeypatch,
+):
+    # The issue exists either way: a failed address lookup only leaves the
+    # link out.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(status_code=500, json_data={"errorMessages": ["boom"]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-2"
+    assert "issue_url" not in result
+
+
+@pytest.mark.parametrize(
+    "site_url",
+    [None, "", "http://acme.atlassian.net", "javascript:alert(1)", 42],
+)
+def test_create_issue_leaves_out_a_link_built_on_an_unusable_site_address(
+    monkeypatch, site_url
+):
+    site = {"id": "site-a", "name": "Acme", "url": site_url}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[site]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_does_not_build_a_link_from_an_unexpected_key(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "../../admin", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_docstring_asks_for_the_link_in_the_reply():
+    doc = jira.jira_create_issue.__doc__ or ""
+    assert "issue_url" in doc
+    assert "existing_issue.url" in doc
+    assert "issue.self" in doc
+
+
+def test_create_issue_site_address_lookup_does_not_wait_out_a_429(monkeypatch):
+    # The link is a convenience: a rate-limited lookup leaves it out at once
+    # instead of holding the reply for the Retry-After.
+    sleep = Mock()
+    monkeypatch.setattr(jira.time, "sleep", sleep)
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(status_code=429, headers={"Retry-After": "20"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+    sleep.assert_not_called()
+    lookup = mock_request.call_args_list[2]
+    assert lookup.kwargs["url"] == jira.ACCESSIBLE_RESOURCES_URL
+    assert lookup.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
+
+
+def test_create_issue_link_drops_a_trailing_slash_on_the_site_address(monkeypatch):
+    site = {"id": "site-a", "name": "Acme", "url": "https://acme.atlassian.net/"}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[site]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-2"
+
+
+@pytest.mark.parametrize("key", ["ENG-2/x", "ENG-2 ", "eng-2", "ENG-"])
+def test_create_issue_link_needs_the_whole_key_to_be_an_issue_key(monkeypatch, key):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": key, "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_duplicate_with_explicit_cloud_id_links_that_site(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+            MockResponse(json_data=[_SITE_A, _SITE_B]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["url"] == "https://beta.atlassian.net/browse/ENG-5"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_leaves_out_the_link_when_the_cloud_id_is_not_listed(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_retry_without_description_links_the_created_issue(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            _screen_rejects_description(),
+            MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-12"
+    assert mock_request.call_count == 4

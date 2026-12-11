@@ -33,8 +33,11 @@ PROFILE_FIELDS = (
     "id,username,name,biography,profile_picture_url,followers_count,"
     "follows_count,media_count,website"
 )
+# like_count and comments_count need no insights permission. Meta leaves
+# like_count out when the owner hides like counts.
 MEDIA_FIELDS = (
-    "id,caption,media_type,media_url,permalink,timestamp,username,thumbnail_url"
+    "id,caption,media_type,media_url,permalink,timestamp,username,thumbnail_url,"
+    "like_count,comments_count"
 )
 MEDIA_CONTAINER_STATUS_FIELDS = "status_code,status"
 # Instagram Login (#3533): the account is the token's own user, with no
@@ -47,6 +50,39 @@ MEDIA_CONTAINER_POLL_INTERVAL_SECONDS = 1.0
 MEDIA_CONTAINER_TIMEOUT_SECONDS = 60.0
 _MEDIA_CONTAINER_READY_STATUSES = frozenset({"FINISHED", "PUBLISHED"})
 _MEDIA_CONTAINER_FAILED_STATUSES = frozenset({"ERROR", "EXPIRED"})
+
+# Insights (ITDEV-1701). These seven are valid for both feed posts and Reels,
+# the two kinds /{ig-user-id}/media lists; stories take other metrics.
+DEFAULT_MEDIA_INSIGHT_METRICS = (
+    "reach",
+    "saved",
+    "likes",
+    "comments",
+    "shares",
+    "views",
+    "total_interactions",
+)
+# Metrics Meta has removed, and what replaces them.
+_RETIRED_MEDIA_METRICS = {"plays": "views"}
+MAX_MEDIA_INSIGHTS_POSTS = 25
+# One insights call per post: stop starting new calls once this is spent and
+# return what was read.
+MEDIA_INSIGHTS_BUDGET_SECONDS = 60.0
+AUDIENCE_BREAKDOWNS = ("age", "gender", "country", "city")
+# Meta dropped last_14_days, last_30_days, last_90_days and prev_month for
+# demographics in v20.0.
+AUDIENCE_TIMEFRAMES = ("this_month", "this_week")
+AUDIENCE_UNAVAILABLE_NOTE = (
+    "Meta returned no follower demographics for these breakdowns. Meta only "
+    "reports them for accounts with at least 100 followers."
+)
+# Error codes 200-299 are Graph permission errors; code 10 is one only when
+# its message says so (it also means "not enough viewers" on a story).
+_INSIGHTS_PERMISSION_HINT = (
+    "The Instagram connection was not granted access to insights ({scope}). "
+    "Reconnect Instagram and allow it. If it is still refused, the "
+    "administrator must add {scope} to the app's Instagram login settings."
+)
 
 
 def _instagram_login() -> bool:
@@ -61,6 +97,115 @@ def _request(method: str, path: str, **kwargs: Any) -> Any:
         else meta_graph.GRAPH_BASE_URL
     )
     return _graph_request(method, path, base_url=base_url, **kwargs)
+
+
+def _is_insights_permission_error(error: GraphAPIError) -> bool:
+    details = error.details
+    body = details.get("error") if isinstance(details, dict) else None
+    if not isinstance(body, dict):
+        return False
+    code = body.get("code")
+    if type(code) is not int:
+        return False
+    if 200 <= code <= 299:
+        return True
+    return code == 10 and "permission" in str(body.get("message", "")).lower()
+
+
+def _insights_error(error: GraphAPIError) -> str:
+    """The Graph error, prefixed with what to grant when it is a permission gap."""
+    if _is_insights_permission_error(error):
+        scope = (
+            "instagram_business_manage_insights"
+            if _instagram_login()
+            else "instagram_manage_insights"
+        )
+        error = GraphAPIError(
+            f"{_INSIGHTS_PERMISSION_HINT.format(scope=scope)} ({error})",
+            details=error.details,
+            sensitive_values=error.sensitive_values,
+        )
+    return _graph_error(error)
+
+
+def _media_metrics(metrics: list[str] | None) -> list[str]:
+    if metrics is None:
+        return list(DEFAULT_MEDIA_INSIGHT_METRICS)
+    names = [str(metric).strip() for metric in metrics if str(metric).strip()]
+    if not names:
+        raise ValueError("metrics must name at least one metric")
+    for name in names:
+        replacement = _RETIRED_MEDIA_METRICS.get(name)
+        if replacement:
+            raise ValueError(
+                f"Meta no longer offers the {name} metric; use {replacement}"
+            )
+    return names
+
+
+def _metric_values(result: Any) -> dict[str, Any]:
+    """``{metric: value}`` from an insights response (lifetime values)."""
+    values: dict[str, Any] = {}
+    data = result.get("data") if isinstance(result, dict) else None
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        total = item.get("total_value")
+        if isinstance(total, dict) and "value" in total:
+            values[item["name"]] = total["value"]
+            continue
+        points = item.get("values")
+        if isinstance(points, list) and points and isinstance(points[-1], dict):
+            values[item["name"]] = points[-1].get("value")
+    return values
+
+
+def _read_media_insights(
+    media_id: str, metrics: list[str], timeout: float | None = None
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    result = _request(
+        "GET",
+        _graph_path(media_id, "insights"),
+        params={"metric": ",".join(metrics)},
+        **kwargs,
+    )
+    return _metric_values(result)
+
+
+def _demographic_rows(result: Any, breakdown: str) -> list[dict[str, Any]]:
+    """Follower counts per value of ``breakdown``, largest first."""
+    rows: list[dict[str, Any]] = []
+    data = result.get("data") if isinstance(result, dict) else None
+    for item in data if isinstance(data, list) else []:
+        total = item.get("total_value") if isinstance(item, dict) else None
+        breakdowns = total.get("breakdowns") if isinstance(total, dict) else None
+        for group in breakdowns if isinstance(breakdowns, list) else []:
+            if not isinstance(group, dict):
+                continue
+            keys = group.get("dimension_keys") or []
+            if breakdown not in keys:
+                continue
+            index = keys.index(breakdown)
+            for entry in group.get("results") or []:
+                if not isinstance(entry, dict):
+                    continue
+                dimension_values = entry.get("dimension_values") or []
+                if index >= len(dimension_values):
+                    continue
+                rows.append(
+                    {
+                        "value": dimension_values[index],
+                        "followers": entry.get("value"),
+                    }
+                )
+    rows.sort(
+        key=lambda row: row["followers"] if isinstance(row["followers"], int) else 0,
+        reverse=True,
+    )
+    return rows
 
 
 def _graph_path(object_id: str, suffix: str | None = None) -> str:
@@ -260,6 +405,167 @@ def instagram_list_media(instagram_account_id: str, limit: int = 10) -> str:
     except Exception as e:
         logger.error(
             "Error listing Instagram media for %s: %s", instagram_account_id, e
+        )
+        return _error(str(e))
+
+
+@mcp.tool()
+def instagram_get_media_insights(
+    media_id: str, metrics: list[str] | None = None
+) -> str:
+    """Get lifetime insights for one Instagram post or Reel.
+
+    Defaults to reach, saved, likes, comments, shares, views and
+    total_interactions, which suit feed posts and Reels. Pass ``metrics`` for
+    others (for a Reel, ig_reels_avg_watch_time; for a story, reach, views,
+    replies, shares, navigation). Meta removed ``plays``: use ``views``.
+    Media inside a carousel have no insights; ask for the carousel itself.
+    Values can lag up to 48 hours. Needs the connection's insights permission.
+    """
+    try:
+        values = _read_media_insights(media_id, _media_metrics(metrics))
+        return _success(media_id=media_id, metrics=values)
+    except GraphAPIError as e:
+        logger.error("Error reading Instagram insights for %s: %s", media_id, e)
+        return _insights_error(e)
+    except Exception as e:
+        logger.error("Error reading Instagram insights for %s: %s", media_id, e)
+        return _error(str(e))
+
+
+@mcp.tool()
+def instagram_list_media_insights(
+    instagram_account_id: str,
+    limit: int = 10,
+    metrics: list[str] | None = None,
+) -> str:
+    """List recent posts with each one's insights, to compare or rank them.
+
+    Returns the same fields as instagram_list_media plus ``insights`` per
+    post (metrics as in instagram_get_media_insights). At most 25 posts. A
+    post whose insights Meta refuses carries ``insights_error`` instead.
+    ``complete`` is false when the time budget ran out before every post was
+    read; those posts have neither key.
+    """
+    try:
+        names = _media_metrics(metrics)
+        deadline = time.monotonic() + MEDIA_INSIGHTS_BUDGET_SECONDS
+        result = _request(
+            "GET",
+            _graph_path(instagram_account_id, "media"),
+            params={
+                "fields": MEDIA_FIELDS,
+                "limit": _bounded_limit(limit, maximum=MAX_MEDIA_INSIGHTS_POSTS),
+            },
+        )
+        data = result.get("data")
+        media = (
+            [item for item in data if isinstance(item, dict)]
+            if isinstance(data, list)
+            else []
+        )
+        complete = True
+        for item in media:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                complete = False
+                break
+            try:
+                item["insights"] = _read_media_insights(
+                    str(item.get("id") or ""),
+                    names,
+                    timeout=min(meta_graph.DEFAULT_TIMEOUT_SECONDS, remaining),
+                )
+            except GraphAPIError as e:
+                if _is_insights_permission_error(e):
+                    raise
+                item["insights_error"] = _redact_secrets(str(e), e.sensitive_values)
+        return _success(
+            media=media,
+            next_link=(result.get("paging") or {}).get("next"),
+            complete=complete,
+        )
+    except GraphAPIError as e:
+        logger.error(
+            "Error listing Instagram media insights for %s: %s",
+            instagram_account_id,
+            e,
+        )
+        return _insights_error(e)
+    except Exception as e:
+        logger.error(
+            "Error listing Instagram media insights for %s: %s",
+            instagram_account_id,
+            e,
+        )
+        return _error(str(e))
+
+
+@mcp.tool()
+def instagram_get_audience_demographics(
+    instagram_account_id: str,
+    breakdowns: list[str] | None = None,
+    timeframe: str = "this_month",
+) -> str:
+    """Get the account's followers by age, gender, country and city.
+
+    ``breakdowns`` picks from age, gender, country, city (default all four).
+    ``timeframe`` is this_month or this_week: Meta offers no older or
+    historical demographics. Meta returns only the top 45 values per
+    breakdown, counts only followers it has demographic data for, and returns
+    nothing for accounts under 100 followers (listed in ``unavailable``).
+    Needs the connection's insights permission.
+    """
+    try:
+        selected = (
+            list(AUDIENCE_BREAKDOWNS)
+            if breakdowns is None
+            else [str(name).strip().lower() for name in breakdowns if str(name).strip()]
+        )
+        unknown = [name for name in selected if name not in AUDIENCE_BREAKDOWNS]
+        if unknown or not selected:
+            raise ValueError(
+                "breakdowns must be chosen from " + ", ".join(AUDIENCE_BREAKDOWNS)
+            )
+        if timeframe not in AUDIENCE_TIMEFRAMES:
+            raise ValueError(
+                "timeframe must be one of " + ", ".join(AUDIENCE_TIMEFRAMES)
+            )
+        demographics: dict[str, list[dict[str, Any]]] = {}
+        unavailable: list[str] = []
+        for breakdown in dict.fromkeys(selected):
+            result = _request(
+                "GET",
+                _graph_path(instagram_account_id, "insights"),
+                params={
+                    "metric": "follower_demographics",
+                    "period": "lifetime",
+                    "metric_type": "total_value",
+                    "timeframe": timeframe,
+                    "breakdown": breakdown,
+                },
+            )
+            rows = _demographic_rows(result, breakdown)
+            if rows:
+                demographics[breakdown] = rows
+            else:
+                unavailable.append(breakdown)
+        payload: dict[str, Any] = {
+            "timeframe": timeframe,
+            "demographics": demographics,
+            "unavailable": unavailable,
+        }
+        if unavailable:
+            payload["note"] = AUDIENCE_UNAVAILABLE_NOTE
+        return _success(**payload)
+    except GraphAPIError as e:
+        logger.error(
+            "Error reading Instagram audience for %s: %s", instagram_account_id, e
+        )
+        return _insights_error(e)
+    except Exception as e:
+        logger.error(
+            "Error reading Instagram audience for %s: %s", instagram_account_id, e
         )
         return _error(str(e))
 

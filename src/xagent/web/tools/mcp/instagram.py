@@ -76,8 +76,10 @@ MAX_MEDIA_INSIGHTS_POSTS = 25
 MEDIA_INSIGHTS_BUDGET_SECONDS = 60.0
 # A call with less time than this left would most likely time out.
 MIN_MEDIA_INSIGHTS_CALL_SECONDS = 5.0
-# Graph throttling codes: the next post would be throttled too.
-_GRAPH_RATE_LIMIT_CODES = frozenset({4, 17, 32, 613})
+# Graph errors about one post (code 100: the post does not take a metric;
+# code 10 without "permission": too few viewers). Every other failure would
+# repeat on the next post, so the loop stops instead of recording it per post.
+_POST_SPECIFIC_ERROR_CODES = frozenset({10, 100})
 AUDIENCE_BREAKDOWNS = ("age", "gender", "country", "city")
 # Meta dropped last_14_days, last_30_days, last_90_days and prev_month for
 # demographics in v20.0.
@@ -122,10 +124,14 @@ def _is_insights_permission_error(error: GraphAPIError) -> bool:
     return code == 10 and "permission" in str(body.get("message", "")).lower()
 
 
-def _is_rate_limited(error: GraphAPIError) -> bool:
+def _is_post_specific_error(error: GraphAPIError) -> bool:
     details = error.details
     body = details.get("error") if isinstance(details, dict) else None
-    return isinstance(body, dict) and body.get("code") in _GRAPH_RATE_LIMIT_CODES
+    return (
+        isinstance(body, dict)
+        and body.get("code") in _POST_SPECIFIC_ERROR_CODES
+        and not _is_insights_permission_error(error)
+    )
 
 
 def _insights_error(error: GraphAPIError) -> str:
@@ -459,10 +465,11 @@ def instagram_list_media_insights(
 
     Returns the same fields as instagram_list_media plus ``insights`` per
     post (metrics as in instagram_get_media_insights). At most 25 posts. A
-    post whose insights Meta refuses carries ``insights_error`` instead.
-    ``complete`` is false when reading stopped early (time budget spent, rate
-    limit, network or Composio failure; ``stopped_reason`` says which); the
-    posts not reached have neither key.
+    post Meta refuses for a reason of its own (a metric it does not take, too
+    few viewers) carries ``insights_error`` instead. ``complete`` is false
+    when reading stopped early (time budget spent, rate limit, network,
+    Composio or any other failure the next post would hit too;
+    ``stopped_reason`` says which); the posts not reached have neither key.
     """
     try:
         names = _media_metrics(metrics)
@@ -481,9 +488,10 @@ def instagram_list_media_insights(
             if isinstance(data, list)
             else []
         )
-        # Each post's failure is sorted once: a failure the next post would
-        # hit too (permission, throttling, network, Composio) ends the loop;
-        # only a refusal about this post is recorded on it.
+        # Each post's failure is sorted once: only a refusal known to be about
+        # this post is recorded on it; anything else (throttling, network,
+        # Composio, an unknown code) ends the loop, and a permission refusal
+        # fails the call.
         stopped_reason: str | None = None
         for item in media:
             remaining = deadline - time.monotonic()
@@ -499,7 +507,7 @@ def instagram_list_media_insights(
             except GraphAPIError as e:
                 if _is_insights_permission_error(e):
                     raise
-                if isinstance(e, meta_graph.ComposioProxyError) or _is_rate_limited(e):
+                if not _is_post_specific_error(e):
                     stopped_reason = _redact_secrets(str(e), e.sensitive_values)
                     break
                 item["insights_error"] = _redact_secrets(str(e), e.sensitive_values)
@@ -512,6 +520,11 @@ def instagram_list_media_insights(
             "complete": stopped_reason is None,
         }
         if stopped_reason is not None:
+            logger.warning(
+                "Stopped reading Instagram media insights for %s early: %s",
+                instagram_account_id,
+                stopped_reason,
+            )
             payload["stopped_reason"] = stopped_reason
         return _success(**payload)
     except GraphAPIError as e:

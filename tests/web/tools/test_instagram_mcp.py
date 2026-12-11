@@ -1092,6 +1092,8 @@ def _media_then(insight_responses):
         (requests.ConnectionError("connection reset"), "connection reset"),
         (_graph_error(4, "(#4) Application request limit reached"), "limit reached"),
         (_graph_error(613, "(#613) Calls within one hour exceeded"), "exceeded"),
+        (_graph_error(80002, "Instagram account request limit"), "request limit"),
+        (_graph_error(1, "An unknown error occurred", 500), "unknown error"),
     ],
 )
 def test_list_media_insights_keeps_what_it_read_when_the_next_call_cannot_work(
@@ -1288,3 +1290,53 @@ def test_audience_demographics_reads_keys_without_a_timeframe_dimension(
         "gender": [{"value": "F", "followers": 6}, {"value": "M", "followers": 4}]
     }
     assert mock_request.call_args.kwargs["params"]["timeframe"] == "this_week"
+
+
+def test_list_media_insights_redacts_tokens_in_the_stop_reason(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                _graph_error(4, "(#4) limit for user-token"),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["stopped_reason"]
+
+
+def test_list_media_insights_redacts_tokens_in_a_network_stop_reason(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then([requests.ConnectionError("reset for user-token")])
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["stopped_reason"]
+
+
+def test_list_media_insights_records_too_few_viewers_on_the_post(monkeypatch):
+    """Code 10 without a permission message is about that post only."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                _graph_error(10, "(#10) Not enough viewers for the media"),
+                MockResponse({"data": [_insight("reach", 2)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["complete"] is True
+    assert "Not enough viewers" in result["media"][0]["insights_error"]
+    assert result["media"][1]["insights"] == {"reach": 2}

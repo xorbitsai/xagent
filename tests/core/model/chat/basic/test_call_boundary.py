@@ -273,8 +273,10 @@ def _stream_error_frame(error: dict[str, Any]) -> dict[str, Any]:
     """An ``error`` event a Xinference Model API stream sends after its headers.
 
     The frame shape is from xinference-saas docs/inference-api-errors.md,
-    "Streaming responses": ``type`` is always ``upstream_error``, ``code``
-    says what failed, and only ``upstream_rejected`` carries ``status``.
+    "Streaming responses": ``type`` is always ``upstream_error`` and ``code``
+    says what failed. A backend status the gateway passes on, a rejection or
+    a 429, is also in ``status``; a frame whose ``code`` is ``upstream_error``
+    never carries one.
     """
     return {
         "message": "The upstream model stream failed.",
@@ -406,18 +408,28 @@ class TestGatewayStreamErrorFrames:
             # gateway does not pass on: the same as the gateway's own 502.
             ({"code": "upstream_error"}, PROVIDER_UNAVAILABLE),
             ({"code": "upstream_rate_limited"}, RATE_LIMITED),
+            # The frame the gateway sends for a backend 429 carries the status.
             ({"code": "upstream_rate_limited", "status": 429}, RATE_LIMITED),
+            # The code decides; a status beside it is not read.
+            ({"code": "upstream_rate_limited", "status": 503}, RATE_LIMITED),
             # A backend rejection: by the status the frame carries.
             ({"code": "upstream_rejected", "status": 400}, INVALID_REQUEST),
             ({"code": "upstream_rejected", "status": 422}, INVALID_REQUEST),
+            ({"code": "upstream_rejected", "status": 409}, INVALID_REQUEST),
+            ({"code": "upstream_rejected", "status": 413}, INVALID_REQUEST),
+            ({"code": "upstream_rejected", "status": 415}, INVALID_REQUEST),
             ({"code": "upstream_rejected", "status": 404}, MODEL_NOT_AVAILABLE),
         ],
         ids=[
             "upstream-error",
             "rate-limited",
             "rate-limited-with-status",
+            "rate-limited-with-other-status",
             "rejected-400",
             "rejected-422",
+            "rejected-409",
+            "rejected-413",
+            "rejected-415",
             "rejected-404",
         ],
     )
@@ -434,20 +446,32 @@ class TestGatewayStreamErrorFrames:
             {"code": "upstream_rejected"},
             {"code": "upstream_rejected", "status": "400"},
             {"code": "upstream_rejected", "status": True},
-            # A rejection is a backend 4xx; a 5xx there is not one.
+            # Only a status the gateway passes on as a rejection is read.
             {"code": "upstream_rejected", "status": 503},
+            # The gateway turns a backend 401, 402 or 403 into a status-less
+            # upstream_error, so a rejection naming one is not the caller's
+            # credential or quota.
+            {"code": "upstream_rejected", "status": 401},
+            {"code": "upstream_rejected", "status": 402},
+            {"code": "upstream_rejected", "status": 403},
             # A code this contract does not define.
             {"code": "upstream_overloaded"},
             # Not the gateway's stream frame: its type is not upstream_error.
             {"code": "upstream_error", "type": "api_error"},
+            # A code that is not a string.
+            {"code": ["upstream_error"]},
         ],
         ids=[
             "rejected-without-status",
             "rejected-with-text-status",
             "rejected-with-bool-status",
             "rejected-with-5xx-status",
+            "rejected-401",
+            "rejected-402",
+            "rejected-403",
             "unknown-code",
             "other-type",
+            "non-string-code",
         ],
     )
     def test_anything_else_stays_unrecognized(self, frame):

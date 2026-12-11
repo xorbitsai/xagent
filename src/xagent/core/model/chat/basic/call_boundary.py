@@ -258,25 +258,32 @@ def _is_http_status(value: object) -> TypeGuard[int]:
 # failure with when its headers are not out yet: ``upstream_error`` is a
 # backend 5xx, a transport failure or a backend status it does not pass on,
 # which it answers with a 502; ``upstream_rate_limited`` is the backend's 429;
-# ``upstream_rejected`` carries the backend's 4xx in ``status``.
-_XINFERENCE_STREAM_FRAME_TYPE = "upstream_error"
+# ``upstream_rejected`` carries in ``status`` a backend 4xx the gateway passes
+# on, one of the statuses below.
 _XINFERENCE_STREAM_FRAME_STATUSES = {
     "upstream_error": 502,
     "upstream_rate_limited": 429,
 }
-_XINFERENCE_STREAM_REJECTED_CODE = "upstream_rejected"
+# The backend statuses the gateway passes on as a rejection: its
+# ``_UPSTREAM_CLIENT_STATUSES`` (xinference-saas
+# backend/app/api/inference_errors.py) without 429, which has its own code. It
+# turns any other backend status, 401, 402 and 403 included, into
+# ``upstream_error``, so a rejection naming one says nothing about the caller's
+# credential or quota.
+_XINFERENCE_STREAM_REJECTION_STATUSES = frozenset({400, 404, 409, 413, 415, 422})
 
 
 def _xinference_stream_frame_status(exc: BaseException) -> int | None:
     """The status a Xinference stream error frame stands for, if ``exc`` is one."""
-    if getattr(exc, "type", None) != _XINFERENCE_STREAM_FRAME_TYPE:
+    if getattr(exc, "type", None) != "upstream_error":
         return None
     code = getattr(exc, "code", None)
-    if code == _XINFERENCE_STREAM_REJECTED_CODE:
+    if code == "upstream_rejected":
         body = getattr(exc, "body", None)
         status = body.get("status") if isinstance(body, dict) else None
-        # A rejection is a backend 4xx; any other status is not one.
-        if _is_http_status(status) and 400 <= status <= 499:
+        # ``_is_http_status`` first: the set alone would take 400.0 and raise on
+        # an unhashable status.
+        if _is_http_status(status) and status in _XINFERENCE_STREAM_REJECTION_STATUSES:
             return status
         return None
     if not isinstance(code, str):

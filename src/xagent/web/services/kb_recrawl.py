@@ -16,6 +16,7 @@ steps of the scan run on worker threads; the event loop only awaits.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -41,6 +42,7 @@ from ..tracking.standalone_usage import (
     StandaloneUsageRefused,
     check_standalone_gate_async,
 )
+from ..utils.db_timezone import format_datetime_for_api
 from .background_jobs import (
     enqueue_background_job,
     find_active_kb_ingest_job,
@@ -109,7 +111,8 @@ def read_recrawl_schedule(collection: str, storage_user_id: int) -> dict[str, An
     """Return the fields the settings page shows (blocking; run in a thread).
 
     A row recorded for another storage account is treated as absent, so a new
-    owner of a reused name never sees the previous owner's address.
+    owner of a reused name never sees the previous owner's address. Times are
+    ISO 8601 strings in UTC with an explicit offset.
     """
     empty: dict[str, Any] = {
         "source_available": False,
@@ -140,7 +143,7 @@ def read_recrawl_schedule(collection: str, storage_user_id: int) -> dict[str, An
                 "job_id": last.id,
                 "status": last.status,
                 "skipped": result.get("status") == "skipped",
-                "finished_at": last.finished_at,
+                "finished_at": format_datetime_for_api(last.finished_at),
                 "error_message": last.error_message,
             }
         return {
@@ -149,8 +152,12 @@ def read_recrawl_schedule(collection: str, storage_user_id: int) -> dict[str, An
             "start_url": row.start_url,
             "max_pages": crawl_config.get("max_pages"),
             "source_job_id": row.source_job_id,
-            "source_finished_at": source.finished_at if source is not None else None,
-            "next_run_at": row.next_run_at,
+            "source_finished_at": (
+                format_datetime_for_api(source.finished_at)
+                if source is not None
+                else None
+            ),
+            "next_run_at": format_datetime_for_api(row.next_run_at),
             "disabled_reason": row.disabled_reason,
             "last_run": last_run,
         }
@@ -206,12 +213,19 @@ def set_recrawl_frequency(
         return updated > 0
 
 
-def delete_recrawl_schedule(collection: str) -> None:
-    """Delete a collection's schedule row in its own committed transaction."""
+def delete_recrawl_schedule(collection: str, *, storage_user_id: int | None) -> None:
+    """Delete a collection's schedule row in its own committed transaction.
+
+    ``storage_user_id`` limits the delete to the row recorded for that storage
+    account; ``None`` deletes the row whatever account it was recorded for.
+    Callers pass ``None`` only for an administrator, whose delete or rename
+    acts on every account's data.
+    """
     with _session() as db:
-        db.query(Schedule).filter(Schedule.collection == collection).delete(
-            synchronize_session=False
-        )
+        query = db.query(Schedule).filter(Schedule.collection == collection)
+        if storage_user_id is not None:
+            query = query.filter(Schedule.storage_user_id == int(storage_user_id))
+        query.delete(synchronize_session=False)
         db.commit()
 
 
@@ -234,7 +248,9 @@ def get_recrawl_skip_reason(payload: dict[str, Any]) -> str | None:
         if row.frequency == FREQUENCY_OFF:
             return "schedule_off"
         if row.collection != str(payload.get("collection")):
-            return "collection_renamed"
+            # No writer changes a row's collection today (a rename deletes the
+            # row); kept so a job never crawls a name its row no longer holds.
+            return "collection_changed"
         if int(row.storage_user_id) != int(payload["user_id"]):
             return "storage_account_changed"
     return None
@@ -245,6 +261,10 @@ def record_recrawl_source(job: BackgroundJob) -> None:
 
     Never raises: the documents are already ingested, and failing the job
     would make it retry and crawl the whole site again.
+
+    An administrator's import into a collection whose row is recorded for
+    another storage account records nothing, so that account's schedule is
+    left as it was.
     """
     try:
         payload = dict(job.payload or {})
@@ -259,6 +279,7 @@ def record_recrawl_source(job: BackgroundJob) -> None:
             "start_url": crawl_config.get("start_url"),
             "source_job_id": str(job.id),
         }
+        last_error: IntegrityError | None = None
         with _session() as db:
             for _ in range(2):
                 row = _find_row(db, collection)
@@ -275,14 +296,28 @@ def record_recrawl_source(job: BackgroundJob) -> None:
                     try:
                         db.commit()
                         return
-                    except IntegrityError:
-                        # Another import recorded first; update its row next.
+                    except IntegrityError as exc:
+                        # Usually another import recorded first: the next pass
+                        # updates its row. A missing referenced user fails the
+                        # same way; the second failure is logged below.
                         db.rollback()
+                        last_error = exc
                         continue
                 values: dict[Any, Any] = {
                     getattr(Schedule, name): value for name, value in params.items()
                 }
                 if int(row.storage_user_id) != storage_user_id:
+                    if bool(payload.get("is_admin")):
+                        # An administrator's import into a collection whose
+                        # row another account recorded: leave that account's
+                        # schedule alone.
+                        logger.info(
+                            "Recrawl source for %s not recorded: the row belongs "
+                            "to another storage account and this was an "
+                            "administrator's import",
+                            collection,
+                        )
+                        return
                     # Left by another account (a deleted or moved collection):
                     # the new account's import replaces the row entirely.
                     values.update(
@@ -310,7 +345,9 @@ def record_recrawl_source(job: BackgroundJob) -> None:
                         collection,
                     )
                 return
-            logger.info("Recrawl source for %s not recorded: insert raced", collection)
+            logger.warning(
+                "Recrawl source for %s not recorded: %s", collection, last_error
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Could not record recrawl source for collection %s (job %s): %s",
@@ -325,28 +362,23 @@ def record_recrawl_source(job: BackgroundJob) -> None:
 
 @dataclass(frozen=True)
 class _Due:
-    """A due row as read by the scan; ``seen`` is the ``next_run_at`` it saw."""
+    """A due row as read by the scan; ``seen`` is the ``next_run_at`` it saw.
+
+    ``enabled_by_user_id`` is None once the user who turned the schedule on
+    was deleted.
+    """
 
     id: int
     collection: str
     storage_user_id: int
-    enabled_by_user_id: int
+    enabled_by_user_id: int | None
     frequency: str
     seen: datetime
     crawl_config: dict[str, Any]
     ingestion_config: dict[str, Any]
 
 
-@dataclass(frozen=True)
-class _Orphaned:
-    """A due row whose opener was deleted (``enabled_by_user_id`` is NULL)."""
-
-    id: int
-    collection: str
-    seen: datetime
-
-
-def _load_due(now: datetime) -> list[_Due | _Orphaned]:
+def _load_due(now: datetime) -> list[_Due]:
     with _session() as db:
         rows = (
             db.query(Schedule)
@@ -360,17 +392,13 @@ def _load_due(now: datetime) -> list[_Due | _Orphaned]:
             .all()
         )
         return [
-            _Orphaned(
-                id=int(r.id),
-                collection=str(r.collection),
-                seen=cast(datetime, r.next_run_at),
-            )
-            if r.enabled_by_user_id is None
-            else _Due(
+            _Due(
                 id=int(r.id),
                 collection=str(r.collection),
                 storage_user_id=int(r.storage_user_id),
-                enabled_by_user_id=int(r.enabled_by_user_id),
+                enabled_by_user_id=(
+                    None if r.enabled_by_user_id is None else int(r.enabled_by_user_id)
+                ),
                 frequency=str(r.frequency),
                 seen=cast(datetime, r.next_run_at),
                 crawl_config=dict(r.crawl_config),
@@ -380,20 +408,34 @@ def _load_due(now: datetime) -> list[_Due | _Orphaned]:
         ]
 
 
-def _update_seen(db: Session, row: _Due | _Orphaned, values: dict[Any, Any]) -> None:
-    """Write ``values`` only if nobody moved ``next_run_at`` since it was read."""
-    db.query(Schedule).filter(
-        Schedule.id == row.id, Schedule.next_run_at == row.seen
-    ).update(values, synchronize_session=False)
+def _seen_filter(row: _Due) -> tuple[Any, ...]:
+    """Match the row only while it is as the scan read it.
+
+    ``next_run_at`` alone is not enough: re-saving the same frequency keeps
+    ``next_run_at`` but makes the saving user the opener. A NULL opener
+    compares as ``IS NULL``.
+    """
+    return (
+        Schedule.id == row.id,
+        Schedule.next_run_at == row.seen,
+        Schedule.enabled_by_user_id == row.enabled_by_user_id,
+    )
+
+
+def _update_seen(db: Session, row: _Due, values: dict[Any, Any]) -> None:
+    """Write ``values`` only while the row is as the scan read it."""
+    db.query(Schedule).filter(*_seen_filter(row)).update(
+        values, synchronize_session=False
+    )
     db.commit()
 
 
-def _postpone(row: _Due | _Orphaned) -> None:
+def _postpone(row: _Due) -> None:
     with _session() as db:
         _update_seen(db, row, {Schedule.next_run_at: _now() + POSTPONE})
 
 
-def _disable(row: _Due | _Orphaned, reason: str) -> None:
+def _disable(row: _Due, reason: str) -> None:
     with _session() as db:
         _update_seen(
             db,
@@ -408,13 +450,11 @@ def _disable(row: _Due | _Orphaned, reason: str) -> None:
 
 def _remove(row: _Due) -> None:
     with _session() as db:
-        db.query(Schedule).filter(
-            Schedule.id == row.id, Schedule.next_run_at == row.seen
-        ).delete(synchronize_session=False)
+        db.query(Schedule).filter(*_seen_filter(row)).delete(synchronize_session=False)
         db.commit()
 
 
-def _precheck(row: _Due) -> str:
+def _precheck(row: _Due, opener: int) -> str:
     """Cheap checks first. Returns ``"go"``, ``"mismatch"`` or ``"done"``.
 
     ``"mismatch"`` means the opener now resolves to another storage account
@@ -427,9 +467,7 @@ def _precheck(row: _Due) -> str:
         if find_active_kb_ingest_job(
             db, row.collection
         ) is None and is_background_job_enqueue_available(check_worker=False):
-            access = resolve_knowledge_base_access(
-                db, row.enabled_by_user_id, row.collection, "edit"
-            )
+            access = resolve_knowledge_base_access(db, opener, row.collection, "edit")
     # Writes happen after the read session is closed.
     if access is None:
         _postpone(row)
@@ -456,8 +494,9 @@ def _settle_membership(row: _Due, listed: bool, mismatch: bool) -> bool:
 def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
     """Claim this round and create its job in one transaction, then enqueue it.
 
-    The job row goes in first: ``last_job_id`` is a foreign key to it. Losing
-    the claim (another process, or the user changed the row) undoes the job.
+    An unfinished import of the collection postpones the row instead. The job
+    row goes in first: ``last_job_id`` is a foreign key to it. Losing the
+    claim (another process, or the user changed the row) undoes the job.
     """
     seen_key = _utc(row.seen).isoformat()
     next_run = _utc(row.seen) + INTERVALS[row.frequency]
@@ -465,6 +504,11 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
         next_run = now + INTERVALS[row.frequency]
     job_id = str(uuid.uuid4())
     with _session() as db:
+        # The scan awaited the listing, the model and the quota gate since
+        # _precheck: a manual import may have started meanwhile.
+        if find_active_kb_ingest_job(db, row.collection) is not None:
+            _update_seen(db, row, {Schedule.next_run_at: _now() + POSTPONE})
+            return False
         db.add(
             BackgroundJob(
                 id=job_id,
@@ -496,11 +540,7 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
             return False
         claimed = (
             db.query(Schedule)
-            .filter(
-                Schedule.id == row.id,
-                Schedule.next_run_at == row.seen,
-                Schedule.frequency == row.frequency,
-            )
+            .filter(*_seen_filter(row), Schedule.frequency == row.frequency)
             .update(
                 {Schedule.next_run_at: next_run, Schedule.last_job_id: job_id},
                 synchronize_session=False,
@@ -521,16 +561,15 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
     return True
 
 
-async def _process_due(
-    row: _Due | _Orphaned, listed_by_account: dict[int, set[str]]
-) -> bool:
+async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> bool:
     from ..api import kb as kb_api
 
-    if isinstance(row, _Orphaned):
+    opener = row.enabled_by_user_id
+    if opener is None:
         # The user who turned the schedule on was deleted.
         await run_tracked(_disable, row, REASON_LOST_ACCESS)
         return False
-    step = await run_tracked(_precheck, row)
+    step = await run_tracked(_precheck, row, opener)
     if step == "done":
         return False
     names = listed_by_account.get(row.storage_user_id)
@@ -555,7 +594,7 @@ async def _process_due(
             SimpleNamespace(id=row.storage_user_id, is_admin=False),
         )
         await check_standalone_gate_async(
-            row.enabled_by_user_id, "kb_ingest_web_job", model_ids=model_ids
+            opener, "kb_ingest_web_job", model_ids=model_ids
         )
     except StandaloneUsageRefused:
         await run_tracked(_disable, row, REASON_QUOTA_EXCEEDED)
@@ -566,18 +605,26 @@ async def _process_due(
 async def scan_due_recrawl_schedules() -> int:
     """Create a job for each due schedule; return how many were created.
 
-    Handles at most ``SCAN_BATCH_SIZE`` rows and stops after
-    ``SCAN_BUDGET_SECONDS``; the rest wait for the next scan. A row that fails
-    for any reason is postponed so it cannot starve the rows behind it.
+    Handles at most ``SCAN_BATCH_SIZE`` rows. No row is awaited past
+    ``SCAN_BUDGET_SECONDS`` from the start of the scan: a row still running
+    then is postponed like a failing one, and the rest wait for the next
+    scan. A row that fails for any reason is postponed so it cannot starve
+    the rows behind it.
     """
     started = time.monotonic()
     created = 0
     listed_by_account: dict[int, set[str]] = {}
     for row in await run_tracked(_load_due, _now()):
-        if time.monotonic() - started > SCAN_BUDGET_SECONDS:
+        remaining = SCAN_BUDGET_SECONDS - (time.monotonic() - started)
+        if remaining <= 0:
             break
         try:
-            if await _process_due(row, listed_by_account):
+            # wait_for stops waiting; a step already running in a thread
+            # finishes on its own, and its write still matches only the row
+            # as read, so it cannot undo the postpone below or vice versa.
+            if await asyncio.wait_for(
+                _process_due(row, listed_by_account), timeout=remaining
+            ):
                 created += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(

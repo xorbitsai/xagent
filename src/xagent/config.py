@@ -2270,7 +2270,7 @@ def get_background_job_stale_seconds() -> int:
 
 
 def get_background_job_sweep_interval_seconds() -> int:
-    """Return how often the scheduler scans for stale background jobs."""
+    """Return how often stale background jobs and due scheduled website imports are scanned."""
     return _get_positive_int_env(
         BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS,
         300,
@@ -2485,7 +2485,7 @@ def get_workforce_preview_run_stale_seconds() -> int:
 
 
 def get_trigger_dispatcher_enabled() -> bool:
-    """Return whether the backend should start prepared trigger runs."""
+    """Return whether the backend starts prepared trigger runs and scheduled website imports."""
     return _get_bool_env(TRIGGER_DISPATCHER_ENABLED, True)
 
 

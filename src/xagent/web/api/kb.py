@@ -6064,12 +6064,18 @@ class RecrawlScheduleUpdate(BaseModel):
 
 
 async def _recrawl_schedule_response(
-    collection: str, storage_user_id: int
+    collection: str, storage_user_id: int, available: bool | None = None
 ) -> Dict[str, Any]:
-    available, schedule = await asyncio.gather(
-        asyncio.to_thread(recrawl_available),
-        asyncio.to_thread(read_recrawl_schedule, collection, storage_user_id),
-    )
+    """Build the settings response; ``available`` reuses a probe already made."""
+    if available is None:
+        available, schedule = await asyncio.gather(
+            asyncio.to_thread(recrawl_available),
+            asyncio.to_thread(read_recrawl_schedule, collection, storage_user_id),
+        )
+    else:
+        schedule = await asyncio.to_thread(
+            read_recrawl_schedule, collection, storage_user_id
+        )
     return {"available": available, **schedule}
 
 
@@ -6123,12 +6129,13 @@ async def put_recrawl_schedule_api(
     collection, storage_user_id = await _authorize_recrawl_schedule(
         db, _user, collection_name
     )
+    available: bool | None = None
     if body.frequency != "off":
-        if not await asyncio.to_thread(recrawl_available):
+        available = await asyncio.to_thread(recrawl_available)
+        if not available:
             raise HTTPException(
                 status_code=503, detail="Background job queue is unavailable"
             )
-        await _ensure_background_job_queue_available_async()
     recorded = await asyncio.to_thread(
         set_recrawl_frequency,
         collection,
@@ -6144,7 +6151,9 @@ async def put_recrawl_schedule_api(
                 "website once, then turn on scheduled updates."
             ),
         )
-    return await _recrawl_schedule_response(collection, storage_user_id)
+    return await _recrawl_schedule_response(
+        collection, storage_user_id, available=available
+    )
 
 
 class BatchDeleteCollectionsRequest(BaseModel):
@@ -6655,17 +6664,6 @@ def _perform_kb_collection_delete(
         ) from exc
 
 
-async def _drop_recrawl_schedule(collection: str) -> None:
-    """Delete ``collection``'s scheduled re-import before checking for imports.
-
-    It must run before ``_reject_if_kb_ingesting``: once the row is gone no
-    scan can start another import, so the check that follows sees every import
-    there will be. The row is deleted in its own session and transaction, never
-    the caller's, which may already hold hook writes that a rollback undoes.
-    """
-    await asyncio.to_thread(delete_recrawl_schedule, collection)
-
-
 def _reject_if_kb_ingesting(db: Session, collection: str) -> None:
     """Raise 409 while a background ingest job is still writing ``collection``.
 
@@ -6680,6 +6678,35 @@ def _reject_if_kb_ingesting(db: Session, collection: str) -> None:
                 "try again after the import finishes."
             ),
         )
+
+
+async def _drop_recrawl_schedule_if_idle(
+    db: Session, collection: str, user: Any, access: KnowledgeBaseAccess
+) -> None:
+    """Delete ``collection``'s schedule row unless an import is running (409).
+
+    Check, delete, check again. The first check only reads, so a request
+    refused with 409 keeps the schedule. The second sees a job a scan created
+    before the row went away; once the row is gone no scan can create another,
+    so it sees every import there will be.
+
+    A non-administrator deletes only the row recorded for the storage account
+    this request resolved. Without a team hook match, a caller who cannot see
+    the collection resolves to their own account and still reaches a full
+    delete of an empty collection, so matching by name alone would delete
+    another account's schedule. An administrator's delete or rename acts on
+    every account's data, so it deletes the row whatever account it names.
+
+    The row is deleted in its own session and transaction, never the caller's,
+    which may already hold hook writes that a rollback undoes.
+    """
+    _reject_if_kb_ingesting(db, collection)
+    await asyncio.to_thread(
+        delete_recrawl_schedule,
+        collection,
+        storage_user_id=None if bool(user.is_admin) else int(access.storage_user_id),
+    )
+    _reject_if_kb_ingesting(db, collection)
 
 
 @kb_router.delete(
@@ -6727,8 +6754,7 @@ async def delete_collection_api(
     # A config-only delete removes just the caller's config row; only the data path is gated.
     if delete_mode == "full":
         await ensure_collection_writable_async(safe_collection)
-        await _drop_recrawl_schedule(safe_collection)
-        _reject_if_kb_ingesting(db, safe_collection)
+        await _drop_recrawl_schedule_if_idle(db, safe_collection, _user, access)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
         safe_collection,
@@ -6794,8 +6820,9 @@ async def batch_delete_collections_api(
                     # A config-only delete removes just the caller's config row; gate data deletes only.
                     if delete_mode == "full":
                         await ensure_collection_writable_async(safe_name)
-                        await _drop_recrawl_schedule(safe_name)
-                        _reject_if_kb_ingesting(db, safe_name)
+                        await _drop_recrawl_schedule_if_idle(
+                            db, safe_name, effective_user, access
+                        )
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
                         safe_name,
@@ -7740,8 +7767,7 @@ async def rename_collection_api(
 
     # A frozen row can outlive its collection, so an absent target may still be frozen.
     await ensure_collection_writable_async(safe_new_collection)
-    await _drop_recrawl_schedule(safe_old_collection)
-    _reject_if_kb_ingesting(db, safe_old_collection)
+    await _drop_recrawl_schedule_if_idle(db, safe_old_collection, _user, access)
     physical_rename_results = {}
     renamed_owner_ids: list[int] = []
     for owner_id in sorted(mutation_scope.owner_user_ids):

@@ -10,7 +10,7 @@ import pathlib
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 from dotenv import load_dotenv
@@ -334,6 +334,36 @@ def isolate_process_database_binding() -> Iterator[None]:
         database._SessionLocal, database._engine = previous
         if isinstance(engine, Engine) and engine is not previous[1]:
             engine.dispose()
+
+
+@pytest.fixture
+def recrawl_schedule_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Point the scheduled re-import service at a private in-memory table.
+
+    Full delete, batch delete and rename remove the collection's schedule row
+    through ``xagent.web.services.kb_recrawl``, which opens its own session
+    from ``get_session_local()``. Test files that call those endpoints without
+    binding the process database request this fixture. It binds only
+    ``kb_recrawl``: code that reads the process binding through
+    ``get_optional_session_local()`` keeps seeing it unbound, as before.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from xagent.web.models.kb_web_recrawl_schedule import KBWebRecrawlSchedule
+    from xagent.web.services import kb_recrawl
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    KBWebRecrawlSchedule.__table__.create(engine)  # type: ignore[attr-defined]
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(kb_recrawl, "get_session_local", lambda: factory)
+    yield factory
+    engine.dispose()
 
 
 @pytest.fixture

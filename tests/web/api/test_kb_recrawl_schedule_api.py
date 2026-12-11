@@ -1,6 +1,6 @@
 # ruff: noqa: F811
 """Settings endpoints of the scheduled website re-import, and the delete and
-rename paths that remove a collection's schedule first.
+rename paths that remove a collection's schedule when no import blocks them.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import event
 
@@ -122,6 +122,23 @@ def test_enable_change_and_disable(client, SessionLocal):
     assert row.start_url == "https://example.com"
 
 
+def test_enable_probes_the_queue_once(client, SessionLocal, queue, monkeypatch):
+    add_row(SessionLocal, frequency="off", next_run_at=None)
+    probes: list[bool] = []
+    real = kb_recrawl.is_background_job_enqueue_available
+
+    def counting(*, check_worker: bool = False) -> bool:
+        probes.append(check_worker)
+        return real(check_worker=check_worker)
+
+    monkeypatch.setattr(kb_recrawl, "is_background_job_enqueue_available", counting)
+    monkeypatch.setattr(kb_module, "is_background_job_enqueue_available", counting)
+    response = client.put(URL, json={"frequency": "daily"})
+    assert response.status_code == 200
+    assert response.json()["available"] is True
+    assert probes == [True]
+
+
 def test_queue_down_refuses_enable_only(client, SessionLocal, queue):
     add_row(SessionLocal, frequency="off", next_run_at=None)
     queue.broker = False
@@ -165,13 +182,11 @@ def test_non_member_is_refused_without_leaking_the_url(
     assert get_row(SessionLocal).frequency == "daily"
 
 
-# ---- delete and rename remove the schedule first ------
+# ---- delete and rename remove the schedule ------
 
 
 async def test_full_delete_and_batch_delete_remove_the_row(SessionLocal):
     add_row(SessionLocal, "kb")
-    add_row(SessionLocal, "busy")
-    add_job(SessionLocal, "busy", "running")
     db = SessionLocal()
     try:
         with ExitStack() as stack:
@@ -180,6 +195,7 @@ async def test_full_delete_and_batch_delete_remove_the_row(SessionLocal):
                 collection_name="kb", _user=_user(admin=True), db=db
             )
         assert get_row(SessionLocal, "kb") is None
+        add_row(SessionLocal, "kb")
         with (
             ExitStack() as stack,
             patch.object(kb_module, "pending_collection_async") as p,
@@ -188,15 +204,152 @@ async def test_full_delete_and_batch_delete_remove_the_row(SessionLocal):
             p.return_value.__aexit__ = AsyncMock(return_value=False)
             _delete_patches(stack, _user(admin=True), "full")
             result = await batch_delete_collections_api(
-                body=BatchDeleteCollectionsRequest(collection_names=["busy"]),
+                body=BatchDeleteCollectionsRequest(collection_names=["kb"]),
                 _user=_user(admin=True),
                 db=db,
             )
-        assert result.failed[0].name == "busy"
-        # The refusal comes after the schedule was removed.
-        assert get_row(SessionLocal, "busy") is None
+        assert result.deleted == ["kb"]
+        assert get_row(SessionLocal, "kb") is None
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("endpoint", ["single", "batch"])
+async def test_full_delete_by_a_non_owner_keeps_another_accounts_row(
+    SessionLocal, endpoint
+):
+    # The caller cannot see the collection, so access resolves to their own
+    # account and the delete of an empty collection reaches ``full`` mode.
+    add_row(SessionLocal, "kb", storage=3, opener=3)
+    db = SessionLocal()
+    try:
+        with (
+            patch.object(
+                kb_module, "_get_collection_document_counts", return_value=(0, 0)
+            ),
+            patch.object(
+                kb_module, "ensure_collection_writable_async", new=AsyncMock()
+            ),
+            patch.object(kb_module, "notify_knowledge_base_deleted"),
+            patch.object(
+                kb_module,
+                "_perform_kb_collection_delete",
+                return_value=MagicMock(status="success", message="ok"),
+            ),
+            patch.object(
+                kb_module, "_strip_config_only_sentinel", side_effect=lambda r: r
+            ),
+            patch.object(kb_module, "pending_collection_async") as pending,
+        ):
+            pending.return_value.__aenter__ = AsyncMock()
+            pending.return_value.__aexit__ = AsyncMock(return_value=False)
+            if endpoint == "single":
+                await delete_collection_api(
+                    collection_name="kb", _user=_user(admin=False), db=db
+                )
+            else:
+                result = await batch_delete_collections_api(
+                    body=BatchDeleteCollectionsRequest(collection_names=["kb"]),
+                    _user=_user(admin=False),
+                    db=db,
+                )
+                assert result.deleted == ["kb"]
+    finally:
+        db.close()
+    row = get_row(SessionLocal, "kb")
+    assert row is not None
+    assert (row.storage_user_id, row.frequency) == (3, "daily")
+
+
+@pytest.mark.parametrize(
+    ("admin", "row_storage", "kept"), [(False, 1, False), (True, 3, False)]
+)
+async def test_delete_removes_the_row_by_scope(SessionLocal, admin, row_storage, kept):
+    add_row(SessionLocal, "kb", storage=row_storage, opener=row_storage)
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            _delete_patches(stack, _user(admin=admin), "full")
+            await delete_collection_api(
+                collection_name="kb", _user=_user(admin=admin), db=db
+            )
+    finally:
+        db.close()
+    assert (get_row(SessionLocal, "kb") is not None) == kept
+
+
+@pytest.mark.parametrize("endpoint", ["single", "batch", "rename"])
+async def test_refused_request_keeps_the_row(SessionLocal, endpoint):
+    add_row(SessionLocal, "kb")
+    add_job(SessionLocal, "kb", "running")
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            if endpoint == "rename":
+                _rename_patches(stack)
+                with pytest.raises(HTTPException) as exc:
+                    await rename_collection_api(
+                        collection_name="kb",
+                        new_name="kb2",
+                        _user=_user(admin=False),
+                        db=db,
+                    )
+                assert exc.value.status_code == 409
+            elif endpoint == "single":
+                _delete_patches(stack, _user(admin=True), "full")
+                with pytest.raises(HTTPException) as exc:
+                    await delete_collection_api(
+                        collection_name="kb", _user=_user(admin=True), db=db
+                    )
+                assert exc.value.status_code == 409
+            else:
+                pending = stack.enter_context(
+                    patch.object(kb_module, "pending_collection_async")
+                )
+                pending.return_value.__aenter__ = AsyncMock()
+                pending.return_value.__aexit__ = AsyncMock(return_value=False)
+                _delete_patches(stack, _user(admin=True), "full")
+                result = await batch_delete_collections_api(
+                    body=BatchDeleteCollectionsRequest(collection_names=["kb"]),
+                    _user=_user(admin=True),
+                    db=db,
+                )
+                assert result.failed[0].name == "kb"
+    finally:
+        db.close()
+    assert get_row(SessionLocal, "kb") is not None
+
+
+async def test_recheck_sees_a_job_created_before_the_row_was_deleted(SessionLocal):
+    add_row(SessionLocal, "kb")
+    real = kb_recrawl.delete_recrawl_schedule
+
+    def scan_commits_a_round_first(collection, *, storage_user_id):
+        # A scan created a job after the first check and before the delete.
+        add_job(SessionLocal, "kb", "pending")
+        real(collection, storage_user_id=storage_user_id)
+
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            mocks = _delete_patches(stack, _user(admin=True), "full")
+            stack.enter_context(
+                patch.object(
+                    kb_module,
+                    "delete_recrawl_schedule",
+                    side_effect=scan_commits_a_round_first,
+                )
+            )
+            with pytest.raises(HTTPException) as exc:
+                await delete_collection_api(
+                    collection_name="kb", _user=_user(admin=True), db=db
+                )
+    finally:
+        db.close()
+    assert exc.value.status_code == 409
+    mocks["hook"].assert_not_called()
+    # The known window: the row is already gone when the second check refuses.
+    assert get_row(SessionLocal, "kb") is None
 
 
 async def test_rename_removes_the_row_of_the_old_name(SessionLocal):

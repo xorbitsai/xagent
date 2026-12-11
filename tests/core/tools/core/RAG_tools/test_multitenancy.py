@@ -51,6 +51,8 @@ from xagent.web.api.kb import (
     rename_collection_api,
 )
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 class _FakeEmbeddingAdapter(BaseEmbedding):
     """Local embedding adapter for testing."""

@@ -868,9 +868,9 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
 @admits_collection_sync(_payload_collection)
 def handle_kb_ingest_web(db: Session, job: BackgroundJob) -> dict[str, Any]:
     payload = dict(job.payload or {})
-    # A scheduled job whose schedule was removed, turned off, renamed away or
-    # taken over by another account must not crawl; a manual import has no
-    # schedule id and always runs.
+    # A scheduled job whose schedule was removed (by a delete or a rename),
+    # turned off, or taken over by another account must not crawl; a manual
+    # import has no schedule id and always runs.
     skip_reason = get_recrawl_skip_reason(payload)
     if skip_reason is not None:
         return {"status": "skipped", "reason": skip_reason}

@@ -8,6 +8,7 @@ listing, quota gate, Celery) are replaced.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -239,9 +240,7 @@ def test_recording_keeps_schedule_columns_of_a_counting_row(SessionLocal, monkey
     row = get_row(SessionLocal)
     assert row.ingestion_config == other and row.source_job_id == job_id
     assert (row.frequency, row.enabled_by_user_id) == ("daily", 2)
-    assert _utc(row.next_run_at) == next_run.replace(
-        microsecond=row.next_run_at.microsecond
-    )
+    assert _utc(row.next_run_at) == next_run
 
 
 def test_recording_rewrites_a_row_of_another_account(SessionLocal, monkeypatch):
@@ -252,6 +251,63 @@ def test_recording_rewrites_a_row_of_another_account(SessionLocal, monkeypatch):
     row = get_row(SessionLocal)
     assert (row.frequency, row.storage_user_id, row.enabled_by_user_id) == ("off", 1, 2)
     assert row.next_run_at is None and row.source_job_id == job_id
+
+
+def test_admin_import_into_another_accounts_collection_leaves_its_row(
+    SessionLocal, monkeypatch, caplog
+):
+    next_run = datetime.now(UTC) + timedelta(days=1)
+    add_row(SessionLocal, storage=3, opener=3, next_run_at=next_run)
+    caplog.set_level(logging.INFO, logger="xagent.web.services.kb_recrawl")
+    _, outcome, _, _ = run_job(
+        SessionLocal,
+        monkeypatch,
+        result=_web_result("success", 1),
+        payload={"is_admin": True},
+        user_id=1,
+    )
+    assert outcome["status"] == "success"
+    row = get_row(SessionLocal)
+    assert (row.storage_user_id, row.enabled_by_user_id, row.frequency) == (
+        3,
+        3,
+        "daily",
+    )
+    assert _utc(row.next_run_at) == next_run
+    assert row.source_job_id is None and row.crawl_config == CRAWL
+    assert "administrator's import" in caplog.text
+
+
+def test_insert_failing_twice_logs_the_error(SessionLocal, caplog):
+    with SessionLocal() as db:
+        job = BackgroundJob(
+            user_id=1,
+            job_type="kb.ingest.web",
+            queue="kb",
+            status="succeeded",
+            payload={},
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+    caplog.set_level(logging.WARNING, logger="xagent.web.services.kb_recrawl")
+    kb_recrawl.record_recrawl_source(
+        SimpleNamespace(
+            id=job_id,
+            user_id=1,
+            payload={
+                "collection": "kb",
+                "crawl_config": CRAWL,
+                "ingestion_config": INGEST,
+                # No such user: the storage_user_id foreign key fails both times.
+                "user_id": 999,
+                "is_admin": False,
+            },
+        )
+    )
+    assert get_row(SessionLocal) is None
+    assert "not recorded:" in caplog.text
+    assert "FOREIGN KEY" in caplog.text
 
 
 def test_recording_error_never_fails_the_import(SessionLocal, monkeypatch, caplog):
@@ -365,18 +421,26 @@ def _scheduled_payload(row_id: int) -> dict[str, Any]:
     return {"recrawl_schedule_id": row_id}
 
 
-@pytest.mark.parametrize("case", ["deleted", "off", "renamed", "other-account"])
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("deleted", "schedule_deleted"),
+        ("off", "schedule_off"),
+        ("collection-changed", "collection_changed"),
+        ("other-account", "storage_account_changed"),
+    ],
+)
 def test_scheduled_job_skips_when_row_no_longer_applies(
-    SessionLocal, monkeypatch, case
+    SessionLocal, monkeypatch, case, reason
 ):
     row_id = add_row(
         SessionLocal,
         frequency="off" if case == "off" else "daily",
-        collection="renamed-kb" if case == "renamed" else "kb",
+        collection="renamed-kb" if case == "collection-changed" else "kb",
         storage=3 if case == "other-account" else 1,
     )
     if case == "deleted":
-        kb_recrawl.delete_recrawl_schedule("kb")
+        kb_recrawl.delete_recrawl_schedule("kb", storage_user_id=None)
     _, outcome, _, crawl = run_job(
         SessionLocal,
         monkeypatch,
@@ -384,6 +448,7 @@ def test_scheduled_job_skips_when_row_no_longer_applies(
         payload=_scheduled_payload(row_id),
     )
     assert outcome["status"] == "skipped"
+    assert outcome["reason"] == reason
     crawl.assert_not_called()
 
 
@@ -457,6 +522,7 @@ def test_read_reports_last_run_and_source_time(SessionLocal):
             payload={},
             error_message="site down",
             result={"status": "error"},
+            finished_at=finished - timedelta(minutes=1),
         )
         skipped = BackgroundJob(
             user_id=1,
@@ -471,7 +537,11 @@ def test_read_reports_last_run_and_source_time(SessionLocal):
         ids = (src.id, failed.id, skipped.id)
     add_row(SessionLocal, source_job_id=ids[0], last_job_id=ids[1])
     view = kb_recrawl.read_recrawl_schedule("kb", 1)
-    assert _utc(view["source_finished_at"]) == finished
+    assert view["source_finished_at"] == finished.isoformat()
+    assert view["next_run_at"] == PAST.isoformat()
+    assert (
+        view["last_run"]["finished_at"] == (finished - timedelta(minutes=1)).isoformat()
+    )
     assert view["frequency"] == "daily" and view["max_pages"] == 7
     assert view["last_run"]["status"] == "failed"
     assert view["last_run"]["error_message"] == "site down"
@@ -544,23 +614,33 @@ async def test_second_scan_of_the_same_round_creates_no_second_job(env):
     now = datetime.now(UTC)
     assert kb_recrawl._create_job_and_enqueue(due, now) is True
     first = get_row(env.factory)
+    # The first job is done, so only the idempotency key stops the second one.
+    with env.factory() as db:
+        db.query(BackgroundJob).update({BackgroundJob.status: "succeeded"})
+        db.commit()
     assert kb_recrawl._create_job_and_enqueue(due, now) is False
     assert len(jobs(env.factory)) == 1
     assert get_row(env.factory).last_job_id == first.last_job_id
 
 
-@pytest.mark.parametrize("change", ["next-run-moved", "frequency-changed"])
+@pytest.mark.parametrize(
+    "change",
+    ["next-run-moved", "frequency-changed", "same-frequency-resaved-by-another-user"],
+)
 async def test_claim_lost_to_a_settings_change_creates_nothing(env, change):
     add_row(env.factory)
     (due,) = await asyncio.to_thread(kb_recrawl._load_due, datetime.now(UTC))
     # The user saves new settings after the scan read the row.
-    with env.factory() as db:
-        if change == "next-run-moved":
-            changed = {Row.next_run_at: datetime.now(UTC) + timedelta(days=3)}
-        else:
-            changed = {Row.frequency: "weekly"}
-        db.query(Row).update(changed)
-        db.commit()
+    if change == "same-frequency-resaved-by-another-user":
+        assert kb_recrawl.set_recrawl_frequency("kb", 1, 3, "daily") is True
+    else:
+        with env.factory() as db:
+            if change == "next-run-moved":
+                changed = {Row.next_run_at: datetime.now(UTC) + timedelta(days=3)}
+            else:
+                changed = {Row.frequency: "weekly"}
+            db.query(Row).update(changed)
+            db.commit()
     before = get_row(env.factory)
 
     assert kb_recrawl._create_job_and_enqueue(due, datetime.now(UTC)) is False
@@ -583,23 +663,42 @@ async def test_claim_lost_to_a_settings_change_creates_nothing(env, change):
         pytest.param(lambda due: kb_recrawl._remove(due), id="remove"),
     ],
 )
-async def test_scan_write_is_dropped_when_the_row_changed_since_it_was_read(env, write):
+@pytest.mark.parametrize(
+    "change", ["next-run-moved", "same-frequency-resaved-by-another-user"]
+)
+async def test_scan_write_is_dropped_when_the_row_changed_since_it_was_read(
+    env, write, change
+):
     add_row(env.factory)
     (due,) = await asyncio.to_thread(kb_recrawl._load_due, datetime.now(UTC))
-    # The user re-enables the schedule after the scan read the row.
-    with env.factory() as db:
-        db.query(Row).update({Row.next_run_at: datetime.now(UTC) + timedelta(days=1)})
-        db.commit()
+    if change == "next-run-moved":
+        # The user re-enables the schedule after the scan read the row.
+        with env.factory() as db:
+            db.query(Row).update(
+                {Row.next_run_at: datetime.now(UTC) + timedelta(days=1)}
+            )
+            db.commit()
+    else:
+        # Another user saves the same frequency: next_run_at stays, the opener changes.
+        seen = get_row(env.factory).next_run_at
+        assert kb_recrawl.set_recrawl_frequency("kb", 1, 3, "daily") is True
+        assert get_row(env.factory).next_run_at == seen
     before = get_row(env.factory)
 
     await asyncio.to_thread(write, due)
 
     after = get_row(env.factory)
     assert after is not None
-    assert (after.frequency, after.next_run_at, after.disabled_reason) == (
+    assert (
+        after.frequency,
+        after.next_run_at,
+        after.disabled_reason,
+        after.enabled_by_user_id,
+    ) == (
         before.frequency,
         before.next_run_at,
         before.disabled_reason,
+        before.enabled_by_user_id,
     )
 
 
@@ -610,6 +709,66 @@ async def test_active_import_postpones_by_300_seconds(env):
     delta = _utc(get_row(env.factory).next_run_at) - datetime.now(UTC)
     assert timedelta(seconds=290) < delta <= timedelta(seconds=300)
     assert len(jobs(env.factory)) == 1
+
+
+async def test_import_started_during_the_scan_postpones_the_row(env):
+    add_row(env.factory)
+
+    async def listing_while_a_manual_import_starts(user_id, is_admin):
+        add_job(env.factory, "kb", "pending")
+        return SimpleNamespace(
+            status="success", collections=[SimpleNamespace(name=n) for n in env.names]
+        )
+
+    env.listing.side_effect = listing_while_a_manual_import_starts
+    assert await kb_recrawl.scan_due_recrawl_schedules() == 0
+    assert len(jobs(env.factory)) == 1  # only the manual one
+    row = get_row(env.factory)
+    assert row.last_job_id is None and row.frequency == "daily"
+    delta = _utc(row.next_run_at) - datetime.now(UTC)
+    assert timedelta(seconds=290) < delta <= timedelta(seconds=300)
+    env.enqueue.assert_not_called()
+
+
+async def test_claim_when_the_opener_was_deleted_after_the_read_creates_nothing(env):
+    add_row(env.factory, opener=2)
+    (due,) = await asyncio.to_thread(kb_recrawl._load_due, datetime.now(UTC))
+    with env.factory() as db:
+        db.delete(db.get(User, 2))
+        db.commit()
+
+    assert kb_recrawl._create_job_and_enqueue(due, datetime.now(UTC)) is False
+
+    assert jobs(env.factory) == []
+    row = get_row(env.factory)
+    assert row.last_job_id is None and _utc(row.next_run_at) == PAST
+    assert row.enabled_by_user_id is None
+    env.enqueue.assert_not_called()
+
+
+async def test_a_hanging_row_is_postponed_within_the_budget(env, monkeypatch, caplog):
+    monkeypatch.setattr(kb_recrawl, "SCAN_BUDGET_SECONDS", 0.2)
+    add_row(env.factory)
+
+    async def hang(user_id, is_admin):
+        await asyncio.Event().wait()
+
+    env.listing.side_effect = hang
+    caplog.set_level(logging.WARNING, logger="xagent.web.services.kb_recrawl")
+
+    created = await asyncio.wait_for(kb_recrawl.scan_due_recrawl_schedules(), timeout=5)
+
+    assert created == 0
+    row = get_row(env.factory)
+    assert row.frequency == "daily" and row.disabled_reason is None
+    assert _utc(row.next_run_at) > datetime.now(UTC)
+    assert jobs(env.factory) == []
+    failures = [
+        r
+        for r in caplog.records
+        if r.getMessage().startswith("Recrawl scan failed for collection kb")
+    ]
+    assert failures and failures[0].exc_info[0] is TimeoutError
 
 
 async def test_long_downtime_runs_once_and_does_not_catch_up(env):
@@ -739,8 +898,17 @@ async def test_scan_stops_after_its_time_budget(env, monkeypatch):
     monkeypatch.setattr(
         kb_recrawl, "time", SimpleNamespace(monotonic=lambda: next(clock))
     )
+    timeouts: list[float] = []
+
+    async def spy(awaitable, timeout):
+        timeouts.append(timeout)
+        return await awaitable
+
+    monkeypatch.setattr(kb_recrawl, "asyncio", SimpleNamespace(wait_for=spy))
     assert await kb_recrawl.scan_due_recrawl_schedules() == 1
     assert get_row(env.factory, "kb2").last_job_id is None
+    # The first row got what was left of the budget: 20 - 1.
+    assert timeouts == [19.0]
 
 
 async def test_missing_collection_turns_it_off(env):
@@ -839,7 +1007,7 @@ async def test_failed_scheduled_run_is_reported_and_the_schedule_continues(
     assert "no quota" in view["last_run"]["error_message"]
     assert view["last_run"]["skipped"] is False
     assert view["frequency"] == "daily"
-    assert view["next_run_at"] == scheduled.next_run_at
+    assert view["next_run_at"] == _utc(scheduled.next_run_at).isoformat()
 
 
 @pytest.fixture
@@ -959,7 +1127,7 @@ def test_set_frequency_keeps_or_resets_next_run(SessionLocal):
 
 
 @pytest.mark.parametrize("closed", [True, False])
-async def test_dispatcher_loop_scan_wiring(monkeypatch, closed):
+async def test_dispatcher_loop_scan_wiring(monkeypatch, caplog, closed):
     import xagent.web.app as app_module
     import xagent.web.models.database as database
     import xagent.web.services.release_hold as hold
@@ -978,23 +1146,47 @@ async def test_dispatcher_loop_scan_wiring(monkeypatch, closed):
 
     monkeypatch.setattr(app_module, "run_tracked", passthrough)
     monkeypatch.setattr(app_module, "get_gmail_watch_enabled", lambda: False)
+    monkeypatch.setattr(
+        app_module, "get_background_job_sweep_interval_seconds", lambda: 3600
+    )
     monkeypatch.setattr(database, "get_session_local", lambda: MagicMock())
-    dispatch = AsyncMock(return_value=0)
+    order: list[str] = []
+
+    async def dispatch_fn(db, limit):
+        order.append("dispatch")
+        return 0
+
+    async def scan_fn():
+        order.append("scan")
+        raise RuntimeError("scan broke")
+
+    dispatch = AsyncMock(side_effect=dispatch_fn)
     monkeypatch.setattr(triggers, "dispatch_pending_trigger_runs", dispatch)
     monkeypatch.setattr(triggers, "scan_due_scheduled_triggers", lambda db: [])
     monkeypatch.setattr(
         "xagent.web.services.workforce_runtime.reap_stale_preview_workforce_runs",
         lambda db: [],
     )
-    scan = AsyncMock(side_effect=RuntimeError("scan broke"))
+    scan = AsyncMock(side_effect=scan_fn)
     monkeypatch.setattr(kb_recrawl, "scan_due_recrawl_schedules", scan)
+    # Two loop iterations, then stop.
     monkeypatch.setattr(
-        app_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)
+        app_module.asyncio,
+        "sleep",
+        AsyncMock(side_effect=[None, asyncio.CancelledError]),
     )
+    caplog.set_level(logging.WARNING, logger="xagent.web.app")
     with pytest.raises(asyncio.CancelledError):
         await app_module._run_trigger_dispatcher(poll_interval_seconds=1, batch_size=1)
     if closed:
+        assert order == []
         scan.assert_not_called()
     else:
-        scan.assert_awaited_once()
-        dispatch.assert_awaited_once()  # the failing scan ran after the dispatch
+        # The scan runs after the dispatch; the second iteration does not scan
+        # again, so the next scan time moved on even though the scan failed.
+        assert order == ["dispatch", "scan", "dispatch"]
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            m.startswith("Scheduled website import scan failed") for m in messages
+        )
+        assert not any(m.startswith("Trigger dispatcher tick failed") for m in messages)

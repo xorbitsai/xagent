@@ -209,6 +209,12 @@ def test_env(monkeypatch: pytest.MonkeyPatch):
         "xagent.web.api.kb.get_session_local",
         lambda: TestingSessionLocal,
     )
+    # Delete and rename also remove a schedule row through kb_recrawl, which
+    # opens its own session the same way.
+    monkeypatch.setattr(
+        "xagent.web.services.kb_recrawl.get_session_local",
+        lambda: TestingSessionLocal,
+    )
 
     app = FastAPI()
     app.include_router(kb_router)

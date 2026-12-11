@@ -54,7 +54,7 @@ def session_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[sessionmaker[Se
         poolclass=StaticPool,
     )
     BackgroundJob.__table__.create(engine)  # type: ignore[attr-defined]
-    # Delete and rename first remove the collection's schedule row.
+    # Delete and rename also remove the collection's schedule row.
     KBWebRecrawlSchedule.__table__.create(engine)  # type: ignore[attr-defined]
     factory = sessionmaker(bind=engine)
     monkeypatch.setattr(kb_recrawl, "get_session_local", lambda: factory)

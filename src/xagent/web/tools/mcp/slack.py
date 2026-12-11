@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1024,6 +1025,21 @@ _USER_MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)(?:\|([^>]*))?>")
 _CHANNEL_MENTION_RE = re.compile(r"<#([CG][A-Z0-9]+)(?:\|([^>]*))?>")
 
 
+def _message_time(ts: Any) -> str | None:
+    """When a message was posted, as UTC ISO 8601 ("2024-03-09T16:00:00Z").
+
+    A Slack ts is the posting time in epoch seconds plus a sequence suffix,
+    so this needs no lookup. None for a missing or malformed ts.
+    """
+    if not isinstance(ts, str) or not _SLACK_TS_PATTERN.fullmatch(ts):
+        return None
+    try:
+        posted = datetime.fromtimestamp(int(ts.split(".", 1)[0]), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return posted.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class _ReadableReferences:
     """Turns the ids and timestamps a read returns into what a reader can use:
     the channel's name, each sender's name, and a permalink to each message.
@@ -1231,6 +1247,9 @@ class _ReadableReferences:
         permalink = self.permalink(entry.get("ts"), thread_ts)
         if permalink:
             readable["permalink"] = permalink
+        posted_at = _message_time(entry.get("ts"))
+        if posted_at:
+            readable["time"] = posted_at
         return readable
 
     def channel_fields(self, *, with_name: bool = True) -> dict[str, str]:
@@ -1269,13 +1288,17 @@ def slack_get_channel_history(
     its sender's "user_name" and a "permalink"; mentions inside "text" are
     rewritten to "@name" / "#name", and a message whose text mentioned people
     lists them in "mentions" ({"id", "name"}). Sender names need the token's
-    users:read scope; without it messages keep only the "user" id.
+    users:read scope; without it messages keep only the "user" id. Each
+    message also has "time": when it was posted, in UTC (ISO 8601, e.g.
+    "2024-03-09T16:00:00Z").
     Citing rule: when your answer mentions a channel, person or message,
     write the channel as "#" + channel_name, the person by user_name, and the
     message as a Markdown link to its permalink (e.g. "[the deploy
-    thread](permalink)"). Never show the user any raw Slack id (C…, G…, D…,
-    U…, W…) or a message "ts"; if a name or permalink is missing, describe
-    the channel, person or message in words instead.
+    thread](permalink)"). To say when a message was posted, use its "time",
+    converted to the user's timezone when you know it. Never show the user
+    any raw Slack id (C…, G…, D…, U…, W…) or a message "ts"; if a name or
+    permalink is missing, describe the channel, person or message in words
+    instead.
     Membership rule: this connector reads with a bot token, and a bot can
     read a public channel only while it is a member. A public channel that
     slack_list_channels returned with is_member false cannot be read yet:

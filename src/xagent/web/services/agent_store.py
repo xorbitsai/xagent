@@ -35,6 +35,7 @@ from .agent_versions import (
     _lock_and_read,
     _record_agent_created,
     apply_agent_change,
+    current_version_no,
 )
 from .config_operations import record_agent_operation, record_ownership_change
 
@@ -224,6 +225,7 @@ class AgentStore:
             "share_updated_at": agent.share_updated_at.isoformat()
             if agent.share_updated_at
             else None,
+            "current_version_no": current_version_no(self.db, int(agent.id)),
         }
 
     def agent_to_list_item_dict(self, agent: Agent) -> dict[str, Any]:
@@ -290,8 +292,13 @@ class AgentStore:
             bool(team_scope and team_scope.is_team_admin),
         )
         cached = cache_get(cache_key)
-        # Entries written before prompt_context_fields shipped are stale.
-        if isinstance(cached, dict) and "prompt_context_fields" in cached:
+        # Entries written before prompt_context_fields or current_version_no
+        # shipped are stale.
+        if (
+            isinstance(cached, dict)
+            and "prompt_context_fields" in cached
+            and "current_version_no" in cached
+        ):
             return cached
 
         agent = self.get_owned_agent(user_id, agent_id, team_scope)

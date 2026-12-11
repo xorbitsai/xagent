@@ -15,6 +15,10 @@ recording a new version.
 The first two also write the ``config_operations`` rows of the change
 (``xagent.web.services.config_operations``) in the same transaction.
 
+:func:`current_version_no`, :func:`list_agent_versions`,
+:func:`version_page` and :func:`get_agent_version` read the version rows
+for the history endpoints.
+
 None of these functions commits or rolls back the caller's transaction.
 ``AgentStore.update_agent_fields`` is the committing wrapper used by the
 product's save paths.
@@ -38,6 +42,7 @@ from sqlalchemy import (
     Integer,
     bindparam,
     column,
+    func,
     insert,
 )
 from sqlalchemy import inspect as sa_inspect
@@ -47,6 +52,7 @@ from sqlalchemy import (
     update,
     values,
 )
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import InstanceState, Session
 from sqlalchemy.orm.util import identity_key
 
@@ -70,8 +76,9 @@ VERSIONED_FIELDS: tuple[str, ...] = (
     "tool_categories",
 )
 
-# Canonical form, used only to drop requested values that would not change
-# the agent and to decide whether a state is a new version:
+# Canonical form, used to drop requested values that would not change the
+# agent, to decide whether a state is a new version, and (as
+# ``canonical_text``) in the version detail's ``canonical``:
 #
 # - instructions: ``None`` equals ``""``; compared without leading and
 #   trailing whitespace.
@@ -89,7 +96,8 @@ VERSIONED_FIELDS: tuple[str, ...] = (
 # - prompt_context_fields: compared after ``clean_prompt_context_fields``,
 #   the parser every reader uses.
 #
-# Canonical values are compared as JSON (``same_value``), so ``True`` differs
+# Canonical values are compared as their JSON text (``canonical_text``,
+# compared by ``same_value``), so ``True`` differs
 # from ``1`` and ``1.0`` from ``1``: a model slot holding ``True`` does not
 # name model 1, and replacing it with ``1`` is a change.
 _EMPTY_VALUES: dict[str, Any] = {
@@ -287,12 +295,20 @@ def canonical_value(field: str, value: Any) -> Any:
     return value
 
 
+def canonical_text(field: str, value: Any) -> str:
+    """The JSON text of ``value`` of versioned ``field`` in canonical form.
+
+    Two values are the same for versioning exactly when these texts are
+    equal (:func:`same_value`). The version detail returns them so a client
+    compares any two versions the way a write does.
+    """
+    return _sort_key(canonical_value(field, value))
+
+
 def same_value(field: str, first: Any, second: Any) -> bool:
-    """Whether two values of versioned ``field`` are equal in canonical form,
-    compared as JSON."""
-    return _sort_key(canonical_value(field, first)) == _sort_key(
-        canonical_value(field, second)
-    )
+    """Whether two values of versioned ``field`` have the same
+    :func:`canonical_text`."""
+    return canonical_text(field, first) == canonical_text(field, second)
 
 
 def same_content(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
@@ -801,3 +817,141 @@ def rewrite_agent_references(
         rewritten_versions,
     )
     return RewriteResult("rewritten", agent_id, rewritten_versions)
+
+
+# -- reading versions -----------------------------------------------------
+#
+# The callers check that the reader may read the agent's detail.
+
+_VERSION_SUMMARY_COLUMNS = (
+    _VERSIONS.c.version_no,
+    _VERSIONS.c.kind,
+    _VERSIONS.c.created_at,
+    _VERSIONS.c.actor_kind,
+    _VERSIONS.c.actor_user_id,
+    _VERSIONS.c.actor_source,
+)
+
+
+def current_version_no(db: Session, agent_id: int) -> int:
+    """The agent's largest ``version_no``, or 0 when it has no versions."""
+    value = db.execute(
+        select(func.max(_VERSIONS.c.version_no)).where(
+            _VERSIONS.c.agent_id == int(agent_id)
+        )
+    ).scalar()
+    return int(value) if value is not None else 0
+
+
+def _content_of(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def changed_fields(
+    previous: Mapping[str, Any] | None, content: Mapping[str, Any]
+) -> list[str]:
+    """Versioned fields whose canonical form differs from ``previous``.
+
+    Compared with ``same_value``, the comparison that decides whether a write
+    records a version, so every recorded change lists the fields it changed.
+    Listed in ``VERSIONED_FIELDS`` order. A version with no earlier version
+    has nothing to compare against and lists none.
+    """
+    if previous is None:
+        return []
+    return [
+        field
+        for field in VERSIONED_FIELDS
+        if not same_value(field, previous.get(field), content.get(field))
+    ]
+
+
+def _summary(row: RowMapping, fields: list[str]) -> dict[str, Any]:
+    return {
+        "version_no": int(row["version_no"]),
+        "kind": row["kind"],
+        "created_at": row["created_at"],
+        "actor_kind": row["actor_kind"],
+        "actor_user_id": row["actor_user_id"],
+        "actor_source": row["actor_source"],
+        "changed_fields": fields,
+    }
+
+
+def list_agent_versions(
+    db: Session, agent_id: int, *, page: int, size: int
+) -> list[dict[str, Any]]:
+    """Versions of one agent, newest first, without their content.
+
+    Each item carries ``changed_fields`` against the next older version. One
+    row beyond the page is read so the page's oldest item has its
+    predecessor; the oldest version of the agent lists none.
+    """
+    rows = (
+        db.execute(
+            select(*_VERSION_SUMMARY_COLUMNS, _VERSIONS.c.content)
+            .where(_VERSIONS.c.agent_id == int(agent_id))
+            .order_by(_VERSIONS.c.version_no.desc())
+            .limit(size + 1)
+            .offset((page - 1) * size)
+        )
+        .mappings()
+        .all()
+    )
+    items = []
+    for index, row in enumerate(rows[:size]):
+        older = rows[index + 1] if index + 1 < len(rows) else None
+        fields = changed_fields(
+            _content_of(older["content"]) if older is not None else None,
+            _content_of(row["content"]),
+        )
+        items.append(_summary(row, fields))
+    return items
+
+
+def version_page(db: Session, agent_id: int, *, page: int, size: int) -> dict[str, Any]:
+    """``{"current_version_no", "items"}`` for the history list endpoints.
+
+    The first page's newest item is the current version, so it is not read
+    separately; the two then cannot disagree.
+    """
+    items = list_agent_versions(db, agent_id, page=page, size=size)
+    if page == 1:
+        current = items[0]["version_no"] if items else 0
+    else:
+        current = current_version_no(db, agent_id)
+    return {"current_version_no": current, "items": items}
+
+
+def get_agent_version(
+    db: Session, agent_id: int, version_no: int
+) -> dict[str, Any] | None:
+    """Version ``version_no`` of one agent with its content, or ``None``.
+
+    ``changed_fields`` is computed as in :func:`list_agent_versions`.
+    ``canonical`` maps each versioned field to the :func:`canonical_text` of
+    its stored value.
+    """
+    rows = (
+        db.execute(
+            select(*_VERSION_SUMMARY_COLUMNS, _VERSIONS.c.content)
+            .where(
+                _VERSIONS.c.agent_id == int(agent_id),
+                _VERSIONS.c.version_no <= int(version_no),
+            )
+            .order_by(_VERSIONS.c.version_no.desc())
+            .limit(2)
+        )
+        .mappings()
+        .all()
+    )
+    if not rows or int(rows[0]["version_no"]) != int(version_no):
+        return None
+    content = _content_of(rows[0]["content"])
+    previous = _content_of(rows[1]["content"]) if len(rows) > 1 else None
+    item = _summary(rows[0], changed_fields(previous, content))
+    item["content"] = {field: content.get(field) for field in VERSIONED_FIELDS}
+    item["canonical"] = {
+        field: canonical_text(field, content.get(field)) for field in VERSIONED_FIELDS
+    }
+    return item

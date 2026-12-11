@@ -2044,3 +2044,149 @@ def test_every_foreign_key_column_leads_an_index() -> None:
     foreign_key_columns = {fk.parent.name for fk in table.foreign_keys}
     assert foreign_key_columns == {"agent_id", "actor_user_id"}
     assert foreign_key_columns <= leading
+
+
+# -- reading versions -------------------------------------------------------
+
+
+def test_read_versions_compare_each_with_the_next_older(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _agent(db, user_id)
+        _save(db, user_id, agent_id, {"instructions": "v2"})
+        _save(db, user_id, agent_id, {"skills": ["a"], "models": {"general": 1}})
+
+        listed = agent_versions.list_agent_versions(db, agent_id, page=1, size=50)
+        # A page of one still reads its item's predecessor.
+        newest_alone = agent_versions.list_agent_versions(db, agent_id, page=1, size=1)
+        oldest_alone = agent_versions.list_agent_versions(db, agent_id, page=3, size=1)
+        second = agent_versions.get_agent_version(db, agent_id, 2)
+        first = agent_versions.get_agent_version(db, agent_id, 1)
+        current = agent_versions.current_version_no(db, agent_id)
+
+    assert current == 3
+    assert [
+        (item["version_no"], item["kind"], item["changed_fields"]) for item in listed
+    ] == [
+        (3, "save", ["skills", "models"]),
+        (2, "save", ["instructions"]),
+        (1, "initial", []),
+    ]
+    assert [(i["version_no"], i["changed_fields"]) for i in newest_alone] == [
+        (3, ["skills", "models"])
+    ]
+    assert [(i["version_no"], i["changed_fields"]) for i in oldest_alone] == [(1, [])]
+    assert all("content" not in item for item in listed)
+    assert second is not None and first is not None
+    assert second["changed_fields"] == ["instructions"]
+    assert second["content"]["instructions"] == "v2"
+    assert list(second["content"]) == list(VERSIONED_FIELDS)
+    assert first["changed_fields"] == []
+    assert first["content"]["instructions"] == "v1"
+
+
+@pytest.mark.parametrize(
+    ("previous", "content", "expected"),
+    [
+        # Canonically equal: no change.
+        ({"skills": None}, {"skills": []}, []),
+        ({"skills": ["a", "b"]}, {"skills": ["b", "a"]}, []),
+        ({"instructions": "x"}, {"instructions": "  x\n"}, []),
+        ({"models": {"general": 1, "fast": None}}, {"models": {"general": 1}}, []),
+        # Different.
+        ({"tool_categories": None}, {"tool_categories": []}, ["tool_categories"]),
+        (
+            {"knowledge_bases": ["a", "b"]},
+            {"knowledge_bases": ["b", "a"]},
+            ["knowledge_bases"],
+        ),
+        (
+            {"instructions": "x", "execution_mode": "flash"},
+            {"instructions": "y", "execution_mode": "think"},
+            ["instructions", "execution_mode"],
+        ),
+        # Equal in Python but not as JSON: a write records a version for these.
+        ({"models": {"general": 1}}, {"models": {"general": True}}, ["models"]),
+        ({"models": {"general": 1}}, {"models": {"general": 1.0}}, ["models"]),
+        # No earlier version.
+        (None, {"instructions": "x"}, []),
+    ],
+)
+def test_changed_fields_compare_canonical_forms(
+    previous: dict[str, Any] | None, content: dict[str, Any], expected: list[str]
+) -> None:
+    assert agent_versions.changed_fields(previous, content) == expected
+
+
+def test_same_value_and_version_detail_share_canonical_text(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The detail's ``canonical`` and a write's "is this a new version" come
+    from one function, so a client comparing the texts decides as a write does."""
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        agent_id = _agent(db, user_id)
+        apply_agent_change(
+            db,
+            agent_id,
+            {"instructions": "v2"},
+            actor=WEB,
+            authority=SystemWrite(),
+        )
+        db.commit()
+        monkeypatch.setattr(
+            agent_versions, "canonical_text", lambda field, value: f"<{field}>"
+        )
+        same = agent_versions.same_value("instructions", "a", "b")
+        detail = agent_versions.get_agent_version(db, agent_id, 1)
+
+    assert same is True
+    assert detail is not None
+    assert detail["canonical"] == {f: f"<{f}>" for f in VERSIONED_FIELDS}
+    assert list(detail["canonical"]) == list(VERSIONED_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested", "old_text", "new_text"),
+    [
+        (0.0, None, '{"general": 0.0}', "{}"),
+        (1.0, 1, '{"general": 1.0}', '{"general": 1}'),
+    ],
+    ids=["0.0-to-null", "1.0-to-1"],
+)
+def test_version_canonical_text_tells_repaired_model_slots_apart(
+    sessions: sessionmaker[Session],
+    stored: Any,
+    requested: Any,
+    old_text: str,
+    new_text: str,
+) -> None:
+    """Real stored rows: the texts differ exactly where ``changed_fields`` says.
+
+    The same literals are the canonical texts of the compare rows in
+    ``agent-history-panel.test.tsx`` ("marks Models changed for a ... repair").
+    """
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _agent(db, user_id, models={"general": stored})
+        apply_agent_change(
+            db,
+            agent_id,
+            {"models": {"general": requested}},
+            actor=WEB,
+            authority=SystemWrite(),
+        )
+        db.commit()
+        v1 = agent_versions.get_agent_version(db, agent_id, 1)
+        v2 = agent_versions.get_agent_version(db, agent_id, 2)
+
+    assert v1 is not None and v2 is not None
+    assert v2["changed_fields"] == ["models"]
+    assert v1["canonical"]["models"] == old_text
+    assert v2["canonical"]["models"] == new_text
+    assert [
+        f for f in VERSIONED_FIELDS if v1["canonical"][f] != v2["canonical"][f]
+    ] == v2["changed_fields"]
+    assert type(v1["content"]["models"]["general"]) is float

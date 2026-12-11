@@ -1456,6 +1456,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
         ),
         exemptions=_exemptions(
             issue=_GOOGLE_TIER_1,
+            reads=("google_docs_list_comments",),
             in_place_edits=(
                 "google_docs_append_text",
                 "google_docs_batch_update",

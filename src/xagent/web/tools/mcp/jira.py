@@ -3435,10 +3435,69 @@ def _change_value(item: dict[str, Any], side: str) -> Any:
     return item.get(side) if value is None else value
 
 
+def _zoned_time(value: Any) -> datetime | None:
+    """An ISO 8601 date and time that carries a UTC offset, parsed; None for
+    anything else, including a time without a zone, which would be read in
+    the server's zone rather than the caller's."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+        if parsed.tzinfo is None:
+            return None
+        # Whole seconds, as the result shows them, so a shown time passed
+        # back as until still covers the change it came from.
+        return parsed.astimezone(timezone.utc).replace(microsecond=0)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _has_offset(value: str) -> bool:
+    """Whether a value reads as an ISO 8601 time with a UTC offset, even one
+    that _zoned_time rejects because it cannot be moved to UTC."""
+    try:
+        return datetime.fromisoformat(value.strip()).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _utc_text(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _utc_time(value: Any) -> Any:
+    """A changelog time in UTC. Jira writes times in the site's zone (for
+    example +1100), which callers misread against a window in their own
+    zone. A value that does not parse is passed through as Jira sent it."""
+    moment = _zoned_time(value)
+    return value if moment is None else _utc_text(moment)
+
+
+def _in_window(created: Any, window: dict[str, datetime]) -> bool:
+    """Whether a history's time falls inside the window, both ends included.
+    A time that does not parse is kept: it cannot be placed outside."""
+    moment = _zoned_time(created)
+    if moment is None:
+        return True
+    if "since" in window and moment < window["since"]:
+        return False
+    return not ("until" in window and moment > window["until"])
+
+
+def _window_start_reached(page: _ChangelogPage, since: datetime) -> bool:
+    """True when no older page can hold history at or after since: this is
+    the first page, or its oldest history is already earlier than since
+    (pages are oldest first, so every older page is earlier still)."""
+    if page.cursors.get("previous_start_at") is None:
+        return True
+    oldest = _zoned_time(page.cursors.get("oldest_history_at"))
+    return oldest is not None and oldest < since
+
+
 def _summarize_change(history: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     change: dict[str, Any] = {
         "history_id": history.get("id"),
-        "at": history.get("created"),
+        "at": _utc_time(history.get("created")),
         "author": _summarize_person(history.get("author")),
         "field": item.get("field"),
     }
@@ -3479,6 +3538,8 @@ def jira_list_issue_changes(
     fields: list[str] | None = None,
     limit: int = 20,
     start_at: int | None = None,
+    since: str = "",
+    until: str = "",
 ) -> str:
     """Read an issue's edit history from its Jira changelog: which field
     changed, the value before and after, who changed it and when. Covers
@@ -3511,39 +3572,88 @@ def jira_list_issue_changes(
     history_id) can hold several changes to the same field, such as two
     attachments added at once. If a page exceeds the output limit, retry
     with a smaller limit or narrow with fields.
+
+    Times: every time in the result (at, oldest_history_at,
+    newest_history_at) is UTC, written like 2026-12-04T07:13:48Z. Convert to
+    the user's zone only when presenting.
+
+    Time window: for a question about a period ("the last 7 days"), pass
+    since and/or until as a date and time with a UTC offset, such as
+    2026-12-04T11:50:00+08:00, and work the period out from the current time
+    for each question rather than reusing an earlier one. Only changes inside
+    the window are returned (to the second, both ends included; a change
+    whose time Jira sent in an unreadable form is kept), so do not judge
+    times yourself; window echoes it in UTC. With since,
+    window_start_reached says whether older pages can still hold changes in
+    the window: while it is false, page backward with
+    previous_start_at (keeping since and until).
+
+    change_count is the number of entries in changes on this page only.
+    Report every change, attachments included, and say how many there are;
+    for a total across pages, count the changes after dropping those whose
+    history_id was already read on a newer page.
     """
+    window: dict[str, datetime] = {}
+    for name, value in (("since", since), ("until", until)):
+        if not value:
+            continue
+        bound = _zoned_time(value)
+        if bound is None and _has_offset(value):
+            return _error(f"{name} is out of the supported date range")
+        if bound is None:
+            return _error(
+                f"{name} must be a date and time with a UTC offset, such as "
+                "2026-12-04T11:50:00+08:00"
+            )
+        window[name] = bound
+    if "since" in window and "until" in window and window["since"] > window["until"]:
+        return _error("since must not be later than until")
     try:
         page = _read_changelog_page(issue_key, cloud_id, limit, start_at)
         if isinstance(page, str):
             return page
+        in_window = [
+            (history, item)
+            for history in page.histories
+            if isinstance(history, dict) and _in_window(history.get("created"), window)
+            for item in history.get("items", [])
+            if isinstance(item, dict)
+        ]
         wanted = {_field_key(name) for name in fields or () if isinstance(name, str)}
         changes = [
             _summarize_change(history, item)
-            for history in page.histories
-            if isinstance(history, dict)
-            for item in history.get("items", [])
-            if isinstance(item, dict) and (not wanted or _change_matches(item, wanted))
+            for history, item in in_window
+            if not wanted or _change_matches(item, wanted)
         ]
         extra: dict[str, Any] = {}
-        if wanted and not changes:
+        if wanted and in_window and not changes:
             # Nothing matched: name the fields this page does change, so a
             # caller who guessed a name ("attachments") can correct it.
             extra["fields_on_page"] = sorted(
                 {
                     item["field"]
-                    for history in page.histories
-                    if isinstance(history, dict)
-                    for item in history.get("items", [])
-                    if isinstance(item, dict) and isinstance(item.get("field"), str)
+                    for _, item in in_window
+                    if isinstance(item.get("field"), str)
                 }
             )
+        if window:
+            extra["window"] = {name: _utc_text(bound) for name, bound in window.items()}
+        if "since" in window:
+            extra["window_start_reached"] = _window_start_reached(page, window["since"])
+        cursors = dict(page.cursors)
+        for key in ("oldest_history_at", "newest_history_at"):
+            cursors[key] = _utc_time(cursors[key])
         response = _success(
-            issue_key=issue_key, changes=changes, **extra, **page.cursors
+            issue_key=issue_key,
+            changes=changes,
+            change_count=len(changes),
+            **extra,
+            **cursors,
         )
         if len(response) > get_tool_max_output_length():
             return _bounded_search_error(
                 "Change history page exceeds output limit; retry with a smaller "
-                "limit or narrow with fields",
+                "limit or narrow with fields, since or until",
                 get_tool_max_output_length(),
             )
         return response

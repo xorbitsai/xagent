@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   ChevronLeft,
   ExternalLink,
   FileText,
+  History,
   Loader2,
   Pencil,
   Plus,
@@ -19,6 +20,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { MarkdownRenderer } from "@/components/ui/markdown-renderer";
 import { MarkdownEditor } from "@/components/skill-hub/markdown-editor";
 import { badgeForSource, ScanBadge } from "@/components/skill-hub/badges";
+import { SkillHistoryPanel } from "@/components/skill-hub/skill-history-panel";
 import { useI18n } from "@/contexts/i18n-context";
 import { apiRequest } from "@/lib/api-wrapper";
 import { cn, getApiUrl } from "@/lib/utils";
@@ -33,7 +35,9 @@ import type {
  * Two entry points:
  *   - **Installed**  → ``/skill-hub/<name>`` loads from
  *     ``/api/skill-hub/installed/{name}``. Shows SKILL.md, file
- *     listing, and Edit/Remove for user-owned skills.
+ *     listing, and Edit/Remove for user-owned skills. Personal skills
+ *     stored in the database also get a History view (versions, compare,
+ *     restore).
  *   - **Registry**   → same URL when the skill isn't installed yet.
  *     Falls back to ``/api/skill-hub/registry/{name}`` and renders
  *     the upstream README with an Install button.
@@ -57,6 +61,18 @@ export default function SkillDetailPage() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  // After a restore the shown skill may be out of date until it has been read
+  // again. ``refreshSeq`` numbers the reads so that only the newest applies,
+  // and ``refreshRef`` is the read still running, if any.
+  const [skillStale, setSkillStale] = useState(false);
+  const [editPending, setEditPending] = useState(false);
+  const [editBlocked, setEditBlocked] = useState(false);
+  const refreshSeq = useRef(0);
+  const refreshRef = useRef<{
+    seq: number;
+    promise: Promise<SkillDetail | null>;
+  } | null>(null);
 
   // ── registry state ─────────────────────────────────────────
   const [regSkill, setRegSkill] = useState<RegistrySkillDetail | null>(null);
@@ -67,9 +83,42 @@ export default function SkillDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
+  // Reads the installed skill again without leaving the current view, so an
+  // open History view and its notices stay. Only the newest read is applied;
+  // it returns the skill it read, or null when the read failed or a newer one
+  // replaced it.
+  const refreshSkill = useCallback((): Promise<SkillDetail | null> => {
+    const name = params?.name;
+    if (!name) return Promise.resolve(null);
+    const seq = ++refreshSeq.current;
+    const promise = (async () => {
+      try {
+        const res = await apiRequest(
+          `${apiBase}/api/skill-hub/installed/${encodeURIComponent(name)}`,
+        );
+        if (!res.ok) return null;
+        const fresh = (await res.json()) as SkillDetail;
+        if (seq !== refreshSeq.current) return null;
+        setSkill(fresh);
+        setSkillStale(false);
+        setEditBlocked(false);
+        return fresh;
+      } catch {
+        return null;
+      } finally {
+        if (refreshRef.current?.seq === seq) refreshRef.current = null;
+      }
+    })();
+    refreshRef.current = { seq, promise };
+    return promise;
+  }, [params?.name, apiBase]);
+
   const loadSkill = useCallback(async () => {
     const name = params?.name;
     if (!name) return;
+    // A read still running must not replace what this load shows.
+    refreshSeq.current += 1;
+    refreshRef.current = null;
     setLoading(true);
     setError(null);
 
@@ -80,6 +129,7 @@ export default function SkillDetailPage() {
       );
       if (res.ok) {
         setSkill((await res.json()) as SkillDetail);
+        setSkillStale(false);
         setMode("installed");
         setLoading(false);
         return;
@@ -115,9 +165,23 @@ export default function SkillDetailPage() {
 
   // ── installed-edit handlers ────────────────────────────────
 
-  const startEdit = () => {
+  // While the skill may be out of date, the editor opens with what a
+  // successful read returns; when that read fails it is not opened.
+  const startEdit = async () => {
     if (!skill) return;
-    setDraft(skill.content);
+    let content = skill.content;
+    if (skillStale) {
+      setEditBlocked(false);
+      setEditPending(true);
+      const fresh = await (refreshRef.current?.promise ?? refreshSkill());
+      setEditPending(false);
+      if (!fresh) {
+        setEditBlocked(true);
+        return;
+      }
+      content = fresh.content;
+    }
+    setDraft(content);
     setSaveError(null);
     setEditing(true);
   };
@@ -238,6 +302,8 @@ export default function SkillDetailPage() {
   if (mode === "installed" && skill) {
     const badge = badgeForSource(skill.source);
     const editable = skill.source === "user";
+    // Only personal skills stored in the database have recorded versions.
+    const hasHistory = skill.scope === "personal";
 
     return (
       <div className="flex h-full flex-col overflow-y-auto bg-background">
@@ -284,29 +350,62 @@ export default function SkillDetailPage() {
                 </div>
               )}
             </div>
-            {!editing && editable && (
+            {!editing && (editable || hasHistory) && (
               <div className="flex shrink-0 gap-2">
-                <button
-                  type="button"
-                  onClick={startEdit}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-card px-3 text-xs font-medium hover:bg-muted"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  {t("skillHub.detail.edit")}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDelete}
-                  disabled={deleting}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-3 text-xs font-medium text-destructive hover:bg-destructive/20 disabled:opacity-50"
-                >
-                  {deleting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Trash2 className="h-3.5 w-3.5" />
-                  )}
-                  {t("skillHub.detail.remove")}
-                </button>
+                {hasHistory && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditBlocked(false);
+                      // Leaving History while the skill may be out of date
+                      // reads it again.
+                      if (showHistory && skillStale && !refreshRef.current) {
+                        void refreshSkill();
+                      }
+                      setShowHistory((open) => !open);
+                    }}
+                    disabled={editPending}
+                    aria-pressed={showHistory}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-card px-3 text-xs font-medium hover:bg-muted"
+                  >
+                    {showHistory ? (
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    ) : (
+                      <History className="h-3.5 w-3.5" />
+                    )}
+                    {showHistory ? t("skillHub.history.backToSkill") : t("skillHub.history.open")}
+                  </button>
+                )}
+                {editable && !showHistory && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void startEdit()}
+                      disabled={editPending}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-card px-3 text-xs font-medium hover:bg-muted disabled:opacity-50"
+                    >
+                      {editPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Pencil className="h-3.5 w-3.5" />
+                      )}
+                      {t("skillHub.detail.edit")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDelete}
+                      disabled={deleting}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-3 text-xs font-medium text-destructive hover:bg-destructive/20 disabled:opacity-50"
+                    >
+                      {deleting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                      {t("skillHub.detail.remove")}
+                    </button>
+                  </>
+                )}
               </div>
             )}
             {editing && (
@@ -333,7 +432,24 @@ export default function SkillDetailPage() {
             )}
           </div>
 
-          {editing ? (
+          {!editing && editBlocked && (
+            <div
+              role="alert"
+              className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {t("skillHub.detail.reloadBeforeEditFailed")}
+            </div>
+          )}
+
+          {showHistory && !editing ? (
+            <SkillHistoryPanel
+              name={skill.name}
+              onRestored={() => {
+                setSkillStale(true);
+                void refreshSkill();
+              }}
+            />
+          ) : editing ? (
             <>
               <MarkdownEditor value={draft} onChange={setDraft} rows={26} />
               {saveError && (

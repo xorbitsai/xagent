@@ -9,7 +9,7 @@ import { useI18n } from "@/contexts/i18n-context"
 import { apiRequest } from "@/lib/api-wrapper"
 import { diffLines, fieldText, type LineDiff } from "@/lib/line-diff"
 import { formatDisplayDate } from "@/lib/time-utils"
-import { cn, getApiUrl } from "@/lib/utils"
+import { getApiUrl } from "@/lib/utils"
 
 import {
   VERSIONED_FIELDS,
@@ -20,6 +20,7 @@ import {
   type RecordedActor,
   type VersionedField,
 } from "./agent-history-labels"
+import { DiffLines } from "./diff-lines"
 import { usePagedList } from "./use-paged-list"
 
 export const VERSIONS_PAGE_SIZE = 50
@@ -331,31 +332,5 @@ export function AgentVersionCompare({ agentId, from, to, onClose }: AgentVersion
         </p>
       )}
     </section>
-  )
-}
-
-function DiffLines({ diff, emptyLabel }: { diff: LineDiff | null; emptyLabel: string }) {
-  if (!diff || diff.lines.length === 0) {
-    return <div className="px-3 py-2 text-xs text-muted-foreground">{emptyLabel}</div>
-  }
-  return (
-    <pre className="max-h-[480px] overflow-auto text-xs leading-5">
-      {diff.lines.map((line, index) => (
-        <div
-          key={index}
-          data-diff={line.kind}
-          className={cn(
-            "whitespace-pre-wrap break-words px-3",
-            line.kind === "added" && "bg-green-50 text-green-800 dark:bg-green-900/20 dark:text-green-300",
-            line.kind === "removed" && "bg-red-50 text-red-800 dark:bg-red-900/20 dark:text-red-300",
-          )}
-        >
-          <span className="mr-2 select-none text-muted-foreground">
-            {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
-          </span>
-          {line.text}
-        </div>
-      ))}
-    </pre>
   )
 }

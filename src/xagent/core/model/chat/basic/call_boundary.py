@@ -58,7 +58,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager
-from typing import Any, List, NamedTuple
+from typing import Any, List, NamedTuple, TypeGuard
 
 import httpx
 
@@ -238,13 +238,50 @@ def _http_status(exc: BaseException) -> int | None:
         if isinstance(metadata, dict):
             candidates.append(metadata.get("HTTPStatusCode"))
     for value in candidates:
-        if (
-            isinstance(value, int)
-            and not isinstance(value, bool)
-            and 100 <= value <= 599
-        ):
+        if _is_http_status(value):
             return value
     return None
+
+
+def _is_http_status(value: object) -> TypeGuard[int]:
+    return (
+        isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599
+    )
+
+
+# The Xinference Model API opens the upstream connection after it has sent the
+# SSE headers, so an upstream failure arrives as an ``error`` event on an HTTP
+# 200 stream, and the openai SDK raises an ``APIError`` with no status for it.
+# The frame's ``type`` is always ``upstream_error`` and its ``code`` says what
+# failed (xinference-saas docs/inference-api-errors.md, "Streaming
+# responses"). Each code stands for the status the gateway answers the same
+# failure with when its headers are not out yet: ``upstream_error`` is a
+# backend 5xx, a transport failure or a backend status it does not pass on,
+# which it answers with a 502; ``upstream_rate_limited`` is the backend's 429;
+# ``upstream_rejected`` carries the backend's 4xx in ``status``.
+_XINFERENCE_STREAM_FRAME_TYPE = "upstream_error"
+_XINFERENCE_STREAM_FRAME_STATUSES = {
+    "upstream_error": 502,
+    "upstream_rate_limited": 429,
+}
+_XINFERENCE_STREAM_REJECTED_CODE = "upstream_rejected"
+
+
+def _xinference_stream_frame_status(exc: BaseException) -> int | None:
+    """The status a Xinference stream error frame stands for, if ``exc`` is one."""
+    if getattr(exc, "type", None) != _XINFERENCE_STREAM_FRAME_TYPE:
+        return None
+    code = getattr(exc, "code", None)
+    if code == _XINFERENCE_STREAM_REJECTED_CODE:
+        body = getattr(exc, "body", None)
+        status = body.get("status") if isinstance(body, dict) else None
+        # A rejection is a backend 4xx; any other status is not one.
+        if _is_http_status(status) and 400 <= status <= 499:
+            return status
+        return None
+    if not isinstance(code, str):
+        return None
+    return _XINFERENCE_STREAM_FRAME_STATUSES.get(code)
 
 
 def _has_quota_code(exc: BaseException) -> bool:
@@ -269,17 +306,21 @@ def classify_provider_failure(exc: BaseException) -> str:
 
     Reads type names, HTTP statuses, structured quota codes, and a few
     well-known credential and quota markers anywhere in the exception chain;
-    the provider's text itself is never returned. "Exceeded your current
-    quota" alone does not make a rate limit ``provider_quota``: an ordinary
-    per-minute 429 can say it too. Anything unrecognized is
-    ``provider_error``.
+    the provider's text itself is never returned. A Xinference Model API
+    stream error frame, which arrives with no status, counts as the status it
+    stands for. "Exceeded your current quota" alone does not make a rate limit
+    ``provider_quota``: an ordinary per-minute 429 can say it too. Anything
+    unrecognized is ``provider_error``.
     """
     if is_context_length_error(exc):
         return CONTEXT_LENGTH
     causes = _chain(exc)
     names = {type(cause).__name__ for cause in causes}
     statuses = {
-        status for cause in causes if (status := _http_status(cause)) is not None
+        status
+        for cause in causes
+        if (status := _http_status(cause) or _xinference_stream_frame_status(cause))
+        is not None
     }
     if (
         names & _CREDENTIAL_ERROR_NAMES

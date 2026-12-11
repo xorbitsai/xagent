@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any, AsyncIterator, List
 
 import httpx
+import openai
 import pytest
 from botocore.exceptions import (
     ClientError,
@@ -47,11 +48,13 @@ from xagent.core.model.chat.basic.call_boundary import (
     guard_llm_calls,
     names_output_budget,
 )
+from xagent.core.model.chat.basic.openai import _model_provider_error
 from xagent.core.model.chat.error import is_context_length_error
 from xagent.core.model.chat.exceptions import (
     LLMContextLengthError,
     LLMRetryableError,
     LLMToolProtocolError,
+    ModelProviderError,
 )
 from xagent.core.model.chat.types import ChunkType, StreamChunk
 from xagent.core.model.model import ChatModelConfig
@@ -263,6 +266,36 @@ def _echo(status: int) -> HttpError:
     return HttpError(f"provider says: bad key {SECRET}", status)
 
 
+_GATEWAY_REQUEST = httpx.Request("POST", "https://gateway.example/v1/chat/completions")
+
+
+def _stream_error_frame(error: dict[str, Any]) -> dict[str, Any]:
+    """An ``error`` event a Xinference Model API stream sends after its headers.
+
+    The frame shape is from xinference-saas docs/inference-api-errors.md,
+    "Streaming responses": ``type`` is always ``upstream_error``, ``code``
+    says what failed, and only ``upstream_rejected`` carries ``status``.
+    """
+    return {
+        "message": "The upstream model stream failed.",
+        "type": "upstream_error",
+        "param": None,
+        **error,
+    }
+
+
+def _adapter_error(frame_error: dict[str, Any]) -> ModelProviderError:
+    """What the OpenAI adapter raises for that frame.
+
+    The openai SDK turns the frame into a status-less ``APIError`` whose body
+    is the frame's ``error`` object, and the adapter wraps it.
+    """
+    cause = openai.APIError(frame_error["message"], _GATEWAY_REQUEST, body=frame_error)
+    wrapped = _model_provider_error("OpenAI API error", cause)
+    wrapped.__cause__ = cause
+    return wrapped
+
+
 def _assert_safe(exc: BaseException) -> None:
     assert SECRET not in str(exc)
     assert SECRET not in repr(exc)
@@ -359,6 +392,78 @@ class TestClassification:
                 raise RuntimeError(f"adapter failed: {inner}") from inner
         except RuntimeError as outer:
             assert classify_provider_failure(outer) == CREDENTIAL_REJECTED
+
+
+class TestGatewayStreamErrorFrames:
+    """A Xinference Model API stream error frame arrives on an HTTP 200, so it
+    is classified like the response the gateway would have sent had its
+    headers not been out yet."""
+
+    @pytest.mark.parametrize(
+        ("frame", "code"),
+        [
+            # A backend 5xx, a transport failure or another backend status the
+            # gateway does not pass on: the same as the gateway's own 502.
+            ({"code": "upstream_error"}, PROVIDER_UNAVAILABLE),
+            ({"code": "upstream_rate_limited"}, RATE_LIMITED),
+            ({"code": "upstream_rate_limited", "status": 429}, RATE_LIMITED),
+            # A backend rejection: by the status the frame carries.
+            ({"code": "upstream_rejected", "status": 400}, INVALID_REQUEST),
+            ({"code": "upstream_rejected", "status": 422}, INVALID_REQUEST),
+            ({"code": "upstream_rejected", "status": 404}, MODEL_NOT_AVAILABLE),
+        ],
+        ids=[
+            "upstream-error",
+            "rate-limited",
+            "rate-limited-with-status",
+            "rejected-400",
+            "rejected-422",
+            "rejected-404",
+        ],
+    )
+    def test_a_frame_is_classified_by_the_status_it_stands_for(self, frame, code):
+        error = _adapter_error(_stream_error_frame(frame))
+        assert classify_provider_failure(error) == code
+        # The router may also see the SDK's error without the adapter's wrapper.
+        assert classify_provider_failure(error.__cause__) == code
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            # A rejection without a usable status says no more than before.
+            {"code": "upstream_rejected"},
+            {"code": "upstream_rejected", "status": "400"},
+            {"code": "upstream_rejected", "status": True},
+            # A rejection is a backend 4xx; a 5xx there is not one.
+            {"code": "upstream_rejected", "status": 503},
+            # A code this contract does not define.
+            {"code": "upstream_overloaded"},
+            # Not the gateway's stream frame: its type is not upstream_error.
+            {"code": "upstream_error", "type": "api_error"},
+        ],
+        ids=[
+            "rejected-without-status",
+            "rejected-with-text-status",
+            "rejected-with-bool-status",
+            "rejected-with-5xx-status",
+            "unknown-code",
+            "other-type",
+        ],
+    )
+    def test_anything_else_stays_unrecognized(self, frame):
+        error = _adapter_error(_stream_error_frame(frame))
+        assert classify_provider_failure(error) == PROVIDER_ERROR
+
+    def test_an_http_response_keeps_its_own_status(self):
+        # A non-streamed request gets a real status, and the gateway names
+        # a forwarded backend 4xx ``upstream_error`` too.
+        body = _stream_error_frame({"code": "upstream_error"})
+        error = openai.BadRequestError(
+            "rejected",
+            response=httpx.Response(400, request=_GATEWAY_REQUEST),
+            body=body,
+        )
+        assert classify_provider_failure(error) == INVALID_REQUEST
 
 
 class TestChat:
@@ -1331,6 +1436,15 @@ class TestRealOpenAIPath:
                     headers={"content-type": "text/event-stream"},
                     content=body.encode(),
                 )
+            elif state["mode"] == "gateway-error-frame":
+                body = (
+                    f"event: error\ndata: {json.dumps({'error': state['frame']})}\n\n"
+                )
+                response = httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=body.encode(),
+                )
             else:  # pragma: no cover - test bug
                 raise AssertionError(state["mode"])
             response.request = request
@@ -1377,6 +1491,28 @@ class TestRealOpenAIPath:
             and SECRET in (record.getMessage() + str(record.exc_info or ""))
         ]
         assert leaking == []
+
+    async def test_a_gateway_stream_failure_reads_as_an_unavailable_provider(
+        self, echo_provider
+    ):
+        echo_provider["mode"] = "gateway-error-frame"
+        echo_provider["frame"] = _stream_error_frame({"code": "upstream_error"})
+        received: list[StreamChunk] = []
+        with pytest.raises(ModelProviderError) as raised:
+            async for chunk in self._caller_llm().stream_chat(messages=MESSAGES):
+                received.append(chunk)
+        # Nothing reached the caller first, so Auto can still move the call.
+        assert received == []
+        assert classify_provider_failure(raised.value) == PROVIDER_UNAVAILABLE
+        # Recognizing the frame does not replay the request on the same model.
+        assert len(echo_provider["requests"]) == 1
+
+        guarded = guard_llm_calls(self._caller_llm(), call_scope=ScopeProbe())
+        with pytest.raises(ProviderCallError) as caught:
+            async for chunk in guarded.stream_chat(messages=MESSAGES):
+                received.append(chunk)
+        assert received == []
+        assert caught.value.code == PROVIDER_UNAVAILABLE
 
     async def test_a_mid_stream_sse_error_never_leaves_the_stream(
         self, echo_provider, recorder

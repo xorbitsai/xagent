@@ -1038,6 +1038,8 @@ def get_builtin_public_mcp_app_rows() -> list[dict[str, Any]]:
                 "pages_read_engagement",
                 "instagram_basic",
                 "instagram_content_publish",
+                # Insights tools (ITDEV-1701).
+                "instagram_manage_insights",
             ],
             "is_visible_in_connector": True,
             "launch_config": {

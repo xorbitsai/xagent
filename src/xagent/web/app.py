@@ -590,6 +590,7 @@ async def _run_trigger_dispatcher(
 
     from .models.database import get_session_local
     from .services.gmail_triggers import scan_due_gmail_watch_renewals
+    from .services.kb_recrawl import scan_due_recrawl_schedules
     from .services.triggers import (
         dispatch_pending_trigger_runs,
         scan_due_scheduled_triggers,
@@ -650,6 +651,7 @@ async def _run_trigger_dispatcher(
     loop = asyncio.get_running_loop()
     next_gmail_watch_scan_at = 0.0
     next_preview_run_reap_at = 0.0
+    next_recrawl_scan_at = 0.0
     tick_paused = False
     while True:
         if not await tick_allowed("trigger-dispatcher"):
@@ -732,6 +734,28 @@ async def _run_trigger_dispatcher(
                         )
                 finally:
                     db.close()
+
+            # After the trigger dispatch, with its own error handling, so a
+            # failing scan never delays or fails it. The scan runs its blocking
+            # steps through run_tracked itself.
+            if tick is not None and now >= next_recrawl_scan_at:
+                try:
+                    recrawls = await scan_due_recrawl_schedules()
+                    if recrawls:
+                        logger.info(
+                            "Trigger dispatcher queued %s scheduled website import(s)",
+                            recrawls,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Scheduled website import scan failed: %s", exc, exc_info=True
+                    )
+                finally:
+                    next_recrawl_scan_at = (
+                        now + get_background_job_sweep_interval_seconds()
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

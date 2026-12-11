@@ -197,6 +197,12 @@ from ..services.kb_ingest_targets import (
     tombstone_kb_ingest_target,
     tombstone_kb_ingest_targets_for_collection,
 )
+from ..services.kb_recrawl import (
+    delete_recrawl_schedule,
+    read_recrawl_schedule,
+    recrawl_available,
+    set_recrawl_frequency,
+)
 from ..services.kb_reference_protection import (
     ADMISSION_BUSY_MESSAGE,
     ADMISSION_CONFLICT_MESSAGE,
@@ -6051,6 +6057,96 @@ async def create_ingest_web_job(
         raise
 
 
+class RecrawlScheduleUpdate(BaseModel):
+    """Request body for ``PUT .../recrawl-schedule``."""
+
+    frequency: Literal["off", "daily", "weekly"]
+
+
+async def _recrawl_schedule_response(
+    collection: str, storage_user_id: int
+) -> Dict[str, Any]:
+    available, schedule = await asyncio.gather(
+        asyncio.to_thread(recrawl_available),
+        asyncio.to_thread(read_recrawl_schedule, collection, storage_user_id),
+    )
+    return {"available": available, **schedule}
+
+
+async def _authorize_recrawl_schedule(
+    db: Session, actor: User, collection_name: str
+) -> tuple[str, int]:
+    """Check edit access to an existing collection; return its name and tenant.
+
+    The second step matters: with no team hook match the first one falls back to
+    the caller's own account, which says nothing about whether the caller can
+    see the collection.
+    """
+    try:
+        safe_collection = sanitize_path_component(collection_name, "collection")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Invalid collection name: {exc}"
+        ) from exc
+    effective_user, _ = _effective_knowledge_base_user(
+        db, actor, safe_collection, action="edit"
+    )
+    await _ensure_collection_access(safe_collection, effective_user, allow_create=False)
+    return safe_collection, int(effective_user.id)
+
+
+@kb_router.get("/collections/{collection_name}/recrawl-schedule")
+async def get_recrawl_schedule_api(
+    collection_name: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return the scheduled website re-import settings of a collection."""
+    collection, storage_user_id = await _authorize_recrawl_schedule(
+        db, _user, collection_name
+    )
+    return await _recrawl_schedule_response(collection, storage_user_id)
+
+
+@kb_router.put("/collections/{collection_name}/recrawl-schedule")
+async def put_recrawl_schedule_api(
+    collection_name: str,
+    body: RecrawlScheduleUpdate,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Turn the scheduled website re-import on or off.
+
+    The schedule replays the latest successful manual website import, so
+    turning it on needs one to exist (409). Turning it off is always allowed.
+    """
+    collection, storage_user_id = await _authorize_recrawl_schedule(
+        db, _user, collection_name
+    )
+    if body.frequency != "off":
+        if not await asyncio.to_thread(recrawl_available):
+            raise HTTPException(
+                status_code=503, detail="Background job queue is unavailable"
+            )
+        await _ensure_background_job_queue_available_async()
+    recorded = await asyncio.to_thread(
+        set_recrawl_frequency,
+        collection,
+        storage_user_id,
+        int(_user.id),
+        body.frequency,
+    )
+    if not recorded:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This knowledge base has no website import yet. Import from a "
+                "website once, then turn on scheduled updates."
+            ),
+        )
+    return await _recrawl_schedule_response(collection, storage_user_id)
+
+
 class BatchDeleteCollectionsRequest(BaseModel):
     """Request body for batch delete collections."""
 
@@ -6559,6 +6655,17 @@ def _perform_kb_collection_delete(
         ) from exc
 
 
+async def _drop_recrawl_schedule(collection: str) -> None:
+    """Delete ``collection``'s scheduled re-import before checking for imports.
+
+    It must run before ``_reject_if_kb_ingesting``: once the row is gone no
+    scan can start another import, so the check that follows sees every import
+    there will be. The row is deleted in its own session and transaction, never
+    the caller's, which may already hold hook writes that a rollback undoes.
+    """
+    await asyncio.to_thread(delete_recrawl_schedule, collection)
+
+
 def _reject_if_kb_ingesting(db: Session, collection: str) -> None:
     """Raise 409 while a background ingest job is still writing ``collection``.
 
@@ -6620,6 +6727,7 @@ async def delete_collection_api(
     # A config-only delete removes just the caller's config row; only the data path is gated.
     if delete_mode == "full":
         await ensure_collection_writable_async(safe_collection)
+        await _drop_recrawl_schedule(safe_collection)
         _reject_if_kb_ingesting(db, safe_collection)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
@@ -6686,6 +6794,7 @@ async def batch_delete_collections_api(
                     # A config-only delete removes just the caller's config row; gate data deletes only.
                     if delete_mode == "full":
                         await ensure_collection_writable_async(safe_name)
+                        await _drop_recrawl_schedule(safe_name)
                         _reject_if_kb_ingesting(db, safe_name)
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
@@ -7631,6 +7740,7 @@ async def rename_collection_api(
 
     # A frozen row can outlive its collection, so an absent target may still be frozen.
     await ensure_collection_writable_async(safe_new_collection)
+    await _drop_recrawl_schedule(safe_old_collection)
     _reject_if_kb_ingesting(db, safe_old_collection)
     physical_rename_results = {}
     renamed_owner_ids: list[int] = []

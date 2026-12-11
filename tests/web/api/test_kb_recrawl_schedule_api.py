@@ -1,0 +1,256 @@
+# ruff: noqa: F811
+"""Settings endpoints of the scheduled website re-import, and the delete and
+rename paths that remove a collection's schedule first.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import ExitStack
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import event
+
+import xagent.web.api.kb as kb_module
+from tests.web.api.test_kb_reject_during_ingest import (
+    _delete_patches,
+    _rename_patches,
+    _user,
+)
+from tests.web.test_kb_recrawl_schedule import (  # noqa: F401
+    SessionLocal,
+    add_job,
+    add_row,
+    get_row,
+)
+from xagent.web.api.kb import (
+    BatchDeleteCollectionsRequest,
+    batch_delete_collections_api,
+    delete_collection_api,
+    kb_router,
+    rename_collection_api,
+)
+from xagent.web.auth_dependencies import get_current_user
+from xagent.web.models.background_job import BackgroundJob
+from xagent.web.models.database import get_db
+from xagent.web.models.user import User
+from xagent.web.services import kb_recrawl
+from xagent.web.services.knowledge_base_team_scope import KnowledgeBaseAccess
+
+URL = "/api/kb/collections/kb/recrawl-schedule"
+
+
+@pytest.fixture
+def queue(monkeypatch) -> SimpleNamespace:
+    state = SimpleNamespace(broker=True, worker=True, dispatcher=True)
+
+    def available(*, check_worker: bool = False) -> bool:
+        return state.broker and (state.worker or not check_worker)
+
+    monkeypatch.setattr(kb_recrawl, "is_background_job_enqueue_available", available)
+    monkeypatch.setattr(kb_module, "is_background_job_enqueue_available", available)
+    monkeypatch.setattr(
+        kb_recrawl, "get_trigger_dispatcher_enabled", lambda: state.dispatcher
+    )
+    return state
+
+
+@pytest.fixture
+def raw_client(SessionLocal, queue) -> TestClient:  # noqa: F811
+    app = FastAPI()
+    app.include_router(kb_router)
+    actor = User(id=1, username="owner", email="o@example.com", is_admin=False)
+    app.dependency_overrides[get_current_user] = lambda: actor
+
+    def _get_db() -> Iterator[Any]:
+        session = SessionLocal()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _get_db
+    return TestClient(app)
+
+
+@pytest.fixture
+def client(raw_client) -> Iterator[TestClient]:
+    """A client for whom the collection is visible."""
+    with patch.object(kb_module, "_ensure_collection_access", new=AsyncMock()):
+        yield raw_client
+
+
+def test_get_without_a_row_never_reads_jobs(client, SessionLocal):
+    statements: list[str] = []
+    engine = SessionLocal.kw["bind"]
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda c, cur, stmt, *a: statements.append(stmt),
+    )
+    body = client.get(URL).json()
+    assert body["source_available"] is False and body["frequency"] == "off"
+    assert body["available"] is True
+    assert not [s for s in statements if "background_jobs" in s]
+    assert client.put(URL, json={"frequency": "daily"}).status_code == 409
+
+
+def test_row_of_another_account_does_not_count(client, SessionLocal):
+    add_row(SessionLocal, storage=3, opener=3)
+    response = client.get(URL)
+    assert response.json()["source_available"] is False
+    assert "example.com" not in response.text
+    assert client.put(URL, json={"frequency": "daily"}).status_code == 409
+    assert get_row(SessionLocal).frequency == "daily"  # untouched by the PUT
+
+
+def test_enable_change_and_disable(client, SessionLocal):
+    add_row(SessionLocal, frequency="off", next_run_at=None)
+    body = client.put(URL, json={"frequency": "daily"}).json()
+    assert body["frequency"] == "daily" and body["next_run_at"] is not None
+    first = get_row(SessionLocal).next_run_at
+    client.put(URL, json={"frequency": "daily"})
+    assert get_row(SessionLocal).next_run_at == first
+    client.put(URL, json={"frequency": "off"})
+    row = get_row(SessionLocal)
+    assert (row.frequency, row.next_run_at) == ("off", None)
+    assert row.start_url == "https://example.com"
+
+
+def test_queue_down_refuses_enable_only(client, SessionLocal, queue):
+    add_row(SessionLocal, frequency="off", next_run_at=None)
+    queue.broker = False
+    assert client.put(URL, json={"frequency": "daily"}).status_code == 503
+    assert client.put(URL, json={"frequency": "off"}).status_code == 200
+
+
+@pytest.mark.parametrize("cause", ["no-worker", "dispatcher-off"])
+def test_unavailable_backend(client, SessionLocal, queue, cause):
+    add_row(SessionLocal, frequency="off", next_run_at=None)
+    if cause == "no-worker":
+        queue.worker = False
+    else:
+        queue.dispatcher = False
+    assert client.get(URL).json()["available"] is False
+    assert client.put(URL, json={"frequency": "daily"}).status_code == 503
+    assert client.put(URL, json={"frequency": "off"}).status_code == 200
+
+
+def test_viewer_without_edit_right_is_refused(client, SessionLocal):
+    add_row(SessionLocal)
+    read_only = KnowledgeBaseAccess(name="kb", storage_user_id=1, can_edit=False)
+    with patch.object(
+        kb_module, "resolve_knowledge_base_access", return_value=read_only
+    ):
+        assert client.get(URL).status_code == 403
+        assert client.put(URL, json={"frequency": "off"}).status_code == 403
+
+
+def test_non_member_is_refused_without_leaking_the_url(
+    raw_client,
+    SessionLocal,  # noqa: F811
+):
+    add_row(SessionLocal)
+    unlisted = AsyncMock(return_value=MagicMock(collections=[], status="success"))
+    with patch.object(kb_module, "_list_collections_with_retry", new=unlisted):
+        got = raw_client.get(URL)
+        put = raw_client.put(URL, json={"frequency": "off"})
+    assert (got.status_code, put.status_code) == (403, 403)
+    assert "example.com" not in got.text + put.text
+    assert get_row(SessionLocal).frequency == "daily"
+
+
+# ---- delete and rename remove the schedule first ------
+
+
+async def test_full_delete_and_batch_delete_remove_the_row(SessionLocal):
+    add_row(SessionLocal, "kb")
+    add_row(SessionLocal, "busy")
+    add_job(SessionLocal, "busy", "running")
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            _delete_patches(stack, _user(admin=True), "full")
+            await delete_collection_api(
+                collection_name="kb", _user=_user(admin=True), db=db
+            )
+        assert get_row(SessionLocal, "kb") is None
+        with (
+            ExitStack() as stack,
+            patch.object(kb_module, "pending_collection_async") as p,
+        ):
+            p.return_value.__aenter__ = AsyncMock()
+            p.return_value.__aexit__ = AsyncMock(return_value=False)
+            _delete_patches(stack, _user(admin=True), "full")
+            result = await batch_delete_collections_api(
+                body=BatchDeleteCollectionsRequest(collection_names=["busy"]),
+                _user=_user(admin=True),
+                db=db,
+            )
+        assert result.failed[0].name == "busy"
+        # The refusal comes after the schedule was removed.
+        assert get_row(SessionLocal, "busy") is None
+    finally:
+        db.close()
+
+
+async def test_rename_removes_the_row_of_the_old_name(SessionLocal):
+    add_row(SessionLocal, "kb")
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            _rename_patches(stack)
+            await rename_collection_api(
+                collection_name="kb", new_name="kb2", _user=_user(admin=False), db=db
+            )
+    finally:
+        db.close()
+    assert get_row(SessionLocal, "kb") is None
+
+
+async def test_config_only_delete_keeps_the_row(SessionLocal):
+    add_row(SessionLocal, "kb")
+    db = SessionLocal()
+    try:
+        with ExitStack() as stack:
+            _delete_patches(stack, _user(admin=False), "config_only")
+            await delete_collection_api(
+                collection_name="kb", _user=_user(admin=False), db=db
+            )
+    finally:
+        db.close()
+    assert get_row(SessionLocal, "kb") is not None
+
+
+async def test_hook_writes_are_rolled_back_but_schedule_removal_stays(
+    SessionLocal,
+):
+    add_row(SessionLocal, "kb")
+    db = SessionLocal()
+
+    def hook_writes(session, user_id, name):
+        session.add(
+            BackgroundJob(
+                user_id=1, job_type="x", queue="q", status="failed", payload={}
+            )
+        )
+        session.flush()
+
+    try:
+        with ExitStack() as stack:
+            mocks = _delete_patches(stack, _user(admin=True), "full")
+            mocks["hook"].side_effect = hook_writes
+            mocks["perform"].return_value = MagicMock(status="error", message="x")
+            await delete_collection_api(
+                collection_name="kb", _user=_user(admin=True), db=db
+            )
+    finally:
+        db.close()
+    assert get_row(SessionLocal, "kb") is None
+    with SessionLocal() as check:
+        assert check.query(BackgroundJob).count() == 0

@@ -31,7 +31,9 @@ from xagent.web.models.background_job import (
     BackgroundJobType,
 )
 from xagent.web.models.database import get_db
+from xagent.web.models.kb_web_recrawl_schedule import KBWebRecrawlSchedule
 from xagent.web.models.user import User
+from xagent.web.services import kb_recrawl
 from xagent.web.services.background_jobs import find_active_kb_ingest_job
 from xagent.web.services.knowledge_base_team_scope import KnowledgeBaseAccess
 
@@ -45,14 +47,18 @@ IMPORTING_409 = (
 
 
 @pytest.fixture
-def session_factory() -> Iterator[sessionmaker[Session]]:
+def session_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[sessionmaker[Session]]:
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
     BackgroundJob.__table__.create(engine)  # type: ignore[attr-defined]
-    yield sessionmaker(bind=engine)
+    # Delete and rename first remove the collection's schedule row.
+    KBWebRecrawlSchedule.__table__.create(engine)  # type: ignore[attr-defined]
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(kb_recrawl, "get_session_local", lambda: factory)
+    yield factory
     engine.dispose()
 
 

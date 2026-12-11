@@ -362,9 +362,10 @@ def facebook_list_post_comments(page_id: str, post_id: str, limit: int = 10) -> 
     oldest first. Graph is asked for the newest first but may rank them
     instead, so the comments not returned are not necessarily older than
     those returned. "complete" is false when the post has more top-level
-    comments than were returned: call again with a larger limit (up to 100);
-    if "complete" is still false, say that this post's comments were not all
-    checked, and do not say that none of them matches a question.
+    comments than were returned: call again with limit=100 if a smaller limit
+    was used; if "complete" is still false at 100, say that this post's
+    comments were not all checked, and do not say that none of them matches a
+    question.
 
     Each comment carries "reply_count" (as Graph counts it) and
     "page_replied":

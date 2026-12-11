@@ -23,7 +23,6 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Any, Iterator, cast
 
 from sqlalchemy import case
@@ -31,6 +30,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...config import get_background_job_max_retries, get_trigger_dispatcher_enabled
+from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
+    resolve_ingestion_model_ids,
+)
 from ..models.background_job import (
     BackgroundJob,
     BackgroundJobStatus,
@@ -51,6 +53,7 @@ from .background_jobs import (
     queue_for_job_type,
 )
 from .knowledge_base_team_scope import resolve_knowledge_base_access
+from .quota_hooks import get_standalone_gate
 from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,8 @@ REASON_QUOTA_EXCEEDED = "quota_exceeded"
 
 SCAN_BATCH_SIZE = 20
 SCAN_BUDGET_SECONDS = 20.0
+# Kept back from the budget for postponing a row the scan gave up on.
+RECOVERY_RESERVE_SECONDS = 2.0
 POSTPONE = timedelta(seconds=300)
 
 
@@ -365,7 +370,8 @@ class _Due:
     """A due row as read by the scan; ``seen`` is the ``next_run_at`` it saw.
 
     ``enabled_by_user_id`` is None once the user who turned the schedule on
-    was deleted.
+    was deleted; ``source_job_id`` is None once the import the parameters
+    came from was deleted.
     """
 
     id: int
@@ -373,6 +379,7 @@ class _Due:
     storage_user_id: int
     enabled_by_user_id: int | None
     frequency: str
+    source_job_id: str | None
     seen: datetime
     crawl_config: dict[str, Any]
     ingestion_config: dict[str, Any]
@@ -400,6 +407,9 @@ def _load_due(now: datetime) -> list[_Due]:
                     None if r.enabled_by_user_id is None else int(r.enabled_by_user_id)
                 ),
                 frequency=str(r.frequency),
+                source_job_id=(
+                    None if r.source_job_id is None else str(r.source_job_id)
+                ),
                 seen=cast(datetime, r.next_run_at),
                 crawl_config=dict(r.crawl_config),
                 ingestion_config=dict(r.ingestion_config),
@@ -409,16 +419,25 @@ def _load_due(now: datetime) -> list[_Due]:
 
 
 def _seen_filter(row: _Due) -> tuple[Any, ...]:
-    """Match the row only while it is as the scan read it.
+    """Match the row only while every column another writer sets is as read.
 
-    ``next_run_at`` alone is not enough: re-saving the same frequency keeps
-    ``next_run_at`` but makes the saving user the opener. A NULL opener
-    compares as ``IS NULL``.
+    The settings endpoint sets ``frequency``, ``next_run_at`` and
+    ``enabled_by_user_id``. The import worker sets ``source_job_id`` together
+    with the parameters it records, and, when it takes the row over for
+    another account, ``storage_user_id`` and the schedule columns. Every scan
+    write, the claim included, goes through this filter, so it never acts on
+    settings or parameters that were replaced after the read. A NULL opener
+    or source compares as ``IS NULL``; a source cleared because its job was
+    deleted makes that round's write match nothing, and the next scan reads
+    the row again.
     """
     return (
         Schedule.id == row.id,
         Schedule.next_run_at == row.seen,
+        Schedule.frequency == row.frequency,
         Schedule.enabled_by_user_id == row.enabled_by_user_id,
+        Schedule.storage_user_id == row.storage_user_id,
+        Schedule.source_job_id == row.source_job_id,
     )
 
 
@@ -491,12 +510,32 @@ def _settle_membership(row: _Due, listed: bool, mismatch: bool) -> bool:
     return False
 
 
+def _resolve_model_ids(row: _Due) -> tuple[str, ...]:
+    """The embedding model ids the usage gate is asked about (blocking).
+
+    The resolution a manual import makes (``resolve_ingestion_model_ids``,
+    as ``api.kb._resolve_kb_ingestion_models`` calls it), for the row's
+    storage account. It may write the collection's metadata (its access
+    time, an inferred model binding), so the scan runs it through
+    ``run_tracked``.
+    """
+    return resolve_ingestion_model_ids(
+        row.collection,
+        ingestion_config={
+            "embedding_model_id": row.ingestion_config.get("embedding_model_id")
+        },
+        user_id=row.storage_user_id,
+        is_admin=False,
+    )
+
+
 def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
     """Claim this round and create its job in one transaction, then enqueue it.
 
     An unfinished import of the collection postpones the row instead. The job
     row goes in first: ``last_job_id`` is a foreign key to it. Losing the
-    claim (another process, or the user changed the row) undoes the job.
+    claim (another process claimed the round, or a setting or the recorded
+    source changed since the read) undoes the job.
     """
     seen_key = _utc(row.seen).isoformat()
     next_run = _utc(row.seen) + INTERVALS[row.frequency]
@@ -540,7 +579,7 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
             return False
         claimed = (
             db.query(Schedule)
-            .filter(*_seen_filter(row), Schedule.frequency == row.frequency)
+            .filter(*_seen_filter(row))
             .update(
                 {Schedule.next_run_at: next_run, Schedule.last_job_id: job_id},
                 synchronize_session=False,
@@ -588,11 +627,11 @@ async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> boo
     ):
         return False
     try:
-        _, model_ids = await kb_api._resolve_kb_ingestion_models(
-            row.collection,
-            {"embedding_model_id": row.ingestion_config.get("embedding_model_id")},
-            SimpleNamespace(id=row.storage_user_id, is_admin=False),
-        )
+        # No gate registered: nothing to ask about, so nothing is resolved
+        # (as for a manual import).
+        model_ids: tuple[str, ...] = ()
+        if get_standalone_gate() is not None:
+            model_ids = await run_tracked(_resolve_model_ids, row)
         await check_standalone_gate_async(
             opener, "kb_ingest_web_job", model_ids=model_ids
         )
@@ -602,26 +641,67 @@ async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> boo
     return await run_tracked(_create_job_and_enqueue, row, _now())
 
 
+async def _postpone_within(row: _Due, deadline: float) -> None:
+    """Postpone a row the scan gave up on, waiting no longer than the reserve.
+
+    The wait ends at ``RECOVERY_RESERVE_SECONDS`` or at ``deadline``,
+    whichever comes first. The postpone stays a tracked worker: if the wait
+    ends first, its thread keeps its count until the write returns, so
+    ``app.retire_writers`` still waits for it.
+    """
+    timeout = min(RECOVERY_RESERVE_SECONDS, deadline - time.monotonic())
+    try:
+        await asyncio.wait_for(run_tracked(_postpone, row), timeout=timeout)
+    except TimeoutError:
+        logger.warning(
+            "Recrawl row %s not postponed within the scan's time budget; the "
+            "write may still land, otherwise the next scan takes the row again",
+            row.id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not postpone recrawl row %s", row.id)
+
+
 async def scan_due_recrawl_schedules() -> int:
     """Create a job for each due schedule; return how many were created.
 
-    Handles at most ``SCAN_BATCH_SIZE`` rows. No row is awaited past
-    ``SCAN_BUDGET_SECONDS`` from the start of the scan: a row still running
-    then is postponed like a failing one, and the rest wait for the next
-    scan. A row that fails for any reason is postponed so it cannot starve
-    the rows behind it.
+    Handles at most ``SCAN_BATCH_SIZE`` rows and returns within
+    ``SCAN_BUDGET_SECONDS`` of its start, whatever a database step waits on:
+    reading the due rows and working on each row stop being awaited
+    ``RECOVERY_RESERVE_SECONDS`` before that, and the postpone of a row that
+    failed or ran out of time is awaited for at most that reserve. A row that
+    fails for any reason is postponed so it cannot starve the rows behind it;
+    the rows left over wait for the next scan.
+
+    The scan's own writes and the model resolution run through
+    ``run_tracked``, so a step the scan stopped waiting for, or one a cancel
+    cut short, stays counted until its thread returns, and
+    ``app.retire_writers`` waits for it. The collection listing runs on the
+    listing helper's own threads, which only write when the LanceDB metadata
+    tables are missing (they exist once a manual import has succeeded).
     """
-    started = time.monotonic()
+    deadline = time.monotonic() + SCAN_BUDGET_SECONDS
+    work_deadline = deadline - RECOVERY_RESERVE_SECONDS
     created = 0
     listed_by_account: dict[int, set[str]] = {}
-    for row in await run_tracked(_load_due, _now()):
-        remaining = SCAN_BUDGET_SECONDS - (time.monotonic() - started)
+    try:
+        due = await asyncio.wait_for(
+            run_tracked(_load_due, _now()), timeout=work_deadline - time.monotonic()
+        )
+    except TimeoutError:
+        logger.warning(
+            "Recrawl scan stopped: reading the due rows took longer than its "
+            "time budget"
+        )
+        return 0
+    for row in due:
+        remaining = work_deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
-            # wait_for stops waiting; a step already running in a thread
-            # finishes on its own, and its write still matches only the row
-            # as read, so it cannot undo the postpone below or vice versa.
+            # wait_for stops waiting, not the thread. A schedule-row write
+            # still running matches only the row as read (_seen_filter), so
+            # it and the postpone below cannot both apply.
             if await asyncio.wait_for(
                 _process_due(row, listed_by_account), timeout=remaining
             ):
@@ -633,8 +713,5 @@ async def scan_due_recrawl_schedules() -> int:
                 exc,
                 exc_info=True,
             )
-            try:
-                await run_tracked(_postpone, row)
-            except Exception:  # noqa: BLE001
-                logger.warning("Could not postpone recrawl row %s", row.id)
+            await _postpone_within(row, deadline)
     return created

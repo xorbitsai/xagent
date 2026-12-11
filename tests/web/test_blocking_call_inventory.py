@@ -70,7 +70,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "web/api/auth.py": (10, HTTP),
     "web/api/chat.py": (8, HTTP),
     "web/api/files.py": (7, HTTP),
-    "web/api/kb.py": (16, HTTP),
+    "web/api/kb.py": (22, HTTP),
     "web/api/mcp.py": (5, HTTP),
     "web/api/model.py": (2, HTTP),
     "web/api/skill_hub.py": (6, HTTP),

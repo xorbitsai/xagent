@@ -1066,3 +1066,225 @@ def test_instagram_login_permission_error_names_the_business_scope(
 
     assert result["status"] == "error"
     assert "instagram_business_manage_insights" in result["message"]
+
+
+def _media_then(insight_responses):
+    """Respond to the media list with m1..mN, then each post's insights."""
+    responses = iter(insight_responses)
+
+    def respond(**kwargs):
+        if kwargs["url"].endswith("/media"):
+            return MockResponse(
+                {"data": [{"id": f"m{i + 1}"} for i in range(len(insight_responses))]}
+            )
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    "failure, reason",
+    [
+        (requests.ReadTimeout("read timed out"), "read timed out"),
+        (requests.ConnectionError("connection reset"), "connection reset"),
+        (_graph_error(4, "(#4) Application request limit reached"), "limit reached"),
+        (_graph_error(613, "(#613) Calls within one hour exceeded"), "exceeded"),
+    ],
+)
+def test_list_media_insights_keeps_what_it_read_when_the_next_call_cannot_work(
+    monkeypatch, failure, reason
+):
+    """A failure every later post would hit too stops the loop, not the result."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 7)]}),
+                failure,
+                MockResponse({"data": [_insight("reach", 9)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=3))
+
+    assert result["status"] == "success"
+    assert result["complete"] is False
+    assert reason in result["stopped_reason"]
+    first, second, third = result["media"]
+    assert first["insights"] == {"reach": 7}
+    assert "insights" not in second and "insights_error" not in second
+    assert "insights" not in third
+    assert mock_request.call_count == 3
+
+
+def test_list_media_insights_completes_when_every_call_works(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 7)]}),
+                MockResponse({"data": [_insight("reach", 9)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["complete"] is True
+    assert "stopped_reason" not in result
+    assert [item["insights"] for item in result["media"]] == [
+        {"reach": 7},
+        {"reach": 9},
+    ]
+
+
+def test_list_media_insights_starts_no_call_it_cannot_finish(monkeypatch):
+    """Less than the minimum left: the call would only time out."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    budget = instagram.MEDIA_INSIGHTS_BUDGET_SECONDS
+    floor = instagram.MIN_MEDIA_INSIGHTS_CALL_SECONDS
+    clock = iter([0.0, budget - floor, budget - floor + 0.5])
+    monkeypatch.setattr(instagram.time, "monotonic", lambda: next(clock))
+    mock_request = Mock(
+        side_effect=_media_then(
+            [
+                MockResponse({"data": [_insight("reach", 1)]}),
+                MockResponse({"data": [_insight("reach", 2)]}),
+            ]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=2))
+
+    assert result["media"][0]["insights"] == {"reach": 1}
+    assert "insights" not in result["media"][1]
+    assert result["stopped_reason"] == "time budget spent"
+    assert mock_request.call_args.kwargs["timeout"] == floor
+
+
+def test_list_media_insights_redacts_tokens_in_post_errors(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock(
+        side_effect=_media_then(
+            [_graph_error(100, "(#100) Bad request for token user-token")]
+        )
+    )
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("ig-1", limit=1))
+
+    assert "user-token" not in json.dumps(result)
+    assert "[redacted]" in result["media"][0]["insights_error"]
+
+
+def test_instagram_login_list_insights_stops_when_composio_refuses(
+    monkeypatch, instagram_login_env
+):
+    """A Composio refusal (rate limit, bad key) would repeat for every post."""
+    refusal = MockResponse(
+        {"error": {"slug": "rate_limited", "message": "Too many requests"}},
+        status_code=429,
+    )
+    responses = iter(
+        [
+            _proxied({"data": [{"id": "m1"}, {"id": "m2"}]}),
+            _proxied({"data": [_insight("reach", 3)]}),
+            refusal,
+        ]
+    )
+    mock_request = Mock(side_effect=lambda **kwargs: next(responses))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(instagram.instagram_list_media_insights("1784140000"))
+
+    assert result["complete"] is False
+    assert "rate_limited" in result["stopped_reason"]
+    assert result["media"][0]["insights"] == {"reach": 3}
+    assert "insights_error" not in result["media"][1]
+
+
+@pytest.mark.parametrize("code", [199, 300])
+def test_insights_errors_outside_the_permission_range_get_no_hint(monkeypatch, code):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    monkeypatch.setattr(
+        instagram.requests,
+        "request",
+        Mock(return_value=_graph_error(code, "(#%d) Something else" % code)),
+    )
+
+    result = _payload(instagram.instagram_get_media_insights("media-1"))
+
+    assert "instagram_manage_insights" not in result["message"]
+
+
+@pytest.mark.parametrize("code", [200, 299])
+def test_insights_permission_range_edges_get_the_hint(monkeypatch, code):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    monkeypatch.setattr(
+        instagram.requests,
+        "request",
+        Mock(return_value=_graph_error(code, "(#%d) Permissions error" % code)),
+    )
+
+    result = _payload(instagram.instagram_get_media_insights("media-1"))
+
+    assert "instagram_manage_insights" in result["message"]
+
+
+def test_get_media_insights_explains_retired_impressions_metric(monkeypatch):
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    mock_request = Mock()
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_media_insights("m1", metrics=["impressions"])
+    )
+
+    assert result["status"] == "error"
+    assert "views" in result["message"]
+    mock_request.assert_not_called()
+
+
+def test_audience_demographics_reads_keys_without_a_timeframe_dimension(
+    monkeypatch,
+):
+    """dimension_keys may list the breakdown alone; values follow its position."""
+    monkeypatch.setenv("META_ACCESS_TOKEN", "user-token")
+    body = {
+        "data": [
+            {
+                "name": "follower_demographics",
+                "total_value": {
+                    "breakdowns": [
+                        {
+                            "dimension_keys": ["gender"],
+                            "results": [
+                                {"dimension_values": ["M"], "value": 4},
+                                {"dimension_values": ["F"], "value": 6},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    mock_request = Mock(return_value=MockResponse(body))
+    monkeypatch.setattr(instagram.requests, "request", mock_request)
+
+    result = _payload(
+        instagram.instagram_get_audience_demographics(
+            "ig-1", breakdowns=["Gender"], timeframe="THIS_WEEK"
+        )
+    )
+
+    assert result["demographics"] == {
+        "gender": [{"value": "F", "followers": 6}, {"value": "M", "followers": 4}]
+    }
+    assert mock_request.call_args.kwargs["params"]["timeframe"] == "this_week"

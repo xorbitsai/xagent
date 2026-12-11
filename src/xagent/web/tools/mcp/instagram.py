@@ -62,12 +62,22 @@ DEFAULT_MEDIA_INSIGHT_METRICS = (
     "views",
     "total_interactions",
 )
-# Metrics Meta has removed, and what replaces them.
-_RETIRED_MEDIA_METRICS = {"plays": "views"}
+# Metrics Meta removed in v22.0 (April 2025); views replaces them.
+_RETIRED_MEDIA_METRICS = {
+    "plays": "views",
+    "impressions": "views",
+    "video_views": "views",
+    "clips_replays_count": "views",
+    "ig_reels_aggregated_all_plays_count": "views",
+}
 MAX_MEDIA_INSIGHTS_POSTS = 25
 # One insights call per post: stop starting new calls once this is spent and
 # return what was read.
 MEDIA_INSIGHTS_BUDGET_SECONDS = 60.0
+# A call with less time than this left would most likely time out.
+MIN_MEDIA_INSIGHTS_CALL_SECONDS = 5.0
+# Graph throttling codes: the next post would be throttled too.
+_GRAPH_RATE_LIMIT_CODES = frozenset({4, 17, 32, 613})
 AUDIENCE_BREAKDOWNS = ("age", "gender", "country", "city")
 # Meta dropped last_14_days, last_30_days, last_90_days and prev_month for
 # demographics in v20.0.
@@ -80,8 +90,8 @@ AUDIENCE_UNAVAILABLE_NOTE = (
 # its message says so (it also means "not enough viewers" on a story).
 _INSIGHTS_PERMISSION_HINT = (
     "The Instagram connection was not granted access to insights ({scope}). "
-    "Reconnect Instagram and allow it. If it is still refused, the "
-    "administrator must add {scope} to the app's Instagram login settings."
+    "Reconnect Instagram and allow it. If it is still refused, this "
+    "deployment does not request {scope} yet; an administrator must add it."
 )
 
 
@@ -110,6 +120,12 @@ def _is_insights_permission_error(error: GraphAPIError) -> bool:
     if 200 <= code <= 299:
         return True
     return code == 10 and "permission" in str(body.get("message", "")).lower()
+
+
+def _is_rate_limited(error: GraphAPIError) -> bool:
+    details = error.details
+    body = details.get("error") if isinstance(details, dict) else None
+    return isinstance(body, dict) and body.get("code") in _GRAPH_RATE_LIMIT_CODES
 
 
 def _insights_error(error: GraphAPIError) -> str:
@@ -417,8 +433,8 @@ def instagram_get_media_insights(
 
     Defaults to reach, saved, likes, comments, shares, views and
     total_interactions, which suit feed posts and Reels. Pass ``metrics`` for
-    others (for a Reel, ig_reels_avg_watch_time; for a story, reach, views,
-    replies, shares, navigation). Meta removed ``plays``: use ``views``.
+    others (for a Reel, ig_reels_avg_watch_time). Meta removed ``plays`` and
+    ``impressions``: use ``views``.
     Media inside a carousel have no insights; ask for the carousel itself.
     Values can lag up to 48 hours. Needs the connection's insights permission.
     """
@@ -444,8 +460,9 @@ def instagram_list_media_insights(
     Returns the same fields as instagram_list_media plus ``insights`` per
     post (metrics as in instagram_get_media_insights). At most 25 posts. A
     post whose insights Meta refuses carries ``insights_error`` instead.
-    ``complete`` is false when the time budget ran out before every post was
-    read; those posts have neither key.
+    ``complete`` is false when reading stopped early (time budget spent, rate
+    limit, network or Composio failure; ``stopped_reason`` says which); the
+    posts not reached have neither key.
     """
     try:
         names = _media_metrics(metrics)
@@ -464,11 +481,14 @@ def instagram_list_media_insights(
             if isinstance(data, list)
             else []
         )
-        complete = True
+        # Each post's failure is sorted once: a failure the next post would
+        # hit too (permission, throttling, network, Composio) ends the loop;
+        # only a refusal about this post is recorded on it.
+        stopped_reason: str | None = None
         for item in media:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                complete = False
+            if remaining < MIN_MEDIA_INSIGHTS_CALL_SECONDS:
+                stopped_reason = "time budget spent"
                 break
             try:
                 item["insights"] = _read_media_insights(
@@ -479,12 +499,21 @@ def instagram_list_media_insights(
             except GraphAPIError as e:
                 if _is_insights_permission_error(e):
                     raise
+                if isinstance(e, meta_graph.ComposioProxyError) or _is_rate_limited(e):
+                    stopped_reason = _redact_secrets(str(e), e.sensitive_values)
+                    break
                 item["insights_error"] = _redact_secrets(str(e), e.sensitive_values)
-        return _success(
-            media=media,
-            next_link=(result.get("paging") or {}).get("next"),
-            complete=complete,
-        )
+            except requests.RequestException as e:
+                stopped_reason = _redact_secrets(str(e))
+                break
+        payload: dict[str, Any] = {
+            "media": media,
+            "next_link": (result.get("paging") or {}).get("next"),
+            "complete": stopped_reason is None,
+        }
+        if stopped_reason is not None:
+            payload["stopped_reason"] = stopped_reason
+        return _success(**payload)
     except GraphAPIError as e:
         logger.error(
             "Error listing Instagram media insights for %s: %s",
@@ -527,6 +556,7 @@ def instagram_get_audience_demographics(
             raise ValueError(
                 "breakdowns must be chosen from " + ", ".join(AUDIENCE_BREAKDOWNS)
             )
+        timeframe = str(timeframe).strip().lower()
         if timeframe not in AUDIENCE_TIMEFRAMES:
             raise ValueError(
                 "timeframe must be one of " + ", ".join(AUDIENCE_TIMEFRAMES)

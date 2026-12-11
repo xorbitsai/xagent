@@ -3488,7 +3488,7 @@ def test_issue_changes_report_every_field_with_author_and_time(monkeypatch):
     assert result["status"] == "success"
     michelle = {"account_id": "acc-m", "display_name": "Michelle"}
     zhaoxin = {"account_id": "acc-z", "display_name": "Zhaoxin"}
-    at_1, at_2 = "2026-12-01T10:00:00.000+0000", "2026-12-02T10:00:00.000+0000"
+    at_1, at_2 = "2026-12-01T10:00:00Z", "2026-12-02T10:00:00Z"
     assert result["changes"] == [
         {
             "history_id": "101",
@@ -3719,8 +3719,8 @@ def test_issue_changes_report_the_page_span_when_the_filter_drops_everything(
 
     assert result["changes"] == []
     assert result["fields_on_page"] == ["summary"]
-    assert result["oldest_history_at"] == "2026-12-01T10:00:00.000+0000"
-    assert result["newest_history_at"] == "2026-12-02T10:00:00.000+0000"
+    assert result["oldest_history_at"] == "2026-12-01T10:00:00Z"
+    assert result["newest_history_at"] == "2026-12-02T10:00:00Z"
 
 
 def test_issue_changes_window_starts_at_zero_when_one_side_is_not_text(monkeypatch):
@@ -3791,6 +3791,190 @@ def test_issue_changes_page_backward_from_the_latest_page(monkeypatch):
     assert latest["previous_start_at"] == 0
     assert [change["to"] for change in older["changes"]] == ["v1", "v2"]
     assert older["previous_start_at"] is None
+
+
+def _edit(created, to):
+    return {
+        "id": to,
+        "created": created,
+        "author": _MICHELLE,
+        "items": [{"field": "duedate", "fieldId": "duedate", "toString": to}],
+    }
+
+
+def test_issue_changes_report_times_in_utc(monkeypatch):
+    # Jira sends times in the site's zone (here Sydney, +11:00). A caller
+    # comparing them with a window in another zone misread them, so every
+    # time leaves the tool in UTC.
+    history = [
+        _edit("2026-12-04T18:13:48.855+1100", "a"),
+        _edit("2026-12-11T14:54:11.741+1100", "b"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1"))
+
+    assert [c["at"] for c in result["changes"]] == [
+        "2026-12-04T07:13:48Z",
+        "2026-12-11T03:54:11Z",
+    ]
+    assert result["oldest_history_at"] == "2026-12-04T07:13:48Z"
+    assert result["newest_history_at"] == "2026-12-11T03:54:11Z"
+    assert result["change_count"] == 2
+
+
+def test_issue_changes_keep_a_time_jira_sends_in_an_unknown_format(monkeypatch):
+    monkeypatch.setattr(jira, "_request", _changelog_request([_edit("yesterday", "a")]))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert change["at"] == "yesterday"
+
+
+def test_issue_changes_keep_only_changes_inside_since_and_until(monkeypatch):
+    # The UAT case: a window in UTC+8, history in Sydney time. 18:13 Sydney
+    # on 4 Dec is 15:13 UTC+8, inside a window that opens at 11:50 UTC+8.
+    history = [
+        _edit("2026-12-04T14:00:00.000+1100", "before"),  # 11:00 UTC+8
+        _edit("2026-12-04T18:13:48.855+1100", "inside"),  # 15:13 UTC+8
+        _edit("2026-12-11T14:54:11.741+1100", "after"),  # 11:54 UTC+8
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1",
+            since="2026-12-04T11:50:00+08:00",
+            until="2026-12-11T11:50:00+08:00",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert [c["to"] for c in result["changes"]] == ["inside"]
+    assert result["change_count"] == 1
+    assert result["window"] == {
+        "since": "2026-12-04T03:50:00Z",
+        "until": "2026-12-11T03:50:00Z",
+    }
+    assert result["window_start_reached"] is True
+
+
+def test_issue_changes_say_when_older_pages_may_hold_the_window_start(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00.000+0000", "old"),
+        _edit("2026-12-05T10:00:00.000+0000", "mid"),
+        _edit("2026-12-06T10:00:00.000+0000", "new"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    latest = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:00Z")
+    )
+    older = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1",
+            limit=2,
+            start_at=latest["previous_start_at"],
+            since="2026-12-02T00:00:00Z",
+        )
+    )
+
+    assert [c["to"] for c in latest["changes"]] == ["mid", "new"]
+    assert latest["window_start_reached"] is False
+    assert [c["to"] for c in older["changes"]] == ["mid"]
+    assert older["window_start_reached"] is True
+
+
+def test_issue_changes_window_start_is_reached_on_the_oldest_page(monkeypatch):
+    monkeypatch.setattr(
+        jira, "_request", _changelog_request([_edit("2026-12-05T10:00:00Z", "a")])
+    )
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", since="2026-12-01T00:00:00Z")
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["a"]
+    assert result["window_start_reached"] is True
+
+
+def test_issue_changes_keep_changes_on_either_end_of_the_window(monkeypatch):
+    history = [
+        _edit("2026-12-04T03:49:59Z", "just before"),
+        _edit("2026-12-04T03:50:00.400Z", "at since"),
+        _edit("2026-12-11T03:50:00.400Z", "at until"),
+        _edit("2026-12-11T03:50:01Z", "just after"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", since="2026-12-04T03:50:00Z", until="2026-12-11T03:50:00Z"
+        )
+    )
+
+    # Compared to the second, as shown: a time taken from the result and
+    # passed back as until still covers the change it came from.
+    assert [c["to"] for c in result["changes"]] == ["at since", "at until"]
+
+
+def test_issue_changes_page_further_when_the_oldest_edit_is_at_since(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "older"),
+        _edit("2026-12-02T00:00:00Z", "at since"),
+        _edit("2026-12-03T00:00:00Z", "newer"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    at_since = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:00Z")
+    )
+    past_since = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:01Z")
+    )
+
+    # Another edit in the same second may sit on the older page.
+    assert at_since["window_start_reached"] is False
+    assert past_since["window_start_reached"] is True
+
+
+def test_issue_changes_name_no_fields_when_the_window_holds_nothing(monkeypatch):
+    history = [_edit("2026-12-01T10:00:00Z", "a")]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", fields=["assignee"], since="2026-12-05T00:00:00Z"
+        )
+    )
+
+    assert result["changes"] == []
+    assert result["change_count"] == 0
+    assert "fields_on_page" not in result
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"since": "2026-12-04T11:50:00"},
+        {"until": "2026-12-04"},
+        {"since": "last week"},
+        {"since": "2026-12-05T00:00:00Z", "until": "2026-12-04T00:00:00Z"},
+        {"since": "0001-01-01T00:00:00+01:00"},
+    ],
+)
+def test_issue_changes_reject_a_window_without_a_zone_or_out_of_order(
+    monkeypatch, window
+):
+    def no_request(*args, **kwargs):
+        raise AssertionError("must not call Jira")
+
+    monkeypatch.setattr(jira, "_request", no_request)
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1", **window))
+
+    assert result["status"] == "error"
+    assert "since" in result["message"] or "until" in result["message"]
 
 
 def test_issue_changes_return_bounded_json_when_page_exceeds_output_cap(monkeypatch):

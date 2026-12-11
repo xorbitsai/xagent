@@ -3,6 +3,8 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from mcp.types import ToolAnnotations
+
 from . import meta_graph
 from .composio_metering import ComposioMeteringFastMCP
 from .meta_graph import (
@@ -23,6 +25,7 @@ logger = logging.getLogger("instagram-mcp")
 setup_proxy_env()
 
 mcp = ComposioMeteringFastMCP("instagram-mcp")
+READ_ONLY = ToolAnnotations(readOnlyHint=True)
 requests = meta_graph.requests  # exposed for test monkeypatching
 
 LINKED_ACCOUNT_FIELDS = (
@@ -63,13 +66,15 @@ DEFAULT_MEDIA_INSIGHT_METRICS = (
     "total_interactions",
 )
 # Metrics Meta removed in v22.0 (April 2025); views replaces them.
-_RETIRED_MEDIA_METRICS = {
-    "plays": "views",
-    "impressions": "views",
-    "video_views": "views",
-    "clips_replays_count": "views",
-    "ig_reels_aggregated_all_plays_count": "views",
-}
+_RETIRED_MEDIA_METRICS = frozenset(
+    {
+        "plays",
+        "impressions",
+        "video_views",
+        "clips_replays_count",
+        "ig_reels_aggregated_all_plays_count",
+    }
+)
 MAX_MEDIA_INSIGHTS_POSTS = 25
 # One insights call per post: stop starting new calls once this is spent and
 # return what was read.
@@ -111,27 +116,21 @@ def _request(method: str, path: str, **kwargs: Any) -> Any:
     return _graph_request(method, path, base_url=base_url, **kwargs)
 
 
-def _is_insights_permission_error(error: GraphAPIError) -> bool:
+def _graph_error_code(error: GraphAPIError) -> tuple[int | None, str]:
+    """Graph's error code (an int, or None) and message for ``error``."""
     details = error.details
     body = details.get("error") if isinstance(details, dict) else None
     if not isinstance(body, dict):
-        return False
+        return None, ""
     code = body.get("code")
-    if type(code) is not int:
+    return (code if type(code) is int else None), str(body.get("message", ""))
+
+
+def _is_insights_permission_error(error: GraphAPIError) -> bool:
+    code, message = _graph_error_code(error)
+    if code is None:
         return False
-    if 200 <= code <= 299:
-        return True
-    return code == 10 and "permission" in str(body.get("message", "")).lower()
-
-
-def _is_post_specific_error(error: GraphAPIError) -> bool:
-    details = error.details
-    body = details.get("error") if isinstance(details, dict) else None
-    return (
-        isinstance(body, dict)
-        and body.get("code") in _POST_SPECIFIC_ERROR_CODES
-        and not _is_insights_permission_error(error)
-    )
+    return 200 <= code <= 299 or (code == 10 and "permission" in message.lower())
 
 
 def _insights_error(error: GraphAPIError) -> str:
@@ -157,11 +156,8 @@ def _media_metrics(metrics: list[str] | None) -> list[str]:
     if not names:
         raise ValueError("metrics must name at least one metric")
     for name in names:
-        replacement = _RETIRED_MEDIA_METRICS.get(name)
-        if replacement:
-            raise ValueError(
-                f"Meta no longer offers the {name} metric; use {replacement}"
-            )
+        if name in _RETIRED_MEDIA_METRICS:
+            raise ValueError(f"Meta no longer offers the {name} metric; use views")
     return names
 
 
@@ -431,7 +427,7 @@ def instagram_list_media(instagram_account_id: str, limit: int = 10) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_get_media_insights(
     media_id: str, metrics: list[str] | None = None
 ) -> str:
@@ -455,7 +451,7 @@ def instagram_get_media_insights(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_list_media_insights(
     instagram_account_id: str,
     limit: int = 10,
@@ -474,14 +470,22 @@ def instagram_list_media_insights(
     try:
         names = _media_metrics(metrics)
         deadline = time.monotonic() + MEDIA_INSIGHTS_BUDGET_SECONDS
-        result = _request(
-            "GET",
-            _graph_path(instagram_account_id, "media"),
-            params={
-                "fields": MEDIA_FIELDS,
-                "limit": _bounded_limit(limit, maximum=MAX_MEDIA_INSIGHTS_POSTS),
-            },
-        )
+        try:
+            result = _request(
+                "GET",
+                _graph_path(instagram_account_id, "media"),
+                params={
+                    "fields": MEDIA_FIELDS,
+                    "limit": _bounded_limit(limit, maximum=MAX_MEDIA_INSIGHTS_POSTS),
+                },
+            )
+        except GraphAPIError as e:
+            # Listing posts needs instagram_basic, not the insights
+            # permission: report Meta's error as it is.
+            logger.error(
+                "Error listing Instagram media for %s: %s", instagram_account_id, e
+            )
+            return _graph_error(e)
         data = result.get("data")
         media = (
             [item for item in data if isinstance(item, dict)]
@@ -507,10 +511,11 @@ def instagram_list_media_insights(
             except GraphAPIError as e:
                 if _is_insights_permission_error(e):
                     raise
-                if not _is_post_specific_error(e):
-                    stopped_reason = _redact_secrets(str(e), e.sensitive_values)
+                reason = _redact_secrets(str(e), e.sensitive_values)
+                if _graph_error_code(e)[0] not in _POST_SPECIFIC_ERROR_CODES:
+                    stopped_reason = reason
                     break
-                item["insights_error"] = _redact_secrets(str(e), e.sensitive_values)
+                item["insights_error"] = reason
             except requests.RequestException as e:
                 stopped_reason = _redact_secrets(str(e))
                 break
@@ -543,7 +548,7 @@ def instagram_list_media_insights(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_get_audience_demographics(
     instagram_account_id: str,
     breakdowns: list[str] | None = None,

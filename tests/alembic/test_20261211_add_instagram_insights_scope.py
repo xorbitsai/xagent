@@ -214,3 +214,18 @@ def test_composio_backend_wins_over_a_login_configuration(
 
     assert "instagram_business_manage_insights" in caplog.text
     assert _tokens(connection)["instagram"] == "old-instagram-token"
+
+
+def test_upgrade_leaves_bare_meta_grants_alone(connection):
+    """A bare meta grant also serves Facebook and Meta Ads; reconnecting
+    Instagram supersedes it for Instagram."""
+    connection.execute(
+        text(
+            "INSERT INTO user_oauth (user_id, provider, access_token) "
+            "VALUES (4, 'meta', 'bare-meta-token')"
+        )
+    )
+
+    _run(connection, "upgrade")
+
+    assert _tokens(connection)["meta"] == "bare-meta-token"

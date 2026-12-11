@@ -10,9 +10,11 @@ MIGRATION_OVERLAP_REVIEW: data only, no schema change. It rewrites the
 built-in ``instagram`` row's ``oauth_scopes`` to the registry's new value and,
 on a deployment that asks Meta for the registry's scopes (no Meta Login
 Configuration, not Composio-backed), clears stored Instagram access tokens so
-users reconnect and see the new permission (Composio-backed rows are
-kept: their token is Composio's connected account id). The older release never
-reads
+users reconnect and see the new permission. Composio-backed rows are kept:
+their token is Composio's connected account id. Bare ``provider='meta'``
+grants, which still satisfy Instagram, are left alone too: a user on one gets
+the insights tools' "reconnect Instagram" error, and the reconnect writes a
+newer ``instagram`` row that the tools then use. The older release never reads
 ``oauth_scopes`` from this row at authorize time (it takes the registry's), so
 it keeps requesting its own scopes and only logs catalog drift; a cleared token
 reads as disconnected on both releases, the same as any expired grant.

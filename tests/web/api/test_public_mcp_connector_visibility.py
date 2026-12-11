@@ -816,7 +816,6 @@ def test_init_db_seeds_builtin_oauth_and_microsoft_graph_public_apps() -> None:
             "pages_read_engagement",
             "instagram_basic",
             "instagram_content_publish",
-            "instagram_manage_insights",
         ]
         assert instagram_app.launch_config == {
             "command": "python",

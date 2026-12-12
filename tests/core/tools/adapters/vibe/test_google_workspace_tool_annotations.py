@@ -1,4 +1,4 @@
-"""Read-only annotations on the Google Docs, Sheets, and Slides MCP tools."""
+"""Exact annotations on the Google Docs, Sheets, and Slides MCP tools."""
 
 import json
 from contextlib import asynccontextmanager
@@ -26,7 +26,7 @@ from xagent.web.tools.mcp.annotations import (
         (
             google_docs.mcp,
             {
-                "google_docs_append_text": MOVING_WRITE,
+                "google_docs_append_text": ADDITIVE_WRITE,
                 "google_docs_batch_update": MOVING_WRITE,
                 "google_docs_create_document": ADDITIVE_WRITE,
                 "google_docs_replace_text": MOVING_WRITE,
@@ -36,7 +36,7 @@ from xagent.web.tools.mcp.annotations import (
             google_sheets.mcp,
             {
                 "google_sheets_add_sheet": ADDITIVE_WRITE,
-                "google_sheets_append_rows": MOVING_WRITE,
+                "google_sheets_append_rows": ADDITIVE_WRITE,
                 "google_sheets_clear_range": OVERWRITING_WRITE,
                 "google_sheets_create_spreadsheet": ADDITIVE_WRITE,
                 "google_sheets_delete_sheet": OVERWRITING_WRITE,

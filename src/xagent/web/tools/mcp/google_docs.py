@@ -399,7 +399,7 @@ def google_docs_create_document(
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_append_text(document_id: str, text: str) -> str:
     """
     Append plain text to the end of an existing Google Doc.

@@ -8,7 +8,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
 
-from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
     google_file_error_message,
@@ -316,7 +316,7 @@ def google_sheets_update_range(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_append_rows(
     spreadsheet_id: str,
     range_name: str,

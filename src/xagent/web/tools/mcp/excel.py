@@ -1447,7 +1447,7 @@ def excel_list_table_rows(
         return _error_from_exception(e)
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def excel_add_table_rows(
     file_path: str,
     table: str,

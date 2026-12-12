@@ -67,6 +67,9 @@ class AgentVersion(Base):  # type: ignore
     actor_source = Column(String(64), nullable=True)
     # The eight versioned fields as stored on the agent row.
     content = Column(JSON, nullable=False)
+    # The number of the earlier version of the same agent that this version
+    # restores; NULL when it restores none.
+    restored_from_version_no = Column(Integer, nullable=True)
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

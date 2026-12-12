@@ -94,6 +94,145 @@ _WRITES = {
         "intercom_close_conversation": MOVING_WRITE,
         "intercom_reply_to_conversation": ADDITIVE_WRITE,
     },
+    "jira": {
+        "jira_add_attachment": ADDITIVE_WRITE,
+        "jira_add_comment": ADDITIVE_WRITE,
+        "jira_create_issue": ADDITIVE_WRITE,
+        "jira_delete_issue": OVERWRITING_WRITE,
+        "jira_transition_issue": MOVING_WRITE,
+        "jira_update_issue": OVERWRITING_WRITE,
+    },
+    "jira_ticket": {
+        "jira_ticket_create": ADDITIVE_WRITE,
+    },
+    "linear": {
+        "linear_add_comment": ADDITIVE_WRITE,
+        "linear_create_issue": ADDITIVE_WRITE,
+        "linear_update_issue": OVERWRITING_WRITE,
+    },
+    "linkedin": {
+        "create_article_post": ADDITIVE_WRITE,
+        "create_comment": ADDITIVE_WRITE,
+        "create_post": ADDITIVE_WRITE,
+        "delete_post": OVERWRITING_WRITE,
+    },
+    "magento": {
+        "magento_add_order_comment": ADDITIVE_WRITE,
+        "magento_create_product": ADDITIVE_WRITE,
+        "magento_update_product": OVERWRITING_WRITE,
+    },
+    "meta_ads": {},
+    "mixpanel": {
+        "mixpanel_create_annotation": ADDITIVE_WRITE,
+    },
+    "myob": {
+        "myob_create_customer": ADDITIVE_WRITE,
+        "myob_create_purchase_bill": ADDITIVE_WRITE,
+        "myob_create_sales_invoice": ADDITIVE_WRITE,
+        "myob_create_supplier": ADDITIVE_WRITE,
+        "myob_update_customer": OVERWRITING_WRITE,
+        "myob_update_purchase_bill": OVERWRITING_WRITE,
+        "myob_update_sales_invoice": OVERWRITING_WRITE,
+        "myob_update_supplier": OVERWRITING_WRITE,
+    },
+    "onedrive": {
+        "onedrive_create_folder": ADDITIVE_WRITE,
+        "onedrive_delete_item": OVERWRITING_WRITE,
+        "onedrive_move_item": OVERWRITING_WRITE,
+        "onedrive_rename_item": OVERWRITING_WRITE,
+        "onedrive_upload_file": OVERWRITING_WRITE,
+        "onedrive_upload_text_file": OVERWRITING_WRITE,
+    },
+    "outlook": {
+        "outlook_create_event": ADDITIVE_WRITE,
+        "outlook_delete_event": OVERWRITING_WRITE,
+        "outlook_send_message": ADDITIVE_WRITE,
+        "outlook_update_event": OVERWRITING_WRITE,
+    },
+    "planner": {
+        "planner_add_checklist_item": ADDITIVE_WRITE,
+        "planner_assign_task": OVERWRITING_WRITE,
+        "planner_create_bucket": ADDITIVE_WRITE,
+        "planner_create_plan": ADDITIVE_WRITE,
+        "planner_create_task": ADDITIVE_WRITE,
+        "planner_delete_bucket": OVERWRITING_WRITE,
+        "planner_delete_checklist_item": OVERWRITING_WRITE,
+        "planner_delete_plan": OVERWRITING_WRITE,
+        "planner_delete_task": OVERWRITING_WRITE,
+        "planner_set_checklist_item_checked": OVERWRITING_WRITE,
+        "planner_unassign_task": OVERWRITING_WRITE,
+        "planner_update_task": OVERWRITING_WRITE,
+        "planner_update_task_description": OVERWRITING_WRITE,
+    },
+    "posthog": {
+        "posthog_create_annotation": ADDITIVE_WRITE,
+    },
+    "powerpoint": {
+        "powerpoint_add_slide": ADDITIVE_WRITE,
+        "powerpoint_create_presentation": ADDITIVE_WRITE,
+        "powerpoint_delete_slide": MOVING_WRITE,
+        "powerpoint_set_shape_text": OVERWRITING_WRITE,
+    },
+    "salesforce": {
+        "salesforce_create_record": ADDITIVE_WRITE,
+        "salesforce_update_record": OVERWRITING_WRITE,
+    },
+    "sharepoint": {
+        "sharepoint_create_list_item": ADDITIVE_WRITE,
+        "sharepoint_delete_list_item": OVERWRITING_WRITE,
+        "sharepoint_move_item": OVERWRITING_WRITE,
+        "sharepoint_update_list_item": OVERWRITING_WRITE,
+        "sharepoint_upload_file": OVERWRITING_WRITE,
+        "sharepoint_upload_text_file": OVERWRITING_WRITE,
+    },
+    "shopify": {
+        "shopify_create_product": ADDITIVE_WRITE,
+        "shopify_update_order": OVERWRITING_WRITE,
+        "shopify_update_product": OVERWRITING_WRITE,
+    },
+    "slack": {
+        "slack_add_reaction": ADDITIVE_WRITE,
+        "slack_join_channel": OVERWRITING_WRITE,
+        "slack_post_message": ADDITIVE_WRITE,
+        "slack_remove_reaction": OVERWRITING_WRITE,
+        "slack_upload_file": ADDITIVE_WRITE,
+    },
+    "stripe": {
+        "stripe_create_customer": ADDITIVE_WRITE,
+        "stripe_create_refund": MOVING_WRITE,
+    },
+    "teams": {
+        "send_channel_message": ADDITIVE_WRITE,
+        "send_chat_message": ADDITIVE_WRITE,
+    },
+    "whatsapp": {
+        "whatsapp_mark_message_read": OVERWRITING_WRITE,
+        "whatsapp_send_media_message": ADDITIVE_WRITE,
+        "whatsapp_send_template_message": ADDITIVE_WRITE,
+        "whatsapp_send_text_message": ADDITIVE_WRITE,
+    },
+    "word": {
+        "word_add_heading": ADDITIVE_WRITE,
+        "word_append_paragraph": ADDITIVE_WRITE,
+        "word_create_document": ADDITIVE_WRITE,
+        "word_insert_page_break": ADDITIVE_WRITE,
+        "word_replace_text": MOVING_WRITE,
+        "word_set_paragraph_text": OVERWRITING_WRITE,
+    },
+    "zendesk": {
+        "zendesk_add_internal_note": ADDITIVE_WRITE,
+        "zendesk_apply_macro": MOVING_WRITE,
+        "zendesk_create_side_conversation": ADDITIVE_WRITE,
+        "zendesk_create_ticket": ADDITIVE_WRITE,
+        "zendesk_delete_ticket": OVERWRITING_WRITE,
+        "zendesk_reply_to_side_conversation": ADDITIVE_WRITE,
+        "zendesk_reply_to_ticket": ADDITIVE_WRITE,
+        "zendesk_update_side_conversation": OVERWRITING_WRITE,
+        "zendesk_update_ticket": OVERWRITING_WRITE,
+    },
+    "zoom": {
+        "zoom_create_meeting": ADDITIVE_WRITE,
+    },
 }
 
 
@@ -105,6 +244,7 @@ def test_each_tool_carries_its_exact_annotation(module):
     }
     writes = _WRITES[module]
 
+    assert tools
     assert writes.keys() <= tools.keys()
     for name, tool in tools.items():
         assert tool.annotations == writes.get(name, READ_ONLY), name

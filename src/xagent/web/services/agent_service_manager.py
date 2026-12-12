@@ -1610,6 +1610,26 @@ _IDLE_RUNTIME_SOFT_CAP = 128
 _IDLE_SWEEP_INTERVAL_SECONDS = 60.0
 
 
+@dataclass(frozen=True)
+class ResumeReply:
+    """A user reply that resumes a paused run in place of a fresh start."""
+
+    execution_message: str
+    display_message: str | None = None
+    turn_id: str | None = None
+    files: list[dict[str, Any]] | None = None
+    message_metadata: dict[str, Any] | None = None
+
+
+class ResumeReplyNotAcceptedError(RuntimeError):
+    """The reply was not recorded, or this call did not run the resume (for
+    example another worker holds the lease). Quota refusals return a status dict."""
+
+
+class ResumeCheckpointMissingError(RuntimeError):
+    """The task has no checkpoint to resume from; it was restored, not started over."""
+
+
 class AgentServiceManager:
     """Manage AgentService instances for different tasks"""
 
@@ -4362,6 +4382,7 @@ class AgentServiceManager:
         ) = None,
         turn_usage_sink: Callable[[TurnUsage], None] | None = None,
         structured_output_format: StructuredOutputFormat | None = None,
+        resume_reply: ResumeReply | None = None,
     ) -> Dict[str, Any]:
         """
         Execute task with automatic token tracking.
@@ -4404,6 +4425,12 @@ class AgentServiceManager:
             structured_output_format: The result shape to extract from the
                 final answer. It is handed to ``agent_service.execute_task``
                 only when it is not None.
+            resume_reply: Resumes the task's paused run instead of starting
+                one, through the same path as every user-reply resume (lease,
+                terminal-status refusal, interaction close, delivery marks,
+                settlement). That path owns the lease, tracker and settlement,
+                so ``task``, ``context`` and the lease and tracker arguments
+                are unused; the run-start quota gates above still apply.
 
         Returns:
             Execution result dictionary
@@ -4411,7 +4438,13 @@ class AgentServiceManager:
         Raises:
             RuntimeError: Shared task execution is enabled and the run would
                 hold no task lease.
+            ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded or
+                the run was not resumable; the task kept its resting status.
+            ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
+                to resume from; the task was restored, not started over.
         """
+        if resume_reply is not None and not task_id:
+            raise ValueError("resume_reply requires task_id")
         # Initialize tracker if db_session and task_id are provided
         tracker = None
         tracker_task_id = tracking_task_id or task_id
@@ -4419,7 +4452,8 @@ class AgentServiceManager:
         # settlement by the current lease. A run without one would write them
         # unfenced, so refuse it before any side effect instead of running it.
         if (
-            task_lease is None
+            resume_reply is None
+            and task_lease is None
             and not (manage_task_lease and tracker_task_id)
             and get_shared_task_execution_enabled()
         ):
@@ -4570,6 +4604,22 @@ class AgentServiceManager:
                     failed_mode,
                     exc_info=True,
                 )
+
+        if resume_reply is not None:
+            from .task_execution import resume_task_with_reply
+
+            assert task_id
+            return await resume_task_with_reply(
+                int(task_id),
+                agent_service,
+                {
+                    "execution_message": resume_reply.execution_message,
+                    "display_message": resume_reply.display_message,
+                    "files": resume_reply.files,
+                    "message_metadata": resume_reply.message_metadata,
+                    "turn_id": resume_reply.turn_id,
+                },
+            )
 
         if manage_task_lease and tracker_task_id:
             from .task_execution_controller import (

@@ -604,6 +604,7 @@ async def test_due_row_creates_one_replay_job(env):
     assert (job.user_id, job.job_type) == (2, "kb.ingest.web")
     row = get_row(env.factory)
     assert row.last_job_id == job.id
+    assert job.idempotency_key == f"kb.recrawl:{row.id}:{PAST.isoformat()}"
     assert _utc(row.next_run_at) - PAST == timedelta(days=1)
     env.enqueue.assert_called_once()
     env.models.assert_called_once_with(
@@ -1155,20 +1156,25 @@ async def test_missing_collection_turns_it_off(env):
     assert get_row(env.factory).disabled_reason == "lost_access"
 
 
-async def test_enqueue_failure_fails_the_job_and_keeps_the_schedule(env):
+async def test_enqueue_failure_fails_the_job_and_keeps_the_schedule(env, caplog):
     env.enqueue.side_effect = RuntimeError("broker gone")
     add_row(env.factory)
-    await kb_recrawl.scan_due_recrawl_schedules()
+    caplog.set_level(logging.WARNING, logger="xagent.web.services.kb_recrawl")
+    # A job that never reached the queue is not counted as queued.
+    assert await kb_recrawl.scan_due_recrawl_schedules() == 0
     (job,) = jobs(env.factory)
     assert job.status == "failed" and "broker gone" in job.error_message
     row = get_row(env.factory)
     assert row.last_job_id == job.id and _utc(row.next_run_at) > datetime.now(UTC)
+    (warning,) = [r for r in caplog.records if "was not queued" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+    assert job.id in warning.getMessage() and "broker gone" in warning.getMessage()
 
 
 async def test_next_round_runs_normally_after_a_failed_enqueue(env):
     env.enqueue.side_effect = RuntimeError("broker gone")
     add_row(env.factory)
-    await kb_recrawl.scan_due_recrawl_schedules()
+    assert await kb_recrawl.scan_due_recrawl_schedules() == 0
     env.enqueue.side_effect = None
     env.enqueue.reset_mock()
     # The next round arrives.

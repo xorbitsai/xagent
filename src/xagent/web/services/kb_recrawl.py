@@ -46,7 +46,7 @@ from ..tracking.standalone_usage import (
     StandaloneUsageRefused,
     check_standalone_gate_async,
 )
-from ..utils.db_timezone import format_datetime_for_api
+from ..utils.db_timezone import format_datetime_for_api, normalize_datetime_from_db
 from .background_jobs import (
     enqueue_background_job,
     find_active_kb_ingest_job,
@@ -108,13 +108,6 @@ def _session() -> Iterator[Session]:
         yield db
     finally:
         db.close()
-
-
-def _utc(value: datetime) -> datetime:
-    """Read a stored time as UTC; SQLite returns it without a zone."""
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def _now() -> datetime:
@@ -566,10 +559,12 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
     An unfinished import of the collection postpones the row instead. The job
     row goes in first: ``last_job_id`` is a foreign key to it. Losing the
     claim (another process claimed the round, or a setting or the recorded
-    source changed since the read) undoes the job.
+    source changed since the read) undoes the job. A job whose enqueue raises
+    is marked failed and keeps the claim. Returns True only when the job was
+    enqueued.
     """
-    seen_key = _utc(row.seen).isoformat()
-    next_run = _utc(row.seen) + INTERVALS[row.frequency]
+    seen_key = normalize_datetime_from_db(row.seen).isoformat()
+    next_run = normalize_datetime_from_db(row.seen) + INTERVALS[row.frequency]
     if next_run < now:
         next_run = now + INTERVALS[row.frequency]
     job_id = str(uuid.uuid4())
@@ -625,10 +620,19 @@ def _create_job_and_enqueue(row: _Due, now: datetime) -> bool:
             try:
                 enqueue_background_job(db, job)
             except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Scheduled website import job %s for collection %s "
+                    "(recrawl row %s) was not queued: %s",
+                    job_id,
+                    row.collection,
+                    row.id,
+                    exc,
+                )
                 mark_job_failed(
                     db, job, error_message=f"Background job queue is unavailable: {exc}"
                 )
-    return True
+                return False
+    return job is not None
 
 
 async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> bool:
@@ -695,7 +699,7 @@ async def _postpone_within(row: _Due, deadline: float) -> None:
 
 
 async def scan_due_recrawl_schedules() -> int:
-    """Create a job for each due schedule; return how many were created.
+    """Create a job for each due schedule; return how many were queued.
 
     Handles at most ``SCAN_BATCH_SIZE`` rows and returns within
     ``SCAN_BUDGET_SECONDS`` of its start, whatever a database step waits on:
@@ -719,7 +723,7 @@ async def scan_due_recrawl_schedules() -> int:
     """
     deadline = time.monotonic() + SCAN_BUDGET_SECONDS
     work_deadline = deadline - RECOVERY_RESERVE_SECONDS
-    created = 0
+    queued = 0
     listed_by_account: dict[int, set[str]] = {}
     try:
         due = await asyncio.wait_for(
@@ -742,7 +746,7 @@ async def scan_due_recrawl_schedules() -> int:
             if await asyncio.wait_for(
                 _process_due(row, listed_by_account), timeout=remaining
             ):
-                created += 1
+                queued += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Recrawl scan failed for collection %s: %s",
@@ -751,4 +755,4 @@ async def scan_due_recrawl_schedules() -> int:
                 exc_info=True,
             )
             await _postpone_within(row, deadline)
-    return created
+    return queued

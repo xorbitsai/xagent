@@ -168,6 +168,45 @@ def test_viewer_without_edit_right_is_refused(client, SessionLocal):
         assert client.put(URL, json={"frequency": "off"}).status_code == 403
 
 
+def test_put_records_the_resolved_storage_account_and_the_caller(client, SessionLocal):
+    # Caller 1 edits a knowledge base stored under account 3 that account 2
+    # turned on before: three different ids, so swapping any two shows.
+    add_row(SessionLocal, storage=3, opener=2, frequency="off", next_run_at=None)
+    team = KnowledgeBaseAccess(name="kb", storage_user_id=3)
+    with patch.object(kb_module, "resolve_knowledge_base_access", return_value=team):
+        put = client.put(URL, json={"frequency": "daily"})
+        got = client.get(URL)
+    assert put.status_code == 200
+    row = get_row(SessionLocal)
+    assert (row.storage_user_id, row.enabled_by_user_id, row.frequency) == (
+        3,
+        1,
+        "daily",
+    )
+    assert got.json()["source_available"] is True
+
+
+@pytest.mark.parametrize(
+    ("row_storage", "status", "expected"),
+    [(2, 200, (2, 2, "daily")), (3, 409, (3, 1, "off"))],
+    ids=["own-knowledge-base", "another-accounts-knowledge-base"],
+)
+def test_admin_put(raw_client, SessionLocal, row_storage, status, expected):
+    # Administrator 2; the row's opener starts as 1, never the administrator.
+    admin = User(id=2, username="member", email="m@example.com", is_admin=True)
+    raw_client.app.dependency_overrides[get_current_user] = lambda: admin
+    add_row(
+        SessionLocal, storage=row_storage, opener=1, frequency="off", next_run_at=None
+    )
+    listing = AsyncMock(return_value=MagicMock(collections=[], status="success"))
+    with patch.object(kb_module, "_list_collections_with_retry", new=listing):
+        response = raw_client.put(URL, json={"frequency": "daily"})
+    assert response.status_code == status
+    listing.assert_not_called()
+    row = get_row(SessionLocal)
+    assert (row.storage_user_id, row.enabled_by_user_id, row.frequency) == expected
+
+
 def test_non_member_is_refused_without_leaking_the_url(
     raw_client,
     SessionLocal,  # noqa: F811

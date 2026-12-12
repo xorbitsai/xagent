@@ -62,6 +62,7 @@ from xagent.core.model.chat.exceptions import (
     ModelProviderRetryableError,
 )
 from xagent.core.model.chat.routing_context import xinference_routing_key
+from xagent.core.model.chat.task_context import model_call_task_id
 from xagent.core.task_runtime import PREFERRED_INPUT_MODALITIES_METADATA_KEY
 from xagent.core.user_context import current_user_id
 
@@ -1104,6 +1105,55 @@ async def test_runner_aborts_the_run_on_a_checkpoint_durability_failure(
     assert second.calls == []
     assert first.routing_key is not None
     assert xinference_routing_key.get() is None
+
+
+class TaskIdRecordingPattern(FakePattern):
+    """Records the task id a model call made during the run would be logged with."""
+
+    def __init__(self, *, raises: bool = False) -> None:
+        super().__init__({"success": True, "message": "done"})
+        self.raises = raises
+        self.task_id: str | None = None
+
+    async def run(self, **kwargs: Any) -> dict[str, Any]:
+        self.task_id = model_call_task_id.get()
+        if self.raises:
+            raise CheckpointPersistenceError("checkpoint writer unavailable")
+        return await super().run(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_runner_names_the_task_for_model_calls_during_the_run(
+    tmp_path: Path,
+) -> None:
+    pattern = TaskIdRecordingPattern()
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[pattern]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    result = await runner.run(task="Name the task", execution_id="exec-task-id")
+
+    assert result["success"] is True
+    assert pattern.task_id == "exec-task-id"
+    assert model_call_task_id.get() is None
+
+
+@pytest.mark.asyncio
+async def test_runner_stops_naming_the_task_when_the_run_raises(
+    tmp_path: Path,
+) -> None:
+    pattern = TaskIdRecordingPattern(raises=True)
+    runner = AgentRunner(
+        agent=Agent(name="writer", patterns=[pattern]),
+        workspace_manager=FakeWorkspaceManager(tmp_path),
+    )
+
+    with pytest.raises(CheckpointPersistenceError):
+        await runner.run(task="Name the task", execution_id="exec-task-raise")
+
+    assert pattern.task_id == "exec-task-raise"
+    assert model_call_task_id.get() is None
 
 
 @pytest.mark.asyncio

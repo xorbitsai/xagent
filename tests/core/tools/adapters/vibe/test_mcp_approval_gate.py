@@ -1617,3 +1617,129 @@ async def test_legacy_resume_returning_a_non_settlement_is_rejected(
             await tool.resume_user_interaction(
                 interaction_id="host-owned-interaction", response="Continue"
             )
+
+
+def _scope_recorder(result: Any) -> tuple[list[tuple[Any, str, Any]], Any]:
+    seen: list[tuple[Any, str, Any]] = []
+
+    def applies_to(context: Any, tool_name: str, connector_ref: Any) -> bool:
+        seen.append((context, tool_name, connector_ref))
+        if isinstance(result, BaseException):
+            raise result
+        return result  # type: ignore[no-any-return]
+
+    return seen, applies_to
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["async", "sync"])
+async def test_out_of_scope_call_without_connector_ref_passes_through(
+    registrations: list[Any], transport: str
+) -> None:
+    reached: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        reached.append(call)
+        return GateDecision.deny()
+
+    seen, applies_to = _scope_recorder(False)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"transport": "stdio"})
+
+    with bind_tool_call_execution_context(_context()):
+        if transport == "async":
+            result = await tool.run_json_async({"text": "x"})
+        else:
+            result = tool.run_json_sync({"text": "x"})
+
+    assert result["success"] is True
+    assert reached == []
+    assert target.calls == [{"text": "x"}]
+    assert len(seen) == 1
+    context, tool_name, connector_ref = seen[0]
+    assert context.task_source == "slack"
+    assert tool_name == "mcp_LinkedIn_create_post"
+    assert connector_ref is None
+
+
+@pytest.mark.asyncio
+async def test_in_scope_call_keeps_every_existing_check(
+    registrations: list[Any],
+) -> None:
+    reached: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        reached.append(call)
+        return GateDecision.deny()
+
+    seen, applies_to = _scope_recorder(True)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (no_ref,) = gate_mcp_tools([target], connection={"transport": "oauth"})
+    (with_ref,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        failed = await no_ref.run_json_async({"text": "x"})
+        denied = await with_ref.run_json_async({"text": "x"})
+
+    assert failed["status"] == "error"
+    assert denied["status"] == "denied"
+    assert len(reached) == 1
+    assert len(seen) == 2
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [RuntimeError("boom"), None, 0])
+async def test_scope_predicate_failure_or_non_false_never_opens_the_gate(
+    registrations: list[Any], bad: Any
+) -> None:
+    async def gate(call: GatedCall) -> GateDecision:
+        return GateDecision.allow()
+
+    _, applies_to = _scope_recorder(bad)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"transport": "oauth"})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "x"})
+        with pytest.raises(RuntimeError):
+            tool.run_json_sync({"text": "x"})
+
+    assert result["status"] == "error"
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scope_predicate_is_not_consulted_without_a_registered_source(
+    registrations: list[Any],
+) -> None:
+    async def gate(call: GatedCall) -> GateDecision:
+        raise AssertionError("must not run")
+
+    seen, applies_to = _scope_recorder(True)
+    _register(registrations, gate, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context(task_source="other")):
+        result = await tool.run_json_async({"text": "x"})
+
+    assert result["success"] is True
+    assert seen == []
+
+
+def test_scope_predicate_must_be_a_synchronous_callable() -> None:
+    async def async_scope(*_: Any) -> bool:
+        return False
+
+    for bad in (async_scope, "nope"):
+        with pytest.raises(TypeError):
+            register_mcp_approval_gate(
+                task_source="slack",
+                gate=lambda call: None,
+                resume=lambda **_: None,
+                applies_to=bad,  # type: ignore[arg-type]
+            )

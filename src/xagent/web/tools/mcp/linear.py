@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ....core.utils import public_requests as requests
 from ...utils.graphql_errors import graphql_errors_message, truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import require_clean_identifier
 
 logging.basicConfig(level=logging.INFO)
@@ -362,7 +363,7 @@ def _team_scoped_list(
     return nodes, truncated, errors
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_get_current_user() -> str:
     """
     Get the profile of the Linear account this connector is authenticated as
@@ -378,7 +379,7 @@ def linear_get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_list_teams(limit: int = 50) -> str:
     """
     List the teams (workspaces' sub-organizations) this account can see —
@@ -401,7 +402,7 @@ def linear_list_teams(limit: int = 50) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_list_workflow_states(team_id: str, limit: int = 100) -> str:
     """
     List a team's workflow states (e.g. "Todo", "In Progress", "Done") — id,
@@ -419,7 +420,7 @@ def linear_list_workflow_states(team_id: str, limit: int = 100) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_list_labels(team_id: str, limit: int = 100) -> str:
     """
     List a team's issue labels — id and name. Resolve label names to ids
@@ -437,7 +438,7 @@ def linear_list_labels(team_id: str, limit: int = 100) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_search_users(query: str = "", limit: int = 20) -> str:
     """
     Search workspace members by name or email — id, name, email. Resolve a
@@ -496,7 +497,7 @@ _ISSUE_SUMMARY_FIELDS = (
 _ISSUE_DETAIL_FIELDS = f"{_ISSUE_SUMMARY_FIELDS} description"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_search_issues(
     query: str = "",
     team_id: str = "",
@@ -581,7 +582,7 @@ def linear_search_issues(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_get_issue(issue_id: str) -> str:
     """
     Get one issue's full details, including labels, assignee, state, and
@@ -602,7 +603,7 @@ def linear_get_issue(issue_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def linear_create_issue(
     team_id: str,
     title: str,
@@ -666,7 +667,7 @@ def linear_create_issue(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def linear_update_issue(
     issue_id: str,
     title: str | None = None,
@@ -770,7 +771,7 @@ def linear_update_issue(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_list_comments(issue_id: str, limit: int = 50) -> str:
     """
     List comments on an issue (body, author, timestamp).
@@ -795,7 +796,7 @@ def linear_list_comments(issue_id: str, limit: int = 50) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def linear_add_comment(issue_id: str, body: str) -> str:
     """
     Add a comment to an issue.
@@ -846,7 +847,7 @@ def _project_filter(query: str) -> dict[str, Any] | None:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def linear_list_projects(team_id: str = "", limit: int = 50, query: str = "") -> str:
     """
     List projects — id, name, status, progress, url, and the teams each

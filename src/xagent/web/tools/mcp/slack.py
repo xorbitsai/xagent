@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import allowed_dirs_from_env
 
 logging.basicConfig(level=logging.INFO)
@@ -76,11 +78,16 @@ _SLACK_ANY_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]{5,}$")
 _WRITE_TOOL_NAMES: set[str] = set()
 
 
-def _write_tool(fn: Callable[..., str]) -> Callable[..., str]:
-    """Register ``fn`` as an MCP tool that writes to Slack."""
+def _write_tool(
+    annotations: ToolAnnotations,
+) -> Callable[[Callable[..., str]], Callable[..., str]]:
+    """Register the decorated function as an MCP tool that writes to Slack."""
 
-    _WRITE_TOOL_NAMES.add(fn.__name__)
-    return mcp.tool()(fn)
+    def register(fn: Callable[..., str]) -> Callable[..., str]:
+        _WRITE_TOOL_NAMES.add(fn.__name__)
+        return mcp.tool(annotations=annotations)(fn)
+
+    return register
 
 
 def _runtime_policy_installed() -> bool:
@@ -791,7 +798,7 @@ def _request_requiring_membership(
         ) from None
 
 
-@_write_tool
+@_write_tool(OVERWRITING_WRITE)
 def slack_join_channel(channel: str) -> str:
     """
     Add the bot to a public channel so it can read, post, react, and upload
@@ -865,7 +872,7 @@ def slack_join_channel(channel: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_list_channels(
     exclude_archived: bool = True,
     name_contains: str = "",
@@ -967,7 +974,7 @@ def slack_list_channels(
         return _error(str(e))
 
 
-@_write_tool
+@_write_tool(ADDITIVE_WRITE)
 def slack_post_message(channel: str, text: str, thread_ts: str = "") -> str:
     """
     Post a message to a Slack channel, DM, or as a threaded reply.
@@ -1267,7 +1274,7 @@ class _ReadableReferences:
         return fields
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_get_channel_history(
     channel: str,
     limit: int = 50,
@@ -1376,7 +1383,7 @@ def slack_get_channel_history(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_get_thread_replies(
     channel: str, thread_ts: str, limit: int = 100, cursor: str = ""
 ) -> str:
@@ -1435,7 +1442,7 @@ def slack_get_thread_replies(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_get_channel_info(channel: str) -> str:
     """
     Get metadata for a channel, private channel, or DM — including its
@@ -1465,7 +1472,7 @@ def slack_get_channel_info(channel: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_list_direct_messages(limit: int = 200) -> str:
     """
     List direct-message and group-direct-message conversations the bot is a
@@ -1564,7 +1571,7 @@ def _prefer_actionable_error(
     return current
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def slack_search_messages(
     channel: str,
     query: str,
@@ -1857,7 +1864,7 @@ def _set_reaction(action: str, channel: str, timestamp: str, emoji_name: str) ->
         return _error(str(e))
 
 
-@_write_tool
+@_write_tool(ADDITIVE_WRITE)
 def slack_add_reaction(channel: str, timestamp: str, emoji_name: str) -> str:
     """
     Add an emoji reaction to a message.
@@ -1875,7 +1882,7 @@ def slack_add_reaction(channel: str, timestamp: str, emoji_name: str) -> str:
     return _set_reaction("add", channel, timestamp, emoji_name)
 
 
-@_write_tool
+@_write_tool(OVERWRITING_WRITE)
 def slack_remove_reaction(channel: str, timestamp: str, emoji_name: str) -> str:
     """
     Remove an emoji reaction the bot previously added from a message.
@@ -1885,7 +1892,7 @@ def slack_remove_reaction(channel: str, timestamp: str, emoji_name: str) -> str:
     return _set_reaction("remove", channel, timestamp, emoji_name)
 
 
-@_write_tool
+@_write_tool(ADDITIVE_WRITE)
 def slack_upload_file(
     channel: str,
     file_path: str,

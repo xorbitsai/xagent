@@ -13,6 +13,7 @@ from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE
 from .utils import clamp_limit, success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -846,7 +847,7 @@ def mixpanel_list_annotations(from_date: str, to_date: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def mixpanel_create_annotation(date: str, description: str) -> str:
     """
     Create an annotation -- a note marking a point in time on Mixpanel's

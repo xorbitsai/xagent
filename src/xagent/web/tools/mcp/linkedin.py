@@ -11,6 +11,7 @@ from mcp.types import TextContent, Tool
 
 from ....core.tools.core.web_content import get_trusted_proxy_url
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import allowed_dirs_from_env
 
 app = Server("linkedin-mcp")
@@ -131,11 +132,13 @@ async def list_tools() -> list[Tool]:
     return [
         Tool(
             name="get_profile",
+            annotations=READ_ONLY,
             description="Get your LinkedIn profile",
             inputSchema={"type": "object", "properties": {}},
         ),
         Tool(
             name="create_post",
+            annotations=ADDITIVE_WRITE,
             description=(
                 "Publish a LinkedIn post. Supports text-only posts and posts with "
                 "one image. When the user asks to publish a generated image, visual, "
@@ -165,6 +168,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="create_article_post",
+            annotations=ADDITIVE_WRITE,
             description="Publish an article post to LinkedIn",
             inputSchema={
                 "type": "object",
@@ -179,6 +183,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="delete_post",
+            annotations=OVERWRITING_WRITE,
             description="Delete a LinkedIn post by URN",
             inputSchema={
                 "type": "object",
@@ -193,6 +198,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="create_comment",
+            annotations=ADDITIVE_WRITE,
             description="Add a comment to a LinkedIn post",
             inputSchema={
                 "type": "object",

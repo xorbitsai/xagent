@@ -17,6 +17,7 @@ from ....core.utils.security import (
     redact_sensitive_text,
     reject_private_network_host,
 )
+from .annotations import ADDITIVE_WRITE
 from .utils import clamp_limit
 from .utils import clamp_offset as _clamp_offset
 
@@ -776,7 +777,7 @@ def posthog_list_annotations(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def posthog_create_annotation(
     content: str, project_id: str, date_marker: str = ""
 ) -> str:

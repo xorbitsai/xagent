@@ -6,16 +6,6 @@ from tests.web.connector_checks.builtin_servers import module_name, registered_t
 from xagent.core.tools.adapters.vibe.mcp_error_envelope import IN_REPO_SERVER_PACKAGE
 from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
 
-# Annotated in a follow-up change; strict xfail makes it drop each entry once done.
-_PENDING = frozenset(
-    f"{IN_REPO_SERVER_PACKAGE}.{name}"
-    for name in (
-        "jira jira_ticket linear linkedin magento meta_ads mixpanel myob onedrive "
-        "outlook planner posthog powerpoint salesforce sharepoint shopify slack "
-        "stripe teams whatsapp word zendesk zoom"
-    ).split()
-)
-
 
 def _in_repo_modules() -> list[str]:
     names = (module_name(row) for row in get_builtin_public_mcp_app_rows())
@@ -28,24 +18,7 @@ def test_registry_lists_in_repo_servers():
     assert len(_in_repo_modules()) >= 40
 
 
-def test_pending_modules_are_in_the_registry():
-    assert _PENDING <= set(_in_repo_modules())
-
-
-@pytest.mark.parametrize(
-    "server_module",
-    [
-        pytest.param(
-            name,
-            marks=pytest.mark.xfail(
-                strict=True, raises=AssertionError, reason="not annotated yet"
-            ),
-        )
-        if name in _PENDING
-        else name
-        for name in _in_repo_modules()
-    ],
-)
+@pytest.mark.parametrize("server_module", _in_repo_modules())
 def test_every_tool_declares_read_or_write(server_module):
     tools = registered_tools(server_module)
 

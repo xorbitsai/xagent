@@ -7,6 +7,7 @@ from urllib.parse import quote
 from mcp.server.fastmcp import FastMCP
 
 from . import meta_graph
+from .annotations import READ_ONLY
 from .meta_graph import GraphAPIError
 from .meta_graph import bounded_limit as _bounded_limit
 from .meta_graph import error_response as _error
@@ -185,7 +186,7 @@ def _log_error(message: str, error: Exception) -> None:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_auth_status() -> str:
     """Check whether the injected Meta access token is usable."""
     try:
@@ -202,7 +203,7 @@ def meta_ads_auth_status() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_list_ad_accounts(limit: int = 25) -> str:
     """List Meta ad accounts accessible to the connected user. Use this first
     to discover which ad_account_id values are available for the other
@@ -225,7 +226,7 @@ def meta_ads_list_ad_accounts(limit: int = 25) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_get_ad_account(ad_account_id: str) -> str:
     """Get details for one Meta ad account. Accepts the id with or without
     the "act_" prefix."""
@@ -243,7 +244,7 @@ def meta_ads_get_ad_account(ad_account_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_list_campaigns(ad_account_id: str, limit: int = 25) -> str:
     """List campaigns for a Meta ad account."""
     try:
@@ -265,7 +266,7 @@ def meta_ads_list_campaigns(ad_account_id: str, limit: int = 25) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_list_ad_sets(
     ad_account_id: str, campaign_id: str | None = None, limit: int = 25
 ) -> str:
@@ -294,7 +295,7 @@ def meta_ads_list_ad_sets(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_list_ads(
     ad_account_id: str,
     campaign_id: str | None = None,
@@ -330,7 +331,7 @@ def meta_ads_list_ads(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def meta_ads_get_insights(
     object_id: str,
     level: str | None = None,

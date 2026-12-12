@@ -57,6 +57,14 @@ def create_mcp_server_table(Base: Type[Any]) -> Type[Any]:
         # Raw MCP tool names the owner allows the model to use, enforced by the
         # loader (see mcp_tool_allowlist). NULL = no owner allowlist.
         allowed_tools = Column(JSON(none_as_null=True), nullable=True)
+        # Set while an embedding application holds the server provisionally, for
+        # example until its owner has signed in and picked the tools to allow.
+        # Such a server is never listed, loaded into a task or started by a
+        # connector session, whatever the value is: xagent only checks for NULL
+        # and never compares it with the clock or clears it. The value is the
+        # embedder's own expiry hint, and the embedder must clear the value or
+        # delete the row, including a row abandoned before it expired.
+        pending_connect_until = Column(DateTime(timezone=True), nullable=True)
         allow_delegated_authorization = Column(
             Boolean, nullable=False, default=False, server_default="0"
         )

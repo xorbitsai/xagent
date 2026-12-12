@@ -125,7 +125,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event as ThreadEvent
 from threading import RLock
-from typing import Any, Literal, Optional, Type
+from typing import TYPE_CHECKING, Any, Literal, Optional, Type
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -133,6 +133,9 @@ from pydantic import BaseModel
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
 from .connector_runtime import ConnectorRef
+
+if TYPE_CHECKING:
+    from .mcp_adapter import MCPWriteHint
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +232,8 @@ class GatedCall:
     canonical_arguments_json: str
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
+    # Not covered by ``arguments_sha256``. Anything but READ_ONLY is a write.
+    write_hint: MCPWriteHint
 
     @classmethod
     def from_arguments(
@@ -238,7 +243,10 @@ class GatedCall:
         tool_name: str,
         arguments: Mapping[str, Any],
         execution_context: ToolCallExecutionContext,
+        write_hint: MCPWriteHint | None = None,
     ) -> GatedCall:
+        from .mcp_adapter import MCPWriteHint
+
         canonical = json.dumps(
             dict(arguments),
             ensure_ascii=False,
@@ -255,6 +263,7 @@ class GatedCall:
             canonical_arguments_json=canonical,
             arguments_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             execution_context=execution_context,
+            write_hint=(MCPWriteHint.UNDECLARED if write_hint is None else write_hint),
         )
 
     @property
@@ -621,6 +630,17 @@ async def _call_async_hook(
 ) -> Any:
     returned = _ensure_awaitable(hook(*args, **kwargs))
     return await asyncio.wait_for(returned, timeout=timeout_seconds)
+
+
+def _target_write_hint(tool: Any) -> MCPWriteHint:
+    # Lazy: mcp_adapter imports this module at load time.
+    from .mcp_adapter import MCPWriteHint
+
+    # Read through metadata: the sandbox wrapper forwards it but not ``write_hint``.
+    try:
+        return MCPWriteHint(tool.metadata.mcp_write_hint)
+    except Exception:
+        return MCPWriteHint.UNDECLARED
 
 
 def _connector_ref(connection: Mapping[str, Any]) -> ConnectorRef | None:
@@ -999,6 +1019,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 tool_name=self.name,
                 arguments=args,
                 execution_context=context,
+                write_hint=_target_write_hint(self._target),
             )
             decision = await _call_async_hook(
                 registration.gate,

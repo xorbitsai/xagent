@@ -1622,8 +1622,8 @@ class ResumeReply:
 
 
 class ResumeReplyNotAcceptedError(RuntimeError):
-    """The reply was not recorded or the run was not resumable; the task kept
-    its resting status."""
+    """The reply was not recorded, or this call did not run the resume (for
+    example another worker holds the lease). Quota refusals return a status dict."""
 
 
 class ResumeCheckpointMissingError(RuntimeError):
@@ -4452,7 +4452,8 @@ class AgentServiceManager:
         # settlement by the current lease. A run without one would write them
         # unfenced, so refuse it before any side effect instead of running it.
         if (
-            task_lease is None
+            resume_reply is None
+            and task_lease is None
             and not (manage_task_lease and tracker_task_id)
             and get_shared_task_execution_enabled()
         ):

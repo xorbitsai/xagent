@@ -56,6 +56,7 @@ from typing import (
     Literal,
     Optional,
     Union,
+    assert_never,
     cast,
     get_args,
     overload,
@@ -224,7 +225,9 @@ from .task_execution_controller import (
     task_execution_controller,
 )
 from .task_interaction_close import (
+    ActiveInteractionAbsent,
     ActiveInteractionFound,
+    ActiveInteractionUnavailable,
     active_interaction_id_sync,
     clear_interaction_marker_if_unpaired,
     close_legacy_resume_interaction_sync,
@@ -5693,6 +5696,20 @@ async def resume_task_with_reply(
     interaction_read = await run_db_io_cancellation_safe(
         lambda: active_interaction_id_sync(task_id)
     )
+    if isinstance(interaction_read, ActiveInteractionFound):
+        interaction_id: int | None = interaction_read.interaction_id
+    elif isinstance(interaction_read, ActiveInteractionAbsent):
+        interaction_id = None
+    elif isinstance(interaction_read, ActiveInteractionUnavailable):
+        interaction_id = None
+        logger.info(
+            "active interaction read unavailable (reason=%s) for task_id=%s; "
+            "the legacy resume close will match no row",
+            interaction_read.reason,
+            task_id,
+        )
+    else:
+        assert_never(interaction_read)
     if not background_task_manager.reserve_resume(task_id):
         raise ResumeReplyNotAcceptedError("the task already has a resume in progress")
     outcome = ResumeRunOutcome()
@@ -5709,11 +5726,7 @@ async def resume_task_with_reply(
                 refuse_terminal_status=True,
                 pending_user_message={
                     **reply,
-                    "interaction_id": (
-                        interaction_read.interaction_id
-                        if isinstance(interaction_read, ActiveInteractionFound)
-                        else None
-                    ),
+                    "interaction_id": interaction_id,
                 },
                 delivery_turn_id=reply.get("turn_id"),
                 outcome_out=outcome,

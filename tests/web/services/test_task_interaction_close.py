@@ -986,14 +986,15 @@ def _reader_call_sites() -> list[tuple[str, str | None, ast.Module]]:
     return sites
 
 
-def test_active_interaction_id_sync_is_called_from_exactly_four_production_functions():
-    """The reader has four production callers: the resume command seam and
-    the three sites that inject a message into a waiting run and then close
+def test_active_interaction_id_sync_is_called_from_exactly_five_production_functions():
+    """The reader has five production callers: the resume command seam and
+    the four sites that inject a message into a waiting run and then close
     its active row. A fifth caller has to decide what each of the three
     read states means for it, so adding one fails here first."""
     assert sorted((name, func) for name, func, _ in _reader_call_sites()) == [
         ("task_command_execution.py", "handle_task_message"),
         ("task_command_execution.py", "resume_task"),
+        ("task_execution.py", "resume_task_with_reply"),
         ("task_resume.py", "resume_a2a_task"),
         ("task_resume.py", "resume_task_reply"),
     ]

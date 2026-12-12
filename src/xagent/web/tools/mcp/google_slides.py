@@ -25,6 +25,7 @@ from pydantic import BeforeValidator, StrictInt
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from ....config import get_tool_max_output_length
 from ....core.tools.core.web_content import get_trusted_proxy_url, public_fetch_client
 from ....core.utils.security import fetch_public_http_bytes, host_matches_suffix
 from .utils import (
@@ -570,6 +571,23 @@ def _contains_text_tokens(expected: str, actual: str) -> bool:
     return not (expected_tokens - _text_tokens(actual))
 
 
+def _speaker_notes(slide: dict[str, Any]) -> str:
+    """Return the text of a slide's speaker notes, or "" when it has none.
+
+    The notes are in the shape on the slide's notes page whose id is
+    ``notesProperties.speakerNotesObjectId``. Google notes that this shape
+    may not exist, which means the slide has no speaker notes.
+    """
+    notes_page = (slide.get("slideProperties") or {}).get("notesPage") or {}
+    notes_id = (notes_page.get("notesProperties") or {}).get("speakerNotesObjectId")
+    if not notes_id:
+        return ""
+    for element in notes_page.get("pageElements", []):
+        if element.get("objectId") == notes_id:
+            return _element_text(element).strip()
+    return ""
+
+
 def _slide_summary(slide: dict[str, Any], index: int) -> dict[str, Any]:
     texts = [
         text
@@ -580,6 +598,7 @@ def _slide_summary(slide: dict[str, Any], index: int) -> dict[str, Any]:
         "slide_number": index + 1,
         "object_id": slide.get("objectId"),
         "text": texts,
+        "speaker_notes": _speaker_notes(slide),
     }
 
 
@@ -667,11 +686,43 @@ def _slide_is_titled_default(slide: dict[str, Any], deck_title: object) -> bool:
     return titled
 
 
+def _response_with_bounded_notes(
+    base: dict[str, Any], slides: list[dict[str, Any]]
+) -> str:
+    """Serialize ``slides`` under ``base``, shortening speaker notes until the
+    response fits the tool output limit.
+
+    The response is one JSON string, which the tool wrapper cuts at the limit,
+    leaving invalid JSON and losing later slides. Notes can be long (a scripted
+    talk), so every slide's notes are capped at the same length, halved until
+    the response fits or the notes are empty. A slide whose notes were cut is
+    marked with speaker_notes_truncated.
+    """
+    max_output_length = get_tool_max_output_length()
+    cap = max((len(slide["speaker_notes"]) for slide in slides), default=0)
+    while True:
+        capped = [
+            {
+                **slide,
+                "speaker_notes": slide["speaker_notes"][:cap],
+                "speaker_notes_truncated": len(slide["speaker_notes"]) > cap,
+            }
+            for slide in slides
+        ]
+        response = json.dumps({**base, "slides": capped}, ensure_ascii=False)
+        if len(response) <= max_output_length or cap == 0:
+            return response
+        cap //= 2
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def google_slides_get_presentation(presentation_id: str) -> str:
     """
     Read a Google Slides presentation by id or full URL.
-    Returns the title and the text content of each slide.
+    Returns the title and, for each slide, its text content and its speaker
+    notes (speaker_notes, "" when the slide has none). On a deck whose notes
+    would not fit the tool output limit, notes are shortened and the slides
+    whose notes were cut have speaker_notes_truncated set to true.
 
     Presentations are opened only by link or id; this connector cannot
     search for or list presentations by name. When the user names a presentation
@@ -691,15 +742,14 @@ def google_slides_get_presentation(presentation_id: str) -> str:
             _slide_summary(slide, index)
             for index, slide in enumerate(presentation.get("slides", []))
         ]
-        return json.dumps(
+        return _response_with_bounded_notes(
             {
                 "status": "success",
                 "presentation_id": presentation.get("presentationId"),
                 "title": presentation.get("title"),
                 "slide_count": len(slides),
-                "slides": slides,
             },
-            ensure_ascii=False,
+            slides,
         )
     except Exception as e:
         logger.error(f"Error getting presentation: {e}")

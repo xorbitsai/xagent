@@ -51,7 +51,15 @@ import logging
 import re
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    TypeVar,
+)
 
 from fastapi import (
     APIRouter,
@@ -59,6 +67,9 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+)
+from fastapi import Path as PathParam
+from fastapi import (
     Query,
     Request,
     UploadFile,
@@ -78,7 +89,17 @@ from xagent.web.api.skill_hub_registry import (
 from xagent.web.auth_dependencies import get_current_user
 from xagent.web.models.database import get_db
 from xagent.web.models.user import User
+from xagent.web.schemas.agent import UtcDatetime
+from xagent.web.schemas.skill_version import (
+    SKILL_VERSION_NO_MAX,
+    SKILL_VERSIONS_MAX_PAGE,
+    SkillRestoreRequest,
+    SkillRestoreResponse,
+    SkillVersionDetail,
+    SkillVersionList,
+)
 from xagent.web.services.skill_runtime import (
+    SkillRuntimeSessionBoundaryError,
     get_skill_runtime_scope,
     handoff_skill_runtime_session,
     invoke_skill_write_provider,
@@ -729,20 +750,14 @@ def _web_actor(user_id: int) -> ConfigActor:
     return ConfigActor.user(user_id, entry_point="web")
 
 
-async def _run_personal_write(
-    db: Any, user_id: int, operation: Callable[[Any, User], _T]
-) -> _T:
-    """Run one personal-skill write in a worker with its own Session.
+async def _run_in_worker_session(db: Any, operation: Callable[[Any], _T]) -> _T:
+    """Run ``operation`` in a worker with its own Session.
 
-    Shaped like the key-authenticated writes
-    (``SkillManagementRuntime._write``): the worker opens a Session on the
-    engine of the request's Session, loads the user, runs ``operation`` and
-    closes the Session before returning, so none of the write's database I/O
-    runs on the event loop and the row locks it takes are held by the worker
-    alone. The request Session's clean read transaction is released first.
-    ``operation`` returns only detached values. A user deleted since the
-    request was authenticated is a 404, like a missing skill: a 401 would
-    sign out whoever is acting through an embedding host's account.
+    The worker's Session is on the engine of the request's Session. The
+    request Session's clean read transaction is released first
+    (``handoff_skill_runtime_session``), so none of the operation's database
+    I/O runs on the event loop and the row locks it takes are held by the
+    worker alone. ``operation`` returns only detached values.
     """
     from sqlalchemy.orm import sessionmaker
 
@@ -753,14 +768,32 @@ async def _run_personal_write(
 
     def run() -> _T:
         with worker_sessions() as worker_db:
-            user = worker_db.get(User, user_id)
-            if user is None:
-                raise HTTPException(
-                    status_code=404, detail="Personal skill owner not found"
-                )
-            return operation(worker_db, user)
+            return operation(worker_db)
 
     return await run_db_io_cancellation_safe(run)
+
+
+async def _run_personal_write(
+    db: Any, user_id: int, operation: Callable[[Any, User], _T]
+) -> _T:
+    """Run one personal-skill write in a worker with its own Session.
+
+    Shaped like the key-authenticated writes
+    (``SkillManagementRuntime._write``). Runs in ``_run_in_worker_session``;
+    the worker loads the user first. A user deleted since the request was
+    authenticated is a 404, like a missing skill: a 401 would sign out
+    whoever is acting through an embedding host's account.
+    """
+
+    def with_user(worker_db: Any) -> _T:
+        user = worker_db.get(User, user_id)
+        if user is None:
+            raise HTTPException(
+                status_code=404, detail="Personal skill owner not found"
+            )
+        return operation(worker_db, user)
+
+    return await _run_in_worker_session(db, with_user)
 
 
 def _write_personal_skill(
@@ -964,6 +997,114 @@ def _delete_locked_personal_skill(db: Any, skill: Any, actor: ConfigActor) -> bo
     db.delete(skill)
     db.flush()
     return True
+
+
+def _restore_personal_skill_files(
+    *,
+    db: Any,
+    skill_id: int,
+    owner_user_id: int,
+    skill_name: str,
+    files: dict[str, bytes],
+    actor: ConfigActor,
+) -> tuple[int, bool]:
+    """Replace every file of one skill with ``files``; record ``restore``.
+
+    ``files`` are the files of an earlier version. They are validated by
+    ``_normalize_skill_files`` like any other personal write, before the row
+    is locked, so a version the current rules refuse is a 400 and nothing is
+    written. The size budget's 413 is reported as 400 here: the request
+    carries only a version number, so the payload is not what is too large.
+    The normalizer drops archive bookkeeping files (``__MACOSX/``, ``._*``)
+    and canonicalizes paths, so a version holding such entries is restored
+    without them; that is logged.
+
+    The row is then locked (``_lock_skill``, as a delete does) and its owner
+    and name must still be ``owner_user_id`` and ``skill_name``; otherwise, or
+    when it is gone, this is a 404 and nothing is written. The files as they
+    are are recorded when they are not the newest version, as in
+    ``_update_personal_skill_md``. When the files to write already are the
+    skill's files (same paths and sha256), no file row is touched and no
+    ``restore`` version is added. Otherwise the files are replaced and a ``restore``
+    version attributed to ``actor`` is recorded. Returns the skill's version
+    number and whether a ``restore`` version was recorded. Commits.
+    """
+    from sqlalchemy import select, update
+
+    from xagent.skills.library import guess_media_type
+    from xagent.web.models.skill import UserSkill, UserSkillFile
+    from xagent.web.services.skill_versions import (
+        BASELINE_ACTOR,
+        _lock_skill,
+        record_skill_version,
+    )
+
+    try:
+        normalized = _normalize_skill_files(files)
+    except HTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        raise HTTPException(status_code=400, detail=exc.detail) from exc
+    if set(normalized) != set(files):
+        logger.warning(
+            "Skill restore: skill %s is restored without or with renamed "
+            "entries: %d stored, %d written",
+            skill_id,
+            len(files),
+            len(normalized),
+        )
+    # Lock the row and check it is still the skill the caller found, as a
+    # delete does. Gone, given to another owner or renamed: nothing is written.
+    if _lock_skill(db, skill_id) != (int(owner_user_id), skill_name):
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Personal skill not found")
+    current_no = record_skill_version(
+        db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="untracked"
+    )
+    if current_no is None:
+        # The row is locked above, so it cannot have gone since.
+        raise RuntimeError(f"skill {skill_id} disappeared while locked")
+    target = {
+        path: hashlib.sha256(content).hexdigest()
+        for path, content in normalized.items()
+    }
+    current = {
+        row.path: row.sha256
+        for row in db.execute(
+            select(UserSkillFile.path, UserSkillFile.sha256).where(
+                UserSkillFile.skill_id == skill_id
+            )
+        )
+    }
+    if current == target:
+        # Nothing to restore. Commit any untracked version recorded above.
+        db.commit()
+        return int(current_no), False
+    db.query(UserSkillFile).filter(UserSkillFile.skill_id == skill_id).delete(
+        synchronize_session=False
+    )
+    for path, content in sorted(normalized.items()):
+        db.add(
+            UserSkillFile(
+                skill_id=skill_id,
+                path=path,
+                content=content,
+                size_bytes=len(content),
+                sha256=hashlib.sha256(content).hexdigest(),
+                media_type=guess_media_type(path),
+            )
+        )
+    number = record_skill_version(db, skill_id=skill_id, actor=actor, kind="restore")
+    if number is None:
+        raise RuntimeError(f"skill {skill_id} disappeared while locked")
+    if actor.user_id is not None:
+        db.execute(
+            update(UserSkill)
+            .where(UserSkill.id == skill_id)
+            .values(updated_by_user_id=int(actor.user_id))
+        )
+    db.commit()
+    return int(number), True
 
 
 def _delete_personal_skill(
@@ -1559,6 +1700,194 @@ async def edit_installed(
         )
     logger.info("Skill Hub: edited user skill %r", name)
     return _skill_to_summary(reloaded)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Routes — version history (list / one version / restore)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _history_http_error(exc: LookupError) -> HTTPException:
+    from xagent.web.services.skill_management import SkillVersionNotFound
+
+    if isinstance(exc, SkillVersionNotFound):
+        return HTTPException(status_code=404, detail="Version not found")
+    return HTTPException(status_code=404, detail="Skill not found")
+
+
+@router.get("/installed/{name}/versions", response_model=SkillVersionList)
+async def list_skill_versions(
+    name: str,
+    page: int = Query(1, ge=1, le=SKILL_VERSIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+    db: Any = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> SkillVersionList:
+    """Versions of a skill, newest first, with the files each one changed.
+
+    The caller's own personal skill of this name; any other name is 404.
+    """
+    from xagent.web.services import skill_management
+
+    user_id = int(_user.id)
+    try:
+        return SkillVersionList.model_validate(
+            await _run_in_worker_session(
+                db,
+                lambda worker_db: skill_management.read_version_page(
+                    worker_db,
+                    user_id=user_id,
+                    name=name,
+                    page=page,
+                    size=size,
+                ),
+            )
+        )
+    except skill_management.SkillHistoryNotFound as exc:
+        raise _history_http_error(exc) from None
+    except SkillRuntimeSessionBoundaryError:
+        raise
+    except Exception:
+        logger.exception("Failed to list versions of skill %r", name)
+        raise HTTPException(
+            status_code=500, detail="Failed to list skill versions"
+        ) from None
+
+
+@router.get(
+    "/installed/{name}/versions/{version_no}", response_model=SkillVersionDetail
+)
+async def get_skill_version(
+    name: str,
+    version_no: int = PathParam(gt=0, le=SKILL_VERSION_NO_MAX),
+    db: Any = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> SkillVersionDetail:
+    """One version of a skill with its files; access as for the list."""
+    from xagent.web.services import skill_management
+
+    user_id = int(_user.id)
+    try:
+        return SkillVersionDetail.model_validate(
+            await _run_in_worker_session(
+                db,
+                lambda worker_db: skill_management.read_version(
+                    worker_db,
+                    user_id=user_id,
+                    name=name,
+                    version_no=version_no,
+                ),
+            )
+        )
+    except (
+        skill_management.SkillHistoryNotFound,
+        skill_management.SkillVersionNotFound,
+    ) as exc:
+        raise _history_http_error(exc) from None
+    except SkillRuntimeSessionBoundaryError:
+        raise
+    except Exception:
+        logger.exception("Failed to read version %s of skill %r", version_no, name)
+        raise HTTPException(
+            status_code=500, detail="Failed to read skill version"
+        ) from None
+
+
+class DeletedSkillRecord(BaseModel):
+    """One deletion of a personal skill; the key prefix is not returned."""
+
+    id: int
+    created_at: UtcDatetime
+    target_name: str
+    actor_kind: str
+    actor_user_id: int | None
+    actor_source: str | None
+
+
+@router.get("/deleted-records", response_model=List[DeletedSkillRecord])
+async def list_deleted_skills(
+    page: int = Query(1, ge=1, le=SKILL_VERSIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+    db: Any = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> List[DeletedSkillRecord]:
+    """The caller's deleted personal skills, newest first.
+
+    Deletions of team skills are not listed.
+    """
+    from xagent.web.services import config_operations
+
+    user_id = int(_user.id)
+    try:
+        rows = await _run_in_worker_session(
+            db,
+            lambda worker_db: config_operations.list_skill_deletions(
+                worker_db, user_id, page=page, size=size
+            ),
+        )
+        return [DeletedSkillRecord.model_validate(row) for row in rows]
+    except SkillRuntimeSessionBoundaryError:
+        raise
+    except Exception:
+        logger.exception("Failed to list deleted skills")
+        raise HTTPException(
+            status_code=500, detail="Failed to list deleted skills"
+        ) from None
+
+
+@router.post("/installed/{name}/restore", response_model=SkillRestoreResponse)
+async def restore_skill_version(
+    name: str,
+    body: SkillRestoreRequest,
+    db: Any = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> SkillRestoreResponse:
+    """Write the files of an earlier version back as a new ``restore`` version.
+
+    Only the skill's owner can restore. The files must pass the checks of
+    every personal write (400 otherwise). When they already are the skill's
+    files, no file is written, no ``restore`` version is added and
+    ``restored`` is false; files changed outside the writers are still
+    recorded first as an ``untracked`` version.
+    """
+    from xagent.web.services import skill_management
+
+    user_id = int(_user.id)
+
+    def restore(worker_db: Any, user: User) -> dict[str, Any]:
+        return skill_management.restore_skill_version(
+            worker_db,
+            user_id=user_id,
+            name=name,
+            version_no=body.version_no,
+            actor=_web_actor(user_id),
+        )
+
+    try:
+        result = await _run_personal_write(db, user_id, restore)
+    except (
+        skill_management.SkillHistoryNotFound,
+        skill_management.SkillVersionNotFound,
+    ) as exc:
+        raise _history_http_error(exc) from None
+    except HTTPException:
+        raise
+    except SkillRuntimeSessionBoundaryError:
+        raise
+    except Exception:
+        logger.exception(
+            "Failed to restore version %s of skill %r", body.version_no, name
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to restore skill version"
+        ) from None
+    logger.info(
+        "Skill Hub: restored skill %r to version %s as version %s",
+        name,
+        body.version_no,
+        result["version_no"],
+    )
+    return SkillRestoreResponse.model_validate(result)
 
 
 def _slugify_skill_name(raw: str) -> str:

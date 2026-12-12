@@ -39,6 +39,7 @@ from xagent.web.models.database import Base
 from xagent.web.models.skill import UserSkill, UserSkillFile
 from xagent.web.models.skill_version import SkillBlob, SkillVersion, SkillVersionFile
 from xagent.web.models.user import User
+from xagent.web.schemas.skill_version import SkillRestoreRequest
 from xagent.web.services import skill_management, skill_versions
 from xagent.web.services.agent_versions import ConfigActor
 from xagent.web.services.skill_management import SkillManagementRuntime
@@ -214,6 +215,30 @@ async def v1_update(env: Env, name: str, skill_md: str = EDITED_MD) -> None:
     )
 
 
+async def web_restore(env: Env, name: str) -> None:
+    """Edit the skill, then restore its version 1 on the web."""
+    await web_edit(env, name)
+    with env.sessions() as db:
+        env.request_db = db
+        await skill_hub.restore_skill_version(
+            name,
+            SkillRestoreRequest(version_no=1),
+            db=db,
+            _user=SimpleNamespace(id=env.user_id),
+        )
+
+
+async def v1_restore(env: Env, name: str) -> None:
+    """Edit the skill, then restore its version 1 over ``/v1``."""
+    await v1_update(env, name)
+    await SkillManagementRuntime().restore_version(
+        user_id=env.user_id,
+        key_prefix=KEY_PREFIX,
+        name=name,
+        version_no=1,
+    )
+
+
 def _import(env: Env, name: str, conflict: str) -> None:
     with env.sessions() as db:
         user = db.get(User, env.user_id)
@@ -267,6 +292,10 @@ WRITE_POINTS: dict[str, WritePoint] = {
     ),
     "v1_update": WritePoint(
         v1_update, True, "alpha", "save", "api_key", "v1", KEY_PREFIX
+    ),
+    "web_restore": WritePoint(web_restore, True, "alpha", "restore", "user", "web"),
+    "v1_restore": WritePoint(
+        v1_restore, True, "alpha", "restore", "api_key", "v1", KEY_PREFIX
     ),
     "import_new": WritePoint(import_new, False, "alpha", "import", "user", "import"),
     "import_overwrite": WritePoint(
@@ -448,6 +477,7 @@ WEB_ROUTES: dict[str, tuple[str, bool, Callable[[Env, str], Awaitable[None]]]] =
     "upload": ("_write_personal_skill", False, web_upload),
     "install": ("_write_personal_skill", False, web_install),
     "edit": ("_update_personal_skill_md", True, web_edit),
+    "restore": ("_restore_personal_skill_files", True, web_restore),
     "delete": (
         "_delete_personal_skill",
         True,
@@ -535,17 +565,85 @@ def test_an_edit_of_a_skill_gone_before_its_lock_is_404(
         assert _blob_count(db, skill_id) == 0
 
 
-def test_concurrent_edits_of_one_skill_number_their_versions_in_order(
-    sessions: sessionmaker[Session],
+OTHER_MD = "# Alpha\n\n## Description\nAnother edit.\n"
+SECOND_MD = "# Alpha\n\n## Description\nThe second edit.\n"
+
+
+def _edit_with(skill_md: str) -> Callable[[Session, Any], None]:
+    def edit(db: Session, owner: Any) -> None:
+        skill_hub._update_personal_skill_md(
+            db=db, user=owner, name="alpha", skill_md=skill_md
+        )
+
+    return edit
+
+
+def _restore_version_1(db: Session, owner: Any) -> None:
+    skill_management.restore_skill_version(
+        db,
+        user_id=owner.id,
+        name="alpha",
+        version_no=1,
+        actor=skill_hub._web_actor(owner.id),
+    )
+
+
+# Each case: whether versions 1 (``SKILL_MD``) and 2 (``OTHER_MD``) are
+# recorded first, the two writers, and the kind and SKILL.md of every version
+# after both.
+CONCURRENT_WRITES: dict[str, tuple[bool, Any, Any, list[tuple[str, str]]]] = {
+    "edit_and_edit": (
+        False,
+        _edit_with(EDITED_MD),
+        _edit_with(SECOND_MD),
+        [("initial", SKILL_MD), ("save", EDITED_MD), ("save", SECOND_MD)],
+    ),
+    "restore_and_edit": (
+        True,
+        _restore_version_1,
+        _edit_with(SECOND_MD),
+        [
+            ("initial", SKILL_MD),
+            ("save", OTHER_MD),
+            ("restore", SKILL_MD),
+            ("save", SECOND_MD),
+        ],
+    ),
+    "edit_and_restore": (
+        True,
+        _edit_with(EDITED_MD),
+        _restore_version_1,
+        [
+            ("initial", SKILL_MD),
+            ("save", OTHER_MD),
+            ("save", EDITED_MD),
+            ("restore", SKILL_MD),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", CONCURRENT_WRITES)
+def test_concurrent_writes_of_one_skill_number_their_versions_in_order(
+    sessions: sessionmaker[Session], case: str
 ) -> None:
-    """The second edit waits for the first one's lock, then records after it."""
+    """The second writer waits for the first one's lock, then records after it."""
+    two_versions, first_write, second_write, expected = CONCURRENT_WRITES[case]
     with sessions() as db:
         user = User(username="owner", password_hash="x", is_admin=False)
         db.add(user)
         db.commit()
         owner = SimpleNamespace(id=int(user.id))
         skill_id = _seed(db, owner.id, "alpha", {"SKILL.md": SKILL_MD.encode()})
-    second_md = "# Alpha\n\n## Description\nThe second edit.\n"
+        if two_versions:
+            record_skill_version(
+                db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="untracked"
+            )
+            _set_files(db, skill_id, {"SKILL.md": OTHER_MD.encode()})
+            record_skill_version(
+                db, skill_id=skill_id, actor=skill_hub._web_actor(owner.id), kind="save"
+            )
+            db.commit()
     first_holds_the_lock = threading.Event()
     release_the_first = threading.Event()
     second_finished = threading.Event()
@@ -553,54 +651,43 @@ def test_concurrent_edits_of_one_skill_number_their_versions_in_order(
     real_commit = first_db.commit
 
     def paced_commit() -> None:
-        # Reached with both of the first edit's versions written, uncommitted.
+        # Reached with the first writer's versions written, uncommitted.
         first_holds_the_lock.set()
         assert release_the_first.wait(timeout=DB_PROGRESS_TIMEOUT)
         real_commit()
 
     first_db.commit = paced_commit  # type: ignore[method-assign]
 
-    def edit(db: Session, skill_md: str) -> None:
-        skill_hub._update_personal_skill_md(
-            db=db, user=owner, name="alpha", skill_md=skill_md
-        )
-
-    def second_edit() -> None:
+    def second() -> None:
         try:
-            edit(second_db, second_md)
+            second_write(second_db, owner)
         finally:
             second_finished.set()
 
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
-            first = executor.submit(edit, first_db, EDITED_MD)
+            first = executor.submit(first_write, first_db, owner)
             assert first_holds_the_lock.wait(timeout=DB_PROGRESS_TIMEOUT)
-            second = executor.submit(second_edit)
+            later = executor.submit(second)
             try:
                 assert not second_finished.wait(timeout=1.0), (
-                    "the second edit did not wait for the first one's lock"
+                    "the second writer did not wait for the first one's lock"
                 )
             finally:
                 release_the_first.set()
             first.result(timeout=DB_PROGRESS_TIMEOUT)
-            second.result(timeout=DB_PROGRESS_TIMEOUT)
+            later.result(timeout=DB_PROGRESS_TIMEOUT)
     finally:
         first_db.close()
         second_db.close()
 
     with sessions() as db:
         versions = _versions(db, skill_id)
-        assert [(v.version_no, v.kind) for v in versions] == [
-            (1, "initial"),
-            (2, "save"),
-            (3, "save"),
-        ]
-        assert _version_files(db, int(versions[1].id)) == {
-            "SKILL.md": EDITED_MD.encode()
-        }
-        assert _version_files(db, int(versions[2].id)) == {
-            "SKILL.md": second_md.encode()
-        }
+        assert [v.version_no for v in versions] == list(range(1, len(expected) + 1))
+        assert [
+            (v.kind, _version_files(db, int(v.id))["SKILL.md"].decode())
+            for v in versions
+        ] == expected
 
 
 # -- deduplicated contents --------------------------------------------------

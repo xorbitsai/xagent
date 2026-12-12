@@ -11,13 +11,18 @@ personal skill calls it in its own transaction:
   recorded);
 - before committing, with the kind of the change (``create`` for a new
   skill, flushed so it has an id; ``save`` for an edit; ``import`` for a
-  skill the importer wrote).
+  skill the importer wrote; ``restore`` for files written back from an
+  earlier version).
 
 Deleting a skill records nothing here: the database deletes its history
 with it (``ON DELETE CASCADE``).
 
 Never commits or rolls back. Callers must not await between the call and the
 end of their transaction: the skill row stays locked until then.
+
+The history endpoints read versions with :func:`version_page`,
+:func:`get_skill_version` and :func:`version_files`; finding the caller's
+skill and restoring are in ``skill_management``.
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ from ..models.skill_version import SkillBlob, SkillVersion, SkillVersionFile
 from .agent_versions import ConfigActor
 
 SKILL_VERSION_KINDS: frozenset[str] = frozenset(
-    {"initial", "create", "save", "untracked", "import"}
+    {"initial", "create", "save", "untracked", "import", "restore"}
 )
 BASELINE_ACTOR = ConfigActor.system("baseline")
 
@@ -207,3 +212,205 @@ def record_skill_version(
             )
         )
     return version_no
+
+
+# -- reading versions ---------------------------------------------------------
+
+_VERSION_SUMMARY_COLUMNS = (
+    _VERSIONS.c.id,
+    _VERSIONS.c.version_no,
+    _VERSIONS.c.kind,
+    _VERSIONS.c.created_at,
+    _VERSIONS.c.actor_kind,
+    _VERSIONS.c.actor_user_id,
+    _VERSIONS.c.actor_source,
+)
+
+
+def current_version_no(db: Session, skill_id: int) -> int:
+    """The skill's largest ``version_no``, or 0 when it has no versions."""
+    value = db.execute(
+        select(func.max(_VERSIONS.c.version_no)).where(
+            _VERSIONS.c.skill_id == int(skill_id)
+        )
+    ).scalar()
+    return int(value) if value is not None else 0
+
+
+def _file_hashes(db: Session, version_ids: list[int]) -> dict[int, dict[str, str]]:
+    """``path -> sha256`` of the files of each version in ``version_ids``."""
+    hashes: dict[int, dict[str, str]] = {version_id: {} for version_id in version_ids}
+    if not version_ids:
+        return hashes
+    for row in db.execute(
+        select(
+            _VERSION_FILES.c.skill_version_id, _VERSION_FILES.c.path, _BLOBS.c.sha256
+        )
+        .join(_BLOBS, _BLOBS.c.id == _VERSION_FILES.c.blob_id)
+        .where(_VERSION_FILES.c.skill_version_id.in_(version_ids))
+    ):
+        hashes[int(row.skill_version_id)][str(row.path)] = str(row.sha256)
+    return hashes
+
+
+def changed_files(
+    previous: dict[str, str] | None, current: dict[str, str]
+) -> dict[str, list[str]]:
+    """Paths added, removed and modified since ``previous``, each sorted.
+
+    A version with no earlier version has nothing to compare against and
+    lists none.
+    """
+    if previous is None:
+        return {"added": [], "removed": [], "modified": []}
+    return {
+        "added": sorted(set(current) - set(previous)),
+        "removed": sorted(set(previous) - set(current)),
+        "modified": sorted(
+            path
+            for path in set(current) & set(previous)
+            if current[path] != previous[path]
+        ),
+    }
+
+
+def _summary(row: Any, files: dict[str, list[str]]) -> dict[str, Any]:
+    return {
+        "version_no": int(row.version_no),
+        "kind": row.kind,
+        "created_at": row.created_at,
+        "actor_kind": row.actor_kind,
+        "actor_user_id": row.actor_user_id,
+        "actor_source": row.actor_source,
+        "changed_files": files,
+    }
+
+
+def _versions_from(
+    db: Session, skill_id: int, *, newest: int | None, limit: int, offset: int = 0
+) -> list[Any]:
+    query = select(*_VERSION_SUMMARY_COLUMNS).where(
+        _VERSIONS.c.skill_id == int(skill_id)
+    )
+    if newest is not None:
+        query = query.where(_VERSIONS.c.version_no <= int(newest))
+    return list(
+        db.execute(
+            query.order_by(_VERSIONS.c.version_no.desc()).limit(limit).offset(offset)
+        )
+    )
+
+
+def _summaries(rows: list[Any], count: int, db: Session) -> list[dict[str, Any]]:
+    """The first ``count`` of ``rows`` (newest first), each against the next one."""
+    hashes = _file_hashes(db, [int(row.id) for row in rows])
+    items = []
+    for index, row in enumerate(rows[:count]):
+        older = rows[index + 1] if index + 1 < len(rows) else None
+        items.append(
+            _summary(
+                row,
+                changed_files(
+                    hashes[int(older.id)] if older is not None else None,
+                    hashes[int(row.id)],
+                ),
+            )
+        )
+    return items
+
+
+def list_skill_versions(
+    db: Session, skill_id: int, *, page: int, size: int
+) -> list[dict[str, Any]]:
+    """Versions of one skill, newest first, without their files.
+
+    Each item carries ``changed_files`` against the next older version. One
+    row beyond the page is read so the page's oldest item has its
+    predecessor; the oldest version of the skill lists none.
+    """
+    rows = _versions_from(
+        db, skill_id, newest=None, limit=size + 1, offset=(page - 1) * size
+    )
+    return _summaries(rows, size, db)
+
+
+def version_page(db: Session, skill_id: int, *, page: int, size: int) -> dict[str, Any]:
+    """``{"current_version_no", "items"}`` for the history list endpoints.
+
+    The first page's newest item is the current version, so it is not read
+    separately; the two then cannot disagree.
+    """
+    items = list_skill_versions(db, skill_id, page=page, size=size)
+    if page == 1:
+        current = items[0]["version_no"] if items else 0
+    else:
+        current = current_version_no(db, skill_id)
+    return {"current_version_no": current, "items": items}
+
+
+def _text_or_none(content: bytes) -> str | None:
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def version_files(
+    db: Session, skill_id: int, version_no: int
+) -> dict[str, bytes] | None:
+    """The files of version ``version_no`` of one skill, or ``None`` when absent."""
+    version_id = db.execute(
+        select(_VERSIONS.c.id).where(
+            _VERSIONS.c.skill_id == int(skill_id),
+            _VERSIONS.c.version_no == int(version_no),
+        )
+    ).scalar()
+    if version_id is None:
+        return None
+    return {
+        str(row.path): bytes(row.content)
+        for row in db.execute(
+            select(_VERSION_FILES.c.path, _BLOBS.c.content)
+            .join(_BLOBS, _BLOBS.c.id == _VERSION_FILES.c.blob_id)
+            .where(_VERSION_FILES.c.skill_version_id == int(version_id))
+        )
+    }
+
+
+def get_skill_version(
+    db: Session, skill_id: int, version_no: int
+) -> dict[str, Any] | None:
+    """Version ``version_no`` of one skill with its files, or ``None``.
+
+    Each file has its path, size and ``sha256``, and its text when it decodes
+    as UTF-8 (``content`` is ``None`` otherwise). ``changed_files`` is
+    computed as in :func:`list_skill_versions`.
+    """
+    rows = _versions_from(db, skill_id, newest=version_no, limit=2)
+    if not rows or int(rows[0].version_no) != int(version_no):
+        return None
+    [item] = _summaries(rows, 1, db)
+    # Sorted here rather than by the database, whose collation may not order
+    # by code point.
+    item["files"] = sorted(
+        (
+            {
+                "path": str(row.path),
+                "size_bytes": int(row.size_bytes),
+                "sha256": str(row.sha256),
+                "content": _text_or_none(bytes(row.content)),
+            }
+            for row in db.execute(
+                select(
+                    _VERSION_FILES.c.path,
+                    _BLOBS.c.size_bytes,
+                    _BLOBS.c.sha256,
+                    _BLOBS.c.content,
+                )
+                .join(_BLOBS, _BLOBS.c.id == _VERSION_FILES.c.blob_id)
+                .where(_VERSION_FILES.c.skill_version_id == int(rows[0].id))
+            )
+        ),
+        key=lambda entry: entry["path"],
+    )
+    return item

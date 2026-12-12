@@ -18,6 +18,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { PageHeader } from "@/components/ui/page-header";
 import { SegmentedTabs } from "@/components/ui/segmented-tabs";
 import { Select, type SelectOption } from "@/components/ui/select";
+import { DeletedSkillsSection } from "@/components/skill-hub/deleted-skills-section";
 import { badgeForSource, ScanBadge } from "@/components/skill-hub/badges";
 import { useI18n } from "@/contexts/i18n-context";
 import { apiRequest } from "@/lib/api-wrapper";
@@ -427,6 +428,7 @@ export default function SkillHubPage() {
             onDelete={handleDelete}
           />
         )}
+        {tab === "mine" && <DeletedSkillsSection reloadKey={installed.length} />}
       </div>
 
       {/* Project-style delete confirmation — matches dialogs used

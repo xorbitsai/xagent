@@ -29,6 +29,8 @@ const ERROR_KEYS: Record<ConnectorErrorCode, TranslationKey> = {
   timeout: "connector.connect.errorTimeout",
   no_tools: "connector.connect.errorNoTools",
   invalid_field: "connector.connect.errorInvalidField",
+  oauth_unsupported: "connector.connect.errorOauthUnsupported",
+  oauth_incomplete: "connector.connect.errorOauthIncomplete",
 }
 
 interface Props {

@@ -2,11 +2,14 @@ import type {
   ConnectorConnectResult,
   ConnectorConnectState,
   ConnectorErrorCode,
+  CustomMcpOAuthStartResult,
   CustomMcpTestResult,
 } from "@/lib/page-extension-contracts"
 import { isJsonRecord } from "@/lib/api-wrapper"
 
-const ERROR_CODES: readonly string[] = ["auth_failed", "unreachable", "timeout", "no_tools", "invalid_field"]
+const ERROR_CODES: readonly string[] = [
+  "auth_failed", "unreachable", "timeout", "no_tools", "invalid_field", "oauth_unsupported", "oauth_incomplete",
+]
 const STATES: readonly string[] = ["pending", "connected", "failed", "skipped", "unavailable"]
 
 const str = (value: unknown): string | null =>
@@ -47,6 +50,24 @@ export function parseConnectorConnectResult(data: unknown): ConnectorConnectResu
 }
 
 export const UNAVAILABLE_TEST_RESULT: CustomMcpTestResult = { state: "unavailable", errorCode: null, tools: [] }
+
+export const UNAVAILABLE_OAUTH_START_RESULT: CustomMcpOAuthStartResult = { state: "unavailable", errorCode: null, serverId: null }
+
+/**
+ * Parses a response body of the custom MCP OAuth start endpoint; null when it
+ * is not one. The server id is kept only for `ok`, and only as a positive integer.
+ */
+export function parseCustomMcpOAuthStartResult(data: unknown): CustomMcpOAuthStartResult | null {
+  if (!isJsonRecord(data) || (data.state !== "ok" && data.state !== "failed" && data.state !== "unavailable")) return null
+  const id = data.server_id
+  const serverId = data.state === "ok" && typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : null
+  if (data.state === "ok" && serverId === null) return null
+  return {
+    state: data.state,
+    errorCode: ERROR_CODES.includes(String(data.error_code)) ? (data.error_code as ConnectorErrorCode) : null,
+    serverId,
+  }
+}
 
 /**
  * Parses a response body of a custom MCP test endpoint; null when it is not

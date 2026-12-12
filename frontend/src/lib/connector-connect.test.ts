@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { getConnectorState, resumeConnector, saveConnector, saveCustomMcpServer, skipConnector, testCustomMcpServer } from "./connector-connect"
+import {
+  getConnectorState, listCustomMcpOAuthTools, resumeConnector, saveConnector, saveCustomMcpOAuth, saveCustomMcpServer, skipConnector,
+  startCustomMcpOAuth, testCustomMcpServer,
+} from "./connector-connect"
 
 describe("the OSS connector-connect default", () => {
   afterEach(() => vi.unstubAllGlobals())
@@ -13,12 +16,17 @@ describe("the OSS connector-connect default", () => {
       getConnectorState("i-1"),
       resumeConnector("i-1"),
       saveCustomMcpServer("i-1", { url: "https://x.test/mcp", auth: { type: "bearer", token: "t" }, allowedTools: ["a"] }),
+      saveCustomMcpOAuth("i-1", { serverId: 7, allowedTools: ["a"] }),
     ])
     for (const result of results) {
       expect(result).toMatchObject({ state: "unavailable", errorCode: null, tools: [], taskResumed: null })
     }
     const test = await testCustomMcpServer("i-1", { url: "https://x.test/mcp", auth: { type: "none" } })
     expect(test).toEqual({ state: "unavailable", errorCode: null, tools: [] })
+    expect(await listCustomMcpOAuthTools("i-1", { serverId: 7 })).toEqual({ state: "unavailable", errorCode: null, tools: [] })
+    expect(await startCustomMcpOAuth("i-1", { url: "https://x.test/mcp" })).toEqual({
+      state: "unavailable", errorCode: null, serverId: null,
+    })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })

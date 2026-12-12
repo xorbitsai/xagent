@@ -1457,7 +1457,7 @@ def powerpoint_set_shape_text(
         return _error(str(e))
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def powerpoint_add_slide(
     file_path: _PresentationPath,
     expected_etag: str,

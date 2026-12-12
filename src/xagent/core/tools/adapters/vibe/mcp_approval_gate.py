@@ -302,6 +302,7 @@ class GateDecision:
 
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
+ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
 
 
 @dataclass(frozen=True)
@@ -407,6 +408,7 @@ class _RegisteredHooks:
     resume: GateResumeHook
     timeout_seconds: float
     dispatch_observe_seconds: float
+    applies_to: ScopeHook | None = None
 
 
 _REGISTRATIONS: dict[str, _RegisteredHooks] = {}
@@ -426,8 +428,16 @@ def register_mcp_approval_gate(
     resume: GateResumeHook,
     timeout_seconds: float = 10.0,
     dispatch_observe_seconds: float | None = None,
+    applies_to: ScopeHook | None = None,
 ) -> MCPApprovalGateRegistration:
     """Register async hooks for one task source; duplicate scopes are refused.
+
+    ``applies_to(context, tool_name, connector_ref)`` is an optional
+    synchronous scope predicate, evaluated on a call's first dispatch before
+    any other check. Exactly ``False`` passes the call through untouched, as
+    if the source were unregistered; anything else, including an exception,
+    keeps it in scope. Resume is never scoped: a paused interaction is already
+    in scope.
 
     ``dispatch_observe_seconds`` bounds how long the gate will wait to OBSERVE
     a connector write *this registration* has already dispatched, once its
@@ -449,6 +459,10 @@ def register_mcp_approval_gate(
         raise ValueError("task_source must be a non-empty trimmed string")
     if not callable(gate) or not callable(resume):
         raise TypeError("gate and resume hooks must be callable")
+    if applies_to is not None and (
+        not callable(applies_to) or inspect.iscoroutinefunction(applies_to)
+    ):
+        raise TypeError("applies_to must be a synchronous callable")
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     if dispatch_observe_seconds is not None and (
@@ -472,6 +486,7 @@ def register_mcp_approval_gate(
             resume=resume,
             timeout_seconds=float(timeout_seconds),
             dispatch_observe_seconds=resolved_observe_seconds,
+            applies_to=applies_to,
         )
     return handle
 
@@ -501,6 +516,10 @@ def has_approval_gate_for_source(task_source: str | None) -> bool:
     own execution context and cannot pause for approval, so the wiring uses
     this to refuse those connectors rather than let them dispatch outside the
     parent's scope. ``None`` is never gated, matching dispatch.
+
+    Deliberately ignores ``applies_to``: the delegating call's tool identity
+    is unknown here, and a child cannot pause, so a scoped source stays
+    refused rather than risk an unapproved dispatch.
     """
 
     return _registration_for(task_source) is not None
@@ -968,7 +987,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
 
     def run_json_sync(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
-        registration = _registration_for(context.task_source if context else None)
+        registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: not this gate's business. Dispatch
             # exactly as the unwrapped tool would.
@@ -977,9 +996,26 @@ class MCPApprovalGateTool(AbstractBaseTool):
         # gate hooks are async and there is no running loop to await them on.
         raise RuntimeError(f"MCP tool {self.name} requires async approval evaluation")
 
+    def _gating_registration(
+        self, context: ToolCallExecutionContext | None
+    ) -> _RegisteredHooks | None:
+        registration = _registration_for(context.task_source if context else None)
+        if registration is None or registration.applies_to is None:
+            return registration
+        try:
+            in_scope = registration.applies_to(context, self.name, self._connector_ref)
+        except Exception:
+            logger.warning(
+                "MCP approval gate scope predicate failed; treating tool=%s as in scope",
+                self.name,
+                exc_info=True,
+            )
+            return registration
+        return None if in_scope is False else registration
+
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
-        registration = _registration_for(context.task_source if context else None)
+        registration = self._gating_registration(context)
         if registration is None:
             # Unregistered or absent source: transparent pass-through.
             return await self._target.run_json_async(args)
@@ -1067,6 +1103,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         response: str,
     ) -> ToolInteractionSettlement | None:
         context = current_tool_call_execution_context()
+        # Not ``_gating_registration``: a paused call stays gated whatever the scope says now.
         registration = _registration_for(context.task_source if context else None)
         # What this wrapper itself recorded at pause time, carried durably in
         # the interaction id. ``None`` means the gate never gated this call.

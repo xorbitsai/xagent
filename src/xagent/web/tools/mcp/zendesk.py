@@ -2152,47 +2152,62 @@ def zendesk_update_side_conversation(
         return _error_capped(str(e))
 
 
-@mcp.tool(annotations=MOVING_WRITE)
-def zendesk_apply_macro(
-    ticket_id: int | str,
-    macro_id: int | str,
-    dry_run: bool = True,
-    preview_token: str | None = None,
-) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def zendesk_preview_macro(ticket_id: int | str, macro_id: int | str) -> str:
     """
-    Apply a macro to a ticket the way the Zendesk agent UI does: set the
-    fields the macro sets and add its comment, with placeholders such as
-    {{ticket.requester.first_name}} filled in. Two steps: first preview
-    (the default, `dry_run: true`), which saves nothing and returns the
-    changes and a `preview_token`; then save with dry_run=false and that
-    same preview_token. The save is refused, with nothing saved, if the
-    ticket or the macro changed since that preview -- preview again and
-    re-confirm. A save is also refused if the macro renders differently
-    than in the preview (e.g. the requester's details changed).
-    Only macros whose actions set status, priority, assignee, group,
-    tags, or add a comment can be applied. A macro with any other action
-    (for example a side conversation, CCs, a custom field, or a custom
-    ticket status) is refused before anything is saved, listing the
-    actions it can't apply, and so is an inactive macro, one with
-    attached files, or one that sets the comment visibility more than once.
-    The comment is public unless the macro marks it internal. In the
-    reported changes, `body_is_html` marks a comment body that is HTML.
+    Preview applying a macro to a ticket the way the Zendesk agent UI does,
+    with placeholders such as {{ticket.requester.first_name}} filled in. It
+    saves nothing and returns the changes and a `preview_token`; show them to
+    the user, then save with zendesk_apply_macro and that same preview_token.
+    Only macros whose actions set status, priority, assignee, group, tags, or
+    add a comment can be applied. A macro with any other action (for example
+    a side conversation, CCs, a custom field, or a custom ticket status) is
+    refused, listing the actions it can't apply, and so is an inactive macro,
+    one with attached files, or one that sets the comment visibility more
+    than once. The comment is public unless the macro marks it internal. In
+    the reported changes, `body_is_html` marks a comment body that is HTML.
     ticket_id: a bare numeric id, or a full ticket URL copied from the
     Zendesk agent UI.
     macro_id: a bare numeric id (from zendesk_list_macros or
     zendesk_search_macros), or the macro's Admin Center URL.
-    preview_token: required to save; the `preview_token` from a preview of
-    this macro on this ticket. It binds the exact write that preview showed
-    (ticket state, macro version, and the rendered changes); it is not a
-    record of a human approval, so show the preview to the user before
-    saving.
     """
+    return _apply_macro(ticket_id, macro_id, True, None)
+
+
+@mcp.tool(annotations=MOVING_WRITE)
+def zendesk_apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    preview_token: str | None = None,
+) -> str:
+    """
+    Apply a macro to a ticket: set the fields the macro sets and add its
+    comment. Preview it first with zendesk_preview_macro and pass that
+    `preview_token`. The save is refused, with nothing saved, if the ticket
+    or the macro changed since that preview -- preview again and re-confirm.
+    A save is also refused if the macro renders differently than in the
+    preview (e.g. the requester's details changed).
+    ticket_id and macro_id: the same ones the preview used.
+    preview_token: required; the `preview_token` from a preview of this macro
+    on this ticket. It binds the exact write that preview showed (ticket
+    state, macro version, and the rendered changes); it is not a record of a
+    human approval, so show the preview to the user before saving.
+    """
+    return _apply_macro(ticket_id, macro_id, False, preview_token)
+
+
+def _apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    dry_run: bool,
+    preview_token: str | None,
+) -> str:
     try:
         if isinstance(preview_token, str):
             preview_token = preview_token.strip()
         if not dry_run and not preview_token:
             raise ValueError(
-                "to save, pass the preview_token from a preview (dry_run=true) "
+                "to save, pass the preview_token from zendesk_preview_macro "
                 "of this macro on this ticket; nothing was saved"
             )
         ticket_path_id = _resolve_path_id(

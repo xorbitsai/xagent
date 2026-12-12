@@ -2076,6 +2076,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
                 "zendesk_get_article",
                 "zendesk_search_macros",
                 "zendesk_get_macro",
+                "zendesk_preview_macro",
                 "zendesk_list_side_conversations",
                 "zendesk_get_side_conversation",
             ),

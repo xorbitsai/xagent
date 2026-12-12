@@ -11,14 +11,12 @@ neither is held to per-tool coverage.
 
 from __future__ import annotations
 
-import asyncio
-import importlib
 import re
 from typing import Any
 
 import pytest
-from mcp.server.fastmcp import FastMCP
 
+from tests.web.connector_checks.builtin_servers import module_name, registered_tools
 from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
 from xagent.web.connector_checks.registry import (
     _GMAIL_LABEL_WITHOUT_READ,
@@ -59,40 +57,12 @@ def _rows() -> dict[str, dict[str, Any]]:
     return {str(row["app_id"]): row for row in get_builtin_public_mcp_app_rows()}
 
 
-def _module_name(row: dict[str, Any]) -> str | None:
-    """The in-repo server module of a ``python -m`` connector, else None."""
-    launch = row["launch_config"]
-    args = launch.get("args") or []
-    if launch.get("command") == "python" and len(args) == 2 and args[0] == "-m":
-        return str(args[1])
-    return None
-
-
-def _registered_tools(module_name: str) -> set[str]:
-    module = importlib.import_module(module_name)
-    server = getattr(module, "mcp", None)
-    if server is not None and hasattr(server, "list_tools"):
-        tools = asyncio.run(server.list_tools())
-    else:
-        # The low-level Server modules (linkedin) expose the handler directly.
-        tools = asyncio.run(module.list_tools())
-    registered = {tool.name for tool in tools}
-    # zoom offers its meeting-write tool only when a deployment switch is on;
-    # an exemption has to cover it whether or not this process sees it.
-    register_gated = getattr(module, "_register_meeting_write_tools", None)
-    if register_gated is not None:
-        gated = FastMCP(f"{module_name}-coverage")
-        register_gated(gated)
-        registered |= {tool.name for tool in asyncio.run(gated.list_tools())}
-    return registered
-
-
 def _adopted_in_repo() -> list[str]:
     rows = _rows()
     return sorted(
         app_id
         for app_id in CONNECTOR_CHECKS
-        if app_id in rows and _module_name(rows[app_id]) is not None
+        if app_id in rows and module_name(rows[app_id]) is not None
     )
 
 
@@ -152,9 +122,9 @@ def test_a_pending_exemption_names_the_issue_that_decides_it(app_id):
 @pytest.mark.parametrize("app_id", _adopted_in_repo())
 def test_every_tool_has_a_check_or_an_exemption(app_id):
     checks = CONNECTOR_CHECKS[app_id]
-    module_name = _module_name(_rows()[app_id])
-    assert module_name is not None
-    registered = _registered_tools(module_name)
+    server_module = module_name(_rows()[app_id])
+    assert server_module is not None
+    registered = {tool.name for tool in registered_tools(server_module)}
     exempted = {exemption.tool for exemption in checks.exemptions}
     covered = set(checks.checked_tools()) | exempted
 

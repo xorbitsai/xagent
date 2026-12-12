@@ -5,11 +5,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
-from .annotations import READ_ONLY
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -544,7 +543,7 @@ def deputy_query_resource(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def deputy_create_resource(resource: str, data: dict[str, Any]) -> str:
     """
     Create a new record (POST /resource/{resource}).
@@ -615,7 +614,7 @@ def deputy_create_resource(resource: str, data: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def deputy_add_employee(
     first_name: str,
     last_name: str,
@@ -739,7 +738,7 @@ def deputy_add_employee(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def deputy_update_resource(
     resource: str, resource_id: str, data: dict[str, Any]
 ) -> str:

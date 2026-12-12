@@ -7,7 +7,6 @@ from typing import Annotated, Any
 from urllib.parse import quote, unquote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ....config import get_tool_max_output_length
@@ -957,7 +956,7 @@ def _delete_worksheet_range(
     return _success(message=message, worksheet=worksheet, deleted_range=address)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+@mcp.tool(annotations=MOVING_WRITE)
 def excel_delete_columns(
     file_path: str,
     worksheet: str,
@@ -1006,7 +1005,7 @@ def excel_delete_columns(
         return _error_from_exception(e)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+@mcp.tool(annotations=MOVING_WRITE)
 def excel_delete_rows(
     file_path: str,
     worksheet: str,

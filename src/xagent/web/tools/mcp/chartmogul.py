@@ -7,13 +7,12 @@ from decimal import Decimal
 from typing import Any, Literal, get_args
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
-from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import clamp_limit, success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -22,7 +21,6 @@ logger = logging.getLogger("chartmogul-mcp")
 
 mcp = FastMCP("chartmogul-mcp")
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 # ChartMogul's REST API (dev.chartmogul.com) authenticates every request with
 # HTTP Basic Auth: the account's API key as the username, empty password --

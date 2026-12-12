@@ -19,7 +19,6 @@ from googleapiclient.http import (  # type: ignore[import-not-found]
     MediaIoBaseDownload,
     MediaIoBaseUpload,
 )
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from . import composio_proxy, google_api_proxy
@@ -2838,7 +2837,7 @@ def _content_update_mismatch(
     return None
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_update_file_content(
     file_id: str,
     file_path: str,

@@ -29,7 +29,7 @@ from xagent.web.tools.mcp.annotations import (
                 "google_docs_append_text": MOVING_WRITE,
                 "google_docs_batch_update": MOVING_WRITE,
                 "google_docs_create_document": ADDITIVE_WRITE,
-                "google_docs_replace_text": OVERWRITING_WRITE,
+                "google_docs_replace_text": MOVING_WRITE,
             },
         ),
         (

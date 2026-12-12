@@ -3,10 +3,8 @@ import time
 from typing import Any
 from urllib.parse import quote
 
-from mcp.types import ToolAnnotations
-
 from . import meta_graph
-from .annotations import ADDITIVE_WRITE
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .meta_graph import (
     GraphAPIError,
@@ -26,7 +24,6 @@ logger = logging.getLogger("instagram-mcp")
 setup_proxy_env()
 
 mcp = ComposioMeteringFastMCP("instagram-mcp")
-READ_ONLY = ToolAnnotations(readOnlyHint=True)
 requests = meta_graph.requests  # exposed for test monkeypatching
 
 LINKED_ACCOUNT_FIELDS = (

@@ -1,16 +1,14 @@
 """Every builtin MCP tool declares whether it reads or writes."""
 
-import importlib
-
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
 
+from tests.web.connector_checks.builtin_servers import module_name, registered_tools
+from xagent.core.tools.adapters.vibe.mcp_error_envelope import IN_REPO_SERVER_PACKAGE
 from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
 
-_PACKAGE = "xagent.web.tools.mcp."
 # Annotated in a follow-up change; strict xfail makes it drop each entry once done.
 _PENDING = frozenset(
-    _PACKAGE + name
+    f"{IN_REPO_SERVER_PACKAGE}.{name}"
     for name in (
         "jira jira_ticket linear linkedin magento meta_ads mixpanel myob onedrive "
         "outlook planner posthog powerpoint salesforce sharepoint shopify slack "
@@ -19,28 +17,19 @@ _PENDING = frozenset(
 )
 
 
-def _builtin_modules() -> list[str]:
-    modules = set()
-    for row in get_builtin_public_mcp_app_rows():
-        args = (row.get("launch_config") or {}).get("args") or []
-        modules.update(a for a in args if str(a).startswith(_PACKAGE))
-    return sorted(modules)
+def _in_repo_modules() -> list[str]:
+    names = (module_name(row) for row in get_builtin_public_mcp_app_rows())
+    return sorted(
+        {n for n in names if n and n.startswith(f"{IN_REPO_SERVER_PACKAGE}.")}
+    )
 
 
-def _low_level_server(module):
-    server = getattr(module, "mcp", None)
-    if server is not None:
-        return server._mcp_server
-    return module.app
+def test_registry_lists_in_repo_servers():
+    assert len(_in_repo_modules()) >= 40
 
 
-def test_registry_lists_builtin_servers():
-    assert len(_builtin_modules()) >= 40
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "module_name",
+    "server_module",
     [
         pytest.param(
             name,
@@ -48,15 +37,11 @@ def test_registry_lists_builtin_servers():
         )
         if name in _PENDING
         else name
-        for name in _builtin_modules()
+        for name in _in_repo_modules()
     ],
 )
-async def test_every_tool_declares_read_or_write(module_name):
-    module = importlib.import_module(module_name)
-    async with create_connected_server_and_client_session(
-        _low_level_server(module)
-    ) as session:
-        tools = (await session.list_tools()).tools
+def test_every_tool_declares_read_or_write(server_module):
+    tools = registered_tools(server_module)
 
     assert tools
     undeclared = sorted(

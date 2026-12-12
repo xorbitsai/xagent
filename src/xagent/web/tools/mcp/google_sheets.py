@@ -7,9 +7,8 @@ from typing import Any
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
-from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
     google_file_error_message,
@@ -101,7 +100,7 @@ def _spreadsheet_error(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_sheets_get_spreadsheet(spreadsheet_id: str) -> str:
     """
     Get metadata for a Google Sheets spreadsheet by id or full URL: its title
@@ -234,7 +233,7 @@ def google_sheets_create_spreadsheet(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_sheets_read_range(
     spreadsheet_id: str, range_name: str, max_rows: int = 1000
 ) -> str:

@@ -192,7 +192,7 @@ _WRITES = {
         "shopify_update_product": OVERWRITING_WRITE,
     },
     "slack": {
-        "slack_add_reaction": ADDITIVE_WRITE,
+        "slack_add_reaction": OVERWRITING_WRITE,
         "slack_join_channel": OVERWRITING_WRITE,
         "slack_post_message": ADDITIVE_WRITE,
         "slack_remove_reaction": OVERWRITING_WRITE,

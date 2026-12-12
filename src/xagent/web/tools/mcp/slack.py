@@ -1864,7 +1864,7 @@ def _set_reaction(action: str, channel: str, timestamp: str, emoji_name: str) ->
         return _error(str(e))
 
 
-@_write_tool(ADDITIVE_WRITE)
+@_write_tool(OVERWRITING_WRITE)
 def slack_add_reaction(channel: str, timestamp: str, emoji_name: str) -> str:
     """
     Add an emoji reaction to a message.

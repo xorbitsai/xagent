@@ -14,6 +14,8 @@ from xagent.core.tools.core.RAG_tools.kb.api_compatibility import KBApiOperation
 from xagent.core.tools.core.RAG_tools.utils.user_scope import get_user_scope
 from xagent.web.api.kb import handle_kb_exceptions, with_kb_user_scope
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 @pytest.mark.asyncio
 async def test_handle_kb_exceptions_passthrough_http_exception() -> None:

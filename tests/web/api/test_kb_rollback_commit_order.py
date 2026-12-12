@@ -28,6 +28,8 @@ from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.services.managed_file_ref import ManagedFileRef
 from xagent.web.services.uploaded_file_store import UploadedFileStore
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 test_env = kb_dir.test_env
 temp_uploads = kb_dir.temp_uploads
 

@@ -60,6 +60,7 @@ from ..services.kb_ingest_targets import (
     hold_kb_ingest_generation,
     is_latest_kb_ingest_generation,
 )
+from ..services.kb_recrawl import get_recrawl_skip_reason, record_recrawl_source
 from ..services.kb_reference_protection import coordinate_ingest_job
 from ..services.quota_hooks import get_standalone_gate
 from ..tracking.standalone_usage import StandaloneUsageRefused, usage_scope
@@ -529,6 +530,10 @@ def _save_job_collection_config_after_ingest(
     documents_created: int,
     result_payload: dict[str, Any] | None = None,
 ) -> None:
+    if payload.get("recrawl_schedule_id") is not None:
+        # A scheduled replay re-runs the settings of an earlier manual import;
+        # publishing them again would overwrite what the user changed since.
+        return
     if documents_created <= 0 and _collection_existed_before(payload):
         # Nothing to publish, so a missing user is not this job's problem and
         # raising here would skip the caller's failure cleanup.
@@ -863,6 +868,12 @@ def handle_kb_ingest_document(db: Session, job: BackgroundJob) -> dict[str, Any]
 @admits_collection_sync(_payload_collection)
 def handle_kb_ingest_web(db: Session, job: BackgroundJob) -> dict[str, Any]:
     payload = dict(job.payload or {})
+    # A scheduled job whose schedule was removed (by a delete or a rename),
+    # turned off, or taken over by another account must not crawl; a manual
+    # import has no schedule id and always runs.
+    skip_reason = get_recrawl_skip_reason(payload)
+    if skip_reason is not None:
+        return {"status": "skipped", "reason": skip_reason}
     crawl_config = WebCrawlConfig.model_validate(payload["crawl_config"])
     ingestion_config = IngestionConfig.model_validate(payload["ingestion_config"])
     user_id = int(payload["user_id"])
@@ -980,6 +991,8 @@ def handle_kb_ingest_web(db: Session, job: BackgroundJob) -> dict[str, Any]:
             result=result_payload,
             retryable=not crawled_nothing,
         )
+    # Reached only for a success or partial result; never raises.
+    record_recrawl_source(job)
     return result_payload
 
 

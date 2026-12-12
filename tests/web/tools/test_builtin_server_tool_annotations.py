@@ -7,6 +7,7 @@ names the constant it must carry.
 import pytest
 
 from tests.web.connector_checks.builtin_servers import registered_tools
+from tests.web.connector_checks.test_builtin_tool_annotations import _in_repo_modules
 from xagent.core.tools.adapters.vibe.mcp_error_envelope import IN_REPO_SERVER_PACKAGE
 from xagent.web.tools.mcp.annotations import (
     ADDITIVE_WRITE,
@@ -248,3 +249,29 @@ def test_each_tool_carries_its_exact_annotation(module):
     assert writes.keys() <= tools.keys()
     for name, tool in tools.items():
         assert tool.annotations == writes.get(name, READ_ONLY), name
+
+
+# Pinned exactly by their own server tests.
+_COVERED_ELSEWHERE = frozenset(
+    {
+        "employment_hero",
+        "google_docs",
+        "google_sheets",
+        "google_slides",
+        "quickbooks",
+        "xero",
+        "zoho_desk",
+    }
+)
+
+
+def test_every_server_with_writes_has_an_exact_table():
+    prefix = f"{IN_REPO_SERVER_PACKAGE}."
+    untabled = sorted(
+        module.removeprefix(prefix)
+        for module in _in_repo_modules()
+        if module.removeprefix(prefix) not in _WRITES.keys() | _COVERED_ELSEWHERE
+        and any(tool.annotations != READ_ONLY for tool in registered_tools(module))
+    )
+
+    assert untabled == []

@@ -19,7 +19,6 @@ import pytest
 from tests.web.connector_checks.builtin_servers import module_name, registered_tools
 from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
 from xagent.web.connector_checks.registry import (
-    _GMAIL_LABEL_WITHOUT_READ,
     CONNECTOR_CHECKS,
     LEGACY_CONNECTORS,
     WRITE_WITHOUT_CLEANUP,
@@ -103,9 +102,7 @@ def test_a_legacy_connector_is_a_builtin_connector():
 # A reason that names no issue as the one that decides the check: it says why
 # the tool has no check without one. Every other exemption is pending and names
 # its issue.
-_REASONS_THAT_NAME_NO_ISSUE = frozenset(
-    {WRITE_WITHOUT_CLEANUP, _GMAIL_LABEL_WITHOUT_READ}
-)
+_REASONS_THAT_NAME_NO_ISSUE = frozenset({WRITE_WITHOUT_CLEANUP})
 
 
 @pytest.mark.parametrize("app_id", sorted(CONNECTOR_CHECKS))

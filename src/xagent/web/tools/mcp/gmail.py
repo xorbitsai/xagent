@@ -634,6 +634,16 @@ def _send_messages(messages: list[dict], action: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
+@mcp.tool(annotations=READ_ONLY)
+@_takes_account
+def gmail_read_labels(label_id: str | None = None, account: str | None = None) -> str:
+    """
+    List Gmail labels, or get one label by label_id.
+    Use gmail_manage_labels to create, update or delete labels or to change the labels on a message.
+    """
+    return _on_account(account, lambda: _read_labels(label_id))
+
+
 @mcp.tool(annotations=MOVING_WRITE)
 @_takes_account
 def gmail_manage_labels(
@@ -646,9 +656,9 @@ def gmail_manage_labels(
     account: str | None = None,
 ) -> str:
     """
-    Manage Gmail labels: list, get, create, update, delete labels, or apply/remove labels on messages.
-    Use this to organize Gmail by managing labels and applying them to emails.
-    action must be one of: 'list', 'get', 'create', 'update', 'delete', 'modify_message'.
+    Change Gmail labels: create, update, delete labels, or apply/remove labels on messages.
+    Use gmail_read_labels to list or get labels.
+    action must be one of: 'create', 'update', 'delete', 'modify_message'.
     """
     return _on_account(
         account,
@@ -656,6 +666,23 @@ def gmail_manage_labels(
             action, label_id, name, message_id, add_label_ids, remove_label_ids
         ),
     )
+
+
+def _read_labels(label_id: str | None) -> str:
+    try:
+        labels = get_gmail_service().users().labels()
+        if label_id:
+            return json.dumps(
+                {
+                    "status": "success",
+                    "label": labels.get(userId="me", id=label_id).execute(),
+                }
+            )
+        results = labels.list(userId="me").execute()
+        return json.dumps({"status": "success", "labels": results.get("labels", [])})
+    except Exception as e:
+        logger.error(f"Error reading labels: {e}")
+        return json.dumps({"status": "error", "message": str(e)})
 
 
 def _manage_labels(
@@ -669,19 +696,7 @@ def _manage_labels(
     try:
         service = get_gmail_service()
 
-        if action == "list":
-            results = service.users().labels().list(userId="me").execute()
-            return json.dumps(
-                {"status": "success", "labels": results.get("labels", [])}
-            )
-
-        elif action == "get":
-            if not label_id:
-                raise ValueError("label_id is required for 'get' action")
-            result = service.users().labels().get(userId="me", id=label_id).execute()
-            return json.dumps({"status": "success", "label": result})
-
-        elif action == "create":
+        if action == "create":
             if not name:
                 raise ValueError("name is required for 'create' action")
             label_object = {

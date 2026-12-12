@@ -1581,7 +1581,7 @@ def word_set_paragraph_text(
         return _error(e)
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_append_paragraph(
     file_path: str,
     text: str,
@@ -1621,7 +1621,7 @@ def word_append_paragraph(
         return _error(e)
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_add_heading(
     file_path: str,
     text: str,
@@ -1661,7 +1661,7 @@ def word_add_heading(
         return _error(e)
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_insert_page_break(
     file_path: str,
     after_paragraph_index: int | None = None,

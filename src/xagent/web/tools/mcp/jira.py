@@ -34,16 +34,6 @@ logger = logging.getLogger("jira-mcp")
 
 mcp = FastMCP("jira-mcp")
 
-# Write tools declare how a repeat behaves. A repeat of an additive write
-# (create, comment, attachment) adds a second record, so it is
-# idempotentHint=False -- the declaration that enrolls the tool in the ReAct
-# same-turn duplicate-write guard, which answers an identical repeat with the
-# first call's result instead of executing it. A transition overwrites the
-# status (and resolution), and a repeat moves the issue again: destructive and
-# not idempotent, enrolled the same way. Update and delete overwrite or remove
-# what is there; repeating them changes nothing further, so they are
-# destructive but idempotent.
-
 ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 ME_URL = "https://api.atlassian.com/me"
 JIRA_API_BASE = "https://api.atlassian.com/ex/jira"

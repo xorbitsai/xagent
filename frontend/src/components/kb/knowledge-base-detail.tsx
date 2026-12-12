@@ -37,6 +37,7 @@ import { useI18n } from "@/contexts/i18n-context"
 import { toast } from "@/components/ui/sonner"
 import { CollectionDocumentInfo } from "./knowledge-base-detail-helpers"
 import { KnowledgeBaseDocumentList } from "./knowledge-base-document-list"
+import { KbRecrawlScheduleSection } from "./kb-recrawl-schedule-section"
 
 interface CollectionInfo {
   name: string
@@ -1307,6 +1308,8 @@ export function KnowledgeBaseDetailContent({ collectionName }: { collectionName:
                   )}
                 </Button>
               </div>
+
+              <KbRecrawlScheduleSection collectionName={collectionName} t={t} />
             </div>
           </TabsContent>
         </Tabs>

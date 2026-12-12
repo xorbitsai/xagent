@@ -12,6 +12,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 
 from . import composio_proxy, google_api_proxy
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .utils import allowed_dirs_from_env, setup_proxy_env
 
@@ -260,7 +261,7 @@ def _on_account(
     return json.dumps(payload)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 @_takes_account
 def gmail_search_messages(
     query: str = "",
@@ -375,7 +376,7 @@ def _search_messages(query: str, label_ids: list[str] | None, max_results: int) 
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 @_takes_account
 def gmail_read_threads(thread_ids: list[str], account: str | None = None) -> str:
     """
@@ -566,7 +567,7 @@ def _send_through_proxy(
     return json.dumps({"status": "success", "results": results})
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 @_takes_account
 def gmail_send_messages(
     messages: list[dict], action: str = "draft", account: str | None = None
@@ -633,7 +634,7 @@ def _send_messages(messages: list[dict], action: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 @_takes_account
 def gmail_manage_labels(
     action: str,

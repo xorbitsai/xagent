@@ -23,6 +23,7 @@ from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from . import composio_proxy, google_api_proxy
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .utils import (
     allowed_dirs_from_env,
@@ -1382,7 +1383,7 @@ def _search_page_flags(
     return flags
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_search(
     query: str = "", max_results: int = 10, order_by: str = ""
 ) -> str:
@@ -1483,7 +1484,7 @@ def google_drive_search(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -> str:
     """
     Download or export a text file's content from Google Drive by file_id,
@@ -1655,7 +1656,7 @@ def google_drive_get_file_content(file_id: str, mime_type: str = "text/plain") -
         return _file_read_error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_download_file(
     file_id: str, mime_type: str = "", filename: str = ""
 ) -> str:
@@ -1778,7 +1779,7 @@ def google_drive_download_file(
         return _file_read_error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_upload_file(
     file_path: str, name: str = "", mime_type: str = "", parent_id: str | None = None
 ) -> str:
@@ -3131,7 +3132,7 @@ def google_drive_update_file_content(
         return _content_update_error(_then_nothing_changed(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_create_file(
     name: str, content: str, mime_type: str | None = None, parent_id: str | None = None
 ) -> str:
@@ -3300,7 +3301,7 @@ def google_drive_create_file(
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_create_folder(name: str, parent_id: str | None = None) -> str:
     """
     Create a new folder in Google Drive.
@@ -3332,7 +3333,7 @@ def google_drive_create_folder(name: str, parent_id: str | None = None) -> str:
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_rename_file(file_id: str, new_name: str) -> str:
     """
     Rename an existing file or folder in Google Drive.
@@ -3470,7 +3471,7 @@ def _move_update_error_message(exc: Exception, *, moving: bool) -> str | None:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_move_file(
     file_id: str, destination_folder_id: str, new_name: str = ""
 ) -> str:
@@ -3722,7 +3723,7 @@ def _execute_ignoring_204_ssl_eof(
         raise Exception(f"Operation did not complete, SSL error occurred: {e}") from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_delete_file(file_id: str) -> str:
     """
     Delete a file or folder in Google Drive. This is an external action --
@@ -3766,7 +3767,7 @@ def google_drive_delete_file(file_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_drive_list_permissions(file_id: str, page_token: str | None = None) -> str:
     """
     List who currently has access to a Drive file or folder (owner,
@@ -3869,7 +3870,7 @@ def google_drive_list_permissions(file_id: str, page_token: str | None = None) -
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_drive_share_file(
     file_id: str,
     email: str,
@@ -3934,7 +3935,7 @@ def google_drive_share_file(
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_update_permission(file_id: str, permission_id: str, role: str) -> str:
     """
     Change an existing collaborator's role on a Drive file or folder (e.g.
@@ -3968,7 +3969,7 @@ def google_drive_update_permission(file_id: str, permission_id: str, role: str) 
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_drive_remove_permission(file_id: str, permission_id: str) -> str:
     """
     Revoke a collaborator's access to a Drive file or folder. Get

@@ -9,6 +9,7 @@ from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
+from .annotations import READ_ONLY
 from .utils import success_with_capped_dict, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -394,7 +395,7 @@ def _request(
     return response.json()
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def deputy_get_current_user() -> str:
     """
     Get the profile of the Deputy employee this connector is authenticated
@@ -409,7 +410,7 @@ def deputy_get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def deputy_list_resource(resource: str) -> str:
     """
     List every record of a Deputy resource type (GET /resource/{resource}).
@@ -450,7 +451,7 @@ def deputy_list_resource(resource: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def deputy_get_resource(resource: str, resource_id: str) -> str:
     """
     Get one record by id (GET /resource/{resource}/{id}).
@@ -471,7 +472,7 @@ def deputy_get_resource(resource: str, resource_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def deputy_resource_info(resource: str) -> str:
     """
     Get the field list, types, and associations Deputy defines for a
@@ -494,7 +495,7 @@ def deputy_resource_info(resource: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def deputy_query_resource(
     resource: str,
     search: dict[str, Any] | None = None,

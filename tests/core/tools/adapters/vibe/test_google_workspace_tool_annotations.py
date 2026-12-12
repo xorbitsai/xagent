@@ -12,56 +12,59 @@ from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
 from xagent.core.tools.core.mcp.tools import load_mcp_tools, raw_annotations_for
 from xagent.web.tools.mcp import google_docs, google_sheets, google_slides
+from xagent.web.tools.mcp.annotations import (
+    ADDITIVE_WRITE,
+    MOVING_WRITE,
+    OVERWRITING_WRITE,
+)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("server", "unannotated_writes"),
+    ("server", "writes"),
     [
         (
             google_docs.mcp,
             {
-                "google_docs_append_text",
-                "google_docs_batch_update",
-                "google_docs_create_document",
-                "google_docs_replace_text",
+                "google_docs_append_text": MOVING_WRITE,
+                "google_docs_batch_update": MOVING_WRITE,
+                "google_docs_create_document": ADDITIVE_WRITE,
+                "google_docs_replace_text": OVERWRITING_WRITE,
             },
         ),
         (
             google_sheets.mcp,
             {
-                "google_sheets_add_sheet",
-                "google_sheets_append_rows",
-                "google_sheets_clear_range",
-                "google_sheets_create_spreadsheet",
-                "google_sheets_delete_sheet",
-                "google_sheets_update_range",
+                "google_sheets_add_sheet": ADDITIVE_WRITE,
+                "google_sheets_append_rows": MOVING_WRITE,
+                "google_sheets_clear_range": OVERWRITING_WRITE,
+                "google_sheets_create_spreadsheet": ADDITIVE_WRITE,
+                "google_sheets_delete_sheet": OVERWRITING_WRITE,
+                "google_sheets_update_range": OVERWRITING_WRITE,
             },
         ),
         (
             google_slides.mcp,
             {
-                "google_slides_add_slide",
-                "google_slides_batch_update",
-                "google_slides_create_presentation",
-                "google_slides_delete_slide",
-                # The thumbnail tool creates a PNG in the task workspace.
-                "google_slides_get_slide_thumbnail",
-                "google_slides_import_pptx",
-                "google_slides_update_slide",
+                "google_slides_add_slide": ADDITIVE_WRITE,
+                "google_slides_batch_update": MOVING_WRITE,
+                "google_slides_create_presentation": ADDITIVE_WRITE,
+                "google_slides_delete_slide": OVERWRITING_WRITE,
+                "google_slides_import_pptx": ADDITIVE_WRITE,
+                "google_slides_update_slide": OVERWRITING_WRITE,
             },
         ),
     ],
 )
-async def test_google_workspace_tool_annotations(server, unannotated_writes):
+async def test_google_workspace_tool_annotations(server, writes):
     tools = await server.list_tools()
 
-    assert {tool.name for tool in tools if tool.annotations is None} == (
-        unannotated_writes
-    )
+    assert writes.keys() <= {tool.name for tool in tools}
     for tool in tools:
-        if tool.name not in unannotated_writes:
-            assert tool.annotations is not None, tool.name
+        assert tool.annotations is not None, tool.name
+        if tool.name in writes:
+            assert tool.annotations == writes[tool.name], tool.name
+        else:
             assert tool.annotations.readOnlyHint is True, tool.name
             assert tool.annotations.destructiveHint is not True, tool.name
 

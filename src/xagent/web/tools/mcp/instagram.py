@@ -6,6 +6,7 @@ from urllib.parse import quote
 from mcp.types import ToolAnnotations
 
 from . import meta_graph
+from .annotations import ADDITIVE_WRITE
 from .composio_metering import ComposioMeteringFastMCP
 from .meta_graph import (
     GraphAPIError,
@@ -310,7 +311,7 @@ def _wait_for_media_container(container_id: str) -> None:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_auth_status() -> str:
     """Check whether the injected Meta access token is usable.
 
@@ -346,7 +347,7 @@ def instagram_auth_status() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_list_linked_accounts() -> str:
     """List Facebook Pages that have linked Instagram professional accounts.
 
@@ -380,7 +381,7 @@ def instagram_list_linked_accounts() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_get_profile(instagram_account_id: str) -> str:
     """Get profile information for an Instagram professional account."""
     try:
@@ -402,7 +403,7 @@ def instagram_get_profile(instagram_account_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def instagram_list_media(instagram_account_id: str, limit: int = 10) -> str:
     """List recent media for an Instagram professional account."""
     try:
@@ -618,7 +619,7 @@ def instagram_get_audience_demographics(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def instagram_publish_image(
     instagram_account_id: str,
     image_url: str | None = None,

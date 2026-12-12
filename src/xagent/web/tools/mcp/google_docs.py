@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE
 from .utils import (
     GoogleFileKind,
     clamp_limit,
@@ -352,7 +353,7 @@ def google_docs_list_comments(document_id: str, max_results: int = 100) -> str:
         return _document_error(e, document_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_create_document(
     title: str,
     content: str = "",
@@ -399,7 +400,7 @@ def google_docs_create_document(
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_append_text(document_id: str, text: str) -> str:
     """
     Append plain text to the end of an existing Google Doc.
@@ -442,7 +443,7 @@ def google_docs_append_text(document_id: str, text: str) -> str:
         return _document_error(e, document_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_docs_replace_text(
     document_id: str, find_text: str, replace_text: str, match_case: bool = True
 ) -> str:
@@ -489,7 +490,7 @@ def google_docs_replace_text(
         return _document_error(e, document_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_batch_update(document_id: str, requests_json: str) -> str:
     """
     Advanced: apply raw Google Docs API batchUpdate requests to a document.

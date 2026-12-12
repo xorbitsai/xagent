@@ -9,6 +9,7 @@ from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE
 from .utils import (
     GoogleFileKind,
     google_file_error_message,
@@ -156,7 +157,7 @@ def google_sheets_get_spreadsheet(spreadsheet_id: str) -> str:
         return _spreadsheet_error(e, spreadsheet_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_create_spreadsheet(
     title: str,
     sheet_titles: list[str] | None = None,
@@ -275,7 +276,7 @@ def google_sheets_read_range(
         return _spreadsheet_error(e, spreadsheet_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_update_range(
     spreadsheet_id: str,
     range_name: str,
@@ -316,7 +317,7 @@ def google_sheets_update_range(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_sheets_append_rows(
     spreadsheet_id: str,
     range_name: str,
@@ -357,7 +358,7 @@ def google_sheets_append_rows(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_clear_range(spreadsheet_id: str, range_name: str) -> str:
     """
     Clear all values in a range, e.g. range_name="Sheet1!A1:D10", without
@@ -384,7 +385,7 @@ def google_sheets_clear_range(spreadsheet_id: str, range_name: str) -> str:
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_add_sheet(
     spreadsheet_id: str, title: str, rows: int = 1000, columns: int = 26
 ) -> str:
@@ -432,7 +433,7 @@ def google_sheets_add_sheet(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_delete_sheet(spreadsheet_id: str, sheet_id: int) -> str:
     """
     Delete a sheet (tab) from a spreadsheet by its numeric sheet_id (see

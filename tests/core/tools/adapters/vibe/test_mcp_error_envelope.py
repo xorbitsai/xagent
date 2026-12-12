@@ -179,7 +179,7 @@ def test_every_catalog_launched_module_is_classified():
 # A new tool must declare read-only or be explicitly classified here as a write.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "unannotated_writes"),
+    ("module", "writes"),
     [
         (
             "chartmogul",
@@ -202,16 +202,18 @@ def test_every_catalog_launched_module_is_classified():
         ("posthog", {"posthog_create_annotation"}),
     ],
 )
-async def test_analytics_connector_tool_annotations(module, unannotated_writes):
+async def test_analytics_connector_tool_annotations(module, writes):
     server = import_module(f"{IN_REPO_SERVER_PACKAGE}.{module}").mcp
     tools = await server.list_tools()
 
     assert tools
-    assert {tool.name for tool in tools if tool.annotations is None} == (
-        unannotated_writes
-    )
+    assert writes <= {tool.name for tool in tools}
     for tool in tools:
-        if tool.name not in unannotated_writes:
+        if tool.name in writes:
+            assert (
+                tool.annotations is None or tool.annotations.readOnlyHint is not True
+            ), tool.name
+        else:
             assert tool.annotations is not None, tool.name
             assert tool.annotations.readOnlyHint is True, tool.name
             assert tool.annotations.destructiveHint is not True, tool.name

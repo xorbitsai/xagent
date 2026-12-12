@@ -10,8 +10,9 @@ them. Three writers each own their columns and never overwrite another's:
   ``last_job_id``, or turns a schedule off.
 
 Every function here opens its own database session and commits on its own, so
-none of them can commit work belonging to a caller's session. The synchronous
-steps of the scan run on worker threads; the event loop only awaits.
+none of them can commit work belonging to a caller's session. The scan's own
+synchronous steps run on its pool of two threads (``_get_scan_executor``);
+the event loop only awaits.
 """
 
 from __future__ import annotations
@@ -20,10 +21,11 @@ import asyncio
 import logging
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator, cast
+from typing import Any, Callable, Iterator, TypeVar, cast
 
 from sqlalchemy import case
 from sqlalchemy.exc import IntegrityError
@@ -54,7 +56,7 @@ from .background_jobs import (
 )
 from .knowledge_base_team_scope import resolve_knowledge_base_access
 from .quota_hooks import get_standalone_gate
-from .writer_workers import run_tracked
+from .writer_workers import run_tracked_in
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,35 @@ SCAN_BUDGET_SECONDS = 20.0
 # Kept back from the budget for postponing a row the scan gave up on.
 RECOVERY_RESERVE_SECONDS = 2.0
 POSTPONE = timedelta(seconds=300)
+# The scan's blocking steps share this many threads, across every scan.
+SCAN_WORKERS = 2
+
+T = TypeVar("T")
+
+_scan_executor: ThreadPoolExecutor | None = None
+
+
+def _get_scan_executor() -> ThreadPoolExecutor:
+    """The scan's own pool, created on first use and kept for the process.
+
+    Two workers: a row's step and the postpone of that row when the step runs
+    out of time. While both are blocked (on a row lock held elsewhere), the
+    next scan's steps queue behind them and are dropped unstarted at their
+    deadline, so blocked scan work never holds more than these two threads
+    and their database connections, however many scans run, and never takes
+    a thread from the loop's default pool.
+    """
+    global _scan_executor
+    if _scan_executor is None:
+        _scan_executor = ThreadPoolExecutor(
+            max_workers=SCAN_WORKERS, thread_name_prefix="kb-recrawl-scan"
+        )
+    return _scan_executor
+
+
+async def _run_scan_step(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run one blocking scan step on the scan's pool, tracked like ``run_tracked``."""
+    return await run_tracked_in(_get_scan_executor(), fn, *args, **kwargs)
 
 
 @contextmanager
@@ -516,8 +547,8 @@ def _resolve_model_ids(row: _Due) -> tuple[str, ...]:
     The resolution a manual import makes (``resolve_ingestion_model_ids``,
     as ``api.kb._resolve_kb_ingestion_models`` calls it), for the row's
     storage account. It may write the collection's metadata (its access
-    time, an inferred model binding), so the scan runs it through
-    ``run_tracked``.
+    time, an inferred model binding), so the scan runs it as a tracked step
+    (``_run_scan_step``).
     """
     return resolve_ingestion_model_ids(
         row.collection,
@@ -606,9 +637,9 @@ async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> boo
     opener = row.enabled_by_user_id
     if opener is None:
         # The user who turned the schedule on was deleted.
-        await run_tracked(_disable, row, REASON_LOST_ACCESS)
+        await _run_scan_step(_disable, row, REASON_LOST_ACCESS)
         return False
-    step = await run_tracked(_precheck, row, opener)
+    step = await _run_scan_step(_precheck, row, opener)
     if step == "done":
         return False
     names = listed_by_account.get(row.storage_user_id)
@@ -618,11 +649,11 @@ async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> boo
         )
         if listing.status != "success":
             # An unreadable listing says nothing about access: look again later.
-            await run_tracked(_postpone, row)
+            await _run_scan_step(_postpone, row)
             return False
         names = {c.name for c in listing.collections}
         listed_by_account[row.storage_user_id] = names
-    if not await run_tracked(
+    if not await _run_scan_step(
         _settle_membership, row, row.collection in names, step == "mismatch"
     ):
         return False
@@ -631,27 +662,28 @@ async def _process_due(row: _Due, listed_by_account: dict[int, set[str]]) -> boo
         # (as for a manual import).
         model_ids: tuple[str, ...] = ()
         if get_standalone_gate() is not None:
-            model_ids = await run_tracked(_resolve_model_ids, row)
+            model_ids = await _run_scan_step(_resolve_model_ids, row)
         await check_standalone_gate_async(
             opener, "kb_ingest_web_job", model_ids=model_ids
         )
     except StandaloneUsageRefused:
-        await run_tracked(_disable, row, REASON_QUOTA_EXCEEDED)
+        await _run_scan_step(_disable, row, REASON_QUOTA_EXCEEDED)
         return False
-    return await run_tracked(_create_job_and_enqueue, row, _now())
+    return await _run_scan_step(_create_job_and_enqueue, row, _now())
 
 
 async def _postpone_within(row: _Due, deadline: float) -> None:
     """Postpone a row the scan gave up on, waiting no longer than the reserve.
 
     The wait ends at ``RECOVERY_RESERVE_SECONDS`` or at ``deadline``,
-    whichever comes first. The postpone stays a tracked worker: if the wait
-    ends first, its thread keeps its count until the write returns, so
-    ``app.retire_writers`` still waits for it.
+    whichever comes first. The postpone is a tracked scan step: if the wait
+    ends after it started, its thread keeps its count until the write
+    returns, so ``app.retire_writers`` still waits for it; if both scan
+    threads are still held when the wait ends, it is dropped unstarted.
     """
     timeout = min(RECOVERY_RESERVE_SECONDS, deadline - time.monotonic())
     try:
-        await asyncio.wait_for(run_tracked(_postpone, row), timeout=timeout)
+        await asyncio.wait_for(_run_scan_step(_postpone, row), timeout=timeout)
     except TimeoutError:
         logger.warning(
             "Recrawl row %s not postponed within the scan's time budget; the "
@@ -673,12 +705,17 @@ async def scan_due_recrawl_schedules() -> int:
     fails for any reason is postponed so it cannot starve the rows behind it;
     the rows left over wait for the next scan.
 
-    The scan's own writes and the model resolution run through
-    ``run_tracked``, so a step the scan stopped waiting for, or one a cancel
-    cut short, stays counted until its thread returns, and
-    ``app.retire_writers`` waits for it. The collection listing runs on the
-    listing helper's own threads, which only write when the LanceDB metadata
-    tables are missing (they exist once a manual import has succeeded).
+    The scan's own database steps and the model resolution run on the scan's
+    pool of ``SCAN_WORKERS`` threads through ``run_tracked_in``. A step the
+    scan stopped waiting for, or one a cancel cut short, stays counted until
+    its thread returns, and ``app.retire_writers`` waits for it; a step still
+    queued when its wait ends never runs. A row locked across many scans
+    therefore holds at most those threads and their connections: later scans
+    find the pool busy, stop waiting for the read and create nothing until
+    the lock is released. The collection listing and the usage gate hook run
+    on their helpers' own threads. The listing writes only when the LanceDB
+    metadata tables are missing (they exist once a manual import has
+    succeeded); the gate hook does not write.
     """
     deadline = time.monotonic() + SCAN_BUDGET_SECONDS
     work_deadline = deadline - RECOVERY_RESERVE_SECONDS
@@ -686,7 +723,7 @@ async def scan_due_recrawl_schedules() -> int:
     listed_by_account: dict[int, set[str]] = {}
     try:
         due = await asyncio.wait_for(
-            run_tracked(_load_due, _now()), timeout=work_deadline - time.monotonic()
+            _run_scan_step(_load_due, _now()), timeout=work_deadline - time.monotonic()
         )
     except TimeoutError:
         logger.warning(

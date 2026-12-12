@@ -736,8 +736,9 @@ async def _run_trigger_dispatcher(
                     db.close()
 
             # After the trigger dispatch, with its own error handling, so a
-            # failing scan never delays or fails it. The scan's own writes and model
-            # resolution run through run_tracked; the collection listing does not.
+            # failing scan never delays or fails it. The scan's own steps run
+            # tracked on its own two-thread pool; the collection listing and the
+            # usage gate do not.
             if tick is not None and now >= next_recrawl_scan_at:
                 try:
                     recrawls = await scan_due_recrawl_schedules()

@@ -114,6 +114,12 @@ ALLOWED: dict[str, tuple[int, str]] = {
     # A Slack read (search history, replies and its name/permalink lookups)
     # on a worker so the caller can stop waiting at the search deadline.
     "web/tools/mcp/slack.py": (1, NETWORK),
+    "web/services/kb_recrawl.py": (
+        1,
+        "The dedicated 'kb-recrawl-scan' pool of the scheduled website-import "
+        "scan. Every job on it is submitted through run_tracked_in and so is "
+        "counted until its thread returns.",
+    ),
     "web/tracking/standalone_usage.py": (
         1,
         "The host's usage gate hook, called before work starts; the usage "

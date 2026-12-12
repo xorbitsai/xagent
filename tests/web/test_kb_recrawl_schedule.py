@@ -1032,7 +1032,7 @@ async def test_scan_stops_after_its_time_budget(env, monkeypatch):
     assert timeouts == [work, work - 1.0]
 
 
-async def test_blocked_claim_and_postpone_end_the_scan_on_time_and_stay_counted(
+async def test_a_row_locked_across_scans_holds_at_most_two_scan_threads(
     env, monkeypatch, caplog
 ):
     monkeypatch.setattr(kb_recrawl, "SCAN_BUDGET_SECONDS", 1.0)
@@ -1040,6 +1040,8 @@ async def test_blocked_claim_and_postpone_end_the_scan_on_time_and_stay_counted(
     add_row(env.factory)
     release = threading.Event()
     blocked: list[str] = []
+    reads: list[str] = []
+    real_load_due = kb_recrawl._load_due
 
     def blocked_write(name):
         def write(*_args, **_kwargs):
@@ -1049,26 +1051,37 @@ async def test_blocked_claim_and_postpone_end_the_scan_on_time_and_stay_counted(
 
         return write
 
+    def counted_read(now):
+        reads.append("read")
+        return real_load_due(now)
+
     monkeypatch.setattr(kb_recrawl, "_create_job_and_enqueue", blocked_write("claim"))
     monkeypatch.setattr(kb_recrawl, "_postpone", blocked_write("postpone"))
+    monkeypatch.setattr(kb_recrawl, "_load_due", counted_read)
     caplog.set_level(logging.WARNING, logger="xagent.web.services.kb_recrawl")
     base = active_workers()
     loop = asyncio.get_running_loop()
+    held: list[int] = []
     try:
-        began = loop.time()
-        created = await asyncio.wait_for(
-            kb_recrawl.scan_due_recrawl_schedules(), timeout=5
-        )
-        elapsed = loop.time() - began
-        assert created == 0
-        assert elapsed < kb_recrawl.SCAN_BUDGET_SECONDS + 0.5
+        for _ in range(4):
+            began = loop.time()
+            created = await asyncio.wait_for(
+                kb_recrawl.scan_due_recrawl_schedules(), timeout=5
+            )
+            elapsed = loop.time() - began
+            assert created == 0
+            assert elapsed < kb_recrawl.SCAN_BUDGET_SECONDS + 0.5
+            held.append(active_workers() - base)
+        assert held == [2, 2, 2, 2]
         assert blocked == ["claim", "postpone"]
-        assert active_workers() == base + 2
         assert not await drain_workers(0.2)
     finally:
         release.set()
     assert await drain_workers(5.0)
+    # The reads of scans 2-4 were still queued at their deadline: dropped, never run.
+    assert reads == ["read"]
     assert "not postponed within the scan's time budget" in caplog.text
+    assert "reading the due rows took longer than its time budget" in caplog.text
 
 
 async def test_an_early_failing_row_is_postponed_within_the_recovery_reserve(
@@ -1414,3 +1427,29 @@ async def test_dispatcher_loop_scan_wiring(monkeypatch, caplog, closed):
             m.startswith("Scheduled website import scan failed") for m in messages
         )
         assert not any(m.startswith("Trigger dispatcher tick failed") for m in messages)
+
+
+def test_every_blocking_scan_step_goes_through_the_scan_pool() -> None:
+    """The scan starts threads only through ``_run_scan_step``.
+
+    A step started any other way (``run_tracked``, ``asyncio.to_thread``,
+    ``run_in_executor``) would use the loop's default pool, where a step
+    blocked on a row lock adds a thread on every scan.
+    """
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(kb_recrawl))
+    starters = {"run_tracked", "run_tracked_in", "to_thread", "run_in_executor"}
+    found = []
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            name = getattr(callee, "id", None) or getattr(callee, "attr", None)
+            if name in starters:
+                found.append((func.name, name))
+    assert found == [("_run_scan_step", "run_tracked_in")]

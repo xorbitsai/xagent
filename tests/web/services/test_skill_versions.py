@@ -258,6 +258,41 @@ def _import(env: Env, name: str, conflict: str) -> None:
         assert report.skills_imported
 
 
+IMPORTED = {"SKILL.md": SKILL_MD.encode(), "extra.md": b"e"}
+
+
+def _import_files(
+    env: Env,
+    files_by_name: dict[str, dict[str, bytes]],
+    *,
+    slug: str | None = None,
+) -> Any:
+    """Run one overwrite import of ``files_by_name`` and return its report."""
+    with env.sessions() as db:
+        user = db.get(User, env.user_id)
+        bundle = MigrationBundle(
+            source="test",
+            source_root="/",
+            skills=[
+                SkillItem(name=name, files=files, source_path="", slug=slug)
+                for name, files in files_by_name.items()
+            ],
+        )
+        return MigrationLoader(db, user=user, skill_conflict="overwrite").load(bundle)
+
+
+def _row(db: Session, skill_id: int) -> UserSkill:
+    return db.execute(select(UserSkill).where(UserSkill.id == skill_id)).scalar_one()
+
+
+def _other_user(env: Env) -> int:
+    with env.sessions() as db:
+        user = User(username="other", password_hash="x", is_admin=False)
+        db.add(user)
+        db.commit()
+        return int(user.id)
+
+
 async def import_new(env: Env, name: str) -> None:
     _import(env, name, "skip")
 
@@ -776,7 +811,6 @@ class DeletePath:
 DELETE_PATHS: dict[str, DeletePath] = {
     "web": DeletePath(web_delete, ("user", "web", None)),
     "v1": DeletePath(v1_delete, ("api_key", "v1", KEY_PREFIX)),
-    "import_overwrite": DeletePath(import_overwrite, ("user", "import", None)),
     "user_delete": DeletePath(user_delete, None),
 }
 
@@ -809,7 +843,7 @@ def _left_behind(db: Session, skill_id: int, version_ids: set[int]) -> dict[str,
 
     Counted by the deleted versions' ids, and for blobs by being stored under
     the skill's id without belonging to a version recorded since: SQLite may
-    give a skill created afterwards (the importer's overwrite) the same id.
+    give a skill created afterwards the same id.
     """
     surviving_blobs = select(SkillVersionFile.blob_id).where(
         SkillVersionFile.skill_version_id.not_in(version_ids)
@@ -902,7 +936,7 @@ def _refuse_operation_rows(db: Session) -> None:
     db.commit()
 
 
-@pytest.mark.parametrize("path", ["web", "v1", "import_overwrite"])
+@pytest.mark.parametrize("path", ["web", "v1"])
 async def test_a_delete_whose_operation_cannot_be_written_deletes_nothing(
     env: Env, path: str
 ) -> None:
@@ -912,30 +946,8 @@ async def test_a_delete_whose_operation_cannot_be_written_deletes_nothing(
         history = _history_ids(db, skill_id)
         _refuse_operation_rows(db)
 
-    if path == "import_overwrite":
-        with env.sessions() as db:
-            bundle = MigrationBundle(
-                source="test",
-                source_root="/",
-                # A valid bundle: only the refused operation row can fail it.
-                skills=[
-                    SkillItem(
-                        name="alpha",
-                        files={"SKILL.md": EDITED_MD.encode()},
-                        source_path="",
-                    )
-                ],
-            )
-            loader = MigrationLoader(
-                db, user=db.get(User, env.user_id), skill_conflict="overwrite"
-            )
-            report = loader.load(bundle)
-        assert not report.skills_imported
-        [error] = report.errors
-        assert "refused" in error
-    else:
-        with pytest.raises(DBAPIError):
-            await DELETE_PATHS[path].delete(env, "alpha")
+    with pytest.raises(DBAPIError):
+        await DELETE_PATHS[path].delete(env, "alpha")
 
     with env.sessions() as db:
         assert _skill_id(db, env.user_id, "alpha") == skill_id
@@ -1086,11 +1098,12 @@ def test_an_import_overwrite_of_a_skill_deleted_meanwhile_imports_it_as_new(
         # The identity map check above only bites while the id is reused.
         assert skill_id == old_id
     if engine.dialect.name == "postgresql":
-        # Plain FOR UPDATE: the importer's own DELETE would otherwise have to
-        # upgrade a FOR NO KEY UPDATE lock. ``FOR NO KEY UPDATE`` does not end
-        # in ``FOR UPDATE``.
-        assert old_skill_locks
-        assert all(statement.endswith("FOR UPDATE") for statement in old_skill_locks)
+        # The web delete locks the old row first, with plain FOR UPDATE; the
+        # importer's lock comes after it. The importer overwrites in place
+        # and deletes nothing, so it takes the lock a restore takes.
+        assert len(old_skill_locks) == 2
+        assert old_skill_locks[0].endswith(" FOR UPDATE")
+        assert old_skill_locks[1].endswith(" FOR NO KEY UPDATE")
 
 
 @pytest.mark.parametrize("path", ["web", "import_overwrite"])
@@ -1229,22 +1242,17 @@ def test_an_import_overwrite_of_a_skill_re_created_meanwhile_overwrites_it(
     assert report.skills_imported == ["alpha"]
     [recreated_id] = recreated_ids
     assert recreated_id != old_id
-    # The importer locked the old id, then the re-created skill, then the
-    # imported skill to record its version.
+    # The importer locked the old id, then the re-created skill, which it
+    # then wrote to in place.
     assert locked_ids[:2] == [old_id, recreated_id]
     with sessions() as db:
-        skill_id = _skill_id(db, user_id, "alpha")
-        assert _current(db, skill_id) == {"SKILL.md": EDITED_MD.encode()}
-        assert [(v.version_no, v.kind) for v in _versions(db, skill_id)] == [
-            (1, "import")
+        assert _skill_id(db, user_id, "alpha") == recreated_id
+        assert _current(db, recreated_id) == {"SKILL.md": EDITED_MD.encode()}
+        assert [(v.version_no, v.kind) for v in _versions(db, recreated_id)] == [
+            (1, "create"),
+            (2, "import"),
         ]
-        [operation] = _delete_operations(db)
-        assert (
-            operation.skill_id,
-            operation.target_name,
-            operation.owner_user_id,
-            operation.actor_source,
-        ) == (recreated_id, "alpha", user_id, "import")
+        assert _delete_operations(db) == []
 
 
 def _refuse_storing_a_blob_again(db: Session) -> None:
@@ -1304,3 +1312,298 @@ def test_a_new_version_does_not_offer_stored_contents_again(
         )
         db.commit()
         assert _blob_count(db, skill_id) == 3
+
+
+# -- overwrite import -------------------------------------------------------
+
+
+def _operation_count(db: Session) -> int:
+    return int(
+        db.execute(select(func.count()).select_from(ConfigOperation)).scalar_one()
+    )
+
+
+async def _prepare(env: Env, before: str) -> None:
+    if before == "unversioned":
+        with env.sessions() as db:
+            _seed(db, env.user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
+        return
+    await web_create(env, "alpha")
+    if before == "edited":
+        await web_edit(env, "alpha")
+    elif before == "changed_outside_writers":
+        with env.sessions() as db:
+            _set_files(
+                db,
+                _skill_id(db, env.user_id, "alpha"),
+                {"SKILL.md": SKILL_MD.encode(), "b.md": b"b"},
+            )
+            db.commit()
+
+
+@pytest.mark.parametrize(
+    ("before", "kinds"),
+    [
+        ("unversioned", ["initial", "import"]),
+        ("created", ["create", "import"]),
+        ("edited", ["create", "save", "import"]),
+        ("changed_outside_writers", ["create", "untracked", "import"]),
+    ],
+)
+async def test_overwrite_import_keeps_the_skill_and_its_history(
+    env: Env, before: str, kinds: list[str]
+) -> None:
+    await _prepare(env, before)
+    with env.sessions() as db:
+        skill_id = _skill_id(db, env.user_id, "alpha")
+        row = _row(db, skill_id)
+        created = (row.created_at, row.created_by_user_id)
+        old_ids = [v.id for v in _versions(db, skill_id)]
+
+    report = _import_files(env, {"alpha": IMPORTED})
+
+    assert report.errors == []
+    assert report.skills_imported == ["alpha"]
+    with env.sessions() as db:
+        assert _skill_id(db, env.user_id, "alpha") == skill_id
+        row = _row(db, skill_id)
+        assert (row.created_at, row.created_by_user_id) == created
+        versions = _versions(db, skill_id)
+        assert [v.kind for v in versions] == kinds
+        assert [v.id for v in versions][: len(old_ids)] == old_ids
+        latest = versions[-1]
+        assert _version_files(db, latest.id) == _current(db, skill_id) == IMPORTED
+        assert (latest.actor_kind, latest.actor_user_id, latest.actor_source) == (
+            "user",
+            env.user_id,
+            "import",
+        )
+        assert _operation_count(db) == 0
+
+
+@pytest.mark.parametrize(
+    ("prior", "import_slug"),
+    [
+        pytest.param(("custom", None, None), None, id="custom"),
+        pytest.param(("upload", None, None), "s", id="upload"),
+        pytest.param(("testhub", "alpha", "1.0"), None, id="registry"),
+    ],
+)
+async def test_overwrite_import_sets_the_origin_fields(
+    env: Env, prior: tuple[str, str | None, str | None], import_slug: str | None
+) -> None:
+    with env.sessions() as db:
+        skill_id = _seed(db, env.user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
+        row = _row(db, skill_id)
+        row.origin, row.clawhub_slug, row.clawhub_version = prior
+        db.commit()
+
+    report = _import_files(env, {"alpha": IMPORTED}, slug=import_slug)
+
+    assert report.errors == []
+    with env.sessions() as db:
+        row = _row(db, skill_id)
+        assert (
+            row.origin,
+            row.clawhub_slug,
+            row.clawhub_version,
+            row.updated_by_user_id,
+        ) == ("imported", import_slug, None, env.user_id)
+
+
+@pytest.mark.parametrize(
+    ("before", "files", "kinds"),
+    [
+        ("created", {"SKILL.md": SKILL_MD.encode()}, ["create"]),
+        ("imported", IMPORTED, ["create", "import"]),
+        ("unversioned", {"SKILL.md": SKILL_MD.encode()}, ["initial"]),
+    ],
+)
+async def test_overwrite_import_of_the_same_files_records_no_version(
+    env: Env, before: str, files: dict[str, bytes], kinds: list[str]
+) -> None:
+    if before == "imported":
+        await web_create(env, "alpha")
+        assert _import_files(env, {"alpha": IMPORTED}).errors == []
+    else:
+        await _prepare(env, before)
+    with env.sessions() as db:
+        skill_id = _skill_id(db, env.user_id, "alpha")
+
+    report = _import_files(env, {"alpha": files})
+
+    assert report.errors == []
+    assert report.skills_imported == ["alpha"]
+    with env.sessions() as db:
+        assert _skill_id(db, env.user_id, "alpha") == skill_id
+        assert [v.kind for v in _versions(db, skill_id)] == kinds
+
+
+@pytest.mark.parametrize(
+    ("bad", "extra", "code"),
+    [
+        ("no_skill_md", False, "400"),
+        ("non_utf8_skill_md", False, "400"),
+        ("size_budget", True, "413"),
+    ],
+)
+async def test_overwrite_import_that_fails_validation_changes_nothing(
+    env: Env, bad: str, extra: bool, code: str
+) -> None:
+    files = {
+        "no_skill_md": {"README.md": b"x"},
+        "non_utf8_skill_md": {"SKILL.md": b"# Alpha\n\xff"},
+        "size_budget": {"SKILL.md": SKILL_MD.encode(), "big.md": b"x" * 1000},
+    }[bad]
+    if extra:
+        env.monkeypatch.setattr(skill_hub, "_MAX_DOWNLOAD_BYTES", 500)
+    await web_create(env, "alpha")
+    with env.sessions() as db:
+        skill_id = _skill_id(db, env.user_id, "alpha")
+        before = (
+            _current(db, skill_id),
+            _history_ids(db, skill_id),
+            _row(db, skill_id).origin,
+        )
+
+    report = _import_files(
+        env, {"alpha": files, "beta": {"SKILL.md": SKILL_MD.encode()}}
+    )
+
+    [error] = report.errors
+    assert error.startswith("skill 'alpha': ")
+    assert code in error
+    assert report.skills_imported == ["beta"]
+    with env.sessions() as db:
+        assert (
+            _current(db, skill_id),
+            _history_ids(db, skill_id),
+            _row(db, skill_id).origin,
+        ) == before
+        assert _operation_count(db) == 0
+
+
+def _before_the_first_lock(env: Env, change: Callable[[Session, int], None]) -> None:
+    """Apply ``change`` to the skill, committed in another session, just
+    before the first ``_lock_skill`` of the run takes the skill's lock."""
+    real_lock = skill_versions._lock_skill
+    changed = False
+
+    def lock_after_the_change(db: Session, skill_id: int, **kwargs: Any) -> Any:
+        nonlocal changed
+        if not changed:
+            changed = True
+            with env.sessions() as other:
+                change(other, skill_id)
+                other.commit()
+        return real_lock(db, skill_id, **kwargs)
+
+    env.monkeypatch.setattr(skill_versions, "_lock_skill", lock_after_the_change)
+
+
+async def test_overwrite_import_of_a_skill_deleted_meanwhile_recreates_it(
+    env: Env,
+) -> None:
+    await web_create(env, "alpha")
+
+    def deleted(other: Session, skill_id: int) -> None:
+        other.execute(delete(UserSkill).where(UserSkill.id == skill_id))
+
+    _before_the_first_lock(env, deleted)
+
+    report = _import_files(env, {"alpha": IMPORTED})
+
+    assert report.errors == []
+    assert report.skills_imported == ["alpha"]
+    with env.sessions() as db:
+        rows = db.execute(
+            select(UserSkill.id).where(UserSkill.user_id == env.user_id)
+        ).all()
+        assert len(rows) == 1
+        skill_id = int(rows[0].id)
+        assert _skill_id(db, env.user_id, "alpha") == skill_id
+        assert [v.kind for v in _versions(db, skill_id)] == ["import"]
+        assert _current(db, skill_id) == IMPORTED
+        assert _operation_count(db) == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "kinds"),
+    [("no_alpha", ["import"]), ("has_alpha", ["create", "import"])],
+)
+async def test_overwrite_import_never_writes_another_users_skill(
+    env: Env, target: str, kinds: list[str]
+) -> None:
+    # no_alpha stays green when only the lookup loses its user filter: the
+    # owner check under the lock refuses B's row.
+    other = _other_user(env)
+    with env.sessions() as db:
+        other_id = _seed(db, other, "alpha", {"SKILL.md": SKILL_MD.encode()})
+        other_state = (
+            _current(db, other_id),
+            [v.kind for v in _versions(db, other_id)],
+            _row(db, other_id).origin,
+        )
+    if target == "has_alpha":
+        await web_create(env, "alpha")
+        with env.sessions() as db:
+            own_id = _skill_id(db, env.user_id, "alpha")
+
+    report = _import_files(env, {"alpha": IMPORTED})
+
+    assert report.errors == []
+    with env.sessions() as db:
+        mine = _skill_id(db, env.user_id, "alpha")
+        assert mine != other_id
+        if target == "has_alpha":
+            assert mine == own_id
+        assert [v.kind for v in _versions(db, mine)] == kinds
+        assert _current(db, mine) == IMPORTED
+        assert (
+            _current(db, other_id),
+            [v.kind for v in _versions(db, other_id)],
+            _row(db, other_id).origin,
+        ) == other_state
+
+
+async def test_overwrite_import_of_a_skill_renamed_meanwhile_writes_nothing_to_it(
+    env: Env,
+) -> None:
+    with env.sessions() as db:
+        skill_id = _seed(db, env.user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
+
+    def renamed(other: Session, locked_id: int) -> None:
+        _row(other, locked_id).name = "alpha-moved"
+
+    _before_the_first_lock(env, renamed)
+
+    report = _import_files(env, {"alpha": IMPORTED})
+
+    assert report.errors == []
+    assert report.skills_imported == ["alpha"]
+    with env.sessions() as db:
+        assert _versions(db, skill_id) == []
+        assert _current(db, skill_id) == {"SKILL.md": SKILL_MD.encode()}
+        new_id = _skill_id(db, env.user_id, "alpha")
+        assert new_id != skill_id
+        assert [v.kind for v in _versions(db, new_id)] == ["import"]
+
+
+def test_a_restore_refused_under_the_lock_leaves_the_session_clean(env: Env) -> None:
+    with env.sessions() as db:
+        skill_id = _seed(db, env.user_id, "alpha", {"SKILL.md": SKILL_MD.encode()})
+        _row(db, skill_id).name = "alpha-moved"
+        db.commit()
+        with pytest.raises(HTTPException) as exc:
+            skill_hub._restore_personal_skill_files(
+                db=db,
+                skill_id=skill_id,
+                owner_user_id=env.user_id,
+                skill_name="alpha",
+                files={"SKILL.md": EDITED_MD.encode()},
+                actor=ConfigActor.user(env.user_id, entry_point="web"),
+            )
+        assert exc.value.status_code == 404
+        db.commit()
+    with env.sessions() as db:
+        assert _versions(db, skill_id) == []

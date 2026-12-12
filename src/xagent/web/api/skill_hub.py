@@ -999,6 +999,77 @@ def _delete_locked_personal_skill(db: Any, skill: Any, actor: ConfigActor) -> bo
     return True
 
 
+def _replace_locked_skill_files(
+    db: Any,
+    *,
+    skill_id: int,
+    normalized: dict[str, bytes],
+    actor: ConfigActor,
+    kind: str,
+) -> tuple[int, bool]:
+    """Replace every file of a locked skill with ``normalized``; record ``kind``.
+
+    The caller has locked the row (``_lock_skill``) and checked that it is
+    still the skill it found, and ``normalized`` has passed
+    ``_normalize_skill_files``. The files as they are are recorded when they
+    are not the newest version, as in ``_update_personal_skill_md``. When
+    ``normalized`` already are the skill's files (same paths and sha256), no
+    file row is touched and no ``kind`` version is added. Otherwise the files
+    are replaced and a ``kind`` version attributed to ``actor`` is recorded.
+    Returns the skill's version number and whether a ``kind`` version was
+    recorded. Never commits.
+    """
+    from sqlalchemy import select
+
+    from xagent.skills.library import guess_media_type
+    from xagent.web.models.skill import UserSkillFile
+    from xagent.web.services.skill_versions import (
+        BASELINE_ACTOR,
+        record_skill_version,
+    )
+
+    current_no = record_skill_version(
+        db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="untracked"
+    )
+    if current_no is None:
+        # The caller locked the row, so it cannot have gone since.
+        raise RuntimeError(f"skill {skill_id} disappeared while locked")
+    target = {
+        path: hashlib.sha256(content).hexdigest()
+        for path, content in normalized.items()
+    }
+    current = {
+        row.path: row.sha256
+        for row in db.execute(
+            select(UserSkillFile.path, UserSkillFile.sha256).where(
+                UserSkillFile.skill_id == skill_id
+            )
+        )
+    }
+    if current == target:
+        # Nothing to replace; any untracked version recorded above stays in
+        # the caller's transaction.
+        return int(current_no), False
+    db.query(UserSkillFile).filter(UserSkillFile.skill_id == skill_id).delete(
+        synchronize_session=False
+    )
+    for path, content in sorted(normalized.items()):
+        db.add(
+            UserSkillFile(
+                skill_id=skill_id,
+                path=path,
+                content=content,
+                size_bytes=len(content),
+                sha256=hashlib.sha256(content).hexdigest(),
+                media_type=guess_media_type(path),
+            )
+        )
+    number = record_skill_version(db, skill_id=skill_id, actor=actor, kind=kind)
+    if number is None:
+        raise RuntimeError(f"skill {skill_id} disappeared while locked")
+    return int(number), True
+
+
 def _restore_personal_skill_files(
     *,
     db: Any,
@@ -1021,23 +1092,20 @@ def _restore_personal_skill_files(
 
     The row is then locked (``_lock_skill``, as a delete does) and its owner
     and name must still be ``owner_user_id`` and ``skill_name``; otherwise, or
-    when it is gone, this is a 404 and nothing is written. The files as they
-    are are recorded when they are not the newest version, as in
+    when it is gone, this is a 404 and nothing is written. The files are then
+    replaced by ``_replace_locked_skill_files``: the files as they are are
+    recorded when they are not the newest version, as in
     ``_update_personal_skill_md``. When the files to write already are the
     skill's files (same paths and sha256), no file row is touched and no
-    ``restore`` version is added. Otherwise the files are replaced and a ``restore``
-    version attributed to ``actor`` is recorded. Returns the skill's version
-    number and whether a ``restore`` version was recorded. Commits.
+    ``restore`` version is added. Otherwise the files are replaced and a
+    ``restore`` version attributed to ``actor`` is recorded. Returns the
+    skill's version number and whether a ``restore`` version was recorded.
+    Commits.
     """
-    from sqlalchemy import select, update
+    from sqlalchemy import update
 
-    from xagent.skills.library import guess_media_type
-    from xagent.web.models.skill import UserSkill, UserSkillFile
-    from xagent.web.services.skill_versions import (
-        BASELINE_ACTOR,
-        _lock_skill,
-        record_skill_version,
-    )
+    from xagent.web.models.skill import UserSkill
+    from xagent.web.services.skill_versions import _lock_skill
 
     try:
         normalized = _normalize_skill_files(files)
@@ -1058,53 +1126,74 @@ def _restore_personal_skill_files(
     if _lock_skill(db, skill_id) != (int(owner_user_id), skill_name):
         db.rollback()
         raise HTTPException(status_code=404, detail="Personal skill not found")
-    current_no = record_skill_version(
-        db, skill_id=skill_id, actor=BASELINE_ACTOR, kind="untracked"
+    number, restored = _replace_locked_skill_files(
+        db, skill_id=skill_id, normalized=normalized, actor=actor, kind="restore"
     )
-    if current_no is None:
-        # The row is locked above, so it cannot have gone since.
-        raise RuntimeError(f"skill {skill_id} disappeared while locked")
-    target = {
-        path: hashlib.sha256(content).hexdigest()
-        for path, content in normalized.items()
-    }
-    current = {
-        row.path: row.sha256
-        for row in db.execute(
-            select(UserSkillFile.path, UserSkillFile.sha256).where(
-                UserSkillFile.skill_id == skill_id
-            )
-        )
-    }
-    if current == target:
-        # Nothing to restore. Commit any untracked version recorded above.
-        db.commit()
-        return int(current_no), False
-    db.query(UserSkillFile).filter(UserSkillFile.skill_id == skill_id).delete(
-        synchronize_session=False
-    )
-    for path, content in sorted(normalized.items()):
-        db.add(
-            UserSkillFile(
-                skill_id=skill_id,
-                path=path,
-                content=content,
-                size_bytes=len(content),
-                sha256=hashlib.sha256(content).hexdigest(),
-                media_type=guess_media_type(path),
-            )
-        )
-    number = record_skill_version(db, skill_id=skill_id, actor=actor, kind="restore")
-    if number is None:
-        raise RuntimeError(f"skill {skill_id} disappeared while locked")
-    if actor.user_id is not None:
+    if restored and actor.user_id is not None:
         db.execute(
             update(UserSkill)
             .where(UserSkill.id == skill_id)
             .values(updated_by_user_id=int(actor.user_id))
         )
     db.commit()
-    return int(number), True
+    return number, restored
+
+
+def _overwrite_locked_personal_skill(
+    db: Any,
+    skill: Any,
+    normalized: dict[str, bytes],
+    actor: ConfigActor,
+    *,
+    origin: str,
+    clawhub_slug: str | None,
+) -> bool:
+    """Lock ``skill`` and replace its files unless it changed since it was read.
+
+    Used by the importer's overwrite. ``skill`` is a ``UserSkill`` the caller
+    read in this transaction, and its owner must be a user the caller has
+    already decided may write it: nothing here checks permissions.
+    ``normalized`` must already have passed ``_normalize_skill_files``.
+
+    The row is locked (``_lock_skill``) and read again, as
+    ``_delete_locked_personal_skill`` does. When the row is gone, or now holds
+    another owner or name (on SQLite a deleted skill's id can go to a new
+    skill), nothing is written, ``skill`` is expunged from the session so a
+    new skill can take its id, and ``False`` is returned; the lock is held
+    until the caller's transaction ends.
+
+    Otherwise the skill keeps its id, creation fields and version history,
+    and no ``skill_delete`` operation is written. Its files are replaced by
+    ``_replace_locked_skill_files`` and an ``import`` version attributed to
+    ``actor`` is recorded, unless the files already were ``normalized``.
+    ``origin`` and ``clawhub_slug`` are set, ``clawhub_version`` is cleared
+    and ``updated_by_user_id`` becomes the owner, whether or not a version
+    was recorded. Commits and returns ``True``.
+    """
+    from sqlalchemy import update
+
+    from xagent.web.models.skill import UserSkill
+    from xagent.web.services.skill_versions import _lock_skill
+
+    skill_id, owner_user_id, name = int(skill.id), int(skill.user_id), str(skill.name)
+    if _lock_skill(db, skill_id) != (owner_user_id, name):
+        db.expunge(skill)
+        return False
+    _replace_locked_skill_files(
+        db, skill_id=skill_id, normalized=normalized, actor=actor, kind="import"
+    )
+    db.execute(
+        update(UserSkill)
+        .where(UserSkill.id == skill_id)
+        .values(
+            origin=origin,
+            clawhub_slug=clawhub_slug,
+            clawhub_version=None,
+            updated_by_user_id=owner_user_id,
+        )
+    )
+    db.commit()
+    return True
 
 
 def _delete_personal_skill(

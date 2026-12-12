@@ -8,7 +8,6 @@ from typing import Any
 from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import TOOL_MAX_OUTPUT_LENGTH, get_tool_max_output_length
 from ....core.utils import public_requests as requests
@@ -1183,7 +1182,7 @@ def _delete_error(resource_name: str, exc: _GraphRequestError) -> str:
     return _error(str(exc))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_plan(plan_id: str, etag: str | None = None) -> str:
     """Permanently delete a Planner plan, including all of its buckets and
     tasks. Confirm with the user before calling this; it cannot be undone.
@@ -1211,7 +1210,7 @@ def planner_delete_plan(plan_id: str, etag: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def planner_delete_bucket(plan_id: str, bucket_id: str, etag: str | None = None) -> str:
     """Permanently delete a bucket from a Planner plan, including every task
     in it. Confirm with the user before calling this; it cannot be undone.

@@ -8,13 +8,12 @@ from typing import Any, Iterable, NamedTuple
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
-from .annotations import READ_ONLY
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .jira_attachment import (
     UPLOAD_TIMEOUT_SECONDS,
     attachment_error_hint,
@@ -44,9 +43,6 @@ mcp = FastMCP("jira-mcp")
 # not idempotent, enrolled the same way. Update and delete overwrite or remove
 # what is there; repeating them changes nothing further, so they are
 # destructive but idempotent.
-ADDITIVE_WRITE = ToolAnnotations(destructiveHint=False, idempotentHint=False)
-MOVING_WRITE = ToolAnnotations(destructiveHint=True, idempotentHint=False)
-OVERWRITING_WRITE = ToolAnnotations(destructiveHint=True, idempotentHint=True)
 
 ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 ME_URL = "https://api.atlassian.com/me"

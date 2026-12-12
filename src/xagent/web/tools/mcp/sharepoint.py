@@ -9,10 +9,10 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import allowed_dirs_from_env, clamp_limit, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -705,7 +705,7 @@ def _parse_fields_json(fields_json: str) -> dict[str, Any]:
     return parsed
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_search_sites(query: str, top: int = 25) -> str:
     """Search SharePoint sites by keyword. Returns each matching site's id
     (needed by every other sharepoint_* tool) alongside its name and URL."""
@@ -722,7 +722,7 @@ def sharepoint_search_sites(query: str, top: int = 25) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_get_root_site() -> str:
     """Get the tenant's root SharePoint site, including its id."""
     try:
@@ -733,7 +733,7 @@ def sharepoint_get_root_site() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_get_site(site_id: str) -> str:
     """Get a SharePoint site's metadata by its Graph site id (from
     sharepoint_search_sites or sharepoint_get_root_site)."""
@@ -745,7 +745,7 @@ def sharepoint_get_site(site_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_list_drives(site_id: str) -> str:
     """List the document libraries (drives) in a SharePoint site."""
     try:
@@ -758,7 +758,7 @@ def sharepoint_list_drives(site_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_list_items(
     site_id: str,
     folder_path: str | None = None,
@@ -790,7 +790,7 @@ def sharepoint_list_items(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_search_files(
     site_id: str, query: str, drive_id: str | None = None, top: int = 25
 ) -> str:
@@ -816,7 +816,7 @@ def sharepoint_search_files(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_get_file_content(
     site_id: str, file_path: str, drive_id: str | None = None
 ) -> str:
@@ -875,7 +875,7 @@ def sharepoint_get_file_content(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_download_file(
     site_id: str,
     file_path: str,
@@ -919,7 +919,7 @@ def sharepoint_download_file(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_upload_text_file(
     site_id: str,
     file_path: str,
@@ -963,7 +963,7 @@ def sharepoint_upload_text_file(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_upload_file(
     site_id: str,
     local_file_path: str,
@@ -1109,7 +1109,7 @@ def _same_graph_id(left: str | None, right: str | None) -> bool:
     return left is not None and right is not None and left == right
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_move_item(
     site_id: str,
     drive_id: str,
@@ -1245,7 +1245,7 @@ def sharepoint_move_item(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_list_lists(site_id: str, top: int = 50) -> str:
     """List the SharePoint lists (e.g. custom lists, document metadata
     lists) in a site."""
@@ -1262,7 +1262,7 @@ def sharepoint_list_lists(site_id: str, top: int = 50) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def sharepoint_list_list_items(site_id: str, list_id: str, top: int = 50) -> str:
     """List items in a SharePoint list, including each item's column values.
 
@@ -1285,7 +1285,7 @@ def sharepoint_list_list_items(site_id: str, list_id: str, top: int = 50) -> str
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def sharepoint_create_list_item(site_id: str, list_id: str, fields_json: str) -> str:
     """Create an item in a SharePoint list.
 
@@ -1315,7 +1315,7 @@ def sharepoint_create_list_item(site_id: str, list_id: str, fields_json: str) ->
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_update_list_item(
     site_id: str, list_id: str, item_id: str, fields_json: str
 ) -> str:
@@ -1345,7 +1345,7 @@ def sharepoint_update_list_item(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_delete_list_item(site_id: str, list_id: str, item_id: str) -> str:
     """Delete an item from a SharePoint list."""
     try:

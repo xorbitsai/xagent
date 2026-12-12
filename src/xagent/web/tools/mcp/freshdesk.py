@@ -34,6 +34,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import clamp_limit, success_with_capped_dict
 
 logging.basicConfig(level=logging.INFO)
@@ -586,7 +587,7 @@ def _validated_status(value: Any) -> int | None:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_tickets(
     filter_name: str | None = None,
     updated_since: str | None = None,
@@ -654,7 +655,7 @@ def freshdesk_list_tickets(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_get_ticket(ticket_id: int, include: str | None = None) -> str:
     """
     Fetch one ticket by its numeric id, including its description.
@@ -688,7 +689,7 @@ def freshdesk_get_ticket(ticket_id: int, include: str | None = None) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_search_tickets(query: str, page: int = 1) -> str:
     """
     Search tickets with Freshdesk's filter query language.
@@ -806,7 +807,7 @@ def freshdesk_search_tickets(query: str, page: int = 1) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_create_ticket(
     subject: str,
     description: str,
@@ -907,7 +908,7 @@ def freshdesk_create_ticket(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def freshdesk_update_ticket(
     ticket_id: int,
     status: int | None = None,
@@ -972,7 +973,7 @@ def freshdesk_update_ticket(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_ticket_conversations(
     ticket_id: int,
     page: int = 1,
@@ -1003,7 +1004,7 @@ def freshdesk_list_ticket_conversations(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_ticket_fields() -> str:
     """
     List the names this helpdesk gives its ticket statuses and its custom
@@ -1046,7 +1047,7 @@ def freshdesk_list_ticket_fields() -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_reply_to_ticket(
     ticket_id: int,
     body: str,
@@ -1085,7 +1086,7 @@ def freshdesk_reply_to_ticket(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def freshdesk_add_note_to_ticket(
     ticket_id: int,
     body: str,
@@ -1128,7 +1129,7 @@ def freshdesk_add_note_to_ticket(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_get_contact(contact_id: int) -> str:
     """
     Fetch one contact by its numeric id.
@@ -1147,7 +1148,7 @@ def freshdesk_get_contact(contact_id: int) -> str:
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_search_contacts(
     term: str | None = None,
     email: str | None = None,
@@ -1213,7 +1214,7 @@ def freshdesk_search_contacts(
         return _error(str(exc))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def freshdesk_list_agents(
     email: str | None = None,
     state: str | None = None,

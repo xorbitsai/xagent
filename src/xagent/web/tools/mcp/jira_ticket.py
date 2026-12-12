@@ -55,6 +55,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE
 from .jira_attachment import (
     UPLOAD_ALLOWED_DIRS_ENV_VAR,
     UPLOAD_TIMEOUT_SECONDS,
@@ -555,7 +556,7 @@ def _outcome_unknown(exc: Exception) -> bool:
     return isinstance(status, int) and status >= 500
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def jira_ticket_create(
     summary: str,
     description: str,

@@ -21,6 +21,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import clamp_limit, clamp_offset, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -1420,7 +1421,7 @@ def _require_tool_output_budget() -> None:
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_create_document(
     file_path: str, site_id: str | None = None, drive_id: str | None = None
 ) -> str:
@@ -1438,7 +1439,7 @@ def word_create_document(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def word_get_document_text(
     file_path: str,
     site_id: str | None = None,
@@ -1479,7 +1480,7 @@ def word_get_document_text(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def word_list_paragraphs(
     file_path: str,
     site_id: str | None = None,
@@ -1525,7 +1526,7 @@ def word_list_paragraphs(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def word_set_paragraph_text(
     file_path: str,
     paragraph_index: int,
@@ -1580,7 +1581,7 @@ def word_set_paragraph_text(
         return _error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_append_paragraph(
     file_path: str,
     text: str,
@@ -1620,7 +1621,7 @@ def word_append_paragraph(
         return _error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_add_heading(
     file_path: str,
     text: str,
@@ -1660,7 +1661,7 @@ def word_add_heading(
         return _error(e)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def word_insert_page_break(
     file_path: str,
     after_paragraph_index: int | None = None,
@@ -1718,7 +1719,7 @@ def word_insert_page_break(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def word_replace_text(
     file_path: str,
     find: str,

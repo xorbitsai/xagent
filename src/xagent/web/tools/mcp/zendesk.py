@@ -19,6 +19,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     clamp_limit,
     resolve_id_from_url,
@@ -1338,7 +1339,7 @@ def _add_comment(ticket_id: int | str, body: str, public: bool) -> str:
     return _finalize_capped(response, max_output_length)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Unified search across tickets, users, and organizations using Zendesk's
@@ -1395,7 +1396,7 @@ def zendesk_search(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_tickets(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List tickets in Zendesk's default order. Does not include archived
@@ -1416,7 +1417,7 @@ def zendesk_list_tickets(limit: int = 25, after_cursor: str | None = None) -> st
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_ticket(ticket_id: int | str) -> str:
     """
     Get a Zendesk ticket by id.
@@ -1434,7 +1435,7 @@ def zendesk_get_ticket(ticket_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_create_ticket(
     subject: str,
     comment: str,
@@ -1495,7 +1496,7 @@ def zendesk_create_ticket(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def zendesk_update_ticket(
     ticket_id: int | str,
     status: str | None = None,
@@ -1564,7 +1565,7 @@ def zendesk_update_ticket(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def zendesk_delete_ticket(ticket_id: int | str) -> str:
     """
     Delete a Zendesk ticket. This is a soft delete: Zendesk moves the
@@ -1592,7 +1593,7 @@ def zendesk_delete_ticket(ticket_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_ticket_comments(
     ticket_id: int | str, limit: int = 25, after_cursor: str | None = None
 ) -> str:
@@ -1616,7 +1617,7 @@ def zendesk_list_ticket_comments(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_reply_to_ticket(ticket_id: int | str, body: str) -> str:
     """
     Reply to a Zendesk ticket as a public comment -- visible to the
@@ -1635,7 +1636,7 @@ def zendesk_reply_to_ticket(ticket_id: int | str, body: str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_add_internal_note(ticket_id: int | str, body: str) -> str:
     """
     Add an internal note to a Zendesk ticket. Internal notes are only
@@ -1654,7 +1655,7 @@ def zendesk_add_internal_note(ticket_id: int | str, body: str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_users(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List all users (agents and end users) in this Zendesk account.
@@ -1671,7 +1672,7 @@ def zendesk_list_users(limit: int = 25, after_cursor: str | None = None) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_user(user_id: int | str) -> str:
     """
     Get a Zendesk user by id.
@@ -1688,7 +1689,7 @@ def zendesk_get_user(user_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search_users(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Search users by name, email, or external_id, e.g. "jane@example.com".
@@ -1732,7 +1733,7 @@ def zendesk_search_users(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_organizations(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List all organizations in this Zendesk account.
@@ -1753,7 +1754,7 @@ def zendesk_list_organizations(limit: int = 25, after_cursor: str | None = None)
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_organization(organization_id: int | str) -> str:
     """
     Get a Zendesk organization by id.
@@ -1774,7 +1775,7 @@ def zendesk_get_organization(organization_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search_articles(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Search Help Center (Zendesk Knowledge) articles by keyword, e.g.
@@ -1815,7 +1816,7 @@ def zendesk_search_articles(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_article(article_id: int | str) -> str:
     """
     Get a Help Center article by id, including its HTML body. A very long
@@ -1838,7 +1839,7 @@ def zendesk_get_article(article_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_macros(limit: int = 25, after_cursor: str | None = None) -> str:
     """
     List the active macros the connected agent can use, with each macro's
@@ -1857,7 +1858,7 @@ def zendesk_list_macros(limit: int = 25, after_cursor: str | None = None) -> str
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_search_macros(query: str, limit: int = 25, page: int = 1) -> str:
     """
     Search active macros by title, e.g. "refund". Only titles are matched,
@@ -1894,7 +1895,7 @@ def zendesk_search_macros(query: str, limit: int = 25, page: int = 1) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_macro(macro_id: int | str) -> str:
     """
     Get a macro by id, including its actions (the ticket fields it sets and
@@ -1914,7 +1915,7 @@ def zendesk_get_macro(macro_id: int | str) -> str:
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_list_side_conversations(
     ticket_id: int | str, limit: int = 25, page: int = 1
 ) -> str:
@@ -1952,7 +1953,7 @@ def zendesk_list_side_conversations(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def zendesk_get_side_conversation(
     ticket_id: int | str,
     side_conversation_id: str,
@@ -2011,7 +2012,7 @@ def zendesk_get_side_conversation(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_create_side_conversation(
     ticket_id: int | str,
     subject: str,
@@ -2063,7 +2064,7 @@ def zendesk_create_side_conversation(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def zendesk_reply_to_side_conversation(
     ticket_id: int | str,
     side_conversation_id: str,
@@ -2114,7 +2115,7 @@ def zendesk_reply_to_side_conversation(
         return _error_capped(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def zendesk_update_side_conversation(
     ticket_id: int | str, side_conversation_id: str, state: str
 ) -> str:
@@ -2151,47 +2152,62 @@ def zendesk_update_side_conversation(
         return _error_capped(str(e))
 
 
-@mcp.tool()
-def zendesk_apply_macro(
-    ticket_id: int | str,
-    macro_id: int | str,
-    dry_run: bool = True,
-    preview_token: str | None = None,
-) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def zendesk_preview_macro(ticket_id: int | str, macro_id: int | str) -> str:
     """
-    Apply a macro to a ticket the way the Zendesk agent UI does: set the
-    fields the macro sets and add its comment, with placeholders such as
-    {{ticket.requester.first_name}} filled in. Two steps: first preview
-    (the default, `dry_run: true`), which saves nothing and returns the
-    changes and a `preview_token`; then save with dry_run=false and that
-    same preview_token. The save is refused, with nothing saved, if the
-    ticket or the macro changed since that preview -- preview again and
-    re-confirm. A save is also refused if the macro renders differently
-    than in the preview (e.g. the requester's details changed).
-    Only macros whose actions set status, priority, assignee, group,
-    tags, or add a comment can be applied. A macro with any other action
-    (for example a side conversation, CCs, a custom field, or a custom
-    ticket status) is refused before anything is saved, listing the
-    actions it can't apply, and so is an inactive macro, one with
-    attached files, or one that sets the comment visibility more than once.
-    The comment is public unless the macro marks it internal. In the
-    reported changes, `body_is_html` marks a comment body that is HTML.
+    Preview applying a macro to a ticket the way the Zendesk agent UI does,
+    with placeholders such as {{ticket.requester.first_name}} filled in. It
+    saves nothing and returns the changes and a `preview_token`; show them to
+    the user, then save with zendesk_apply_macro and that same preview_token.
+    Only macros whose actions set status, priority, assignee, group, tags, or
+    add a comment can be applied. A macro with any other action (for example
+    a side conversation, CCs, a custom field, or a custom ticket status) is
+    refused, listing the actions it can't apply, and so is an inactive macro,
+    one with attached files, or one that sets the comment visibility more
+    than once. The comment is public unless the macro marks it internal. In
+    the reported changes, `body_is_html` marks a comment body that is HTML.
     ticket_id: a bare numeric id, or a full ticket URL copied from the
     Zendesk agent UI.
     macro_id: a bare numeric id (from zendesk_list_macros or
     zendesk_search_macros), or the macro's Admin Center URL.
-    preview_token: required to save; the `preview_token` from a preview of
-    this macro on this ticket. It binds the exact write that preview showed
-    (ticket state, macro version, and the rendered changes); it is not a
-    record of a human approval, so show the preview to the user before
-    saving.
     """
+    return _apply_macro(ticket_id, macro_id, True, None)
+
+
+@mcp.tool(annotations=MOVING_WRITE)
+def zendesk_apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    preview_token: str | None = None,
+) -> str:
+    """
+    Apply a macro to a ticket: set the fields the macro sets and add its
+    comment. Preview it first with zendesk_preview_macro and pass that
+    `preview_token`. The save is refused, with nothing saved, if the ticket
+    or the macro changed since that preview -- preview again and re-confirm.
+    A save is also refused if the macro renders differently than in the
+    preview (e.g. the requester's details changed).
+    ticket_id and macro_id: the same ones the preview used.
+    preview_token: required; the `preview_token` from a preview of this macro
+    on this ticket. It binds the exact write that preview showed (ticket
+    state, macro version, and the rendered changes); it is not a record of a
+    human approval, so show the preview to the user before saving.
+    """
+    return _apply_macro(ticket_id, macro_id, False, preview_token)
+
+
+def _apply_macro(
+    ticket_id: int | str,
+    macro_id: int | str,
+    dry_run: bool,
+    preview_token: str | None,
+) -> str:
     try:
         if isinstance(preview_token, str):
             preview_token = preview_token.strip()
         if not dry_run and not preview_token:
             raise ValueError(
-                "to save, pass the preview_token from a preview (dry_run=true) "
+                "to save, pass the preview_token from zendesk_preview_macro "
                 "of this macro on this ticket; nothing was saved"
             )
         ticket_path_id = _resolve_path_id(

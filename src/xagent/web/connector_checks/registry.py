@@ -62,16 +62,6 @@ WRITE_WITHOUT_CLEANUP = (
     "write that creates an object no tool of this server deletes, so a write "
     "check has nothing to clean up with"
 )
-# Gmail's one label tool reads and writes labels. A label write check's verify
-# or cleanup guard would therefore call the tool the check creates and deletes
-# with, which the read-step rule of #3653 refuses; #3567 allows leaving the
-# tool exempt instead of adding the separate label read such a check needs.
-_GMAIL_LABEL_WITHOUT_READ = (
-    "read and write in one tool: it is the only Gmail tool that reads a label "
-    "and the only one that creates or deletes one, so a label write check's "
-    "verify or cleanup guard would call its own create and cleanup tool, which "
-    "#3653 refuses; no label-reading tool is added, which #3567 allows"
-)
 # The deck the seed creates holds Google's default slide, so what a thumbnail
 # check lacks is a fixture for that slide's id, not a slide: the tenant
 # registry records none, and the tool addresses a slide by its id.
@@ -1357,10 +1347,10 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
         exemptions=(
             *_exemptions(
                 issue=_GOOGLE_TIER_1,
-                reads=("gmail_read_threads",),
+                reads=("gmail_read_labels", "gmail_read_threads"),
+                writes=("gmail_manage_labels",),
                 writes_without_cleanup=("gmail_send_messages",),
             ),
-            ToolExemption("gmail_manage_labels", _GMAIL_LABEL_WITHOUT_READ),
         ),
     ),
     # Tier 2 (#3573): the connector's only read that takes no object id or
@@ -2086,6 +2076,7 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
                 "zendesk_get_article",
                 "zendesk_search_macros",
                 "zendesk_get_macro",
+                "zendesk_preview_macro",
                 "zendesk_list_side_conversations",
                 "zendesk_get_side_conversation",
             ),

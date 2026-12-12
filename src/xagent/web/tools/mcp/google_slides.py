@@ -23,10 +23,10 @@ from googleapiclient.http import MediaIoBaseUpload  # type: ignore[import-not-fo
 from pydantic import BeforeValidator, StrictInt
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....core.tools.core.web_content import get_trusted_proxy_url, public_fetch_client
 from ....core.utils.security import fetch_public_http_bytes, host_matches_suffix
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
     allowed_dirs_from_env,
@@ -667,7 +667,7 @@ def _slide_is_titled_default(slide: dict[str, Any], deck_title: object) -> bool:
     return titled
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_slides_get_presentation(presentation_id: str) -> str:
     """
     Read a Google Slides presentation by id or full URL.
@@ -706,7 +706,7 @@ def google_slides_get_presentation(presentation_id: str) -> str:
         return _presentation_error(e, presentation_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_slides_create_presentation(title: str) -> str:
     """
     Create a new Google Slides presentation with the given title.
@@ -828,7 +828,7 @@ def google_slides_create_presentation(title: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_slides_import_pptx(file_path: str, title: str = "") -> str:
     """Import a designed local PPTX as a native Google Slides presentation.
 
@@ -990,7 +990,7 @@ def google_slides_import_pptx(file_path: str, title: str = "") -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_slides_add_slide(
     presentation_id: str,
     title: str = "",
@@ -1248,7 +1248,7 @@ def google_slides_add_slide(
         return _presentation_error(e, presentation_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_slides_update_slide(
     presentation_id: str, slide_id: str, title: str = "", body: str = ""
 ) -> str:
@@ -1361,7 +1361,7 @@ def google_slides_update_slide(
         return _presentation_error(e, presentation_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_slides_delete_slide(presentation_id: str, slide_id: str) -> str:
     """
     Permanently delete one slide from a presentation by its slide_id.
@@ -1401,7 +1401,7 @@ def google_slides_delete_slide(presentation_id: str, slide_id: str) -> str:
         return _presentation_error(e, presentation_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_slides_batch_update(presentation_id: str, requests_json: str) -> str:
     """
     Advanced: apply raw Google Slides API batchUpdate requests to a presentation.
@@ -1599,7 +1599,7 @@ def _write_thumbnail_png(
     return output_dir / name
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def google_slides_get_slide_thumbnail(
     presentation_id: str,
     slide_id: str | None = None,

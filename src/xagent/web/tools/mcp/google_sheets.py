@@ -7,8 +7,8 @@ from typing import Any
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
     google_file_error_message,
@@ -100,7 +100,7 @@ def _spreadsheet_error(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_sheets_get_spreadsheet(spreadsheet_id: str) -> str:
     """
     Get metadata for a Google Sheets spreadsheet by id or full URL: its title
@@ -156,7 +156,7 @@ def google_sheets_get_spreadsheet(spreadsheet_id: str) -> str:
         return _spreadsheet_error(e, spreadsheet_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_create_spreadsheet(
     title: str,
     sheet_titles: list[str] | None = None,
@@ -233,7 +233,7 @@ def google_sheets_create_spreadsheet(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_sheets_read_range(
     spreadsheet_id: str, range_name: str, max_rows: int = 1000
 ) -> str:
@@ -275,7 +275,7 @@ def google_sheets_read_range(
         return _spreadsheet_error(e, spreadsheet_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_update_range(
     spreadsheet_id: str,
     range_name: str,
@@ -316,7 +316,7 @@ def google_sheets_update_range(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_append_rows(
     spreadsheet_id: str,
     range_name: str,
@@ -357,7 +357,7 @@ def google_sheets_append_rows(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_clear_range(spreadsheet_id: str, range_name: str) -> str:
     """
     Clear all values in a range, e.g. range_name="Sheet1!A1:D10", without
@@ -384,7 +384,7 @@ def google_sheets_clear_range(spreadsheet_id: str, range_name: str) -> str:
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_sheets_add_sheet(
     spreadsheet_id: str, title: str, rows: int = 1000, columns: int = 26
 ) -> str:
@@ -432,7 +432,7 @@ def google_sheets_add_sheet(
         return _spreadsheet_error(e, spreadsheet_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_sheets_delete_sheet(spreadsheet_id: str, sheet_id: int) -> str:
     """
     Delete a sheet (tab) from a spreadsheet by its numeric sheet_id (see

@@ -21,6 +21,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from . import meta_graph
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .meta_graph import (
     GraphAPIError,
 )
@@ -421,13 +422,13 @@ def _send_message(phone_number_id: str, payload: dict[str, Any]) -> dict[str, An
     return summary
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def whatsapp_auth_status() -> str:
     """Check whether the injected Meta access token is usable."""
     return _auth_status(logger, "WhatsApp")
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def whatsapp_list_business_accounts(after: str | None = None) -> str:
     """List the WhatsApp Business Accounts (WABAs) reachable from the connected
     Meta user, across every business they belong to.
@@ -451,7 +452,7 @@ def whatsapp_list_business_accounts(after: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def whatsapp_list_phone_numbers(waba_id: str, after: str | None = None) -> str:
     """List the phone numbers registered under a WhatsApp Business Account.
 
@@ -479,7 +480,7 @@ def whatsapp_list_phone_numbers(waba_id: str, after: str | None = None) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def whatsapp_get_business_profile(phone_number_id: str) -> str:
     """Get the public WhatsApp Business profile (about, address, description,
     email, websites, vertical, profile picture) shown for a phone number."""
@@ -503,7 +504,7 @@ def whatsapp_get_business_profile(phone_number_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def whatsapp_list_message_templates(
     waba_id: str,
     status: str | None = None,
@@ -549,7 +550,7 @@ def whatsapp_list_message_templates(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def whatsapp_send_text_message(
     phone_number_id: str,
     to: str,
@@ -600,7 +601,7 @@ def whatsapp_send_text_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def whatsapp_send_template_message(
     phone_number_id: str,
     to: str,
@@ -671,7 +672,7 @@ def whatsapp_send_template_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def whatsapp_send_media_message(
     phone_number_id: str,
     to: str,
@@ -745,7 +746,7 @@ def whatsapp_send_media_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def whatsapp_mark_message_read(phone_number_id: str, message_id: str) -> str:
     """Mark an inbound message as read (shows blue ticks to the sender).
 

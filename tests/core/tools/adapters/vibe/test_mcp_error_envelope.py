@@ -175,11 +175,11 @@ def test_every_catalog_launched_module_is_classified():
     assert not ERROR_ENVELOPE_SERVER_MODULES & passes_vendor_text_through
 
 
-# Undeclared writes in the analytics connectors covered by this annotation pass.
-# A new tool must declare read-only or be explicitly classified here as a write.
+# Writes in the analytics connectors; every other tool must declare read-only,
+# and each write must declare a write annotation.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "unannotated_writes"),
+    ("module", "writes"),
     [
         (
             "chartmogul",
@@ -202,16 +202,22 @@ def test_every_catalog_launched_module_is_classified():
         ("posthog", {"posthog_create_annotation"}),
     ],
 )
-async def test_analytics_connector_tool_annotations(module, unannotated_writes):
+async def test_analytics_connector_tool_annotations(module, writes):
     server = import_module(f"{IN_REPO_SERVER_PACKAGE}.{module}").mcp
     tools = await server.list_tools()
 
     assert tools
-    assert {tool.name for tool in tools if tool.annotations is None} == (
-        unannotated_writes
-    )
+    assert {
+        tool.name
+        for tool in tools
+        if tool.annotations is None or tool.annotations.readOnlyHint is not True
+    } == writes
     for tool in tools:
-        if tool.name not in unannotated_writes:
+        if tool.name in writes:
+            assert tool.annotations is not None, tool.name
+            assert tool.annotations.destructiveHint is not None, tool.name
+            assert tool.annotations.idempotentHint is not None, tool.name
+        else:
             assert tool.annotations is not None, tool.name
             assert tool.annotations.readOnlyHint is True, tool.name
             assert tool.annotations.destructiveHint is not True, tool.name
@@ -533,11 +539,11 @@ async def test_envelope_of_a_tool_whose_repeat_adds_no_effect_is_a_failure(
 async def test_envelope_of_an_undeclared_or_additive_write_stays_successful(
     monkeypatch, annotations
 ):
-    """The Freshdesk create/reply case: ``freshdesk_create_ticket`` is a plain
-    ``@server.tool()`` that returns the envelope after a POST that may have
-    committed. A failed result would reopen normal tools in flash mode, and the
-    duplicate-write guard does not cover an undeclared tool, so the model could
-    write twice. A tool that does not declare a no-effect repeat is a write."""
+    """The Freshdesk create/reply case: a create returns the envelope after a
+    POST that may have committed. A failed result would reopen normal tools in
+    flash mode, and the duplicate-write guard does not cover a tool that
+    declares no ``idempotentHint``, so the model could write twice. A tool that
+    does not declare a no-effect repeat is a write."""
     adapter = await _adapter(
         monkeypatch,
         _server_returning(_ERROR, annotations),

@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .outlook_recurrence import build_graph_recurrence
 from .utils import InsufficientScopeError
 from .utils import conflict_response as _conflict_response
@@ -578,7 +579,7 @@ def _find_conflicts(
     return conflicts, unchecked_attendees
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def outlook_get_profile() -> str:
     """Get the current Outlook/Microsoft 365 user profile."""
     try:
@@ -598,7 +599,7 @@ def outlook_get_profile() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def outlook_list_messages(
     top: int = 10,
     folder_id: str | None = None,
@@ -655,7 +656,7 @@ def outlook_list_messages(
         raise ToolError(str(e)) from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def outlook_get_message(
     message_id: str,
     body_type: str = "text",
@@ -685,7 +686,7 @@ def outlook_get_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def outlook_send_message(
     to: list[str] | str,
     subject: str,
@@ -721,7 +722,7 @@ def outlook_send_message(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def outlook_list_events(
     top: int = 20,
     start_datetime: str | None = None,
@@ -763,7 +764,7 @@ def outlook_list_events(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def outlook_create_event(
     subject: str,
     start_datetime: str,
@@ -904,7 +905,7 @@ def outlook_create_event(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def outlook_update_event(
     event_id: str,
     subject: str | None = None,
@@ -1505,7 +1506,7 @@ def outlook_update_event(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def outlook_delete_event(event_id: str) -> str:
     """Delete an Outlook calendar event by event_id."""
     try:
@@ -1516,7 +1517,7 @@ def outlook_delete_event(event_id: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def outlook_list_contacts(top: int = 25, search: str | None = None) -> str:
     """List Outlook contacts for the current user, optionally filtered by search query."""
     try:

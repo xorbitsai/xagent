@@ -8,6 +8,7 @@ from urllib.parse import urlparse, urlsplit
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from . import composio_proxy
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .utils import (
     clamp_limit,
@@ -452,7 +453,7 @@ def _request(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_get_current_user() -> str:
     """
     Get the profile of the Salesforce user this connector is authenticated
@@ -480,7 +481,7 @@ def salesforce_get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_query(soql: str) -> str:
     """
     Run a SOQL (Salesforce Object Query Language) query -- the primary way
@@ -503,7 +504,7 @@ def salesforce_query(soql: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_search(sosl: str) -> str:
     """
     Run a SOSL (Salesforce Object Search Language) search -- full-text
@@ -522,7 +523,7 @@ def salesforce_search(sosl: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_list_sobjects(
     name_contains: str = "",
     offset: int = 0,
@@ -583,7 +584,7 @@ def salesforce_list_sobjects(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_describe_sobject(
     sobject_type: str,
     fields: list[str] | None = None,
@@ -682,7 +683,7 @@ def salesforce_describe_sobject(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def salesforce_get_record(sobject_type: str, record_id: str, fields: str = "") -> str:
     """
     Get one record's field values by id.
@@ -707,7 +708,7 @@ def salesforce_get_record(sobject_type: str, record_id: str, fields: str = "") -
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def salesforce_create_record(sobject_type: str, fields: dict[str, Any]) -> str:
     """
     Create a new record.
@@ -736,7 +737,7 @@ def salesforce_create_record(sobject_type: str, fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def salesforce_update_record(
     sobject_type: str, record_id: str, fields: dict[str, Any]
 ) -> str:

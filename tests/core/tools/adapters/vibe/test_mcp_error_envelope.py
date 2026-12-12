@@ -175,11 +175,11 @@ def test_every_catalog_launched_module_is_classified():
     assert not ERROR_ENVELOPE_SERVER_MODULES & passes_vendor_text_through
 
 
-# Writes in the analytics connectors; every other tool must declare read-only.
-# An annotated module's writes must declare their write annotation too.
+# Writes in the analytics connectors; every other tool must declare read-only,
+# and each write must declare a write annotation.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "writes", "annotated"),
+    ("module", "writes"),
     [
         (
             "chartmogul",
@@ -194,28 +194,29 @@ def test_every_catalog_launched_module_is_classified():
                 "chartmogul_update_customer",
                 "chartmogul_update_opportunity",
             },
-            True,
         ),
-        ("google_ads", set(), True),
-        ("google_analytics", set(), True),
-        ("google_search_console", set(), True),
-        ("mixpanel", {"mixpanel_create_annotation"}, False),
-        ("posthog", {"posthog_create_annotation"}, False),
+        ("google_ads", set()),
+        ("google_analytics", set()),
+        ("google_search_console", set()),
+        ("mixpanel", {"mixpanel_create_annotation"}),
+        ("posthog", {"posthog_create_annotation"}),
     ],
 )
-async def test_analytics_connector_tool_annotations(module, writes, annotated):
+async def test_analytics_connector_tool_annotations(module, writes):
     server = import_module(f"{IN_REPO_SERVER_PACKAGE}.{module}").mcp
     tools = await server.list_tools()
 
     assert tools
-    assert writes <= {tool.name for tool in tools}
+    assert {
+        tool.name
+        for tool in tools
+        if tool.annotations is None or tool.annotations.readOnlyHint is not True
+    } == writes
     for tool in tools:
         if tool.name in writes:
-            assert tool.annotations is None or tool.annotations.readOnlyHint is not True
-            if annotated:
-                assert tool.annotations is not None, tool.name
-                assert tool.annotations.destructiveHint is not None, tool.name
-                assert tool.annotations.idempotentHint is not None, tool.name
+            assert tool.annotations is not None, tool.name
+            assert tool.annotations.destructiveHint is not None, tool.name
+            assert tool.annotations.idempotentHint is not None, tool.name
         else:
             assert tool.annotations is not None, tool.name
             assert tool.annotations.readOnlyHint is True, tool.name

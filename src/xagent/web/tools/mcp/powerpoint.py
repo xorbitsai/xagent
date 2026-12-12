@@ -20,6 +20,7 @@ from pydantic import Field
 from ....config import get_tool_max_output_length
 from ....core.tools.core.file_analysis import iter_pptx_shapes
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -1205,7 +1206,7 @@ def _delete_slide(presentation: PresentationType, slide_index: int) -> None:
         presentation.part.drop_rel(relationship_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def powerpoint_create_presentation(
     file_path: _PresentationPath,
     site_id: str | None = None,
@@ -1226,7 +1227,7 @@ def powerpoint_create_presentation(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def powerpoint_get_presentation_text(
     file_path: _PresentationPath,
     site_id: str | None = None,
@@ -1276,7 +1277,7 @@ def powerpoint_get_presentation_text(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def powerpoint_list_slides(
     file_path: _PresentationPath,
     site_id: str | None = None,
@@ -1323,7 +1324,7 @@ def powerpoint_list_slides(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def powerpoint_get_slide_text(
     file_path: _PresentationPath,
     slide_index: int,
@@ -1378,7 +1379,7 @@ def powerpoint_get_slide_text(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def powerpoint_set_shape_text(
     file_path: _PresentationPath,
     slide_index: int,
@@ -1456,7 +1457,7 @@ def powerpoint_set_shape_text(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def powerpoint_add_slide(
     file_path: _PresentationPath,
     expected_etag: str,
@@ -1534,7 +1535,7 @@ def powerpoint_add_slide(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def powerpoint_list_slide_layouts(
     file_path: _PresentationPath,
     site_id: str | None = None,
@@ -1580,7 +1581,7 @@ def powerpoint_list_slide_layouts(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def powerpoint_delete_slide(
     file_path: _PresentationPath,
     slide_index: int,

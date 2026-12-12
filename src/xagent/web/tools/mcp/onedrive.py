@@ -20,6 +20,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import allowed_dirs_from_env, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -1330,7 +1331,7 @@ def _upload_large_file_content(
     return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_get_profile() -> str:
     """Get the current Microsoft 365 user profile for OneDrive operations."""
     try:
@@ -1345,7 +1346,7 @@ def onedrive_get_profile() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_list_items(
     folder_path: Annotated[
         str | None,
@@ -1372,7 +1373,7 @@ def onedrive_list_items(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_search_files(query: str, top: int = 25) -> str:
     """Search files and folders in OneDrive by keyword.
 
@@ -1397,7 +1398,7 @@ def onedrive_search_files(query: str, top: int = 25) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_get_item(
     path: Annotated[
         str | None,
@@ -1427,7 +1428,7 @@ def onedrive_get_item(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_get_file_content(file_path: _DriveFilePath) -> str:
     """Read text content by path; use onedrive_download_file for binaries."""
     try:
@@ -1446,7 +1447,7 @@ def onedrive_get_file_content(file_path: _DriveFilePath) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def onedrive_download_file(file_path: _DriveFilePath, filename: str = "") -> str:
     """Download a OneDrive binary file into the current task workspace.
 
@@ -1566,7 +1567,7 @@ def onedrive_download_file(file_path: _DriveFilePath, filename: str = "") -> str
         return _error(public_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def onedrive_upload_text_file(
     file_path: _DriveFilePath,
     content: str,
@@ -1610,7 +1611,7 @@ def onedrive_upload_text_file(
         return _item_write_error(e, "written", is_file_write=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def onedrive_upload_file(
     local_file_path: str,
     remote_path: Annotated[
@@ -1745,7 +1746,7 @@ def onedrive_upload_file(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def onedrive_create_folder(
     folder_name: str,
     parent_path: Annotated[
@@ -1782,7 +1783,7 @@ def onedrive_create_folder(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def onedrive_rename_item(item_id: str, new_name: str) -> str:
     """Rename a OneDrive file or folder by item_id.
 
@@ -1848,7 +1849,7 @@ def _same_graph_id(left: str | None, right: str | None) -> bool:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def onedrive_move_item(
     item_id: str, destination_folder_id: str, new_name: str = ""
 ) -> str:
@@ -1999,7 +2000,7 @@ def onedrive_move_item(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def onedrive_delete_item(item_id: str) -> str:
     """Delete a OneDrive file or folder by item_id.
 

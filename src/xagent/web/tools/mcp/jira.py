@@ -14,6 +14,7 @@ from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
 from ....core.utils.security import redact_sensitive_text
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import READ_ONLY
 from .jira_attachment import (
     UPLOAD_TIMEOUT_SECONDS,
     attachment_error_hint,
@@ -408,7 +409,7 @@ def _request(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_accessible_sites() -> str:
     """
     List the Atlassian sites (Jira Cloud instances) this account's OAuth
@@ -426,7 +427,7 @@ def jira_list_accessible_sites() -> str:
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_get_current_user() -> str:
     """
     Get the profile of the Atlassian account this connector is
@@ -518,7 +519,7 @@ def _fit_raw_list_page(
     return response if len(response) <= max_output_length else None
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_projects(
     cloud_id: str = "", limit: int = 50, start_at: int = 0, raw_fields: bool = False
 ) -> str:
@@ -614,7 +615,7 @@ def _summarize_field(field: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_fields(query: str = "", cloud_id: str = "") -> str:
     """
     List the fields this connection can see on a Jira site -- its system
@@ -1401,7 +1402,7 @@ def _bounded_search_error(message: str, max_output_length: int) -> str:
     return json.dumps({"status": "error"}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_search_issues(
     jql: str,
     cloud_id: str = "",
@@ -2186,7 +2187,7 @@ def _restore_extra_field_bookkeeping(
     return json.dumps(parsed, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_get_issue(
     issue_key: str,
     cloud_id: str = "",
@@ -2715,7 +2716,7 @@ def _status_move_fields(
     return {"status_set": moved_to}
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_get_project_options(project_key: str, cloud_id: str = "") -> str:
     """
     List what a project accepts when creating or updating an issue: its
@@ -3368,7 +3369,7 @@ def _read_changelog_page(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_status_changes(
     issue_key: str,
     cloud_id: str = "",
@@ -3531,7 +3532,7 @@ def _change_matches(item: dict[str, Any], wanted: set[str]) -> bool:
     return any(isinstance(name, str) and _field_key(name) in wanted for name in names)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_issue_changes(
     issue_key: str,
     cloud_id: str = "",
@@ -3665,7 +3666,7 @@ def jira_list_issue_changes(
         return _error(safe_message)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
     """
     List an issue's available workflow transitions (e.g. "Start Progress",
@@ -4037,7 +4038,7 @@ def _fit_comments_page(
     return None
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_list_comments(
     issue_key: str,
     cloud_id: str = "",
@@ -4325,7 +4326,7 @@ def jira_delete_issue(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def jira_search_users(
     query: str, cloud_id: str = "", limit: int = 20, start_at: int = 0
 ) -> str:

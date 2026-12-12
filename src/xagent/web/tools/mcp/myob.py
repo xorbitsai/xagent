@@ -7,6 +7,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     clamp_limit,
     clamp_offset,
@@ -305,7 +306,7 @@ def _update_resource(path: str, uid: str, fields: dict[str, Any]) -> dict[str, A
     return response.json() if response.content else merged
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_business_info() -> str:
     """
     Get the connected business's own details (name, product version, and
@@ -322,7 +323,7 @@ def myob_get_business_info() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_customers(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:
@@ -346,7 +347,7 @@ def myob_list_customers(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_customer(uid: str) -> str:
     """Get one customer contact by its UID."""
     try:
@@ -358,7 +359,7 @@ def myob_get_customer(uid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def myob_create_customer(fields: dict[str, Any]) -> str:
     """
     Create a new customer contact.
@@ -378,7 +379,7 @@ def myob_create_customer(fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def myob_update_customer(uid: str, fields: dict[str, Any]) -> str:
     """
     Update an existing customer contact. Only the fields provided are
@@ -395,7 +396,7 @@ def myob_update_customer(uid: str, fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_suppliers(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:
@@ -418,7 +419,7 @@ def myob_list_suppliers(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_supplier(uid: str) -> str:
     """Get one supplier contact by its UID."""
     try:
@@ -430,7 +431,7 @@ def myob_get_supplier(uid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def myob_create_supplier(fields: dict[str, Any]) -> str:
     """
     Create a new supplier contact.
@@ -449,7 +450,7 @@ def myob_create_supplier(fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def myob_update_supplier(uid: str, fields: dict[str, Any]) -> str:
     """
     Update an existing supplier contact. Only the fields provided are
@@ -466,7 +467,7 @@ def myob_update_supplier(uid: str, fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_sales_invoices(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:
@@ -491,7 +492,7 @@ def myob_list_sales_invoices(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_sales_invoice(uid: str) -> str:
     """Get one item-type sale invoice by its UID."""
     try:
@@ -503,7 +504,7 @@ def myob_get_sales_invoice(uid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def myob_create_sales_invoice(fields: dict[str, Any]) -> str:
     """
     Create a new item-type sale invoice.
@@ -523,7 +524,7 @@ def myob_create_sales_invoice(fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def myob_update_sales_invoice(uid: str, fields: dict[str, Any]) -> str:
     """
     Update an existing item-type sale invoice. Only the fields provided are
@@ -541,7 +542,7 @@ def myob_update_sales_invoice(uid: str, fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_purchase_bills(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:
@@ -566,7 +567,7 @@ def myob_list_purchase_bills(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_purchase_bill(uid: str) -> str:
     """Get one item-type purchase bill by its UID."""
     try:
@@ -578,7 +579,7 @@ def myob_get_purchase_bill(uid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def myob_create_purchase_bill(fields: dict[str, Any]) -> str:
     """
     Create a new item-type purchase bill.
@@ -598,7 +599,7 @@ def myob_create_purchase_bill(fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def myob_update_purchase_bill(uid: str, fields: dict[str, Any]) -> str:
     """
     Update an existing item-type purchase bill. Only the fields provided are
@@ -616,7 +617,7 @@ def myob_update_purchase_bill(uid: str, fields: dict[str, Any]) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_accounts(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:
@@ -639,7 +640,7 @@ def myob_list_accounts(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_get_account(uid: str) -> str:
     """Get one general ledger account by its UID."""
     try:
@@ -651,7 +652,7 @@ def myob_get_account(uid: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def myob_list_tax_codes(
     filter: str = "", orderby: str = "", top: int = DEFAULT_PAGE_LIMIT, skip: int = 0
 ) -> str:

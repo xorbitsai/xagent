@@ -175,11 +175,11 @@ def test_every_catalog_launched_module_is_classified():
     assert not ERROR_ENVELOPE_SERVER_MODULES & passes_vendor_text_through
 
 
-# Undeclared writes in the analytics connectors covered by this annotation pass.
-# A new tool must declare read-only or be explicitly classified here as a write.
+# Writes in the analytics connectors; every other tool must declare read-only.
+# An annotated module's writes must declare their write annotation too.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "writes"),
+    ("module", "writes", "annotated"),
     [
         (
             "chartmogul",
@@ -194,15 +194,16 @@ def test_every_catalog_launched_module_is_classified():
                 "chartmogul_update_customer",
                 "chartmogul_update_opportunity",
             },
+            True,
         ),
-        ("google_ads", set()),
-        ("google_analytics", set()),
-        ("google_search_console", set()),
-        ("mixpanel", {"mixpanel_create_annotation"}),
-        ("posthog", {"posthog_create_annotation"}),
+        ("google_ads", set(), True),
+        ("google_analytics", set(), True),
+        ("google_search_console", set(), True),
+        ("mixpanel", {"mixpanel_create_annotation"}, False),
+        ("posthog", {"posthog_create_annotation"}, False),
     ],
 )
-async def test_analytics_connector_tool_annotations(module, writes):
+async def test_analytics_connector_tool_annotations(module, writes, annotated):
     server = import_module(f"{IN_REPO_SERVER_PACKAGE}.{module}").mcp
     tools = await server.list_tools()
 
@@ -210,9 +211,11 @@ async def test_analytics_connector_tool_annotations(module, writes):
     assert writes <= {tool.name for tool in tools}
     for tool in tools:
         if tool.name in writes:
-            assert (
-                tool.annotations is None or tool.annotations.readOnlyHint is not True
-            ), tool.name
+            assert tool.annotations is None or tool.annotations.readOnlyHint is not True
+            if annotated:
+                assert tool.annotations is not None, tool.name
+                assert tool.annotations.destructiveHint is not None, tool.name
+                assert tool.annotations.idempotentHint is not None, tool.name
         else:
             assert tool.annotations is not None, tool.name
             assert tool.annotations.readOnlyHint is True, tool.name
@@ -535,11 +538,11 @@ async def test_envelope_of_a_tool_whose_repeat_adds_no_effect_is_a_failure(
 async def test_envelope_of_an_undeclared_or_additive_write_stays_successful(
     monkeypatch, annotations
 ):
-    """The Freshdesk create/reply case: ``freshdesk_create_ticket`` is a plain
-    ``@server.tool()`` that returns the envelope after a POST that may have
-    committed. A failed result would reopen normal tools in flash mode, and the
-    duplicate-write guard does not cover an undeclared tool, so the model could
-    write twice. A tool that does not declare a no-effect repeat is a write."""
+    """The Freshdesk create/reply case: a create returns the envelope after a
+    POST that may have committed. A failed result would reopen normal tools in
+    flash mode, and the duplicate-write guard does not cover a tool that
+    declares no ``idempotentHint``, so the model could write twice. A tool that
+    does not declare a no-effect repeat is a write."""
     adapter = await _adapter(
         monkeypatch,
         _server_returning(_ERROR, annotations),

@@ -28,12 +28,18 @@ def test_registry_lists_in_repo_servers():
     assert len(_in_repo_modules()) >= 40
 
 
+def test_pending_modules_are_in_the_registry():
+    assert _PENDING <= set(_in_repo_modules())
+
+
 @pytest.mark.parametrize(
     "server_module",
     [
         pytest.param(
             name,
-            marks=pytest.mark.xfail(strict=True, reason="not annotated yet"),
+            marks=pytest.mark.xfail(
+                strict=True, raises=AssertionError, reason="not annotated yet"
+            ),
         )
         if name in _PENDING
         else name
@@ -53,6 +59,13 @@ def test_every_tool_declares_read_or_write(server_module):
             and tool.annotations.destructiveHint is None
         )
     )
+    without_repeat_hint = sorted(
+        tool.name
+        for tool in tools
+        if tool.annotations is not None
+        and tool.annotations.readOnlyHint is not True
+        and tool.annotations.idempotentHint is None
+    )
     contradictory = sorted(
         tool.name
         for tool in tools
@@ -61,4 +74,5 @@ def test_every_tool_declares_read_or_write(server_module):
         and tool.annotations.destructiveHint is True
     )
     assert undeclared == []
+    assert without_repeat_hint == []
     assert contradictory == []

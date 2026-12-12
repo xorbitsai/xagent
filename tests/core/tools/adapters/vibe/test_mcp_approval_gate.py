@@ -10,11 +10,16 @@ from threading import Event as ThreadEvent
 from typing import Any
 
 import pytest
+from mcp.types import Tool as MCPTool
 from pydantic import BaseModel
 
 from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.interaction_types import TYPES_REQUIRING_OPTIONS
+from xagent.core.tools.adapters.vibe.mcp_adapter import (
+    MCPWriteHint,
+    _build_mcp_tool_adapter,
+)
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     GatedCall,
     GateDecision,
@@ -28,6 +33,14 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
+from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+    sandboxed_tool_wrapper as sandboxed_tool_wrapper_module,
+)
+from xagent.core.tools.adapters.vibe.sandboxed_tool.sandbox_config import SandboxConfig
+from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
+    SandboxedToolWrapper,
+)
+from xagent.core.tools.core.mcp.tools import attach_raw_annotations
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
 
 
@@ -1487,6 +1500,105 @@ async def test_allowed_call_dispatches_the_snapshot_the_hook_approved(
         await tool.run_json_async(original)
 
     assert target.calls == [{"text": "approved", "target": {"id": "safe"}}]
+
+
+class _HintedTarget(_Target):
+    def __init__(self, hint: str) -> None:
+        super().__init__()
+        self._metadata = self._metadata.model_copy(update={"mcp_write_hint": hint})
+
+
+class _BrokenMetadataTarget(_Target):
+    @property
+    def metadata(self) -> ToolMetadata:
+        raise RuntimeError("boom")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (_HintedTarget("read_only"), MCPWriteHint.READ_ONLY),
+        (_HintedTarget("destructive"), MCPWriteHint.DESTRUCTIVE),
+        (_HintedTarget("undeclared"), MCPWriteHint.UNDECLARED),
+        (_HintedTarget("bogus"), MCPWriteHint.UNDECLARED),
+        (_Target(), MCPWriteHint.UNDECLARED),
+    ],
+    ids=["read-only", "destructive", "undeclared", "unknown-value", "no-hint"],
+)
+async def test_gated_call_carries_the_target_write_hint(
+    registrations: list[Any], target: _Target, expected: MCPWriteHint
+) -> None:
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate, _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        await tool.run_json_async({"text": "hi"})
+
+    (call,) = seen
+    assert call.write_hint is expected
+    assert (
+        call.arguments_sha256
+        == hashlib.sha256(call.canonical_arguments_json.encode("utf-8")).hexdigest()
+    )
+
+
+def test_unreadable_metadata_reads_as_a_write() -> None:
+    assert (
+        approval_gate_module._target_write_hint(_BrokenMetadataTarget())
+        is MCPWriteHint.UNDECLARED
+    )
+
+
+@pytest.mark.parametrize(
+    ("annotations", "expected"),
+    [
+        ({"readOnlyHint": True}, MCPWriteHint.READ_ONLY),
+        ({"destructiveHint": True}, MCPWriteHint.DESTRUCTIVE),
+        (None, MCPWriteHint.UNDECLARED),
+    ],
+)
+def test_sandboxed_mcp_tool_keeps_its_write_hint_through_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    annotations: dict[str, bool] | None,
+    expected: MCPWriteHint,
+) -> None:
+    monkeypatch.setattr(
+        sandboxed_tool_wrapper_module,
+        "resolve_sandbox_config",
+        lambda _tool: SandboxConfig(),
+    )
+    adapter = _build_mcp_tool_adapter(
+        "docs",
+        {"transport": "streamable_http", "url": "https://mcp.example.test"},
+        attach_raw_annotations(
+            MCPTool(name="lookup", inputSchema={"type": "object"}), annotations
+        ),
+    )
+    (gated,) = gate_mcp_tools(
+        [SandboxedToolWrapper(adapter, object())], connection={"id": 41}
+    )
+
+    assert approval_gate_module._target_write_hint(gated.target) is expected
+
+
+def test_gated_call_defaults_to_a_write_when_no_hint_is_given() -> None:
+    connector_ref = approval_gate_module._connector_ref({"id": 41})
+    assert connector_ref is not None
+    call = GatedCall.from_arguments(
+        connector_ref=connector_ref,
+        tool_name="mcp_x",
+        arguments={"text": "hi"},
+        execution_context=_context(),
+    )
+
+    assert call.write_hint is MCPWriteHint.UNDECLARED
 
 
 @pytest.mark.parametrize(

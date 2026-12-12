@@ -8,7 +8,6 @@ from urllib.parse import quote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
 
 from ....core.tools.core.web_content import get_trusted_proxy_url
 from ....core.utils import public_requests as requests
@@ -17,7 +16,7 @@ from ....core.utils.security import (
     redact_sensitive_text,
     reject_private_network_host,
 )
-from .annotations import ADDITIVE_WRITE
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .utils import clamp_limit
 from .utils import clamp_offset as _clamp_offset
 
@@ -27,7 +26,6 @@ logger = logging.getLogger("posthog-mcp")
 
 mcp = FastMCP("posthog-mcp")
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_LIMIT = 100

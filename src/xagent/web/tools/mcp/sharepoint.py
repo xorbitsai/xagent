@@ -9,11 +9,10 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
 from ....core.utils import public_requests as requests
-from .annotations import READ_ONLY
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import allowed_dirs_from_env, clamp_limit, url_path_id
 
 logging.basicConfig(level=logging.INFO)
@@ -920,7 +919,7 @@ def sharepoint_download_file(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_upload_text_file(
     site_id: str,
     file_path: str,
@@ -964,7 +963,7 @@ def sharepoint_upload_text_file(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_upload_file(
     site_id: str,
     local_file_path: str,
@@ -1110,7 +1109,7 @@ def _same_graph_id(left: str | None, right: str | None) -> bool:
     return left is not None and right is not None and left == right
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_move_item(
     site_id: str,
     drive_id: str,
@@ -1286,7 +1285,7 @@ def sharepoint_list_list_items(site_id: str, list_id: str, top: int = 50) -> str
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def sharepoint_create_list_item(site_id: str, list_id: str, fields_json: str) -> str:
     """Create an item in a SharePoint list.
 
@@ -1316,7 +1315,7 @@ def sharepoint_create_list_item(site_id: str, list_id: str, fields_json: str) ->
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_update_list_item(
     site_id: str, list_id: str, item_id: str, fields_json: str
 ) -> str:
@@ -1346,7 +1345,7 @@ def sharepoint_update_list_item(
         return _error(str(e))
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def sharepoint_delete_list_item(site_id: str, list_id: str, item_id: str) -> str:
     """Delete an item from a SharePoint list."""
     try:

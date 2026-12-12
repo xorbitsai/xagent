@@ -9,11 +9,10 @@ from typing import Any
 from dateutil import parser as _date_parser
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
 
 from ....config import get_zoom_meeting_write_enabled
 from ....core.utils import public_requests as requests
-from .annotations import READ_ONLY
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .utils import offset_datetime_string, resolve_zoneinfo
 
 logging.basicConfig(level=logging.INFO)
@@ -489,9 +488,7 @@ def _register_meeting_write_tools(server: FastMCP) -> None:
     in builtin_mcp_registry). Without it the tool is not offered at all, so
     the model cannot pick a create that every connection would refuse.
     """
-    server.tool(
-        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False)
-    )(zoom_create_meeting)
+    server.tool(annotations=ADDITIVE_WRITE)(zoom_create_meeting)
 
 
 if get_zoom_meeting_write_enabled():

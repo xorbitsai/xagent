@@ -44,7 +44,6 @@ from xagent.web.connector_checks.declarations import (
 from xagent.web.connector_checks.fixtures import FixtureValue, resolve_fixtures
 from xagent.web.connector_checks.registry import (
     _GITHUB_READS_BEYOND_THE_FIVE,
-    _GMAIL_LABEL_WITHOUT_READ,
     _SLIDE_THUMBNAIL_WITHOUT_SLIDE_ID,
     CONNECTOR_CHECKS,
     WRITE_WITHOUT_CLEANUP,
@@ -1904,16 +1903,6 @@ def test_the_docs_in_place_edits_wait_on_an_edit_step() -> None:
             "verifies and deletes its own object and has no step for an "
             "edit, so whether a check is added is decided in #3567"
         ), tool
-
-
-def test_gmail_manage_labels_is_exempt_for_the_read_step_rule() -> None:
-    exemption = next(
-        exemption
-        for exemption in CONNECTOR_CHECKS["gmail"].exemptions
-        if exemption.tool == "gmail_manage_labels"
-    )
-
-    assert exemption.reason == _GMAIL_LABEL_WITHOUT_READ
 
 
 def test_the_slide_thumbnail_waits_on_a_slide_id_fixture() -> None:

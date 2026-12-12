@@ -9,6 +9,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from mcp.server.fastmcp import FastMCP
 
+from .annotations import READ_ONLY
 from .utils import setup_proxy_env
 
 logging.basicConfig(level=logging.INFO)
@@ -319,7 +320,7 @@ def _truncate_message(
     return message[:max_chars] + f"...[truncated, {len(message)} chars total]"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_get_caller_identity(
     region: str | None = None, role_arn: str | None = None
 ) -> str:
@@ -346,7 +347,7 @@ def aws_get_caller_identity(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_cloudwatch_describe_alarms(
     state: str | None = None,
     alarm_name_prefix: str | None = None,
@@ -429,7 +430,7 @@ def aws_cloudwatch_describe_alarms(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_cloudwatch_get_metric_data(
     namespace: str,
     metric_name: str,
@@ -507,7 +508,7 @@ def aws_cloudwatch_get_metric_data(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_cloudwatch_describe_log_groups(
     name_prefix: str | None = None,
     region: str | None = None,
@@ -556,7 +557,7 @@ def aws_cloudwatch_describe_log_groups(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_cloudwatch_filter_log_events(
     log_group_name: str,
     filter_pattern: str | None = None,
@@ -630,7 +631,7 @@ def aws_cloudwatch_filter_log_events(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_dynamodb_list_tables(
     region: str | None = None, role_arn: str | None = None
 ) -> str:
@@ -666,7 +667,7 @@ def aws_dynamodb_list_tables(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_dynamodb_describe_table(
     table_name: str, region: str | None = None, role_arn: str | None = None
 ) -> str:
@@ -710,7 +711,7 @@ def aws_dynamodb_describe_table(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_sqs_list_queues(
     name_prefix: str | None = None,
     region: str | None = None,
@@ -747,7 +748,7 @@ def aws_sqs_list_queues(
         return _error(_aws_error_message(e, bool(role_arn)))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def aws_sqs_get_queue_attributes(
     queue_url: str, region: str | None = None, role_arn: str | None = None
 ) -> str:

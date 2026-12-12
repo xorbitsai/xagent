@@ -302,9 +302,7 @@ class GateDecision:
 
 GateHook = Callable[[GatedCall], Any]
 GateResumeHook = Callable[..., Any]
-ScopeHook = Callable[
-    ["ToolCallExecutionContext | None", str, "ConnectorRef | None"], bool
-]
+ScopeHook = Callable[[ToolCallExecutionContext | None, str, ConnectorRef | None], bool]
 
 
 @dataclass(frozen=True)
@@ -1105,6 +1103,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         response: str,
     ) -> ToolInteractionSettlement | None:
         context = current_tool_call_execution_context()
+        # Not ``_gating_registration``: a paused call stays gated whatever the scope says now.
         registration = _registration_for(context.task_source if context else None)
         # What this wrapper itself recorded at pause time, carried durably in
         # the interaction id. ``None`` means the gate never gated this call.

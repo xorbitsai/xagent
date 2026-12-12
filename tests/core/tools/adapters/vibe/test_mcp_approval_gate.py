@@ -25,6 +25,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     bind_tool_call_execution_context,
     current_mcp_approval_replay_context,
     gate_mcp_tools,
+    has_approval_gate_for_source,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
@@ -1743,3 +1744,64 @@ def test_scope_predicate_must_be_a_synchronous_callable() -> None:
                 resume=lambda **_: None,
                 applies_to=bad,  # type: ignore[arg-type]
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context",
+    [_context(pattern="dag"), replace(_context(), run_id=None)],
+    ids=["not-react", "incomplete-context"],
+)
+async def test_out_of_scope_skips_the_other_precondition_failures(
+    registrations: list[Any], context: ToolCallExecutionContext
+) -> None:
+    _, applies_to = _scope_recorder(False)
+    _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(context):
+        result = await tool.run_json_async({"text": "x"})
+
+    assert result["success"] is True
+    assert target.calls == [{"text": "x"}]
+
+
+@pytest.mark.asyncio
+async def test_paused_call_resumes_even_after_the_scope_turns_false(
+    registrations: list[Any],
+) -> None:
+    in_scope = [True]
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("interaction-1")
+
+    resumed: list[str] = []
+
+    async def resume(*, executor: Any, **_: Any) -> ToolInteractionSettlement:
+        resumed.append("yes")
+        return ToolInteractionSettlement.succeeded(await executor({"text": "a"}))
+
+    _register(registrations, gate, resume, applies_to=lambda *_: in_scope[0])
+    target = _Target()
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await tool.run_json_async({"text": "a"})
+        in_scope[0] = False
+        settlement = await tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert resumed == ["yes"]
+    assert settlement is not None and settlement.status == "succeeded"
+    assert target.calls == [{"text": "a"}]
+
+
+def test_source_with_a_scope_still_refuses_nested_mcp(
+    registrations: list[Any],
+) -> None:
+    _, applies_to = _scope_recorder(False)
+    _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
+
+    assert has_approval_gate_for_source("slack") is True

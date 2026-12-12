@@ -50,7 +50,7 @@ afterEach(() => cleanup())
 describe("DeletedSkillsSection", () => {
   it("reads nothing until it is opened, then lists each skill with who deleted it", async () => {
     apiRequestMock.mockImplementation(() =>
-      json([record(2, "beta", { actor_user_id: 9, actor_source: "import" }), record(1, "alpha")]),
+      json([record(2, "beta", { actor_kind: "api_key", actor_source: "v1" }), record(1, "alpha")]),
     )
 
     render(<DeletedSkillsSection />)
@@ -64,7 +64,7 @@ describe("DeletedSkillsSection", () => {
     )
     expect(screen.getByText(/builds\.editor\.history\.actors\.you · builds\.editor\.history\.sources\.web$/)).toBeTruthy()
     expect(
-      screen.getByText(/actors\.user:\{"id":9\} · builds\.editor\.history\.sources\.import$/),
+      screen.getByText(/builds\.editor\.history\.actors\.youWithKey · builds\.editor\.history\.sources\.api$/),
     ).toBeTruthy()
   })
 

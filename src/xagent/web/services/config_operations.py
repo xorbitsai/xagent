@@ -18,10 +18,11 @@ Writers, one per kind of action:
 - ``AgentManagementService.delete_agent``: ``delete``.
 
 Skill rows: ``skill_delete``, written by
-``xagent.web.api.skill_hub._delete_locked_personal_skill``, which both the
-delete of a personal skill (``_delete_personal_skill``, used by the web and
-``/v1`` routes) and the importer's overwrite (``xagent.migration.loaders``)
-call. A user deleted with their skills gets none.
+``xagent.web.api.skill_hub._delete_locked_personal_skill``, which the delete
+of a personal skill (``_delete_personal_skill``, used by the web and ``/v1``
+routes) calls. The importer's overwrite (``xagent.migration.loaders``)
+changes the skill in place and writes none. A user deleted with their skills
+gets none.
 
 Rows written by ``apply_agent_change`` and ``_record_agent_created`` carry the
 agent's version number after the call (``rename``, ``avatar`` and

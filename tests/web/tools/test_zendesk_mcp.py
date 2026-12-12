@@ -2416,10 +2416,23 @@ async def test_optional_params_accept_explicit_none_through_tool_schema(
         ),
     )
 
+    arguments = await _with_preview_token(tool_name, arguments)
     content, structured = await zendesk.mcp.call_tool(tool_name, arguments)
 
     result = json.loads(structured["result"])
     assert result["status"] == "success"
+
+
+async def _with_preview_token(tool_name, arguments):
+    """A save needs the token its preview returned; the mocked answers are
+    constant, so a preview made first on the same mock yields a valid one."""
+    if tool_name != "zendesk_apply_macro":
+        return arguments
+    _content, structured = await zendesk.mcp.call_tool(
+        "zendesk_preview_macro", arguments
+    )
+    token = json.loads(structured["result"])["preview_token"]
+    return {**arguments, "preview_token": token}
 
 
 @pytest.mark.parametrize(
@@ -2456,7 +2469,11 @@ async def test_optional_params_accept_explicit_none_through_tool_schema(
             "zendesk_update_side_conversation",
             {"ticket_id": 1, "side_conversation_id": "5c62", "state": "closed"},
         ),
-        ("zendesk_apply_macro", {"ticket_id": 1, "macro_id": 1}),
+        ("zendesk_preview_macro", {"ticket_id": 1, "macro_id": 1}),
+        (
+            "zendesk_apply_macro",
+            {"ticket_id": 1, "macro_id": 1},
+        ),
         (
             "zendesk_update_ticket",
             {
@@ -2512,6 +2529,7 @@ async def test_id_params_accept_a_bare_int_through_tool_schema(
         ),
     )
 
+    arguments = await _with_preview_token(tool_name, arguments)
     content, structured = await zendesk.mcp.call_tool(tool_name, arguments)
 
     result = json.loads(structured["result"])
@@ -2560,7 +2578,11 @@ _ALL_TOOL_CALLS = [
         "zendesk_update_side_conversation",
         {"ticket_id": 1, "side_conversation_id": "5c62", "state": "closed"},
     ),
-    ("zendesk_apply_macro", {"ticket_id": 1, "macro_id": 1}),
+    ("zendesk_preview_macro", {"ticket_id": 1, "macro_id": 1}),
+    (
+        "zendesk_apply_macro",
+        {"ticket_id": 1, "macro_id": 1},
+    ),
 ]
 
 
@@ -2603,6 +2625,7 @@ async def test_every_tool_sends_the_access_token_as_bearer(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
+    arguments = await _with_preview_token(tool_name, arguments)
     _content, structured = await zendesk.mcp.call_tool(tool_name, arguments)
 
     assert json.loads(structured["result"])["status"] == "success"
@@ -4035,7 +4058,7 @@ def _preview_token(monkeypatch, actions=_PROBE_MACRO_ACTIONS, **preview_ticket):
             side_effect=_macro_reads(actions, preview=_macro_preview(**preview_ticket))
         ),
     )
-    result = json.loads(zendesk.zendesk_apply_macro(preview_ticket.get("id", 1), 5))
+    result = json.loads(zendesk.zendesk_preview_macro(preview_ticket.get("id", 1), 5))
     assert result["status"] == "success"
     return result["preview_token"]
 
@@ -4056,9 +4079,7 @@ def test_apply_macro_refuses_an_action_outside_the_allowlist_before_saving(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "side_conversation" in result["message"]
@@ -4071,7 +4092,7 @@ def test_apply_macro_previews_without_saving_by_default(monkeypatch):
     mock_request = Mock(side_effect=_macro_reads())
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     token = result.pop("preview_token")
     assert token.startswith("1|2026-10-30T04:21:22Z|5|2026-10-29T00:00:00Z|")
@@ -4129,9 +4150,7 @@ def test_apply_macro_saves_the_rendered_changes_with_a_safe_update(monkeypatch):
     mock_request = Mock(side_effect=[*_macro_reads(), saved])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     put = mock_request.call_args_list[4]
     assert put.kwargs["method"] == "PUT"
@@ -4168,9 +4187,7 @@ def test_apply_macro_keeps_an_internal_comment_internal(monkeypatch, mode):
     mock_request = Mock(side_effect=[*_macro_reads(actions), saved])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "success"
     assert mock_request.call_args.kwargs["json"]["ticket"]["comment"]["public"] is False
@@ -4188,9 +4205,7 @@ def test_apply_macro_posts_a_public_comment_when_the_macro_says_so(monkeypatch, 
     mock_request = Mock(side_effect=[*_macro_reads(actions), saved])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "success"
     assert mock_request.call_args.kwargs["json"]["ticket"]["comment"]["public"] is True
@@ -4206,9 +4221,7 @@ def test_apply_macro_refuses_a_comment_mode_set_more_than_once(monkeypatch, mode
     mock_request = Mock(side_effect=[_macro(actions)])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "more than once" in result["message"]
@@ -4223,9 +4236,7 @@ def test_apply_macro_refuses_an_unrecognized_comment_mode(monkeypatch):
     mock_request = Mock(side_effect=[_macro(actions)])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "comment_mode_is_public" in result["message"]
@@ -4245,7 +4256,7 @@ def test_apply_macro_sends_the_plain_body_when_there_is_no_html(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
+    zendesk.zendesk_apply_macro(1, 5, preview_token=token)
 
     assert mock_request.call_args.kwargs["json"]["ticket"] == {
         "comment": {"body": "Hello Jane", "public": True},
@@ -4264,7 +4275,7 @@ def test_apply_macro_takes_resolved_field_values_from_the_preview(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["changes"] == {"assignee_id": 77}
 
@@ -4281,9 +4292,7 @@ def test_apply_macro_reports_a_safe_update_conflict(monkeypatch):
     mock_request = Mock(side_effect=[*_macro_reads(), conflict])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "HTTP 409" in result["message"]
@@ -4297,9 +4306,7 @@ def test_apply_macro_refuses_a_macro_with_nothing_to_apply(monkeypatch, actions)
     mock_request = Mock(side_effect=[_macro(actions)])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "no actions to apply" in result["message"]
@@ -4314,9 +4321,7 @@ def test_apply_macro_refuses_an_empty_rendered_comment(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "empty comment" in result["message"]
@@ -4327,7 +4332,7 @@ def test_apply_macro_accepts_ticket_and_macro_urls(monkeypatch):
     mock_request = Mock(side_effect=_macro_reads())
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    zendesk.zendesk_apply_macro(
+    zendesk.zendesk_preview_macro(
         "https://acme.zendesk.com/agent/tickets/42",
         "https://acme.zendesk.com/admin/workspaces/agent-workspace/macros/5",
     )
@@ -4353,7 +4358,7 @@ def test_apply_macro_gives_no_token_when_the_comment_is_too_long_to_show(
     monkeypatch.setattr(zendesk._session, "request", mock_request)
     monkeypatch.setattr(zendesk, "get_tool_max_output_length", lambda: 1000)
 
-    raw = zendesk.zendesk_apply_macro(1, 5)
+    raw = zendesk.zendesk_preview_macro(1, 5)
     result = json.loads(raw)
 
     assert result["status"] == "error"
@@ -4366,9 +4371,7 @@ def test_apply_macro_refuses_to_save_without_a_preview_token(monkeypatch, token)
     mock_request = Mock()
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "preview_token" in result["message"]
@@ -4386,9 +4389,7 @@ def test_apply_macro_refuses_to_save_when_the_ticket_changed_since_the_dry_run(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "changed since" in result["message"]
@@ -4414,7 +4415,7 @@ def test_apply_macro_refuses_an_inactive_macro(monkeypatch):
     mock_request = Mock(side_effect=[inactive])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert "inactive" in result["message"]
@@ -4426,7 +4427,7 @@ def test_apply_macro_refuses_fields_outside_the_acceptance_list(monkeypatch, fie
     mock_request = Mock(side_effect=[_macro([{"field": field, "value": "x"}])])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert field in result["message"]
@@ -4459,7 +4460,7 @@ def test_apply_macro_sends_each_allowlisted_field_from_the_preview(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
+    zendesk.zendesk_apply_macro(1, 5, preview_token=token)
 
     assert mock_request.call_args.kwargs["json"]["ticket"] == {
         **expected,
@@ -4477,9 +4478,7 @@ def test_apply_macro_refuses_a_tag_action_when_the_preview_has_no_tags(monkeypat
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=_UNUSED_TOKEN)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=_UNUSED_TOKEN))
 
     assert result["status"] == "error"
     assert "no tag list" in result["message"]
@@ -4495,7 +4494,7 @@ def test_apply_macro_surfaces_a_missing_macro(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 999))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 999))
 
     assert result["status"] == "error"
     assert "HTTP 404" in result["message"]
@@ -4519,7 +4518,7 @@ def test_apply_macro_never_reports_a_saved_change_as_an_error(monkeypatch):
     monkeypatch.setattr(zendesk._session, "request", mock_request)
     monkeypatch.setattr(zendesk, "get_tool_max_output_length", lambda: 300)
 
-    raw = zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
+    raw = zendesk.zendesk_apply_macro(1, 5, preview_token=token)
     result = json.loads(raw)
 
     assert len(raw) <= 300
@@ -4544,9 +4543,7 @@ def test_apply_macro_refuses_when_the_macro_renders_differently_at_save(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "renders differently" in result["message"]
@@ -4576,9 +4573,7 @@ def test_apply_macro_names_a_changed_ticket_or_macro_when_the_token_is_stale(
     mock_request = Mock(side_effect=_macro_reads())
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "changed since the preview" in result["message"]
@@ -4596,7 +4591,7 @@ def test_apply_macro_reports_a_committed_save_as_success_under_a_tiny_cap(
     monkeypatch.setattr(zendesk._session, "request", mock_request)
     monkeypatch.setattr(zendesk, "get_tool_max_output_length", lambda: cap)
 
-    raw = zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
+    raw = zendesk.zendesk_apply_macro(1, 5, preview_token=token)
 
     assert len(raw) <= cap
     assert json.loads(raw)["status"] == "success"
@@ -4620,9 +4615,7 @@ def test_apply_macro_refuses_a_token_from_another_macro_or_version(
     mock_request = Mock(side_effect=_macro_reads(**macro_kwargs))
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "changed since" in result["message"]
@@ -4639,9 +4632,7 @@ def test_apply_macro_refuses_a_token_from_another_ticket(monkeypatch):
     mock_request = Mock(side_effect=_macro_reads(preview=_macro_preview(id=2)))
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(2, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(2, 5, preview_token=token))
 
     assert result["status"] == "error"
     assert "changed since" in result["message"]
@@ -4657,7 +4648,7 @@ def test_apply_macro_gives_no_token_for_a_preview_too_large_to_show(monkeypatch)
     monkeypatch.setattr(zendesk._session, "request", mock_request)
     monkeypatch.setattr(zendesk, "get_tool_max_output_length", lambda: 1500)
 
-    raw = zendesk.zendesk_apply_macro(1, 5)
+    raw = zendesk.zendesk_preview_macro(1, 5)
     result = json.loads(raw)
 
     assert result["status"] == "error"
@@ -4673,7 +4664,7 @@ def test_apply_macro_marks_a_plain_text_comment(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["changes"]["comment"] == {
         "body": "Hello Jane",
@@ -4686,9 +4677,7 @@ def _save_after_preview(monkeypatch, third):
     token = _preview_token(monkeypatch)
     mock_request = Mock(side_effect=[*_macro_reads(), third])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=token)
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=token))
     return result, mock_request
 
 
@@ -4721,7 +4710,7 @@ def test_apply_macro_does_not_warn_for_a_5xx_before_saving(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert "HTTP 503" in result["message"]
@@ -4734,7 +4723,7 @@ def test_apply_macro_refuses_a_preview_without_updated_at(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert "no updated_at to pin a save to" in result["message"]
@@ -4746,7 +4735,7 @@ def test_apply_macro_refuses_a_preview_without_a_ticket(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert "no preview of this macro's result" in result["message"]
@@ -4761,7 +4750,7 @@ def test_apply_macro_refuses_a_preview_missing_a_field_it_sets(monkeypatch):
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(zendesk.zendesk_apply_macro(1, 5))
+    result = json.loads(zendesk.zendesk_preview_macro(1, 5))
 
     assert result["status"] == "error"
     assert "has no status" in result["message"]
@@ -4775,9 +4764,7 @@ def test_apply_macro_accepts_a_token_with_surrounding_whitespace(monkeypatch):
     mock_request = Mock(side_effect=[*_macro_reads(), saved])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    result = json.loads(
-        zendesk.zendesk_apply_macro(1, 5, dry_run=False, preview_token=f"  {token}\n")
-    )
+    result = json.loads(zendesk.zendesk_apply_macro(1, 5, preview_token=f"  {token}\n"))
 
     assert result["status"] == "success"
     assert mock_request.call_args_list[4].kwargs["method"] == "PUT"
@@ -4795,8 +4782,10 @@ def test_apply_macro_refuses_a_macro_with_attached_files(monkeypatch, dry_run):
     mock_request = Mock(side_effect=[_macro(_PROBE_MACRO_ACTIONS), attached])
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    raw = zendesk.zendesk_apply_macro(
-        1, 5, dry_run=dry_run, preview_token=token if not dry_run else None
+    raw = (
+        zendesk.zendesk_preview_macro(1, 5)
+        if dry_run
+        else zendesk.zendesk_apply_macro(1, 5, preview_token=token)
     )
     result = json.loads(raw)
 
@@ -4816,7 +4805,7 @@ def test_apply_macro_refuses_when_zendesk_does_not_say_about_attachments(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    raw = zendesk.zendesk_apply_macro(1, 5)
+    raw = zendesk.zendesk_preview_macro(1, 5)
     result = json.loads(raw)
 
     assert result["status"] == "error"
@@ -4846,8 +4835,10 @@ def test_apply_macro_refuses_when_the_macro_gains_an_action_while_it_is_applied(
     )
     monkeypatch.setattr(zendesk._session, "request", mock_request)
 
-    raw = zendesk.zendesk_apply_macro(
-        1, 5, dry_run=dry_run, preview_token=token if not dry_run else None
+    raw = (
+        zendesk.zendesk_preview_macro(1, 5)
+        if dry_run
+        else zendesk.zendesk_apply_macro(1, 5, preview_token=token)
     )
     result = json.loads(raw)
 

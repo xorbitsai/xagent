@@ -35,7 +35,6 @@ from ...core.agent.language import (
 from ...core.agent.service import AgentService
 from ...core.agent.voice_policy import _VOICE_INSTRUCTIONS as _core_voice_instructions
 from ...core.memory.in_memory import InMemoryMemoryStore
-from ...core.tools.core.document_search import find_missing_knowledge_bases
 from ...core.tracing import create_agent_tracer
 from ..auth_dependencies import get_current_user, is_admin_user
 from ..models.agent import Agent, AgentOrigin, AgentStatus
@@ -45,6 +44,10 @@ from ..models.model import Model as DBModel
 from ..models.task import Task, preview_task_agent_matches, preview_task_flag
 from ..models.user import User
 from ..schemas.agent import (
+    AGENT_VERSION_NO_MAX,
+    AgentRollbackPreview,
+    AgentRollbackRequest,
+    AgentRollbackResult,
     AgentVersionDetail,
     AgentVersionList,
     PromptContextFieldDeclaration,
@@ -58,7 +61,7 @@ from ..schemas.agent_api_key import (
 )
 from ..schemas.widget import WidgetAllowedDomain
 from ..services import agent_prompt as agent_prompt_service
-from ..services import agent_versions, config_operations
+from ..services import agent_rollback, agent_versions, config_operations
 from ..services.agent_access import (
     AccessibleAgent,
     accessible_agent_permissions,
@@ -71,10 +74,14 @@ from ..services.agent_management import (
     AgentManagementService,
     AgentWorkforceConflictError,
     DuplicateAgentNameError,
+    KnowledgeBasesNotVisibleError,
+    KnowledgeToolNotEnabledError,
     TemplateNotFoundError,
     TemplateQuickAccessRaceError,
     WorkforceTemplateNotSupportedError,
     is_agent_name_unique_violation,
+    require_knowledge_tool,
+    require_visible_knowledge_bases,
 )
 from ..services.agent_store import (
     AgentStore,
@@ -336,8 +343,6 @@ class OptimizeInstructionsRequest(BaseModel):
     )
 
 
-KNOWLEDGE_TOOL_CATEGORY = "knowledge"
-
 KB_PRIORITY_PROMPT = (
     "\n\n[Knowledge Base Instructions]\n"
     "You have access to the following knowledge base(s). "
@@ -399,30 +404,24 @@ def _validate_knowledge_base_tools(
     knowledge_bases: List[str], tool_categories: List[str]
 ) -> None:
     """Raise HTTPException if knowledge bases are selected without the knowledge tool category."""
-    if knowledge_bases and KNOWLEDGE_TOOL_CATEGORY not in tool_categories:
-        raise HTTPException(
-            status_code=400,
-            detail="Knowledge bases are selected but the Knowledge tool category is not enabled. Please enable the Knowledge tools before saving.",
-        )
+    try:
+        require_knowledge_tool(knowledge_bases, tool_categories)
+    except KnowledgeToolNotEnabledError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 async def _validate_knowledge_bases_exist(
     knowledge_bases: List[str], current_user: User
 ) -> None:
     """Raise HTTPException if any selected knowledge base is not visible to the user."""
-    missing = await find_missing_knowledge_bases(
-        knowledge_bases,
-        user_id=int(current_user.id),
-        is_admin=bool(current_user.is_admin),
-    )
-    if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Knowledge base(s) not found or not visible to this user: "
-                + ", ".join(missing)
-            ),
+    try:
+        await require_visible_knowledge_bases(
+            knowledge_bases,
+            user_id=int(current_user.id),
+            is_admin=bool(current_user.is_admin),
         )
+    except KnowledgeBasesNotVisibleError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 def _serialize_agent_list_item(
@@ -1156,7 +1155,7 @@ async def list_agent_operations(
 
 
 # ``agent_versions.version_no`` is a 32-bit integer column.
-VERSION_NO_MAX = 2**31 - 1
+VERSION_NO_MAX = AGENT_VERSION_NO_MAX
 
 
 @router.get("/{agent_id}/versions", response_model=AgentVersionList)
@@ -1211,6 +1210,100 @@ def get_agent_version(
         raise HTTPException(
             status_code=500, detail="Failed to read agent version"
         ) from None
+
+
+@router.get("/{agent_id}/rollback-preview", response_model=AgentRollbackPreview)
+async def preview_agent_rollback(
+    agent_id: int,
+    version: int = Query(gt=0, le=VERSION_NO_MAX),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentRollbackPreview:
+    """What rolling the agent back to ``version`` would change; reads only.
+
+    Allowed for whoever may roll back, which is whoever may save it;
+    everyone else gets the same 404 as a save.
+    """
+    user_id = int(current_user.id)
+    is_admin = bool(current_user.is_admin)
+    if not release_db_connection_if_clean(db):
+        raise HTTPException(
+            status_code=500,
+            detail="Agent rollback requires a clean request database transaction",
+        )
+    try:
+        plan = await agent_rollback.preview_rollback(
+            agent_rollback.run_in_worker_session,
+            user_id=user_id,
+            is_admin=is_admin,
+            agent_id=agent_id,
+            version_no=version,
+        )
+        return AgentRollbackPreview.model_validate(plan.preview())
+    except agent_rollback.RollbackAgentNotFound:
+        raise HTTPException(status_code=404, detail="Agent not found") from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise HTTPException(status_code=404, detail="Version not found") from None
+    except Exception:
+        logger.exception(
+            "Failed to preview rollback of agent %s to version %s", agent_id, version
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to preview agent rollback"
+        ) from None
+
+
+@router.post("/{agent_id}/rollback", response_model=AgentRollbackResult)
+async def rollback_agent(
+    agent_id: int,
+    request: AgentRollbackRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentRollbackResult:
+    """Restore version ``version_no`` of the agent as a new ``rollback``
+    version; allowed for whoever may save the agent."""
+    user_id = int(current_user.id)
+    is_admin = bool(current_user.is_admin)
+    if not release_db_connection_if_clean(db):
+        raise HTTPException(
+            status_code=500,
+            detail="Agent rollback requires a clean request database transaction",
+        )
+    try:
+        result = await agent_rollback.rollback_agent(
+            agent_rollback.run_in_worker_session,
+            user_id=user_id,
+            is_admin=is_admin,
+            agent_id=agent_id,
+            version_no=request.version_no,
+            actor=ConfigActor.user(user_id, entry_point="web"),
+        )
+    except agent_rollback.RollbackAgentNotFound:
+        raise HTTPException(status_code=404, detail="Agent not found") from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise HTTPException(status_code=404, detail="Version not found") from None
+    except agent_rollback.RollbackRefused as e:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "This version cannot be restored",
+                "problems": [problem.as_dict() for problem in e.problems],
+            },
+        ) from None
+    except Exception:
+        logger.exception(
+            "Failed to roll back agent %s to version %s",
+            agent_id,
+            request.version_no,
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to roll back agent"
+        ) from None
+    return AgentRollbackResult(
+        status=result.status,
+        version_no=result.version_no,
+        restored_from_version_no=result.restored_from_version_no,
+    )
 
 
 @operations_router.get("", response_model=List[AgentOperationResponse])

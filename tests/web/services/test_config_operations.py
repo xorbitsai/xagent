@@ -27,7 +27,7 @@ from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 from xagent.web.models.user import User
 from xagent.web.models.workforce import Workforce
-from xagent.web.services import agent_store, agent_team_scope
+from xagent.web.services import agent_rollback, agent_store, agent_team_scope
 from xagent.web.services.agent_management import AgentManagementService
 from xagent.web.services.agent_store import AgentStore, UnsharedConnectorsError
 from xagent.web.services.agent_team_scope import AgentTeamScope
@@ -41,6 +41,7 @@ from xagent.web.services.config_operations import (
     AGENT_ACTIONS,
     list_team_agent_operations,
 )
+from xagent.web.services.mcp_server_management import HolderConnectorNames
 
 TEAM_ID = 7
 SCOPE = AgentTeamScope(team_id=TEAM_ID, is_team_admin=True)
@@ -182,6 +183,28 @@ def _save(db: Session, user_id: int, agent_id: int, updates: dict[str, Any]) -> 
     assert saved is not None
 
 
+def _saved_twice(db: Session, user_id: int) -> int:
+    agent_id = _create(db, user_id)
+    _save(db, user_id, agent_id, {"instructions": "v2"})
+    return agent_id
+
+
+def _rollback_to_first(db: Session, user_id: int, agent_id: int | None) -> None:
+    empty = frozenset[str]()
+    agent_rollback.rollback_agent_sync(
+        db,
+        user_id=user_id,
+        agent_id=int(agent_id or 0),
+        version_no=1,
+        actor=_web(user_id),
+        checks=agent_rollback.PrelockChecks(
+            knowledge_bases=(),
+            missing_knowledge_bases=(),
+            connector_names=HolderConnectorNames(empty, empty, empty, empty),
+        ),
+    )
+
+
 def _untracked_setup(db: Session, user_id: int) -> int:
     agent_id = _create(db, user_id)
     db.execute(
@@ -249,6 +272,15 @@ CASES: dict[str, Case] = {
                 actor_kind="system",
                 actor_user_id=None,
                 actor_source="migration",
+            )
+        ],
+    ),
+    "rollback": Case(
+        _saved_twice,
+        _rollback_to_first,
+        lambda u, a: [
+            _expected(
+                u, a, action="rollback", version_no=3, changed_fields=["instructions"]
             )
         ],
     ),
@@ -402,7 +434,7 @@ PARTIAL_CASES: dict[str, Case] = {
 
 
 def test_every_action_has_a_case() -> None:
-    assert len(AGENT_ACTIONS) == 12
+    assert len(AGENT_ACTIONS) == 13
     assert set(CASES) == set(AGENT_ACTIONS)
 
 

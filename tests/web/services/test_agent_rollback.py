@@ -1,0 +1,980 @@
+"""Rolling an agent back to one of its versions (``agent_rollback``).
+
+The service is driven the way the web routes drive it: every step runs in
+one Session of the database under test. The dialect-sensitive cases run on
+SQLite (with the repository's connection pragmas) and on PostgreSQL, whose
+half comes from ``disposable_database_factory`` and skips when
+``XAGENT_TEST_POSTGRES_URL`` is unset.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import create_engine, event, insert, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from tests.shared.postgres_disposable import disposable_database_factory
+from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
+from xagent.web.api.v1 import agents as v1_agents
+from xagent.web.api.v1.errors import V1ErrorCode
+from xagent.web.models.agent import Agent
+from xagent.web.models.agent_version import AgentVersion
+from xagent.web.models.config_operation import ConfigOperation
+from xagent.web.models.database import Base
+from xagent.web.models.model import Model as DBModel
+from xagent.web.models.user import User, UserModel
+from xagent.web.services import agent_management, agent_rollback, agent_team_scope
+from xagent.web.services.agent_management import ModelSlotsUnusableError
+from xagent.web.services.agent_rollback import (
+    RollbackAgentNotFound,
+    RollbackRefused,
+    RollbackVersionNotFound,
+)
+from xagent.web.services.agent_store import AgentStore
+from xagent.web.services.agent_team_scope import AgentTeamScope
+from xagent.web.services.agent_versions import (
+    VERSIONED_FIELDS,
+    ConfigActor,
+    apply_agent_change,
+    canonical_value,
+    same_value,
+)
+from xagent.web.services.mcp_server_management import HolderConnectorNames
+
+TEAM = 7
+
+
+def _sqlite_sessions(path: Path) -> Iterator[sessionmaker[Session]]:
+    engine = create_engine(f"sqlite:///{path}")
+    apply_sqlite_concurrency_pragmas(engine)
+    Base.metadata.create_all(engine)
+    try:
+        yield sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture()
+def sqlite_sessions(tmp_path: Path) -> Iterator[sessionmaker[Session]]:
+    yield from _sqlite_sessions(tmp_path / "rollback.db")
+
+
+@pytest.fixture()
+def pg_sessions() -> Iterator[sessionmaker[Session]]:
+    with disposable_database_factory("xagent_agent_rollback") as make_database:
+        engine = make_database("r")
+        Base.metadata.create_all(engine)
+        yield sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(
+    params=["sqlite", pytest.param("postgresql", marks=pytest.mark.postgresql)]
+)
+def sessions(request: pytest.FixtureRequest) -> sessionmaker[Session]:
+    name = "sqlite_sessions" if request.param == "sqlite" else "pg_sessions"
+    return request.getfixturevalue(name)
+
+
+class _World:
+    """The knowledge bases and connectors the acting user can see."""
+
+    def __init__(self) -> None:
+        self.knowledge_bases: set[str] = set()
+        self.connectors: set[str] = set()
+        self.kb_lookups: list[list[str]] = []
+
+
+@pytest.fixture(autouse=True)
+def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[_World]:
+    state = _World()
+
+    async def find_missing(names: list[str], **_kwargs: Any) -> list[str]:
+        state.kb_lookups.append(list(names))
+        return [name for name in names if name not in state.knowledge_bases]
+
+    def connector_names(_db: Any, _user_id: int) -> HolderConnectorNames:
+        visible = frozenset(state.connectors)
+        return HolderConnectorNames(
+            visible=visible,
+            own_active=visible,
+            own_inactive=frozenset(),
+            team_keys=frozenset(),
+        )
+
+    monkeypatch.setattr(agent_management, "find_missing_knowledge_bases", find_missing)
+    monkeypatch.setattr(agent_rollback, "holder_connector_names", connector_names)
+    agent_team_scope.set_agent_team_hooks()
+    yield state
+    agent_team_scope.set_agent_team_hooks()
+
+
+def _user(db: Session, name: str = "owner") -> int:
+    user = User(username=name, password_hash="x", is_admin=False)
+    db.add(user)
+    db.commit()
+    return int(user.id)
+
+
+def _model(db: Session, name: str, *, active: bool = True) -> int:
+    result = db.execute(
+        insert(DBModel.__table__).values(
+            model_id=name,
+            category="llm",
+            model_provider="openai",
+            model_name=name,
+            _api_key_encrypted="x",
+            is_active=active,
+        )
+    )
+    db.commit()
+    return int(result.inserted_primary_key[0])
+
+
+def _create(db: Session, user_id: int, **fields: Any) -> int:
+    values: dict[str, Any] = {
+        "description": None,
+        "instructions": "v1",
+        "tool_categories": ["basic_tools"],
+        **fields,
+    }
+    agent = AgentStore(db).create_agent(user_id=user_id, name="a", **values)
+    return int(agent.id)
+
+
+def _save(db: Session, user_id: int, agent_id: int, **updates: Any) -> None:
+    updated = AgentStore(db).update_agent_fields(
+        user_id, agent_id, updates, actor=ConfigActor.user(user_id, entry_point="web")
+    )
+    assert updated is not None
+
+
+def _raw_set(db: Session, agent_id: int, **values: Any) -> None:
+    """Change the row without a version, as a test fixture."""
+    db.execute(
+        Agent.__table__.update()
+        .where(Agent.__table__.c.id == agent_id)
+        .values(**values)
+    )
+    db.commit()
+
+
+def _runner(db: Session) -> Any:
+    async def run(step: Any) -> Any:
+        return step(db)
+
+    return run
+
+
+async def _rollback(
+    db: Session, user_id: int, agent_id: int, version_no: int
+) -> agent_rollback.RollbackResult:
+    return await agent_rollback.rollback_agent(
+        _runner(db),
+        user_id=user_id,
+        is_admin=False,
+        agent_id=agent_id,
+        version_no=version_no,
+        actor=ConfigActor.user(user_id, entry_point="web"),
+    )
+
+
+async def _preview(
+    db: Session, user_id: int, agent_id: int, version_no: int
+) -> agent_rollback.RollbackPlan:
+    return await agent_rollback.preview_rollback(
+        _runner(db),
+        user_id=user_id,
+        is_admin=False,
+        agent_id=agent_id,
+        version_no=version_no,
+    )
+
+
+def _versions(db: Session, agent_id: int) -> list[dict[str, Any]]:
+    table = AgentVersion.__table__
+    return [
+        dict(row)
+        for row in db.execute(
+            select(table).where(table.c.agent_id == agent_id).order_by(table.c.id)
+        ).mappings()
+    ]
+
+
+def _row(db: Session, agent_id: int) -> dict[str, Any]:
+    table = Agent.__table__
+    return dict(
+        db.execute(select(table).where(table.c.id == agent_id)).mappings().one()
+    )
+
+
+def _operations(db: Session, agent_id: int) -> list[dict[str, Any]]:
+    table = ConfigOperation.__table__
+    return [
+        dict(row)
+        for row in db.execute(
+            select(table).where(table.c.agent_id == agent_id).order_by(table.c.id)
+        ).mappings()
+    ]
+
+
+def _canonical(content: dict[str, Any]) -> dict[str, Any]:
+    return {name: canonical_value(name, content.get(name)) for name in VERSIONED_FIELDS}
+
+
+# -- what a rollback records ------------------------------------------------
+
+
+async def test_rollback_records_a_rollback_version_equal_to_version_n(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id, suggested_prompts=["hi"])
+        _save(db, user_id, agent_id, instructions="v2", execution_mode="flash")
+        _save(db, user_id, agent_id, instructions="v3", suggested_prompts=[])
+        version_1 = _versions(db, agent_id)[0]["content"]
+
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        versions = _versions(db, agent_id)
+        row = _row(db, agent_id)
+        operations = _operations(db, agent_id)
+
+    assert (result.status, result.version_no, result.restored_from_version_no) == (
+        "applied",
+        4,
+        1,
+    )
+    newest = versions[-1]
+    assert (newest["version_no"], newest["kind"]) == (4, "rollback")
+    assert newest["restored_from_version_no"] == 1
+    assert (newest["actor_kind"], newest["actor_source"]) == ("user", "web")
+    assert _canonical(newest["content"]) == _canonical(version_1)
+    assert _canonical(row) == _canonical(version_1)
+    # Every other kind leaves the column empty.
+    assert [v["restored_from_version_no"] for v in versions[:-1]] == [None] * 3
+    last = operations[-1]
+    assert (last["action"], last["version_no"]) == ("rollback", 4)
+    assert last["changed_fields"] == [
+        "instructions",
+        "execution_mode",
+        "suggested_prompts",
+    ]
+
+
+async def test_rollback_to_the_current_content_writes_nothing(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        # Equal to version 1 in canonical form, so version 3 restores it.
+        _save(db, user_id, agent_id, instructions="  v1\n")
+        before = (
+            _versions(db, agent_id),
+            _operations(db, agent_id),
+            _row(db, agent_id),
+        )
+
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        after = (_versions(db, agent_id), _operations(db, agent_id), _row(db, agent_id))
+
+    assert (result.status, result.version_no) == ("no_change", 3)
+    assert after == before
+
+
+async def test_missing_version_is_not_found_and_writes_nothing(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        before = _versions(db, agent_id)
+        with pytest.raises(RollbackVersionNotFound):
+            await _rollback(db, user_id, agent_id, 2)
+        with pytest.raises(RollbackVersionNotFound):
+            await _preview(db, user_id, agent_id, 2)
+    with sessions() as db:
+        assert _versions(db, agent_id) == before
+
+
+async def test_lock_time_ownership_decides(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The editing predicate is part of the locked read, not only step 1."""
+    with sqlite_sessions() as db:
+        owner = _user(db, "owner")
+        other = _user(db, "other")
+        agent_id = _create(db, owner)
+        _save(db, owner, agent_id, instructions="v2")
+        real = agent_rollback._prepare_sync
+
+        def prepare_then_transfer(*args: Any) -> Any:
+            prepared = real(*args)
+            _raw_set(db, agent_id, user_id=other)
+            return prepared
+
+        monkeypatch.setattr(agent_rollback, "_prepare_sync", prepare_then_transfer)
+        with pytest.raises(RollbackAgentNotFound):
+            await _rollback(db, owner, agent_id, 1)
+    with sqlite_sessions() as db:
+        assert [v["kind"] for v in _versions(db, agent_id)] == ["create", "save"]
+
+
+# -- model slots ------------------------------------------------------------
+
+
+# The fourth case, a slot that is empty now, follows below.
+@pytest.mark.parametrize("case", ["present", "deleted", "inactive"])
+async def test_model_slots(sessions: sessionmaker[Session], case: str) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        old = _model(db, "old-model")
+        current = _model(db, "current-model")
+        agent_id = _create(db, user_id, models={"general": old, "visual": old})
+        _save(db, user_id, agent_id, models={"general": current, "visual": current})
+        if case == "deleted":
+            db.execute(DBModel.__table__.delete().where(DBModel.__table__.c.id == old))
+            db.commit()
+        if case == "inactive":
+            db.execute(
+                DBModel.__table__.update()
+                .where(DBModel.__table__.c.id == old)
+                .values(is_active=False)
+            )
+            db.commit()
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        models = canonical_value("models", _row(db, agent_id)["models"])
+        newest = _versions(db, agent_id)[-1]
+
+    kept = [k.as_dict() for k in plan.kept_model_slots]
+    if case == "present":
+        assert models == {"general": old, "visual": old}
+        assert kept == []
+    else:
+        reason = "missing" if case == "deleted" else "inactive"
+        assert models == {"general": current, "visual": current}
+        assert kept == [
+            {
+                "slot": slot,
+                "reason": reason,
+                "version_model_id": old,
+                "version_model_name": None if case == "deleted" else "old-model",
+                "current_model_id": current,
+                "current_model_name": "current-model",
+            }
+            for slot in ("general", "visual")
+        ]
+    # With every slot kept the rollback changes nothing.
+    assert result.status == ("applied" if case == "present" else "no_change")
+    assert canonical_value("models", newest["content"]["models"]) == models
+
+
+async def test_kept_slot_that_is_empty_now_stays_empty(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        old = _model(db, "old-model")
+        current = _model(db, "current-model")
+        agent_id = _create(db, user_id, models={"general": current, "visual": old})
+        _save(db, user_id, agent_id, models={"general": current})
+        _save(db, user_id, agent_id, instructions="v3")
+        db.execute(DBModel.__table__.delete().where(DBModel.__table__.c.id == old))
+        db.commit()
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        models = canonical_value("models", _row(db, agent_id)["models"])
+
+    assert [k.as_dict() for k in plan.kept_model_slots] == [
+        {
+            "slot": "visual",
+            "reason": "missing",
+            "version_model_id": old,
+            "version_model_name": None,
+            "current_model_id": None,
+            "current_model_name": None,
+        }
+    ]
+    assert models == {"general": current}
+    assert result.status == "applied"
+    assert plan.changed_fields == ("instructions",)
+
+
+# -- references that no longer resolve (A-2) --------------------------------
+
+
+def _version_with_reference(
+    db: Session, user_id: int, reference: str, world: _World
+) -> int:
+    if reference == "connector":
+        world.connectors = {"crm"}
+        agent_id = _create(db, user_id, tool_categories=["basic_tools", "mcp:crm"])
+        _save(db, user_id, agent_id, tool_categories=["basic_tools"])
+    else:
+        world.knowledge_bases = {"docs"}
+        agent_id = _create(
+            db,
+            user_id,
+            knowledge_bases=["docs"],
+            tool_categories=["basic_tools", "knowledge"],
+        )
+        _save(db, user_id, agent_id, knowledge_bases=[])
+    return agent_id
+
+
+@pytest.mark.parametrize("owner", ["personal", "team"])
+@pytest.mark.parametrize("reference", ["connector", "knowledge_base"])
+@pytest.mark.parametrize("gone", ["deleted", "renamed"])
+async def test_rollback_to_a_version_with_an_unresolvable_reference_is_refused(
+    sessions: sessionmaker[Session],
+    world: _World,
+    owner: str,
+    reference: str,
+    gone: str,
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        if owner == "team":
+            agent_team_scope.set_agent_team_scope_hook(
+                lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True)
+            )
+        agent_id = _version_with_reference(db, user_id, reference, world)
+        if owner == "team":
+            _raw_set(db, agent_id, team_id=TEAM)
+        # Renamed without the version rows being rewritten: only the new
+        # name resolves.
+        names = set() if gone == "deleted" else {"renamed"}
+        if reference == "connector":
+            world.connectors = names
+        else:
+            world.knowledge_bases = names
+        before = (_row(db, agent_id), _versions(db, agent_id))
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        after = (_row(db, agent_id), _versions(db, agent_id))
+
+    code = (
+        "connectors_not_visible"
+        if reference == "connector"
+        else "knowledge_bases_not_visible"
+    )
+    name = "crm" if reference == "connector" else "docs"
+    assert [(p.code, p.items) for p in refused.value.problems] == [(code, (name,))]
+    assert [(p.code, p.items) for p in plan.problems] == [(code, (name,))]
+    assert after == before
+
+
+async def test_knowledge_bases_are_looked_up_before_the_row_lock(
+    sqlite_sessions: sessionmaker[Session], world: _World
+) -> None:
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        agent_id = _version_with_reference(db, user_id, "knowledge_base", world)
+        world.kb_lookups.clear()
+        await _rollback(db, user_id, agent_id, 1)
+    # One asynchronous lookup, with version 1's names.
+    assert world.kb_lookups == [["docs"]]
+
+
+async def test_a_name_not_looked_up_before_the_lock_is_refused(
+    sqlite_sessions: sessionmaker[Session],
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Version N rewritten between the steps: the new name was never checked."""
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        agent_id = _version_with_reference(db, user_id, "knowledge_base", world)
+        world.knowledge_bases = {"docs", "manual"}
+        real = agent_rollback._prepare_sync
+
+        def prepare_then_rewrite(*args: Any) -> Any:
+            prepared = real(*args)
+            table = AgentVersion.__table__
+            content = db.execute(
+                select(table.c.content).where(
+                    table.c.agent_id == agent_id, table.c.version_no == 1
+                )
+            ).scalar_one()
+            db.execute(
+                table.update()
+                .where(table.c.agent_id == agent_id, table.c.version_no == 1)
+                .values(content={**content, "knowledge_bases": ["manual"]})
+            )
+            db.commit()
+            return prepared
+
+        monkeypatch.setattr(agent_rollback, "_prepare_sync", prepare_then_rewrite)
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    assert [(p.code, p.items) for p in refused.value.problems] == [
+        ("knowledge_bases_not_visible", ("manual",))
+    ]
+
+
+async def test_knowledge_tool_check_applies_to_the_restored_content(
+    sessions: sessionmaker[Session], world: _World
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        world.knowledge_bases = {"docs"}
+        agent_id = _create(
+            db, user_id, knowledge_bases=["docs"], tool_categories=["basic_tools"]
+        )
+        _save(db, user_id, agent_id, knowledge_bases=[])
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    assert [p.code for p in refused.value.problems] == ["knowledge_tool_disabled"]
+    assert refused.value.problems[0].message == (
+        "Knowledge bases are selected but the Knowledge tool category is not "
+        "enabled. Please enable the Knowledge tools before saving."
+    )
+
+
+@pytest.mark.parametrize("reference", ["connector", "knowledge_base"])
+async def test_team_agent_references_must_be_shared_with_the_team(
+    sessions: sessionmaker[Session], world: _World, reference: str
+) -> None:
+    calls: list[tuple[int, int, Any]] = []
+
+    def unshared_connectors(_db: Any, user_id: int, team_id: int, value: Any) -> list:
+        calls.append((user_id, team_id, value))
+        return [{"type": "mcp", "id": 1, "name": "crm"}] if "mcp:crm" in value else []
+
+    def unshared_kbs(_db: Any, user_id: int, team_id: int, value: Any) -> list:
+        calls.append((user_id, team_id, value))
+        return ["docs"] if "docs" in value else []
+
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _version_with_reference(db, user_id, reference, world)
+        agent_team_scope.set_agent_team_hooks(
+            scope=lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True),
+            connector_validator=unshared_connectors,
+            knowledge_base_validator=unshared_kbs,
+        )
+        _raw_set(db, agent_id, team_id=TEAM)
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    expected = (
+        ("connectors_not_shared", ({"name": "crm", "reason": "not_shared"},))
+        if reference == "connector"
+        else ("knowledge_bases_not_shared", ("docs",))
+    )
+    assert [(p.code, p.items) for p in refused.value.problems] == [expected]
+    # Only the field that changes is checked, as on a save.
+    assert len(calls) == 1 and calls[0][:2] == (user_id, TEAM)
+    # A connector the key holder can see but the team cannot use.
+    assert v1_agents._refused_error(refused.value).code == (
+        V1ErrorCode.CONNECTOR_NOT_SHARED
+        if reference == "connector"
+        else V1ErrorCode.INVALID_INPUT
+    )
+
+
+@pytest.mark.parametrize("owner", ["personal", "team"])
+async def test_a_deleted_connector_is_reported_once_as_not_visible(
+    sessions: sessionmaker[Session], world: _World, owner: str
+) -> None:
+    """The team check reports a name it cannot resolve as ``unresolved``; it
+    is gone for the user, so only "not visible" is reported and ``/v1``
+    answers ``invalid_input``, not ``connector_not_shared``."""
+
+    def unresolved(_db: Any, _user_id: int, _team_id: int, value: Any) -> list:
+        return [
+            {"type": "mcp", "id": None, "name": "crm", "reason": "unresolved"}
+            for entry in value
+            if entry == "mcp:crm"
+        ]
+
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _version_with_reference(db, user_id, "connector", world)
+        if owner == "team":
+            agent_team_scope.set_agent_team_hooks(
+                scope=lambda _db, _uid: AgentTeamScope(
+                    team_id=TEAM, is_team_admin=True
+                ),
+                connector_validator=unresolved,
+            )
+            _raw_set(db, agent_id, team_id=TEAM)
+        world.connectors = set()
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    assert [(p.code, p.items) for p in refused.value.problems] == [
+        ("connectors_not_visible", ("crm",))
+    ]
+    error = v1_agents._refused_error(refused.value)
+    assert (error.code, error.http_status) == (V1ErrorCode.INVALID_INPUT, 400)
+
+
+async def test_a_row_changed_without_a_version_is_recorded_before_the_rollback(
+    sessions: sessionmaker[Session],
+) -> None:
+    """The baseline check runs for a rollback as for a save."""
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        _raw_set(db, agent_id, instructions="raw")
+
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        versions = _versions(db, agent_id)
+        actions = [o["action"] for o in _operations(db, agent_id)]
+
+    assert [(v["version_no"], v["kind"]) for v in versions] == [
+        (1, "create"),
+        (2, "save"),
+        (3, "untracked"),
+        (4, "rollback"),
+    ]
+    assert versions[2]["content"]["instructions"] == "raw"
+    assert versions[3]["content"]["instructions"] == "v1"
+    assert actions[-2:] == ["untracked_detected", "rollback"]
+    assert result.version_no == 4
+
+
+async def test_the_cache_is_cleared_after_the_commit(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read between clearing and committing would cache the old content."""
+    seen: list[str] = []
+
+    def read_committed(*_args: Any) -> None:
+        with sessions() as other:
+            seen.append(_row(other, agent_id)["instructions"])
+
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        monkeypatch.setattr(agent_rollback, "invalidate_agent_cache", read_committed)
+
+        await _rollback(db, user_id, agent_id, 1)
+
+    assert seen == ["v1"]
+
+
+async def test_a_gone_connector_beside_an_unshared_one_is_invalid_input(
+    sessions: sessionmaker[Session], world: _World
+) -> None:
+    """``connector_not_shared`` only when no refused connector is gone."""
+
+    def unshared(_db: Any, _user_id: int, _team_id: int, value: Any) -> list:
+        return [{"type": "mcp", "id": 1, "name": "crm"}] if "mcp:crm" in value else []
+
+    with sessions() as db:
+        user_id = _user(db)
+        world.connectors = {"crm", "erp"}
+        agent_id = _create(
+            db, user_id, tool_categories=["basic_tools", "mcp:crm", "mcp:erp"]
+        )
+        _save(db, user_id, agent_id, tool_categories=["basic_tools"])
+        agent_team_scope.set_agent_team_hooks(
+            scope=lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True),
+            connector_validator=unshared,
+        )
+        _raw_set(db, agent_id, team_id=TEAM)
+        world.connectors = {"crm"}
+        with pytest.raises(RollbackRefused) as refused:
+            await _rollback(db, user_id, agent_id, 1)
+
+    assert [p.code for p in refused.value.problems] == [
+        "connectors_not_visible",
+        "connectors_not_shared",
+    ]
+    assert v1_agents._refused_error(refused.value).code == V1ErrorCode.INVALID_INPUT
+
+
+# -- the preview ------------------------------------------------------------
+
+
+async def test_preview_matches_the_rollback(sessions: sessionmaker[Session]) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        old = _model(db, "old-model")
+        current = _model(db, "current-model")
+        agent_id = _create(db, user_id, models={"general": old}, skills=["a"])
+        _save(
+            db,
+            user_id,
+            agent_id,
+            instructions="v2",
+            skills=["b"],
+            models={"general": current},
+        )
+        db.execute(DBModel.__table__.delete().where(DBModel.__table__.c.id == old))
+        db.commit()
+        before = (_row(db, agent_id), _versions(db, agent_id))
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        unchanged = (_row(db, agent_id), _versions(db, agent_id))
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        operation = _operations(db, agent_id)[-1]
+        newest = _versions(db, agent_id)[-1]
+
+    assert unchanged == before
+    preview = plan.preview()
+    assert preview["version_no"] == 1 and preview["current_version_no"] == 2
+    assert preview["can_roll_back"] is True and preview["problems"] == []
+    assert preview["changed_fields"] == operation["changed_fields"]
+    assert preview["changed_fields"] == ["instructions", "skills"]
+    assert [k["slot"] for k in preview["kept_models"]] == ["general"]
+    assert _canonical(newest["content"]) == _canonical(plan.content)
+    assert result.version_no == 3
+
+
+async def test_preview_lists_a_field_the_write_path_would_write(
+    sessions: sessionmaker[Session],
+) -> None:
+    """``True`` and ``1`` are equal as Python values but have different
+    canonical text; the preview decides with the comparison a write uses."""
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id, skills=["a"])
+        _save(db, user_id, agent_id, instructions="v2")
+        table = AgentVersion.__table__
+        content = _versions(db, agent_id)[0]["content"]
+        db.execute(
+            table.update()
+            .where(table.c.agent_id == agent_id, table.c.version_no == 1)
+            .values(content={**content, "skills": [1]})
+        )
+        _raw_set(db, agent_id, skills=[True])
+
+        plan = await _preview(db, user_id, agent_id, 1)
+
+    assert not same_value("skills", [1], [True])
+    assert "skills" in plan.changed_fields
+
+
+# -- model slots on /v1 -----------------------------------------------------
+
+
+def _link(db: Session, user_id: int, model_id: int) -> None:
+    """Make ``model_id`` one ``user_id`` owns, and so can use."""
+    db.add(UserModel(user_id=user_id, model_id=model_id, is_owner=True))
+    db.commit()
+
+
+async def _v1_rollback(
+    db: Session, user_id: int, agent_id: int, version_no: int
+) -> agent_rollback.RollbackResult:
+    """A rollback as ``POST /v1/agents/{id}/rollback`` runs it."""
+    return await agent_rollback.rollback_agent(
+        _runner(db),
+        user_id=user_id,
+        is_admin=False,
+        agent_id=agent_id,
+        version_no=version_no,
+        actor=ConfigActor.api_key(user_id, "pk_test"),
+        check_slot_models=True,
+    )
+
+
+def _state(sessions: sessionmaker[Session], agent_id: int) -> tuple[Any, ...]:
+    with sessions() as db:
+        return (
+            _row(db, agent_id),
+            _versions(db, agent_id),
+            _operations(db, agent_id),
+        )
+
+
+@pytest.mark.parametrize("who", ["holder", "owner"])
+@pytest.mark.parametrize("surface", ["web", "v1"])
+async def test_v1_checks_the_restored_model_as_patch_does(
+    sessions: sessionmaker[Session], surface: str, who: str
+) -> None:
+    """Version 1's model is one the key holder (``holder``) or, on a team
+    agent saved by another member, the agent's owner (``owner``) cannot use.
+    ``/v1`` refuses it as ``PATCH /v1/agents/{id}`` does, writing nothing;
+    the web rollback, like the web save, restores it."""
+    with sessions() as db:
+        owner = _user(db)
+        holder = owner if who == "holder" else _user(db, "member")
+        restored = _model(db, "restored")
+        current = _model(db, "current")
+        if who == "owner":
+            # The holder's own model, which the owner cannot see.
+            _link(db, holder, restored)
+            agent_team_scope.set_agent_team_hooks(
+                scope=lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True)
+            )
+        agent_id = _create(db, owner, models={"general": restored})
+        if who == "owner":
+            _raw_set(db, agent_id, team_id=TEAM)
+        _save(db, owner, agent_id, models={"general": current})
+    before = _state(sessions, agent_id)
+
+    with sessions() as db:
+        if surface == "web":
+            result = await _rollback(db, holder, agent_id, 1)
+        else:
+            with pytest.raises(ModelSlotsUnusableError) as refused:
+                await _v1_rollback(db, holder, agent_id, 1)
+
+    if surface == "web":
+        assert result.status == "applied"
+        assert _state(sessions, agent_id)[0]["models"] == {"general": restored}
+        return
+    rejection: dict[str, Any] = {"slot": "general", "id": restored}
+    if who == "holder":
+        rejection["reason"] = "unavailable"
+    else:
+        rejection.update(reason="owner_cannot_use", owner_user_id=owner)
+    assert refused.value.rejections == [rejection]
+    assert _state(sessions, agent_id) == before
+
+
+@pytest.mark.parametrize("slot_state", ["deleted", "disabled", "cleared"])
+async def test_v1_does_not_check_a_slot_it_keeps_or_clears(
+    sessions: sessionmaker[Session], slot_state: str
+) -> None:
+    """The only model slot that differs keeps its current model (version 1's
+    is gone or disabled) or is cleared: no slot is set to another model, so
+    the current model, which nobody can use, is not checked."""
+    with sessions() as db:
+        user_id = _user(db)
+        current = _model(db, "current")
+        if slot_state == "cleared":
+            agent_id = _create(db, user_id)
+        else:
+            old = _model(db, "old")
+            agent_id = _create(db, user_id, models={"general": old})
+        _save(db, user_id, agent_id, instructions="v2", models={"general": current})
+        if slot_state == "deleted":
+            db.execute(DBModel.__table__.delete().where(DBModel.__table__.c.id == old))
+            db.commit()
+        elif slot_state == "disabled":
+            db.execute(
+                DBModel.__table__.update()
+                .where(DBModel.__table__.c.id == old)
+                .values(is_active=False)
+            )
+            db.commit()
+
+        result = await _v1_rollback(db, user_id, agent_id, 1)
+
+    assert result.status == "applied"
+    expected = {} if slot_state == "cleared" else {"general": current}
+    assert canonical_value("models", _state(sessions, agent_id)[0]["models"]) == (
+        expected
+    )
+
+
+# -- failures ---------------------------------------------------------------
+
+
+async def test_failed_operation_row_fails_the_rollback(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        before = (
+            _row(db, agent_id),
+            _versions(db, agent_id),
+            _operations(db, agent_id),
+        )
+        db.rollback()
+        engine = db.get_bind()
+
+        def refuse(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+            if statement.lstrip().upper().startswith("INSERT INTO CONFIG_OPERATIONS"):
+                raise RuntimeError("operation row refused")
+
+        event.listen(engine, "before_cursor_execute", refuse)
+        try:
+            with pytest.raises(RuntimeError, match="operation row refused"):
+                await _rollback(db, user_id, agent_id, 1)
+        finally:
+            event.remove(engine, "before_cursor_execute", refuse)
+
+    with sessions() as db:
+        after = (_row(db, agent_id), _versions(db, agent_id), _operations(db, agent_id))
+    assert after == before
+
+
+async def test_failed_commit_is_rolled_back_before_it_propagates(
+    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        rolled_back: list[bool] = []
+        real_rollback = db.rollback
+
+        def broken_commit() -> None:
+            raise RuntimeError("commit failed")
+
+        def recording_rollback() -> None:
+            rolled_back.append(True)
+            real_rollback()
+
+        monkeypatch.setattr(db, "commit", broken_commit)
+        monkeypatch.setattr(db, "rollback", recording_rollback)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await _rollback(db, user_id, agent_id, 1)
+        assert rolled_back
+
+    with sqlite_sessions() as db:
+        assert [v["kind"] for v in _versions(db, agent_id)] == ["create", "save"]
+
+
+# -- the core function's kind ------------------------------------------------
+
+
+def test_core_function_takes_kind_and_restored_version_together(
+    sqlite_sessions: sessionmaker[Session],
+) -> None:
+    with sqlite_sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        actor = ConfigActor.user(user_id, entry_point="web")
+        for kwargs in (
+            {"kind": "rollback"},
+            {"restored_from_version_no": 1},
+            {"kind": "untracked"},
+        ):
+            with pytest.raises(ValueError):
+                apply_agent_change(
+                    db,
+                    agent_id,
+                    {"instructions": "x"},
+                    actor=actor,
+                    authority=agent_rollback.OwnedBy(user_id, None),
+                    **kwargs,  # type: ignore[arg-type]
+                )
+        db.rollback()
+        assert [v["kind"] for v in _versions(db, agent_id)] == ["create"]

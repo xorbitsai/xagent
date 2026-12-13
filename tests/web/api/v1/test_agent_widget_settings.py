@@ -395,7 +395,10 @@ def test_bad_domain_message_states_the_length_limit(monkeypatch):
     resp = _patch(holder, agent_id, {"allowed_domains": ["https://a.com"]})
 
     assert resp.status_code == 400, resp.text
-    assert "at most 7 characters" in resp.json()["error"]["message"]
+    assert (
+        "at most 7 characters as sent, whitespace included"
+        in resp.json()["error"]["message"]
+    )
 
 
 def test_allowed_domains_equal_after_normalizing_writes_nothing(caplog):

@@ -402,8 +402,8 @@ async def update_agent(
             "canonical dotted form, such as 127.0.0.1. The "
             "entry cannot be null, a port must be 1 to 65535 without a leading "
             "zero, and the entry must be at most "
-            f"{V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS} characters, without a scheme "
-            "or a path.",
+            f"{V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS} characters as sent, whitespace "
+            "included, without a scheme or a path.",
         )
     except DuplicateAgentNameError:
         raise V1ApiError(

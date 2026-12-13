@@ -174,6 +174,13 @@ _WRITES = {
         "powerpoint_delete_slide": MOVING_WRITE,
         "powerpoint_set_shape_text": OVERWRITING_WRITE,
     },
+    "quickbooks": {
+        "quickbooks_create_entity": ADDITIVE_WRITE,
+        "quickbooks_delete_entity": OVERWRITING_WRITE,
+        "quickbooks_send_entity": ADDITIVE_WRITE,
+        "quickbooks_update_entity": OVERWRITING_WRITE,
+        "quickbooks_void_entity": OVERWRITING_WRITE,
+    },
     "salesforce": {
         "salesforce_create_record": ADDITIVE_WRITE,
         "salesforce_update_record": OVERWRITING_WRITE,
@@ -220,6 +227,27 @@ _WRITES = {
         "word_replace_text": MOVING_WRITE,
         "word_set_paragraph_text": OVERWRITING_WRITE,
     },
+    "xero": {
+        "create_bank_transaction": ADDITIVE_WRITE,
+        "create_contact": ADDITIVE_WRITE,
+        "create_credit_note": ADDITIVE_WRITE,
+        "create_invoice": ADDITIVE_WRITE,
+        "create_item": ADDITIVE_WRITE,
+        "create_manual_journal": ADDITIVE_WRITE,
+        "create_payment": ADDITIVE_WRITE,
+        "create_quote": ADDITIVE_WRITE,
+        "create_tracking_category": ADDITIVE_WRITE,
+        "create_tracking_options": ADDITIVE_WRITE,
+        "update_bank_transaction": OVERWRITING_WRITE,
+        "update_contact": OVERWRITING_WRITE,
+        "update_credit_note": OVERWRITING_WRITE,
+        "update_invoice": OVERWRITING_WRITE,
+        "update_item": OVERWRITING_WRITE,
+        "update_manual_journal": OVERWRITING_WRITE,
+        "update_quote": OVERWRITING_WRITE,
+        "update_tracking_category": OVERWRITING_WRITE,
+        "update_tracking_options": OVERWRITING_WRITE,
+    },
     "zendesk": {
         "zendesk_add_internal_note": ADDITIVE_WRITE,
         "zendesk_apply_macro": MOVING_WRITE,
@@ -230,6 +258,12 @@ _WRITES = {
         "zendesk_reply_to_ticket": ADDITIVE_WRITE,
         "zendesk_update_side_conversation": OVERWRITING_WRITE,
         "zendesk_update_ticket": OVERWRITING_WRITE,
+    },
+    "zoho_desk": {
+        "zoho_desk_add_comment": ADDITIVE_WRITE,
+        "zoho_desk_create_ticket": ADDITIVE_WRITE,
+        "zoho_desk_send_reply": ADDITIVE_WRITE,
+        "zoho_desk_update_ticket": OVERWRITING_WRITE,
     },
     "zoom": {
         "zoom_create_meeting": ADDITIVE_WRITE,
@@ -258,9 +292,6 @@ _COVERED_ELSEWHERE = frozenset(
         "google_docs",
         "google_sheets",
         "google_slides",
-        "quickbooks",
-        "xero",
-        "zoho_desk",
     }
 )
 

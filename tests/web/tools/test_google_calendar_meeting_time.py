@@ -585,6 +585,18 @@ def test_an_excluded_event_is_counted_under_its_reason(monkeypatch, event, reaso
     assert result["excluded"] == _excluded(**{reason: 1})
 
 
+def test_the_gmail_rule_goes_by_the_event_type_not_the_organizer(monkeypatch):
+    # The same placeholder organizer the three fromGmail cases above carry, on
+    # an ordinary event: only eventType decides, so this one counts.
+    event = _event(organizer=_organizer("unknownorganizer@calendar.google.com"))
+
+    result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": [event]}}))
+
+    assert result["meeting_count"] == 1
+    assert result["total_minutes"] == 60
+    assert result["excluded"] == _excluded()
+
+
 _NO_OTHER_PARTICIPANT_CASES = [
     pytest.param(_event(attendees=[_ME_ACCEPTED]), id="only-the-user"),
     pytest.param(
@@ -1305,6 +1317,7 @@ def test_the_new_tool_description_points_at_its_uses():
         "returns" in description
     )
     assert "When it returns an error about a date argument" in description
+    assert "unless the message says to tell the user" in description
     assert "means the total could not be worked out" in description
 
 

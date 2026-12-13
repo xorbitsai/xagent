@@ -1250,7 +1250,7 @@ def google_calendar_meeting_time(
 
     Use this instead of google_calendar_search_events when the user asks for total meeting time, the number of meetings, or which day had the most meeting time over a period. For any period other than last week, pass start_date and end_date as YYYY-MM-DD days in the calendar's time zone, both included, at most 92 days. It applies only its fixed rules (see basis) and cannot filter by person, title or response; use google_calendar_search_events for those questions.
 
-    Answer with total and meeting_count exactly as returned and include basis so the user knows what was counted. Do not add up, recount or adjust events yourself; by_day and excluded are there to explain the total. When it returns an error about a date argument, fix that argument as the message says and call it again; any other error, such as one Google returns or a time it cannot read on an event, means the total could not be worked out and is for the user to hear. Either way, do not add the total up from the events google_calendar_search_events returns.
+    Answer with total and meeting_count exactly as returned and include basis so the user knows what was counted. Do not add up, recount or adjust events yourself; by_day and excluded are there to explain the total. When it returns an error about a date argument, fix that argument as the message says and call it again, unless the message says to tell the user; any other error, such as one Google returns or a time it cannot read on an event, means the total could not be worked out and is for the user to hear. Either way, do not add the total up from the events google_calendar_search_events returns.
     """
     try:
         period = _meeting_time_period(start_date, end_date)

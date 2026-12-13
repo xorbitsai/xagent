@@ -255,6 +255,8 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "a.1",
         "0x7f.0.0.1",
         "0x7f",
+        " " * 249 + "a.com",
+        "\u3000" * 249 + "a.com",
     ],
     ids=[
         "scheme",
@@ -285,6 +287,8 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "numeric-last-label",
         "numeric-host-hex",
         "numeric-host-hex-last-label",
+        "254-chars-with-padding",
+        "254-chars-with-ideographic-padding",
     ],
 )
 def test_allowed_domains_rejects_bad_new_entry(bad):
@@ -309,6 +313,9 @@ def test_allowed_domains_rejects_bad_new_entry(bad):
     ("sent", "stored", "origin"),
     [
         pytest.param(" Example.COM ", "example.com", "example.com", id="case-space"),
+        pytest.param(
+            " " * 124 + "a.com" + " " * 124, "a.com", "a.com", id="253-chars-padded"
+        ),
         pytest.param("*", "*", "anything.org", id="star"),
         pytest.param("localhost:3000", "localhost:3000", "localhost:3000", id="port"),
         pytest.param("[::1]:8080", "[::1]:8080", "[::1]:8080", id="ipv6"),

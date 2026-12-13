@@ -330,6 +330,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Admin viewing another user's agent: writes are owner-only, so the whole
   // builder is locked and Save/Publish/AI-assistant are hidden (#783 follow-up).
   const [readOnly, setReadOnly] = useState(false)
+  // Bumped after a rollback so the edit-mode load reads the agent again.
+  const [agentReloadKey, setAgentReloadKey] = useState(0)
   const isFirstRender = useRef(true)
   const modelSectionRef = useRef<HTMLDivElement>(null)
 
@@ -874,7 +876,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setModelConfig(prev => ({ ...prev, general: seeded }))
   }, [isEditMode, readOnly, originalData, modelConfig.general, models, userDefaultGeneral])
 
-  // Load agent data in edit mode
+  // Load agent data in edit mode; a rollback bumps agentReloadKey to read it
+  // again.
   useEffect(() => {
     if (!isEditMode || !localAgentId) return
 
@@ -971,7 +974,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     return () => {
       active = false
     }
-  }, [isEditMode, localAgentId, user?.id, user?.is_admin])
+  }, [isEditMode, localAgentId, user?.id, user?.is_admin, agentReloadKey])
 
   // Load template data when template parameter is present
   useEffect(() => {
@@ -3058,6 +3061,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         <AgentHistoryPanel
           agentId={localAgentId}
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
+          canEdit={!readOnly}
+          hasUnsavedChanges={isDirty}
+          onRolledBack={() => setAgentReloadKey((n) => n + 1)}
         />
       )}
 

@@ -38,6 +38,7 @@ const KIND_KEYS: Record<string, TranslationKey> = {
   initial: "builds.editor.history.kinds.initial",
   save: "builds.editor.history.kinds.save",
   untracked: "builds.editor.history.kinds.untracked",
+  rollback: "builds.editor.history.kinds.rollback",
 }
 
 const SOURCE_KEYS: Record<string, TranslationKey> = {
@@ -63,6 +64,7 @@ const ACTION_KEYS: Record<string, TranslationKey> = {
   demote_personal: "builds.editor.activity.actions.demotePersonal",
   publish: "builds.editor.activity.actions.publish",
   unpublish: "builds.editor.activity.actions.unpublish",
+  rollback: "builds.editor.activity.actions.rollback",
 }
 
 export function fieldLabel(t: Translate, field: string): string {

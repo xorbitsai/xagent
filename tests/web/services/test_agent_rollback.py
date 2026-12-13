@@ -978,3 +978,22 @@ def test_core_function_takes_kind_and_restored_version_together(
                 )
         db.rollback()
         assert [v["kind"] for v in _versions(db, agent_id)] == ["create"]
+
+
+def test_workforce_fingerprint_fields_are_the_six_the_builder_lists() -> None:
+    """The builder's ``WORKFORCE_FINGERPRINT_FIELDS``
+    (frontend/src/components/build/agent-rollback-dialog.tsx) must change
+    together with this set."""
+    from xagent.web.services.workforce_snapshot import _fingerprint_agent_payload
+
+    fields = set(_fingerprint_agent_payload(Agent()))
+
+    assert fields == {
+        "instructions",
+        "execution_mode",
+        "models",
+        "knowledge_bases",
+        "skills",
+        "tool_categories",
+    }
+    assert fields <= set(VERSIONED_FIELDS)

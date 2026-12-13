@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useCallback, useEffect, useMemo, useState } from "react"
-import { ArrowLeft, GitCompare, Loader2 } from "lucide-react"
+import { ArrowLeft, GitCompare, Loader2, RotateCcw } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { useAuth } from "@/contexts/auth-context"
@@ -20,6 +20,7 @@ import {
   type RecordedActor,
   type VersionedField,
 } from "./agent-history-labels"
+import { AgentRollbackDialog } from "./agent-rollback-dialog"
 import { DiffLines } from "./diff-lines"
 import { usePagedList } from "./use-paged-list"
 
@@ -30,6 +31,8 @@ export interface AgentVersionSummary extends RecordedActor {
   kind: string
   created_at: string
   changed_fields: string[]
+  /** The version a ``rollback`` version restored. */
+  restored_from_version_no?: number | null
 }
 
 interface AgentVersionList {
@@ -51,14 +54,27 @@ interface AgentHistoryPanelProps {
   agentId: string
   /** A new value reloads the list and clears the selection. */
   refreshKey?: string | number
+  /** Whether the viewer may edit the agent, and so roll it back. */
+  canEdit?: boolean
+  /** Called after a rollback; the caller reloads the agent's detail. */
+  onRolledBack?: () => void
+  /** The editor holds unsaved changes, which that reload discards. */
+  hasUnsavedChanges?: boolean
 }
 
-/** Version history of an agent, with a two-version comparison. */
-export function AgentHistoryPanel({ agentId, refreshKey }: AgentHistoryPanelProps) {
+/** Version history of an agent, with a two-version comparison and rollback. */
+export function AgentHistoryPanel({
+  agentId,
+  refreshKey,
+  canEdit = false,
+  onRolledBack,
+  hasUnsavedChanges = false,
+}: AgentHistoryPanelProps) {
   const { t, locale } = useI18n()
   const { user } = useAuth()
   const [selected, setSelected] = useState<number[]>([])
   const [comparing, setComparing] = useState<[number, number] | null>(null)
+  const [rollingBack, setRollingBack] = useState<number | null>(null)
 
   const loadPage = useCallback(
     async (page: number) => {
@@ -168,7 +184,11 @@ export function AgentHistoryPanel({ agentId, refreshKey }: AgentHistoryPanelProp
                         {t("builds.editor.history.current")}
                       </span>
                     )}
-                    <span className="text-muted-foreground">{kindLabel(t, item.kind)}</span>
+                    <span className="text-muted-foreground">
+                      {item.kind === "rollback" && item.restored_from_version_no
+                        ? t("builds.editor.history.kinds.rollbackFrom", { n: item.restored_from_version_no })
+                        : kindLabel(t, item.kind)}
+                    </span>
                   </div>
                   <div className="text-xs text-muted-foreground">
                     {[
@@ -189,6 +209,12 @@ export function AgentHistoryPanel({ agentId, refreshKey }: AgentHistoryPanelProp
                         : null}
                   </div>
                 </div>
+                {canEdit && item.version_no !== latest && (
+                  <Button size="sm" variant="outline" onClick={() => setRollingBack(item.version_no)}>
+                    <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                    {t("builds.editor.history.rollback.action")}
+                  </Button>
+                )}
               </li>
             )
           })}
@@ -202,6 +228,19 @@ export function AgentHistoryPanel({ agentId, refreshKey }: AgentHistoryPanelProp
           {t("builds.editor.history.loadMore")}
         </Button>
       )}
+
+      <AgentRollbackDialog
+        agentId={agentId}
+        versionNo={rollingBack}
+        hasUnsavedChanges={hasUnsavedChanges}
+        onClose={() => setRollingBack(null)}
+        onRolledBack={() => {
+          setRollingBack(null)
+          // The caller reloads the detail; its new current version reloads
+          // this list.
+          onRolledBack?.()
+        }}
+      />
     </section>
   )
 }

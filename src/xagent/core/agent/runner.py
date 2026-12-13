@@ -46,6 +46,7 @@ from ..guardrails.output import (
 from ..inline_file_delivery import InlineFileDelivery
 from ..model.chat.exceptions import MODEL_PROVIDER_FAILURE_KINDS, ModelProviderError
 from ..model.chat.routing_context import xinference_routing_key
+from ..model.chat.task_context import model_call_task_id
 from ..model.chat.token_context import token_usage_observer
 from ..model.intent import enter_goal, exit_goal
 from ..runtime_performance import increment_counter
@@ -670,11 +671,13 @@ class AgentRunner:
         usage_token = None
         warning_token = None
         routing_token = None
+        task_id_token = None
 
         try:
             routing_token = xinference_routing_key.set(
                 _session_routing_key(context, execution_id)
             )
+            task_id_token = model_call_task_id.set(execution_id)
             if inherited_budget is None:
                 policy = (
                     self.budget_policy_provider()
@@ -1046,6 +1049,8 @@ class AgentRunner:
                 budget_warning_handler.reset(warning_token)
             if routing_token is not None:
                 xinference_routing_key.reset(routing_token)
+            if task_id_token is not None:
+                model_call_task_id.reset(task_id_token)
             await runtime.finish_cache_session()
 
     async def _finish_budget_stop(

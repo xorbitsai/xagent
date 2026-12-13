@@ -44,7 +44,7 @@ def _requirements() -> Iterator[Requirement]:
         ("langchain-core", "1.6.12"),
         ("langchain-openai", "1.1.14"),
         ("mcp", "1.30.0"),
-        ("pillow", "12.3.0"),
+        ("pillow", "13.0.0"),
         ("pydantic-settings", "2.16.0"),
         ("pypdf", "6.21.1"),
         ("pytest", "9.1.1"),

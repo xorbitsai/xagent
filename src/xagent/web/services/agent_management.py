@@ -386,6 +386,8 @@ class AgentResponseSnapshot:
     allowed_domains: tuple[str, ...]
     share_enabled: bool
     share_updated_at: str | None
+    # Largest version number of the agent's history; 0 when it has none.
+    current_version_no: int
     template_id: str | None = None
 
     def model_mapping(self) -> dict[str, Any] | None:
@@ -421,6 +423,7 @@ class AgentResponseSnapshot:
             "share_enabled": self.share_enabled,
             "share_updated_at": self.share_updated_at,
             "template_id": self.template_id,
+            "current_version_no": self.current_version_no,
         }
 
 
@@ -1492,6 +1495,7 @@ def _agent_response_snapshot(payload: dict[str, Any]) -> AgentResponseSnapshot:
         share_enabled=bool(payload["share_enabled"]),
         share_updated_at=cast("str | None", payload.get("share_updated_at")),
         template_id=cast("str | None", payload.get("template_id")),
+        current_version_no=int(payload["current_version_no"]),
     )
 
 

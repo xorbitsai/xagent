@@ -26,6 +26,8 @@ from xagent.web.models.background_job import (
 )
 from xagent.web.models.database import get_db
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 def _ingest_test_get_upload_path_side_effect(tmpdir: str):
     """Match ``get_upload_path`` behavior for ingest tests.

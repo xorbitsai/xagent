@@ -73,6 +73,7 @@ three are read only when XROUTER_EMBEDDING_BACKEND is set):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
@@ -97,7 +98,9 @@ from .....config import (
 from ....context_ref import CONTEXT_REFS_KEY, normalize_context_references
 from ....model import ChatModelConfig
 from ....task_runtime import normalize_input_modalities
+from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
+from ..task_context import model_call_task_id
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM, ChatRequestIdentity
 from .call_boundary import (
@@ -173,21 +176,41 @@ _FAILOVER_FAILURE_CODES = frozenset(
 _COOLDOWN_FAILURE_CODES = _FAILOVER_FAILURE_CODES - {RATE_LIMITED}
 
 
+def _failure_code(error: BaseException) -> str | None:
+    """The failure code of a downstream failure, or ``None`` if it cannot be read."""
+    if isinstance(error, ProviderCallError):
+        # An inner call boundary already classified it and dropped the cause.
+        return error.code
+    try:
+        return classify_provider_failure(error)
+    except Exception:  # noqa: BLE001 - classification must not mask the failure
+        return None
+
+
 def _failover_code(error: BaseException) -> str | None:
     """The failure code of a downstream failure that moves the call, if any."""
     if not isinstance(error, Exception):
         return None
-    if isinstance(error, ProviderCallError):
-        # An inner call boundary already classified it and dropped the cause.
-        code = error.code
-    else:
-        try:
-            code = classify_provider_failure(error)
-        except Exception:  # noqa: BLE001 - classification must not mask the failure
-            return None
+    code = _failure_code(error)
     if code not in _FAILOVER_FAILURE_CODES or names_output_budget(error):
         return None
     return code
+
+
+# Enough of a provider's error to tell failures apart in a log line, without
+# repeating a long body the adapter has already logged.
+_LOGGED_ERROR_LIMIT = 500
+
+
+def _logged_error(error: BaseException) -> str:
+    """The error's text for a log line: redacted, then capped."""
+    # Redacted before it is cut, so a cut cannot hide a secret from the redactor.
+    return redact_log_text(str(error) or type(error).__name__)[:_LOGGED_ERROR_LIMIT]
+
+
+def _logged_task_id() -> str:
+    """The task the current model call is made for, or ``-`` outside a run."""
+    return model_call_task_id.get() or "-"
 
 
 def is_auto_failover_failure(error: BaseException) -> bool:
@@ -1234,12 +1257,32 @@ class _ResolvedRouterLLM(BaseLLM):
         reached the caller cannot be retried elsewhere, but the next call
         should still go to the fallback. Returns the failure code, if any.
         """
+        self._log_failure(error)
         if not self._fallback_models:
             return None
         failure_code = _failover_code(error)
         if failure_code is not None:
             self._router._start_cooldown(self._downstream, failure_code)
         return failure_code
+
+    def _log_failure(self, error: BaseException) -> None:
+        """Log a failed candidate call with its task, model, failure code and error.
+
+        Every candidate failure that raises, or that a stream reports in an
+        error chunk carrying the exception, reaches ``_record_failure``, so
+        each is logged once whether or not the call moves.
+        """
+        # A failure to log must not replace the provider's error or skip the
+        # cooldown and the move that follow.
+        with contextlib.suppress(Exception):
+            logger.warning(
+                "Auto candidate %s failed: task_id=%s model=%s code=%s error=%s",
+                self._selected_model,
+                _logged_task_id(),
+                self._downstream.model_name,
+                _failure_code(error) or "unclassified",
+                _logged_error(error),
+            )
 
     async def _fail_over(self, error: BaseException) -> bool:
         """Move to the fallback after ``error``; whether the call may go again.
@@ -1279,17 +1322,20 @@ class _ResolvedRouterLLM(BaseLLM):
             ):
                 logger.warning(
                     "Auto candidate %s failed (%s); fallback %s has a smaller "
-                    "context window, so this call skips it",
+                    "context window, so this call skips it (task_id=%s)",
                     failed_model,
                     failure_code,
                     fallback_model,
+                    _logged_task_id(),
                 )
                 continue
             logger.warning(
-                "Auto candidate %s failed (%s); sending the call to fallback %s",
+                "Auto candidate %s failed (%s); sending the call to fallback %s "
+                "(task_id=%s)",
                 failed_model,
                 failure_code,
                 fallback_model,
+                _logged_task_id(),
             )
             self._attempted_models.append(fallback_model)
             self._bind(fallback, fallback_model)

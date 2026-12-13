@@ -211,6 +211,7 @@ from .file_turn import (
     resolve_turn_file_infos,
 )
 from .mcp_runtime import (
+    MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
@@ -3892,6 +3893,70 @@ async def publish_message_outcome_unknown_notice(task_id: int, turn_id: str) -> 
         )
 
 
+class ActorResumeIdentityUnavailable(RuntimeError):
+    """A resumed actor run cannot be given an exact execution identity.
+
+    Retryable: the task is restored to its resting status, not failed.
+    """
+
+
+def _load_actor_resume_turn_id(task_id: int) -> str | None:
+    """The turn the interrupted actor run belongs to: the latest user turn."""
+
+    from ..models.chat_message import TaskChatMessage
+    from ..models.database import get_session_local
+
+    with get_session_local()() as db:
+        row = (
+            db.query(TaskChatMessage.turn_id)
+            .filter(
+                TaskChatMessage.task_id == task_id,
+                TaskChatMessage.role == "user",
+                TaskChatMessage.turn_id.is_not(None),
+            )
+            .order_by(TaskChatMessage.id.desc())
+            .first()
+        )
+    return str(row[0]) if row is not None and row[0] else None
+
+
+def _bind_actor_resume_execution_identity(
+    agent_service: Any,
+    *,
+    task_id: int,
+    lease: TaskLease,
+    turn_id: str | None,
+    policy: MCPActorAuthorizationPolicy,
+) -> None:
+    """Bind the validated policy and this run's exact identity to the agent.
+
+    The policy is the one ``resume_task`` already checked against the
+    persisted identity and stdio capability; the identity is built only from
+    this run's lease and turn. Anything incomplete raises so the run never
+    continues without an identity.
+    """
+
+    from .agent_service_manager import get_agent_manager
+
+    try:
+        identity = MCPActorExecutionIdentity(
+            task_id=task_id,
+            run_id=lease.run_id,  # type: ignore[arg-type]
+            turn_id=turn_id,  # type: ignore[arg-type]
+            lease_attempt_id=lease.attempt_id,  # type: ignore[arg-type]
+        )
+    except ValueError as exc:
+        raise ActorResumeIdentityUnavailable(
+            f"Task {task_id} resume has no exact actor execution identity"
+        ) from exc
+    get_agent_manager().rebind_actor_policy(task_id, policy)
+    tool_config = getattr(agent_service, "tool_config", None)
+    if tool_config is not None and tool_config.set_mcp_actor_execution_identity(
+        identity
+    ):
+        agent_service.invalidate_tools()
+
+
 async def execute_resume_background(
     task_id: int,
     agent_service: Any,
@@ -3942,6 +4007,12 @@ async def execute_resume_background(
     # Appended for the same reason. The facts bag this resume's settlement
     # report is built from; None means this function creates its own.
     turn_facts: TurnFacts | None = None,
+    # Appended for the same reason. Set only by ``resume_task`` for an
+    # actor-marked task, with the host policy it already checked against the
+    # persisted identity. It makes this run mint the exact execution identity
+    # for its own lease and turn and bind it to the agent; without a complete
+    # identity the run fails instead of continuing without one.
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4436,6 +4507,21 @@ async def execute_resume_background(
                         lease.run_id if lease is not None else expected_run_id
                     ),
                 )
+            )
+
+        if actor_resume_policy is not None:
+            # Before the resume is announced, so a failure here leaves the task
+            # in its resting status rather than failing it.
+            assert lease is not None
+            actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
+                lambda: _load_actor_resume_turn_id(task_id)
+            )
+            _bind_actor_resume_execution_identity(
+                agent_service,
+                task_id=task_id,
+                lease=lease,
+                turn_id=actor_turn_id,
+                policy=actor_resume_policy,
             )
 
         # The resumed agent may have been rebuilt from history with no
@@ -5068,7 +5154,14 @@ async def execute_resume_background(
                     rejection_outcome="not_accepted",
                 )
         elif (
-            isinstance(e, (CheckpointUnavailableError, CheckpointAccessRefusedError))
+            isinstance(
+                e,
+                (
+                    CheckpointUnavailableError,
+                    CheckpointAccessRefusedError,
+                    ActorResumeIdentityUnavailable,
+                ),
+            )
             and lease is not None
             and not lease_released
             and resume_prior_status in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}

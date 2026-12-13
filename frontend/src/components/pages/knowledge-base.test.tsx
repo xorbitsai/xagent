@@ -53,6 +53,9 @@ vi.mock("sonner", () => ({
 vi.mock("lucide-react", () => {
   const Icon = (props: React.SVGProps<SVGSVGElement>) => <svg {...props} />
   return {
+    AlertTriangle: Icon,
+    ExternalLink: Icon,
+    Info: Icon,
     Plus: Icon,
     FileText: Icon,
     FolderOpen: Icon,
@@ -71,6 +74,7 @@ vi.mock("lucide-react", () => {
 
 vi.mock("@/components/ui/button", () => ({
   Button: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props}>{children}</button>,
+  buttonVariants: () => "",
 }))
 
 vi.mock("@/components/ui/search-input", () => ({
@@ -524,5 +528,89 @@ describe("KnowledgeBasePage", () => {
       expect(toastSuccessMock).toHaveBeenCalledWith("kb.ownership.teamSuccess")
     })
     expect(seenUrls.some((url) => url.includes("/api/jobs/"))).toBe(false)
+  })
+  describe("when demote-personal is refused", () => {
+    const TEAM_COLLECTION = {
+      collections: [{ ...ONE_COLLECTION.collections[0], ownership: "team", can_delete: true }],
+    }
+
+    function mockDemote(status: number, body: unknown) {
+      apiRequestMock.mockImplementation((url: string, options?: { method?: string }) => {
+        if (url === "http://api.local/api/kb/collections" && !options) {
+          return Promise.resolve(createJsonResponse(TEAM_COLLECTION))
+        }
+        if (url === "http://api.local/api/knowledge-bases/demo/demote-personal" && options?.method === "POST") {
+          return Promise.resolve(createStatusResponse(status, body))
+        }
+        throw new Error(`Unhandled apiRequest: ${url}`)
+      })
+    }
+
+    async function clickMakePersonal() {
+      render(<KnowledgeBasePage />)
+      await screen.findByText("demo")
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+    }
+
+    it("opens the reference list for a 409 with an object detail", async () => {
+      mockDemote(409, {
+        detail: {
+          code: "team_agents_still_reference",
+          message: "knowledge base still used by a team agent",
+          references: [
+            { id: 12, name: "Support Helper", status: "published", visibility: "team", origin: null },
+          ],
+          has_hidden_references: false,
+        },
+      })
+
+      await clickMakePersonal()
+
+      const link = await screen.findByRole("link", { name: "Support Helper" })
+      expect(link).toHaveAttribute("href", "/build/12")
+      expect(screen.getByText("teamReferences.knowledgeBaseNote")).toBeInTheDocument()
+      expect(toastErrorMock).not.toHaveBeenCalled()
+    })
+
+    it("keeps the toast for a 409 whose detail is a string", async () => {
+      mockDemote(409, { detail: "transfer already in progress" })
+
+      await clickMakePersonal()
+
+      await waitFor(() => {
+        expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("transfer already in progress")
+      })
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+
+    it("keeps the toast for a 403", async () => {
+      mockDemote(403, { detail: "Team admin required" })
+
+      await clickMakePersonal()
+
+      await waitFor(() => {
+        expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("Team admin required")
+      })
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+  })
+
+  it("shows the share-consequence note only for personal knowledge bases", async () => {
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url === "http://api.local/api/kb/collections") {
+        return Promise.resolve(createJsonResponse({
+          collections: [
+            { ...ONE_COLLECTION.collections[0], name: "mine" },
+            { ...ONE_COLLECTION.collections[0], name: "shared", ownership: "team", can_delete: true },
+          ],
+        }))
+      }
+      throw new Error(`Unhandled apiRequest: ${url}`)
+    })
+
+    render(<KnowledgeBasePage />)
+    await screen.findByText("mine")
+
+    expect(screen.getAllByText("teamReferences.shareHint")).toHaveLength(1)
   })
 })

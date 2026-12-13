@@ -1,4 +1,5 @@
 import json
+import logging
 import socket
 import threading
 import time
@@ -1350,7 +1351,7 @@ def test_get_channel_history_returns_messages_and_pagination(monkeypatch):
     result = json.loads(slack.slack_get_channel_history("C0123456789"))
 
     assert result["status"] == "success"
-    assert result["messages"] == [
+    assert _without_time(result["messages"]) == [
         {
             "ts": "1.1",
             "user": "U1",
@@ -1460,7 +1461,7 @@ def test_get_thread_replies_returns_messages(monkeypatch):
     result = json.loads(slack.slack_get_thread_replies("C0123456789", "1.1"))
 
     assert result["status"] == "success"
-    assert result["messages"] == [
+    assert _without_time(result["messages"]) == [
         {"ts": "1.1", "user": "U1", "text": "parent"},
         {"ts": "1.2", "user": "U2", "text": "reply"},
     ]
@@ -1781,9 +1782,19 @@ def test_search_messages_stops_at_rate_limited_thread_and_keeps_matches(monkeypa
     assert result["truncated"] is True
     assert "conversations.replies" in result["error"]
     assert "Retry-After: 90 seconds" in result["error"]
+    # Cut short, the matches skip name/link lookups but still carry "time"
+    # (derived from ts, no Slack call): the model must not fall back to ts.
     assert result["matches"] == [
-        {"ts": "1.4", "user": "U2", "text": "deploy finished", "thread_ts": "1.1"}
+        {
+            "ts": "1.4",
+            "user": "U2",
+            "text": "deploy finished",
+            "thread_ts": "1.1",
+            "time": "1970-01-01T00:00:01Z",
+        }
     ]
+    # Three reads plus the one channel-name lookup: "time" adds no call.
+    assert request.call_count == 4
     assert [call.kwargs["params"].get("ts") for call in _scan_calls(request)] == [
         None,
         "1.1",
@@ -1815,7 +1826,7 @@ def test_search_messages_matches_channel_history(monkeypatch):
     )
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.1", "user": "U1", "text": "the deploy failed"}
     ]
     assert result["truncated"] is False
@@ -1854,7 +1865,7 @@ def test_search_messages_searches_thread_replies(monkeypatch):
     result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.2", "user": "U2", "text": "the deploy failed", "thread_ts": "1.1"}
     ]
     assert len(_scan_calls(mock_request)) == 2
@@ -1902,7 +1913,7 @@ def test_search_messages_dedupes_thread_broadcast_replies(monkeypatch):
     result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.2", "user": "U2", "text": "the deploy failed"}
     ]
 
@@ -2583,7 +2594,7 @@ def test_search_messages_history_page_failure_still_scans_collected_threads(
     result = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.2", "user": "U2", "text": "the deploy failed", "thread_ts": "1.1"}
     ]
     assert result["truncated"] is True
@@ -2703,7 +2714,7 @@ def test_search_messages_history_page_failure_preserves_partial_matches(monkeypa
     )
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.1", "user": "U1", "text": "the deploy failed"}
     ]
     assert result["truncated"] is True
@@ -2842,7 +2853,7 @@ def test_search_messages_limit_is_clamped(monkeypatch):
     )
 
     assert result["status"] == "success"
-    assert result["matches"] == [
+    assert _without_time(result["matches"]) == [
         {"ts": "1.1", "user": "U1", "text": "the deploy failed"}
     ]
 
@@ -2918,6 +2929,12 @@ _USERS = {
     "U1": {"profile": {"display_name": "alice", "real_name": "Alice A"}},
     "U2": {"profile": {"display_name": "", "real_name": "Bob B"}, "name": "bob"},
 }
+
+
+def _without_time(messages):
+    """Messages minus the derived "time" field, for tests about other fields
+    (test_history_replies_and_search_give_each_message_a_utc_time covers it)."""
+    return [{k: v for k, v in m.items() if k != "time"} for m in messages]
 
 
 def _readable_slack(*, read_payloads, channel=None, users=None, auth=None):
@@ -3125,7 +3142,7 @@ def test_failed_lookups_keep_the_read_and_its_raw_ids(monkeypatch):
 
     assert result["status"] == "success"
     assert "channel_name" not in result
-    assert result["messages"] == [
+    assert _without_time(result["messages"]) == [
         {
             "ts": "1.1",
             "user": "U1",
@@ -3468,12 +3485,7 @@ def test_a_group_dm_has_no_channel_name(monkeypatch):
 
 def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
     clock = [100.0]
-
-    def monotonic():
-        clock[0] += 4  # every lookup seems to take four seconds
-        return clock[0]
-
-    monkeypatch.setattr(slack.time, "monotonic", monotonic)
+    monkeypatch.setattr(slack.time, "monotonic", lambda: clock[0])
     mock_request = _readable_slack(
         read_payloads=[
             _history(
@@ -3482,7 +3494,20 @@ def test_lookups_use_a_short_timeout_and_a_per_read_budget(monkeypatch):
         ],
         users={f"U{i}": {"name": f"user{i}"} for i in range(9)},
     )
+
     monkeypatch.setattr(slack.requests, "request", mock_request)
+    real_request = slack._request
+
+    def four_seconds_each(*args, **kwargs):
+        # Advanced on this thread once the call returns, not inside the
+        # request (which may run on a worker), so the deadline never sees a
+        # request's time before the request is done.
+        try:
+            return real_request(*args, **kwargs)
+        finally:
+            clock[0] += 4  # every request seems to take four seconds
+
+    monkeypatch.setattr(slack, "_request", four_seconds_each)
 
     result = json.loads(slack.slack_get_channel_history("C0123456789"))
 
@@ -3714,7 +3739,9 @@ def test_search_does_not_sleep_past_its_budget_on_a_rate_limit(monkeypatch):
     assert result["status"] == "success"
     assert result["truncated"] is True
     assert result["retry_after"] == 10
-    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert result["matches"] == [
+        {"ts": "1.1", "user": "U1", "text": "deploy", "time": "1970-01-01T00:00:01Z"}
+    ]
     assert any("older" in part for part in result["not_searched"])
 
 
@@ -4136,7 +4163,9 @@ def test_a_slow_body_ends_a_search_with_its_partial_results(monkeypatch):
     assert time.monotonic() - started < _SHORT_BUDGET + 0.5
     assert result["status"] == "success"
     assert result["truncated"] is True
-    assert result["matches"] == [{"ts": "1.1", "user": "U1", "text": "deploy"}]
+    assert result["matches"] == [
+        {"ts": "1.1", "user": "U1", "text": "deploy", "time": "1970-01-01T00:00:01Z"}
+    ]
     assert "time limit" in result["error"]
 
 
@@ -4172,6 +4201,74 @@ def test_a_slow_reference_lookup_cannot_hold_a_search_past_its_deadline(
     assert result["status"] == "success"
     assert [m["text"] for m in result["matches"]] == ["deploy"]
     assert slow_lookup.finished_reading.wait(1)
+
+
+@pytest.mark.parametrize(
+    ("read", "read_path", "field"),
+    [
+        (
+            lambda: slack.slack_get_channel_history("C0123456789"),
+            "conversations.history",
+            "messages",
+        ),
+        (
+            lambda: slack.slack_get_thread_replies("C0123456789", "1.1"),
+            "conversations.replies",
+            "messages",
+        ),
+        (
+            # The search's own budget stays long: the lookups' budget, not
+            # the search's deadline, cuts the lookup off.
+            lambda: slack.slack_search_messages(
+                "C0123456789", "deploy", include_thread_replies=False
+            ),
+            "conversations.history",
+            "matches",
+        ),
+    ],
+    ids=["history", "replies", "search"],
+)
+def test_a_slow_reference_lookup_cannot_hold_a_read_past_its_lookup_budget(
+    monkeypatch, caplog, read, read_path, field
+):
+    """The lookups' own per-read budget bounds each lookup's body too: a
+    name or permalink lookup whose body keeps arriving is cut off, and the
+    messages already fetched are returned."""
+    caplog.set_level(logging.INFO, logger="slack-mcp")
+    monkeypatch.setattr(slack, "LOOKUP_BUDGET_SECONDS", _SHORT_BUDGET)
+    monkeypatch.setattr(slack, "MIN_REQUEST_SECONDS", 0)
+    slow_lookup = _SlowBodyResponse(body_seconds=5)
+
+    def respond(*, url, stream=False, **_kwargs):
+        if url.endswith("/" + read_path):
+            return MockResponse(
+                {
+                    "ok": True,
+                    "messages": [{"ts": "1.1", "user": "U1", "text": "deploy"}],
+                }
+            )
+        if not stream:
+            # As requests does without stream=True: the whole body is read
+            # before the response is returned.
+            slow_lookup.content
+        return slow_lookup
+
+    monkeypatch.setattr(slack.requests, "request", Mock(side_effect=respond))
+
+    started = time.monotonic()
+    result = json.loads(read())
+
+    assert time.monotonic() - started < _SHORT_BUDGET + 0.5
+    assert result["status"] == "success"
+    # The raw message without names or a permalink: the read's degraded
+    # output, as for any failed lookup.
+    assert [m["text"] for m in result[field]] == ["deploy"]
+    assert not {"user_name", "permalink"} & set(result[field][0])
+    assert "channel_name" not in result
+    # Cut off once (no lookup after it), and logged as the lookups' budget.
+    slow_lookup.raw.shutdown.assert_called_once_with()
+    assert "Slack reference lookups stopped: time budget spent" in caplog.text
+    assert slow_lookup.closed.wait(1)
 
 
 # The same deadline against a real HTTP server on this machine, through
@@ -4262,3 +4359,80 @@ def test_a_real_prompt_body_is_returned_whole(_real_transport):
     response = _real_request(url, 2)
 
     assert response.json() == {"ok": True, "messages": []}
+
+
+# --- ITDEV-1675 follow-up: a readable "time" per message -----------------
+#
+# Stage UAT still showed a raw "ts" in a reply that said when a message was
+# posted: the tools gave no other way to say when. Each message now also
+# carries "time" (UTC, ISO 8601), computed from its ts without any lookup.
+
+
+def test_history_replies_and_search_give_each_message_a_utc_time(monkeypatch):
+    kickoff = {"ts": "1710000000.000100", "user": "U1", "text": "deploy kickoff"}
+    reply = {"ts": "1710003723.000300", "user": "U2", "text": "deploy failed"}
+    thread_parent = {**kickoff, "thread_ts": kickoff["ts"], "reply_count": 1}
+    mock_request = _readable_slack(
+        read_payloads=[
+            _history(kickoff),
+            _history(kickoff, reply),
+            # search: the history page, then the thread's replies
+            _history(thread_parent),
+            _history(kickoff, reply),
+        ]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    history = json.loads(slack.slack_get_channel_history("C0123456789"))
+    replies = json.loads(
+        slack.slack_get_thread_replies("C0123456789", "1710000000.000100")
+    )
+    search = json.loads(slack.slack_search_messages("C0123456789", "deploy"))
+
+    assert history["messages"][0]["time"] == "2024-03-09T16:00:00Z"
+    assert [m["time"] for m in replies["messages"]] == [
+        "2024-03-09T16:00:00Z",
+        "2024-03-09T17:02:03Z",
+    ]
+    # One match from the channel history, one from the thread's replies.
+    assert [(m["ts"], m["time"]) for m in search["matches"]] == [
+        ("1710000000.000100", "2024-03-09T16:00:00Z"),
+        ("1710003723.000300", "2024-03-09T17:02:03Z"),
+    ]
+    # ts stays for follow-up tool calls.
+    assert history["messages"][0]["ts"] == "1710000000.000100"
+
+
+def test_time_needs_no_lookup_and_survives_failed_lookups(monkeypatch):
+    mock_request = _readable_slack(
+        read_payloads=[_history({"ts": "1710000000.000100", "user": "U1"})],
+        auth={"ok": False, "error": "invalid_auth"},
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    (message,) = result["messages"]
+    assert "permalink" not in message
+    assert message["time"] == "2024-03-09T16:00:00Z"
+
+
+@pytest.mark.parametrize("ts", [None, "", "not-a-ts", "1710000000", "9" * 30 + ".1"])
+def test_a_missing_or_malformed_ts_gets_no_time(monkeypatch, ts):
+    mock_request = _readable_slack(
+        read_payloads=[_history({"ts": ts, "user": "U1", "text": "x"})]
+    )
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    result = json.loads(slack.slack_get_channel_history("C0123456789"))
+
+    (message,) = result["messages"]
+    assert "time" not in message
+
+
+def test_citing_rule_says_to_use_time_not_ts():
+    doc = " ".join(slack.slack_get_channel_history.__doc__.split())
+    assert 'To say when a message was posted, use its "time"' in doc
+    assert "otherwise in UTC" in doc
+    for tool in (slack.slack_get_thread_replies, slack.slack_search_messages):
+        assert '"time"' in " ".join(tool.__doc__.split())

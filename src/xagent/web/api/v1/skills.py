@@ -5,9 +5,26 @@ import functools
 import logging
 from typing import NoReturn, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Path,
+    Query,
+    UploadFile,
+)
 
 from ....config import get_max_upload_size_bytes
+from ...schemas.skill_version import (
+    SKILL_VERSION_NO_MAX,
+    SKILL_VERSIONS_MAX_PAGE,
+    SkillRestoreRequest,
+    SkillRestoreResponse,
+    SkillVersionDetail,
+    SkillVersionList,
+)
 from ...schemas.v1 import (
     V1SkillCreateRequest,
     V1SkillDeleteResponse,
@@ -16,8 +33,10 @@ from ...schemas.v1 import (
     V1SkillUpdateRequest,
 )
 from ...services.skill_management import (
+    SkillHistoryNotFound,
     SkillManagementRuntime,
     SkillSummarySnapshot,
+    SkillVersionNotFound,
     is_valid_personal_skill_name,
 )
 from ..skill_hub import (
@@ -227,3 +246,94 @@ async def delete_skill(
     except HTTPException as exc:
         _raise_v1_from_skill_http_error(exc)
     return V1SkillDeleteResponse(name=name)
+
+
+def _raise_v1_from_history_error(exc: LookupError) -> NoReturn:
+    if isinstance(exc, SkillVersionNotFound):
+        raise V1ApiError(
+            V1ErrorCode.VERSION_NOT_FOUND, 404, "Skill version not found."
+        ) from exc
+    raise V1ApiError(V1ErrorCode.SKILL_NOT_FOUND, 404) from exc
+
+
+@router.get("/{name}/versions", response_model=SkillVersionList)
+async def list_skill_versions(
+    name: str,
+    page: int = Query(1, ge=1, le=SKILL_VERSIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> SkillVersionList:
+    """Versions of a skill, newest first, as the web history list returns them."""
+    user, _key = authed
+    try:
+        result = await SkillManagementRuntime().version_page(
+            user_id=int(user.id), name=name, page=page, size=size
+        )
+    except SkillHistoryNotFound as exc:
+        _raise_v1_from_history_error(exc)
+    except Exception as exc:
+        logger.exception("Failed to list versions of skill %r", name)
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    return SkillVersionList.model_validate(result)
+
+
+@router.get("/{name}/versions/{version_no}", response_model=SkillVersionDetail)
+async def get_skill_version(
+    name: str,
+    version_no: int = Path(gt=0, le=SKILL_VERSION_NO_MAX),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> SkillVersionDetail:
+    """One version of a skill with its files; access as for the list."""
+    user, _key = authed
+    try:
+        result = await SkillManagementRuntime().get_version(
+            user_id=int(user.id), name=name, version_no=version_no
+        )
+    except (SkillHistoryNotFound, SkillVersionNotFound) as exc:
+        _raise_v1_from_history_error(exc)
+    except Exception as exc:
+        logger.exception("Failed to read version %s of skill %r", version_no, name)
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    return SkillVersionDetail.model_validate(result)
+
+
+@router.post("/{name}/restore", response_model=SkillRestoreResponse)
+async def restore_skill_version(
+    name: str,
+    request: SkillRestoreRequest,
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> SkillRestoreResponse:
+    """Write the files of an earlier version back as a new ``restore`` version.
+
+    A name that is not one of the key holder's personal skills is 404
+    ``skill_not_found``. The files must pass the checks of every personal
+    write (400 ``invalid_input`` otherwise). When they already are the
+    skill's files, no ``restore`` version is added, ``restored`` is false and
+    the current version number is returned.
+    """
+    user, key = authed
+    try:
+        result = await SkillManagementRuntime().restore_version(
+            user_id=int(user.id),
+            key_prefix=key.key_prefix,
+            name=name,
+            version_no=request.version_no,
+        )
+    except (SkillHistoryNotFound, SkillVersionNotFound) as exc:
+        _raise_v1_from_history_error(exc)
+    except HTTPException as exc:
+        _raise_v1_from_skill_http_error(exc)
+    except V1ApiError:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Failed to restore version %s of skill %r", request.version_no, name
+        )
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    return SkillRestoreResponse.model_validate(result)

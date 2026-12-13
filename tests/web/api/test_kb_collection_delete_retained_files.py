@@ -30,6 +30,8 @@ from xagent.web.services.knowledge_base_team_scope import (
 from xagent.web.services.managed_file_ref import ManagedFileRef
 from xagent.web.services.uploaded_file_store import UploadedFileStore
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 test_env = scale.test_env
 temp_uploads = scale.temp_uploads
 OTHER = scale.OTHER_TENANT

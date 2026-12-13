@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from ...config import get_default_task_execution_mode, get_shared_task_execution_enabled
 from ...core.agent.checkpoint import CheckpointReadError, CheckpointUnavailableError
+from ...core.agent.interruption import is_database_unavailable
 from ...core.agent.runner import (
     InjectionDisposition,
     UserMessageInjectionOutcome,
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
     from .task_orchestrator import TaskTurnPayload, _PreparedTurn
 
 from ..utils.db_timezone import safe_timestamp_to_unix
+from .channel_runtime import ChannelTaskMode
 from .chat_history_service import (
     DELIVERY_COMPLETED,
     DELIVERY_DISPATCHED,
@@ -155,11 +157,25 @@ from .managed_file_ref import (
     DurableStorageOperationError,
     log_durable_storage_fault,
 )
+from .mcp_runtime import (
+    MCPBuiltinOAuthActorPolicyMismatchError,
+    MCPBuiltinOAuthActorPolicyRequiredError,
+)
 from .message_metadata import (
     is_display_none_metadata,
     validate_server_message_metadata,
 )
 from .sdk_task_cancel import SDK_COMMAND_SCOPE, cancel_sdk_task_unserialized
+from .task_actor_resume import (
+    ACTOR_POLICY_MISMATCH,
+    ACTOR_POLICY_REFUSED,
+    ACTOR_POLICY_UNAVAILABLE,
+    ActorResumeRefused,
+    ActorResumeRequest,
+    ActorResumeUnavailable,
+    get_actor_resume_resolver,
+    policy_within_persisted_authority,
+)
 from .task_command_terminal_events import (
     TerminalTaskEventDraft,
     TerminalTaskEventMessageCode,
@@ -210,7 +226,10 @@ from .task_interaction_settle import (
 )
 from .task_lease_service import TaskLease, bind_task_lease_context
 from .task_runtime import (
+    MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
+    mcp_runtime_authorization_policy_identity,
+    mcp_runtime_authorization_policy_required,
     task_extension_bindings_from_agent_config,
 )
 
@@ -3743,6 +3762,104 @@ async def pause_task(reply: CommandReply, task_id: int, message_data: dict) -> N
         raise
 
 
+async def _resolve_actor_resume_policy(
+    task_id: int,
+    task_owner_user_id: int,
+    task_fields: Any,
+    message_data: dict,
+) -> Any:
+    """Ask the host for the current policy of an actor-marked task.
+
+    Returns the policy or a result. A host that is unavailable right now
+    (``ActorResumeUnavailable`` or a database fault) gives DEFERRED; every
+    other failure is a terminal REJECTED.
+    """
+
+    def _rejected(code: str, reason: str) -> ResumeCommandResult:
+        return ResumeCommandResult(
+            ResumeCommandOutcome.REJECTED,
+            reason,
+            reason_code=code,
+        )
+
+    resolver = get_actor_resume_resolver()
+    if resolver is None:
+        logger.warning(
+            "Task %s is actor-marked but no resume resolver is registered", task_id
+        )
+        return _rejected(
+            ACTOR_POLICY_UNAVAILABLE,
+            "This task cannot be resumed automatically; it needs to be re-sent.",
+        )
+    config = task_fields.agent_config
+    identity = mcp_runtime_authorization_policy_identity(config)
+    if identity is None:
+        logger.warning("Actor task %s has no persisted policy identity", task_id)
+        return _rejected(
+            ACTOR_POLICY_MISMATCH, "This task is no longer authorized to resume."
+        )
+    stdio = (config if isinstance(config, dict) else {}).get(
+        MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY
+    )
+    request = ActorResumeRequest(
+        task_id=task_id,
+        owner_user_id=task_owner_user_id,
+        run_id=task_fields.run_id,
+        persisted_identity=identity,
+        persisted_allow_builtin_stdio=stdio is True,
+    )
+    try:
+        policy = await run_db_io_cancellation_safe(lambda: resolver(request))
+    except ActorResumeRefused as exc:
+        logger.info("Host refused to resume actor task %s: %s", task_id, exc)
+        return _rejected(
+            ACTOR_POLICY_REFUSED, "This task is no longer authorized to resume."
+        )
+    except Exception as exc:
+        if (
+            isinstance(exc, ActorResumeUnavailable)
+            or is_database_unavailable(exc)
+            or is_database_pool_timeout(exc)
+        ):
+            # A transient host fault must not become a permanent refusal:
+            # the dispatcher retries a deferred resume under the run's
+            # attempt budget.
+            logger.warning(
+                "Actor resume resolver is temporarily unavailable for task "
+                "%s; deferring (attempt %s)",
+                task_id,
+                message_data.get("_durable_attempt_count"),
+                exc_info=True,
+            )
+            return ResumeCommandResult(
+                ResumeCommandOutcome.DEFERRED,
+                "Resume command is waiting for the host authorization lookup",
+            )
+        logger.exception("Actor resume resolver failed for task %s", task_id)
+        return _rejected(
+            ACTOR_POLICY_UNAVAILABLE,
+            "This task cannot be resumed automatically; it needs to be re-sent.",
+        )
+    if policy is None:
+        return _rejected(
+            ACTOR_POLICY_UNAVAILABLE,
+            "This task cannot be resumed automatically; it needs to be re-sent.",
+        )
+    if not policy_within_persisted_authority(
+        policy,
+        persisted_identity=identity,
+        persisted_allow_builtin_stdio=stdio is True,
+    ):
+        logger.warning(
+            "Actor resume policy for task %s is outside its persisted authority",
+            task_id,
+        )
+        return _rejected(
+            ACTOR_POLICY_MISMATCH, "This task is no longer authorized to resume."
+        )
+    return policy
+
+
 async def resume_task(
     reply: CommandReply, task_id: int, message_data: dict
 ) -> ResumeCommandResult:
@@ -4262,14 +4379,81 @@ async def resume_task(
             lambda: resolve_execution_scope_off_turn(task_id)
         )
 
-        agent_service = await get_agent_manager().get_agent_for_task(
-            task_id,
-            None,
-            user=task_setup_snapshot.runtime_user,
-            task_setup_snapshot=task_setup_snapshot,
-            task_owner_user_id=task_owner_user_id,
-            resolved_execution_scope=resolved_execution_scope,
+        actor_resume_kwargs: dict[str, Any] = {}
+        actor_marked_resume = mcp_runtime_authorization_policy_required(
+            getattr(task_fields, "agent_config", None)
         )
+        if actor_marked_resume and task_status is TaskStatus.WAITING_FOR_USER:
+            # A Toby task waiting on a channel answer continues only through
+            # the channel claim, never through a generic resume command.
+            await reply(
+                {
+                    "type": "error",
+                    "message": "This task cannot be resumed. "
+                    "Please send your message again.",
+                    "task": {"id": task_id, **resume_control_state},
+                }
+            )
+            return ResumeCommandResult(
+                ResumeCommandOutcome.REJECTED,
+                "Actor task is waiting for the user and resumes only through "
+                "its channel",
+                reason_code="actor_waiting_for_user",
+            )
+        if actor_marked_resume and task_status is TaskStatus.PAUSED:
+            resolution = await _resolve_actor_resume_policy(
+                task_id, task_owner_user_id, task_fields, message_data
+            )
+            if isinstance(resolution, ResumeCommandResult):
+                if resolution.outcome is ResumeCommandOutcome.DEFERRED:
+                    return resolution
+                await reply(
+                    {
+                        "type": "error",
+                        "message": "This task cannot be resumed. "
+                        "Please send your message again.",
+                    }
+                )
+                return resolution
+            actor_resume_kwargs = {
+                "mcp_runtime_authorization_policy": resolution,
+                "task_mode": ChannelTaskMode.ACTOR_RESUME,
+            }
+
+        try:
+            agent_service = await get_agent_manager().get_agent_for_task(
+                task_id,
+                None,
+                user=task_setup_snapshot.runtime_user,
+                task_setup_snapshot=task_setup_snapshot,
+                task_owner_user_id=task_owner_user_id,
+                resolved_execution_scope=resolved_execution_scope,
+                **actor_resume_kwargs,
+            )
+        except (
+            MCPBuiltinOAuthActorPolicyRequiredError,
+            MCPBuiltinOAuthActorPolicyMismatchError,
+        ) as policy_error:
+            if not actor_resume_kwargs:
+                raise
+            logger.warning(
+                "Engine refused the resume policy for task %s: %s",
+                task_id,
+                policy_error,
+            )
+            await reply(
+                {
+                    "type": "error",
+                    "message": "This task cannot be resumed. "
+                    "Please send your message again.",
+                    "task": {"id": task_id, **resume_control_state},
+                }
+            )
+            return ResumeCommandResult(
+                ResumeCommandOutcome.REJECTED,
+                "Actor resume policy was refused",
+                reason_code=ACTOR_POLICY_MISMATCH,
+            )
         if getattr(agent_service, "supports_live_control", lambda: False)():
             if task_status not in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}:
                 reason = "Task is not paused and cannot be resumed."
@@ -4405,6 +4589,15 @@ async def resume_task(
                         # fail-closed resolution instead of inheriting a
                         # disputed answer.
                         resolved_execution_scope=EXECUTION_SCOPE_NOT_PROVIDED,
+                        **(
+                            {
+                                "actor_resume_policy": actor_resume_kwargs[
+                                    "mcp_runtime_authorization_policy"
+                                ]
+                            }
+                            if actor_resume_kwargs
+                            else {}
+                        ),
                     )
                 )
                 task_execution_service.background_task_manager.register_reserved_resume(

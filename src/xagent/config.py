@@ -2270,7 +2270,7 @@ def get_background_job_stale_seconds() -> int:
 
 
 def get_background_job_sweep_interval_seconds() -> int:
-    """Return how often the scheduler scans for stale background jobs."""
+    """Return how often stale background jobs and due scheduled website imports are scanned."""
     return _get_positive_int_env(
         BACKGROUND_JOB_SWEEP_INTERVAL_SECONDS,
         300,
@@ -2485,7 +2485,7 @@ def get_workforce_preview_run_stale_seconds() -> int:
 
 
 def get_trigger_dispatcher_enabled() -> bool:
-    """Return whether the backend should start prepared trigger runs."""
+    """Return whether the backend starts prepared trigger runs and scheduled website imports."""
     return _get_bool_env(TRIGGER_DISPATCHER_ENABLED, True)
 
 
@@ -4521,25 +4521,40 @@ def get_deepdoc_local_pdf_enabled() -> bool:
 
 
 def get_read_file_pdf_remote_wait_seconds() -> int:
-    """Return the read and write timeout of ``read_file``'s one remote parse.
+    """Return the read and write budget ``extract_document`` shares between its remote parses.
 
     Only used when local DeepDoc is disabled, where this budget is the
     alternative to failing over to the text layer rather than to minutes of
-    local inference. It bounds the parse request itself: the token exchange has
-    its own 30 s budget, and connecting and waiting for a pool slot are added
-    on top, so it is not a total deadline. The default stays well inside a
-    600 s gateway timeout.
+    local inference; ``read_file`` and ``extract_text_from_document`` (in the
+    SaaS build, reading a file shared in Teams) both go through that entry
+    point. One remote parse uses it; a refusal that only says the service is out
+    of concurrency slots earns one more attempt when the service gave a usable
+    ``Retry-After`` and at least 30 s of the budget would be left after the
+    wait -- measured before it and again when it ends, so a thread that woke
+    late does not start an attempt too short to hold. That attempt gets what is
+    left of the budget as its HTTP read and write timeout -- a bound on each
+    wait for data, not on the transfer as a whole, so a document that keeps
+    moving can take longer than that. The budget covers those attempts and the
+    wait between them: the token exchange has its own 30 s budget, and
+    connecting and waiting for a pool slot are added on top, but the time the
+    first attempt spent on them is gone from what the retry has left, so it is
+    not a total deadline. The default stays well inside a 600 s gateway timeout.
     """
     return _get_positive_int_env(READ_FILE_PDF_REMOTE_WAIT_SECONDS, 90)
 
 
 def get_read_file_pdf_text_max_pages() -> int:
-    """Return how many pages ``read_file`` reads from a PDF's text layer."""
+    """Return how many pages ``extract_document`` reads from a PDF's text layer.
+
+    The text layer is read only with the local models off, and only for
+    ``extract_document`` callers (``read_file``, and
+    ``extract_text_from_document``); knowledge base import never reads it.
+    """
     return _get_positive_int_env(READ_FILE_PDF_TEXT_MAX_PAGES, 500)
 
 
 def get_read_file_pdf_text_timeout_seconds() -> int:
-    """Return how long ``read_file`` may spend reading a PDF's text layer."""
+    """Return how long ``extract_document`` may spend reading a PDF's text layer."""
     return _get_positive_int_env(READ_FILE_PDF_TEXT_TIMEOUT_SECONDS, 10)
 
 

@@ -157,6 +157,7 @@ from .task_lease_service import (
 )
 from .task_runtime import (
     FILE_OPERATION_ACCESS_VERSION_KEY,
+    MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
     TaskRuntimeExtensionError,
     build_task_runtime,
@@ -2566,6 +2567,11 @@ class AgentServiceManager:
 
         ``task_mode=ACTOR_INTERACTION`` permits reconstruction only after the
         channel boundary claims the exact waiting actor task as a new run.
+
+        ``task_mode=ACTOR_RESUME`` is reserved for ``resume_task``: it permits
+        reconstruction of a PAUSED actor task, but only
+        with a host-recomputed policy whose identity matches the persisted one
+        and whose stdio capability does not exceed the persisted one.
         """
         # Track whether this invocation already tried the worker-owned snapshot
         # boundary. Active-task reconstruction and normal creation must share
@@ -2618,16 +2624,39 @@ class AgentServiceManager:
                     f"Task {task_id} MCP actor policy does not match its durable identity"
                 )
             if (
-                task_mode is ChannelTaskMode.ACTOR_INTERACTION
+                task_mode
+                in {
+                    ChannelTaskMode.ACTOR_INTERACTION,
+                    ChannelTaskMode.ACTOR_RESUME,
+                }
                 and persisted_policy_identity is None
             ):
                 raise MCPBuiltinOAuthActorPolicyRequiredError(
                     f"Task {task_id} has no durable MCP actor policy identity"
                 )
+            if task_mode is ChannelTaskMode.ACTOR_RESUME:
+                persisted_stdio = (
+                    persisted_agent_config.get(
+                        MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY
+                    )
+                    if isinstance(persisted_agent_config, dict)
+                    else None
+                )
+                if mcp_runtime_authorization_policy.allow_builtin_stdio and (
+                    persisted_stdio is not True
+                ):
+                    raise MCPBuiltinOAuthActorPolicyMismatchError(
+                        f"Task {task_id} resume policy widens the persisted "
+                        "stdio capability"
+                    )
 
             bound_policy = self._mcp_actor_policies.get(task_id)
+            # ACTOR_RESUME leaves a differing binding alone here and lets the
+            # scheduled run replace it (``rebind_actor_policy``) once it owns
+            # the lease; every other mode refuses it.
             if (
-                bound_policy is not None
+                task_mode is not ChannelTaskMode.ACTOR_RESUME
+                and bound_policy is not None
                 and bound_policy != mcp_runtime_authorization_policy
             ):
                 raise MCPBuiltinOAuthActorPolicyMismatchError(
@@ -2659,7 +2688,15 @@ class AgentServiceManager:
                 task_mode is ChannelTaskMode.ACTOR_INTERACTION
                 and marked_status == TaskStatus.RUNNING
             )
-            if not (fresh_direct_build or actor_interaction_reconstruction):
+            actor_resume_reconstruction = (
+                task_mode is ChannelTaskMode.ACTOR_RESUME
+                and marked_status is TaskStatus.PAUSED
+            )
+            if not (
+                fresh_direct_build
+                or actor_interaction_reconstruction
+                or actor_resume_reconstruction
+            ):
                 raise MCPBuiltinOAuthActorPolicyRequiredError(
                     f"Task {task_id} actor-marked reuse or reconstruction is unsupported"
                 )
@@ -3820,6 +3857,25 @@ class AgentServiceManager:
                 task_id,
                 connector_runtime_turn_id,
             )
+
+    def rebind_actor_policy(
+        self, task_id: int, policy: MCPBuiltinOAuthActorPolicy
+    ) -> None:
+        """Replace the task's actor policy with an already validated one.
+
+        Called by a resumed run that holds its lease. A cached agent was built
+        under the previous policy, so its tool config is switched and its
+        tools invalidated.
+        """
+
+        if self._mcp_actor_policies.get(task_id) == policy:
+            return
+        self._mcp_actor_policies[task_id] = policy
+        cached_agent = self._agents.get(task_id)
+        if cached_agent is not None:
+            if cached_agent.tool_config is not None:
+                cached_agent.tool_config.set_mcp_runtime_authorization_policy(policy)
+            cached_agent.invalidate_tools()
 
     def _sync_mcp_actor_execution_identity(
         self,

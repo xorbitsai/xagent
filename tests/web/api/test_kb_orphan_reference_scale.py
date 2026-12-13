@@ -28,6 +28,8 @@ from xagent.web.api import kb as kb_module
 from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 test_env = kb_dir.test_env
 temp_uploads = kb_dir.temp_uploads
 

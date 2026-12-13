@@ -3488,7 +3488,7 @@ def test_issue_changes_report_every_field_with_author_and_time(monkeypatch):
     assert result["status"] == "success"
     michelle = {"account_id": "acc-m", "display_name": "Michelle"}
     zhaoxin = {"account_id": "acc-z", "display_name": "Zhaoxin"}
-    at_1, at_2 = "2026-12-01T10:00:00.000+0000", "2026-12-02T10:00:00.000+0000"
+    at_1, at_2 = "2026-12-01T10:00:00Z", "2026-12-02T10:00:00Z"
     assert result["changes"] == [
         {
             "history_id": "101",
@@ -3719,8 +3719,8 @@ def test_issue_changes_report_the_page_span_when_the_filter_drops_everything(
 
     assert result["changes"] == []
     assert result["fields_on_page"] == ["summary"]
-    assert result["oldest_history_at"] == "2026-12-01T10:00:00.000+0000"
-    assert result["newest_history_at"] == "2026-12-02T10:00:00.000+0000"
+    assert result["oldest_history_at"] == "2026-12-01T10:00:00Z"
+    assert result["newest_history_at"] == "2026-12-02T10:00:00Z"
 
 
 def test_issue_changes_window_starts_at_zero_when_one_side_is_not_text(monkeypatch):
@@ -3791,6 +3791,272 @@ def test_issue_changes_page_backward_from_the_latest_page(monkeypatch):
     assert latest["previous_start_at"] == 0
     assert [change["to"] for change in older["changes"]] == ["v1", "v2"]
     assert older["previous_start_at"] is None
+
+
+def _edit(created, to):
+    return {
+        "id": to,
+        "created": created,
+        "author": _MICHELLE,
+        "items": [{"field": "duedate", "fieldId": "duedate", "toString": to}],
+    }
+
+
+def test_issue_changes_report_times_in_utc(monkeypatch):
+    # Jira sends times in the site's zone (here Sydney, +11:00). A caller
+    # comparing them with a window in another zone misread them, so every
+    # time leaves the tool in UTC.
+    history = [
+        _edit("2026-12-04T18:13:48.855+1100", "a"),
+        _edit("2026-12-11T14:54:11.741+1100", "b"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1"))
+
+    assert [c["at"] for c in result["changes"]] == [
+        "2026-12-04T07:13:48Z",
+        "2026-12-11T03:54:11Z",
+    ]
+    assert result["oldest_history_at"] == "2026-12-04T07:13:48Z"
+    assert result["newest_history_at"] == "2026-12-11T03:54:11Z"
+    assert result["change_count"] == 2
+
+
+def test_issue_changes_keep_a_time_jira_sends_in_an_unknown_format(monkeypatch):
+    monkeypatch.setattr(jira, "_request", _changelog_request([_edit("yesterday", "a")]))
+
+    [change] = json.loads(jira.jira_list_issue_changes("ENG-1"))["changes"]
+
+    assert change["at"] == "yesterday"
+
+
+def test_issue_changes_keep_only_changes_inside_since_and_until(monkeypatch):
+    # The UAT case: a window in UTC+8, history in Sydney time. 18:13 Sydney
+    # on 4 Dec is 15:13 UTC+8, inside a window that opens at 11:50 UTC+8.
+    history = [
+        _edit("2026-12-04T14:00:00.000+1100", "before"),  # 11:00 UTC+8
+        _edit("2026-12-04T18:13:48.855+1100", "inside"),  # 15:13 UTC+8
+        _edit("2026-12-11T14:54:11.741+1100", "after"),  # 11:54 UTC+8
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1",
+            since="2026-12-04T11:50:00+08:00",
+            until="2026-12-11T11:50:00+08:00",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert [c["to"] for c in result["changes"]] == ["inside"]
+    assert result["change_count"] == 1
+    assert result["window"] == {
+        "since": "2026-12-04T03:50:00Z",
+        "until": "2026-12-11T03:50:00Z",
+    }
+    assert result["window_start_reached"] is True
+
+
+def test_issue_changes_say_when_older_pages_may_hold_the_window_start(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00.000+0000", "old"),
+        _edit("2026-12-05T10:00:00.000+0000", "mid"),
+        _edit("2026-12-06T10:00:00.000+0000", "new"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    latest = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:00Z")
+    )
+    older = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1",
+            limit=2,
+            start_at=latest["previous_start_at"],
+            since="2026-12-02T00:00:00Z",
+        )
+    )
+
+    assert [c["to"] for c in latest["changes"]] == ["mid", "new"]
+    assert latest["window_start_reached"] is False
+    assert [c["to"] for c in older["changes"]] == ["mid"]
+    assert older["window_start_reached"] is True
+
+
+def test_issue_changes_window_start_is_reached_on_the_oldest_page(monkeypatch):
+    monkeypatch.setattr(
+        jira, "_request", _changelog_request([_edit("2026-12-05T10:00:00Z", "a")])
+    )
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", since="2026-12-01T00:00:00Z")
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["a"]
+    assert result["window_start_reached"] is True
+
+
+def test_issue_changes_keep_changes_on_either_end_of_the_window(monkeypatch):
+    history = [
+        _edit("2026-12-04T03:49:59Z", "just before"),
+        _edit("2026-12-04T03:50:00.400Z", "at since"),
+        _edit("2026-12-11T03:50:00.400Z", "at until"),
+        _edit("2026-12-11T03:50:01Z", "just after"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", since="2026-12-04T03:50:00Z", until="2026-12-11T03:50:00Z"
+        )
+    )
+
+    # Compared to the second, as shown: a time taken from the result and
+    # passed back as until still covers the change it came from.
+    assert [c["to"] for c in result["changes"]] == ["at since", "at until"]
+
+
+def test_issue_changes_page_further_when_the_oldest_edit_is_at_since(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "older"),
+        _edit("2026-12-02T00:00:00Z", "at since"),
+        _edit("2026-12-03T00:00:00Z", "newer"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    at_since = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:00Z")
+    )
+    past_since = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-02T00:00:01Z")
+    )
+
+    # Another edit in the same second may sit on the older page.
+    assert at_since["window_start_reached"] is False
+    assert past_since["window_start_reached"] is True
+
+
+def test_issue_changes_name_no_fields_when_the_window_holds_nothing(monkeypatch):
+    history = [_edit("2026-12-01T10:00:00Z", "a")]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", fields=["assignee"], since="2026-12-05T00:00:00Z"
+        )
+    )
+
+    assert result["changes"] == []
+    assert result["change_count"] == 0
+    assert "fields_on_page" not in result
+
+
+def test_issue_changes_keep_an_unreadable_time_inside_any_window(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "outside"),
+        _edit("yesterday", "unreadable"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", since="2026-12-05T00:00:00Z", until="2026-12-06T00:00:00Z"
+        )
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["unreadable"]
+
+
+def test_issue_changes_name_only_in_window_fields_when_the_filter_misses(
+    monkeypatch,
+):
+    history = [
+        {
+            "created": "2026-12-01T10:00:00Z",
+            "author": _MICHELLE,
+            "items": [{"field": "labels", "toString": "old"}],
+        },
+        _edit("2026-12-06T10:00:00Z", "a"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes(
+            "ENG-1", fields=["assignee"], since="2026-12-05T00:00:00Z"
+        )
+    )
+
+    assert result["fields_on_page"] == ["duedate"]
+
+
+def test_issue_changes_take_until_alone(monkeypatch):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "before"),
+        _edit("2026-12-06T10:00:00Z", "after"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", until="2026-12-05T00:00:00Z")
+    )
+
+    assert [c["to"] for c in result["changes"]] == ["before"]
+    assert result["window"] == {"until": "2026-12-05T00:00:00Z"}
+    assert "window_start_reached" not in result
+
+
+def test_issue_changes_window_start_unknown_when_the_oldest_time_is_unreadable(
+    monkeypatch,
+):
+    history = [
+        _edit("2026-12-01T10:00:00Z", "older"),
+        _edit("yesterday", "unreadable"),
+        _edit("2026-12-06T10:00:00Z", "newer"),
+    ]
+    monkeypatch.setattr(jira, "_request", _changelog_request(history))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", limit=2, since="2026-12-05T00:00:00Z")
+    )
+
+    assert result["window_start_reached"] is False
+
+
+def test_issue_changes_name_an_out_of_range_window_as_such(monkeypatch):
+    monkeypatch.setattr(jira, "_request", _changelog_request([]))
+
+    result = json.loads(
+        jira.jira_list_issue_changes("ENG-1", since="0001-01-01T00:00:00+01:00")
+    )
+
+    assert result["status"] == "error"
+    assert "out of the supported date range" in result["message"]
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"since": "2026-12-04T11:50:00"},
+        {"until": "2026-12-04"},
+        {"since": "last week"},
+        {"since": "2026-12-05T00:00:00Z", "until": "2026-12-04T00:00:00Z"},
+        {"since": "0001-01-01T00:00:00+01:00"},
+    ],
+)
+def test_issue_changes_reject_a_window_without_a_zone_or_out_of_order(
+    monkeypatch, window
+):
+    def no_request(*args, **kwargs):
+        raise AssertionError("must not call Jira")
+
+    monkeypatch.setattr(jira, "_request", no_request)
+
+    result = json.loads(jira.jira_list_issue_changes("ENG-1", **window))
+
+    assert result["status"] == "error"
+    assert "since" in result["message"] or "until" in result["message"]
 
 
 def test_issue_changes_return_bounded_json_when_page_exceeds_output_cap(monkeypatch):
@@ -7456,6 +7722,7 @@ def test_create_issue_retries_without_description_the_screen_lacks(monkeypatch):
             _recent_page(),
             _screen_rejects_description(),
             MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7470,7 +7737,7 @@ def test_create_issue_retries_without_description_the_screen_lacks(monkeypatch):
     assert result["issue"]["key"] == "ENG-12"
     assert "created without it" in result["description_dropped"]
     assert "not on the appropriate screen" in result["description_dropped"]
-    first, retry = mock_request.call_args_list[1:]
+    first, retry = mock_request.call_args_list[1:3]
     assert first.kwargs["json"]["fields"]["description"] == "Steps"
     assert "description" not in retry.kwargs["json"]["fields"]
     assert retry.kwargs["json"]["fields"]["summary"] == "New bug"
@@ -7601,6 +7868,7 @@ def test_create_issue_duplicate_check_does_not_wait_out_a_429(monkeypatch):
         side_effect=[
             MockResponse(status_code=429, headers={"Retry-After": "20"}),
             MockResponse(json_data={"key": "ENG-14", "id": "10014"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7614,7 +7882,8 @@ def test_create_issue_duplicate_check_does_not_wait_out_a_429(monkeypatch):
     assert result["status"] == "success"
     assert "429" in result["duplicate_check"]
     sleep.assert_not_called()
-    assert mock_request.call_count == 2
+    # The search, the create and the site-address lookup for the link.
+    assert mock_request.call_count == 3
 
 
 def test_create_issue_does_not_retry_when_other_fields_are_refused_too(monkeypatch):
@@ -7658,6 +7927,7 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
         side_effect=[
             _recent_page(_hit("ENG-5", "New bug")),
             MockResponse(status_code=429, headers={"Retry-After": "20"}),
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -7671,7 +7941,8 @@ def test_create_issue_excerpt_read_does_not_wait_out_a_429(monkeypatch):
     assert result["status"] == "duplicate"
     assert "429" in result["existing_issue"]["description_excerpt_error"]
     sleep.assert_not_called()
-    assert mock_request.call_count == 2
+    # The search, the excerpt read and the site-address lookup for the link.
+    assert mock_request.call_count == 3
 
 
 # ---------------------------------------------------------------------------
@@ -7991,6 +8262,8 @@ def _create_with_status(monkeypatch, status, *after_create):
             MockResponse(json_data={"issues": []}),
             MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
             *after_create,
+            # The site-address lookup for the link comes last.
+            MockResponse(json_data=[_SITE_A]),
         ]
     )
     monkeypatch.setattr(jira.requests, "request", mock_request)
@@ -8247,7 +8520,8 @@ def test_create_issue_does_not_move_an_issue_already_in_the_status(monkeypatch):
     assert result["status_set"] == "Backlog"
     assert "status_error" not in result
     assert len(_posts(mock_request)) == 1
-    assert mock_request.call_count == 3
+    # Search, create, status read and the site-address lookup for the link.
+    assert mock_request.call_count == 4
 
 
 def test_create_issue_reports_status_it_could_not_reach(monkeypatch):
@@ -8694,3 +8968,295 @@ def test_create_issue_duplicate_note_names_what_was_not_applied(
     )
 
     assert phrase in result["not_applied"]
+
+
+# --- The created or existing issue's web link (ITDEV-1623 UAT) ---------------
+
+
+def test_create_issue_returns_the_new_issues_web_link(monkeypatch):
+    # The site's own address comes from the accessible-resources lookup that
+    # already resolves an omitted cloud_id, so the link costs no extra call.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(
+                json_data={
+                    "key": "ENG-2",
+                    "id": "10002",
+                    "self": "https://api.atlassian.com/ex/jira/site-a/rest/api/2/issue/10002",
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-2"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_duplicate_returns_the_existing_issues_web_link(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["url"] == "https://acme.atlassian.net/browse/ENG-5"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_with_explicit_cloud_id_looks_up_the_site_address(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(json_data=[_SITE_A, _SITE_B]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            cloud_id="site-b",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue_url"] == "https://beta.atlassian.net/browse/ENG-2"
+    assert mock_request.call_args_list[2].kwargs["url"] == jira.ACCESSIBLE_RESOURCES_URL
+
+
+def test_create_issue_still_succeeds_when_the_site_address_is_unavailable(
+    monkeypatch,
+):
+    # The issue exists either way: a failed address lookup only leaves the
+    # link out.
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(status_code=500, json_data={"errorMessages": ["boom"]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            cloud_id="site-a",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["issue"]["key"] == "ENG-2"
+    assert "issue_url" not in result
+
+
+@pytest.mark.parametrize(
+    "site_url",
+    [None, "", "http://acme.atlassian.net", "javascript:alert(1)", 42],
+)
+def test_create_issue_leaves_out_a_link_built_on_an_unusable_site_address(
+    monkeypatch, site_url
+):
+    site = {"id": "site-a", "name": "Acme", "url": site_url}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[site]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_does_not_build_a_link_from_an_unexpected_key(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "../../admin", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_docstring_asks_for_the_link_in_the_reply():
+    doc = jira.jira_create_issue.__doc__ or ""
+    assert "issue_url" in doc
+    assert "existing_issue.url" in doc
+    assert "issue.self" in doc
+
+
+def test_create_issue_site_address_lookup_does_not_wait_out_a_429(monkeypatch):
+    # The link is a convenience: a rate-limited lookup leaves it out at once
+    # instead of holding the reply for the Retry-After.
+    sleep = Mock()
+    monkeypatch.setattr(jira.time, "sleep", sleep)
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(status_code=429, headers={"Retry-After": "20"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+    sleep.assert_not_called()
+    lookup = mock_request.call_args_list[2]
+    assert lookup.kwargs["url"] == jira.ACCESSIBLE_RESOURCES_URL
+    assert lookup.kwargs["timeout"] == jira.DUPLICATE_CHECK_TIMEOUT_SECONDS
+
+
+def test_create_issue_link_drops_a_trailing_slash_on_the_site_address(monkeypatch):
+    site = {"id": "site-a", "name": "Acme", "url": "https://acme.atlassian.net/"}
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[site]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-2"
+
+
+@pytest.mark.parametrize("key", ["ENG-2/x", "ENG-2 ", "eng-2", "ENG-"])
+def test_create_issue_link_needs_the_whole_key_to_be_an_issue_key(monkeypatch, key):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": key, "id": "10002"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_duplicate_with_explicit_cloud_id_links_that_site(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+            MockResponse(json_data=[_SITE_A, _SITE_B]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["existing_issue"]["url"] == "https://beta.atlassian.net/browse/ENG-5"
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_leaves_out_the_link_when_the_cloud_id_is_not_listed(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data={"issues": []}),
+            MockResponse(json_data={"key": "ENG-2", "id": "10002"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-b"
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "issue_url" not in result
+
+
+def test_create_issue_retry_without_description_links_the_created_issue(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            _recent_page(),
+            _screen_rejects_description(),
+            MockResponse(json_data={"key": "ENG-12", "id": "10012"}),
+            MockResponse(json_data=[_SITE_A]),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", cloud_id="site-a"
+        )
+    )
+
+    assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-12"
+    assert mock_request.call_count == 4

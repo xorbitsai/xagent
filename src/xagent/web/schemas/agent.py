@@ -1,7 +1,8 @@
 """Shared agent request/response schema pieces."""
 
 import unicodedata
-from typing import Annotated, List, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import AfterValidator, BaseModel, Field, StrictInt
 
@@ -77,3 +78,53 @@ PromptContextFieldList = Annotated[
     Field(max_length=PROMPT_CONTEXT_MAX_FIELDS),
     AfterValidator(_unique_field_names),
 ]
+
+
+def _assume_utc(value: datetime) -> datetime:
+    # SQLite returns ``DateTime(timezone=True)`` columns without an offset;
+    # the stored value is UTC (``func.now()``).
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+# A recorded time, always sent in UTC.
+UtcDatetime = Annotated[datetime, AfterValidator(_assume_utc)]
+
+
+class AgentVersionSummary(BaseModel):
+    """One version of an agent's versioned fields, without its content.
+
+    ``changed_fields`` names the versioned fields that differ from the next
+    older version; the agent's oldest version lists none. The actor's key
+    prefix is stored but not returned: read-only readers of an agent's detail
+    do not see its owner's key prefixes there either.
+    """
+
+    version_no: int
+    kind: str
+    created_at: UtcDatetime
+    actor_kind: str
+    actor_user_id: Optional[int]
+    actor_source: Optional[str]
+    changed_fields: List[str]
+
+
+class AgentVersionList(BaseModel):
+    """A page of an agent's versions, newest first."""
+
+    # Largest version number of the agent; 0 when it has no versions.
+    current_version_no: int
+    items: List[AgentVersionSummary]
+
+
+class AgentVersionDetail(AgentVersionSummary):
+    """One version with the eight versioned fields as stored (``content``)
+    and, for each of them, the JSON text of its canonical form
+    (``canonical``, ``agent_versions.canonical_text``). Two versions have
+    the same value for a field exactly when their ``canonical`` texts are
+    equal: the comparison a write uses to decide whether it records a
+    version."""
+
+    content: Dict[str, Any]
+    canonical: Dict[str, str]

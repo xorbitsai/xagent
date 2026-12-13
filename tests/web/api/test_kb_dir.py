@@ -24,6 +24,8 @@ from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.services.managed_file_ref import ManagedFileRef
 
+pytestmark = pytest.mark.usefixtures("recrawl_schedule_store")
+
 
 @pytest.fixture(scope="function")
 def test_env():

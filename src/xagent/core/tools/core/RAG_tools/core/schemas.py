@@ -1218,10 +1218,11 @@ class IngestionStepResult(BaseModel):
     )
 
 
-# A failure the pipeline can name as a class of its own. This one says the
-# document was not parsed because recognition was unavailable, not because of
-# the document, so a caller may prefer waiting for the service over failing the
-# import outright.
+# A failure the pipeline can name as a class of its own: the document was not
+# parsed because the remote recognition step failed, whatever the cause -- a
+# service that was busy or unreachable, or one that refused this document. What
+# that says about another run is what ``retryable`` on the result carries, so a
+# caller can prefer waiting for the service over failing the import outright.
 DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE: str = "deepdoc_remote_unavailable"
 
 # How that failure reads: one clean sentence around the provider's path-free
@@ -1284,9 +1285,9 @@ class IngestionResult(BaseModel):
         None,
         description=(
             "Machine-readable failure class, when the pipeline has one: "
-            f"``{DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE}`` when the document was "
-            "not parsed because recognition was unavailable rather than because "
-            "of the document itself"
+            f"``{DEEPDOC_REMOTE_UNAVAILABLE_ERROR_CODE}`` when the remote "
+            "recognition step failed and the document was not parsed; whether "
+            "another run could succeed is what ``retryable`` says"
         ),
     )
     retryable: Optional[bool] = Field(

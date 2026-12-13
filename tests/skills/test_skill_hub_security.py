@@ -10,6 +10,7 @@ import zipfile
 import pytest
 from fastapi import HTTPException
 
+from tests.shared.personal_skill_tables import personal_skill_tables
 from xagent.web.api.skill_hub import (
     _MAX_ARCHIVE_ENTRIES,
     _MAX_SKILL_FILE_PATH_CHARS,
@@ -611,8 +612,15 @@ def _stub_write_and_manager(monkeypatch, skill_hub):
     async def _scoped(*args):
         return _Manager()
 
+    async def _in_place(db, user_id, operation):
+        # The stubbed write needs no worker Session.
+        from types import SimpleNamespace
+
+        return operation(db, SimpleNamespace(id=user_id))
+
     monkeypatch.setattr(skill_hub, "_write_personal_skill", _fake_write)
     monkeypatch.setattr(skill_hub, "_get_scoped_manager", _scoped)
+    monkeypatch.setattr(skill_hub, "_run_personal_write", _in_place)
     return written
 
 
@@ -864,13 +872,12 @@ class TestNoGhostRows:
         from sqlalchemy.orm import sessionmaker
 
         from xagent.web.models.database import Base
-        from xagent.web.models.skill import UserSkill, UserSkillFile
         from xagent.web.models.user import User
 
         engine = create_engine(f"sqlite:///{tmp_path / 'skills.db'}")
         Base.metadata.create_all(
             engine,
-            tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__],
+            tables=personal_skill_tables(),
         )
         session_factory = sessionmaker(bind=engine)
         db = session_factory()
@@ -1260,13 +1267,12 @@ class TestDuplicateNameRace:
         from sqlalchemy.orm import sessionmaker
 
         from xagent.web.models.database import Base
-        from xagent.web.models.skill import UserSkill, UserSkillFile
         from xagent.web.models.user import User
 
         engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}")
         Base.metadata.create_all(
             engine,
-            tables=[User.__table__, UserSkill.__table__, UserSkillFile.__table__],
+            tables=personal_skill_tables(),
         )
         factory = sessionmaker(bind=engine)
         with factory() as db:

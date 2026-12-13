@@ -1,9 +1,10 @@
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { ChevronDown, ChevronUp, Copy, Check, Laptop } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import {
   TraceEventRenderer,
+  useTraceHasVisibleContent,
   getFriendlyToolName,
   getRawToolName,
   isAgentProgressEvent,
@@ -86,6 +87,8 @@ interface TraceEvent {
   tool_name?: string;
   result_type?: string;
 }
+
+const NO_TRACE_EVENTS: TraceEvent[] = [];
 
 function publicToolEvents(events: TraceEvent[] | undefined): TraceEvent[] {
   if (!Array.isArray(events)) return [];
@@ -410,7 +413,12 @@ export function ChatMessage({
   const router = useRouter();
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
-  const traceEvents = toolCallsOnly ? publicToolEvents(allTraceEvents) : allTraceEvents;
+  // Memoized: the trace is processed both here (to tell whether it draws
+  // anything) and in TraceEventRenderer, each keyed on this array.
+  const traceEvents = useMemo(
+    () => toolCallsOnly ? publicToolEvents(allTraceEvents) : allTraceEvents,
+    [toolCallsOnly, allTraceEvents],
+  );
 
   const handleAgentClick = (agentId: string, agentName: string) => {
     router.push(getAgentTaskHref(agentId));
@@ -502,6 +510,16 @@ export function ChatMessage({
     processStatus,
     taskStatus,
     traceEvents,
+  });
+
+  // The status line below, then the answer, carry this turn's state, so the
+  // trace holds back a step that would only repeat it.
+  const traceHasVisibleContent = useTraceHasVisibleContent({
+    events: shouldShowProcess && !isUser ? traceEvents : NO_TRACE_EVENTS,
+    taskStatus: resolvedProcessStatus,
+    toolCallsOnly,
+    holdGenericStep: true,
+    hasExecutionPlanAction: Boolean(onOpenExecutionPlan),
   });
 
   // Once the turn has actually finished, the terminal event's own title
@@ -619,7 +637,8 @@ export function ChatMessage({
   // left to wrap. Bail out rather than emit an empty div: the timeline
   // separates children with space-y-*, so a childless wrapper still takes its
   // gap, and a stray rawContent would leave the copy button floating alone.
-  if (isProcessOnlyMessage && !shouldShowProcess) {
+  // A trace whose every step is still held back draws nothing either.
+  if (isProcessOnlyMessage && (!shouldShowProcess || !traceHasVisibleContent)) {
     return null;
   }
 
@@ -631,6 +650,7 @@ export function ChatMessage({
           taskStatus={resolvedProcessStatus}
           toolCallsOnly={toolCallsOnly}
           collapseSteps={collapseProcessSteps}
+          holdGenericStep
           onOpenExecutionPlan={onOpenExecutionPlan}
           onAgentExecutionClick={onAgentExecutionClick}
         />

@@ -30,6 +30,8 @@ MIGRATION = (
     Path(__file__).parents[2]
     / "src/xagent/migrations/versions/20261119_add_agent_versions.py"
 )
+# Added to the table by later revisions.
+LATER_COLUMNS = {"restored_from_version_no"}
 
 
 @pytest.fixture(
@@ -52,12 +54,17 @@ def _create_schema_before_revision(connection: sa.Connection) -> None:
     Base.metadata.create_all(connection, tables=tables)
 
 
-def _assert_table_shape(connection: sa.Connection) -> None:
+def _assert_table_shape(
+    connection: sa.Connection, *, from_models: bool = False
+) -> None:
     inspector = sa.inspect(connection)
     columns = {c["name"]: c for c in inspector.get_columns(TABLE)}
-    assert set(columns) == {c.name for c in AgentVersion.__table__.columns}
+    later = set() if from_models else LATER_COLUMNS
+    assert set(columns) == {c.name for c in AgentVersion.__table__.columns} - later
     nullable = {name for name, column in columns.items() if column["nullable"]}
-    assert nullable == {"actor_user_id", "actor_key_prefix", "actor_source"}
+    assert nullable == {"actor_user_id", "actor_key_prefix", "actor_source"} | (
+        LATER_COLUMNS - later
+    )
 
     foreign_keys = {
         tuple(fk["constrained_columns"]): (
@@ -129,7 +136,7 @@ def test_upgrade_skips_a_table_created_from_the_models(engine: sa.Engine) -> Non
         Base.metadata.create_all(connection)
         migration.op = Operations(MigrationContext.configure(connection))
         migration.upgrade()
-        _assert_table_shape(connection)
+        _assert_table_shape(connection, from_models=True)
         migration.downgrade()
         migration.downgrade()
         assert TABLE not in sa.inspect(connection).get_table_names()

@@ -77,6 +77,9 @@ class ChannelTaskMode(StrEnum):
 
     DEFAULT = "default"
     ACTOR_INTERACTION = "actor_interaction"
+    # Only ``resume_task`` may pass this, with a policy the host resolver
+    # recomputed; channel task selection never accepts it.
+    ACTOR_RESUME = "actor_resume"
 
 
 class ChannelConfigurationError(RuntimeError):
@@ -788,6 +791,8 @@ def prepare_channel_task_no_commit(
     """Stage task selection/claim inside the caller-owned transaction."""
     if not isinstance(task_mode, ChannelTaskMode):
         raise ValueError("Unsupported channel task mode")
+    if task_mode is ChannelTaskMode.ACTOR_RESUME:
+        raise ValueError("Actor resume is not a channel task selection mode")
     if task_mode is ChannelTaskMode.ACTOR_INTERACTION:
         if active_task_id is None or active_task_id <= 0:
             raise ValueError("Actor interaction requires an active task")

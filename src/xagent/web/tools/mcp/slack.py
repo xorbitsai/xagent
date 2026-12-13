@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -464,6 +465,7 @@ def _request(
     retry_on_429: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     deadline: float | None = None,
+    body_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Call a Slack Web API method.
 
@@ -485,6 +487,10 @@ def _request(
     budget being spent), each attempt including its whole body must finish
     by the deadline (see _request_by_deadline), and a 429 is waited out only
     if the retry still gets MIN_REQUEST_SECONDS afterwards.
+    body_deadline (a time.monotonic() value) only requires each attempt,
+    body included, to finish by then, without deadline's other rules: an
+    optional lookup with its own short budget may still start with little
+    of it left, but must not run past it.
     """
     for attempt in (0, 1):
         # Re-read immediately before every network attempt. A policy can
@@ -519,10 +525,11 @@ def _request(
             "timeout": attempt_timeout,
         }
         try:
-            if deadline is None:
+            bounds = [d for d in (deadline, body_deadline) if d is not None]
+            if not bounds:
                 response = requests.request(**request_kwargs)
             else:
-                response = _request_by_deadline(path, request_kwargs, deadline)
+                response = _request_by_deadline(path, request_kwargs, min(bounds))
         except requests.Timeout:
             if deadline is None or attempt_timeout >= timeout:
                 raise
@@ -549,10 +556,13 @@ def _request(
             and retry_after is not None
             and 0 < retry_after <= MAX_RETRY_AFTER_SECONDS
             # Wait only if the retry still has time to run before the
-            # caller's deadline.
+            # caller's deadline, and could still finish by body_deadline.
             and (
                 deadline is None
                 or time.monotonic() + retry_after + MIN_REQUEST_SECONDS <= deadline
+            )
+            and (
+                body_deadline is None or time.monotonic() + retry_after < body_deadline
             )
         ):
             time.sleep(retry_after)
@@ -1015,6 +1025,30 @@ _USER_MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)(?:\|([^>]*))?>")
 _CHANNEL_MENTION_RE = re.compile(r"<#([CG][A-Z0-9]+)(?:\|([^>]*))?>")
 
 
+def _message_time(ts: Any) -> str | None:
+    """When a message was posted, as UTC ISO 8601 ("2024-03-09T16:00:00Z").
+
+    A Slack ts is the posting time in epoch seconds plus a sequence suffix,
+    so this needs no lookup. None for a missing or malformed ts.
+    """
+    if not isinstance(ts, str) or not _SLACK_TS_PATTERN.fullmatch(ts):
+        return None
+    try:
+        posted = datetime.fromtimestamp(int(ts.split(".", 1)[0]), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return posted.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _with_time(entry: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``entry`` with its "time" when its ts gives one."""
+    timed = dict(entry)
+    posted_at = _message_time(entry.get("ts"))
+    if posted_at:
+        timed["time"] = posted_at
+    return timed
+
+
 class _ReadableReferences:
     """Turns the ids and timestamps a read returns into what a reader can use:
     the channel's name, each sender's name, and a permalink to each message.
@@ -1070,12 +1104,24 @@ class _ReadableReferences:
                 params=params,
                 retry_on_429=False,
                 timeout=min(LOOKUP_TIMEOUT_SECONDS, remaining),
-                # Within a search, the search's deadline bounds each
-                # lookup's body too, not only when it may start.
+                # Within a search, the search's deadline decides whether a
+                # lookup may still start. Whether in a search or not, the
+                # lookups' own budget (never past the search's deadline)
+                # bounds each lookup's body too, so a body that keeps
+                # arriving cannot hold back a read that has its messages.
                 deadline=self._outer_deadline,
+                body_deadline=self._deadline,
             )
         except _SlackChannelAccessDenied:
             raise
+        except _SlackTimeBudgetError:
+            # The lookups' budget ran out during this lookup, or within a
+            # search the search's deadline left no time to start or finish
+            # it. Either way the error's message is about a search's limit,
+            # which a history or replies read does not have.
+            logger.info("Slack reference lookups stopped: time budget spent")
+            self._lookups_disabled = True
+            return None
         except _SlackAPIError as exc:
             if exc.code in _PER_ITEM_LOOKUP_ERRORS:
                 # About this one user: try the next.
@@ -1199,7 +1245,7 @@ class _ReadableReferences:
         """
         if thread_ts is None:
             thread_ts = entry.get("thread_ts")
-        readable = dict(entry)
+        readable = _with_time(entry)
         mentions: list[dict[str, str]] = []
         readable["text"] = self.text(entry.get("text"), mentions)
         if mentions:
@@ -1248,13 +1294,18 @@ def slack_get_channel_history(
     its sender's "user_name" and a "permalink"; mentions inside "text" are
     rewritten to "@name" / "#name", and a message whose text mentioned people
     lists them in "mentions" ({"id", "name"}). Sender names need the token's
-    users:read scope; without it messages keep only the "user" id.
+    users:read scope; without it messages keep only the "user" id. Each
+    message also has "time": when it was posted, in UTC (ISO 8601, e.g.
+    "2024-03-09T16:00:00Z").
     Citing rule: when your answer mentions a channel, person or message,
     write the channel as "#" + channel_name, the person by user_name, and the
     message as a Markdown link to its permalink (e.g. "[the deploy
-    thread](permalink)"). Never show the user any raw Slack id (C…, G…, D…,
-    U…, W…) or a message "ts"; if a name or permalink is missing, describe
-    the channel, person or message in words instead.
+    thread](permalink)"). To say when a message was posted, use its "time":
+    in the user's timezone when you know it, otherwise in UTC (e.g. "Mar 9,
+    16:00 UTC"). Never show the user
+    any raw Slack id (C…, G…, D…, U…, W…) or a message "ts"; if a name or
+    permalink is missing, describe the channel, person or message in words
+    instead.
     Membership rule: this connector reads with a bot token, and a bot can
     read a public channel only while it is a member. A public channel that
     slack_list_channels returned with is_member false cannot be read yet:
@@ -1340,8 +1391,8 @@ def slack_get_thread_replies(
     the next page of replies.
     If the bot isn't a member of the channel, see
     slack_get_channel_history's membership rule.
-    The result carries the same "channel_name", "user_name" and "permalink"
-    fields as slack_get_channel_history; follow its citing rule.
+    The result carries the same "channel_name", "user_name", "permalink" and
+    "time" fields as slack_get_channel_history; follow its citing rule.
     """
     try:
         channel_id = _resolve_channel_id(channel)
@@ -1540,8 +1591,8 @@ def slack_search_messages(
     (see slack_list_channels / slack_list_direct_messages) — but only for
     conversations in scope (see slack_get_channel_history's scope rule),
     never as a sweep over everything a listing returned.
-    Matches carry the same "channel_name", "user_name" and "permalink" fields
-    as slack_get_channel_history; follow its citing rule. `query` is matched
+    Matches carry the same "channel_name", "user_name", "permalink" and "time"
+    fields as slack_get_channel_history; follow its citing rule. `query` is matched
     against the raw message text, where a mentioned person appears as
     "<@U…>", not as the "@name" the read results show; to find messages
     mentioning someone, search for their id (from "mentions" or "user").
@@ -1759,11 +1810,12 @@ def slack_search_messages(
             # as Slack gave them. After a rate limit the channel name is
             # still looked up (another method, one bounded request that is
             # never retried): the model has to name what was not searched.
+            # "time" needs no Slack call, so the matches still get it.
             return _success(
                 **refs.channel_fields(
                     with_name=isinstance(scan_error, _SlackRateLimitError)
                 ),
-                matches=matches[:max_matches],
+                matches=[_with_time(match) for match in matches[:max_matches]],
                 truncated=truncated,
                 **partial,
             )

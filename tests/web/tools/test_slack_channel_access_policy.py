@@ -428,7 +428,7 @@ def test_policy_read_gets_names_and_permalinks_without_touching_other_channels(
     # up (that request would be denied and is not the user's to read).
     _install_policy(monkeypatch)
 
-    def respond(*, method, url, headers, params, json, timeout):
+    def respond(*, method, url, headers, params, json, timeout, stream=False):
         path = url.rsplit("/", 1)[-1]
         payload = {
             "auth.test": {"ok": True, "url": "https://acme.slack.com/"},

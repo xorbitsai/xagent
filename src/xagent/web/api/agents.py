@@ -13,6 +13,7 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Path,
     Query,
     Request,
     UploadFile,
@@ -43,7 +44,13 @@ from ..models.database import get_db, release_db_connection_if_clean
 from ..models.model import Model as DBModel
 from ..models.task import Task, preview_task_agent_matches, preview_task_flag
 from ..models.user import User
-from ..schemas.agent import PromptContextFieldDeclaration, PromptContextFieldList
+from ..schemas.agent import (
+    AgentVersionDetail,
+    AgentVersionList,
+    PromptContextFieldDeclaration,
+    PromptContextFieldList,
+    UtcDatetime,
+)
 from ..schemas.agent_api_key import (
     APIKeyGenerateResponse,
     APIKeyMetadataResponse,
@@ -51,7 +58,7 @@ from ..schemas.agent_api_key import (
 )
 from ..schemas.widget import WidgetAllowedDomain
 from ..services import agent_prompt as agent_prompt_service
-from ..services import config_operations
+from ..services import agent_versions, config_operations
 from ..services.agent_access import (
     AccessibleAgent,
     accessible_agent_permissions,
@@ -212,6 +219,8 @@ class AgentResponse(BaseModel):
     allowed_domains: List[str]
     share_enabled: bool
     share_updated_at: Optional[str]
+    # Largest version number of the agent's history; 0 when it has none.
+    current_version_no: int
     # False when an admin is viewing another user's agent read-only (#783 follow-up):
     # writes stay owner-only, so the builder disables editing instead of letting a
     # save fail with "Agent not found".
@@ -1039,8 +1048,8 @@ def read_agent_detail(
     read-only.
 
     ``(None, False)`` when the user may not read it or it does not exist.
-    Every endpoint that shows an agent's detail or history decides access
-    with this function.
+    The web endpoints that show an agent's detail or history decide access
+    with this function; ``/v1`` reads use ``AgentStore.get_owned_agent``.
     """
     store = AgentStore(db)
     response = store.get_agent_response(int(current_user.id), agent_id)
@@ -1093,7 +1102,7 @@ class AgentOperationResponse(BaseModel):
     """
 
     id: int
-    created_at: datetime
+    created_at: UtcDatetime
     action: str
     target_type: str
     agent_id: int | None
@@ -1143,6 +1152,64 @@ async def list_agent_operations(
         logger.exception("Failed to list operations of agent %s", agent_id)
         raise HTTPException(
             status_code=500, detail="Failed to list agent operations"
+        ) from None
+
+
+# ``agent_versions.version_no`` is a 32-bit integer column.
+VERSION_NO_MAX = 2**31 - 1
+
+
+@router.get("/{agent_id}/versions", response_model=AgentVersionList)
+def list_agent_versions(
+    agent_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1, le=OPERATIONS_MAX_PAGE),
+    size: int = Query(50, ge=1, le=100),
+) -> AgentVersionList:
+    """Versions of an agent, newest first; empty for an agent without any.
+
+    Readable by whoever may read the agent's detail (``read_agent_detail``);
+    anyone else gets the same 404 as the detail endpoint.
+    """
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return AgentVersionList.model_validate(
+            agent_versions.version_page(db, agent_id, page=page, size=size)
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to list versions of agent %s", agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to list agent versions"
+        ) from None
+
+
+@router.get("/{agent_id}/versions/{version_no}", response_model=AgentVersionDetail)
+def get_agent_version(
+    agent_id: int,
+    version_no: int = Path(gt=0, le=VERSION_NO_MAX),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AgentVersionDetail:
+    """One version of an agent with its content; access as for the list."""
+    try:
+        response, _readonly = read_agent_detail(db, current_user, agent_id)
+        if response is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        version = agent_versions.get_agent_version(db, agent_id, version_no)
+        if version is None:
+            raise HTTPException(status_code=404, detail="Version not found")
+        return AgentVersionDetail.model_validate(version)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to read version %s of agent %s", version_no, agent_id)
+        raise HTTPException(
+            status_code=500, detail="Failed to read agent version"
         ) from None
 
 

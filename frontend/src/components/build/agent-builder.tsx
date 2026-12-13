@@ -18,7 +18,7 @@ import {
 } from "@/lib/background-jobs"
 import { getApiUrl } from "@/lib/utils"
 import { isBuiltinModel, getModelSourceLabel } from "@/lib/models"
-import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy } from "lucide-react"
+import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy, History, ListChecks } from "lucide-react"
 import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import { OfficialMcpSettingsDialog, type AppIntegration } from "@/components/mcp/official-mcp-settings-dialog"
 import { NeedsReconnectBadge } from "@/components/mcp/needs-reconnect-badge"
@@ -74,6 +74,8 @@ import { useAgentBuilderSettingsExtension } from "@/lib/agent-builder-settings-e
 import { getAgentTaskHref } from "@/lib/agent-ui-access"
 import { PromptContextFieldsEditor } from "./prompt-context-fields-editor"
 import { AgentFlowView } from "./agent-flow-view"
+import { AgentHistoryPanel } from "./agent-history-panel"
+import { AgentActivityPanel } from "./agent-activity-panel"
 import { useBuilderCatalog, type AgentModelConfig, type Model } from "./use-builder-catalog"
 import { BuilderListStatus } from "./builder-list-status"
 import {
@@ -271,6 +273,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   useEffect(() => {
     localAgentIdRef.current = localAgentId
   }, [localAgentId])
+  // Advanced after every successful agent write made from this page; Activity reloads on it.
+  const [writeCount, setWriteCount] = useState(0)
+  // Advanced after every successful AI-assistant write; History reloads on it as well as on the version number.
+  const [assistantWriteCount, setAssistantWriteCount] = useState(0)
   const [visibility, setVisibility] = useState<"team" | "admins">("team")
   // Agent ownership: personal (team_id NULL) is the default; "team" reveals the
   // visibility sub-option and drives promote/demote calls on save.
@@ -318,7 +324,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // flow resolves, whichever way it resolves.
   const pendingCreationDialogRef = useRef(false)
   const [showAIAssistant, setShowAIAssistant] = useState(false)
-  const [viewMode, setViewMode] = useState<"config" | "flow">("config")
+  const [viewMode, setViewMode] = useState<"config" | "flow" | "history" | "activity">("config")
   const [configSynced, setConfigSynced] = useState(false)
   const [notFound, setNotFound] = useState(false)
   // Admin viewing another user's agent: writes are owner-only, so the whole
@@ -1473,6 +1479,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       }
       const agent = await res.json().catch(() => ({}))
       toast.success(t("builds.configForm.promoteTeam.success"))
+      setWriteCount((n) => n + 1)
       return { team_id: agent?.team_id ?? null, visibility: agent?.visibility ?? visibility }
     }
 
@@ -1484,6 +1491,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         const body = await res.json().catch(() => ({}))
         throw new Error(body?.detail?.message ?? body?.detail ?? t("builds.editor.error.unknown"))
       }
+      setWriteCount((n) => n + 1)
       return { team_id: null, visibility: "team" }
     }
 
@@ -1635,11 +1643,14 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       })
 
       if (response.ok) {
+        setWriteCount((n) => n + 1)
         const savedAgent = await response.json()
         if (submittedHostSettings) builderSettings.markSaved?.(submittedHostSettings)
         setPromptContextFields(draftsFromDeclarations(promptContextPayload))
         setPromptContextSaveAttempted(false)
         if (isEditMode) {
+          // The save is stored even if the ownership change below fails, so record its version now.
+          setOriginalData((current: any) => ({ ...current, current_version_no: savedAgent.current_version_no }))
           const trimmedName = name.trim()
           const trimmedDesc = description.trim()
           const trimmedInstr = instructions.trim()
@@ -1670,6 +1681,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             skills: selectedSkills,
             tool_categories: finalToolCategories,
             logo_url: savedAgent.logo_url,
+            current_version_no: savedAgent.current_version_no,
             ...(ownershipResult ?? {}),
           })
           // Re-seed selectedMcpServers to match: see
@@ -1770,6 +1782,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       })
 
       if (response.ok) {
+        setWriteCount((n) => n + 1)
         setOriginalData({
           ...originalData,
           status: "published",
@@ -1800,6 +1813,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       })
 
       if (response.ok) {
+        setWriteCount((n) => n + 1)
         setOriginalData({
           ...originalData,
           status: "draft",
@@ -1829,6 +1843,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       })
 
       if (response.ok) {
+        setWriteCount((n) => n + 1)
         toast.success(t("builds.editor.success.published"))
         setShowSuccessDialog(false)
         if (failedStagedTriggers.length === 0) {
@@ -2071,6 +2086,33 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             <Workflow className="h-3 w-3" />
             {t("builds.editor.viewTabs.flow")}
           </button>
+          {/* History and activity exist only for a saved agent; read-only viewers see them too. */}
+          {isEditMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => setViewMode("history")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors",
+                  viewMode === "history" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <History className="h-3 w-3" />
+                {t("builds.editor.viewTabs.history")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("activity")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors",
+                  viewMode === "activity" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <ListChecks className="h-3 w-3" />
+                {t("builds.editor.viewTabs.activity")}
+              </button>
+            </>
+          )}
         </div>
         <div className="flex max-w-full flex-1 flex-wrap items-center justify-end gap-2 xl:gap-4">
           {readOnly ? (
@@ -2191,7 +2233,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         </div>
       )}
 
-      <fieldset disabled={readOnly} className={viewMode === "flow" ? "hidden" : "contents"}>
+      <fieldset disabled={readOnly} className={viewMode === "config" ? "contents" : "hidden"}>
       <div className="space-y-6">
         {/* Logo Upload: a distribution's avatar panel stands in for it. */}
         {builderSettings.avatarPanel ?? (
@@ -3012,6 +3054,17 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       </div>
     </fieldset>
 
+      {viewMode === "history" && localAgentId && (
+        <AgentHistoryPanel
+          agentId={localAgentId}
+          refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
+        />
+      )}
+
+      {viewMode === "activity" && localAgentId && (
+        <AgentActivityPanel agentId={localAgentId} refreshKey={writeCount} />
+      )}
+
       {viewMode === "flow" && (
         <div className="flex flex-col overflow-hidden rounded-xl border bg-background" style={{ height: "min(76vh, 980px)" }}>
           <AgentFlowView
@@ -3147,6 +3200,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               modelConfig, selectedKbs, selectedSkills, selectedToolCategories
             }}
             onUpdateConfig={(updates) => {
+              setWriteCount((n) => n + 1)
+              setAssistantWriteCount((n) => n + 1)
               if (updates.id !== undefined) {
                 if (!localAgentId) void bindPreviewTask(updates.id)
                 const id = updates.id.toString()

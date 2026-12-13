@@ -58,7 +58,8 @@ class ComputerToolArgs(BaseModel):
     expected_frame_id: str | None = Field(
         default=None,
         description=(
-            "Frame ID that the action was planned against. Required for every "
+            "Frame ID that the action was planned against, passed as this "
+            "top-level argument (never inside metadata). Required for every "
             "state-changing call; omit for observe or screenshot."
         ),
     )
@@ -90,7 +91,14 @@ class ComputerToolArgs(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_preview_shapes(cls, value: Any) -> Any:
-        """Lift legacy nested shapes without exposing them in the JSON schema."""
+        """Lift legacy nested shapes without exposing them in the JSON schema.
+
+        ``expected_frame_id`` is also lifted out of the legacy ``actions[0]``
+        object and out of ``metadata``. Some tool-calling models file it under
+        ``metadata`` because observations carry their control fields there;
+        the frame is still checked against the current observation, so lifting
+        it keeps the stale-frame guard intact.
+        """
 
         if not isinstance(value, Mapping):
             return value
@@ -104,6 +112,18 @@ class ComputerToolArgs(BaseModel):
                 )
             normalized.setdefault(normalized_key, item)
 
+        def lift_frame_id(source: dict[str, Any], location: str) -> None:
+            frame_id = source.pop("expected_frame_id", None)
+            if frame_id is None:
+                return
+            top_level_frame_id = normalized.get("expected_frame_id")
+            if top_level_frame_id is None:
+                normalized["expected_frame_id"] = frame_id
+            elif top_level_frame_id != frame_id:
+                raise ValueError(
+                    f"{location} expected_frame_id conflicts with the top-level value"
+                )
+
         if "actions" in normalized:
             raw_actions = normalized.pop("actions")
             if (
@@ -113,15 +133,7 @@ class ComputerToolArgs(BaseModel):
             ):
                 raise ValueError("actions must contain exactly one action object")
             nested = dict(raw_actions[0])
-            nested_frame_id = nested.pop("expected_frame_id", None)
-            if nested_frame_id is not None:
-                top_level_frame_id = normalized.get("expected_frame_id")
-                if top_level_frame_id is None:
-                    normalized["expected_frame_id"] = nested_frame_id
-                elif top_level_frame_id != nested_frame_id:
-                    raise ValueError(
-                        "action expected_frame_id conflicts with the top-level value"
-                    )
+            lift_frame_id(nested, "action")
             for key, item in nested.items():
                 merge_nested_field(key, item)
         raw_action = normalized.get("action")
@@ -132,6 +144,11 @@ class ComputerToolArgs(BaseModel):
                 merge_nested_field(key, item)
         if "type" in normalized:
             merge_nested_field("type", normalized.pop("type"))
+        raw_metadata = normalized.get("metadata")
+        if isinstance(raw_metadata, Mapping) and "expected_frame_id" in raw_metadata:
+            metadata = dict(raw_metadata)
+            lift_frame_id(metadata, "metadata")
+            normalized["metadata"] = metadata
         raw_target = normalized.get("target")
         if isinstance(raw_target, str):
             # Tool-calling models commonly either copy an exposed element_id
@@ -387,7 +404,8 @@ class ComputerTool(BrowserTaskSessionMixin, AbstractBaseTool):
                     frame_id=current.frame_id,
                     error=(
                         "expected_frame_id is required for state-changing "
-                        "computer actions."
+                        "computer actions. Pass the latest frame_id as the "
+                        "top-level expected_frame_id argument."
                     ),
                 )
             else:

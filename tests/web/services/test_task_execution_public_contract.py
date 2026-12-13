@@ -110,6 +110,10 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # reports its own settlement from; None makes the resume create one. The
     # default keeps every other caller unchanged.
     ("turn_facts", None),
+    # Appended for the same reason: the policy ``resume_task`` validated for an
+    # actor-marked task, from which the resumed run binds its own execution
+    # identity. None for every other caller.
+    ("actor_resume_policy", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

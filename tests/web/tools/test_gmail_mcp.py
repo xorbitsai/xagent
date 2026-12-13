@@ -48,6 +48,20 @@ def _drafted_raw_message(users_mock):
     return _parse_message(base64.urlsafe_b64decode(raw))
 
 
+def test_read_labels_by_id_returns_the_label(monkeypatch):
+    users = Mock()
+    users.labels.return_value.get.return_value.execute.return_value = {
+        "id": "L1",
+        "name": "Receipts",
+    }
+    _mock_gmail_service(monkeypatch, users)
+
+    result = json.loads(gmail.gmail_read_labels("L1"))
+
+    assert result == {"status": "success", "label": {"id": "L1", "name": "Receipts"}}
+    users.labels.return_value.get.assert_called_once_with(userId="me", id="L1")
+
+
 def test_send_messages_without_attachments_still_works(monkeypatch):
     users = Mock()
     users.messages.return_value.send.return_value.execute.return_value = {"id": "m1"}

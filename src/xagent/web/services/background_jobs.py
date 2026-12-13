@@ -156,6 +156,42 @@ def get_non_terminal_background_job_by_idempotency_key(
     )
 
 
+def find_active_kb_ingest_job(
+    db: Session,
+    collection: str,
+    *,
+    job_types: tuple[str, ...] = (
+        BackgroundJobType.KB_INGEST_WEB.value,
+        BackgroundJobType.KB_INGEST_DOCUMENT.value,
+    ),
+) -> BackgroundJob | None:
+    """Return an unfinished ingest job that writes to ``collection``, if any.
+
+    Matching is by collection name only, never by account: an administrator
+    acting on another account's knowledge base resolves to a different storage
+    account than the one recorded on the job, so an account comparison would
+    miss it.
+
+    The collection name lives in the JSON payload and is compared in Python,
+    not in SQL, so the lookup does not depend on the database's JSON dialect.
+    Jobs whose payload is not a dict are skipped. Query errors propagate; they
+    are never treated as "no active job".
+    """
+    jobs = (
+        db.query(BackgroundJob)
+        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
+        .filter(BackgroundJob.job_type.in_(job_types))
+        .all()
+    )
+    for job in jobs:
+        payload = job.payload
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("collection") or "") == collection:
+            return job
+    return None
+
+
 def release_terminal_background_job_idempotency_key(
     db: Session,
     idempotency_key: str,

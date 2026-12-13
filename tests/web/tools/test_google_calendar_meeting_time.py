@@ -530,6 +530,15 @@ _EXCLUDED_CASES = [
     pytest.param(_event(eventType="focusTime"), "focus_time", id="focus-time"),
     pytest.param(
         _event(
+            start={"date": "2026-12-10"},
+            end={"date": "2026-12-11"},
+            eventType="focusTime",
+        ),
+        "focus_time",
+        id="all-day-focus-time",
+    ),
+    pytest.param(
+        _event(
             start={"date": "2026-12-11"},
             end={"date": "2026-12-12"},
             eventType="workingLocation",
@@ -1154,7 +1163,7 @@ def test_two_empty_dates_are_an_error(monkeypatch):
     assert requested == []
 
 
-def test_one_empty_date_still_needs_the_other(monkeypatch):
+def test_an_empty_start_date_is_a_format_error(monkeypatch):
     requested = []
     monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
 
@@ -1195,6 +1204,24 @@ def test_a_ninety_two_day_period_is_accepted(monkeypatch):
     assert result["period"]["start_date"] == "2026-12-01"
     assert result["period"]["end_date"] == "2027-03-02"
     assert len(result["by_day"]) == 92
+
+
+def test_a_longer_period_is_an_error_that_forbids_shortening_it(monkeypatch):
+    requested = []
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
+
+    result = json.loads(
+        calendar.google_calendar_meeting_time(
+            start_date="2026-12-01", end_date="2027-03-03"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert (
+        "tell the user it counts at most 92 days at a time; do not shorten the "
+        "period or add up several calls" in result["message"]
+    )
+    assert requested == []
 
 
 # -- Registration and description ----------------------------------------------
@@ -1277,6 +1304,8 @@ def test_the_new_tool_description_points_at_its_uses():
         "do not add the total up from the events google_calendar_search_events "
         "returns" in description
     )
+    assert "When it returns an error about a date argument" in description
+    assert "means the total could not be worked out" in description
 
 
 def test_search_events_points_at_the_meeting_time_tool():

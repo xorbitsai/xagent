@@ -1201,7 +1201,10 @@ def _meeting_time_period(
     if days > _MEETING_TIME_MAX_DAYS:
         raise ValueError(
             f"{first.isoformat()} to {last.isoformat()} is {days} days; pass at "
-            f"most {_MEETING_TIME_MAX_DAYS} days, both ends included."
+            f"most {_MEETING_TIME_MAX_DAYS} days, both ends included. For a "
+            "longer period, tell the user it counts at most "
+            f"{_MEETING_TIME_MAX_DAYS} days at a time; do not shorten the "
+            "period or add up several calls."
         )
     return first, last
 

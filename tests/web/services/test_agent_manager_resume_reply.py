@@ -28,6 +28,7 @@ from xagent.web.services.chat_history_service import (
     DELIVERY_COMPLETED,
     DELIVERY_PENDING,
 )
+from xagent.web.services.mcp_runtime import MCPActorAuthorizationPolicy
 from xagent.web.services.task_interaction_close import ActiveInteractionFound
 from xagent.web.services.task_lease_service import (
     TaskLeaseHeartbeatOutcome,
@@ -249,6 +250,77 @@ async def test_a_missing_checkpoint_restores_the_task_and_never_starts_over(
 
     assert _delivery(db_session, task_id) == EXPECTED_DELIVERY[missing]
     assert _row(db_session, task_id).status == prior
+
+
+@pytest.mark.asyncio
+async def test_a_reply_with_a_policy_binds_the_new_attempts_actor_identity(db_session):
+    task_id = _waiting_task(db_session)
+    policy = MCPActorAuthorizationPolicy(
+        resource_owner_key="owner", allow_builtin_stdio=False
+    )
+    agent = _agent()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    held: dict[str, Any] = {}
+
+    async def resumed(*args: Any, **kwargs: Any) -> Any:
+        held["attempt"] = _row(db_session, task_id).lease_attempt_id
+        return DONE
+
+    agent.resume_execution_by_id.side_effect = resumed
+    reply = ResumeReply(
+        execution_message="approve",
+        turn_id=TURN_ID,
+        actor_resume_policy=policy,
+    )
+
+    with patch(
+        "xagent.web.services.agent_service_manager.get_agent_manager"
+    ) as manager:
+        await _resume(db_session, task_id, agent, reply=reply)
+
+    identity = agent.tool_config.set_mcp_actor_execution_identity.call_args.args[0]
+    assert held["attempt"] is not None
+    assert identity.lease_attempt_id == held["attempt"]
+    assert (identity.task_id, identity.run_id) == (task_id, "live-run")
+    manager.return_value.rebind_actor_policy.assert_called_once_with(task_id, policy)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_a_policy_binds_no_identity(db_session):
+    task_id = _waiting_task(db_session)
+    agent = _agent()
+
+    await _resume(db_session, task_id, agent)
+
+    agent.tool_config.set_mcp_actor_execution_identity.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_for_another_run_is_refused_without_touching_the_task(
+    db_session,
+):
+    task_id = _waiting_task(db_session)
+    agent = _agent()
+    reply = ResumeReply(execution_message="approve", turn_id=TURN_ID, run_id="old-run")
+
+    with pytest.raises(ResumeReplyNotAcceptedError):
+        await _resume(db_session, task_id, agent, reply=reply)
+
+    agent.post_user_message.assert_not_awaited()
+    row = _row(db_session, task_id)
+    assert row.status == TaskStatus.WAITING_FOR_USER
+    assert row.lease_attempt_id is None
+    assert _delivery(db_session, task_id) == DELIVERY_PENDING
+
+
+@pytest.mark.asyncio
+async def test_a_reply_for_the_current_run_resumes(db_session):
+    task_id = _waiting_task(db_session)
+    reply = ResumeReply(execution_message="approve", turn_id=TURN_ID, run_id="live-run")
+
+    result = await _resume(db_session, task_id, _agent(), reply=reply)
+
+    assert result["status"] == "completed"
 
 
 @pytest.mark.asyncio

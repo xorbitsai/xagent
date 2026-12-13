@@ -99,6 +99,7 @@ from .execution_budget import budget_policy_provider
 from .llm_utils import AutoModelUnavailableError, resolve_llms_from_names
 from .managed_file_ref import ensure_uploaded_file_local_path
 from .mcp_runtime import (
+    MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
     MCPBuiltinOAuthActorPolicyMismatchError,
@@ -1623,6 +1624,11 @@ class ResumeReply:
     # A recovered claim must leave it False: a refusal is then recorded as
     # outcome unknown, never resendable.
     delivery_claimed_fresh: bool = False
+    # Refuses the reply when the task's run is no longer this one.
+    run_id: str | None = None
+    # The policy the original turn bound; the resumed run binds its own new
+    # lease attempt's execution identity to it.
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None
 
 
 class ResumeReplyNotAcceptedError(RuntimeError):
@@ -4633,6 +4639,8 @@ class AgentServiceManager:
                     "turn_id": resume_reply.turn_id,
                 },
                 delivery_claimed_fresh=resume_reply.delivery_claimed_fresh,
+                expected_run_id=resume_reply.run_id,
+                actor_resume_policy=resume_reply.actor_resume_policy,
             )
 
         if manage_task_lease and tracker_task_id:

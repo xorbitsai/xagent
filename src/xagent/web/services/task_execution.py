@@ -5703,6 +5703,8 @@ async def resume_task_with_reply(
     reply: Dict[str, Any],
     *,
     delivery_claimed_fresh: bool = False,
+    expected_run_id: str | None = None,
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
 ) -> Dict[str, Any]:
     """Record a user's reply on a waiting task and return the resumed run's result.
 
@@ -5711,7 +5713,9 @@ async def resume_task_with_reply(
     settlement and status restore are the ones every resume has. ``reply``
     holds ``execution_message``, ``display_message``, ``files``,
     ``message_metadata`` and ``turn_id``. ``delivery_claimed_fresh`` is
-    forwarded as ``execute_resume_background`` takes it. The task is settled
+    forwarded as ``execute_resume_background`` takes it. ``expected_run_id``
+    refuses a task whose run changed, and ``actor_resume_policy`` makes the
+    resumed run bind its own execution identity. The task is settled
     by the time this returns. Cancelling the caller does not cancel the resume.
 
     Raises:
@@ -5733,6 +5737,8 @@ async def resume_task_with_reply(
     if identity is None or identity[2] is None:
         raise ResumeReplyNotAcceptedError("the task has no run to resume")
     owner_id, source, run_id = identity
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ResumeReplyNotAcceptedError("the task's run is no longer this one")
     interaction_read = await run_db_io_cancellation_safe(
         lambda: active_interaction_id_sync(task_id)
     )
@@ -5768,6 +5774,7 @@ async def resume_task_with_reply(
                 previous_task=previous_task,
                 refuse_terminal_status=True,
                 delivery_claimed_fresh=delivery_claimed_fresh,
+                actor_resume_policy=actor_resume_policy,
                 pending_user_message={
                     **reply,
                     "interaction_id": interaction_id,

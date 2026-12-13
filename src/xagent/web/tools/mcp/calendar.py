@@ -1150,10 +1150,14 @@ def google_calendar_search_events(
 _MEETING_TIME_MAX_DAYS = 92
 
 # The only fields counting needs: the start and end to clip and time, the
-# type, and the two attendee fields that decide who else is on the event.
+# type, the attendee fields that say who else is on the event and how the user
+# answered, and the emails, because Google leaves out a false boolean and an
+# object it empties: without organizer.email an event someone else organized
+# comes back with no organizer, which reads as no other participant.
 _MEETING_TIME_FIELDS = (
     "nextPageToken,items(start,end,eventType,"
-    "attendees(self,resource,responseStatus,organizer),organizer(self))"
+    "attendees(email,self,resource,responseStatus,organizer),"
+    "organizer(email,self))"
 )
 
 

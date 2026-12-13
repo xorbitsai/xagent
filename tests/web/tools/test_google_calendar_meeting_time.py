@@ -1,9 +1,13 @@
 """The fixed counting rules of google_calendar_meeting_time.
 
-Every event fixture is a Google events.list item in the shape the projection
-asks for, and each rule test changes one thing about the same plain counted
-meeting, so a fixture that stops being excluded shows up as a wrong count
-rather than as a coincidence.
+Every event fixture is a complete Google events.list item, with the fields this
+tool never reads and with the booleans written out, and the fake service trims
+each page through the `fields` string the tool asked for before it answers. A
+test therefore sees what Google would really return for that request: an
+organizer who is not the user is only {"email": ...}, a boolean that is false
+is gone, and an object with nothing left is gone with it. Each rule test
+changes one thing about the same plain counted meeting, so a fixture that stops
+being excluded shows up as a wrong count rather than as a coincidence.
 """
 
 from __future__ import annotations
@@ -28,12 +32,187 @@ SYDNEY = "Australia/Sydney"
 FROZEN_NOW = "2026-12-13T21:00:00+00:00"
 DATA_FIELDS = (
     "nextPageToken,items(start,end,eventType,"
-    "attendees(self,resource,responseStatus,organizer),organizer(self))"
+    "attendees(email,self,resource,responseStatus,organizer),"
+    "organizer(email,self))"
 )
 
-_ME_ACCEPTED = {"email": "me@example.com", "self": True, "responseStatus": "accepted"}
-_OTHER_ATTENDEE = {"email": "teammate@example.com", "responseStatus": "accepted"}
-_ME_ORGANIZER = {"email": "me@example.com", "self": True}
+
+def _attendee(
+    email: str,
+    response_status: str | None = "accepted",
+    *,
+    me: bool = False,
+    resource: bool = False,
+    organizer: bool = False,
+) -> dict[str, Any]:
+    """A complete Google attendee, its false booleans written out."""
+    attendee: dict[str, Any] = {
+        "email": email,
+        "displayName": email.split("@")[0],
+        "self": me,
+        "resource": resource,
+        "organizer": organizer,
+        "optional": False,
+        "responseStatus": response_status,
+    }
+    if response_status is None:
+        del attendee["responseStatus"]
+    return attendee
+
+
+def _organizer(email: str, *, me: bool = False) -> dict[str, Any]:
+    """A complete Google organizer, its false booleans written out."""
+    return {"email": email, "displayName": email.split("@")[0], "self": me}
+
+
+_ME_ACCEPTED = _attendee("me@example.com", "accepted", me=True)
+_OTHER_ATTENDEE = _attendee("teammate@example.com")
+_ME_ORGANIZER = _organizer("me@example.com", me=True)
+
+
+def _event(
+    start: dict[str, Any] | str = "2026-12-07T10:00:00+11:00",
+    end: dict[str, Any] | str = "2026-12-07T11:00:00+11:00",
+    **fields: Any,
+) -> dict[str, Any]:
+    """A complete events.list item for a counted one-hour meeting in the Sydney
+    week of 2026-12-07..13: the user organized and accepted it and one other
+    person is on it. Every field Google sends is here, including the ones this
+    tool never reads, because the fake service is what trims an event."""
+    event: dict[str, Any] = {
+        "kind": "calendar#event",
+        "etag": '"3460000000000000"',
+        "id": "event-id-1",
+        "status": "confirmed",
+        "htmlLink": "https://www.google.com/calendar/event?eid=event-id-1",
+        "created": "2026-11-01T00:00:00.000Z",
+        "updated": "2026-11-02T00:00:00.000Z",
+        "summary": "Weekly sync",
+        "description": "Agenda is in the shared doc.",
+        "location": "Google Meet",
+        "creator": {"email": "me@example.com", "self": True},
+        "organizer": _ME_ORGANIZER,
+        "start": start if isinstance(start, dict) else {"dateTime": start},
+        "end": end if isinstance(end, dict) else {"dateTime": end},
+        "attendees": [_ME_ACCEPTED, _OTHER_ATTENDEE],
+        "reminders": {"useDefault": True},
+        "eventType": "default",
+        "transparency": "opaque",
+        "visibility": "default",
+        "guestsCanModify": False,
+        "iCalUID": "event-id-1@google.com",
+        "sequence": 0,
+    }
+    event.update(fields)
+    return event
+
+
+def _event_without_summary() -> dict[str, Any]:
+    event = _event()
+    del event["summary"]
+    return event
+
+
+def _event_without_attendees(**fields: Any) -> dict[str, Any]:
+    event = _event(**fields)
+    del event["attendees"]
+    return event
+
+
+def _fields_parts(fields_spec: str) -> dict[str, str | None]:
+    """The names a `fields` string asks for, each with its own parenthesised
+    part or None: "a,b(c,d)" reads {"a": None, "b": "c,d"}.
+
+    Only the "a,b(c,d)" spelling this tool sends is supported: names separated
+    by commas, and a name's fields in parentheses right after it.
+    """
+    pieces: list[str] = []
+    depth = 0
+    start = 0
+    for index, character in enumerate(fields_spec):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "," and depth == 0:
+            pieces.append(fields_spec[start:index])
+            start = index + 1
+    pieces.append(fields_spec[start:])
+
+    parts: dict[str, str | None] = {}
+    for piece in pieces:
+        name, bracket, sub_spec = piece.partition("(")
+        parts[name] = sub_spec[:-1] if bracket else None
+    return parts
+
+
+def _project(value: Any, fields_spec: str) -> Any:
+    """`value` as Google answers a request that asked for `fields_spec`.
+
+    Only the names the string asks for survive at each level, and each element
+    of a list is projected the same way. A boolean that is false and an object
+    left with nothing are left out, so the organizer of an event someone else
+    organized is just {"email": ...}, and an event with no attendees field has
+    no attendees key.
+    """
+    if isinstance(value, list):
+        return [
+            element
+            for element in (_project(item, fields_spec) for item in value)
+            if element != {}
+        ]
+    if not isinstance(value, dict):
+        return value
+
+    projected: dict[str, Any] = {}
+    for name, sub_spec in _fields_parts(fields_spec).items():
+        if name not in value:
+            continue
+        kept = _project(value[name], sub_spec) if sub_spec else value[name]
+        if kept is False or (isinstance(kept, dict) and not kept):
+            continue
+        projected[name] = kept
+    return projected
+
+
+def test_the_projection_keeps_only_the_requested_nested_keys():
+    page = _project(
+        {"nextPageToken": "page-2", "timeZone": SYDNEY, "items": [_event()]},
+        "nextPageToken,items(start,attendees(email,self))",
+    )
+
+    assert page["nextPageToken"] == "page-2"
+    assert "timeZone" not in page
+    (event,) = page["items"]
+    assert set(event) == {"start", "attendees"}
+    assert event["start"] == {"dateTime": "2026-12-07T10:00:00+11:00"}
+    assert event["attendees"] == [
+        {"email": "me@example.com", "self": True},
+        {"email": "teammate@example.com"},
+    ]
+
+
+def test_the_projection_leaves_out_a_false_boolean():
+    projected = _project(
+        {"attendees": [_OTHER_ATTENDEE, _ME_ACCEPTED]},
+        "attendees(email,self,resource,organizer,responseStatus)",
+    )
+
+    assert projected == {
+        "attendees": [
+            {"email": "teammate@example.com", "responseStatus": "accepted"},
+            {"email": "me@example.com", "self": True, "responseStatus": "accepted"},
+        ]
+    }
+
+
+def test_the_projection_leaves_out_an_object_it_emptied():
+    organizer = _organizer("boss@example.com")
+
+    assert _project({"organizer": organizer}, "organizer(self)") == {}
+    assert _project({"attendees": [_OTHER_ATTENDEE]}, "attendees(self)") == {
+        "attendees": []
+    }
 
 
 class _Request:
@@ -48,9 +227,11 @@ class _FakeService:
     """The Calendar service as events.list alone is used here.
 
     A call whose `fields` is "timeZone" is the time-zone read and answers with
-    `time_zone`; every other call is a page read and answers with the response
-    registered under its `pageToken`, where None is the first page. Every
-    call's kwargs is recorded in `calls`, in order.
+    `time_zone`; every other call is a page read and answers with the page
+    registered under its `pageToken`, where None is the first page, with its
+    complete events projected through the `fields` string that call asked for,
+    the way Google trims a response. Every call's kwargs is recorded in
+    `calls`, in order.
     """
 
     def __init__(
@@ -69,40 +250,11 @@ class _FakeService:
         self.calls.append(kwargs)
         if kwargs.get("fields") == "timeZone":
             return _Request({"timeZone": self.time_zone})
-        return _Request(self.pages[kwargs.get("pageToken")])
+        return _Request(_project(self.pages[kwargs.get("pageToken")], kwargs["fields"]))
 
     @property
     def data_calls(self) -> list[dict[str, Any]]:
         return [call for call in self.calls if call.get("fields") != "timeZone"]
-
-
-def _event(
-    start: dict[str, Any] | str = "2026-12-07T10:00:00+11:00",
-    end: dict[str, Any] | str = "2026-12-07T11:00:00+11:00",
-    **fields: Any,
-) -> dict[str, Any]:
-    """A counted one-hour meeting in the Sydney week of 2026-12-07..13: the
-    user organized and accepted it and one other person is on it."""
-    return {
-        "summary": "Weekly sync",
-        "start": start if isinstance(start, dict) else {"dateTime": start},
-        "end": end if isinstance(end, dict) else {"dateTime": end},
-        "attendees": [_ME_ACCEPTED, _OTHER_ATTENDEE],
-        "organizer": _ME_ORGANIZER,
-        **fields,
-    }
-
-
-def _event_without_summary() -> dict[str, Any]:
-    event = _event()
-    del event["summary"]
-    return event
-
-
-def _event_without_attendees(**fields: Any) -> dict[str, Any]:
-    event = _event(**fields)
-    del event["attendees"]
-    return event
 
 
 def _run(
@@ -187,11 +339,7 @@ _COUNTED_CASES = [
     pytest.param(
         _event(
             attendees=[
-                {
-                    "email": "me@example.com",
-                    "self": True,
-                    "responseStatus": "needsAction",
-                },
+                _attendee("me@example.com", "needsAction", me=True),
                 _OTHER_ATTENDEE,
             ]
         ),
@@ -200,44 +348,29 @@ _COUNTED_CASES = [
     pytest.param(
         _event(
             attendees=[
-                {
-                    "email": "me@example.com",
-                    "self": True,
-                    "responseStatus": "needsAction",
-                    "organizer": True,
-                },
+                _attendee("me@example.com", "needsAction", me=True, organizer=True),
                 _OTHER_ATTENDEE,
             ],
-            organizer={"email": "teammate@example.com"},
+            organizer=_organizer("teammate@example.com"),
         ),
         id="own-entry-marked-organizer",
     ),
     pytest.param(
-        _event(
-            attendees=[_ME_ACCEPTED, _OTHER_ATTENDEE],
-            organizer={"email": "teammate@example.com"},
-        ),
+        _event(organizer=_organizer("teammate@example.com")),
         id="accepted",
     ),
     pytest.param(
         _event(
             attendees=[
-                {
-                    "email": "me@example.com",
-                    "self": True,
-                    "responseStatus": "tentative",
-                },
+                _attendee("me@example.com", "tentative", me=True),
                 _OTHER_ATTENDEE,
             ],
-            organizer={"email": "teammate@example.com"},
+            organizer=_organizer("teammate@example.com"),
         ),
         id="tentative",
     ),
     pytest.param(
-        _event(
-            attendees=[_ME_ACCEPTED],
-            organizer={"email": "boss@example.com"},
-        ),
+        _event(attendees=[_ME_ACCEPTED], organizer=_organizer("boss@example.com")),
         id="hidden-guest-list-organized-by-someone-else",
     ),
     pytest.param(_event(transparency="transparent"), id="transparent"),
@@ -259,6 +392,42 @@ def test_own_response_is_the_users_own_entry_only():
     assert own_response(_event(attendees=[_OTHER_ATTENDEE])) is None
 
 
+# -- Answers the rules do not know ---------------------------------------------
+
+
+_UNKNOWN_RESPONSE_OWN_ENTRIES = [
+    pytest.param(_attendee("me@example.com", None, me=True), id="no-response-status"),
+    pytest.param(
+        _attendee("me@example.com", "maybe", me=True), id="not-a-google-answer"
+    ),
+]
+
+
+@pytest.mark.parametrize("own_entry", _UNKNOWN_RESPONSE_OWN_ENTRIES)
+def test_an_invitation_whose_answer_is_unknown_is_not_answered(monkeypatch, own_entry):
+    event = _event(
+        attendees=[own_entry, _OTHER_ATTENDEE],
+        organizer=_organizer("boss@example.com"),
+    )
+
+    result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": [event]}}))
+
+    assert result["meeting_count"] == 0
+    assert result["total_minutes"] == 0
+    assert result["excluded"] == _excluded(not_responded=1)
+
+
+@pytest.mark.parametrize("own_entry", _UNKNOWN_RESPONSE_OWN_ENTRIES)
+def test_an_organizers_unknown_answer_still_counts(monkeypatch, own_entry):
+    event = _event(attendees=[own_entry, _OTHER_ATTENDEE])
+
+    result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": [event]}}))
+
+    assert result["meeting_count"] == 1
+    assert result["total_minutes"] == 60
+    assert result["excluded"] == _excluded()
+
+
 # -- What does not count -------------------------------------------------------
 
 
@@ -266,11 +435,7 @@ _EXCLUDED_CASES = [
     pytest.param(
         _event(
             attendees=[
-                {
-                    "email": "me@example.com",
-                    "self": True,
-                    "responseStatus": "declined",
-                },
+                _attendee("me@example.com", "declined", me=True),
                 _OTHER_ATTENDEE,
             ]
         ),
@@ -328,7 +493,7 @@ _NO_OTHER_PARTICIPANT_CASES = [
         _event(
             attendees=[
                 _ME_ACCEPTED,
-                {"email": "room@resource.calendar.google.com", "resource": True},
+                _attendee("room@resource.calendar.google.com", None, resource=True),
             ]
         ),
         id="the-user-and-a-room",
@@ -349,10 +514,8 @@ def test_a_declined_invitation_seen_alone_is_declined_not_a_personal_block(
     monkeypatch,
 ):
     event = _event(
-        attendees=[
-            {"email": "me@example.com", "self": True, "responseStatus": "declined"}
-        ],
-        organizer={"email": "boss@example.com"},
+        attendees=[_attendee("me@example.com", "declined", me=True)],
+        organizer=_organizer("boss@example.com"),
     )
 
     result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": [event]}}))
@@ -364,11 +527,7 @@ def test_declined_comes_before_no_other_attendees(monkeypatch):
     # The user organized their own meeting and declined it with nobody else
     # on it, so both the declined rule and the no-other-attendees rule match;
     # the event is reported as declined because that rule comes first.
-    event = _event(
-        attendees=[
-            {"email": "me@example.com", "self": True, "responseStatus": "declined"}
-        ]
-    )
+    event = _event(attendees=[_attendee("me@example.com", "declined", me=True)])
 
     result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": [event]}}))
 
@@ -381,30 +540,24 @@ def test_declined_comes_before_no_other_attendees(monkeypatch):
         pytest.param(
             _event(
                 attendees=[
-                    {
-                        "email": "me@example.com",
-                        "self": True,
-                        "responseStatus": "needsAction",
-                    },
+                    _attendee("me@example.com", "needsAction", me=True),
                     _OTHER_ATTENDEE,
                 ],
-                organizer={"email": "boss@example.com"},
+                organizer=_organizer("boss@example.com"),
             ),
             id="invited-needs-action",
         ),
         pytest.param(
             _event(
-                attendees=[
-                    {"email": "team@example.com", "responseStatus": "needsAction"}
-                ],
-                organizer={"email": "boss@example.com"},
+                attendees=[_attendee("team@example.com", None)],
+                organizer=_organizer("boss@example.com"),
             ),
             id="group-invitation-without-the-users-entry",
         ),
         pytest.param(
             _event_without_attendees(
                 eventType="fromGmail",
-                organizer={"email": "unknownorganizer@calendar.google.com"},
+                organizer=_organizer("unknownorganizer@calendar.google.com"),
             ),
             id="from-gmail",
         ),
@@ -466,6 +619,37 @@ def test_overlapping_time_counts_once_but_every_meeting_counts(
 
     assert result["meeting_count"] == meeting_count
     assert result["total_minutes"] == total_minutes
+
+
+def test_each_instance_of_a_recurring_series_counts(monkeypatch):
+    # singleEvents has already split the series into instances, and each
+    # instance is one meeting of the week.
+    monday = _event(
+        "2026-12-07T10:00:00+11:00",
+        "2026-12-07T11:00:00+11:00",
+        id="series_20261207T100000+11:00",
+        iCalUID="series@google.com",
+        recurringEventId="series",
+        originalStartTime={"dateTime": "2026-12-07T10:00:00+11:00"},
+    )
+    thursday = _event(
+        "2026-12-10T10:00:00+11:00",
+        "2026-12-10T11:00:00+11:00",
+        id="series_20261210T100000+11:00",
+        iCalUID="series@google.com",
+        recurringEventId="series",
+        originalStartTime={"dateTime": "2026-12-10T10:00:00+11:00"},
+    )
+
+    result, _ = _run(
+        monkeypatch, _FakeService(pages={None: {"items": [monday, thursday]}})
+    )
+
+    assert result["meeting_count"] == 2
+    assert result["total_minutes"] == 120
+    minutes = {day["date"]: day["minutes"] for day in result["by_day"]}
+    assert minutes["2026-12-07"] == 60
+    assert minutes["2026-12-10"] == 60
 
 
 # -- The answer's own words ----------------------------------------------------
@@ -720,6 +904,27 @@ def test_an_offsetless_time_is_read_in_the_events_own_zone(monkeypatch):
     assert result["excluded"] == _excluded()
 
 
+def test_an_event_carrying_another_zones_offset_is_read_at_that_offset(monkeypatch):
+    # 20:00 at -05:00 is noon the next day in Sydney, so the first event is in
+    # the counted week and the second, a week later by that offset, falls on
+    # the Monday after it. Read as Sydney wall times both would be inside.
+    in_the_week = _event("2026-12-06T20:00:00-05:00", "2026-12-06T21:00:00-05:00")
+    after_the_week = _event("2026-12-13T20:00:00-05:00", "2026-12-13T21:00:00-05:00")
+
+    result, _ = _run(
+        monkeypatch,
+        _FakeService(pages={None: {"items": [in_the_week, after_the_week]}}),
+    )
+
+    assert result["meeting_count"] == 1
+    assert result["total_minutes"] == 60
+    assert result["by_day"][0] == {
+        "date": "2026-12-07",
+        "weekday": "Monday",
+        "minutes": 60,
+    }
+
+
 def test_an_unreadable_time_is_an_error(monkeypatch):
     event = _event(
         {"dateTime": "not-a-time"},
@@ -848,7 +1053,7 @@ def test_a_mixed_two_page_week_adds_up(monkeypatch):
         "2026-12-10T10:00:00+11:00",
         "2026-12-10T11:00:00+11:00",
         attendees=[
-            {"email": "me@example.com", "self": True, "responseStatus": "declined"},
+            _attendee("me@example.com", "declined", me=True),
             _OTHER_ATTENDEE,
         ],
     )
@@ -872,10 +1077,10 @@ def test_a_mixed_two_page_week_adds_up(monkeypatch):
         "2026-12-13T09:00:00+11:00",
         "2026-12-13T10:00:00+11:00",
         attendees=[
-            {"email": "me@example.com", "self": True, "responseStatus": "needsAction"},
+            _attendee("me@example.com", "needsAction", me=True),
             _OTHER_ATTENDEE,
         ],
-        organizer={"email": "boss@example.com"},
+        organizer=_organizer("boss@example.com"),
     )
     past_the_end = _event("2026-12-13T23:00:00+11:00", "2026-12-14T01:00:00+11:00")
     service = _FakeService(

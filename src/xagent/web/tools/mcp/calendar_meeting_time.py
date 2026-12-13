@@ -61,13 +61,14 @@ def has_other_participant(event: dict[str, Any]) -> bool:
 
     Rooms and other resources are not other participants. An organizer who is
     not the user is one, even when the guest list is hidden and shows only the
-    user's own entry.
+    user's own entry. Google drops the organizer's false ``self`` from a
+    projected response, so someone else's organizer is only their email.
     """
     for attendee in event.get("attendees") or ():
         if not attendee.get("self") and not attendee.get("resource"):
             return True
     organizer = event.get("organizer") or {}
-    return bool(organizer) and not organizer.get("self")
+    return bool(organizer.get("email")) and not organizer.get("self")
 
 
 def _is_focus_time(event: dict[str, Any]) -> bool:

@@ -3,9 +3,9 @@
 Every event fixture is a complete Google events.list item, with the fields this
 tool never reads and with the booleans written out, and the fake service trims
 each page through the `fields` string the tool asked for before it answers. A
-test therefore sees what Google would really return for that request: an
-organizer who is not the user is only {"email": ...}, a boolean that is false
-is gone, and an object with nothing left is gone with it. Each rule test
+test therefore sees what Google would really return for that request: a boolean
+that is false is gone at every depth, an object with nothing left is gone with
+it, and an organizer who is not the user has no `self` field. Each rule test
 changes one thing about the same plain counted meeting, so a fixture that stops
 being excluded shows up as a wrong count rather than as a coincidence.
 """
@@ -33,7 +33,7 @@ FROZEN_NOW = "2026-12-13T21:00:00+00:00"
 DATA_FIELDS = (
     "nextPageToken,items(start,end,eventType,"
     "attendees(email,self,resource,responseStatus,organizer),"
-    "organizer(email,self))"
+    "organizer)"
 )
 
 
@@ -146,14 +146,31 @@ def _fields_parts(fields_spec: str) -> dict[str, str | None]:
     return parts
 
 
+def _strip_empty(value: Any) -> Any:
+    """`value` as Google returns it, at every depth: a false boolean and an
+    object it emptied are left out."""
+    if isinstance(value, list):
+        return [element for element in map(_strip_empty, value) if element != {}]
+    if not isinstance(value, dict):
+        return value
+    stripped: dict[str, Any] = {}
+    for name, element in value.items():
+        kept = _strip_empty(element)
+        if kept is False or (isinstance(kept, dict) and not kept):
+            continue
+        stripped[name] = kept
+    return stripped
+
+
 def _project(value: Any, fields_spec: str) -> Any:
     """`value` as Google answers a request that asked for `fields_spec`.
 
     Only the names the string asks for survive at each level, and each element
     of a list is projected the same way. A boolean that is false and an object
-    left with nothing are left out, so the organizer of an event someone else
-    organized is just {"email": ...}, and an event with no attendees field has
-    no attendees key.
+    left with nothing are left out at every depth, inside a wholly requested
+    value too, so the organizer of an event someone else organized keeps its
+    names but not its false `self`, and an event with no attendees field has no
+    attendees key.
     """
     if isinstance(value, list):
         return [
@@ -168,7 +185,9 @@ def _project(value: Any, fields_spec: str) -> Any:
     for name, sub_spec in _fields_parts(fields_spec).items():
         if name not in value:
             continue
-        kept = _project(value[name], sub_spec) if sub_spec else value[name]
+        kept = (
+            _project(value[name], sub_spec) if sub_spec else _strip_empty(value[name])
+        )
         if kept is False or (isinstance(kept, dict) and not kept):
             continue
         projected[name] = kept
@@ -213,6 +232,31 @@ def test_the_projection_leaves_out_an_object_it_emptied():
     assert _project({"attendees": [_OTHER_ATTENDEE]}, "attendees(self)") == {
         "attendees": []
     }
+
+
+def test_the_projection_strips_a_wholly_requested_value_at_every_depth():
+    page = _project({"items": [_event()]}, "items(organizer,attendees)")
+
+    (event,) = page["items"]
+    assert event["organizer"] == {
+        "email": "me@example.com",
+        "displayName": "me",
+        "self": True,
+    }
+    assert event["attendees"] == [
+        {
+            "email": "me@example.com",
+            "displayName": "me",
+            "self": True,
+            "responseStatus": "accepted",
+        },
+        {
+            "email": "teammate@example.com",
+            "displayName": "teammate",
+            "responseStatus": "accepted",
+        },
+    ]
+    assert _project({"organizer": {"self": False}}, "organizer") == {}
 
 
 class _Request:
@@ -351,9 +395,16 @@ _COUNTED_CASES = [
                 _attendee("me@example.com", "needsAction", me=True, organizer=True),
                 _OTHER_ATTENDEE,
             ],
-            organizer=_organizer("teammate@example.com"),
+            organizer=_organizer("me@example.com"),
         ),
         id="own-entry-marked-organizer",
+    ),
+    pytest.param(
+        _event(
+            attendees=[_ME_ACCEPTED],
+            organizer={"id": "organizer-id", "displayName": "Outside organizer"},
+        ),
+        id="organizer-without-an-email",
     ),
     pytest.param(
         _event(organizer=_organizer("teammate@example.com")),
@@ -499,6 +550,15 @@ _NO_OTHER_PARTICIPANT_CASES = [
         id="the-user-and-a-room",
     ),
     pytest.param(_event_without_attendees(), id="no-attendee-list"),
+    pytest.param(
+        _event(
+            attendees=[
+                _attendee("me@example.com", "accepted", me=True, organizer=True),
+            ],
+            organizer=_organizer("me@example.com"),
+        ),
+        id="own-entry-marked-organizer-alone",
+    ),
 ]
 
 
@@ -697,6 +757,24 @@ def test_total_is_reported_in_hours_and_minutes(monkeypatch):
     assert result["total"] == "2h 0m"
 
 
+def test_durations_with_milliseconds_add_up_to_the_whole_minute(monkeypatch):
+    # 600.002 + 2700.019 + 299.979 seconds is exactly one hour, but added up
+    # as floating-point seconds they come to 3599.9999999999995, one minute
+    # short after rounding down.
+    events = [
+        _event("2026-12-07T10:00:00.000+11:00", "2026-12-07T10:10:00.002+11:00"),
+        _event("2026-12-07T11:00:00.000+11:00", "2026-12-07T11:45:00.019+11:00"),
+        _event("2026-12-07T13:00:00.000+11:00", "2026-12-07T13:04:59.979+11:00"),
+    ]
+
+    result, _ = _run(monkeypatch, _FakeService(pages={None: {"items": events}}))
+
+    assert result["meeting_count"] == 3
+    assert result["total_minutes"] == 60
+    minutes = {day["date"]: day["minutes"] for day in result["by_day"]}
+    assert minutes["2026-12-07"] == 60
+
+
 # -- Pages ---------------------------------------------------------------------
 
 
@@ -713,12 +791,21 @@ def test_every_page_is_read_and_follows_the_token(monkeypatch):
     result, _ = _run(monkeypatch, service)
 
     assert len(service.calls) == 3
-    assert service.calls[0]["fields"] == "timeZone"
-    assert service.calls[1]["pageToken"] is None
-    assert service.calls[2]["pageToken"] == "page-2"
-    assert service.calls[1]["fields"] == DATA_FIELDS
-    assert service.calls[1]["singleEvents"] is True
-    assert service.calls[1]["maxResults"] == 2500
+    assert service.calls[0] == {
+        "calendarId": "primary",
+        "maxResults": 1,
+        "fields": "timeZone",
+    }
+    assert service.calls[1] == {
+        "calendarId": "primary",
+        "timeMin": "2026-12-07T00:00:00+11:00",
+        "timeMax": "2026-12-14T00:00:00+11:00",
+        "singleEvents": True,
+        "maxResults": 2500,
+        "fields": DATA_FIELDS,
+        "pageToken": None,
+    }
+    assert service.calls[2] == {**service.calls[1], "pageToken": "page-2"}
     # The two events overlap across the page boundary, so both are meetings
     # and the shared half hour is counted once.
     assert result["meeting_count"] == 2
@@ -864,8 +951,10 @@ def test_a_sydney_meeting_across_the_end_of_daylight_saving_is_two_hours(
 
 def test_a_day_whose_local_midnight_is_skipped_is_twenty_three_hours(monkeypatch):
     # DST starts at 00:00 on 2026-09-06 in Santiago, where that wall time
-    # never happens; the day is 23 hours long.
-    event = _event("2026-09-06T00:00:00-04:00", "2026-09-07T00:00:00-03:00")
+    # never happens; the day is 23 hours long. The meeting runs two hours past
+    # the day's end, so a window that added 24 hours would keep one hour too
+    # many.
+    event = _event("2026-09-05T22:00:00-04:00", "2026-09-07T02:00:00-03:00")
     service = _FakeService(
         time_zone="America/Santiago", pages={None: {"items": [event]}}
     )
@@ -878,7 +967,8 @@ def test_a_day_whose_local_midnight_is_skipped_is_twenty_three_hours(monkeypatch
     )
 
     assert result["status"] == "success"
-    assert len(service.data_calls) == 1
+    assert service.data_calls[0]["timeMin"] == "2026-09-06T00:00:00-04:00"
+    assert service.data_calls[0]["timeMax"] == "2026-09-07T00:00:00-03:00"
     assert result["total_minutes"] == 1380
     assert result["by_day"] == [
         {"date": "2026-09-06", "weekday": "Sunday", "minutes": 1380}
@@ -967,6 +1057,27 @@ def test_a_bad_period_is_an_error_before_the_calendar_is_read(
     assert requested == []
 
 
+def test_empty_dates_are_read_as_no_dates(monkeypatch):
+    result, _ = _run(monkeypatch, _FakeService(), start_date="", end_date="")
+
+    assert result["status"] == "success"
+    assert result["period"]["start_date"] == "2026-12-07"
+    assert result["period"]["end_date"] == "2026-12-13"
+
+
+def test_one_empty_date_still_needs_the_other(monkeypatch):
+    requested = []
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
+
+    result = json.loads(
+        calendar.google_calendar_meeting_time(start_date="", end_date="2026-12-07")
+    )
+
+    assert result["status"] == "error"
+    assert "Pass both start_date and end_date" in result["message"]
+    assert requested == []
+
+
 def test_a_ninety_two_day_period_is_accepted(monkeypatch):
     result, _ = _run(
         monkeypatch,
@@ -1013,6 +1124,23 @@ async def test_the_tool_answers_a_call_without_arguments(monkeypatch):
     assert payload["status"] == "success"
     assert payload["period"]["start_date"] == "2026-12-07"
     assert result.structuredContent == {"result": result.content[0].text}
+
+
+async def test_the_tool_answers_explicit_dates_over_mcp(monkeypatch):
+    service = _FakeService()
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: service)
+
+    result = await _call_meeting_time_over_mcp(
+        {"start_date": "2026-12-01", "end_date": "2026-12-03"}
+    )
+
+    payload = json.loads(result.content[0].text)
+    assert payload["status"] == "success"
+    assert payload["period"] == {
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-03",
+        "time_zone": SYDNEY,
+    }
 
 
 def _description(tool_name: str) -> str:

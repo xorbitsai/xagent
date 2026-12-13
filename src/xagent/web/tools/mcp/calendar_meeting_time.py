@@ -3,8 +3,9 @@
 Counted, over the whole days of the requested period: a timed event that the
 user organized or answered ``COUNTED_RESPONSES``, with at least one other
 participant, and that ``EXCLUSIONS`` does not name. An organizer counts even
-when their own entry still says ``needsAction``, and someone who organized an
-event whose guest list is hidden counts as having another participant.
+when their own entry still says ``needsAction``, and an event someone else
+organized counts as having another participant, even when its guest list is
+hidden and shows only the user.
 
 ``EXCLUSIONS`` is an ordered table and its first match is the single reason an
 event is left out, so the reasons are mutually exclusive. ``basis_line`` spells
@@ -17,6 +18,7 @@ are compared in UTC, because subtracting two wall-clock times of one zone
 ignores a daylight-saving transition between them.
 """
 
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Callable, NamedTuple
 from zoneinfo import ZoneInfo
@@ -31,7 +33,7 @@ COUNTED_PHRASE = "you organized, accepted or tentatively accepted"
 
 def _own_attendee(event: dict[str, Any]) -> dict[str, Any] | None:
     """The user's own entry in ``attendees``, or None when it has none."""
-    attendees: list[dict[str, Any]] = event.get("attendees") or []
+    attendees: Iterable[dict[str, Any]] = event.get("attendees", ())
     for attendee in attendees:
         if attendee.get("self"):
             return attendee
@@ -44,7 +46,7 @@ def is_organizer(event: dict[str, Any]) -> bool:
     Google marks either ``organizer.self`` or the user's own attendee entry
     with ``organizer``, not always both, so either one decides it.
     """
-    if (event.get("organizer") or {}).get("self"):
+    if event.get("organizer", {}).get("self"):
         return True
     own = _own_attendee(event)
     return bool(own and own.get("organizer"))
@@ -59,16 +61,14 @@ def own_response(event: dict[str, Any]) -> str | None:
 def has_other_participant(event: dict[str, Any]) -> bool:
     """Whether anyone besides the user is on the event.
 
-    Rooms and other resources are not other participants. An organizer who is
-    not the user is one, even when the guest list is hidden and shows only the
-    user's own entry. Google drops the organizer's false ``self`` from a
-    projected response, so someone else's organizer is only their email.
+    Rooms and other resources are not other participants. An event someone
+    else organized is one, even when its guest list is hidden and shows only
+    the user's own entry.
     """
-    for attendee in event.get("attendees") or ():
+    for attendee in event.get("attendees", ()):
         if not attendee.get("self") and not attendee.get("resource"):
             return True
-    organizer = event.get("organizer") or {}
-    return bool(organizer.get("email")) and not organizer.get("self")
+    return bool(event.get("organizer")) and not is_organizer(event)
 
 
 def _is_focus_time(event: dict[str, Any]) -> bool:
@@ -181,11 +181,11 @@ def _merged(
     return merged
 
 
-def _seconds_within(
+def _overlap(
     start: datetime, end: datetime, low: datetime, high: datetime
-) -> float:
+) -> timedelta:
     """How much of ``start``..``end`` falls inside ``low``..``high``."""
-    return max(0.0, (min(end, high) - max(start, low)).total_seconds())
+    return max(timedelta(), min(end, high) - max(start, low))
 
 
 def summarize(
@@ -205,9 +205,9 @@ def summarize(
     length (overlapping ones each count), while the total is the length of
     their union.
 
-    ``by_day`` gives the union's length inside each local day, in minutes, so
-    minutes are rounded down from seconds only when reported and a week's
-    days can add up to a minute less than the total.
+    ``by_day`` gives the union's length inside each local day, in minutes. Each
+    day's own length is rounded down, so the days can add up to a few minutes
+    less than the total.
     """
     first_midnight = datetime.combine(first, time.min, tzinfo=zone).astimezone(UTC)
     end_midnight = datetime.combine(
@@ -221,9 +221,9 @@ def summarize(
             clipped.append((low, high))
     merged = _merged(clipped)
 
-    total_minutes = int(
-        sum((end - start).total_seconds() for start, end in merged) // 60
-    )
+    total_minutes = sum(
+        (end - start for start, end in merged), timedelta()
+    ) // timedelta(minutes=1)
     by_day: list[dict[str, Any]] = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -231,14 +231,15 @@ def summarize(
         day_end = datetime.combine(
             day + timedelta(days=1), time.min, tzinfo=zone
         ).astimezone(UTC)
-        seconds = sum(
-            _seconds_within(start, end, day_start, day_end) for start, end in merged
+        length = sum(
+            (_overlap(start, end, day_start, day_end) for start, end in merged),
+            timedelta(),
         )
         by_day.append(
             {
                 "date": day.isoformat(),
                 "weekday": weekday_name(day),
-                "minutes": int(seconds // 60),
+                "minutes": length // timedelta(minutes=1),
             }
         )
 

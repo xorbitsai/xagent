@@ -3349,6 +3349,7 @@ def _acquire_resume_task_lease(
     run_not_resumable_out: list[bool] | None = None,
     ended_status_out: list[TaskStatus] | None = None,
     history_turn_id_out: list[str | None] | None = None,
+    run_mismatch_out: list[bool] | None = None,
 ) -> TaskLease | None:
     """Validate and claim a resume lease in one worker transaction.
 
@@ -3370,6 +3371,8 @@ def _acquire_resume_task_lease(
     additionally receives the row's status when the refusal found it in one
     of those statuses, whatever its run: the one case where a message that
     was never injected can be withdrawn and delivered as a new turn instead.
+    ``run_mismatch_out`` receives ``True`` when the refused claim found the
+    row on a run other than ``expected_run_id``.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:
@@ -3407,11 +3410,20 @@ def _acquire_resume_task_lease(
         )
         if lease is None:
             if refuse_terminal_status and (
-                run_not_resumable_out is not None or ended_status_out is not None
+                run_not_resumable_out is not None
+                or ended_status_out is not None
+                or run_mismatch_out is not None
             ):
                 current = db.execute(
                     select(Task.status, Task.run_id).where(Task.id == task_id)
                 ).first()
+                if (
+                    run_mismatch_out is not None
+                    and current is not None
+                    and expected_run_id is not None
+                    and current.run_id != expected_run_id
+                ):
+                    run_mismatch_out.append(True)
                 if (
                     run_not_resumable_out is not None
                     and current is not None
@@ -4052,6 +4064,8 @@ async def execute_resume_background(
     # actual run after the identity bind (which may rebuild the agent's tools),
     # so what it adds is what the run executes with.
     actor_resume_configurator: "AgentServiceConfigurator | None" = None,
+    # False makes a claim refused for a changed run write nothing at all.
+    settle_run_mismatch: bool = True,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4085,6 +4099,7 @@ async def execute_resume_background(
     lease: TaskLease | None = preacquired_lease
     lease_was_preacquired = preacquired_lease is not None
     lease_released = False
+    restore_reported_to_caller = False
     settlement_error: str | None = None
     settlement_interruption: InterruptionReason | None = None
     # As for a new run that raised: a started tool attempt with no committed
@@ -4312,6 +4327,7 @@ async def execute_resume_background(
             run_not_resumable_box: list[bool] = []
             ended_status_box: list[TaskStatus] = []
             history_turn_id_box: list[str | None] = []
+            run_mismatch_box: list[bool] = []
             lease = await acquire_task_lease_cancellation_safe(
                 lambda: _acquire_resume_task_lease(
                     task_id,
@@ -4322,6 +4338,11 @@ async def execute_resume_background(
                     run_not_resumable_out=run_not_resumable_box,
                     ended_status_out=ended_status_box,
                     history_turn_id_out=history_turn_id_box,
+                    **(
+                        {}
+                        if settle_run_mismatch
+                        else {"run_mismatch_out": run_mismatch_box}
+                    ),
                 ),
                 # Evaluated when the cleanup runs, after the cancellation
                 # that triggers it has been recorded as explicit or not.
@@ -4345,6 +4366,10 @@ async def execute_resume_background(
                 resume_prior_status = prior_status_box[0]
             if history_turn_id_box:
                 history_turn_id = history_turn_id_box[0] or delivery_turn_id
+            if lease is None and run_mismatch_box:
+                # The run changed after the caller's check: the delivery row
+                # is keyed by task and turn, so it is not this run's to settle.
+                return
             if (
                 lease is None
                 and refuse_terminal_status
@@ -5247,8 +5272,7 @@ async def execute_resume_background(
             # lease this attempt stole via TTL expiry) falls through to the
             # settle/FAILED branch below instead of dead-ending here.
             restore_lease_to_prior_status = resume_prior_status
-            if outcome_out is not None:
-                outcome_out.restored = True
+            restore_reported_to_caller = outcome_out is not None
             logger.error(
                 "task_id=%s component=resume checkpoint could not be read; "
                 "restoring prior status %s: %s",
@@ -5421,6 +5445,9 @@ async def execute_resume_background(
                         )
                         if restored:
                             lease_released = True
+                            if restore_reported_to_caller:
+                                assert outcome_out is not None
+                                outcome_out.restored = True
                     except Exception:
                         logger.error(
                             "resume lease restore-to-prior-status failed for "
@@ -5782,6 +5809,7 @@ async def resume_task_with_reply(
                 delivery_turn_id=reply.get("turn_id"),
                 outcome_out=outcome,
                 restore_on_missing_checkpoint=True,
+                settle_run_mismatch=False,
             )
         )
         background_task_manager.register_reserved_resume(

@@ -98,6 +98,7 @@ async def _resume(
     env: _Env | None = None,
     reply: ResumeReply = REPLY,
     background: Any = None,
+    interaction_read: Any = None,
 ) -> Any:
     env = env or _Env()
     manager = AgentServiceManager()
@@ -111,7 +112,11 @@ async def _resume(
         patch.object(
             task_execution_service,
             "active_interaction_id_sync",
-            return_value=ActiveInteractionFound(interaction_id=7),
+            **(
+                {"side_effect": interaction_read}
+                if interaction_read is not None
+                else {"return_value": ActiveInteractionFound(interaction_id=7)}
+            ),
         ),
         patch.object(
             task_execution_service, "close_legacy_resume_interaction_sync", env.close
@@ -448,3 +453,75 @@ async def test_a_fresh_claim_that_loses_the_lease_race_is_not_marked_unknown(
         await _resume(db_session, task_id, _agent(), reply=fresh)
 
     assert _delivery(db_session, task_id) == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("replacement", [TaskStatus.RUNNING, TaskStatus.COMPLETED])
+async def test_a_run_replaced_before_the_claim_leaves_the_delivery_untouched(
+    db_session, fresh, replacement
+):
+    task_id = _waiting_task(db_session)
+    reply = ResumeReply(
+        execution_message="approve",
+        turn_id=TURN_ID,
+        run_id="live-run",
+        delivery_claimed_fresh=fresh,
+    )
+
+    def replace_run(_task_id: int) -> ActiveInteractionFound:
+        task = _row(db_session, task_id)
+        task.run_id = "new-run"
+        task.status = replacement
+        task.runner_id = "other-runner"
+        task.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        db_session.commit()
+        return ActiveInteractionFound(interaction_id=7)
+
+    agent = _agent()
+    with pytest.raises(ResumeReplyNotAcceptedError):
+        await _resume(
+            db_session, task_id, agent, reply=reply, interaction_read=replace_run
+        )
+
+    agent.post_user_message.assert_not_awaited()
+    assert _delivery(db_session, task_id) == DELIVERY_PENDING
+    assert _row(db_session, task_id).run_id == "new-run"
+
+
+async def _resume_missing_checkpoint(db_session, task_id: int) -> BaseException:
+    with pytest.raises(RuntimeError) as raised:
+        await _resume(db_session, task_id, _agent(resumed=None))
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["false", "error", "deferred"])
+async def test_a_checkpoint_restore_that_did_not_commit_is_not_called_restored(
+    db_session, failure
+):
+    task_id = _waiting_task(db_session)
+    patches = {
+        "false": patch.object(
+            task_execution_service,
+            "_restore_resumed_task_lease_to_prior_status",
+            return_value=False,
+        ),
+        "error": patch.object(
+            task_execution_service,
+            "_restore_resumed_task_lease_to_prior_status",
+            side_effect=RuntimeError("db down"),
+        ),
+        "deferred": patch.object(
+            task_execution_service,
+            "stop_task_lease_heartbeat",
+            AsyncMock(
+                return_value=TaskLeaseHeartbeatOutcome(pool_timeout=RuntimeError())
+            ),
+        ),
+    }
+
+    with patches[failure]:
+        error = await _resume_missing_checkpoint(db_session, task_id)
+
+    assert not isinstance(error, ResumeCheckpointMissingError)

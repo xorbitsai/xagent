@@ -9,9 +9,9 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 from googleapiclient.http import MediaIoBaseUpload  # type: ignore[import-not-found]
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from ....config import get_tool_max_output_length
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, READ_ONLY
 from .utils import (
     GoogleFileKind,
     clamp_limit,
@@ -155,7 +155,7 @@ def _document_end_index(document: dict[str, Any]) -> int:
     return int(content[-1].get("endIndex", 2))
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_docs_get_document(document_id: str) -> str:
     """
     Read a Google Doc by document id or full document URL.
@@ -288,7 +288,7 @@ def _capped_comments_response(
         truncated = True
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@mcp.tool(annotations=READ_ONLY)
 def google_docs_list_comments(document_id: str, max_results: int = 100) -> str:
     """
     List the comments on a Google Doc, by document id or full document URL.
@@ -352,7 +352,7 @@ def google_docs_list_comments(document_id: str, max_results: int = 100) -> str:
         return _document_error(e, document_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_create_document(
     title: str,
     content: str = "",
@@ -399,7 +399,7 @@ def google_docs_create_document(
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_docs_append_text(document_id: str, text: str) -> str:
     """
     Append plain text to the end of an existing Google Doc.
@@ -442,7 +442,7 @@ def google_docs_append_text(document_id: str, text: str) -> str:
         return _document_error(e, document_id, editing=True, opened=opened)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_replace_text(
     document_id: str, find_text: str, replace_text: str, match_case: bool = True
 ) -> str:
@@ -489,7 +489,7 @@ def google_docs_replace_text(
         return _document_error(e, document_id, editing=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_docs_batch_update(document_id: str, requests_json: str) -> str:
     """
     Advanced: apply raw Google Docs API batchUpdate requests to a document.

@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import quote
 
 from . import meta_graph
+from .annotations import ADDITIVE_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .meta_graph import (
     ComposioProxyError,
@@ -156,7 +157,7 @@ def _page_access_token(page_id: str) -> str:
     raise ValueError(f"Page {page_id} is not accessible to the connected user")
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def facebook_auth_status() -> str:
     """Check whether the injected Meta access token is usable."""
     try:
@@ -177,7 +178,7 @@ def facebook_auth_status() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def facebook_list_pages() -> str:
     """List Facebook Pages accessible to the connected Meta account."""
     try:
@@ -191,7 +192,7 @@ def facebook_list_pages() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def facebook_list_page_posts(page_id: str, limit: int = 10) -> str:
     """List recent posts for a Facebook Page by page_id, including like/comment/share
     counts. If the connected token lacks pages_read_user_content, falls back to
@@ -352,7 +353,7 @@ def _thread(
     return thread, True
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def facebook_list_post_comments(page_id: str, post_id: str, limit: int = 10) -> str:
     """List top-level comments on a Facebook Page post, with replies.
 
@@ -415,7 +416,7 @@ def facebook_list_post_comments(page_id: str, post_id: str, limit: int = 10) -> 
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def facebook_publish_text_post(page_id: str, message: str) -> str:
     """Publish a text post to a Facebook Page by page_id."""
     try:
@@ -437,7 +438,7 @@ def facebook_publish_text_post(page_id: str, message: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def facebook_publish_image_post(
     page_id: str,
     image_url: str | None = None,

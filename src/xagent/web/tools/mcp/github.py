@@ -11,6 +11,7 @@ from urllib.parse import quote
 from mcp.server.fastmcp import FastMCP
 
 from ....core.utils import public_requests as requests
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import calendar_day_bounds as _calendar_day_bounds
 from .utils import resolve_zoneinfo as _resolve_zoneinfo
 
@@ -674,7 +675,7 @@ def _pull_request_change_stats(pr: dict[str, Any]) -> dict[str, int | None]:
     return stats
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_current_user() -> str:
     """
     Get the profile of the GitHub account this connector is authenticated as
@@ -703,7 +704,7 @@ def github_get_current_user() -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_search_repositories(
     query: str, limit: int = SEARCH_DEFAULT_LIMIT, page: int = 1
 ) -> str:
@@ -762,7 +763,7 @@ def github_search_repositories(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_repository(repo: str) -> str:
     """
     Get metadata for a repository.
@@ -778,7 +779,7 @@ def github_get_repository(repo: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_issues(
     repo: str,
     state: str = "open",
@@ -1021,7 +1022,7 @@ def github_list_issues(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_issue(repo: str, issue_number: int) -> str:
     """
     Get a single issue (or pull request, since PRs share the issue number
@@ -1041,7 +1042,7 @@ def github_get_issue(repo: str, issue_number: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_issue(repo: str, title: str, body: str = "", labels: str = "") -> str:
     """
     Create a new issue in a repository.
@@ -1068,7 +1069,7 @@ def github_create_issue(repo: str, title: str, body: str = "", labels: str = "")
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_comment_on_issue(repo: str, issue_number: int, body: str) -> str:
     """
     Add a comment to an issue or pull request.
@@ -1095,7 +1096,7 @@ def github_comment_on_issue(repo: str, issue_number: int, body: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_pull_requests(
     repo: str, state: str = "open", limit: int = 30, page: int = 1
 ) -> str:
@@ -1137,7 +1138,7 @@ def github_list_pull_requests(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_pull_request(repo: str, pull_number: int) -> str:
     """
     Get a single pull request by number.
@@ -1168,7 +1169,7 @@ def github_get_pull_request(repo: str, pull_number: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_pull_request(
     repo: str, title: str, head: str, base: str, body: str = ""
 ) -> str:
@@ -1199,7 +1200,7 @@ def github_create_pull_request(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_branch(repo: str, branch: str, from_ref: str = "") -> str:
     """
     Create a new branch in a repository.
@@ -1304,7 +1305,7 @@ def github_create_branch(repo: str, branch: str, from_ref: str = "") -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_file_contents(repo: str, path: str, ref: str = "") -> str:
     """
     Read a file's contents, or list a directory, at a path in a repository.
@@ -1468,7 +1469,7 @@ _CONTENTS_API_MAX_BYTES = 1_000_000
 _COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def github_create_or_update_file(
     repo: str,
     path: str,
@@ -1610,7 +1611,7 @@ def github_create_or_update_file(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_commits(
     repo: str, path: str = "", limit: int = 30, page: int = 1
 ) -> str:
@@ -1746,7 +1747,7 @@ def _collect_all_pages(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_branches(repo: str, prefix: str = "") -> str:
     """
     Count a repository's branches and list every branch name, or every name
@@ -1820,7 +1821,7 @@ def _utc_timestamp(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_count_commits(
     repo: str,
     since_date: str,
@@ -1934,7 +1935,7 @@ def github_count_commits(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_search_code(
     query: str, limit: int = SEARCH_DEFAULT_LIMIT, page: int = 1
 ) -> str:
@@ -2107,7 +2108,7 @@ def _aggregate_ci_state(*, failing: int, pending: int, passing: int) -> str:
     return "none"
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_ref_status(repo: str, ref: str) -> str:
     """
     Report CI state for a branch, tag or commit sha, combining GitHub's
@@ -2229,7 +2230,7 @@ def github_get_ref_status(repo: str, ref: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_get_latest_release(repo: str, tag_limit: int = 0) -> str:
     """
     Get a repository's latest published release (tag, name, published_at,
@@ -2301,7 +2302,7 @@ def _peel_tag_to_commit(owner: str, name: str, sha: str, obj_type: str) -> str:
     return sha
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_create_release(
     repo: str,
     tag: str,
@@ -2456,7 +2457,7 @@ def github_create_release(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def github_update_release(
     repo: str,
     release_id_or_tag: str,
@@ -2536,7 +2537,7 @@ def github_update_release(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def github_list_workflow_runs(
     repo: str,
     branch_or_tag: str = "",
@@ -2663,7 +2664,7 @@ def _submodule_compare_url(
     return None
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def github_update_submodule(
     repo: str,
     path: str,

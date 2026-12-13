@@ -18,6 +18,7 @@ from googleapiclient.errors import HttpError  # type: ignore
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+from .annotations import ADDITIVE_WRITE, MOVING_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     InsufficientScopeError,
 )
@@ -1080,7 +1081,7 @@ def _normalize_search_event(event: Any, tz_name: str) -> Any:
     return normalized
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_calendar_search_events(
     query: str | None = None,
     time_min: str | None = None,
@@ -1422,7 +1423,7 @@ def _event_response(event: dict[str, Any]) -> str:
     return success_with_capped_dict("event", event, extra_fields=extra)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def google_calendar_create_events(
     summary: str,
     start_time: str,
@@ -1625,7 +1626,7 @@ def google_calendar_create_events(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def google_calendar_get_event(event_id: str) -> str:
     """
     Get a specific event from Google Calendar. If the event has a Google Meet
@@ -1642,7 +1643,7 @@ def google_calendar_get_event(event_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=MOVING_WRITE)
 def google_calendar_update_events(
     event_id: str,
     summary: str | None = None,
@@ -3015,7 +3016,7 @@ def google_calendar_update_events(
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_calendar_delete_events(event_id: str) -> str:
     """
     Delete an existing event in Google Calendar.
@@ -3031,7 +3032,7 @@ def google_calendar_delete_events(event_id: str) -> str:
         return json.dumps({"status": "error", "message": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def google_calendar_respond_to_event(
     event_id: str,
     response: str,

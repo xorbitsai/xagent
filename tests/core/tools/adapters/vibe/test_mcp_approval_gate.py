@@ -23,6 +23,7 @@ from xagent.core.tools.adapters.vibe.mcp_adapter import (
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     GatedCall,
     GateDecision,
+    GatedInteractionSource,
     MCPApprovalReplayExecutor,
     ToolCallExecutionContext,
     _gated_interaction_id,
@@ -30,6 +31,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     bind_tool_call_execution_context,
     current_mcp_approval_replay_context,
     gate_mcp_tools,
+    gated_interaction_source,
     has_approval_gate_for_source,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
@@ -1943,3 +1945,13 @@ def test_source_with_a_scope_still_refuses_nested_mcp(
     _register(registrations, lambda _: None, _unused_resume, applies_to=applies_to)
 
     assert has_approval_gate_for_source("slack") is True
+
+
+def test_gated_interaction_source_public_shape() -> None:
+    stamped = _gated_interaction_id("a:b", "host-1")
+    found = gated_interaction_source(stamped)
+    assert isinstance(found, GatedInteractionSource)
+    assert found == ("a:b", "host-1")
+    assert (found.task_source, found.host_interaction_id) == ("a:b", "host-1")
+    assert gated_interaction_source("host-1") is None
+    assert _gated_interaction_source is gated_interaction_source

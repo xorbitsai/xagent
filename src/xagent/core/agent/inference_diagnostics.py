@@ -81,9 +81,11 @@ class Sample:
     def observe_id(self, raw: Any) -> None:
         if "inference_id" in self.fields:
             return
-        if not isinstance(raw, dict):
+        try:
+            value = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+        except Exception:
+            # A provider property must never interrupt the stream.
             return
-        value = raw.get("id")
         if isinstance(value, str) and 0 < len(value) <= 512:
             self.fields["inference_id"] = hashlib.sha256(
                 value.encode(errors="replace")

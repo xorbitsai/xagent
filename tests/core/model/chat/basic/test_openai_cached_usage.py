@@ -9,6 +9,9 @@ the last delta when a provider folds it into that delta.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -16,6 +19,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 
+from scripts.benchmarks.agent_inference_report import reports
+from xagent.core.agent import inference_diagnostics as diag
 from xagent.core.agent.context.execution import ExecutionContext
 from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.model.chat.basic.openai import OpenAILLM
@@ -99,6 +104,17 @@ def test_usage_chunk_without_a_cache_report_has_no_cached_field(
     [
         ({"prompt_tokens_details": {"cached_tokens": 400}}, 400),
         ({"prompt_cache_hit_tokens": 400}, 400),
+        ({"prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        ({"prompt_cache_hit_tokens": 0}, 0),
+        (
+            {
+                "prompt_cache_hit_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 20},
+            },
+            20,
+        ),
+        ({"prompt_tokens_details": {}}, None),
+        ({"prompt_tokens_details": {"cached_tokens": None}}, None),
         ({}, None),
     ],
 )
@@ -144,3 +160,64 @@ async def test_usage_folded_into_the_last_delta_keeps_cache_hits(
 
     (usage_chunk,) = [c for c in chunks if c.type is ChunkType.USAGE]
     assert usage_chunk.usage.get("cached_input_tokens") == expected
+
+
+@pytest.mark.asyncio
+async def test_sdk_stream_ids_and_observed_misses_reach_report(
+    openai_llm_config, caplog, monkeypatch
+):
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "1")
+    caplog.set_level(logging.INFO, logger=diag.__name__)
+
+    async def sdk_stream(public_id, cached):
+        common = dict(
+            id=public_id, created=0, model="test", object="chat.completion.chunk"
+        )
+        yield ChatCompletionChunk(
+            **common,
+            choices=[
+                {"index": 0, "delta": {"content": "private"}, "finish_reason": "stop"}
+            ],
+        )
+        yield ChatCompletionChunk(
+            **common,
+            choices=[],
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 1,
+                "total_tokens": 11,
+                "prompt_tokens_details": {"cached_tokens": cached},
+            },
+        )
+
+    client = AsyncMock()
+    with patch("xagent.core.model.chat.basic.openai.AsyncOpenAI", return_value=client):
+        llm = OpenAILLM(**openai_llm_config)
+        token = diag.start_run()
+        try:
+            for cached in (0, 10, None):
+                client.chat.completions.create.return_value = sdk_stream(
+                    f"chat-{cached}", cached
+                )
+                await PatternRuntime().run_streaming_llm_call(
+                    llm, messages=[{"role": "user", "content": "hi"}]
+                )
+        finally:
+            diag.finish_run(token)
+
+    lines = [r.getMessage() for r in caplog.records if r.name == diag.__name__]
+    assert "private" not in str(lines) and "chat-0" not in str(lines)
+    [miss] = reports(lines[:1])
+    assert miss["cache_hit_percent"] == 0
+    [report] = reports(lines)
+    assert report["cache_hit_percent"] == 50
+    assert report["calls_with_cache_usage"] == 2
+    assert "cached_tokens" not in report["calls"][2]
+    key = hashlib.sha256(b"chat-0").hexdigest()[:32]
+    mapping = {"stage": "reply", "response_id": key, "inference_id": "internal"}
+    engine = {"stage": "engine", "inference_id": "internal", "name": "SGLang"}
+    [joined] = reports(
+        lines + ["agent_inference " + json.dumps(row) for row in (mapping, engine)]
+    )
+    assert joined["engine_matches"] == 1
+    assert joined["calls"][0]["engine"]["name"] == "SGLang"

@@ -38,7 +38,11 @@ from ..stream_progress import (
     StreamProgressGuard,
 )
 from ..timeout_config import TimeoutConfig
-from ..token_context import add_token_usage, extract_cached_input_tokens
+from ..token_context import (
+    add_token_usage,
+    extract_cached_input_tokens,
+    reported_cached_input_tokens,
+)
 from ..types import (
     CONTENT_SOURCE_KEY,
     CONTENT_SOURCE_REASONING_FALLBACK,
@@ -519,8 +523,8 @@ def _cached_usage_field(usage: Any) -> Dict[str, int]:
     The trace reads cache hits from the usage the stream hands back, so a
     count that is only recorded in the token context never reaches it.
     """
-    cached = extract_cached_input_tokens(usage)
-    return {"cached_input_tokens": cached} if cached else {}
+    cached = reported_cached_input_tokens(usage)
+    return {"cached_input_tokens": cached} if cached is not None else {}
 
 
 class OpenAICompatibleLLM(BaseLLM):

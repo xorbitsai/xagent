@@ -19,6 +19,7 @@ from ....core.utils.security import (
     reject_private_network_host,
 )
 from ...utils.graphql_errors import truncate_error_text
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .utils import (
     clamp_limit,
     require_clean_identifier,
@@ -791,7 +792,7 @@ def _category_summary(category: dict[str, Any], _depth: int = 0) -> dict[str, An
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_list_products(
     sku_like: str = "", status: int | None = None, limit: int = 25, page: int = 1
 ) -> str:
@@ -827,7 +828,7 @@ def magento_list_products(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_get_product(sku: str) -> str:
     """
     Get a Magento product by SKU (Magento's REST API identifies products by
@@ -841,7 +842,7 @@ def magento_get_product(sku: str) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def magento_create_product(
     sku: str,
     name: str,
@@ -901,7 +902,7 @@ def magento_create_product(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITING_WRITE)
 def magento_update_product(
     sku: str,
     name: str | None = None,
@@ -950,7 +951,7 @@ def magento_update_product(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_list_orders(
     status: str = "", increment_id: str = "", limit: int = 25, page: int = 1
 ) -> str:
@@ -991,7 +992,7 @@ def magento_list_orders(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_get_order(order_id: int) -> str:
     """
     Get a Magento order by its numeric entity id (from magento_list_orders;
@@ -1006,7 +1007,7 @@ def magento_get_order(order_id: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDITIVE_WRITE)
 def magento_add_order_comment(
     order_id: int,
     comment: str,
@@ -1062,7 +1063,7 @@ def magento_add_order_comment(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_list_customers(email_like: str = "", limit: int = 25, page: int = 1) -> str:
     """
     Search/list customer accounts.
@@ -1090,7 +1091,7 @@ def magento_list_customers(email_like: str = "", limit: int = 25, page: int = 1)
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_get_customer(customer_id: int) -> str:
     """
     Get a Magento customer by numeric id.
@@ -1105,7 +1106,7 @@ def magento_get_customer(customer_id: int) -> str:
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_get_category_tree(
     root_category_id: int | None = None, depth: int | None = None
 ) -> str:
@@ -1127,7 +1128,7 @@ def magento_get_category_tree(
         return _error(str(e))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def magento_get_category(category_id: int) -> str:
     """
     Get one category's own fields (id, name, active/position). Magento's

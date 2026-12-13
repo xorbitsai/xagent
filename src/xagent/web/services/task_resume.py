@@ -892,7 +892,7 @@ def _acquire_reply_prelease_sync(
         return task_lease
 
 
-def restore_reply_prelease(task_lease: TaskLease) -> bool:
+def restore_reply_prelease_sync(task_lease: TaskLease) -> bool:
     """Release one exact reply prelease in a worker-owned short Session.
 
     A successful restore retains the run id and its tagged checkpoint, so
@@ -910,7 +910,8 @@ def restore_reply_prelease(task_lease: TaskLease) -> bool:
     directs at tasks or task_interaction_requests.
 
     Public so a host holding a lease can hand it back to WAITING_FOR_USER
-    before ``execute_task(resume_reply=...)`` re-acquires it.
+    before ``execute_task(resume_reply=...)`` re-acquires it. Blocking: async
+    callers go through ``run_db_io_cancellation_safe``.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:
@@ -931,7 +932,9 @@ def restore_reply_prelease(task_lease: TaskLease) -> bool:
 
 
 async def _restore_reply_prelease_isolated(task_lease: TaskLease) -> bool:
-    return await run_db_io_cancellation_safe(lambda: restore_reply_prelease(task_lease))
+    return await run_db_io_cancellation_safe(
+        lambda: restore_reply_prelease_sync(task_lease)
+    )
 
 
 def _update_reply_input_sync(
@@ -1109,7 +1112,7 @@ async def resume_task_reply(
             previous_run_id=ctx.run_id,
             result_holder=prelease_info,
         ),
-        lambda acquired: restore_reply_prelease(acquired),
+        restore_reply_prelease_sync,
     )
     if task_lease is None or task_lease.run_id is None:
         raise TaskResumeBusyError

@@ -122,9 +122,9 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # Appended for the same reason: the host's agent configurator for an actor
     # resume, run once per actual run after the execution identity is bound.
     ("actor_resume_configurator", None),
-    # Appended for the same reason: False makes a claim refused for a changed
-    # run write nothing, for the reply-resume caller.
-    ("settle_run_mismatch", True),
+    # Appended for the same reason: given, a claim refused for a changed run
+    # writes nothing and reports it, for the reply-resume caller.
+    ("run_mismatch_out", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

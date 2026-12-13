@@ -979,13 +979,13 @@ async def test_inline_reply_passes_its_injection_outcome_to_the_close_guard(
 def test_reply_checkpoint_missing_restore_clears_an_unpaired_marker(mock_start_task):
     """The restore (abandonment) branch's compensation cleanup: when
     post_user_message returns False, the prelease is released back to
-    waiting_for_user via ``restore_reply_prelease``, which must also
+    waiting_for_user via ``restore_reply_prelease_sync``, which must also
     reconcile a marker that no longer names any active row -- there is no
     active interaction row staged for this run, so the NOT EXISTS guard in
     ``clear_interaction_marker_if_unpaired`` matches and the marker clears.
 
     Reverting the ``clear_interaction_marker_if_unpaired`` call in
-    ``restore_reply_prelease`` turns this red: the marker stays 1
+    ``restore_reply_prelease_sync`` turns this red: the marker stays 1
     even though the task is back in waiting_for_user with no active row.
     """
     agent_id, full_key = _create_agent_with_key()

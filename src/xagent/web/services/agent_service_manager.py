@@ -4453,8 +4453,12 @@ class AgentServiceManager:
                 hold no task lease.
             ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded,
                 the run was not resumable or was cancelled (a cancelled run
-                may already have recorded the reply), or the injection was
-                fenced as retryable (the task is then paused).
+                may already have recorded the reply), the injection was
+                fenced as retryable (the task is then paused), its
+                ``actor_resume_policy`` is outside the task's persisted
+                authority or no actor identity could be bound, or its
+                ``run_id`` no longer matches. When the run changes after the
+                claim, the delivery row is left PENDING for the caller.
             ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
                 to resume from; the task was restored, not started over.
             TaskLeaseLostError: the task changed owner after the reply was

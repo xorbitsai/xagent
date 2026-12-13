@@ -209,6 +209,7 @@ from .duplicate_write_guard import (
     build_suppression_envelope,
     tool_requires_duplicate_write_guard,
 )
+from .nul_characters import strip_nul_from_tool_arguments
 from .tool_call_observation import observe_tool_call_batch, tool_call_parts
 from .truncation import (
     TRUNCATED_TOOL_ARGUMENTS,
@@ -4401,7 +4402,10 @@ class ReActPattern(AgentPattern):
                     "invocation_id": uuid.uuid4().hex,
                     "issued_at": issued_at,
                     "name": name,
-                    "args": self._coerce_arguments(arguments, tool_name=name),
+                    "args": strip_nul_from_tool_arguments(
+                        self._coerce_arguments(arguments, tool_name=name),
+                        tool_name=name,
+                    ),
                 }
             )
 

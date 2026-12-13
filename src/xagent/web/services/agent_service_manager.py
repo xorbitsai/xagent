@@ -4446,8 +4446,9 @@ class AgentServiceManager:
             RuntimeError: Shared task execution is enabled and the run would
                 hold no task lease.
             ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded,
-                the run was not resumable or was cancelled, or the injection
-                was fenced as retryable (the task is then paused).
+                the run was not resumable or was cancelled (a cancelled run
+                may already have recorded the reply), or the injection was
+                fenced as retryable (the task is then paused).
             ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
                 to resume from; the task was restored, not started over.
             TaskLeaseLostError: the task changed owner after the reply was

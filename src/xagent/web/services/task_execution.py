@@ -5692,7 +5692,8 @@ async def resume_task_with_reply(
 
     Raises:
         ResumeReplyNotAcceptedError: the reply was not recorded, the run was
-            not resumable, the injection was fenced, or the run was cancelled.
+            not resumable, the injection was fenced, or the run was cancelled
+            (a cancelled run may already have recorded the reply).
         ResumeCheckpointMissingError: no checkpoint to resume from; the task
             was restored and not started over.
         TaskLeaseLostError: the task changed owner after the reply was accepted.

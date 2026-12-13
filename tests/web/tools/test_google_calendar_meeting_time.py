@@ -4,10 +4,10 @@ Every event fixture is a complete Google events.list item, with the fields this
 tool never reads and with the booleans written out, and the fake service trims
 each page through the `fields` string the tool asked for before it answers. A
 test therefore sees what Google would really return for that request: a boolean
-that is false is gone at every depth, an object with nothing left is gone with
-it, and an organizer who is not the user has no `self` field. Each rule test
-changes one thing about the same plain counted meeting, so a fixture that stops
-being excluded shows up as a wrong count rather than as a coincidence.
+at its default value is gone at every depth, an object with nothing left is gone
+with it, and an organizer who is not the user has no `self` field. Each rule
+test changes one thing about the same plain counted meeting, so a fixture that
+stops being excluded shows up as a wrong count rather than as a coincidence.
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ import json
 from datetime import UTC, date, datetime
 from typing import Any
 
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
 
 from xagent.web.tools.mcp import calendar
 from xagent.web.tools.mcp import calendar_meeting_time as meeting_time
@@ -147,8 +149,8 @@ def _fields_parts(fields_spec: str) -> dict[str, str | None]:
 
 
 def _strip_empty(value: Any) -> Any:
-    """`value` as Google returns it, at every depth: a false boolean and an
-    object it emptied are left out."""
+    """`value` as Google returns it, at every depth: a boolean at its default
+    value and an object it emptied are left out."""
     if isinstance(value, list):
         return [element for element in map(_strip_empty, value) if element != {}]
     if not isinstance(value, dict):
@@ -166,11 +168,11 @@ def _project(value: Any, fields_spec: str) -> Any:
     """`value` as Google answers a request that asked for `fields_spec`.
 
     Only the names the string asks for survive at each level, and each element
-    of a list is projected the same way. A boolean that is false and an object
-    left with nothing are left out at every depth, inside a wholly requested
-    value too, so the organizer of an event someone else organized keeps its
-    names but not its false `self`, and an event with no attendees field has no
-    attendees key.
+    of a list is projected the same way. A boolean at its default value and an
+    object left with nothing are left out at every depth, inside a wholly
+    requested value too, so the organizer of an event someone else organized
+    keeps its names but not its default `self`, and an event with no attendees
+    field has no attendees key.
     """
     if isinstance(value, list):
         return [
@@ -274,17 +276,24 @@ class _FakeService:
     `time_zone`; every other call is a page read and answers with the page
     registered under its `pageToken`, where None is the first page, with its
     complete events projected through the `fields` string that call asked for,
-    the way Google trims a response. Every call's kwargs is recorded in
-    `calls`, in order.
+    the way Google trims a response. The projection drops a boolean at its
+    default value; that matches Google for the booleans this tool asks for
+    (`self`, `resource` and `organizer` all default to false) but not for one
+    that defaults to true, which Google answers with when it is false and which
+    no rule here reads. A call for the `pageToken` in `error_page` raises its
+    error instead of answering. Every call's kwargs is recorded in `calls`, in
+    order.
     """
 
     def __init__(
         self,
         time_zone: str = SYDNEY,
         pages: dict[str | None, dict[str, Any]] | None = None,
+        error_page: tuple[str, Exception] | None = None,
     ):
         self.time_zone = time_zone
         self.pages = pages if pages is not None else {None: {"items": []}}
+        self.error_page = error_page
         self.calls: list[dict[str, Any]] = []
 
     def events(self) -> "_FakeService":
@@ -292,6 +301,8 @@ class _FakeService:
 
     def list(self, **kwargs: Any) -> _Request:
         self.calls.append(kwargs)
+        if self.error_page and kwargs.get("pageToken") == self.error_page[0]:
+            raise self.error_page[1]
         if kwargs.get("fields") == "timeZone":
             return _Request({"timeZone": self.time_zone})
         return _Request(_project(self.pages[kwargs.get("pageToken")], kwargs["fields"]))
@@ -829,6 +840,34 @@ def test_an_empty_page_with_a_token_still_leads_to_the_next_page(monkeypatch):
     assert result["total_minutes"] == 60
 
 
+def _forbidden_page_error() -> HttpError:
+    """A 403 whose own text carries the request URI, as googleapiclient's does."""
+    return HttpError(
+        httplib2.Response({"status": 403, "reason": "Forbidden"}),
+        b'{"error": {"code": 403, "message": "Rate Limit Exceeded"}}',
+        uri=(
+            "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+            "?timeMin=2026-12-07T00%3A00%3A00%2B11%3A00&pageToken=secret-token"
+            "&fields=nextPageToken%2Citems(start%2Cend)"
+        ),
+    )
+
+
+def test_a_google_error_keeps_the_request_uri_out(monkeypatch, caplog):
+    service = _FakeService(
+        pages={None: {"items": [], "nextPageToken": "page-2"}},
+        error_page=("page-2", _forbidden_page_error()),
+    )
+
+    result, _ = _run(monkeypatch, service)
+
+    assert result["status"] == "error"
+    assert result["message"] == "Google Calendar returned HTTP 403: Rate Limit Exceeded"
+    for leaked in ("googleapis.com", "pageToken", "secret-token", "timeMin"):
+        assert leaked not in result["message"]
+        assert leaked not in caplog.text
+
+
 # -- The window's edges --------------------------------------------------------
 
 
@@ -975,6 +1014,30 @@ def test_a_day_whose_local_midnight_is_skipped_is_twenty_three_hours(monkeypatch
     ]
 
 
+def test_a_second_day_after_the_skipped_midnight_keeps_its_two_hours(monkeypatch):
+    # The window opens at the first instant of 2026-09-06, which drops the
+    # meeting's first two hours before it, and its 23-hour first day ends where
+    # the second begins, so the last two hours belong to 2026-09-07.
+    event = _event("2026-09-05T22:00:00-04:00", "2026-09-07T02:00:00-03:00")
+    service = _FakeService(
+        time_zone="America/Santiago", pages={None: {"items": [event]}}
+    )
+
+    result, _ = _run(
+        monkeypatch,
+        service,
+        start_date="2026-09-06",
+        end_date="2026-09-07",
+    )
+
+    assert result["status"] == "success"
+    assert result["total_minutes"] == 1500
+    assert result["by_day"] == [
+        {"date": "2026-09-06", "weekday": "Sunday", "minutes": 1380},
+        {"date": "2026-09-07", "weekday": "Monday", "minutes": 120},
+    ]
+
+
 # -- Reading an event's time ---------------------------------------------------
 
 
@@ -1057,12 +1120,17 @@ def test_a_bad_period_is_an_error_before_the_calendar_is_read(
     assert requested == []
 
 
-def test_empty_dates_are_read_as_no_dates(monkeypatch):
-    result, _ = _run(monkeypatch, _FakeService(), start_date="", end_date="")
+def test_two_empty_dates_are_an_error(monkeypatch):
+    requested = []
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
 
-    assert result["status"] == "success"
-    assert result["period"]["start_date"] == "2026-12-07"
-    assert result["period"]["end_date"] == "2026-12-13"
+    result = json.loads(
+        calendar.google_calendar_meeting_time(start_date="", end_date="")
+    )
+
+    assert result["status"] == "error"
+    assert "or neither for last week" in result["message"]
+    assert requested == []
 
 
 def test_one_empty_date_still_needs_the_other(monkeypatch):
@@ -1074,7 +1142,23 @@ def test_one_empty_date_still_needs_the_other(monkeypatch):
     )
 
     assert result["status"] == "error"
-    assert "Pass both start_date and end_date" in result["message"]
+    assert "start_date must be a YYYY-MM-DD date" in result["message"]
+    assert requested == []
+
+
+def test_a_long_bad_date_is_not_echoed(monkeypatch):
+    requested = []
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
+
+    result = json.loads(
+        calendar.google_calendar_meeting_time(
+            start_date="a" * 17000, end_date="2026-12-07"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "a" * 17000 not in result["message"]
+    assert len(result["message"]) < 300
     assert requested == []
 
 
@@ -1143,6 +1227,20 @@ async def test_the_tool_answers_explicit_dates_over_mcp(monkeypatch):
     }
 
 
+async def test_a_null_string_beside_an_empty_date_is_an_error_over_mcp(monkeypatch):
+    # The protocol layer turns the string "null" into no date before the tool
+    # runs, so the empty string is the only date left and must be rejected.
+    requested = []
+    monkeypatch.setattr(calendar, "get_calendar_service", lambda: requested.append(1))
+
+    result = await _call_meeting_time_over_mcp({"start_date": "null", "end_date": ""})
+
+    payload = json.loads(result.content[0].text)
+    assert payload["status"] == "error"
+    assert "or neither for last week" in payload["message"]
+    assert requested == []
+
+
 def _description(tool_name: str) -> str:
     tool = calendar.mcp._tool_manager.get_tool(tool_name)
     return " ".join(tool.description.split())
@@ -1154,6 +1252,10 @@ def test_the_new_tool_description_points_at_its_uses():
     assert "no dates" in description
     assert "basis" in description
     assert "google_calendar_search_events" in description
+    assert (
+        "do not add the total up from the events google_calendar_search_events "
+        "returns" in description
+    )
 
 
 def test_search_events_points_at_the_meeting_time_tool():

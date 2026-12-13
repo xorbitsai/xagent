@@ -1151,12 +1151,14 @@ _MEETING_TIME_MAX_DAYS = 92
 
 # The only fields counting needs: the start and end to clip and time, the type,
 # the attendee fields that say who else is on the event and how the user
-# answered, and the whole organizer. Google leaves out a false boolean and an
-# object it empties, and organizer.email is optional ("if available") even for
-# an outside organizer, so asking for organizer(email,self) can answer with no
-# organizer at all, and a dropped false self would read as "not the user".
-# Only the organizer object itself says there is one; whether it is the user
-# comes from its own self and the user's own attendee entry.
+# answered, and the whole organizer. Google leaves out a boolean at its default
+# value and an object it empties; self, resource and organizer all default to
+# false, which is the value this code reads as "not that", and organizer.email
+# is optional ("if available") even for an outside organizer, so asking for
+# organizer(email,self) can answer with no organizer at all, and a dropped
+# false self would read as "not the user". Only the organizer object itself
+# says there is one; whether it is the user comes from its own self and the
+# user's own attendee entry.
 _MEETING_TIME_FIELDS = (
     "nextPageToken,items(start,end,eventType,"
     "attendees(email,self,resource,responseStatus,organizer),"
@@ -1168,7 +1170,8 @@ def _meeting_time_date(name: str, value: str) -> date:
     """One YYYY-MM-DD argument as a date, or a ValueError saying what to pass."""
     if not is_bare_date(value):
         raise ValueError(
-            f"{name} must be a YYYY-MM-DD date such as 2026-12-07; got {value!r}."
+            f"{name} must be a YYYY-MM-DD date such as 2026-12-07. "
+            "Pass both start_date and end_date, or neither for last week."
         )
     return date.fromisoformat(value.strip())
 
@@ -1179,12 +1182,11 @@ def _meeting_time_period(
     """The inclusive period to count, or None to count last week.
 
     Both dates or neither, end on or after start, and at most 92 days counting
-    both ends. An empty string is the same as not passing that date, as in
-    google_calendar_search_events. Each rejection says what to pass instead.
+    both ends. Each rejection says what to pass instead.
     """
-    if not start_date and not end_date:
+    if start_date is None and end_date is None:
         return None
-    if not start_date or not end_date:
+    if start_date is None or end_date is None:
         raise ValueError(
             "Pass both start_date and end_date as YYYY-MM-DD, or neither for last week."
         )
@@ -1243,9 +1245,9 @@ def google_calendar_meeting_time(
     """
     How many hours of meetings and how many meetings the user had (or has) over whole days on their primary Google Calendar, computed with fixed rules. For "last week", call it with no dates: it uses Monday to Sunday of the previous week in the calendar's time zone.
 
-    Use this instead of google_calendar_search_events when the user asks for total meeting time, the number of meetings, or which day had the most meeting time over a period. For any other period, pass start_date and end_date as YYYY-MM-DD days in the calendar's time zone, both included, at most 92 days. It applies only its fixed rules (see basis) and cannot filter by person, title or response; use google_calendar_search_events for those questions.
+    Use this instead of google_calendar_search_events when the user asks for total meeting time, the number of meetings, or which day had the most meeting time over a period. For any period other than last week, pass start_date and end_date as YYYY-MM-DD days in the calendar's time zone, both included, at most 92 days. It applies only its fixed rules (see basis) and cannot filter by person, title or response; use google_calendar_search_events for those questions.
 
-    Answer with total and meeting_count exactly as returned and include basis so the user knows what was counted. Do not add up, recount or adjust events yourself; by_day and excluded are there to explain the total. If it returns an error, fix the arguments as the message says and call this tool again rather than adding up the events google_calendar_search_events returns.
+    Answer with total and meeting_count exactly as returned and include basis so the user knows what was counted. Do not add up, recount or adjust events yourself; by_day and excluded are there to explain the total. When it returns an error about a date argument, fix that argument as the message says and call it again; any other error, such as one Google returns or a time it cannot read on an event, means the total could not be worked out and is for the user to hear. Either way, do not add the total up from the events google_calendar_search_events returns.
     """
     try:
         period = _meeting_time_period(start_date, end_date)
@@ -1292,6 +1294,11 @@ def google_calendar_meeting_time(
                 "basis": basis_line(first, last, time_zone),
             }
         )
+
+    except HttpError as e:
+        message = f"Google Calendar returned HTTP {e.status_code}: {e.reason}"
+        logger.error(f"Error computing meeting time: {message}")
+        return json.dumps({"status": "error", "message": message})
 
     except Exception as e:
         logger.error(f"Error computing meeting time: {e}")

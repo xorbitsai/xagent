@@ -9,8 +9,9 @@ hidden and shows only the user.
 
 ``EXCLUSIONS`` is an ordered table and its first match is the single reason an
 event is left out, so the reasons are mutually exclusive. ``basis_line`` spells
-the counted rule and the same table out for the answer, so what the answer says
-was counted and what was actually counted cannot drift apart.
+that same table out for the answer, so its "Not counted" part cannot drift apart
+from it; the responses whose events are counted are named by
+``COUNTED_PHRASE``, which must be changed together with ``COUNTED_RESPONSES``.
 
 The total is the length of the union of the counted events: overlapping time
 counts once, while each counted event still counts as a meeting. All instants
@@ -206,8 +207,8 @@ def summarize(
     their union.
 
     ``by_day`` gives the union's length inside each local day, in minutes. Each
-    day's own length is rounded down, so the days can add up to a few minutes
-    less than the total.
+    day's own length is rounded down on its own, so over a period of N days the
+    days can add up to at most N-1 minutes less than the total.
     """
     first_midnight = datetime.combine(first, time.min, tzinfo=zone).astimezone(UTC)
     end_midnight = datetime.combine(

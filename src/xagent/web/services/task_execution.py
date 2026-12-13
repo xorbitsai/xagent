@@ -56,6 +56,7 @@ from typing import (
     Literal,
     Optional,
     Union,
+    assert_never,
     cast,
     get_args,
     overload,
@@ -182,6 +183,7 @@ from .client_error_messages import (
 )
 from .db_runtime import (
     await_task_settlement,
+    cancel_and_drain_async_task,
     drain_async_task_cancellation_safe,
     is_database_pool_timeout,
     propagate_deferred_cancellation,
@@ -223,6 +225,10 @@ from .task_execution_controller import (
     task_execution_controller,
 )
 from .task_interaction_close import (
+    ActiveInteractionAbsent,
+    ActiveInteractionFound,
+    ActiveInteractionUnavailable,
+    active_interaction_id_sync,
     clear_interaction_marker_if_unpaired,
     close_legacy_resume_interaction_sync,
 )
@@ -3957,6 +3963,19 @@ def _bind_actor_resume_execution_identity(
         agent_service.invalidate_tools()
 
 
+class _ResumeCheckpointMissingError(RuntimeError):
+    """The resume found no checkpoint to continue from."""
+
+
+@dataclass
+class ResumeRunOutcome:
+    """What ``execute_resume_background`` ended with, for a caller awaiting it."""
+
+    result: Dict[str, Any] | None = None
+    error: Exception | None = None
+    restored: bool = False
+
+
 async def execute_resume_background(
     task_id: int,
     agent_service: Any,
@@ -4013,6 +4032,12 @@ async def execute_resume_background(
     # for its own lease and turn and bind it to the agent; without a complete
     # identity the run fails instead of continuing without one.
     actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
+    # Appended for the same reason. Filled with the settled result or the
+    # error that ended the run, for a caller that awaits this function.
+    outcome_out: "ResumeRunOutcome | None" = None,
+    # Appended for the same reason. A missing checkpoint then restores the
+    # task's prior resting status instead of failing it.
+    restore_on_missing_checkpoint: bool = False,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4629,7 +4654,7 @@ async def execute_resume_background(
             if disposition is InjectionDisposition.UNKNOWN:
                 raise RuntimeError("The user message injection outcome is unknown")
             if disposition is InjectionDisposition.DEFER:
-                raise RuntimeError(
+                raise _ResumeCheckpointMissingError(
                     "The user message was saved, but no resumable execution "
                     "checkpoint became available."
                 )
@@ -4835,7 +4860,7 @@ async def execute_resume_background(
             )
 
         if result is None:
-            raise RuntimeError(
+            raise _ResumeCheckpointMissingError(
                 f"No resumable execution checkpoint was found for task {task_id}."
             )
 
@@ -4906,6 +4931,10 @@ async def execute_resume_background(
                 raise heartbeat_outcome.pool_timeout
             # A replacement owner already holds the task. Do not persist or
             # broadcast this stale runner's result.
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} lost its lease before the result was recorded"
+                )
             return
 
         outputs_for_finalizer = prepared_outputs
@@ -4962,11 +4991,17 @@ async def execute_resume_background(
             # is no lease from this run left to settle, and another checkout
             # would only race the replacement run.
             lease_released = True
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} changed owner before the result was recorded"
+                )
             return
         normalized_outputs = finalized["normalized_outputs"]
         output = finalized["output"]
         if normalized_outputs:
             result["file_outputs"] = normalized_outputs
+        if outcome_out is not None:
+            outcome_out.result = result
         task_title = finalized["task_title"]
         task_description = finalized["task_description"]
         task_execution_mode = finalized["task_execution_mode"]
@@ -5041,7 +5076,9 @@ async def execute_resume_background(
             },
             task_id,
         )
-    except TaskLeaseLostError:
+    except TaskLeaseLostError as lease_lost:
+        if outcome_out is not None:
+            outcome_out.error = lease_lost
         if delivery_outcome_unknown:
             await fail_deferred_delivery()
         await record_accepted_delivery()
@@ -5070,6 +5107,8 @@ async def execute_resume_background(
         raise
     except Exception as e:
         error_message = str(e)
+        if outcome_out is not None:
+            outcome_out.error = e
         if is_database_pool_timeout(e):
             # The failed operation already waited on an exhausted checkout.
             # Any delivery/status/settlement write here would immediately
@@ -5154,13 +5193,19 @@ async def execute_resume_background(
                     rejection_outcome="not_accepted",
                 )
         elif (
-            isinstance(
-                e,
-                (
-                    CheckpointUnavailableError,
-                    CheckpointAccessRefusedError,
-                    ActorResumeIdentityUnavailable,
-                ),
+            (
+                isinstance(
+                    e,
+                    (
+                        CheckpointUnavailableError,
+                        CheckpointAccessRefusedError,
+                        ActorResumeIdentityUnavailable,
+                    ),
+                )
+                or (
+                    restore_on_missing_checkpoint
+                    and isinstance(e, _ResumeCheckpointMissingError)
+                )
             )
             and lease is not None
             and not lease_released
@@ -5178,6 +5223,8 @@ async def execute_resume_background(
             # lease this attempt stole via TTL expiry) falls through to the
             # settle/FAILED branch below instead of dead-ending here.
             restore_lease_to_prior_status = resume_prior_status
+            if outcome_out is not None:
+                outcome_out.restored = True
             logger.error(
                 "task_id=%s component=resume checkpoint could not be read; "
                 "restoring prior status %s: %s",
@@ -5610,6 +5657,126 @@ async def execute_resume_background(
 
         cleanup_task = asyncio.create_task(finalize_resume_resources())
         await drain_async_task_cancellation_safe(cleanup_task)
+
+
+def _read_resume_identity_sync(
+    task_id: int,
+) -> tuple[int, str | None, str | None] | None:
+    with get_session_local()() as db:
+        row = (
+            db.query(Task.user_id, Task.source, Task.run_id)
+            .filter(Task.id == task_id)
+            .first()
+        )
+    if row is None:
+        return None
+    return int(row[0]), (str(row[1]) if row[1] is not None else None), row[2]
+
+
+async def resume_task_with_reply(
+    task_id: int,
+    agent_service: Any,
+    reply: Dict[str, Any],
+    *,
+    delivery_claimed_fresh: bool = False,
+) -> Dict[str, Any]:
+    """Record a user's reply on a waiting task and return the resumed run's result.
+
+    Runs ``execute_resume_background`` as the task's resume coordinator, so the
+    lease, terminal-status refusal, interaction close, delivery marks, events,
+    settlement and status restore are the ones every resume has. ``reply``
+    holds ``execution_message``, ``display_message``, ``files``,
+    ``message_metadata`` and ``turn_id``. ``delivery_claimed_fresh`` is
+    forwarded as ``execute_resume_background`` takes it. The task is settled
+    by the time this returns. Cancelling the caller does not cancel the resume.
+
+    Raises:
+        ResumeReplyNotAcceptedError: the reply was not recorded, the run was
+            not resumable, the injection was fenced, or the run was cancelled
+            (a cancelled run may already have recorded the reply).
+        ResumeCheckpointMissingError: no checkpoint to resume from; the task
+            was restored and not started over.
+        TaskLeaseLostError: the task changed owner after the reply was accepted.
+    """
+    from .agent_service_manager import (
+        ResumeCheckpointMissingError,
+        ResumeReplyNotAcceptedError,
+    )
+
+    identity = await run_db_io_cancellation_safe(
+        lambda: _read_resume_identity_sync(task_id)
+    )
+    if identity is None or identity[2] is None:
+        raise ResumeReplyNotAcceptedError("the task has no run to resume")
+    owner_id, source, run_id = identity
+    interaction_read = await run_db_io_cancellation_safe(
+        lambda: active_interaction_id_sync(task_id)
+    )
+    if isinstance(interaction_read, ActiveInteractionFound):
+        interaction_id: int | None = interaction_read.interaction_id
+    elif isinstance(interaction_read, ActiveInteractionAbsent):
+        interaction_id = None
+    elif isinstance(interaction_read, ActiveInteractionUnavailable):
+        interaction_id = None
+        logger.info(
+            "active interaction read unavailable (reason=%s) for task_id=%s; "
+            "the legacy resume close will match no row",
+            interaction_read.reason,
+            task_id,
+        )
+    else:
+        assert_never(interaction_read)
+    if not background_task_manager.reserve_resume(task_id):
+        raise ResumeReplyNotAcceptedError("the task already has a resume in progress")
+    outcome = ResumeRunOutcome()
+    bg_task: asyncio.Task[None] | None = None
+    previous_task = background_task_manager.running_tasks.get(task_id)
+    if previous_task is asyncio.current_task():
+        previous_task = None
+    try:
+        bg_task = asyncio.create_task(
+            execute_resume_background(
+                task_id=task_id,
+                agent_service=agent_service,
+                task_owner_user_id=owner_id,
+                expected_run_id=run_id,
+                trusted_task_source=source,
+                previous_task=previous_task,
+                refuse_terminal_status=True,
+                delivery_claimed_fresh=delivery_claimed_fresh,
+                pending_user_message={
+                    **reply,
+                    "interaction_id": interaction_id,
+                },
+                delivery_turn_id=reply.get("turn_id"),
+                outcome_out=outcome,
+                restore_on_missing_checkpoint=True,
+            )
+        )
+        background_task_manager.register_reserved_resume(
+            task_id, bg_task, run_id=run_id
+        )
+    except BaseException:
+        if bg_task is not None:
+            await cancel_and_drain_async_task(bg_task)
+        background_task_manager.release_resume_reservation(task_id)
+        raise
+    await asyncio.wait({bg_task})
+    if bg_task.cancelled():
+        raise ResumeReplyNotAcceptedError("the run was cancelled")
+    unexpected = bg_task.exception()
+    if outcome.result is not None:
+        return outcome.result
+    error = outcome.error or (unexpected if isinstance(unexpected, Exception) else None)
+    if isinstance(error, _ResumeCheckpointMissingError) and outcome.restored:
+        raise ResumeCheckpointMissingError(str(error)) from error
+    if isinstance(
+        error, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)
+    ):
+        raise ResumeReplyNotAcceptedError(str(error)) from error
+    if error is not None:
+        raise error
+    raise ResumeReplyNotAcceptedError("the run was not resumable")
 
 
 @dataclass(frozen=True)

@@ -114,6 +114,11 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # actor-marked task, from which the resumed run binds its own execution
     # identity. None for every other caller.
     ("actor_resume_policy", None),
+    # Appended for the same reason: filled with the settled result or the
+    # ending error for a caller that awaits the resume; the matching flag
+    # restores a task whose checkpoint is missing instead of failing it.
+    ("outcome_out", None),
+    ("restore_on_missing_checkpoint", False),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

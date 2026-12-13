@@ -79,7 +79,7 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
             if key is None or references[key] > 1:
                 call["ambiguous"] = True
                 continue
-            for stage in ("cloud", "routing", "engine"):
+            for stage in ("cloud", "routing", "pd_prefill", "engine"):
                 matches = upstream.get((stage, key), [])
                 if len(matches) == 1:
                     call[stage] = {
@@ -106,7 +106,11 @@ def reports(lines: Iterable[str]) -> Iterator[Row]:
             if call.get("ambiguous"):
                 continue
             usage = call.get("engine", {})
-            if "cached_tokens" not in usage:
+            if "pd_prefill" in call or usage.get("pd_role") == "decode":
+                # Decode may count transferred KV as reused input. Only the
+                # prefill worker can report the original prompt's cache hit.
+                usage = call.get("pd_prefill", {})
+            elif "cached_tokens" not in usage:
                 usage = call
             prompt, cached = usage.get("input_tokens"), usage.get("cached_tokens")
             if type(prompt) is int and type(cached) is int and 0 <= cached <= prompt:

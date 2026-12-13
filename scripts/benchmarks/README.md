@@ -31,7 +31,7 @@ short window of logs for analysis.
 | --- | --- | --- |
 | Xagent runner | `XAGENT_INFERENCE_DIAGNOSTICS=1` | Run, LLM and tool durations, first text or tool delta, prompt changes and provider usage |
 | Cloud backend (optional) | `HOSTED_AGENT_DIAGNOSTICS=1` | Hosted chat preflight and reservation time for admitted requests with a hold |
-| Xinference API, supervisor and workers | `XINFERENCE_AGENT_DIAGNOSTICS=1` | Existing replica probes and final vLLM usage and timings when available |
+| Xinference API, supervisor and workers | `XINFERENCE_AGENT_DIAGNOSTICS=1` | Replica probes, chat timings and available engine usage |
 
 Collect lines containing `agent_inference ` from each process once. These records
 contain random run IDs and hashed request identifiers. Keep the original service
@@ -55,5 +55,18 @@ and engine timings are inside the LLM interval.
   `engine_matches` against `llm_calls`. Missing usage, ambiguous IDs and
   unsupported measurements are excluded. A null percentage means no usable
   denominator. A zero percentage means measured misses.
+- `engine.name` identifies the serving engine. All chat adapters share
+  `actor_wait_ms` (time from entering chat dispatch to invoking the adapter),
+  `actor_ms` (through completion) and, when streamed, `actor_first_delta_ms`
+  (first text, reasoning or tool delta). These intervals can include scheduling,
+  serialization and stream backpressure. Only native measurements populate
+  `queue_ms` (vLLM), `prefill_ms` and `decode_ms` (vLLM or llama.cpp).
+  llama.cpp reports its own prompt and prediction durations. Phase
+  boundaries vary by backend.
+- SGLang, TRT-LLM and MLX can supply cached tokens on supported paths.
+  Transformers, llama.cpp, Strata and other adapters contribute the counters
+  their chat responses expose. With disaggregated serving, `pd_prefill` and
+  `engine` describe the two workers. Only the prefill worker's cache usage
+  counts toward the hit rate because decode may count transferred KV.
 - A missing match can mean a provider rewrote a response ID or a process did
   not emit a record. The report works on a bounded set of logs in memory.

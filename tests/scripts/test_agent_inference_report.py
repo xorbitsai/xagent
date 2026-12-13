@@ -70,3 +70,40 @@ def test_shared_inference_id_is_not_credited_to_two_runs():
         assert report["calls"][0]["ambiguous"]
         assert report["engine_matches"] == 0
         assert report["cache_hit_percent"] is None
+
+
+def test_disaggregated_chat_counts_prefill_hits_once_and_excludes_imported_kv():
+    rows = [
+        dict(
+            stage="llm",
+            run_id="r",
+            inference_id="a",
+            input_tokens=100,
+            cached_tokens=99,
+        ),
+        dict(
+            stage="engine",
+            name="TRT-LLM",
+            inference_id="a",
+            pd_role="decode",
+            input_tokens=100,
+            cached_tokens=99,
+        ),
+    ]
+    (missing,) = reports("agent_inference " + json.dumps(row) for row in rows)
+    assert missing["cache_hit_percent"] is None
+    rows.append(
+        dict(
+            stage="pd_prefill",
+            name="SGLang",
+            inference_id="a",
+            input_tokens=100,
+            cached_tokens=25,
+        )
+    )
+    (report,) = reports("agent_inference " + json.dumps(row) for row in rows)
+    assert report["engine_matches"] == report["llm_calls"] == 1
+    assert report["cache_hit_percent"] == 25
+    call = report["calls"][0]
+    assert call["pd_prefill"]["name"] == "SGLang"
+    assert call["engine"]["cached_tokens"] == 99

@@ -198,6 +198,7 @@ SQL_WORKER_MAX_ROWS = "XAGENT_SQL_WORKER_MAX_ROWS"
 SQL_WORKER_MAX_RESULT_BYTES = "XAGENT_SQL_WORKER_MAX_RESULT_BYTES"
 SQL_WORKER_MAX_QUERY_BYTES = "XAGENT_SQL_WORKER_MAX_QUERY_BYTES"
 SQL_WORKER_MAX_CONCURRENCY = "XAGENT_SQL_WORKER_MAX_CONCURRENCY"
+INFERENCE_DIAGNOSTICS = "XAGENT_INFERENCE_DIAGNOSTICS"
 RUNTIME_TELEMETRY_ENABLED = "XAGENT_RUNTIME_TELEMETRY_ENABLED"
 COMMUNITY_TELEMETRY_ENABLED = "XAGENT_COMMUNITY_TELEMETRY_ENABLED"
 COMMUNITY_TELEMETRY_ENDPOINT = "XAGENT_COMMUNITY_TELEMETRY_ENDPOINT"
@@ -977,6 +978,11 @@ def get_otel_metrics_endpoint() -> str | None:
     if base_endpoint is None:
         return None
     return f"{base_endpoint}/v1/metrics"
+
+
+def get_inference_diagnostics_enabled() -> bool:
+    """Emit content-free Agent and inference timing records in local logs."""
+    return _get_bool_env(INFERENCE_DIAGNOSTICS, False)
 
 
 def get_runtime_telemetry_enabled() -> bool:

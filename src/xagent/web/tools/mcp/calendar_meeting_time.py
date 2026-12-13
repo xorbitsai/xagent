@@ -84,6 +84,10 @@ def _is_working_location(event: dict[str, Any]) -> bool:
     return event.get("eventType") == "workingLocation"
 
 
+def _is_from_gmail(event: dict[str, Any]) -> bool:
+    return event.get("eventType") == "fromGmail"
+
+
 def _is_all_day(event: dict[str, Any]) -> bool:
     return "dateTime" not in event["start"]
 
@@ -118,6 +122,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
     Exclusion("focus_time", "focus time", _is_focus_time),
     Exclusion("out_of_office", "out-of-office entries", _is_out_of_office),
     Exclusion("working_location", "working-location entries", _is_working_location),
+    Exclusion("from_gmail", "events Gmail added from your email", _is_from_gmail),
     Exclusion("all_day", "all-day events", _is_all_day),
     Exclusion("declined", "events you declined", _is_declined),
     Exclusion(

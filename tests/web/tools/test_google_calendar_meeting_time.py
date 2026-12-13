@@ -537,6 +537,33 @@ _EXCLUDED_CASES = [
         "working_location",
         id="working-location",
     ),
+    pytest.param(
+        _event_without_attendees(
+            eventType="fromGmail",
+            organizer=_organizer("unknownorganizer@calendar.google.com"),
+        ),
+        "from_gmail",
+        id="from-gmail-without-the-users-entry",
+    ),
+    pytest.param(
+        _event(
+            attendees=[_ME_ACCEPTED],
+            eventType="fromGmail",
+            organizer=_organizer("unknownorganizer@calendar.google.com"),
+        ),
+        "from_gmail",
+        id="from-gmail-accepted",
+    ),
+    pytest.param(
+        _event(
+            start={"date": "2026-12-08"},
+            end={"date": "2026-12-09"},
+            eventType="fromGmail",
+            organizer=_organizer("unknownorganizer@calendar.google.com"),
+        ),
+        "from_gmail",
+        id="all-day-from-gmail",
+    ),
 ]
 
 
@@ -624,13 +651,6 @@ def test_declined_comes_before_no_other_attendees(monkeypatch):
                 organizer=_organizer("boss@example.com"),
             ),
             id="group-invitation-without-the-users-entry",
-        ),
-        pytest.param(
-            _event_without_attendees(
-                eventType="fromGmail",
-                organizer=_organizer("unknownorganizer@calendar.google.com"),
-            ),
-            id="from-gmail",
         ),
     ],
 )
@@ -730,8 +750,9 @@ EXPECTED_BASIS = (
     "2026-12-07 to Sunday 2026-12-13 (Australia/Sydney time) in events you "
     "organized, accepted or tentatively accepted; overlapping time is counted "
     "once. Not counted: focus time, out-of-office entries, working-location "
-    "entries, all-day events, events you declined, events with no other "
-    "attendees and invitations you have not responded to."
+    "entries, events Gmail added from your email, all-day events, events you "
+    "declined, events with no other attendees and invitations you have not "
+    "responded to."
 )
 
 

@@ -1419,7 +1419,10 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
         reads=(_declared_l3("google-calendar"),),
         exemptions=_exemptions(
             issue=_GOOGLE_TIER_1,
-            reads=("google_calendar_get_event",),
+            reads=(
+                "google_calendar_get_event",
+                "google_calendar_meeting_time",
+            ),
             writes=(
                 "google_calendar_create_events",
                 "google_calendar_delete_events",

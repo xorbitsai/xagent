@@ -33,7 +33,9 @@ from xagent.web.services.task_interaction_close import ActiveInteractionFound
 from xagent.web.services.task_lease_service import (
     TaskLeaseHeartbeatOutcome,
     TaskLeaseLostError,
+    acquire_task_lease_no_commit,
 )
+from xagent.web.services.task_resume import restore_reply_prelease_sync
 from xagent.web.services.task_runtime import (
     MCP_RUNTIME_AUTHORIZATION_POLICY_IDENTITY_KEY,
     MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
@@ -718,3 +720,45 @@ async def test_an_unavailable_actor_identity_is_not_accepted_and_restores_the_ta
     assert row.status == TaskStatus.WAITING_FOR_USER
     assert row.lease_attempt_id is None
     assert _delivery(db_session, task_id) == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_released_prelease_hands_over_to_the_reply_resume(db_session):
+    task_id = _waiting_task(db_session, agent_config=_ACTOR_CONFIG)
+    prelease = acquire_task_lease_no_commit(
+        db_session, task_id, expected_run_id="live-run"
+    )
+    db_session.commit()
+    assert prelease is not None
+    assert restore_reply_prelease_sync(prelease)
+    assert _row(db_session, task_id).status == TaskStatus.WAITING_FOR_USER
+
+    agent = _agent()
+    agent.tool_config.set_mcp_actor_execution_identity.return_value = True
+    held: dict[str, Any] = {}
+
+    async def resumed(*args: Any, **kwargs: Any) -> Any:
+        held["attempt"] = _row(db_session, task_id).lease_attempt_id
+        return DONE
+
+    agent.resume_execution_by_id.side_effect = resumed
+    reply = ResumeReply(
+        execution_message="approve",
+        turn_id=TURN_ID,
+        run_id="live-run",
+        delivery_claimed_fresh=True,
+        actor_resume_policy=_POLICY,
+    )
+
+    with patch(
+        "xagent.web.services.agent_service_manager.get_agent_manager"
+    ) as manager:
+        result = await _resume(db_session, task_id, agent, reply=reply)
+
+    identity = agent.tool_config.set_mcp_actor_execution_identity.call_args.args[0]
+    assert result["status"] == "completed"
+    assert held["attempt"] not in (None, prelease.attempt_id)
+    assert identity.lease_attempt_id == held["attempt"]
+    manager.return_value.rebind_actor_policy.assert_called_once_with(task_id, _POLICY)
+    assert _delivery(db_session, task_id) == DELIVERY_COMPLETED
+    assert _row(db_session, task_id).status == TaskStatus.COMPLETED

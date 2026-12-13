@@ -558,7 +558,7 @@ _EXCLUDED_CASES = [
         _event(
             attendees=[_ME_ACCEPTED],
             eventType="fromGmail",
-            organizer=_organizer("unknownorganizer@calendar.google.com"),
+            organizer=_organizer("bookings@airline.example"),
         ),
         "from_gmail",
         id="from-gmail-accepted",
@@ -586,7 +586,7 @@ def test_an_excluded_event_is_counted_under_its_reason(monkeypatch, event, reaso
 
 
 def test_the_gmail_rule_goes_by_the_event_type_not_the_organizer(monkeypatch):
-    # The same placeholder organizer the three fromGmail cases above carry, on
+    # The same placeholder organizer the two fromGmail cases above carry, on
     # an ordinary event: only eventType decides, so this one counts.
     event = _event(organizer=_organizer("unknownorganizer@calendar.google.com"))
 
@@ -1316,8 +1316,11 @@ def test_the_new_tool_description_points_at_its_uses():
         "do not add the total up from the events google_calendar_search_events "
         "returns" in description
     )
-    assert "When it returns an error about a date argument" in description
-    assert "unless the message says to tell the user" in description
+    assert (
+        "When it returns an error about a date argument, fix that argument as "
+        "the message says and call it again, unless the message says to tell "
+        "the user" in description
+    )
     assert "means the total could not be worked out" in description
 
 

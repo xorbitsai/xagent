@@ -76,8 +76,11 @@ def _recorded_interaction_ids(raw: Any) -> frozenset[str]:
     return frozenset(item for item in ids if isinstance(item, str))
 
 
-def _open_interaction_ids(db: Session, task: Task) -> frozenset[str]:
+def open_interaction_ids(db: Session, task: Task) -> frozenset[str]:
     """Interaction ids of the task's latest waiting message.
+
+    Empty when there is no waiting message or it recorded no ids. The task's
+    status is not checked.
 
     Reads the same persisted fact the waiting question is shown from, in the
     task's own storage version.
@@ -105,13 +108,16 @@ def _open_interaction_ids(db: Session, task: Task) -> frozenset[str]:
     return frozenset()
 
 
+_open_interaction_ids = open_interaction_ids
+
+
 def task_waits_on_interaction_sync(task_id: int, interaction_id: str) -> bool:
     """Whether the task waits for user input on exactly ``interaction_id``."""
     with get_session_local()() as db:
         task = db.get(Task, task_id)
         if task is None or task.status != TaskStatus.WAITING_FOR_USER:
             return False
-        return interaction_id in _open_interaction_ids(db, task)
+        return interaction_id in open_interaction_ids(db, task)
 
 
 def turn_delivery_exists_sync(task_id: int, turn_id: str) -> bool:

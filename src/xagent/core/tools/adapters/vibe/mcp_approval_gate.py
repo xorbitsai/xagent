@@ -125,7 +125,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event as ThreadEvent
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Literal, Optional, Type
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, Type
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -575,7 +575,14 @@ def _gated_interaction_id(task_source: str, host_interaction_id: str) -> str:
     )
 
 
-def _gated_interaction_source(interaction_id: str) -> tuple[str, str] | None:
+class GatedInteractionSource(NamedTuple):
+    """The source and host-issued id a gate-issued interaction id carries."""
+
+    task_source: str
+    host_interaction_id: str
+
+
+def gated_interaction_source(interaction_id: str) -> GatedInteractionSource | None:
     """Recover ``(task_source, host_interaction_id)`` from a gated id.
 
     Returns ``None`` for any id this wrapper did not issue, which is what
@@ -602,7 +609,10 @@ def _gated_interaction_source(interaction_id: str) -> tuple[str, str] | None:
         return None
     if length <= 0 or length > len(payload):
         return None
-    return payload[:length], payload[length:]
+    return GatedInteractionSource(payload[:length], payload[length:])
+
+
+_gated_interaction_source = gated_interaction_source
 
 
 def is_gate_issued_interaction_id(interaction_id: str) -> bool:
@@ -611,14 +621,14 @@ def is_gate_issued_interaction_id(interaction_id: str) -> bool:
     This is a shape check only: there is no MAC and no registry of issued
     ids behind it, so any string built in the gate's format is accepted.
     The prefix and length parsing lives only in
-    :func:`_gated_interaction_source`; code outside this module that needs
+    :func:`gated_interaction_source`; code outside this module that needs
     to recognise a gate-issued id must call this function instead of
     parsing the id itself. Never raises for a ``str`` input: it only
-    delegates to :func:`_gated_interaction_source`, which never raises for
+    delegates to :func:`gated_interaction_source`, which never raises for
     one.
     """
 
-    return _gated_interaction_source(interaction_id) is not None
+    return gated_interaction_source(interaction_id) is not None
 
 
 @contextmanager
@@ -1134,7 +1144,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
         registration = _registration_for(context.task_source if context else None)
         # What this wrapper itself recorded at pause time, carried durably in
         # the interaction id. ``None`` means the gate never gated this call.
-        gated = _gated_interaction_source(interaction_id)
+        gated = gated_interaction_source(interaction_id)
 
         if (
             registration is None

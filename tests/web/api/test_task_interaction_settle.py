@@ -22,6 +22,7 @@ from xagent.web.services.task_execution import (
 from xagent.web.services.task_execution_event_writer import append_fact_no_commit
 from xagent.web.services.task_interaction_settle import (
     SettleOutcome,
+    open_interaction_ids,
     settle_task_interaction,
     task_waits_on_interaction_sync,
 )
@@ -543,3 +544,14 @@ async def test_a_retried_settle_after_the_task_left_waiting_still_reaches_prepar
     with pytest.raises(RuntimeError, match="reached"):
         await execution.handle_task_message(AsyncMock(), task_id, _settle_frame())
     prepare.assert_called_once()
+
+
+@pytest.mark.parametrize("storage_version", [1, 2])
+def test_open_interaction_ids_is_a_public_frozenset_reader(storage_version) -> None:
+    task_id = _waiting("q-1", "q-2", storage_version=storage_version)
+    quiet_id = _task(TaskStatus.COMPLETED, storage_version=storage_version)
+    with _direct_db_session() as db:
+        ids = open_interaction_ids(db, db.get(Task, task_id))
+        assert type(ids) is frozenset
+        assert ids == frozenset({"q-1", "q-2"})
+        assert open_interaction_ids(db, db.get(Task, quiet_id)) == frozenset()

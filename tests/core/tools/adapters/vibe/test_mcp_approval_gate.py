@@ -1510,9 +1510,13 @@ class _HintedTarget(_Target):
 
 
 class _BrokenMetadataTarget(_Target):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
     @property
     def metadata(self) -> ToolMetadata:
-        raise RuntimeError("boom")
+        raise self._error
 
 
 @pytest.mark.asyncio
@@ -1550,11 +1554,20 @@ async def test_gated_call_carries_the_target_write_hint(
     )
 
 
-def test_unreadable_metadata_reads_as_a_write() -> None:
+def test_target_without_metadata_attribute_reads_as_a_write() -> None:
     assert (
-        approval_gate_module._target_write_hint(_BrokenMetadataTarget())
+        approval_gate_module._target_write_hint(
+            _BrokenMetadataTarget(AttributeError("metadata"))
+        )
         is MCPWriteHint.UNDECLARED
     )
+
+
+def test_unexpected_metadata_failure_is_not_swallowed() -> None:
+    with pytest.raises(RuntimeError, match="boom"):
+        approval_gate_module._target_write_hint(
+            _BrokenMetadataTarget(RuntimeError("boom"))
+        )
 
 
 @pytest.mark.parametrize(
@@ -1565,7 +1578,9 @@ def test_unreadable_metadata_reads_as_a_write() -> None:
         (None, MCPWriteHint.UNDECLARED),
     ],
 )
-def test_sandboxed_mcp_tool_keeps_its_write_hint_through_the_gate(
+@pytest.mark.asyncio
+async def test_sandboxed_mcp_tool_keeps_its_write_hint_through_the_gate(
+    registrations: list[Any],
     monkeypatch: pytest.MonkeyPatch,
     annotations: dict[str, bool] | None,
     expected: MCPWriteHint,
@@ -1582,11 +1597,22 @@ def test_sandboxed_mcp_tool_keeps_its_write_hint_through_the_gate(
             MCPTool(name="lookup", inputSchema={"type": "object"}), annotations
         ),
     )
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.deny(message="stop")
+
+    _register(registrations, gate, _unused_resume)
     (gated,) = gate_mcp_tools(
         [SandboxedToolWrapper(adapter, object())], connection={"id": 41}
     )
 
-    assert approval_gate_module._target_write_hint(gated.target) is expected
+    with bind_tool_call_execution_context(_context()):
+        await gated.run_json_async({})
+
+    (call,) = seen
+    assert call.write_hint is expected
 
 
 def test_gated_call_defaults_to_a_write_when_no_hint_is_given() -> None:

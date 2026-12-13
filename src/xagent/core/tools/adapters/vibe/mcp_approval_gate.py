@@ -122,7 +122,7 @@ import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event as ThreadEvent
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Optional, Type
@@ -217,6 +217,12 @@ class ToolCallExecutionContext:
         )
 
 
+def _undeclared_hint() -> MCPWriteHint:
+    from .mcp_adapter import MCPWriteHint
+
+    return MCPWriteHint.UNDECLARED
+
+
 @dataclass(frozen=True)
 class GatedCall:
     """Canonical, immutable snapshot presented to a host approval hook.
@@ -233,7 +239,7 @@ class GatedCall:
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
     # Not covered by ``arguments_sha256``. Anything but READ_ONLY is a write.
-    write_hint: MCPWriteHint
+    write_hint: MCPWriteHint = field(default_factory=_undeclared_hint)
 
     @classmethod
     def from_arguments(
@@ -658,7 +664,7 @@ def _target_write_hint(tool: Any) -> MCPWriteHint:
     # Read through metadata: the sandbox wrapper forwards it but not ``write_hint``.
     try:
         return MCPWriteHint(tool.metadata.mcp_write_hint)
-    except Exception:
+    except (AttributeError, ValueError):
         return MCPWriteHint.UNDECLARED
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,6 +29,10 @@ from xagent.web.services.chat_history_service import (
     DELIVERY_PENDING,
 )
 from xagent.web.services.task_interaction_close import ActiveInteractionFound
+from xagent.web.services.task_lease_service import (
+    TaskLeaseHeartbeatOutcome,
+    TaskLeaseLostError,
+)
 
 FRESH = UserMessageInjectionOutcome.POSTED_FRESH
 REPLAY = UserMessageInjectionOutcome.POSTED_REPLAY
@@ -34,6 +40,7 @@ TURN_ID = "reply-turn"
 REPLY = ResumeReply(
     execution_message="approve", display_message="Approve", turn_id=TURN_ID
 )
+EXPECTED_DELIVERY = {"not_posted": "failed", "no_resume": "dispatched"}
 DONE = {"success": True, "status": "completed", "output": "done", "metadata": {}}
 
 
@@ -83,14 +90,21 @@ class _Env:
         self.close = MagicMock()
 
 
-async def _resume(db, task_id: int, agent: MagicMock, env: _Env | None = None) -> Any:
+async def _resume(
+    db,
+    task_id: int,
+    agent: MagicMock,
+    env: _Env | None = None,
+    reply: ResumeReply = REPLY,
+    background: Any = None,
+) -> Any:
     env = env or _Env()
     manager = AgentServiceManager()
     with (
         patch.object(
             task_execution_service,
             "background_task_manager",
-            task_execution_service.BackgroundTaskManager(),
+            background or task_execution_service.BackgroundTaskManager(),
         ),
         patch.object(task_execution_service, "publish_task_event", env.events),
         patch.object(
@@ -113,7 +127,7 @@ async def _resume(db, task_id: int, agent: MagicMock, env: _Env | None = None) -
             task="unused",
             task_id=str(task_id),
             db_session=None,
-            resume_reply=REPLY,
+            resume_reply=reply,
         )
 
 
@@ -205,7 +219,12 @@ async def test_a_fenced_or_unknown_reply_pauses_the_task_without_failing_it(
     task_id = _waiting_task(db_session)
     agent = _agent(posted=posted)
 
-    with pytest.raises(Exception):
+    expected = (
+        ResumeReplyNotAcceptedError
+        if posted is UserMessageInjectionOutcome.REJECTED_RETRYABLE
+        else RuntimeError
+    )
+    with pytest.raises(expected):
         await _resume(db_session, task_id, agent)
 
     agent.resume_execution_by_id.assert_not_awaited()
@@ -228,7 +247,7 @@ async def test_a_missing_checkpoint_restores_the_task_and_never_starts_over(
     with pytest.raises(ResumeCheckpointMissingError):
         await _resume(db_session, task_id, agent)
 
-    assert not agent.execute_task.called
+    assert _delivery(db_session, task_id) == EXPECTED_DELIVERY[missing]
     assert _row(db_session, task_id).status == prior
 
 
@@ -253,3 +272,107 @@ async def test_without_a_reply_the_shared_path_is_not_used():
     assert result == {"success": True}
     shared.assert_not_awaited()
     agent.execute_task.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["heartbeat", "late_result"])
+async def test_ownership_lost_after_the_reply_was_accepted_is_not_a_not_accepted(
+    db_session, loss
+):
+    task_id = _waiting_task(db_session)
+    patches = {
+        "heartbeat": patch.object(
+            task_execution_service,
+            "stop_task_lease_heartbeat",
+            AsyncMock(return_value=TaskLeaseHeartbeatOutcome(lease_lost=True)),
+        ),
+        "late_result": patch.object(
+            task_execution_service,
+            "_finalize_resumed_task",
+            MagicMock(return_value={"late_result": True}),
+        ),
+    }
+
+    with patches[loss], pytest.raises(TaskLeaseLostError):
+        await _resume(db_session, task_id, _agent())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", [TaskStatus.PENDING, TaskStatus.RUNNING])
+async def test_a_missing_checkpoint_on_a_non_resting_task_is_not_called_restored(
+    db_session, prior
+):
+    task_id = _waiting_task(db_session, prior)
+    task = _row(db_session, task_id)
+    task.lease_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    db_session.commit()
+
+    with pytest.raises(RuntimeError) as raised:
+        await _resume(db_session, task_id, _agent(resumed=None))
+
+    assert not isinstance(raised.value, ResumeCheckpointMissingError)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_leaves_the_resume_running(db_session):
+    task_id = _waiting_task(db_session)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_resume(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await release.wait()
+        return DONE
+
+    agent = _agent()
+    agent.resume_execution_by_id = AsyncMock(side_effect=slow_resume)
+    caller = asyncio.create_task(_resume(db_session, task_id, agent))
+    await asyncio.wait_for(started.wait(), 5)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    release.set()
+    for _ in range(100):
+        if _row(db_session, task_id).status == TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.05)
+
+    assert _row(db_session, task_id).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_caller_running_as_the_previous_task_does_not_deadlock(db_session):
+    task_id = _waiting_task(db_session)
+    background = task_execution_service.BackgroundTaskManager()
+
+    async def as_previous() -> Any:
+        return await _resume(db_session, task_id, _agent(), background=background)
+
+    caller = asyncio.create_task(as_previous())
+    background.running_tasks[task_id] = caller
+
+    result = await asyncio.wait_for(caller, 10)
+
+    assert result["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_claim_that_loses_the_lease_race_is_not_marked_unknown(
+    db_session,
+):
+    task_id = _waiting_task(db_session)
+    task = _row(db_session, task_id)
+    task.runner_id = "other-runner"
+    task.status = TaskStatus.RUNNING
+    task.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    db_session.commit()
+    fresh = ResumeReply(
+        execution_message="approve",
+        turn_id=TURN_ID,
+        delivery_claimed_fresh=True,
+    )
+
+    with pytest.raises(ResumeReplyNotAcceptedError):
+        await _resume(db_session, task_id, _agent(), reply=fresh)
+
+    assert _delivery(db_session, task_id) == "failed"

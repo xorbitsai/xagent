@@ -3973,6 +3973,7 @@ class ResumeRunOutcome:
 
     result: Dict[str, Any] | None = None
     error: Exception | None = None
+    restored: bool = False
 
 
 async def execute_resume_background(
@@ -4930,6 +4931,10 @@ async def execute_resume_background(
                 raise heartbeat_outcome.pool_timeout
             # A replacement owner already holds the task. Do not persist or
             # broadcast this stale runner's result.
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} lost its lease before the result was recorded"
+                )
             return
 
         outputs_for_finalizer = prepared_outputs
@@ -4986,6 +4991,10 @@ async def execute_resume_background(
             # is no lease from this run left to settle, and another checkout
             # would only race the replacement run.
             lease_released = True
+            if outcome_out is not None:
+                outcome_out.error = TaskLeaseLostError(
+                    f"task {task_id} changed owner before the result was recorded"
+                )
             return
         normalized_outputs = finalized["normalized_outputs"]
         output = finalized["output"]
@@ -5214,6 +5223,8 @@ async def execute_resume_background(
             # lease this attempt stole via TTL expiry) falls through to the
             # settle/FAILED branch below instead of dead-ending here.
             restore_lease_to_prior_status = resume_prior_status
+            if outcome_out is not None:
+                outcome_out.restored = True
             logger.error(
                 "task_id=%s component=resume checkpoint could not be read; "
                 "restoring prior status %s: %s",
@@ -5666,6 +5677,8 @@ async def resume_task_with_reply(
     task_id: int,
     agent_service: Any,
     reply: Dict[str, Any],
+    *,
+    delivery_claimed_fresh: bool = False,
 ) -> Dict[str, Any]:
     """Record a user's reply on a waiting task and return the resumed run's result.
 
@@ -5673,14 +5686,16 @@ async def resume_task_with_reply(
     lease, terminal-status refusal, interaction close, delivery marks, events,
     settlement and status restore are the ones every resume has. ``reply``
     holds ``execution_message``, ``display_message``, ``files``,
-    ``message_metadata`` and ``turn_id``. The task is settled by the time this
-    returns.
+    ``message_metadata`` and ``turn_id``. ``delivery_claimed_fresh`` is
+    forwarded as ``execute_resume_background`` takes it. The task is settled
+    by the time this returns. Cancelling the caller does not cancel the resume.
 
     Raises:
-        ResumeReplyNotAcceptedError: the reply was not recorded or the run was
-            not resumable; the task keeps its resting status.
+        ResumeReplyNotAcceptedError: the reply was not recorded, the run was
+            not resumable, the injection was fenced, or the run was cancelled.
         ResumeCheckpointMissingError: no checkpoint to resume from; the task
             was restored and not started over.
+        TaskLeaseLostError: the task changed owner after the reply was accepted.
     """
     from .agent_service_manager import (
         ResumeCheckpointMissingError,
@@ -5714,6 +5729,9 @@ async def resume_task_with_reply(
         raise ResumeReplyNotAcceptedError("the task already has a resume in progress")
     outcome = ResumeRunOutcome()
     bg_task: asyncio.Task[None] | None = None
+    previous_task = background_task_manager.running_tasks.get(task_id)
+    if previous_task is asyncio.current_task():
+        previous_task = None
     try:
         bg_task = asyncio.create_task(
             execute_resume_background(
@@ -5722,8 +5740,9 @@ async def resume_task_with_reply(
                 task_owner_user_id=owner_id,
                 expected_run_id=run_id,
                 trusted_task_source=source,
-                previous_task=background_task_manager.running_tasks.get(task_id),
+                previous_task=previous_task,
                 refuse_terminal_status=True,
+                delivery_claimed_fresh=delivery_claimed_fresh,
                 pending_user_message={
                     **reply,
                     "interaction_id": interaction_id,
@@ -5741,11 +5760,14 @@ async def resume_task_with_reply(
             await cancel_and_drain_async_task(bg_task)
         background_task_manager.release_resume_reservation(task_id)
         raise
-    await bg_task
+    await asyncio.wait({bg_task})
+    if bg_task.cancelled():
+        raise ResumeReplyNotAcceptedError("the run was cancelled")
+    unexpected = bg_task.exception()
     if outcome.result is not None:
         return outcome.result
-    error = outcome.error
-    if isinstance(error, _ResumeCheckpointMissingError):
+    error = outcome.error or (unexpected if isinstance(unexpected, Exception) else None)
+    if isinstance(error, _ResumeCheckpointMissingError) and outcome.restored:
         raise ResumeCheckpointMissingError(str(error)) from error
     if isinstance(
         error, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)

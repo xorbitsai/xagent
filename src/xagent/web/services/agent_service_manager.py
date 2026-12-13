@@ -1619,6 +1619,10 @@ class ResumeReply:
     turn_id: str | None = None
     files: list[dict[str, Any]] | None = None
     message_metadata: dict[str, Any] | None = None
+    # True when the caller claimed ``turn_id``'s delivery row in this attempt.
+    # A recovered claim must leave it False: a refusal is then recorded as
+    # outcome unknown, never resendable.
+    delivery_claimed_fresh: bool = False
 
 
 class ResumeReplyNotAcceptedError(RuntimeError):
@@ -4429,8 +4433,11 @@ class AgentServiceManager:
                 one, through the same path as every user-reply resume (lease,
                 terminal-status refusal, interaction close, delivery marks,
                 settlement). That path owns the lease, tracker and settlement,
-                so ``task``, ``context`` and the lease and tracker arguments
-                are unused; the run-start quota gates above still apply.
+                so ``task``, ``context``, the lease and tracker arguments,
+                ``turn_usage_sink`` and ``structured_output_format`` are
+                unused (no usage is reported through the sink); the run-start
+                quota gates above still apply. Cancelling the caller does not
+                cancel the resume.
 
         Returns:
             Execution result dictionary
@@ -4438,10 +4445,15 @@ class AgentServiceManager:
         Raises:
             RuntimeError: Shared task execution is enabled and the run would
                 hold no task lease.
-            ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded or
-                the run was not resumable; the task kept its resting status.
+            ResumeReplyNotAcceptedError: ``resume_reply`` was not recorded,
+                the run was not resumable or was cancelled, or the injection
+                was fenced as retryable (the task is then paused).
             ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
                 to resume from; the task was restored, not started over.
+            TaskLeaseLostError: the task changed owner after the reply was
+                accepted.
+            RuntimeError: the reply's injection outcome is unknown (the task
+                is paused), or the resume failed otherwise.
         """
         if resume_reply is not None and not task_id:
             raise ValueError("resume_reply requires task_id")
@@ -4619,6 +4631,7 @@ class AgentServiceManager:
                     "message_metadata": resume_reply.message_metadata,
                     "turn_id": resume_reply.turn_id,
                 },
+                delivery_claimed_fresh=resume_reply.delivery_claimed_fresh,
             )
 
         if manage_task_lease and tracker_task_id:

@@ -20,3 +20,53 @@ PYTHONPATH=src:. uv run --frozen python -m scripts.benchmarks.shared_worker_benc
 Shared-worker workload, observation and report modules are launcher helpers.
 Benchmarks consume the inference/deployment resources selected by the operator;
 unit tests use fixtures and do not establish serving capacity.
+
+## Diagnose one agent run
+
+All three services emit local diagnostic events at INFO by default. To disable
+a service's events, set its flag to `0` before starting the process. Capture a
+short window of logs for analysis.
+
+| Service | Default setting | Observations |
+| --- | --- | --- |
+| Xagent runner | `XAGENT_INFERENCE_DIAGNOSTICS=1` | Run, LLM and tool durations, first text or tool delta, prompt changes and provider usage |
+| Cloud backend (optional) | `HOSTED_AGENT_DIAGNOSTICS=1` | Hosted chat preflight and reservation time for admitted requests with a hold |
+| Xinference API, supervisor and workers | `XINFERENCE_AGENT_DIAGNOSTICS=1` | Replica probes, chat timings and available engine usage |
+
+Collect lines containing `agent_inference ` from each process once. These records
+contain random run IDs and hashed request identifiers. Keep the original service
+logs private as they may contain sensitive data. From the Xagent repository run
+
+```bash
+python scripts/benchmarks/agent_inference_report.py xagent.log cloud.log inference.log
+```
+
+Omit unavailable files. Each JSON line describes one run. Match `run_id` to
+`inference_run_id` on the LLM start trace event if tracing is enabled. Use
+`start_ms` to see parallel calls. Their durations can overlap. Cloud admission
+and engine timings are inside the LLM interval.
+
+- `prefix_change` compares messages and tool definitions before tokenization.
+  The routing snapshot only covers replicas that reported a prefix. Comparing
+  `selected_resident_tokens` with `best_resident_tokens` can suggest a routing
+  trade-off. Neither value measures reuse by the engine.
+- `cache_hit_percent` weights observed cached tokens by input tokens, preferring
+  engine usage over provider usage. Check `calls_with_cache_usage` and
+  `engine_matches` against `llm_calls`. Missing usage, ambiguous IDs and
+  unsupported measurements are excluded. A null percentage means no usable
+  denominator. A zero percentage means measured misses.
+- `engine.name` identifies the serving engine. All chat adapters share
+  `actor_wait_ms` (time from entering chat dispatch to invoking the adapter),
+  `actor_ms` (through completion) and, when streamed, `actor_first_delta_ms`
+  (first text, reasoning or tool delta). These intervals can include scheduling,
+  serialization and stream backpressure. Only native measurements populate
+  `queue_ms` (vLLM), `prefill_ms` and `decode_ms` (vLLM or llama.cpp).
+  llama.cpp reports its own prompt and prediction durations. Phase
+  boundaries vary by backend.
+- SGLang, TRT-LLM and MLX can supply cached tokens on supported paths.
+  Transformers, llama.cpp, Strata and other adapters contribute the counters
+  their chat responses expose. With disaggregated serving, `pd_prefill` and
+  `engine` describe the two workers. Only the prefill worker's cache usage
+  counts toward the hit rate because decode may count transferred KV.
+- A missing match can mean a provider rewrote a response ID or a process did
+  not emit a record. The report works on a bounded set of logs in memory.

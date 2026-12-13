@@ -4038,6 +4038,15 @@ def _clear_otel_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(env_var, raising=False)
 
 
+def test_inference_diagnostics_default_on_and_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("XAGENT_INFERENCE_DIAGNOSTICS", raising=False)
+    assert config.get_inference_diagnostics_enabled()
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "0")
+    assert not config.get_inference_diagnostics_enabled()
+
+
 def test_runtime_telemetry_defaults_to_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -606,19 +606,24 @@ def extract_cached_input_tokens(usage: Any) -> int:
     OpenAI/DashScope/Zhipu report ``prompt_tokens_details.cached_tokens``.
     Returns 0 when unavailable.
     """
-    if usage is None:
-        return 0
+    return reported_cached_input_tokens(usage) or 0
+
+
+def reported_cached_input_tokens(usage: Any) -> int | None:
+    """Keep an observed zero distinct from a missing counter in stream usage."""
     hit = _usage_field(usage, "prompt_cache_hit_tokens")
-    if hit is not None:
-        value = max(0, _coerce_int(hit))
-        if value:
-            return value
-        # Some proxies emit prompt_cache_hit_tokens=0 as a default while the
-        # real count sits in prompt_tokens_details; fall through to it.
+    value = _coerce_int(hit)
+    if value > 0:
+        return value
+    # Some proxies default the top-level field to zero even on a hit.
     details = _usage_field(usage, "prompt_tokens_details")
-    if details is not None:
-        return max(0, _coerce_int(_usage_field(details, "cached_tokens")))
-    return 0
+    cached = _usage_field(details, "cached_tokens")
+    value = _coerce_int(cached)
+    if value > 0:
+        return value
+    if any(type(n) is int and n == 0 for n in (hit, cached)):
+        return 0
+    return None
 
 
 def aggregate_token_usage_by_model(details: Any) -> List[Dict[str, Any]]:

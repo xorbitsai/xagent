@@ -56,6 +56,7 @@ from ..task_runtime import (
 )
 from ..user_context import current_user_id
 from ..workspace import WorkspaceManager
+from . import inference_diagnostics
 from .attachments import SERVER_METADATA_KEY, build_image_context_references
 from .budget import (
     BudgetPolicyProvider,
@@ -671,6 +672,7 @@ class AgentRunner:
         usage_token = None
         warning_token = None
         routing_token = None
+        diagnostics_token = inference_diagnostics.start_run()
         task_id_token = None
 
         try:
@@ -1051,6 +1053,7 @@ class AgentRunner:
                 xinference_routing_key.reset(routing_token)
             if task_id_token is not None:
                 model_call_task_id.reset(task_id_token)
+            inference_diagnostics.finish_run(diagnostics_token)
             await runtime.finish_cache_session()
 
     async def _finish_budget_stop(

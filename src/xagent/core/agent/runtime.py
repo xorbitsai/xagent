@@ -67,6 +67,7 @@ from ..tools.user_interaction import (
     WAITING_FOR_USER_STATUS,
     tool_result_waits_for_user,
 )
+from . import inference_diagnostics
 from .budget import (
     ExecutionBudget,
     active_execution_budget,
@@ -711,8 +712,16 @@ class PatternRuntime:
             )
         if preemptible:
             self._raise_if_live_input_pending()
-        call = llm.chat(**kwargs)
+        sample = inference_diagnostics.start("llm")
+        try:
+            call = llm.chat(**kwargs)
+        except Exception:
+            if sample:
+                sample.finish(status="error")
+            raise
         if not inspect.isawaitable(call):
+            if sample:
+                sample.finish(call)
             return call
 
         task: asyncio.Future[Any] = self._cache_session.create_task(call)
@@ -721,7 +730,10 @@ class PatternRuntime:
             self._preemptible_llm_tasks.add(task)
         try:
             await self._sync_cache_phase()
-            return await task
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
             if self._interrupt_requested:
                 raise LLMCallInterrupted(
@@ -742,6 +754,8 @@ class PatternRuntime:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_llm_tasks.discard(task)
                 self._preemptible_llm_tasks.discard(task)
                 self._preempted_llm_tasks.discard(task)
@@ -755,15 +769,26 @@ class PatternRuntime:
                 self.interrupt_reason or "interrupted before tool call"
             )
 
-        call = invoke()
+        sample = inference_diagnostics.start("tool")
+        try:
+            call = invoke()
+        except Exception:
+            if sample:
+                sample.finish(status="error")
+            raise
         if not inspect.isawaitable(call):
+            if sample:
+                sample.finish()
             return call
 
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
         try:
             await self._sync_cache_phase()
-            return await task
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
             if self._interrupt_requested:
                 raise ToolCallInterrupted(
@@ -776,6 +801,8 @@ class PatternRuntime:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
 
@@ -859,6 +886,8 @@ class PatternRuntime:
         if preemptible:
             self._raise_if_live_input_pending()
 
+        sample = inference_diagnostics.start("llm")
+
         async def consume_stream() -> Any:
             content_parts: list[str] = []
             tool_call_chunks: dict[int, dict[str, Any]] = {}
@@ -894,11 +923,15 @@ class PatternRuntime:
                         if on_chunk is not None:
                             await self._maybe_await(on_chunk(chunk))
                         continue
+                    if sample:
+                        sample.observe_id(getattr(chunk, "raw", None))
                     text_delta = self._chunk_text_delta(chunk)
                     if text_delta:
                         saw_payload_chunk = True
                         content_parts.append(text_delta)
                     chunk_tool_calls = self._chunk_tool_calls(chunk)
+                    if sample and (text_delta or chunk_tool_calls):
+                        sample.first_delta()
                     if chunk_tool_calls:
                         saw_payload_chunk = True
                         self._merge_tool_call_chunks(tool_call_chunks, chunk_tool_calls)
@@ -981,6 +1014,8 @@ class PatternRuntime:
                     "(finish_reason=%s); retrying as a non-streaming call",
                     finish_reason or "none",
                 )
+                if sample:
+                    sample.finish({"usage": usage_payload}, status="empty_stream")
                 fallback_response = await self.run_llm_call(llm, **kwargs)
                 return self._stamp_stream_fallback(
                     fallback_response,
@@ -1006,7 +1041,10 @@ class PatternRuntime:
             self._preemptible_llm_tasks.add(task)
         try:
             await self._sync_cache_phase()
-            return await task
+            result = await task
+            if sample:
+                sample.finish(result)
+            return result
         except asyncio.CancelledError as exc:
             if self._interrupt_requested:
                 raise LLMCallInterrupted(
@@ -1021,6 +1059,8 @@ class PatternRuntime:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             finally:
+                if sample and not sample.done:
+                    sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_llm_tasks.discard(task)
                 self._preemptible_llm_tasks.discard(task)
                 self._preempted_llm_tasks.discard(task)
@@ -2084,7 +2124,9 @@ class PatternRuntime:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         event_metadata = metadata or {}
-        if callable(getattr(self.tracer, "trace_event", None)):
+        tracing = callable(getattr(self.tracer, "trace_event", None))
+        run_id = inference_diagnostics.run_id()
+        if tracing or run_id:
             if self._prompt_prefix_observer is None:
                 self._prompt_prefix_observer = PromptPrefixObserver()
             observation = self._prompt_prefix_observer.observe(
@@ -2098,9 +2140,12 @@ class PatternRuntime:
                 call_kind=call_kind_from_metadata(event_metadata),
                 phase=str(event_metadata.get("phase") or ""),
             )
-            if metadata is not None:
-                metadata[PROMPT_PREFIX_KEY] = observation
-            event_metadata = {**event_metadata, PROMPT_PREFIX_KEY: observation}
+            if run_id:
+                inference_diagnostics.note_prefix(observation)
+            if tracing:
+                if metadata is not None:
+                    metadata[PROMPT_PREFIX_KEY] = observation
+                event_metadata = {**event_metadata, PROMPT_PREFIX_KEY: observation}
         if PROMPT_COMPOSITION_KEY not in event_metadata:
             # Call sites without tool-origin knowledge (compaction) still get
             # sizes. Written into the caller's dict so the matching
@@ -2120,6 +2165,8 @@ class PatternRuntime:
             "context_preview": messages[-5:],
             **event_metadata,
         }
+        if run_id:
+            context_data["inference_run_id"] = run_id
         # Surface current context size vs. the compaction threshold so the UI
         # can show final provider-payload usage, including dynamic system content.
         estimate = getattr(context, "estimate_context_tokens", None)

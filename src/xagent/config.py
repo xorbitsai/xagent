@@ -982,7 +982,7 @@ def get_otel_metrics_endpoint() -> str | None:
 
 def get_inference_diagnostics_enabled() -> bool:
     """Emit content-free Agent and inference timing records in local logs."""
-    return _get_bool_env(INFERENCE_DIAGNOSTICS, False)
+    return _get_bool_env(INFERENCE_DIAGNOSTICS, True)
 
 
 def get_runtime_telemetry_enabled() -> bool:

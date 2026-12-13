@@ -1,4 +1,4 @@
-"""Opt-in local diagnostics. Do not copy provider payloads or task IDs into logs."""
+"""Local diagnostics. Do not copy provider payloads or task IDs into logs."""
 
 from __future__ import annotations
 

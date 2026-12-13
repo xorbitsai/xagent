@@ -74,7 +74,7 @@ async def test_log_only_numbers_and_hashes_and_keep_stream_result(monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_default_off_and_parallel_runs(monkeypatch, caplog):
+async def test_opt_out_and_default_parallel_runs(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=diag.__name__)
 
     async def run():
@@ -84,10 +84,10 @@ async def test_default_off_and_parallel_runs(monkeypatch, caplog):
         finally:
             diag.finish_run(token)
 
-    monkeypatch.delenv("XAGENT_INFERENCE_DIAGNOSTICS", raising=False)
+    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "false")
     await run()
     assert not records(caplog)
-    monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "true")
+    monkeypatch.delenv("XAGENT_INFERENCE_DIAGNOSTICS", raising=False)
     await asyncio.gather(run(), run())
     rows = records(caplog)
     assert len(rows) == 4 and len({row["run_id"] for row in rows}) == 2

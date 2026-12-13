@@ -23,10 +23,11 @@ unit tests use fixtures and do not establish serving capacity.
 
 ## Diagnose one agent run
 
-Enable only the services you operate for a short capture. All three flags default
-to off. Set them before starting the relevant processes and capture INFO logs.
+All three services emit local diagnostic events at INFO by default. To disable
+a service's events, set its flag to `0` before starting the process. Capture a
+short window of logs for analysis.
 
-| Service | Environment | Observations |
+| Service | Default setting | Observations |
 | --- | --- | --- |
 | Xagent runner | `XAGENT_INFERENCE_DIAGNOSTICS=1` | Run, LLM and tool durations, first text or tool delta, prompt changes and provider usage |
 | Cloud backend (optional) | `HOSTED_AGENT_DIAGNOSTICS=1` | Hosted chat preflight and reservation time for admitted requests with a hold |

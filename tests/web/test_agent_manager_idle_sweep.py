@@ -32,6 +32,7 @@ CLEARED_MAPS = (
     "_agent_sandbox_providers",
     "_agent_scope_fingerprints",
     "_agent_model_overrides",
+    "_agent_built_versions",
     "_agent_run_ids",
     "_agent_run_generations",
     "_agent_evicted_scope_fingerprints",
@@ -102,6 +103,7 @@ def cache(
     mgr._agent_sandbox_providers[task_id] = object()
     mgr._agent_scope_fingerprints[task_id] = None
     mgr._agent_model_overrides[task_id] = (runtime, object())  # type: ignore[assignment]
+    mgr._agent_built_versions[task_id] = (runtime, 1)  # type: ignore[assignment]
     mgr._agent_run_ids[task_id] = f"run-{task_id}"
     mgr._agent_run_generations[task_id] = task_id
     mgr._agent_evicted_scope_fingerprints[task_id] = MagicMock()

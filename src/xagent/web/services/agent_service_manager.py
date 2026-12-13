@@ -676,6 +676,13 @@ def _spec_wants_mcp(tool_selection_spec: Optional[Any]) -> bool:
     return should_load_mcp_server_configs(tool_selection_spec)
 
 
+def _snapshot_agent_version(snapshot: Optional[TaskSetupSnapshot]) -> Optional[int]:
+    """The agent version a snapshot was read at; ``None`` without an agent."""
+    if snapshot is None or snapshot.agent is None:
+        return None
+    return int(snapshot.agent.version_no)
+
+
 def _task_model_override_excluded_categories(
     snapshot: Optional[TaskSetupSnapshot],
 ) -> frozenset[str]:
@@ -1672,6 +1679,11 @@ class AgentServiceManager:
         self._agent_model_overrides: Dict[
             int, tuple[AgentService, TaskModelOverride]
         ] = {}
+        # Agent version (``AgentRuntimeFields.version_no``) each cached
+        # AgentService was built from, with the service it belongs to. A
+        # request whose snapshot carries another version rebuilds it once its
+        # run is no longer in progress or waiting.
+        self._agent_built_versions: Dict[int, tuple[AgentService, int]] = {}
         # Ephemeral trusted actor policy bound once to an actor-marked task.
         # The durable task marker survives restarts; the credential owner does
         # not, so generic reconstruction remains unsupported.
@@ -2893,7 +2905,35 @@ class AgentServiceManager:
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
 
-        # A cache hit re-checks owner, scope and model override invariants; memory policy
+        # Agent version invariant: a save or rollback since the cached
+        # instance was built reaches the next turn. While its run is in
+        # progress or waiting -- pause, resume, a reply to a question -- the
+        # instance keeps serving it, and the rebuild waits for a later turn.
+        # A lookup without a snapshot, or for a task without an agent, does
+        # not compare.
+        requested_agent_version = _snapshot_agent_version(task_setup_snapshot)
+        if (
+            task_id in self._agents
+            and requested_agent_version is not None
+            and self._cached_agent_version(task_id) != requested_agent_version
+            and not self._agent_run_in_progress(task_id)
+        ):
+            logger.info(
+                "Rebuilding cached AgentService for task %s: built from agent "
+                "version %s, now %s",
+                task_id,
+                self._cached_agent_version(task_id),
+                requested_agent_version,
+            )
+            del self._agents[task_id]
+            self._agent_owner_ids.pop(task_id, None)
+            self._agent_sandbox_keys.pop(task_id, None)
+            self._agent_sandbox_providers.pop(task_id, None)
+            self._agent_scope_fingerprints.pop(task_id, None)
+            self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
+
+        # A cache hit re-checks owner, scope, model override and agent version invariants; memory policy
         # is resolved on construction. Remembered here so the fall-through can
         # reconcile the cached service before it is handed to the next turn.
         rebuilt_this_call = task_id not in self._agents
@@ -3018,6 +3058,7 @@ class AgentServiceManager:
                             self._record_model_override(
                                 task_id, requested_model_override
                             )
+                            self._record_agent_version(task_id, task_setup_snapshot)
                             self._sync_connector_runtime_turn(
                                 task_id, connector_runtime_turn_id
                             )
@@ -3585,6 +3626,8 @@ class AgentServiceManager:
         self._agent_owner_ids[task_id] = runtime_user_id
         self._agent_scope_fingerprints[task_id] = fingerprint
         self._record_model_override(task_id, requested_model_override)
+        if rebuilt_this_call:
+            self._record_agent_version(task_id, snapshot)
         if not rebuilt_this_call:
             await self._sync_tool_selection(
                 task_id,
@@ -3725,6 +3768,23 @@ class AgentServiceManager:
             self._agent_model_overrides.pop(task_id, None)
         else:
             self._agent_model_overrides[task_id] = (agent, override)
+
+    def _cached_agent_version(self, task_id: int) -> Optional[int]:
+        """The agent version the cached AgentService was built from."""
+        entry = self._agent_built_versions.get(task_id)
+        if entry is None or entry[0] is not self._agents.get(task_id):
+            return None
+        return entry[1]
+
+    def _record_agent_version(
+        self, task_id: int, snapshot: Optional[TaskSetupSnapshot]
+    ) -> None:
+        agent = self._agents.get(task_id)
+        version = _snapshot_agent_version(snapshot)
+        if agent is None or version is None:
+            self._agent_built_versions.pop(task_id, None)
+        else:
+            self._agent_built_versions[task_id] = (agent, version)
 
     async def _reconcile_cached_agent_memory_policy(
         self,
@@ -4053,6 +4113,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers,
             self._agent_scope_fingerprints,
             self._agent_model_overrides,
+            self._agent_built_versions,
             self._agent_run_ids,
             self._agent_run_generations,
             self._agent_evicted_scope_fingerprints,
@@ -4335,6 +4396,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
             self._agent_evicted_scope_fingerprints.pop(task_id, None)
             self._mcp_actor_policies.pop(task_id, None)
 

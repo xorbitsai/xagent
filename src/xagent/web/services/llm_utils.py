@@ -1487,6 +1487,12 @@ class AgentRuntimeFields:
     # agent's creator -- not "owner", which this module already uses
     # elsewhere for the running principal.
     agent_creator_user_id: Optional[int] = None
+    # The agent's current version number (``agent_versions``), 0 when it has
+    # none. Read before the Agent row, so a save between the two reads leaves
+    # an older number with newer content (rebuilt again next turn), never
+    # the reverse. ``AgentServiceManager`` rebuilds a cached service built
+    # from another number.
+    version_no: int = 0
 
 
 @dataclass(frozen=True)
@@ -1668,6 +1674,11 @@ def resolve_task_runtime_config_core(
     workforce = resolve_workforce_task_runtime(session, task_row)
 
     if task_row.agent_id is not None:
+        from .agent_versions import current_version_no
+
+        # Before the row: see ``AgentRuntimeFields.version_no``. A failed read
+        # fails the whole resolution, like the row read.
+        agent_version_no = current_version_no(session, int(task_row.agent_id))
         agent_row = _load_agent_for_task_runtime(session, task_row, workforce)
         if agent_row is not None:
             agent_config = load_agent_builder_config(
@@ -1714,6 +1725,7 @@ def resolve_task_runtime_config_core(
                     int(agent_row.team_id) if agent_row.team_id is not None else None
                 ),
                 agent_creator_user_id=int(agent_row.user_id),
+                version_no=agent_version_no,
             )
     else:
         # Inline agent_config path: task carries its own agent config

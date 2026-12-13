@@ -12,7 +12,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build  # type: ignore[import-not-found]
 
 from . import composio_proxy, google_api_proxy
-from .annotations import ADDITIVE_WRITE, MOVING_WRITE, READ_ONLY
+from .annotations import ADDITIVE_WRITE, OVERWRITING_WRITE, READ_ONLY
 from .composio_metering import ComposioMeteringFastMCP
 from .utils import allowed_dirs_from_env, setup_proxy_env
 
@@ -644,7 +644,7 @@ def gmail_read_labels(label_id: str | None = None, account: str | None = None) -
     return _on_account(account, lambda: _read_labels(label_id))
 
 
-@mcp.tool(annotations=MOVING_WRITE)
+@mcp.tool(annotations=OVERWRITING_WRITE)
 @_takes_account
 def gmail_manage_labels(
     action: str,

@@ -517,6 +517,15 @@ def test_an_upstream_error_reaches_the_tool_as_googles_message(proxy, monkeypatc
     assert "Requested entity was not found." in result["message"]
 
 
+def test_reading_a_label_by_id_returns_it_through_the_proxy(proxy, monkeypatch):
+    proxy.answer("/labels/L1", 200, {"id": "L1", "name": "Receipts"})
+    monkeypatch.setattr(gmail, "get_gmail_service", lambda: _proxy_service())
+
+    result = json.loads(gmail.gmail_read_labels("L1"))
+
+    assert result == {"status": "success", "label": {"id": "L1", "name": "Receipts"}}
+
+
 def test_a_composio_refusal_is_reported_without_secrets(proxy, monkeypatch):
     proxy.default = _Response(
         404,
@@ -1350,7 +1359,7 @@ def test_a_send_names_the_account_it_was_sent_from(two_accounts):
     assert _sent_as(two_accounts) == {SECOND_ACCOUNT_ID}
 
 
-def test_a_label_change_names_its_account(two_accounts):
+def test_a_label_read_names_its_account(two_accounts):
     two_accounts.answer("/labels", 200, {"labels": [{"id": "INBOX"}]})
 
     result = json.loads(gmail.gmail_read_labels(account="personal"))

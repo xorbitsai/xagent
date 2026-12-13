@@ -538,8 +538,8 @@ async def test_envelope_of_a_tool_whose_repeat_adds_no_effect_is_a_failure(
 async def test_envelope_of_an_undeclared_or_additive_write_stays_successful(
     monkeypatch, annotations
 ):
-    """The Freshdesk create/reply case: a create returns the envelope after a
-    POST that may have committed. A failed result would reopen normal tools in
+    """A write whose annotations omit ``idempotentHint`` (or declare it false)
+    returns the envelope after a request that may have committed. A failed result would reopen normal tools in
     flash mode, and the duplicate-write guard does not cover a tool that
     declares no ``idempotentHint``, so the model could write twice. A tool that
     does not declare a no-effect repeat is a write."""

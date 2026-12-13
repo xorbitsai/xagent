@@ -71,7 +71,7 @@ _WRITES = {
         "github_update_submodule": ADDITIVE_WRITE,
     },
     "gmail": {
-        "gmail_manage_labels": MOVING_WRITE,
+        "gmail_manage_labels": OVERWRITING_WRITE,
         "gmail_send_messages": ADDITIVE_WRITE,
     },
     "google_drive": {

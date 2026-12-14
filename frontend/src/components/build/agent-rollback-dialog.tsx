@@ -112,6 +112,8 @@ interface AgentRollbackDialogProps {
  * field the workforce fingerprint covers, it also says that workforce
  * sessions in progress will ask for a new session. It cannot be confirmed
  * while the preview is loading, failed, lists a refusing check, or changes nothing.
+ * A 409 on confirm (the agent changed since the preview) reloads the preview
+ * and asks again; the confirm button then follows the new preview.
  */
 export function AgentRollbackDialog({
   agentId,
@@ -130,6 +132,8 @@ export function AgentRollbackDialog({
   // the dialog was opened for.
   const shownVersionNo = useRef<number | null>(versionNo)
   if (versionNo !== null) shownVersionNo.current = versionNo
+  const [previewRequest, setPreviewRequest] = useState(0)
+  const [conflict, setConflict] = useState(false)
 
   useEffect(() => {
     if (versionNo === null) return
@@ -149,6 +153,10 @@ export function AgentRollbackDialog({
     return () => {
       active = false
     }
+  }, [agentId, versionNo, previewRequest])
+
+  useEffect(() => {
+    setConflict(false)
   }, [agentId, versionNo])
 
   const modelName = (id: unknown, name: string | null) =>
@@ -183,14 +191,21 @@ export function AgentRollbackDialog({
     if (versionNo === null || !preview || !previewAllowsRollback) return
     setSubmitting(true)
     setFailed(null)
+    setConflict(false)
     try {
       const response = await apiRequest(`${getApiUrl()}/api/agents/${agentId}/rollback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ version_no: versionNo }),
+        body: JSON.stringify({ version_no: versionNo, base_version_no: preview.current_version_no }),
       })
       if (!response.ok) {
         const body = await response.json().catch(() => null)
+        if (response.status === 409 && body?.detail?.code === "version_conflict") {
+          setPreview(null)
+          setConflict(true)
+          setPreviewRequest((n) => n + 1)
+          return
+        }
         const problems: RollbackProblem[] | undefined = body?.detail?.problems
         if (Array.isArray(problems)) {
           setPreview({ ...preview, problems, can_roll_back: false })
@@ -225,6 +240,7 @@ export function AgentRollbackDialog({
         </AlertDialogHeader>
 
         <div className="space-y-3 text-sm" data-testid="rollback-preview">
+          {conflict && preview && !previewFailed && <p className="text-destructive">{t("builds.editor.history.rollback.conflict")}</p>}
           {!preview && !previewFailed && (
             <p className="flex items-center gap-2 text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />

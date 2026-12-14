@@ -3373,6 +3373,7 @@ Build when you need.`,
           confirm: "Roll back",
           cancel: "Cancel",
           failed: "Couldn't roll back.",
+          conflict: "This agent changed after this preview was shown. The preview has been updated; check it and confirm again.",
         },
         actors: {
           you: "You",

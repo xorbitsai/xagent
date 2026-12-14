@@ -24,8 +24,6 @@ _GARBLED_SHARE = 0.5
 _CID_PATTERN = re.compile(r"\(cid\s*:\s*\d+\s*\)")
 # Stands in for a page with nothing the model can read.
 _NO_TEXT = "[no readable text]"
-# The note ``format_pdf_text_layer`` puts first, up to the reason it names.
-TEXT_LAYER_NOTE_PREFIX = "[Note: full recognition of this PDF was unavailable ("
 
 
 @dataclass(frozen=True)
@@ -137,7 +135,7 @@ def format_pdf_text_layer(layer: PdfTextLayer, *, reason: str) -> str:
     presents text-only output as a full parse.
     """
     note = [
-        f"{TEXT_LAYER_NOTE_PREFIX}{reason}). "
+        f"[Note: full recognition of this PDF was unavailable ({reason}). "
         "This is the text embedded in the PDF only; tables and layout may be lost."
     ]
     unreadable = [page for page, text in layer.pages if text is None]

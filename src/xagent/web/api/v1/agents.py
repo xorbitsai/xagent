@@ -64,7 +64,7 @@ from ...services.agent_management import (
 )
 from ...services.agent_store import AgentStore
 from ...services.agent_team_scope import get_agent_team_scope
-from ...services.agent_versions import ConfigActor
+from ...services.agent_versions import ConfigActor, VersionConflict
 from ...services.api_keys import (
     AgentKeyMetadata,
     AgentKeyRevocation,
@@ -926,6 +926,11 @@ async def rollback_agent(
     A model slot the rollback sets to another model is checked as
     ``PATCH /v1/agents/{agent_id}`` checks it, for the key holder and the
     agent's owner, and refused with the same ``model_not_assignable``.
+
+    With ``base_version_no`` (the preview's ``current_version_no``), a
+    rollback of an agent that changed since is refused with 409
+    ``version_conflict``; ``details["current_version_no"]`` is the newest
+    version number.
     """
     user, key = authed
     try:
@@ -937,6 +942,7 @@ async def rollback_agent(
             version_no=request.version_no,
             actor=ConfigActor.api_key(int(user.id), key.key_prefix),
             check_slot_models=True,
+            base_version_no=request.base_version_no,
         )
     except agent_rollback.RollbackAgentNotFound:
         raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404) from None
@@ -951,6 +957,12 @@ async def rollback_agent(
             400,
             _unusable_models_message(e.rejections),
             details={"models": e.rejections},
+        ) from None
+    except VersionConflict as e:
+        raise V1ApiError(
+            V1ErrorCode.VERSION_CONFLICT,
+            409,
+            details={"current_version_no": e.current_version_no},
         ) from None
     except Exception as exc:
         logger.exception(

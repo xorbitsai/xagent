@@ -94,7 +94,7 @@ from ..services.agent_team_scope import (
     owned_agent_clause,
     owns_agent,
 )
-from ..services.agent_versions import ConfigActor
+from ..services.agent_versions import ConfigActor, VersionConflict
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
@@ -1273,6 +1273,7 @@ async def rollback_agent(
             agent_id=agent_id,
             version_no=request.version_no,
             actor=ConfigActor.user(user_id, entry_point="web"),
+            base_version_no=request.base_version_no,
         )
     except agent_rollback.RollbackAgentNotFound:
         raise HTTPException(status_code=404, detail="Agent not found") from None
@@ -1284,6 +1285,15 @@ async def rollback_agent(
             detail={
                 "message": "This version cannot be restored",
                 "problems": [problem.model_dump() for problem in e.problems],
+            },
+        ) from None
+    except VersionConflict as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "version_conflict",
+                "message": "The agent's latest version is not base_version_no.",
+                "current_version_no": e.current_version_no,
             },
         ) from None
     except Exception:

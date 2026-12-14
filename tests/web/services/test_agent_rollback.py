@@ -417,6 +417,36 @@ async def test_kept_slot_that_is_empty_now_stays_empty(
     assert plan.changed_fields == ("instructions",)
 
 
+@pytest.mark.parametrize("gone", ["deleted", "inactive"])
+async def test_a_slot_that_already_holds_version_ns_model_is_not_listed(
+    sessions: sessionmaker[Session], gone: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        model = _model(db, "gpt")
+        agent_id = _create(db, user_id, models={"general": model})
+        _save(db, user_id, agent_id, instructions="v2")
+        table = DBModel.__table__
+        if gone == "deleted":
+            db.execute(table.delete().where(table.c.id == model))
+        else:
+            db.execute(
+                table.update().where(table.c.id == model).values(is_active=False)
+            )
+        db.commit()
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        models = canonical_value("models", _row(db, agent_id)["models"])
+
+    assert plan.kept_model_slots == ()
+    assert plan.changed_fields == ("instructions",)
+    assert models == {"general": model}
+    assert result.status == "applied"
+
+
 # -- references that no longer resolve (A-2) --------------------------------
 
 

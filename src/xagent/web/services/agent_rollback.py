@@ -233,7 +233,8 @@ def _plan_models(
 
     Such a slot keeps the current value, or stays empty when the current
     one is empty; the runtime would otherwise fall back to the default model
-    without saying so.
+    without saying so. A slot that already holds version N's value is left as
+    it is and not listed.
     """
     if not isinstance(version_models, Mapping):
         return version_models, ()
@@ -243,10 +244,14 @@ def _plan_models(
     planned = dict(version_models)
     kept: list[KeptModelSlot] = []
     for slot, model in canonical_value("models", version_models).items():
+        current_model = current.get(slot)
+        # The slot already holds version N's value: nothing changes and there
+        # is nothing to report.
+        if same_value("models", {slot: model}, {slot: current_model}):
+            continue
         found = _model_row(db, model)
         if found is not None and found[0]:
             continue
-        current_model = current.get(slot)
         current_row = _model_row(db, current_model) if current_model else None
         kept.append(
             KeptModelSlot(

@@ -13,11 +13,12 @@ own Session, so both go through the same steps:
 2. In one transaction (rollback) or one read (preview): the row is read with
    the editing predicate (locked, for a rollback), version N is read again,
    and :func:`plan_rollback` decides the new content and lists what refuses
-   it. The plan is made in ``apply_agent_change``'s ``change`` callback, so a
-   team check that ends the transaction raises ``SessionBoundaryError``, as it
-   does in a save's ``validate``. A ``/v1`` rollback (``check_slot_models``) then also refuses, under
-   the same lock, a model slot it would set to a model the key holder or the
-   agent's owner cannot put there, as ``PATCH /v1/agents/{id}`` does
+   it. For a rollback, the plan is made in ``apply_agent_change``'s ``change``
+   callback, so a team check that ends the transaction raises
+   ``SessionBoundaryError``, as it does in a save's ``validate``. A ``/v1``
+   rollback (``check_slot_models``) then also refuses, under the same lock, a
+   model slot it would set to a model the key holder or the agent's owner
+   cannot put there, as ``PATCH /v1/agents/{id}`` does
    (``_check_slot_models``); the web rollback, like the web save, does not.
 3. Rollback only: ``apply_agent_change`` writes the new content as a
    ``rollback`` version restored from N, or nothing when it equals the

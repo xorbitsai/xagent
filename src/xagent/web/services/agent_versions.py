@@ -252,7 +252,9 @@ class PendingVersionedChange(RuntimeError):
 
 
 class SessionBoundaryError(RuntimeError):
-    """A ``change`` or ``validate`` callback of :func:`apply_agent_change` ended the caller's transaction.
+    """A callback of :func:`apply_agent_change` ended the caller's transaction.
+
+    The callback is ``change`` or ``validate``.
 
     That released the row lock the change was decided under.
     ``promote_agent_to_team`` raises it too when one of its team-sharing

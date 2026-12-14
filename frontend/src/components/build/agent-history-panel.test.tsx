@@ -304,9 +304,10 @@ describe("AgentHistoryPanel", () => {
   })
 
   it("asks the caller to reload after a rollback", async () => {
+    // The content changed after the preview to equal version 1: the server records nothing and the caller still reloads.
     apiRequestMock.mockImplementation((url: string) => {
       if (url.includes("/rollback-preview"))
-        return json({ version_no: 1, current_version_no: 2, changed_fields: [], kept_models: [], problems: [], can_roll_back: true })
+        return json({ version_no: 1, current_version_no: 2, changed_fields: ["instructions"], kept_models: [], problems: [], can_roll_back: true })
       if (url.endsWith("/rollback")) return json({ status: "no_change", version_no: 2, restored_from_version_no: 1 })
       return page([summary(2), summary(1)], 2)
     })
@@ -314,7 +315,7 @@ describe("AgentHistoryPanel", () => {
     render(<AgentHistoryPanel agentId="5" canEdit onRolledBack={onRolledBack} />)
 
     fireEvent.click(await screen.findByRole("button", { name: /builds.editor.history.rollback.action/ }))
-    await screen.findByText("builds.editor.history.rollback.noChanges")
+    await screen.findByText(/builds.editor.history.rollback.changes/)
     fireEvent.click(screen.getByRole("button", { name: /builds.editor.history.rollback.confirm/ }))
 
     await waitFor(() => expect(onRolledBack).toHaveBeenCalledTimes(1))

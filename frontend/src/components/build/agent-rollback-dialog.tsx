@@ -98,7 +98,7 @@ interface AgentRollbackDialogProps {
   /** The version to restore; ``null`` keeps the dialog closed. */
   versionNo: number | null
   onClose: () => void
-  /** Called after the rollback was recorded (or changed nothing). */
+  /** Called after the server answered the rollback: recorded, or nothing to record because the content already equals that version (it changed after the preview). */
   onRolledBack: (versionNo: number) => void
   /** The editor holds unsaved edits that the reload after a rollback discards;
    * a chosen logo file and the host's settings draft are kept and not counted. */
@@ -111,7 +111,7 @@ interface AgentRollbackDialogProps {
  * model, and every check that refuses the version. When the change touches a
  * field the workforce fingerprint covers, it also says that workforce
  * sessions in progress will ask for a new session. It cannot be confirmed
- * while the preview is loading, failed, or lists a refusing check.
+ * while the preview is loading, failed, lists a refusing check, or changes nothing.
  */
 export function AgentRollbackDialog({
   agentId,
@@ -169,8 +169,13 @@ export function AgentRollbackDialog({
     })
   }
 
+  // A preview with no change leaves nothing to confirm: the server would
+  // record nothing, and the reload after it would still discard unsaved edits.
+  const previewAllowsRollback =
+    !!preview && preview.can_roll_back && preview.changed_fields.length > 0
+
   const confirm = async () => {
-    if (versionNo === null || !preview || !preview.can_roll_back) return
+    if (versionNo === null || !preview || !previewAllowsRollback) return
     setSubmitting(true)
     setFailed(null)
     try {
@@ -197,7 +202,7 @@ export function AgentRollbackDialog({
   }
 
   const open = versionNo !== null
-  const canConfirm = !!preview && preview.can_roll_back && !submitting
+  const canConfirm = previewAllowsRollback && !submitting
 
   return (
     <AlertDialog

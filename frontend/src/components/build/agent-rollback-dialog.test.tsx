@@ -94,6 +94,19 @@ describe("AgentRollbackDialog", () => {
     expect(confirmButton()).toBeEnabled()
   })
 
+  it("cannot be confirmed when the preview changes nothing", async () => {
+    apiRequestMock.mockImplementation(() => json(preview({ changed_fields: [] })))
+
+    const { onRolledBack } = renderDialog()
+
+    await screen.findByText("builds.editor.history.rollback.noChanges")
+    expect(confirmButton()).toBeDisabled()
+    fireEvent.click(confirmButton())
+    // Only the preview was requested.
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
+    expect(onRolledBack).not.toHaveBeenCalled()
+  })
+
   it("says which model slots keep the current model", async () => {
     apiRequestMock.mockImplementation(() =>
       json(

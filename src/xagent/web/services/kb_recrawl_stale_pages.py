@@ -50,6 +50,7 @@ from .uploaded_file_store import (
     current_uploaded_file_version,
     snapshot_uploaded_file_version,
 )
+from .writer_workers import run_tracked
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +371,7 @@ async def _examine(
     scope.
     """
     try:
-        text = await asyncio.to_thread(_read_page_text, candidate.file_id)
+        text = await run_tracked(_read_page_text, candidate.file_id)
     except Exception:  # noqa: BLE001
         logger.debug(
             "Cannot read stale page candidate %s", candidate.file_id, exc_info=True
@@ -429,14 +430,14 @@ async def _probe_candidates(
             sent_request = examined.requested
             outcome = examined.outcome
             if examined.gone:
-                skip_reason = await asyncio.to_thread(get_recrawl_skip_reason, payload)
+                skip_reason = await run_tracked(get_recrawl_skip_reason, payload)
                 if skip_reason is not None:
                     # The page stays; it is counted under the answer it got.
                     summary.outcomes[outcome] += 1
                     summary.status = "skipped"
                     summary.skip_reason = skip_reason
                     return
-                outcome = await asyncio.to_thread(
+                outcome = await run_tracked(
                     lambda: _delete_stale_web_document(
                         collection=collection,
                         storage_user_id=storage_user_id,

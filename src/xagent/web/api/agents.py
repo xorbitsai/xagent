@@ -1154,10 +1154,6 @@ async def list_agent_operations(
         ) from None
 
 
-# ``agent_versions.version_no`` is a 32-bit integer column.
-VERSION_NO_MAX = AGENT_VERSION_NO_MAX
-
-
 @router.get("/{agent_id}/versions", response_model=AgentVersionList)
 def list_agent_versions(
     agent_id: int,
@@ -1190,7 +1186,7 @@ def list_agent_versions(
 @router.get("/{agent_id}/versions/{version_no}", response_model=AgentVersionDetail)
 def get_agent_version(
     agent_id: int,
-    version_no: int = Path(gt=0, le=VERSION_NO_MAX),
+    version_no: int = Path(gt=0, le=AGENT_VERSION_NO_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AgentVersionDetail:
@@ -1215,7 +1211,7 @@ def get_agent_version(
 @router.get("/{agent_id}/rollback-preview", response_model=AgentRollbackPreview)
 async def preview_agent_rollback(
     agent_id: int,
-    version: int = Query(gt=0, le=VERSION_NO_MAX),
+    version: int = Query(gt=0, le=AGENT_VERSION_NO_MAX),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AgentRollbackPreview:

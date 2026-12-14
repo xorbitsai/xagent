@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from ...models.database import get_session_local
 from ...schemas.agent import (
+    AGENT_VERSION_NO_MAX,
     AgentRollbackPreview,
     AgentRollbackRequest,
     AgentRollbackResult,
@@ -71,7 +72,7 @@ from ...services.api_keys import (
     KeyRotationConflict,
 )
 from ...services.db_runtime import run_db_io_cancellation_safe
-from ..agents import OPERATIONS_MAX_PAGE, VERSION_NO_MAX
+from ..agents import OPERATIONS_MAX_PAGE
 from .deps import (
     PersonalApiKeySnapshot,
     UserPrincipalSnapshot,
@@ -826,7 +827,7 @@ async def list_agent_versions(
 async def get_agent_version(
     # ``agents.id`` is a 32-bit integer column.
     agent_id: int = Path(gt=0, le=2**31 - 1),
-    version_no: int = Path(gt=0, le=VERSION_NO_MAX),
+    version_no: int = Path(gt=0, le=AGENT_VERSION_NO_MAX),
     authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
         get_user_from_personal_key
     ),
@@ -876,7 +877,7 @@ def _refused_error(error: agent_rollback.RollbackRefused) -> V1ApiError:
 async def preview_agent_rollback(
     # ``agents.id`` is a 32-bit integer column.
     agent_id: int = Path(gt=0, le=2**31 - 1),
-    version: int = Query(gt=0, le=VERSION_NO_MAX),
+    version: int = Query(gt=0, le=AGENT_VERSION_NO_MAX),
     authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
         get_user_from_personal_key
     ),

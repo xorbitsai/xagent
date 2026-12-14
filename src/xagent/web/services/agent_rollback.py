@@ -75,7 +75,6 @@ from .agent_versions import (
     ConfigActor,
     OwnedBy,
     apply_agent_change,
-    canonical_text,
     canonical_value,
     current_version_no,
     same_value,
@@ -244,9 +243,9 @@ def _assigned_slot_models(planned: Any, current: Any) -> dict[str, int | None]:
         model_id = _slot_model_id(planned_slots[slot])
         if model_id is None:
             continue
-        if slot in current_slots and canonical_text(
-            "models", {slot: planned_slots[slot]}
-        ) == canonical_text("models", {slot: current_slots[slot]}):
+        if slot in current_slots and same_value(
+            "models", {slot: planned_slots[slot]}, {slot: current_slots[slot]}
+        ):
             continue
         assigned[slot] = model_id
     return assigned

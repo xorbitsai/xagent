@@ -813,6 +813,29 @@ def test_already_deleted_document_counts_as_already_gone(world: World) -> None:
     assert summary["outcomes"] == {"already_gone": 1}
 
 
+def test_a_row_deleted_after_listing_counts_as_already_gone(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = world.add_page(f"{SITE_URL}/gone")
+    world.site.answers[page.url] = 404
+    real = stale._list_candidates
+
+    def list_then_delete(**kwargs: Any) -> Any:
+        listed = real(**kwargs)
+        with world.factory() as db:
+            db.query(UploadedFile).filter(UploadedFile.file_id == page.file_id).delete()
+            db.commit()
+        return listed
+
+    monkeypatch.setattr(stale, "_list_candidates", list_then_delete)
+
+    summary = world.run(world.job())
+
+    assert summary["status"] == "done"
+    assert summary["outcomes"] == {"already_gone": 1}
+    assert world.site.requests == []
+
+
 def test_concurrent_refresh_cells(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -216,13 +216,20 @@ def _list_candidates(
         session.close()
 
 
-def _read_page_text(file_id: str) -> str:
-    """Read a stored page, restoring it from durable storage when needed."""
+def _read_page_text(file_id: str) -> Optional[str]:
+    """Read a stored page, restoring it from durable storage when needed.
+
+    Returns None when the file row no longer exists.
+    """
     session = get_session_local()()
     try:
         record = (
-            session.query(UploadedFile).filter(UploadedFile.file_id == file_id).one()
+            session.query(UploadedFile)
+            .filter(UploadedFile.file_id == file_id)
+            .one_or_none()
         )
+        if record is None:
+            return None
         path = ManagedFileRef(record).ensure_local()
         return path.read_text(encoding="utf-8", errors="replace")
     finally:
@@ -347,8 +354,9 @@ async def _examine(
     """Classify one candidate.
 
     ``gone`` is True only when the site answered 404 or 410 for the page's own
-    address. No request is sent for a page that is unreadable, whose identity
-    cannot be shown, or that is outside the crawl scope.
+    address. No request is sent for a page whose file row is gone, that is
+    unreadable, whose identity cannot be shown, or that is outside the crawl
+    scope.
     """
     try:
         text = await asyncio.to_thread(_read_page_text, candidate.file_id)
@@ -357,6 +365,8 @@ async def _examine(
             "Cannot read stale page candidate %s", candidate.file_id, exc_info=True
         )
         return _Examined(OUTCOME_SOURCE_UNREADABLE)
+    if text is None:
+        return _Examined(OUTCOME_ALREADY_GONE)
     prefix = candidate.filename[:16]
     url = next(
         (

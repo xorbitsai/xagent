@@ -188,6 +188,14 @@ describe("KbRecrawlScheduleSection", () => {
 
   it.each([
     [{ status: "succeeded", skipped: false, error_message: null }, "kb.recrawl.lastRunSucceeded"],
+    [
+      { status: "succeeded", skipped: false, error_message: null, blocked_by_site: false, pages_crawled: 4 },
+      "kb.recrawl.lastRunSucceeded",
+    ],
+    [
+      { status: "succeeded", skipped: false, error_message: null, blocked_by_site: true, pages_crawled: 1 },
+      `kb.recrawl.lastRunBlockedBySite|${JSON.stringify({ count: 1 })}`,
+    ],
     [{ status: "failed", skipped: false, error_message: "boom" }, "kb.recrawl.lastRunFailed: boom"],
     [{ status: "succeeded", skipped: true, error_message: null }, "kb.recrawl.lastRunSkipped"],
     [{ status: "pending", skipped: false, error_message: null }, "kb.recrawl.lastRunInProgress"],

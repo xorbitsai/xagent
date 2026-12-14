@@ -168,12 +168,23 @@ def read_recrawl_schedule(collection: str, storage_user_id: int) -> dict[str, An
             result: dict[str, Any] = (
                 dict(last.result) if isinstance(last.result, dict) else {}
             )
+            pages_crawled = result.get("pages_crawled")
             last_run = {
                 "job_id": last.id,
                 "status": last.status,
                 "skipped": result.get("status") == "skipped",
                 "finished_at": format_datetime_for_api(last.finished_at),
                 "error_message": last.error_message,
+                # A run the site refused past its start page still succeeds
+                # (see WebIngestionResult.crawl_blocked_by_site); without this
+                # the page could only say "Succeeded" for it.
+                "blocked_by_site": (
+                    last.status == BackgroundJobStatus.SUCCEEDED.value
+                    and result.get("crawl_blocked_by_site") is True
+                ),
+                "pages_crawled": (
+                    pages_crawled if isinstance(pages_crawled, int) else None
+                ),
             }
         return {
             "source_available": True,

@@ -556,6 +556,54 @@ def test_read_reports_last_run_and_source_time(SessionLocal):
     assert kb_recrawl.read_recrawl_schedule("kb", 1)["last_run"]["skipped"] is True
 
 
+def test_read_reports_a_run_the_site_blocked(SessionLocal):
+    def job(status: str, result: dict) -> BackgroundJob:
+        return BackgroundJob(
+            user_id=1,
+            job_type="kb.ingest.web",
+            queue="kb",
+            status=status,
+            payload={},
+            result=result,
+        )
+
+    with SessionLocal() as db:
+        blocked = job(
+            "succeeded",
+            {"status": "success", "crawl_blocked_by_site": True, "pages_crawled": 1},
+        )
+        plain = job(
+            "succeeded",
+            {"status": "success", "crawl_blocked_by_site": False, "pages_crawled": 4},
+        )
+        legacy = job("succeeded", {"status": "success"})
+        failed = job(
+            "failed",
+            {"status": "error", "crawl_blocked_by_site": True, "pages_crawled": 0},
+        )
+        db.add_all([blocked, plain, legacy, failed])
+        db.commit()
+        ids = (blocked.id, plain.id, legacy.id, failed.id)
+    add_row(SessionLocal, source_job_id=ids[0], last_job_id=ids[0])
+
+    def last_run_for(job_id: str) -> dict:
+        with SessionLocal() as db:
+            db.query(Row).update({Row.last_job_id: job_id})
+            db.commit()
+        return kb_recrawl.read_recrawl_schedule("kb", 1)["last_run"]
+
+    view = last_run_for(ids[0])
+    assert view["status"] == "succeeded"
+    assert view["blocked_by_site"] is True and view["pages_crawled"] == 1
+    view = last_run_for(ids[1])
+    assert view["blocked_by_site"] is False and view["pages_crawled"] == 4
+    # Rows written before the flag existed read as not blocked.
+    view = last_run_for(ids[2])
+    assert view["blocked_by_site"] is False and view["pages_crawled"] is None
+    # The flag only qualifies a success; a failed run reports its own error.
+    assert last_run_for(ids[3])["blocked_by_site"] is False
+
+
 # ---- scan ---------------------------------------------------------------------
 
 

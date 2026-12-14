@@ -258,9 +258,15 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
         result = _recognize_pdf(file_path)
     except Exception as exc:
         failure = _remote_unavailable_error(exc)
-        if failure is None:
-            raise
-        reason = failure.reason
+        # Any recognition failure falls back to the text layer, not only the
+        # ones classified as the service being unavailable: an unclassified
+        # error used to surface as "unable to parse" for a PDF whose text was
+        # readable (ITDEV-1572).
+        reason = (
+            failure.reason
+            if failure is not None
+            else f"document recognition failed ({type(exc).__name__})"
+        )
     else:
         text = _parse_result_text(result)
         if text.strip():

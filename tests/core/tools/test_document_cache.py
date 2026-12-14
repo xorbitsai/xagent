@@ -1078,7 +1078,7 @@ class TestCompleteness:
 
 
 class TestCacheFailures:
-    def test_value_error_is_cached_and_reraised(self, tmp_path, cache_root):
+    def test_a_pdf_failure_is_not_cached(self, tmp_path, cache_root):
         workspace = make_workspace(tmp_path)
         path = write_document(workspace, "report.pdf", b"bytes")
         extract = CountingExtract(ValueError("parser exploded"))
@@ -1087,8 +1087,36 @@ class TestCacheFailures:
             with pytest.raises(ValueError, match="parser exploded"):
                 cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
 
+        assert len(extract.calls) == 2
+        assert not expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT).exists()
+
+    def test_an_empty_extraction_is_not_cached(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.docx", b"bytes")
+        extract = CountingExtract("  \n")
+
+        for _ in range(2):
+            assert (
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+                == "  \n"
+            )
+
+        assert len(extract.calls) == 2
+        assert not expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT).exists()
+
+    def test_value_error_is_cached_and_reraised(self, tmp_path, cache_root):
+        workspace = make_workspace(tmp_path)
+        path = write_document(workspace, "report.docx", b"bytes")
+        extract = CountingExtract(ValueError("parser exploded"))
+
+        for _ in range(2):
+            with pytest.raises(ValueError, match="parser exploded"):
+                cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
+
         assert len(extract.calls) == 1
-        entry = expected_entry(workspace, b"bytes", READ_FILE_CACHE_VARIANT)
+        entry = expected_entry(
+            workspace, b"bytes", READ_FILE_CACHE_VARIANT, suffix=".docx"
+        )
         data = json.loads(entry.read_text(encoding="utf-8"))
         assert (data["complete"], data["text"], data["error"]) == (
             False,
@@ -1188,8 +1216,8 @@ class TestCacheFailures:
             owner_user_id=303,
             scope_segments=(*end_user, "tasks", "12"),
         )
-        first = write_document(first_workspace, "task-eleven.pdf", b"same bytes")
-        second = write_document(second_workspace, "task-twelve.pdf", b"same bytes")
+        first = write_document(first_workspace, "task-eleven.docx", b"same bytes")
+        second = write_document(second_workspace, "task-twelve.docx", b"same bytes")
         message = f"Unable to parse document {first} with any available parser."
         extract = CountingExtract(ValueError(message))
 
@@ -1211,12 +1239,14 @@ class TestCacheFailures:
             )
 
         assert str(cached.value) == (
-            "Unable to parse document task-twelve.pdf with any available parser."
+            "Unable to parse document task-twelve.docx with any available parser."
         )
         assert str(first) not in str(cached.value)
         assert first.name not in str(cached.value)
         assert len(extract.calls) == 1
-        entry = expected_entry(first_workspace, b"same bytes", READ_FILE_CACHE_VARIANT)
+        entry = expected_entry(
+            first_workspace, b"same bytes", READ_FILE_CACHE_VARIANT, suffix=".docx"
+        )
         stored = json.loads(entry.read_text(encoding="utf-8"))["error"]
         assert stored == "Unable to parse document <file> with any available parser."
 
@@ -1663,7 +1693,7 @@ class TestSnapshot:
         self, tmp_path, cache_root
     ):
         workspace = make_workspace(tmp_path)
-        path = write_document(workspace, "report.pdf", b"version one")
+        path = write_document(workspace, "report.docx", b"version one")
         asked: list[str] = []
 
         def extract(extract_path: str) -> str:
@@ -1675,14 +1705,16 @@ class TestSnapshot:
 
         assert str(raised.value) == f"Unable to parse document {path}."
         assert str(asked[0]) not in str(raised.value)
-        entry = expected_entry(workspace, b"version one", READ_FILE_CACHE_VARIANT)
+        entry = expected_entry(
+            workspace, b"version one", READ_FILE_CACHE_VARIANT, suffix=".docx"
+        )
         assert json.loads(entry.read_text(encoding="utf-8"))["error"] == (
             "Unable to parse document <file>."
         )
 
         with pytest.raises(ValueError) as cached:
             cached_extraction(workspace, path, READ_FILE_CACHE_VARIANT, extract)
-        assert str(cached.value) == "Unable to parse document report.pdf."
+        assert str(cached.value) == "Unable to parse document report.docx."
         assert len(asked) == 1
 
     def test_another_error_that_names_the_snapshot_names_the_file_instead(
@@ -2140,7 +2172,7 @@ class TestUnreadableSourceAfterParse:
         self, tmp_path, cache_root, caplog
     ):
         workspace = make_workspace(tmp_path)
-        path = write_document(workspace, "report.pdf", b"report bytes")
+        path = write_document(workspace, "report.docx", b"report bytes")
         source_dir = path.parent
         mode = self._mode_of(source_dir)
 
@@ -2546,7 +2578,7 @@ class TestReadFileIntegration:
         self, tmp_path, cache_root, monkeypatch, error_type, cached
     ):
         ops = make_read_ops(tmp_path)
-        source = ops.workspace.input_dir / "first.pdf"
+        source = ops.workspace.input_dir / "first.docx"
         source.write_bytes(b"%PDF-1.4 bytes")
         calls: list[str] = []
 
@@ -2557,7 +2589,7 @@ class TestReadFileIntegration:
         patch_extract(monkeypatch, fake_extract)
 
         with pytest.raises(error_type) as raised:
-            ops.read_file("first.pdf")
+            ops.read_file("first.docx")
 
         # The parser named the snapshot it was handed; the caller is told
         # about the file it asked for.
@@ -2566,10 +2598,10 @@ class TestReadFileIntegration:
         assert calls[0] not in str(raised.value)
 
         with pytest.raises(error_type) as again:
-            ops.read_file("first.pdf")
+            ops.read_file("first.docx")
 
         if cached:
-            assert str(again.value) == "cannot parse first.pdf"
+            assert str(again.value) == "cannot parse first.docx"
             assert len(calls) == 1
         else:
             assert str(again.value) == f"cannot parse {source}"

@@ -584,7 +584,11 @@ def cached_extraction_result(
                 # the file it asked for. A stored failure carries neither name,
                 # because the entry is shared with other files of those bytes.
                 message = str(exc).replace(str(snapshot), str(source))
-                if isinstance(exc, ValueError):
+                # A PDF's failure is never stored: with the text layer as the
+                # fallback, one still failing is a transient fault (a remote
+                # timeout, a half-written copy), and serving it back for the
+                # partial lifetime made a retry of the same bytes fail too.
+                if isinstance(exc, ValueError) and source.suffix.lower() != ".pdf":
                     failure = _ErrorEntry(
                         error=_redact_paths(message, source),
                         created_at=time.time(),
@@ -604,6 +608,9 @@ def cached_extraction_result(
                 raise
 
             text, complete = _normalize(result)
+            if not text.strip():
+                # An empty extraction is a miss, not a result worth reusing.
+                return text, complete
             entry = _TextEntry(text=text, complete=complete, created_at=time.time())
             _write_entry(
                 cache_dir,

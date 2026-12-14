@@ -1019,7 +1019,12 @@ class TestExtractDocumentWithoutLocalDeepdoc:
         )
         assert isinstance(excinfo.value.__cause__, ImportError)
 
-    def test_other_parse_failures_are_not_swallowed(self, monkeypatch, pdf):
+    def test_an_unclassified_recognition_failure_reads_the_text_layer(
+        self, monkeypatch, pdf
+    ):
+        """ITDEV-1572: an error that is not "service unavailable" used to surface as
+        "unable to parse" for a PDF whose text layer was readable."""
+
         async def fake_parse(parse_args):
             raise RuntimeError("Document parsing failed with deepdoc: boom")
 
@@ -1027,8 +1032,11 @@ class TestExtractDocumentWithoutLocalDeepdoc:
             "xagent.core.tools.core.workspace_file_tool.parse_document", fake_parse
         )
 
-        with pytest.raises(RuntimeError, match="boom"):
-            extract_document(str(pdf))
+        document = extract_document(str(pdf))
+
+        assert document.complete is False
+        assert "recognition failed (RuntimeError)" in document.text
+        assert "--- Page 1 ---\nExtractable first page" in document.text
 
     def test_read_file_returns_the_text_layer_text(
         self, monkeypatch, tmp_path, document_cache_root
@@ -1160,18 +1168,18 @@ class TestCapacityRetry:
             f"{TEXT_LAYER_NOTE_PREFIX}{REASON_PDF_PASSWORD})."
         )
 
-    def test_a_retry_that_fails_otherwise_is_not_swallowed(
+    def test_a_retry_that_fails_otherwise_reads_the_text_layer(
         self, monkeypatch, pdf, clock
     ):
-        """The second attempt's failure is the caller's, exactly as a first would be."""
+        """The second attempt failing for another reason also ends in the text layer."""
         recognition = ScriptedRecognition(
             clock, [capacity_failure(), RuntimeError("boom")]
         )
         monkeypatch.setattr(workspace_file_tool, "_run_parse", recognition)
 
-        with pytest.raises(RuntimeError, match="Document parsing failed"):
-            extract_document(str(pdf))
+        document = extract_document(str(pdf))
 
+        assert document.complete is False
         assert len(recognition.calls) == 2
         assert clock.sleeps == [15.0]
 

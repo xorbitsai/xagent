@@ -6,6 +6,20 @@ const apiRequestMock = vi.hoisted(() => vi.fn())
 // "keys" echoes each key with its variables; "zh" renders the Chinese texts.
 const i18nMode = vi.hoisted(() => ({ value: "keys" as "keys" | "zh" }))
 
+// Keeps the dialog open after the parent closes it, as the closing
+// animation keeps its content mounted (jsdom runs no animation).
+const keepOpen = vi.hoisted(() => ({ value: false }))
+
+vi.mock("@/components/ui/alert-dialog", async () => {
+  const ReactModule = await vi.importActual<typeof import("react")>("react")
+  const actual = await vi.importActual<typeof import("@/components/ui/alert-dialog")>(
+    "@/components/ui/alert-dialog",
+  )
+  const AlertDialog = (props: React.ComponentProps<typeof actual.AlertDialog>) =>
+    ReactModule.createElement(actual.AlertDialog, { ...props, open: keepOpen.value || props.open })
+  return { ...actual, AlertDialog }
+})
+
 vi.mock("@/lib/api-wrapper", () => ({ apiRequest: apiRequestMock }))
 
 vi.mock("@/lib/utils", async () => {
@@ -76,6 +90,7 @@ const confirmButton = () => screen.getByRole("button", { name: /builds.editor.hi
 beforeEach(() => {
   apiRequestMock.mockReset()
   i18nMode.value = "keys"
+  keepOpen.value = false
 })
 afterEach(() => cleanup())
 
@@ -105,6 +120,20 @@ describe("AgentRollbackDialog", () => {
     // Only the preview was requested.
     expect(apiRequestMock).toHaveBeenCalledTimes(1)
     expect(onRolledBack).not.toHaveBeenCalled()
+  })
+
+  it("keeps the version number while the dialog closes", async () => {
+    keepOpen.value = true
+    apiRequestMock.mockImplementation(() => json(preview()))
+    const props = { agentId: "5", onClose: vi.fn(), onRolledBack: vi.fn() }
+    const { rerender } = render(<AgentRollbackDialog {...props} versionNo={1} />)
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    rerender(<AgentRollbackDialog {...props} versionNo={null} />)
+
+    expect(screen.getByText('builds.editor.history.rollback.title:{"n":1}')).toBeInTheDocument()
+    expect(screen.getByText('builds.editor.history.rollback.description:{"n":1}')).toBeInTheDocument()
+    expect(screen.queryByText(/"n":0/)).toBeNull()
   })
 
   it("says which model slots keep the current model", async () => {

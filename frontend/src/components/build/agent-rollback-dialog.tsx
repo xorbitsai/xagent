@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useEffect, useState } from "react"
+import React, { useEffect, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
 
 import {
@@ -125,6 +125,11 @@ export function AgentRollbackDialog({
   const [previewFailed, setPreviewFailed] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [failed, setFailed] = useState<string | null>(null)
+  // The parent clears versionNo when the dialog closes, while the content
+  // stays mounted for the closing animation; it keeps showing the version
+  // the dialog was opened for.
+  const shownVersionNo = useRef<number | null>(versionNo)
+  if (versionNo !== null) shownVersionNo.current = versionNo
 
   useEffect(() => {
     if (versionNo === null) return
@@ -213,9 +218,9 @@ export function AgentRollbackDialog({
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{t("builds.editor.history.rollback.title", { n: versionNo ?? 0 })}</AlertDialogTitle>
+          <AlertDialogTitle>{t("builds.editor.history.rollback.title", { n: shownVersionNo.current ?? 0 })}</AlertDialogTitle>
           <AlertDialogDescription>
-            {t("builds.editor.history.rollback.description", { n: versionNo ?? 0 })}
+            {t("builds.editor.history.rollback.description", { n: shownVersionNo.current ?? 0 })}
           </AlertDialogDescription>
         </AlertDialogHeader>
 

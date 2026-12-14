@@ -628,11 +628,8 @@ class _SpecNone(ToolSelectionSpec):
         # because there "unknown category" is an accident of the category
         # taxonomy (contributed tools carry the internal ``other`` fallback)
         # rather than a deliberate exclusion.
-        return frozenset(
-            getattr(tool, "name", None)
-            for tool in all_tools
-            if getattr(tool, "name", None) in self.zero_tools_admitted
-        )
+        built = {getattr(tool, "name", None) for tool in all_tools}
+        return frozenset(name for name in self.zero_tools_admitted if name in built)
 
 
 @dataclass(frozen=True)

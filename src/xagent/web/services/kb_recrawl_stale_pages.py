@@ -482,11 +482,10 @@ def remove_stale_web_pages(
     done up to that point.
     """
     payload = dict(job.payload or {})
-    assert payload.get("recrawl_schedule_id") is not None, (
-        "remove_stale_web_pages is only for scheduled imports"
-    )
     summary = _Summary()
     try:
+        if payload.get("recrawl_schedule_id") is None:
+            raise ValueError("remove_stale_web_pages is only for scheduled imports")
         collection = str(payload["collection"])
         storage_user_id = int(payload["user_id"])
         crawler = WebCrawler(crawl_config)

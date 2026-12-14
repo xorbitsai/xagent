@@ -589,6 +589,23 @@ def test_skip_conditions_block_deletion(
     assert world.row(gone) is not None and world.docs_of(gone) == gone.doc_ids
 
 
+def test_a_job_without_a_schedule_removes_nothing(world: World) -> None:
+    gone = world.add_page(f"{SITE_URL}/gone")
+    world.site.answers[gone.url] = 404
+    job = world.job()
+    payload = dict(job.payload)
+    payload.pop("recrawl_schedule_id")
+    setattr(job, "payload", payload)
+    world.db.commit()
+
+    summary = world.run(job)
+
+    assert summary["status"] == "failed"
+    assert summary["error"].startswith("ValueError: ")
+    assert world.site.opened == 0
+    assert world.row(gone) is not None
+
+
 @pytest.mark.parametrize("turn_off_at", [1, 2])
 def test_schedule_turned_off_while_probing_stops_before_the_next_delete(
     world: World, turn_off_at: int

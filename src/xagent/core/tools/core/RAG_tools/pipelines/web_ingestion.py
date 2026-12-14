@@ -4,6 +4,7 @@ Crawls a website and imports all discovered pages into the knowledge base.
 """
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import tempfile
@@ -70,6 +71,32 @@ def render_web_page_markdown(
         f"{WEB_PAGE_METADATA_END}\n\n"
         f"{content}"
     )
+
+
+WEB_PAGE_SOURCE_PREFIX = "**Source:** "
+
+
+def web_page_file_prefix(collection: str, url: str) -> str:
+    """Return the 16-hex prefix that names the stored file of one crawled page.
+
+    ``url`` is the exact string handed to the file handler, which is also the
+    string ``render_web_page_markdown`` writes on the ``**Source:**`` line.
+    """
+    return hashlib.sha256(f"{collection}:{url}".encode()).hexdigest()[:16]
+
+
+def parse_web_page_sources(text: str) -> list[str]:
+    """Return the value of every ``**Source:**`` line in a stored page file.
+
+    The whole text is scanned, not only the metadata block, so a title or body
+    that contains such a line yields an extra entry; callers decide which entry
+    is the page's own by comparing ``web_page_file_prefix`` with the file name.
+    """
+    return [
+        line[len(WEB_PAGE_SOURCE_PREFIX) :].removesuffix("\r")
+        for line in text.split("\n")
+        if line.startswith(WEB_PAGE_SOURCE_PREFIX)
+    ]
 
 
 def _blocked_crawl_explanation(

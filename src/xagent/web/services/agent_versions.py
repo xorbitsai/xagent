@@ -252,7 +252,7 @@ class PendingVersionedChange(RuntimeError):
 
 
 class SessionBoundaryError(RuntimeError):
-    """A ``validate`` callback ended the caller's transaction.
+    """A ``change`` or ``validate`` callback of :func:`apply_agent_change` ended the caller's transaction.
 
     That released the row lock the change was decided under.
     ``promote_agent_to_team`` raises it too when one of its team-sharing
@@ -603,9 +603,12 @@ def apply_agent_change(
     2. Lock the row and read its columns (``_lock_and_read``); with
        ``OwnedBy`` the ownership predicate is part of that query. Not found:
        ``not_found``.
-    3. Compute the change from a deep copy of what was read. A requested
-       column the ``agents`` table does not have raises ``ValueError``, even
-       when other values would be dropped in step 4.
+    3. Compute the change from a deep copy of what was read. A callable
+       ``change`` is held to ``validate``'s rule in step 5: it must not
+       commit, roll back, open another session or await, and a transaction
+       it ends raises :class:`SessionBoundaryError`. A requested column the
+       ``agents`` table does not have raises ``ValueError``, even when other
+       values would be dropped in step 4.
     4. Drop versioned values whose canonical form equals the stored one,
        compared as JSON (:func:`same_value`), and other values equal
        (``==``) to the stored one; they are not written.
@@ -643,9 +646,18 @@ def apply_agent_change(
     if row is None:
         return AppliedChange("not_found", agent_id)
 
-    requested = dict(
-        change(copy.deepcopy(row)) if callable(change) else copy.deepcopy(change)
-    )
+    if callable(change):
+        # Callers' code runs here under the row lock, as ``validate`` does in
+        # step 5, and is held to the same rule.
+        ends_before = root_transaction_end_count(db)
+        computed = change(copy.deepcopy(row))
+        if ends_before is not None and root_transaction_end_count(db) != ends_before:
+            raise SessionBoundaryError(
+                f"change ended the transaction of agent {agent_id}'s change"
+            )
+        requested = dict(computed)
+    else:
+        requested = dict(copy.deepcopy(change))
     # Checked on every requested field, before equal values are dropped.
     unknown = set(requested) - (set(_AGENTS.c.keys()) - {"id"})
     if unknown:

@@ -13,7 +13,9 @@ own Session, so both go through the same steps:
 2. In one transaction (rollback) or one read (preview): the row is read with
    the editing predicate (locked, for a rollback), version N is read again,
    and :func:`plan_rollback` decides the new content and lists what refuses
-   it. A ``/v1`` rollback (``check_slot_models``) then also refuses, under
+   it. The plan is made in ``apply_agent_change``'s ``change`` callback, so a
+   team check that ends the transaction raises ``SessionBoundaryError``, as it
+   does in a save's ``validate``. A ``/v1`` rollback (``check_slot_models``) then also refuses, under
    the same lock, a model slot it would set to a model the key holder or the
    agent's owner cannot put there, as ``PATCH /v1/agents/{id}`` does
    (``_check_slot_models``); the web rollback, like the web save, does not.
@@ -481,8 +483,9 @@ def rollback_agent_sync(
 ) -> RollbackResult:
     """Step 2 and 3 of a rollback, in ``db``'s transaction; commits.
 
-    Raises :class:`RollbackAgentNotFound`, :class:`RollbackVersionNotFound`
-    or :class:`RollbackRefused` with nothing written; with
+    Raises :class:`RollbackAgentNotFound`, :class:`RollbackVersionNotFound`,
+    :class:`RollbackRefused`, or ``SessionBoundaryError`` when a team check
+    ends the transaction, with nothing written; with
     ``check_slot_models`` (``/v1``) also ``ModelSlotsUnusableError``, after
     the plan's problems, for the slots it sets to another model
     (:func:`_assigned_slot_models`), checked for ``user_id`` and the

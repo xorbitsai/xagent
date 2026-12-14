@@ -39,6 +39,7 @@ from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.agent_versions import (
     VERSIONED_FIELDS,
     ConfigActor,
+    SessionBoundaryError,
     apply_agent_change,
     canonical_value,
     same_value,
@@ -710,6 +711,35 @@ async def test_a_gone_connector_beside_an_unshared_one_is_invalid_input(
         "connectors_not_shared",
     ]
     assert v1_agents._refused_error(refused.value).code == V1ErrorCode.INVALID_INPUT
+
+
+async def test_a_team_check_that_ends_the_transaction_fails_the_rollback(
+    sessions: sessionmaker[Session], world: _World
+) -> None:
+    """The team checks run under the row lock; one that commits releases it,
+    so the rollback fails with nothing written, as a save does."""
+
+    def committing(db: Any, _user_id: int, _team_id: int, _value: Any) -> list:
+        db.commit()
+        return []
+
+    with sessions() as db:
+        user_id = _user(db)
+        world.connectors = {"crm"}
+        agent_id = _create(db, user_id, tool_categories=["basic_tools", "mcp:crm"])
+        _save(db, user_id, agent_id, tool_categories=["basic_tools"])
+        agent_team_scope.set_agent_team_hooks(
+            scope=lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True),
+            connector_validator=committing,
+        )
+        _raw_set(db, agent_id, team_id=TEAM)
+        before = (_row(db, agent_id), _versions(db, agent_id))
+        with pytest.raises(SessionBoundaryError):
+            await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        after = (_row(db, agent_id), _versions(db, agent_id))
+    assert after == before
 
 
 # -- the preview ------------------------------------------------------------

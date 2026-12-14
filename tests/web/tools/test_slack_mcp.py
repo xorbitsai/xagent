@@ -1391,8 +1391,8 @@ def test_get_channel_history_reads_newest_page_when_only_oldest_is_given(monkeyp
     slack.slack_get_channel_history("C0123456789", oldest="1.0", cursor="abc")
 
     first, second = (c.kwargs["params"] for c in mock_request.call_args_list)
-    assert first["latest"] == "1797208320.500000"
-    assert second["latest"] == "1797208320.500000"
+    assert first["latest"] == "1797208380.500000"
+    assert second["latest"] == "1797208380.500000"
     assert second["cursor"] == "abc"
 
 

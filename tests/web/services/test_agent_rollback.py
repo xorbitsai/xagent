@@ -95,7 +95,10 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[_World]:
 
     async def find_missing(names: list[str], **_kwargs: Any) -> list[str]:
         state.kb_lookups.append(list(names))
-        return [name for name in names if name not in state.knowledge_bases]
+        # As the real lookup: blank names are skipped, the others stripped,
+        # and the stripped names reported.
+        requested = [name.strip() for name in names if name and name.strip()]
+        return [name for name in requested if name not in state.knowledge_bases]
 
     def connector_names(_db: Any, _user_id: int) -> HolderConnectorNames:
         visible = frozenset(state.connectors)
@@ -562,6 +565,48 @@ async def test_a_name_not_looked_up_before_the_lock_is_refused(
     assert [(p.code, p.items) for p in refused.value.problems] == [
         ("knowledge_bases_not_visible", ["manual"])
     ]
+
+
+@pytest.mark.parametrize("state", ["present", "deleted"])
+async def test_a_padded_knowledge_base_name_is_looked_up_without_its_spaces(
+    sessions: sessionmaker[Session], world: _World, state: str
+) -> None:
+    """The web save stores a name as sent; the lookup strips it and reports
+    the stripped name. The rollback refuses a deleted one and restores a
+    present one, as a save would."""
+    with sessions() as db:
+        user_id = _user(db)
+        world.knowledge_bases = {"docs"}
+        agent_id = _create(
+            db,
+            user_id,
+            knowledge_bases=[" docs "],
+            tool_categories=["basic_tools", "knowledge"],
+        )
+        _save(db, user_id, agent_id, knowledge_bases=[])
+        if state == "deleted":
+            world.knowledge_bases = set()
+        before = (_row(db, agent_id), _versions(db, agent_id))
+
+        plan = await _preview(db, user_id, agent_id, 1)
+        if state == "deleted":
+            with pytest.raises(RollbackRefused) as refused:
+                await _rollback(db, user_id, agent_id, 1)
+        else:
+            result = await _rollback(db, user_id, agent_id, 1)
+
+    with sessions() as db:
+        after = (_row(db, agent_id), _versions(db, agent_id))
+
+    if state == "deleted":
+        expected = [("knowledge_bases_not_visible", [" docs "])]
+        assert [(p.code, p.items) for p in plan.problems] == expected
+        assert [(p.code, p.items) for p in refused.value.problems] == expected
+        assert after == before
+    else:
+        assert plan.problems == ()
+        assert result.status == "applied"
+        assert after[0]["knowledge_bases"] == [" docs "]
 
 
 async def test_knowledge_tool_check_applies_to_the_restored_content(

@@ -111,7 +111,8 @@ class PrelockChecks:
 
     ``knowledge_bases`` are the names that were looked up; a name not among
     them is treated as not visible, so a change of version N between the
-    steps cannot pass unchecked.
+    steps cannot pass unchecked. ``missing_knowledge_bases`` are the names
+    the lookup reported, stripped as it strips them.
     """
 
     knowledge_bases: tuple[str, ...]
@@ -297,10 +298,14 @@ def plan_rollback(
                 items=[],
             )
         )
+    # The lookup skips blank names and reports the others stripped
+    # (``find_missing_knowledge_bases``), so a name is missing when its
+    # stripped form is reported; the names looked up are kept as stored.
     invisible_kbs = [
         name
         for name in knowledge_bases
-        if name in checks.missing_knowledge_bases or name not in checks.knowledge_bases
+        if (isinstance(name, str) and name.strip() in checks.missing_knowledge_bases)
+        or name not in checks.knowledge_bases
     ]
     if invisible_kbs:
         problems.append(

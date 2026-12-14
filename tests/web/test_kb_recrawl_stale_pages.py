@@ -1483,6 +1483,9 @@ def test_removal_failure_keeps_job_succeeded(
         assert pages["deleted_urls"] == [gone.url]
     else:
         assert world.row(gone) is not None
+    if failure == "schedule-read":
+        # The check before the listing fails, so no egress gate is opened.
+        assert world.site.opened == 0
     # The job's own session must still be usable for the framework's final write.
     mark_job_succeeded(world.db, job, result=outcome)
     with world.factory() as db:

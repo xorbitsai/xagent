@@ -3912,22 +3912,16 @@ def _actor_resume_setup_failure(
     )
 
 
-async def _prepare_actor_resume_snapshot(
-    grant: ActorResumeGrant, snapshot: Any, task_id: int
-) -> Any:
+async def _prepare_actor_resume_snapshot(grant: ActorResumeGrant, snapshot: Any) -> Any:
     """Apply the host's task setup to the snapshot the agent is built from."""
 
     if grant.prepare_task_setup is None:
         return snapshot
     prepared = await grant.prepare_task_setup(snapshot)
-    if (
-        type(prepared) is not type(snapshot)
-        or prepared.task.id != snapshot.task.id
-        or prepared.task.user_id != snapshot.task.user_id
-    ):
+    if type(prepared) is not type(snapshot) or prepared.task != snapshot.task:
         raise TypeError(
-            f"Actor resume task setup for task {task_id} returned a snapshot "
-            "that is not the task's own"
+            f"Actor resume task setup for task {snapshot.task.id} returned a "
+            "snapshot whose task differs from the task being resumed"
         )
     return prepared
 
@@ -4490,7 +4484,7 @@ async def resume_task(
                 return resolution
             try:
                 task_setup_snapshot = await _prepare_actor_resume_snapshot(
-                    resolution, task_setup_snapshot, task_id
+                    resolution, task_setup_snapshot
                 )
             except Exception as setup_exc:
                 setup_result = _actor_resume_setup_failure(
@@ -4546,30 +4540,6 @@ async def resume_task(
                 "Actor resume policy was refused",
                 reason_code=ACTOR_POLICY_MISMATCH,
             )
-        if (
-            actor_resume_grant is not None
-            and actor_resume_grant.configure_agent is not None
-        ):
-            # The agent was rebuilt from scratch: put back what the host adds
-            # on every interaction turn (skills, memory, sharing, ...).
-            try:
-                await actor_resume_grant.configure_agent(
-                    agent_service, task_id, ChannelTaskMode.ACTOR_RESUME
-                )
-            except Exception as configure_exc:
-                configure_result = _actor_resume_setup_failure(
-                    configure_exc, task_id, message_data, "agent configuration"
-                )
-                if configure_result.outcome is ResumeCommandOutcome.DEFERRED:
-                    return configure_result
-                await reply(
-                    {
-                        "type": "error",
-                        "message": "This task cannot be resumed. "
-                        "Please send your message again.",
-                    }
-                )
-                return configure_result
         if getattr(agent_service, "supports_live_control", lambda: False)():
             if task_status not in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}:
                 reason = "Task is not paused and cannot be resumed."
@@ -4709,7 +4679,12 @@ async def resume_task(
                             {
                                 "actor_resume_policy": actor_resume_kwargs[
                                     "mcp_runtime_authorization_policy"
-                                ]
+                                ],
+                                "actor_resume_configurator": (
+                                    actor_resume_grant.configure_agent
+                                    if actor_resume_grant is not None
+                                    else None
+                                ),
                             }
                             if actor_resume_kwargs
                             else {}

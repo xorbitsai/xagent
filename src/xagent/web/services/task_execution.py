@@ -151,6 +151,7 @@ from .turn_settlement import (
 )
 
 if TYPE_CHECKING:
+    from .task_actor_resume import AgentServiceConfigurator
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -212,6 +213,7 @@ from .file_turn import (
     prompt_context_from_agent_config,
     resolve_turn_file_infos,
 )
+from .channel_runtime import ChannelTaskMode
 from .mcp_runtime import (
     MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,
@@ -3906,6 +3908,13 @@ class ActorResumeIdentityUnavailable(RuntimeError):
     """
 
 
+class ActorResumeSetupFailed(RuntimeError):
+    """The host's agent configurator failed on a resumed actor run.
+
+    Retryable: the task is restored to its resting status, not failed.
+    """
+
+
 def _load_actor_resume_turn_id(task_id: int) -> str | None:
     """The turn the interrupted actor run belongs to: the latest user turn."""
 
@@ -4038,6 +4047,11 @@ async def execute_resume_background(
     # Appended for the same reason. A missing checkpoint then restores the
     # task's prior resting status instead of failing it.
     restore_on_missing_checkpoint: bool = False,
+    # Appended for the same reason. Set only together with
+    # ``actor_resume_policy``: the host's agent configurator, run once per
+    # actual run after the identity bind (which may rebuild the agent's tools),
+    # so what it adds is what the run executes with.
+    actor_resume_configurator: "AgentServiceConfigurator | None" = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4548,6 +4562,15 @@ async def execute_resume_background(
                 turn_id=actor_turn_id,
                 policy=actor_resume_policy,
             )
+            if actor_resume_configurator is not None:
+                try:
+                    await actor_resume_configurator(
+                        agent_service, task_id, ChannelTaskMode.ACTOR_RESUME
+                    )
+                except Exception as configure_error:
+                    raise ActorResumeSetupFailed(
+                        f"Actor resume configuration failed for task {task_id}"
+                    ) from configure_error
 
         # The resumed agent may have been rebuilt from history with no
         # outbound message handler, in which case the runtime drops the
@@ -5200,6 +5223,7 @@ async def execute_resume_background(
                         CheckpointUnavailableError,
                         CheckpointAccessRefusedError,
                         ActorResumeIdentityUnavailable,
+                        ActorResumeSetupFailed,
                     ),
                 )
                 or (

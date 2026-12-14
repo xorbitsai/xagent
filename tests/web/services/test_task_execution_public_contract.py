@@ -119,6 +119,9 @@ EXPECTED_RESUME_PARAMETERS: list[tuple[str, Any]] = [
     # restores a task whose checkpoint is missing instead of failing it.
     ("outcome_out", None),
     ("restore_on_missing_checkpoint", False),
+    # Appended for the same reason: the host's agent configurator for an actor
+    # resume, run once per actual run after the execution identity is bound.
+    ("actor_resume_configurator", None),
 ]
 
 EXPECTED_EXECUTE_PARAMETERS: list[tuple[str, Any]] = [

@@ -760,6 +760,7 @@ def _seed_external_task(tmp_path: Any, *, with_user_turn: bool) -> None:
 
 async def _run_unpreacquired_actor_resume(
     agent_service: Any,
+    configurator: Any = None,
 ) -> dict[str, Any]:
     """The real ``execute_resume_background`` on the path ``resume_task`` takes:
     no preacquired lease and no delivery turn, with the real turn lookup."""
@@ -844,6 +845,7 @@ async def _run_unpreacquired_actor_resume(
                 agent_service=agent_service,
                 task_owner_user_id=1,
                 actor_resume_policy=_policy(),
+                actor_resume_configurator=configurator,
             )
         except Exception as exc:  # noqa: BLE001
             return {"error": exc, "published": published}
@@ -978,43 +980,29 @@ async def test_host_task_setup_pins_the_model_and_withholds_mcp_on_resume() -> N
 
 
 @pytest.mark.asyncio
-async def test_host_configurator_runs_on_the_resumed_agent() -> None:
-    calls: list[tuple[Any, int, ChannelTaskMode]] = []
-
+async def test_host_configurator_goes_to_the_scheduled_run() -> None:
     async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
-        calls.append((agent, task_id, mode))
+        raise AssertionError("must not run before the scheduled run owns the lease")
 
     register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
     harness = _Harness(_snapshot())
+    seen: dict[str, Any] = {}
 
-    result = await harness.run()
+    result = await harness.run(capture=seen)
 
     assert result.outcome is ResumeCommandOutcome.SCHEDULED
-    assert calls == [
-        (harness.manager._agents[TASK_ID], TASK_ID, ChannelTaskMode.ACTOR_RESUME)
-    ]
+    assert seen["actor_resume_configurator"] is configure
 
 
 @pytest.mark.asyncio
-async def test_configurator_sees_the_agent_built_from_the_prepared_setup() -> None:
-    pinned = _NamedLLM("pinned")
-    seen: list[Any] = []
+async def test_grant_without_a_configurator_schedules_none() -> None:
+    register_actor_resume_resolver(lambda request: _grant())
+    harness = _Harness(_snapshot())
+    seen: dict[str, Any] = {}
 
-    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
-        seen.append(agent.llm)
+    await harness.run(capture=seen)
 
-    register_actor_resume_resolver(
-        lambda request: _grant(
-            prepare_task_setup=_pinned_setup(pinned), configure_agent=configure
-        )
-    )
-    harness = _Harness(
-        _snapshot(agent_config=_MCP_AND_BASIC, task_llm=_NamedLLM("default"))
-    )
-
-    await harness.run()
-
-    assert seen == [pinned]
+    assert seen["actor_resume_configurator"] is None
 
 
 @pytest.mark.asyncio
@@ -1069,12 +1057,99 @@ async def test_unavailable_task_setup_defers_the_resume() -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_setup_returning_another_task_is_refused() -> None:
-    other = _snapshot()
+async def test_configurator_runs_after_the_identity_bind_on_the_running_agent(
+    tmp_path: Any,
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    manager = AgentServiceManager()
+    agent_service = MagicMock()
+    order: list[str] = []
+    agent_service.tool_config.set_mcp_actor_execution_identity.side_effect = (
+        lambda identity: order.append("identity") or True
+    )
+    agent_service.resume_execution_by_id = AsyncMock(
+        return_value={"status": "completed", "success": True, "output": "ok"}
+    )
+    calls: list[tuple[Any, int, ChannelTaskMode]] = []
+
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        order.append("configure")
+        calls.append((agent, task_id, mode))
+
+    with patch.object(agent_runtime_service, "get_agent_manager", lambda: manager):
+        outcome = await _run_unpreacquired_actor_resume(agent_service, configure)
+
+    assert outcome["error"] is None
+    assert order == ["identity", "configure"]
+    assert calls == [(agent_service, TASK_ID, ChannelTaskMode.ACTOR_RESUME)]
+    agent_service.resume_execution_by_id.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failing_configurator_is_not_announced_or_run(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed_external_task(tmp_path, with_user_turn=True)
+    manager = AgentServiceManager()
+    agent_service = MagicMock()
+    agent_service.tool_config.set_mcp_actor_execution_identity.return_value = True
+    agent_service.resume_execution_by_id = AsyncMock()
+
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        raise RuntimeError("boom")
+
+    with patch.object(agent_runtime_service, "get_agent_manager", lambda: manager):
+        outcome = await _run_unpreacquired_actor_resume(agent_service, configure)
+
+    agent_service.resume_execution_by_id.assert_not_awaited()
+    assert "task_resumed" not in outcome["published"]
+    # Restored to the resting status it had, not failed.
+    assert "restoring prior status paused" in caplog.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_task_setup_defers_with_a_database_fault() -> None:
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        raise sa_exc.OperationalError("select 1", {}, Exception("connection refused"))
+
+    register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.DEFERRED
+    assert TASK_ID not in harness.manager._agents
+
+
+@pytest.mark.asyncio
+async def test_rejected_task_setup_tells_the_client_with_the_fixed_wording() -> None:
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        raise RuntimeError("secret detail")
+
+    register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
+    harness = _Harness(_snapshot())
+
+    await harness.run()
+
+    assert harness.replies == [
+        {
+            "type": "error",
+            "message": "This task cannot be resumed. Please send your message again.",
+        }
+    ]
+
+
+@pytest.mark.parametrize("field", ["user_id", "run_id", "status"])
+@pytest.mark.asyncio
+async def test_task_setup_may_not_change_the_task_it_resumes(field: str) -> None:
+    base = _snapshot()
+    changed = {"user_id": OWNER_ID, "run_id": "run-other", "status": TaskStatus.RUNNING}
+    if field == "user_id":
+        changed["user_id"] = OWNER_ID + 1
     other = TaskSetupSnapshot(
         **{
-            **other.__dict__,
-            "task": _TaskFields(**{**other.task.__dict__, "id": TASK_ID + 1}),
+            **base.__dict__,
+            "task": _TaskFields(**{**base.task.__dict__, field: changed[field]}),
         }
     )
 
@@ -1082,7 +1157,7 @@ async def test_task_setup_returning_another_task_is_refused() -> None:
         return other
 
     register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
-    harness = _Harness(_snapshot())
+    harness = _Harness(base)
 
     result = await harness.run()
 
@@ -1091,33 +1166,14 @@ async def test_task_setup_returning_another_task_is_refused() -> None:
     assert TASK_ID not in harness.manager._agents
 
 
-@pytest.mark.asyncio
-async def test_failing_configurator_rejects_the_resume_before_scheduling() -> None:
-    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
-        raise RuntimeError("boom")
+def test_a_synchronous_hook_is_not_accepted_in_a_grant() -> None:
+    def sync_hook(*args: Any) -> None:
+        return None
 
-    register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
-    harness = _Harness(_snapshot())
-
-    result = await harness.run()
-
-    assert result.outcome is ResumeCommandOutcome.REJECTED
-    assert result.reason_code == "actor_resume_setup_failed"
-    assert not harness.scheduled.is_set()
-
-
-@pytest.mark.asyncio
-async def test_unavailable_configurator_defers_the_resume() -> None:
-    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
-        raise ActorResumeUnavailable("warming up")
-
-    register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
-    harness = _Harness(_snapshot())
-
-    result = await harness.run()
-
-    assert result.outcome is ResumeCommandOutcome.DEFERRED
-    assert not harness.scheduled.is_set()
+    with pytest.raises(TypeError, match="configure_agent must be an async callable"):
+        _grant(configure_agent=sync_hook)
+    with pytest.raises(TypeError, match="prepare_task_setup must be an async callable"):
+        _grant(prepare_task_setup=sync_hook)
 
 
 @pytest.mark.asyncio

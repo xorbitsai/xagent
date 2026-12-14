@@ -67,15 +67,38 @@ AgentServiceConfigurator = Callable[
 class ActorResumeGrant:
     """What the host lets one actor resume run with.
 
-    A resumed agent is rebuilt from scratch, so everything the host applied on
-    CREATE and on every interaction turn (a pinned model, excluded tool
-    categories, withheld connectors, skills, memory, sharing) must be supplied
-    again here. Omitting a hook means the host has nothing to add for it.
+    The agent a resume runs may be a fresh build or a cached instance that
+    was already configured on CREATE or on an interaction turn, so the host
+    supplies here what it applies on those turns (a pinned model, excluded
+    tool categories, withheld connectors, skills, memory, sharing). Omitting
+    a hook means the host has nothing to add for it.
+
+    ``prepare_task_setup`` runs once per resume command, before the agent is
+    built or reused. ``configure_agent`` runs in the scheduled run, after the
+    execution identity is bound and once the run holds its lease, so it runs
+    once per actual run on the agent that executes. It must be idempotent
+    (the agent may already carry an earlier configuration, and a durable retry
+    runs it again) and should extend the agent through its tool configuration
+    or prompt contribution. Both hooks must be coroutine functions.
     """
 
     policy: MCPActorAuthorizationPolicy
     prepare_task_setup: TaskSetupPreparer | None = None
     configure_agent: AgentServiceConfigurator | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("prepare_task_setup", "configure_agent"):
+            hook = getattr(self, name)
+            if hook is not None and not _is_async_callable(hook):
+                raise TypeError(f"{name} must be an async callable")
+
+
+def _is_async_callable(hook: object) -> bool:
+    if inspect.iscoroutinefunction(hook):
+        return True
+    return callable(hook) and inspect.iscoroutinefunction(
+        getattr(hook, "__call__", None)
+    )
 
 
 # The resolver is synchronous and is called on a worker thread, so it must be

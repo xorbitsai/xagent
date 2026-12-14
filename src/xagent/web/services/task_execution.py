@@ -166,6 +166,7 @@ from .assistant_history_safety import (
     assistant_history_values_for_persistence,
     safe_str,
 )
+from .channel_runtime import ChannelTaskMode
 from .chat_history_service import (
     DELIVERY_COMPLETED,
     DELIVERY_DISPATCHED,
@@ -213,7 +214,6 @@ from .file_turn import (
     prompt_context_from_agent_config,
     resolve_turn_file_infos,
 )
-from .channel_runtime import ChannelTaskMode
 from .mcp_runtime import (
     MCPActorAuthorizationPolicy,
     MCPActorExecutionIdentity,

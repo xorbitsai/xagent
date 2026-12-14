@@ -1682,7 +1682,9 @@ class AgentServiceManager:
         # Agent version (``AgentRuntimeFields.version_no``) each cached
         # AgentService was built from, with the service it belongs to. A
         # request whose snapshot carries another version rebuilds it once its
-        # run is no longer in progress or waiting.
+        # run is no longer in progress or waiting. Every block that drops a
+        # cached service drops its entry too; recording "no model override"
+        # (``_record_model_override``) is not one.
         self._agent_built_versions: Dict[int, tuple[AgentService, int]] = {}
         # Ephemeral trusted actor policy bound once to an actor-marked task.
         # The durable task marker survives restarts; the credential owner does
@@ -1776,6 +1778,7 @@ class AgentServiceManager:
         self._agent_sandbox_providers.pop(task_key, None)
         self._agent_scope_fingerprints.pop(task_key, None)
         self._agent_model_overrides.pop(task_key, None)
+        self._agent_built_versions.pop(task_key, None)
         raise RuntimeError(
             f"The sandbox for task {task_key} was reclaimed before "
             "execution started (idle reclamation or capacity "
@@ -1807,6 +1810,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_key, None)
             self._agent_scope_fingerprints.pop(task_key, None)
             self._agent_model_overrides.pop(task_key, None)
+            self._agent_built_versions.pop(task_key, None)
             logger.info(
                 "Evicted cached AgentService for task %s after releasing sandbox %s",
                 task_key,
@@ -2823,6 +2827,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
         # Scope invariant: the cached instance baked its sandbox key (and,
         # later, workspace paths and memory dimensions) in at build time.
@@ -2865,6 +2870,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
         # Model override invariant: the cached instance holds the models it
         # was built with, in its slots and in its tools. A request carrying a
@@ -2904,6 +2910,7 @@ class AgentServiceManager:
             self._agent_sandbox_providers.pop(task_id, None)
             self._agent_scope_fingerprints.pop(task_id, None)
             self._agent_model_overrides.pop(task_id, None)
+            self._agent_built_versions.pop(task_id, None)
 
         # Agent version invariant: a save or rollback since the cached
         # instance was built reaches the next turn. While its run is in
@@ -3081,6 +3088,7 @@ class AgentServiceManager:
                         self._agent_sandbox_providers.pop(task_id, None)
                         self._agent_scope_fingerprints.pop(task_id, None)
                         self._agent_model_overrides.pop(task_id, None)
+                        self._agent_built_versions.pop(task_id, None)
                         raise
                     except Exception as e:
                         # Clean up any partial reconstruction that might have occurred
@@ -3094,6 +3102,7 @@ class AgentServiceManager:
                             self._agent_sandbox_providers.pop(task_id, None)
                             self._agent_scope_fingerprints.pop(task_id, None)
                             self._agent_model_overrides.pop(task_id, None)
+                            self._agent_built_versions.pop(task_id, None)
                         if is_database_pool_timeout(e):
                             raise
                         logger.warning(
@@ -4082,6 +4091,7 @@ class AgentServiceManager:
                 self._agent_sandbox_providers.pop(task_id, None)
                 self._agent_scope_fingerprints.pop(task_id, None)
                 self._agent_model_overrides.pop(task_id, None)
+                self._agent_built_versions.pop(task_id, None)
                 self._agent_evicted_scope_fingerprints.pop(task_id, None)
                 evicted_task_ids.append(task_id)
             finally:

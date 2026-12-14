@@ -8,6 +8,8 @@ progress or waiting, and the snapshot reads the number before the row.
 
 from __future__ import annotations
 
+import ast
+import inspect
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +19,7 @@ import pytest
 
 from tests.web.services.test_task_model_override import _Builds, _snapshot
 from xagent.web.models.task import TaskStatus
-from xagent.web.services import llm_utils
+from xagent.web.services import agent_service_manager, llm_utils
 from xagent.web.services.task_setup_snapshot import TaskSetupSnapshot
 
 
@@ -186,3 +188,51 @@ def test_the_version_is_read_before_the_agent_row(
     assert order == ["version", "row"]
     assert config.agent_fields is not None
     assert config.agent_fields.version_no == 4
+
+
+def _popped_maps(statements: list[ast.stmt]) -> set[str]:
+    """``self.<map>`` names popped or deleted from directly in ``statements``."""
+    names: set[str] = set()
+    for statement in statements:
+        owner: ast.expr | None = None
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Attribute)
+            and statement.value.func.attr == "pop"
+        ):
+            owner = statement.value.func.value
+        elif isinstance(statement, ast.Delete) and isinstance(
+            statement.targets[0], ast.Subscript
+        ):
+            owner = statement.targets[0].value
+        if (
+            isinstance(owner, ast.Attribute)
+            and isinstance(owner.value, ast.Name)
+            and owner.value.id == "self"
+        ):
+            names.add(owner.attr)
+    return names
+
+
+def test_every_eviction_forgets_the_built_version() -> None:
+    """A block that drops a cached service with its model override drops its
+    built version too, so the map keeps no evicted service alive."""
+    tree = ast.parse(inspect.getsource(agent_service_manager))
+    evictions: list[tuple[int, bool]] = []
+    for node in ast.walk(tree):
+        for name in ("body", "orelse", "finalbody"):
+            statements = getattr(node, name, None)
+            if not isinstance(statements, list) or not statements:
+                continue
+            if not isinstance(statements[0], ast.stmt):
+                continue
+            popped = _popped_maps(statements)
+            if {"_agents", "_agent_model_overrides"} <= popped:
+                evictions.append(
+                    (statements[0].lineno, "_agent_built_versions" in popped)
+                )
+
+    # Eight evictions, the version rebuild and ``remove_agent``.
+    assert len(evictions) == 10
+    assert [line for line, forgets in evictions if not forgets] == []

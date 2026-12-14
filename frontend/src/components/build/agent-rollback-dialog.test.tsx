@@ -301,7 +301,12 @@ describe("AgentRollbackDialog", () => {
     },
   )
   it("lists the four model slots the server has", () => {
-    expect(Object.keys(MODEL_SLOT_KEYS)).toEqual(["general", "small_fast", "visual", "compact"])
+    expect(MODEL_SLOT_KEYS).toEqual({
+      general: "builds.configForm.model.types.general",
+      small_fast: "builds.configForm.model.types.smallFast",
+      visual: "builds.configForm.model.types.visual",
+      compact: "builds.configForm.model.types.compact",
+    })
   })
 
   it.each([...Object.entries(MODEL_SLOT_KEYS), ["custom_slot", "custom_slot"], ["constructor", "constructor"]])(
@@ -312,12 +317,17 @@ describe("AgentRollbackDialog", () => {
   )
 
   it("lists the reasons the server gives", () => {
-    expect(Object.keys(UNSHARED_REASON_KEYS)).toEqual(["not_shared", "disabled", "unresolved"])
+    expect(UNSHARED_REASON_KEYS).toEqual({
+      not_shared: "builds.editor.history.rollback.problems.reasons.notShared",
+      disabled: "builds.editor.history.rollback.problems.reasons.disabled",
+      unresolved: "builds.configForm.connectorNotShared.unresolved",
+    })
   })
 
   it.each([
     ...Object.entries(UNSHARED_REASON_KEYS).map(([reason, key]) => [reason, `crm — ${key}`]),
     ["something_new", "crm"],
+    ["constructor", "crm"],
   ])("names the reason a connector is refused: %s", (reason, names) => {
     expect(
       problemText(keyT, { code: "connectors_not_shared", message: "", items: [{ name: "crm", reason }] }),

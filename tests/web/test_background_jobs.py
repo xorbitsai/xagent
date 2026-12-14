@@ -137,6 +137,80 @@ def test_background_job_enqueue_unavailable_without_worker(monkeypatch):
     assert is_background_job_enqueue_available(check_worker=True) is False
 
 
+@pytest.mark.skipif(
+    not os.getenv("XAGENT_TEST_REDIS_URL"), reason="XAGENT_TEST_REDIS_URL is not set"
+)
+def test_worker_check_answers_every_call_against_redis(monkeypatch):
+    """Every worker check sees a live worker at once, however close the calls are.
+
+    With the Redis transport a ping polls its reply list with a BRPOP that
+    stays open on the server for one second. A ping that returns before that
+    poll ends leaves it open on the connection, and a pooled connection hands
+    it to the next ping, which then waits for it before polling its own reply:
+    back-to-back checks alternated between a live worker and none. A check
+    that answered only after waiting out its timeout would hold its API
+    request for that long, so each check here must also be quick.
+    """
+    import socket
+    import time
+
+    from celery import Celery
+
+    from xagent.web.jobs import celery_app as celery_app_module
+
+    redis_url = os.environ["XAGENT_TEST_REDIS_URL"]
+    monkeypatch.setenv(CELERY_ENABLED, "true")
+    monkeypatch.setenv(CELERY_BROKER_URL, redis_url)
+    app = Celery("worker-check-test", broker=redis_url)
+    monkeypatch.setattr(celery_app_module, "celery_app", app)
+
+    # Answers pings the way a worker's remote-control mailbox does.
+    listening = threading.Event()
+    stop = threading.Event()
+
+    def answer_pings() -> None:
+        with app.connection_for_write() as connection:
+            node = app.control.mailbox(connection).Node(
+                "responder@worker-check-test",
+                channel=connection.default_channel,
+                handlers={"ping": lambda state, **kwargs: {"ok": "pong"}},
+            )
+            consumer = node.listen()
+            listening.set()
+            try:
+                while not stop.is_set():
+                    try:
+                        connection.drain_events(timeout=0.1)
+                    except socket.timeout:
+                        pass
+            finally:
+                consumer.cancel()
+
+    responder = threading.Thread(target=answer_pings, daemon=True)
+    responder.start()
+    try:
+        assert listening.wait(10)
+
+        def timed_check() -> tuple[bool, float]:
+            started = time.monotonic()
+            available = is_background_job_enqueue_available(check_worker=True)
+            return available, time.monotonic() - started
+
+        back_to_back = [timed_check() for _ in range(6)]
+        assert [available for available, _ in back_to_back] == [True] * 6
+        assert max(seconds for _, seconds in back_to_back) < 0.5
+
+        # A ping nobody answers, sent through the app's own pooled connection,
+        # leaves its poll open there for most of a second.
+        assert app.control.ping(timeout=0.1, destination=["nobody@nowhere"]) == []
+        available, seconds = timed_check()
+        assert available is True
+        assert seconds < 0.5
+    finally:
+        stop.set()
+        responder.join(5)
+
+
 def test_web_ingest_enqueue_accepts_broker_only_without_worker(monkeypatch):
     """The web-ingest enqueue pre-check must accept a job when the broker is
     reachable even if no worker answers the liveness ping.

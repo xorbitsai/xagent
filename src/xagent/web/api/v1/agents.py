@@ -852,7 +852,7 @@ def _refused_error(error: agent_rollback.RollbackRefused) -> V1ApiError:
     connectors are ones the key holder can see but the team cannot use, the
     other writes' ``invalid_input`` otherwise -- also when a connector is
     gone, whatever else is refused with it."""
-    problems = [problem.as_dict() for problem in error.problems]
+    problems = [problem.model_dump() for problem in error.problems]
     codes = {problem.code for problem in error.problems}
     unshared = [
         item

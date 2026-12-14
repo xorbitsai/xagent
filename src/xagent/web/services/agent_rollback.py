@@ -99,29 +99,10 @@ class RollbackVersionNotFound(LookupError):
     """The agent has no version with that number."""
 
 
-@dataclass(frozen=True)
-class RollbackProblem:
-    """One reason the version cannot be restored.
-
-    ``code`` is ``knowledge_tool_disabled``, ``knowledge_bases_not_visible``,
-    ``connectors_not_visible``, ``connectors_not_shared`` or
-    ``knowledge_bases_not_shared``; ``items`` lists the offending names, and
-    for ``connectors_not_shared`` one ``{"name", "reason"}`` entry per
-    connector, as the ``/v1`` connector write reports them.
-    """
-
-    code: str
-    message: str
-    items: tuple[Any, ...] = ()
-
-    def as_dict(self) -> dict[str, Any]:
-        return {"code": self.code, "message": self.message, "items": list(self.items)}
-
-
 class RollbackRefused(Exception):
     """Version N fails a check; nothing was written."""
 
-    def __init__(self, problems: tuple[RollbackProblem, ...]) -> None:
+    def __init__(self, problems: tuple[AgentRollbackProblem, ...]) -> None:
         self.problems = problems
         super().__init__("; ".join(problem.message for problem in problems))
 
@@ -149,7 +130,7 @@ class RollbackPlan:
     content: dict[str, Any]
     changed_fields: tuple[str, ...]
     kept_model_slots: tuple[AgentRollbackKeptModel, ...] = ()
-    problems: tuple[RollbackProblem, ...] = ()
+    problems: tuple[AgentRollbackProblem, ...] = ()
 
     def preview(self) -> AgentRollbackPreview:
         """The preview the endpoints return (without the content)."""
@@ -158,14 +139,7 @@ class RollbackPlan:
             current_version_no=self.current_version_no,
             changed_fields=list(self.changed_fields),
             kept_models=list(self.kept_model_slots),
-            problems=[
-                AgentRollbackProblem(
-                    code=problem.code,
-                    message=problem.message,
-                    items=list(problem.items),
-                )
-                for problem in self.problems
-            ],
+            problems=list(self.problems),
             can_roll_back=not self.problems,
         )
 
@@ -313,13 +287,17 @@ def plan_rollback(
 
     knowledge_bases = list(ensure_list(content["knowledge_bases"]) or [])
     tool_categories = list(ensure_list(content["tool_categories"]) or [])
-    problems: list[RollbackProblem] = []
+    problems: list[AgentRollbackProblem] = []
     try:
         require_knowledge_tool(knowledge_bases, tool_categories)
     except KnowledgeToolNotEnabledError:
         # Its message asks to enable the tool before saving.
         problems.append(
-            RollbackProblem("knowledge_tool_disabled", _KNOWLEDGE_TOOL_NOT_ENABLED)
+            AgentRollbackProblem(
+                code="knowledge_tool_disabled",
+                message=_KNOWLEDGE_TOOL_NOT_ENABLED,
+                items=[],
+            )
         )
     invisible_kbs = [
         name
@@ -328,10 +306,10 @@ def plan_rollback(
     ]
     if invisible_kbs:
         problems.append(
-            RollbackProblem(
-                "knowledge_bases_not_visible",
-                str(KnowledgeBasesNotVisibleError(invisible_kbs)),
-                tuple(invisible_kbs),
+            AgentRollbackProblem(
+                code="knowledge_bases_not_visible",
+                message=str(KnowledgeBasesNotVisibleError(invisible_kbs)),
+                items=invisible_kbs,
             )
         )
     # A deleted connector leaves its ``mcp:<name>`` entry in the agent, and a
@@ -351,11 +329,11 @@ def plan_rollback(
     ]
     if invisible_connectors:
         problems.append(
-            RollbackProblem(
-                "connectors_not_visible",
-                "Connector(s) not found or not visible to this user: "
+            AgentRollbackProblem(
+                code="connectors_not_visible",
+                message="Connector(s) not found or not visible to this user: "
                 + ", ".join(invisible_connectors),
-                tuple(invisible_connectors),
+                items=invisible_connectors,
             )
         )
     if row["team_id"] is not None:
@@ -380,11 +358,11 @@ def plan_rollback(
             ]
             if unshared:
                 problems.append(
-                    RollbackProblem(
-                        "connectors_not_shared",
-                        "Agent uses connectors not shared with or resolvable "
-                        "by the team",
-                        tuple(_relabel_unshared(unshared, checks.connector_names)),
+                    AgentRollbackProblem(
+                        code="connectors_not_shared",
+                        message="Agent uses connectors not shared with or "
+                        "resolvable by the team",
+                        items=_relabel_unshared(unshared, checks.connector_names),
                     )
                 )
         if "knowledge_bases" in changed:
@@ -393,10 +371,10 @@ def plan_rollback(
             )
             if unshared_kbs:
                 problems.append(
-                    RollbackProblem(
-                        "knowledge_bases_not_shared",
-                        "Agent uses knowledge bases not shared with the team",
-                        tuple(unshared_kbs),
+                    AgentRollbackProblem(
+                        code="knowledge_bases_not_shared",
+                        message="Agent uses knowledge bases not shared with the team",
+                        items=list(unshared_kbs),
                     )
                 )
     return RollbackPlan(

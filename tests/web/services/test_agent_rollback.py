@@ -511,8 +511,8 @@ async def test_rollback_to_a_version_with_an_unresolvable_reference_is_refused(
         else "knowledge_bases_not_visible"
     )
     name = "crm" if reference == "connector" else "docs"
-    assert [(p.code, p.items) for p in refused.value.problems] == [(code, (name,))]
-    assert [(p.code, p.items) for p in plan.problems] == [(code, (name,))]
+    assert [(p.code, p.items) for p in refused.value.problems] == [(code, [name])]
+    assert [(p.code, p.items) for p in plan.problems] == [(code, [name])]
     assert after == before
 
 
@@ -561,7 +561,7 @@ async def test_a_name_not_looked_up_before_the_lock_is_refused(
             await _rollback(db, user_id, agent_id, 1)
 
     assert [(p.code, p.items) for p in refused.value.problems] == [
-        ("knowledge_bases_not_visible", ("manual",))
+        ("knowledge_bases_not_visible", ["manual"])
     ]
 
 
@@ -611,9 +611,9 @@ async def test_team_agent_references_must_be_shared_with_the_team(
             await _rollback(db, user_id, agent_id, 1)
 
     expected = (
-        ("connectors_not_shared", ({"name": "crm", "reason": "not_shared"},))
+        ("connectors_not_shared", [{"name": "crm", "reason": "not_shared"}])
         if reference == "connector"
-        else ("knowledge_bases_not_shared", ("docs",))
+        else ("knowledge_bases_not_shared", ["docs"])
     )
     assert [(p.code, p.items) for p in refused.value.problems] == [expected]
     # Only the field that changes is checked, as on a save.
@@ -657,7 +657,7 @@ async def test_a_deleted_connector_is_reported_once_as_not_visible(
             await _rollback(db, user_id, agent_id, 1)
 
     assert [(p.code, p.items) for p in refused.value.problems] == [
-        ("connectors_not_visible", ("crm",))
+        ("connectors_not_visible", ["crm"])
     ]
     error = v1_agents._refused_error(refused.value)
     assert (error.code, error.http_status) == (V1ErrorCode.INVALID_INPUT, 400)

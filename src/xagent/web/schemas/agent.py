@@ -154,7 +154,14 @@ class AgentRollbackResult(BaseModel):
 
 
 class AgentRollbackProblem(BaseModel):
-    """A check version N fails; the rollback is refused while any remains."""
+    """A check version N fails; the rollback is refused while any remains.
+
+    ``code`` is ``knowledge_tool_disabled``, ``knowledge_bases_not_visible``,
+    ``connectors_not_visible``, ``connectors_not_shared`` or
+    ``knowledge_bases_not_shared``; ``items`` lists the offending names, and
+    for ``connectors_not_shared`` one ``{"name", "reason"}`` entry per
+    connector, as the ``/v1`` connector write reports them.
+    """
 
     code: str
     message: str

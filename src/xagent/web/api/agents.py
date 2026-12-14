@@ -1287,7 +1287,7 @@ async def rollback_agent(
             status_code=400,
             detail={
                 "message": "This version cannot be restored",
-                "problems": [problem.as_dict() for problem in e.problems],
+                "problems": [problem.model_dump() for problem in e.problems],
             },
         ) from None
     except Exception:

@@ -83,7 +83,7 @@ function itemText(t: Translate, item: unknown): string {
   const name = itemName(item)
   if (!item || typeof item !== "object" || !("reason" in item)) return name
   const reason = String((item as { reason: unknown }).reason)
-  if (!Object.prototype.hasOwnProperty.call(UNSHARED_REASON_KEYS, reason)) return name
+  if (!Object.hasOwn(UNSHARED_REASON_KEYS, reason)) return name
   return `${name} — ${t(UNSHARED_REASON_KEYS[reason])}`
 }
 

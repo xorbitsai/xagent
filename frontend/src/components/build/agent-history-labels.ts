@@ -84,7 +84,7 @@ export function fieldLabel(t: Translate, field: string): string {
 
 /** Label of a model slot; a slot it does not know shows its name. */
 export function modelSlotLabel(t: Translate, slot: string): string {
-  return Object.prototype.hasOwnProperty.call(MODEL_SLOT_KEYS, slot) ? t(MODEL_SLOT_KEYS[slot]) : slot
+  return Object.hasOwn(MODEL_SLOT_KEYS, slot) ? t(MODEL_SLOT_KEYS[slot]) : slot
 }
 
 export function kindLabel(t: Translate, kind: string): string {

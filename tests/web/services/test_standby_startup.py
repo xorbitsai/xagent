@@ -196,6 +196,69 @@ async def test_startup_event_defers_every_write_and_singleton_until_activation(
     assert not release_hold.closed and standby.phase is StandbyPhase.ACTIVE
 
 
+@pytest.mark.usefixtures("unregister_startup_task_extensions")
+@pytest.mark.asyncio
+async def test_task_executing_host_preloads_tool_modules_before_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tool modules are imported at startup, not by the first task's tool setup.
+
+    The lazy import blocks the serving event loop for seconds, so it must be
+    done before this host can claim a task command, and while still a standby
+    so activation does not pay it either.
+    """
+    from xagent.core.tools.adapters.vibe.factory import ToolRegistry
+
+    events: list[str] = []
+    _patch_startup(monkeypatch, events)
+    monkeypatch.setenv("XAGENT_TASK_EXECUTION_ROLE", "combined")
+    monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "false")
+    monkeypatch.setattr(
+        ToolRegistry,
+        "preload_tool_modules",
+        classmethod(lambda _cls: events.append("tool_preload")),
+    )
+
+    await app_module.startup_event()
+
+    assert standby.phase is StandbyPhase.STANDBY
+    assert events.count("tool_preload") == 1
+    assert "command_dispatcher" not in events
+
+    await standby.activate()
+
+    assert events.count("tool_preload") == 1
+    assert events.index("tool_preload") < events.index("command_dispatcher")
+
+
+@pytest.mark.usefixtures("unregister_startup_task_extensions")
+@pytest.mark.asyncio
+async def test_web_only_host_skips_tool_module_preload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared-mode web host never executes tasks, so it pays no import cost."""
+    from xagent.core.tools.adapters.vibe.factory import ToolRegistry
+
+    events: list[str] = []
+    _patch_startup(monkeypatch, events)
+    monkeypatch.setenv("XAGENT_TASK_EXECUTION_ROLE", "web")
+    monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "true")
+    monkeypatch.setenv("XAGENT_REDIS_URL", "redis://localhost:6379/0")
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(
+        ToolRegistry,
+        "preload_tool_modules",
+        classmethod(lambda _cls: events.append("tool_preload")),
+    )
+
+    await app_module.startup_event()
+
+    assert standby.phase is StandbyPhase.STANDBY
+    assert "tool_preload" not in events
+
+
 _CHANNEL_MODULES = {
     "xagent.web.channels.feishu.bot": "get_feishu_channel",
     "xagent.web.channels.slack.bot": "get_slack_channel",

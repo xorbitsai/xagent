@@ -166,6 +166,19 @@ class ToolRegistry:
         return _do_register
 
     @classmethod
+    def preload_tool_modules(cls) -> None:
+        """Import and register every tool module now, ahead of the first task.
+
+        Task-executing processes call this during startup, before they claim
+        task commands. The imports are synchronous and pull in heavy optional
+        dependencies (document parsers, ML libraries); done lazily by the first
+        ``create_registered_tools`` call, they block the serving event loop for
+        seconds. Same import path and failure policy as the lazy call: a
+        failure is logged and the next ``create_registered_tools`` retries.
+        """
+        cls._import_tool_modules()
+
+    @classmethod
     def _import_tool_modules(cls):
         """Import tool modules to trigger @register_tool decorator registration."""
         if cls._modules_imported:
@@ -264,7 +277,8 @@ class ToolRegistry:
         and that creator contributes no tools. Creators rely on this and must
         not catch broadly themselves.
         """
-        # Import tool modules on first call to trigger decorator registration
+        # Import tool modules to trigger decorator registration; a no-op once
+        # startup has preloaded them (see ``preload_tool_modules``).
         cls._import_tool_modules()
 
         spec: ToolSelectionSpec | None = (

@@ -25,6 +25,7 @@ from ..config import (
     validate_encryption_config,
     validate_task_execution_host_config,
 )
+from ..core.tools.adapters.vibe.factory import ToolRegistry
 from ..core.tools.core.RAG_tools.storage.vector_backend import (
     lock_deployment_kb_engine,
 )
@@ -154,6 +155,12 @@ async def run_worker(
 
             if get_sandbox_idle_ttl() is not None:
                 idle_sweep = asyncio.create_task(sandbox.run_idle_sweep_loop())
+        # Import every tool module before this worker claims a task. Imported
+        # lazily, the first task's tool setup would block the event loop for
+        # seconds, stalling every other coroutine on this worker.
+        # Deliberately on the event loop thread, the thread that imports them
+        # when lazy, so module import-time behaviour is unchanged.
+        ToolRegistry.preload_tool_modules()
         await start_task_event_bridge()
         background_task_manager.start_accepting()
         recovery = asyncio.create_task(

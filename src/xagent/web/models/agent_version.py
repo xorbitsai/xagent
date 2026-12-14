@@ -48,7 +48,7 @@ class AgentVersion(Base):  # type: ignore
         Integer, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False
     )
     version_no = Column(Integer, nullable=False)
-    # ``create``, ``initial``, ``save`` or ``untracked``.
+    # ``create``, ``initial``, ``save``, ``untracked`` or ``rollback``.
     kind = Column(String(32), nullable=False)
     # ``user``, ``api_key``, ``workspace_key``, ``system`` or ``unspecified``.
     actor_kind = Column(String(16), nullable=False)

@@ -330,6 +330,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Admin viewing another user's agent: writes are owner-only, so the whole
   // builder is locked and Save/Publish/AI-assistant are hidden (#783 follow-up).
   const [readOnly, setReadOnly] = useState(false)
+  // Bumped after a rollback so the edit-mode load reads the agent again.
+  const [agentReloadKey, setAgentReloadKey] = useState(0)
   const isFirstRender = useRef(true)
   const modelSectionRef = useRef<HTMLDivElement>(null)
 
@@ -859,8 +861,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   }, [localAgentId, previewInputsSettled, loadedAgentId, readOnly, previewHistoryRetry, openPreviewRecord, lastPreview])
 
   // Server-side creation paths persisted no model config, which rendered "--"
-  // and tripped the required-model guard on save. Seeds only once both the
-  // viewer's default and a model list containing it have landed.
+  // and tripped the required-model guard on save. Seeds once per load of the
+  // agent, once both the viewer's default and a model list containing it have
+  // landed.
   useEffect(() => {
     // Not in a read-only cross-user view: the default below is the viewer's,
     // so seeding there would render someone else's model as this agent's.
@@ -874,7 +877,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setModelConfig(prev => ({ ...prev, general: seeded }))
   }, [isEditMode, readOnly, originalData, modelConfig.general, models, userDefaultGeneral])
 
-  // Load agent data in edit mode
+  // Load agent data in edit mode; a rollback bumps agentReloadKey to read it
+  // again, and the form then matches a fresh open.
   useEffect(() => {
     if (!isEditMode || !localAgentId) return
 
@@ -893,18 +897,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           if (!active) return
           setOriginalData(agent)
           setReadOnly(agent.can_edit === false)
-          // Same synchronous block as originalData: React 18 does not batch
-          // across the await below, so leaving this after it lets the seed
-          // effect run against a committed originalData and then be clobbered
-          // -- with the ref already stamped, it would never seed again.
-          if (agent.models) {
-            setModelConfig({
-              general: agent.models.general || null,
-              small_fast: agent.models.small_fast || null,
-              visual: agent.models.visual || null,
-              compact: agent.models.compact || null,
-            })
-          }
+          // Every load replaces all four slots, an empty `models` included,
+          // and re-arms the default-model seed, so a reload after a rollback
+          // shows what opening the agent shows. Same synchronous block as
+          // originalData: React 18 does not batch across the await below, so
+          // leaving this after it lets the seed effect run against a committed
+          // originalData and then be clobbered.
+          seededGeneralRef.current = null
+          setModelConfig({
+            general: agent.models?.general || null,
+            small_fast: agent.models?.small_fast || null,
+            visual: agent.models?.visual || null,
+            compact: agent.models?.compact || null,
+          })
           setName(agent.name || "")
           setDescription(agent.description || "")
           setInstructions(agent.instructions || "")
@@ -971,7 +976,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     return () => {
       active = false
     }
-  }, [isEditMode, localAgentId, user?.id, user?.is_admin])
+  }, [isEditMode, localAgentId, user?.id, user?.is_admin, agentReloadKey])
 
   // Load template data when template parameter is present
   useEffect(() => {
@@ -1372,7 +1377,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     })
   }
 
-  const isDirtyBeyondGeneralModel = useMemo(() => {
+  // Edits to the fields the load effect sets again; the reload after a rollback discards them.
+  const reloadedFieldsDirty = useMemo(() => {
     if (!originalData) return false
 
     // Helper to normalize arrays for comparison
@@ -1393,9 +1399,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if (ownership !== originalOwnership) return true
     if (ownership === "team" && visibility !== (originalData.visibility === "admins" ? "admins" : "team")) return true
 
-    // Compare logo. logoRemoved only counts as a change if the agent actually
-    // had a logo to remove - e.g. upload-then-remove on a logo-less agent is a net no-op.
-    if (logoFile) return true
+    // Compare logo removal. logoRemoved only counts as a change if the agent
+    // actually had a logo to remove - e.g. upload-then-remove on a logo-less
+    // agent is a net no-op. A chosen logo file is compared outside this memo:
+    // the reload after a rollback keeps it.
     if (logoRemoved && originalData.logo_url) return true
 
     // Compare arrays
@@ -1422,7 +1429,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((modelConfig.compact || null) !== (origModels.compact || null)) return true
 
     return false
-  }, [name, description, instructions, executionMode, ownership, visibility, logoFile, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+  }, [name, description, instructions, executionMode, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+
+  // A chosen logo file is uploaded by the next save.
+  const isDirtyBeyondGeneralModel = reloadedFieldsDirty || Boolean(logoFile)
 
   const generalModelDiffers =
     (modelConfig.general || null) !== ((originalData?.models || {}).general || null)
@@ -1438,11 +1448,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // stored-slot test retires the exemption once an Update has persisted a
   // model, so re-picking the seeded one is then an ordinary unsaved edit.
   const seedStillUnsaved = !(originalData?.models || {}).general
+  const generalModelEdited =
+    generalModelDiffers &&
+    !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current)
   const publishBlockedByEdits =
-    isDirtyBeyondGeneralModel ||
-    hasHostSettingsChanges ||
-    (generalModelDiffers &&
-      !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current))
+    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited
+  // What the rollback confirmation warns about: edits its reload discards.
+  // A chosen logo file and the host's settings draft survive the reload, and
+  // the seeded general model is not an edit, as for Publish.
+  const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
 
   // After a successful save, align server-side ownership with the chosen control:
   // promote a personal agent to team (with visibility) or demote a team agent back
@@ -3058,6 +3072,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         <AgentHistoryPanel
           agentId={localAgentId}
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
+          canEdit={!readOnly}
+          hasUnsavedChanges={reloadDiscardsEdits}
+          onRolledBack={() => setAgentReloadKey((n) => n + 1)}
         />
       )}
 

@@ -33,11 +33,22 @@ const FIELD_KEYS: Record<VersionedField, TranslationKey> = {
   tool_categories: "builds.editor.history.fields.toolCategories",
 }
 
+// The slots of an agent's `models` (`AGENT_MODEL_KEYS` in
+// src/xagent/core/tools/adapters/vibe/agent_model_resolution.py), labelled as
+// the builder's model selectors are.
+export const MODEL_SLOT_KEYS: Record<string, TranslationKey> = {
+  general: "builds.configForm.model.types.general",
+  small_fast: "builds.configForm.model.types.smallFast",
+  visual: "builds.configForm.model.types.visual",
+  compact: "builds.configForm.model.types.compact",
+}
+
 const KIND_KEYS: Record<string, TranslationKey> = {
   create: "builds.editor.history.kinds.create",
   initial: "builds.editor.history.kinds.initial",
   save: "builds.editor.history.kinds.save",
   untracked: "builds.editor.history.kinds.untracked",
+  rollback: "builds.editor.history.kinds.rollback",
 }
 
 const SOURCE_KEYS: Record<string, TranslationKey> = {
@@ -63,11 +74,17 @@ const ACTION_KEYS: Record<string, TranslationKey> = {
   demote_personal: "builds.editor.activity.actions.demotePersonal",
   publish: "builds.editor.activity.actions.publish",
   unpublish: "builds.editor.activity.actions.unpublish",
+  rollback: "builds.editor.activity.actions.rollback",
 }
 
 export function fieldLabel(t: Translate, field: string): string {
   const key = FIELD_KEYS[field as VersionedField]
   return key ? t(key) : field
+}
+
+/** Label of a model slot; a slot it does not know shows its name. */
+export function modelSlotLabel(t: Translate, slot: string): string {
+  return Object.hasOwn(MODEL_SLOT_KEYS, slot) ? t(MODEL_SLOT_KEYS[slot]) : slot
 }
 
 export function kindLabel(t: Translate, kind: string): string {

@@ -2,7 +2,7 @@
 
 import unicodedata
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, Field, StrictInt
 
@@ -107,6 +107,8 @@ class AgentVersionSummary(BaseModel):
     actor_kind: str
     actor_user_id: Optional[int]
     actor_source: Optional[str]
+    # The version a ``rollback`` version restored; ``None`` for other kinds.
+    restored_from_version_no: Optional[int] = None
     changed_fields: List[str]
 
 
@@ -128,3 +130,69 @@ class AgentVersionDetail(AgentVersionSummary):
 
     content: Dict[str, Any]
     canonical: Dict[str, str]
+
+
+# ``agent_versions.version_no`` is a 32-bit integer column.
+AGENT_VERSION_NO_MAX = 2**31 - 1
+
+
+class AgentRollbackRequest(BaseModel):
+    """Roll the agent back to version ``version_no``."""
+
+    version_no: StrictInt = Field(gt=0, le=AGENT_VERSION_NO_MAX)
+
+
+class AgentRollbackResult(BaseModel):
+    """``applied``: version ``version_no`` was recorded, restored from
+    ``restored_from_version_no``. ``no_change``: that version equals the
+    current content, nothing was recorded, and ``version_no`` is the current
+    version."""
+
+    status: Literal["applied", "no_change"]
+    version_no: int
+    restored_from_version_no: int
+
+
+class AgentRollbackProblem(BaseModel):
+    """A check version N fails; the rollback is refused while any remains.
+
+    ``code`` is ``knowledge_tool_disabled``, ``knowledge_bases_not_visible``,
+    ``connectors_not_visible``, ``connectors_not_shared`` or
+    ``knowledge_bases_not_shared``; ``items`` lists the offending names, and
+    for ``connectors_not_shared`` one ``{"name", "reason"}`` entry per
+    connector, as the ``/v1`` connector write reports them.
+    """
+
+    code: str
+    message: str
+    items: List[Any]
+
+
+class AgentRollbackKeptModel(BaseModel):
+    """A model slot that keeps its current model: version N's model is gone
+    (``missing``) or disabled (``inactive``). ``current_model_id`` is ``None``
+    when the slot is empty now; it stays empty. A slot that already holds
+    version N's value is not listed."""
+
+    slot: str
+    reason: Literal["missing", "inactive"]
+    version_model_id: Any
+    version_model_name: Optional[str]
+    current_model_id: Any
+    current_model_name: Optional[str]
+
+
+class AgentRollbackPreview(BaseModel):
+    """What rolling back to ``version_no`` would change now.
+
+    ``changed_fields`` are the versioned fields whose canonical form would
+    change, in version-content order; empty when the rollback would change
+    nothing.
+    """
+
+    version_no: int
+    current_version_no: int
+    changed_fields: List[str]
+    kept_models: List[AgentRollbackKeptModel]
+    problems: List[AgentRollbackProblem]
+    can_roll_back: bool

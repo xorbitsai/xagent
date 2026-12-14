@@ -8,7 +8,8 @@ action it records fails with it.
 Writers, one per kind of action:
 
 - ``apply_agent_change`` (``agent_versions``): ``save``, ``system_rewrite``,
-  ``untracked_detected``, ``rename``, ``avatar``, ``visibility``.
+  ``rollback``, ``untracked_detected``, ``rename``, ``avatar``,
+  ``visibility``.
 - ``_record_agent_created``: ``create``.
 - ``AgentStore.promote_agent_to_team`` / ``demote_agent_to_personal``:
   ``promote_team`` / ``demote_personal`` (``visibility`` when only the
@@ -58,6 +59,7 @@ AGENT_TARGET = "agent"
 AGENT_ACTIONS: tuple[str, ...] = (
     "save",
     "system_rewrite",
+    "rollback",
     "untracked_detected",
     "create",
     "rename",

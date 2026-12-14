@@ -353,6 +353,8 @@ EXCLUDE = {
     ("PUT", "/v1/agents/{agent_id}/connectors"),
     ("GET", "/v1/agents/{agent_id}/versions"),
     ("GET", "/v1/agents/{agent_id}/versions/{version_no}"),
+    ("GET", "/v1/agents/{agent_id}/rollback-preview"),
+    ("POST", "/v1/agents/{agent_id}/rollback"),
     ("GET", "/v1/skills"),
     ("GET", "/v1/skills/{name}"),
     ("POST", "/v1/skills"),

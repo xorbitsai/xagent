@@ -7,7 +7,14 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from sqlalchemy.orm import Session
 
 from ...models.database import get_session_local
-from ...schemas.agent import AgentVersionDetail, AgentVersionList
+from ...schemas.agent import (
+    AGENT_VERSION_NO_MAX,
+    AgentRollbackPreview,
+    AgentRollbackRequest,
+    AgentRollbackResult,
+    AgentVersionDetail,
+    AgentVersionList,
+)
 from ...schemas.v1 import (
     V1_AGENT_ALLOWED_DOMAIN_MAX_CHARS,
     AgentRuntimeKeyCreateRequest,
@@ -29,7 +36,7 @@ from ...schemas.v1 import (
     V1AgentUpdateRequest,
     V1ModelForAgent,
 )
-from ...services import agent_versions
+from ...services import agent_rollback, agent_versions
 from ...services.agent_management import (
     AddedRuntimeKeySnapshot,
     AgentChangeForbiddenError,
@@ -65,7 +72,7 @@ from ...services.api_keys import (
     KeyRotationConflict,
 )
 from ...services.db_runtime import run_db_io_cancellation_safe
-from ..agents import OPERATIONS_MAX_PAGE, VERSION_NO_MAX
+from ..agents import OPERATIONS_MAX_PAGE
 from .deps import (
     PersonalApiKeySnapshot,
     UserPrincipalSnapshot,
@@ -820,7 +827,7 @@ async def list_agent_versions(
 async def get_agent_version(
     # ``agents.id`` is a 32-bit integer column.
     agent_id: int = Path(gt=0, le=2**31 - 1),
-    version_no: int = Path(gt=0, le=VERSION_NO_MAX),
+    version_no: int = Path(gt=0, le=AGENT_VERSION_NO_MAX),
     authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
         get_user_from_personal_key
     ),
@@ -839,3 +846,115 @@ async def get_agent_version(
     if version is None:
         raise V1ApiError(V1ErrorCode.VERSION_NOT_FOUND, 404)
     return version
+
+
+def _refused_error(error: agent_rollback.RollbackRefused) -> V1ApiError:
+    """The connector write's ``connector_not_shared`` when only the team
+    check refused connectors (ones the team cannot use, or, as on a save,
+    ones it cannot resolve that the agent already selects); the other
+    writes' ``invalid_input`` otherwise -- also when a connector the
+    rollback adds is gone, whatever else is refused with it."""
+    problems = [problem.model_dump() for problem in error.problems]
+    codes = {problem.code for problem in error.problems}
+    unshared = [
+        item
+        for problem in error.problems
+        if problem.code == "connectors_not_shared"
+        for item in problem.items
+    ]
+    if unshared and "connectors_not_visible" not in codes:
+        return V1ApiError(
+            V1ErrorCode.CONNECTOR_NOT_SHARED,
+            400,
+            str(error),
+            details={"connectors": unshared, "problems": problems},
+        )
+    return V1ApiError(
+        V1ErrorCode.INVALID_INPUT, 400, str(error), details={"problems": problems}
+    )
+
+
+@router.get("/{agent_id}/rollback-preview", response_model=AgentRollbackPreview)
+async def preview_agent_rollback(
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    version: int = Query(gt=0, le=AGENT_VERSION_NO_MAX),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> AgentRollbackPreview:
+    """What rolling the agent back to ``version`` would change; reads only.
+
+    Allowed for the owner and team members who may save the agent, like the
+    other ``/v1`` agent writes. It does not run the model slot check of
+    ``POST .../rollback``, so ``can_roll_back`` can be true for a rollback
+    that check refuses.
+    """
+    user, _key = authed
+    try:
+        plan = await agent_rollback.preview_rollback(
+            agent_rollback.run_in_worker_session,
+            user_id=int(user.id),
+            is_admin=bool(user.is_admin),
+            agent_id=agent_id,
+            version_no=version,
+        )
+    except agent_rollback.RollbackAgentNotFound:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404) from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise V1ApiError(V1ErrorCode.VERSION_NOT_FOUND, 404) from None
+    except Exception as exc:
+        logger.exception(
+            "Failed to preview rollback of agent %s to version %s", agent_id, version
+        )
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    return plan.preview()
+
+
+@router.post("/{agent_id}/rollback", response_model=AgentRollbackResult)
+async def rollback_agent(
+    request: AgentRollbackRequest,
+    # ``agents.id`` is a 32-bit integer column.
+    agent_id: int = Path(gt=0, le=2**31 - 1),
+    authed: tuple[UserPrincipalSnapshot, PersonalApiKeySnapshot] = Depends(
+        get_user_from_personal_key
+    ),
+) -> AgentRollbackResult:
+    """Restore version ``version_no`` of the agent as a new ``rollback``
+    version, recorded as the key holder's.
+
+    A model slot the rollback sets to another model is checked as
+    ``PATCH /v1/agents/{agent_id}`` checks it, for the key holder and the
+    agent's owner, and refused with the same ``model_not_assignable``.
+    """
+    user, key = authed
+    try:
+        result = await agent_rollback.rollback_agent(
+            agent_rollback.run_in_worker_session,
+            user_id=int(user.id),
+            is_admin=bool(user.is_admin),
+            agent_id=agent_id,
+            version_no=request.version_no,
+            actor=ConfigActor.api_key(int(user.id), key.key_prefix),
+            check_slot_models=True,
+        )
+    except agent_rollback.RollbackAgentNotFound:
+        raise V1ApiError(V1ErrorCode.AGENT_NOT_FOUND, 404) from None
+    except agent_rollback.RollbackVersionNotFound:
+        raise V1ApiError(V1ErrorCode.VERSION_NOT_FOUND, 404) from None
+    except agent_rollback.RollbackRefused as e:
+        raise _refused_error(e) from None
+    except ModelSlotsUnusableError as e:
+        # The body PATCH /v1/agents/{agent_id} answers.
+        raise V1ApiError(
+            V1ErrorCode.MODEL_NOT_ASSIGNABLE,
+            400,
+            _unusable_models_message(e.rejections),
+            details={"models": e.rejections},
+        ) from None
+    except Exception as exc:
+        logger.exception(
+            "Failed to roll back agent %s to version %s", agent_id, request.version_no
+        )
+        raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
+    return result

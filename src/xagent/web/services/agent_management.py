@@ -222,6 +222,17 @@ class InvalidKnowledgeBaseError(ValueError):
     """Raised when KB selection fails the knowledge-tool or visibility rule."""
 
 
+_KNOWLEDGE_TOOL_NOT_ENABLED = (
+    "Knowledge bases are selected but the Knowledge tool category is not enabled."
+)
+
+
+def _knowledge_bases_not_visible(missing: list[str]) -> str:
+    return "Knowledge base(s) not found or not visible to this user: " + ", ".join(
+        missing
+    )
+
+
 class InvalidAgentSkillNamesError(ValueError):
     """Raised when a skill list replacement adds names no skill can carry.
 
@@ -1603,20 +1614,60 @@ async def _validate_agent_knowledge_bases(
     if not knowledge_bases:
         return
     if KNOWLEDGE_TOOL_CATEGORY not in tool_categories:
-        raise InvalidKnowledgeBaseError(
-            "Knowledge bases are selected but the Knowledge tool "
-            "category is not enabled."
-        )
+        raise InvalidKnowledgeBaseError(_KNOWLEDGE_TOOL_NOT_ENABLED)
     missing = await find_missing_knowledge_bases(
         list(knowledge_bases),
         user_id=user_id,
         is_admin=is_admin,
     )
     if missing:
-        raise InvalidKnowledgeBaseError(
-            "Knowledge base(s) not found or not visible to this user: "
-            + ", ".join(missing)
+        raise InvalidKnowledgeBaseError(_knowledge_bases_not_visible(missing))
+
+
+class KnowledgeToolNotEnabledError(InvalidKnowledgeBaseError):
+    """Knowledge bases are selected without the knowledge tool category."""
+
+
+class KnowledgeBasesNotVisibleError(InvalidKnowledgeBaseError):
+    """Selected knowledge bases are missing or not visible to the user."""
+
+    def __init__(self, missing: list[str]) -> None:
+        self.missing = missing
+        super().__init__(_knowledge_bases_not_visible(missing))
+
+
+def require_knowledge_tool(
+    knowledge_bases: list[str], tool_categories: list[str]
+) -> None:
+    """Refuse knowledge bases selected without the knowledge tool category.
+
+    The check the web save and rollback run on the agent's resulting
+    selection; raises :class:`KnowledgeToolNotEnabledError`, whose message is
+    the web save's ``detail``.
+    """
+    if knowledge_bases and KNOWLEDGE_TOOL_CATEGORY not in tool_categories:
+        raise KnowledgeToolNotEnabledError(
+            f"{_KNOWLEDGE_TOOL_NOT_ENABLED} Please enable the Knowledge tools "
+            "before saving."
         )
+
+
+async def require_visible_knowledge_bases(
+    knowledge_bases: list[str], *, user_id: int, is_admin: bool
+) -> None:
+    """Refuse knowledge bases the user cannot see.
+
+    The check the web save and rollback run, as the acting user; raises
+    :class:`KnowledgeBasesNotVisibleError`. A failure to list the visible
+    knowledge bases propagates.
+    """
+    missing = await find_missing_knowledge_bases(
+        knowledge_bases,
+        user_id=user_id,
+        is_admin=is_admin,
+    )
+    if missing:
+        raise KnowledgeBasesNotVisibleError(list(missing))
 
 
 def _model_snapshots(

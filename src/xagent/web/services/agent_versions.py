@@ -5,8 +5,9 @@ Eight columns of an ``agents`` row are versioned (``VERSIONED_FIELDS``).
 that inserts it, through the module-private ``_record_agent_created``.
 Changes made through :func:`apply_agent_change` are recorded: it updates the
 row and records the new state as an ``agent_versions`` row in the caller's
-transaction. An agent written without either (it predates versioning, or was
-inserted directly) gets its first row the first time
+transaction; a rollback (``xagent.web.services.agent_rollback``) goes through
+it too, as a ``rollback`` version. An agent written without either (it
+predates versioning, or was inserted directly) gets its first row the first time
 :func:`apply_agent_change` is called for it.
 :func:`rewrite_agent_references` rewrites a renamed connector or knowledge
 base in the agent row and in every version row the same way, without
@@ -17,7 +18,8 @@ The first two also write the ``config_operations`` rows of the change
 
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
-for the history endpoints.
+for the history endpoints; :func:`version_content` reads one version's
+fields for a rollback.
 
 None of these functions commits or rolls back the caller's transaction.
 ``AgentStore.update_agent_fields`` is the committing wrapper used by the
@@ -133,11 +135,12 @@ def model_slot_is_unset(value: Any) -> bool:
 ACTOR_KINDS: frozenset[str] = frozenset(
     {"user", "api_key", "workspace_key", "system", "unspecified"}
 )
-# Creating an agent records a ``create`` version and a change a ``save``
-# version; ``initial`` and ``untracked`` are written only by the baseline
-# check.
+# Creating an agent records a ``create`` version, a change a ``save``
+# version and a rollback a ``rollback`` version; ``initial`` and
+# ``untracked`` are written only by the baseline check.
 _CREATE_VERSION_KIND = "create"
 _CHANGE_VERSION_KIND = "save"
+ROLLBACK_VERSION_KIND = "rollback"
 # Version rows rewritten per PostgreSQL statement by ``rewrite_agent_references``.
 _VERSION_WRITE_CHUNK = 1000
 _BASELINE_SOURCE = "baseline"
@@ -248,7 +251,9 @@ class PendingVersionedChange(RuntimeError):
 
 
 class SessionBoundaryError(RuntimeError):
-    """A ``validate`` callback ended the caller's transaction.
+    """A callback of :func:`apply_agent_change` ended the caller's transaction.
+
+    The callback is ``change`` or ``validate``.
 
     That released the row lock the change was decided under.
     ``promote_agent_to_team`` raises it too when one of its team-sharing
@@ -378,6 +383,7 @@ def _insert_version(
     kind: str,
     actor: ConfigActor,
     content: dict[str, Any],
+    restored_from_version_no: int | None = None,
 ) -> None:
     db.execute(
         insert(_VERSIONS).values(
@@ -389,6 +395,7 @@ def _insert_version(
             actor_key_prefix=actor.key_prefix,
             actor_source=actor.entry_point,
             content=content,
+            restored_from_version_no=restored_from_version_no,
         )
     )
 
@@ -514,12 +521,14 @@ def _record_change_operations(
     version_no: int,
     untracked_version_no: int | None,
     versioned: bool,
+    kind: str,
 ) -> None:
     """Operation rows of one ``apply_agent_change`` call, in its savepoint.
 
     In order: ``untracked_detected`` (the baseline check recorded an
-    ``untracked`` version; attributed like that version), ``save`` or
-    ``system_rewrite`` (a version was recorded), then one row per entry of
+    ``untracked`` version; attributed like that version), ``rollback``,
+    ``save`` or ``system_rewrite`` (a version was recorded; ``rollback`` for
+    a ``rollback`` version whoever made it), then one row per entry of
     ``_FIELD_OPERATIONS`` whose fields changed. Every row carries the agent's
     name, owner and team after the call; ``rename`` carries the name before
     it in ``previous_name`` only when the name changed.
@@ -540,9 +549,13 @@ def _record_change_operations(
             **common,
         )
     if versioned:
+        if kind == ROLLBACK_VERSION_KIND:
+            action = "rollback"
+        else:
+            action = "system_rewrite" if actor.kind == "system" else "save"
         record_agent_operation(
             db,
-            action="system_rewrite" if actor.kind == "system" else "save",
+            action=action,
             actor=actor,
             version_no=version_no,
             changed_fields=[field for field in VERSIONED_FIELDS if field in pending],
@@ -571,13 +584,16 @@ def apply_agent_change(
     actor: ConfigActor,
     authority: OwnedBy | SystemWrite,
     validate: Validate | None = None,
+    restored_from_version_no: int | None = None,
 ) -> AppliedChange:
     """Apply ``change`` to one agent and record a version when it changes one.
 
     ``change`` maps column names to new values, or is a callable that receives
     a deep copy of the locked row (every column) and returns that mapping.
     Callers that change several agents call this once per agent in ascending
-    id order. A change records a version of kind ``save``.
+    id order. A change records a ``save`` version, or, when
+    ``restored_from_version_no`` is given, a ``rollback`` version restored
+    from that version.
 
     In order:
 
@@ -586,9 +602,12 @@ def apply_agent_change(
     2. Lock the row and read its columns (``_lock_and_read``); with
        ``OwnedBy`` the ownership predicate is part of that query. Not found:
        ``not_found``.
-    3. Compute the change from a deep copy of what was read. A requested
-       column the ``agents`` table does not have raises ``ValueError``, even
-       when other values would be dropped in step 4.
+    3. Compute the change from a deep copy of what was read. A callable
+       ``change`` is held to ``validate``'s rule in step 5: it must not
+       commit, roll back, open another session or await, and a transaction
+       it ends raises :class:`SessionBoundaryError`. A requested column the
+       ``agents`` table does not have raises ``ValueError``, even when other
+       values would be dropped in step 4.
     4. Drop versioned values whose canonical form equals the stored one,
        compared as JSON (:func:`same_value`), and other values equal
        (``==``) to the stored one; they are not written.
@@ -613,6 +632,11 @@ def apply_agent_change(
     the caller rolls back.
     """
     agent_id = int(agent_id)
+    kind = (
+        ROLLBACK_VERSION_KIND
+        if restored_from_version_no is not None
+        else _CHANGE_VERSION_KIND
+    )
 
     _refuse_pending(db, agent_id)
 
@@ -620,9 +644,18 @@ def apply_agent_change(
     if row is None:
         return AppliedChange("not_found", agent_id)
 
-    requested = dict(
-        change(copy.deepcopy(row)) if callable(change) else copy.deepcopy(change)
-    )
+    if callable(change):
+        # Callers' code runs here under the row lock, as ``validate`` does in
+        # step 5, and is held to the same rule.
+        ends_before = root_transaction_end_count(db)
+        computed = change(copy.deepcopy(row))
+        if ends_before is not None and root_transaction_end_count(db) != ends_before:
+            raise SessionBoundaryError(
+                f"change ended the transaction of agent {agent_id}'s change"
+            )
+        requested = dict(computed)
+    else:
+        requested = dict(copy.deepcopy(change))
     # Checked on every requested field, before equal values are dropped.
     unknown = set(requested) - (set(_AGENTS.c.keys()) - {"id"})
     if unknown:
@@ -689,9 +722,10 @@ def apply_agent_change(
                 db,
                 agent_id=agent_id,
                 version_no=version_no,
-                kind=_CHANGE_VERSION_KIND,
+                kind=kind,
                 actor=actor,
                 content={**stored, **{field: pending[field] for field in changed}},
+                restored_from_version_no=restored_from_version_no,
             )
         _record_change_operations(
             db,
@@ -701,6 +735,7 @@ def apply_agent_change(
             version_no=version_no,
             untracked_version_no=untracked_version_no,
             versioned=bool(changed),
+            kind=kind,
         )
     obj = db.identity_map.get(identity_key(Agent, agent_id))
     if obj is not None and pending:
@@ -830,6 +865,7 @@ _VERSION_SUMMARY_COLUMNS = (
     _VERSIONS.c.actor_kind,
     _VERSIONS.c.actor_user_id,
     _VERSIONS.c.actor_source,
+    _VERSIONS.c.restored_from_version_no,
 )
 
 
@@ -874,6 +910,7 @@ def _summary(row: RowMapping, fields: list[str]) -> dict[str, Any]:
         "actor_kind": row["actor_kind"],
         "actor_user_id": row["actor_user_id"],
         "actor_source": row["actor_source"],
+        "restored_from_version_no": row["restored_from_version_no"],
         "changed_fields": fields,
     }
 
@@ -921,6 +958,25 @@ def version_page(db: Session, agent_id: int, *, page: int, size: int) -> dict[st
     else:
         current = current_version_no(db, agent_id)
     return {"current_version_no": current, "items": items}
+
+
+def version_content(
+    db: Session, agent_id: int, version_no: int
+) -> dict[str, Any] | None:
+    """The versioned fields of version ``version_no`` of one agent, or ``None``.
+
+    A field the stored content lacks is ``None``.
+    """
+    content = db.execute(
+        select(_VERSIONS.c.content).where(
+            _VERSIONS.c.agent_id == int(agent_id),
+            _VERSIONS.c.version_no == int(version_no),
+        )
+    ).first()
+    if content is None:
+        return None
+    stored = _content_of(content[0])
+    return {field: copy.deepcopy(stored.get(field)) for field in VERSIONED_FIELDS}
 
 
 def get_agent_version(

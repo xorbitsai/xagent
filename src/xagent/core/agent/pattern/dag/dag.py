@@ -48,6 +48,7 @@ from ..base import AgentPattern, PatternResult, RequiredToolCallError
 from ..final_answer_stream import FinalAnswerStreamSession, ToolCallStringFieldStreamer
 from ..partial_delivery import request_partial_delivery
 from ..react import ReActPattern, ReActReasoningMode
+from ..react.nul_characters import strip_nul_from_tool_arguments
 from .failure_handoff import log_step_failure, step_results_handoff
 from .plan_generator import (
     CallablePlanGenerator,
@@ -2086,7 +2087,10 @@ class DAGPattern(AgentPattern):
             function_payload = self._function_payload(tool_call)
             if not function_payload or function_payload.get("name") != tool_name:
                 continue
-            return self._coerce_tool_arguments(function_payload.get("arguments", {}))
+            return strip_nul_from_tool_arguments(
+                self._coerce_tool_arguments(function_payload.get("arguments", {})),
+                tool_name=tool_name,
+            )
         raise ValueError(f"DAG completion requires a {tool_name} tool call response.")
 
     def _response_tool_calls(self, response: Any) -> list[Any]:

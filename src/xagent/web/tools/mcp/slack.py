@@ -1291,7 +1291,9 @@ def slack_get_channel_history(
     slack_list_direct_messages (DMs).
     limit: max messages to return in this page (Slack caps at 1000).
     oldest/latest: optional Slack message timestamps (e.g.
-    "1710000000.000100") to bound the time range.
+    "1710000000.000100") to bound the time range. With oldest alone, latest
+    defaults to now, so the newest messages come first; pass the same oldest
+    again with cursor to read further back.
     cursor: pass the next_cursor from a previous call's response to fetch
     the next page.
     Each message includes its "ts" (needed for slack_get_thread_replies,
@@ -1352,6 +1354,10 @@ def slack_get_channel_history(
             params["oldest"] = oldest
         if latest:
             params["latest"] = latest
+        elif oldest:
+            # With oldest alone Slack pages forward from it, so the first page is the
+            # oldest messages in range; a cursor from that page also expects it.
+            params["latest"] = f"{time.time() + 60:.6f}"
         if cursor:
             params["cursor"] = cursor
         result = _request_requiring_membership(

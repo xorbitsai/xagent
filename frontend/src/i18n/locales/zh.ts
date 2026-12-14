@@ -3339,7 +3339,7 @@ const zh = {
           action: "回滚到这一版",
           title: "回滚到第 {n} 版？",
           description: "会以第 {n} 版的内容记下新的一版。已开着的对话从下一轮起使用新内容。",
-          workforceNote: "如果这个 agent 在协作组里，该协作组进行中的会话下一轮会提示开新会话。",
+          workforceNote: "如果这个 agent 在工作组里，该工作组进行中的会话下一轮会提示开新会话。",
           loading: "正在检查会改变什么…",
           previewFailed: "无法检查会改变什么。",
           changes: "这些会改变：{fields}",

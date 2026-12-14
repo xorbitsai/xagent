@@ -296,7 +296,7 @@ describe("AgentRollbackDialog", () => {
     expect(onRolledBack).not.toHaveBeenCalled()
   })
 
-  const workforceNote = "如果这个 agent 在协作组里，该协作组进行中的会话下一轮会提示开新会话。"
+  const workforceNote = "如果这个 agent 在工作组里，该工作组进行中的会话下一轮会提示开新会话。"
   const otherFields = VERSIONED_FIELDS.filter((field) => !WORKFORCE_FINGERPRINT_FIELDS.includes(field))
 
   it("tells the fingerprinted fields apart from the others", () => {
@@ -339,7 +339,7 @@ describe("AgentRollbackDialog", () => {
       renderDialog()
 
       await waitFor(() => expect(screen.queryByText("正在检查会改变什么…")).toBeNull())
-      expect(screen.queryByText(/协作组/)).toBeNull()
+      expect(screen.queryByText(/工作组/)).toBeNull()
     },
   )
   it("lists the four model slots the server has", () => {

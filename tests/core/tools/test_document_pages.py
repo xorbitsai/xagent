@@ -100,19 +100,17 @@ class TestFormatPage:
         header = page.split("\n", 1)[0]
         assert "characters 11334 to 22668" in header
         assert "of 112603" in header
-        assert (
-            "89935 characters after this page have NOT been returned in any page yet"
-            in header
-        )
+        assert "89935 characters after it NOT yet returned by any page" in header
         assert "about 8 more reads" in header
-        assert "read_file(same file_path, offset=22668)" in header
-        assert "does not parse the file again" in header
-        assert (
-            "Pages returned from this text so far cover 22668 of 112603 "
-            "characters (20%)" in header
+        assert "For a whole-document summary or answer, read to the last page" in header
+        assert "next page: read_file(same file_path, offset=22668)" in header
+        assert "reuses the extracted text" in header
+        assert "no parser, code, shell, sandbox or re-upload needed" in header
+        assert "Pages returned cover 22668 of 112603 (20%)" in header
+        assert "If you answer from part of it, say which part" in header
+        assert page.endswith(
+            "\nbody text\n[continues: next_offset=22668] More text follows."
         )
-        assert "say which part of the document your answer covers" in header
-        assert page.endswith("\nbody text\n[continues: next_offset=22668]")
 
     def test_a_middle_page_never_says_the_text_ended(self) -> None:
         """Only the last page carries the end marker."""
@@ -145,6 +143,7 @@ class TestFormatPage:
 
         header = page.split("\n", 1)[0]
         assert "characters 112000 to 112603 of 112603" in header
+        assert "read to the last page" not in header
         assert "End of the available extracted text" in header
         assert "next_offset=null" in header
         assert (
@@ -169,13 +168,10 @@ class TestFormatPage:
         )
 
         header = page.split("\n", 1)[0]
-        assert (
-            "0 characters after this page have NOT been returned in any page yet"
-            in header
-        )
+        assert "0 characters after it NOT yet returned by any page" in header
         assert "about 0 more reads" in header
-        assert "112603 of 112603 characters (100%)" in header
-        assert "[continues: next_offset=11334]" in page
+        assert "112603 of 112603 (100%)" in header
+        assert "[continues: next_offset=11334] More text follows." in page
 
     def test_the_incomplete_note_is_added_only_when_asked_for(self) -> None:
         """A later page carries the note only when the caller asks for it."""
@@ -244,7 +240,8 @@ class TestFormatPage:
         assert (
             "The other 101169 characters have NOT been returned in any page" in header
         )
-        assert "say which part of the document your answer covers" in header
+        assert "read them before a whole-document answer" in header
+        assert "say which part your answer covers" in header
 
 
 class TestMaxPageOverhead:

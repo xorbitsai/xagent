@@ -28,16 +28,15 @@ _WIDEST_TOTAL_CHARS = 999_999_999
 # not of what is still in the model's context: a page returned earlier may have
 # been compacted away since, and a line-range read is not a page.
 _PAGE_HEADER = (
-    "[read_file: long document, returned in pages. This page: characters "
-    "{start} to {end} (half-open) of {total}. {unseen} characters after this "
-    "page have NOT been returned in any page yet (about {reads} more reads). "
-    "Continue with read_file(same file_path, offset={end}); this reuses the "
-    "text already extracted and does not parse the file again. Pages returned "
-    "from this text so far cover {delivered} of {total} characters "
-    "({percent}%). If you answer before reading the rest, say which part of the "
-    "document your answer covers.]"
+    "[read_file: long document, returned in pages. For a whole-document summary or "
+    "answer, read to the last page; next page: read_file(same file_path, "
+    "offset={end}). It reuses the extracted text: no parser, code, shell, sandbox or "
+    "re-upload needed. This page: characters {start} to {end} (half-open) of {total}. "
+    "{unseen} characters after it NOT yet returned by any page (about {reads} more "
+    "reads). Pages returned cover {delivered} of {total} ({percent}%). If you answer "
+    "from part of it, say which part.]"
 )
-_PAGE_FOOTER = "[continues: next_offset={end}]"
+_PAGE_FOOTER = "[continues: next_offset={end}] More text follows."
 _FINAL_PAGE_HEADER = (
     "[read_file: characters {start} to {total} of {total}. End of the available "
     "extracted text; next_offset=null. Pages returned from this text so far "
@@ -46,8 +45,8 @@ _FINAL_PAGE_HEADER = (
 # Appended to the last page when pages before it were never returned, as when
 # the model jumps to the end.
 _FINAL_PAGE_GAP = (
-    " The other {missing} characters have NOT been returned in any page; if you "
-    "answer without them, say which part of the document your answer covers."
+    " The other {missing} characters have NOT been returned in any page; read them "
+    "before a whole-document answer, or say which part your answer covers."
 )
 # Appended to every page after the first when the text is a PDF's embedded text
 # layer: the note at offset 0 lists the pages it could not read, if any.

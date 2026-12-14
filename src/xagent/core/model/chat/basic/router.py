@@ -184,6 +184,10 @@ def _failure_code(error: BaseException) -> str | None:
     if isinstance(error, ProviderCallError):
         # An inner call boundary already classified it and dropped the cause.
         return error.code
+    if isinstance(error, AutoCallDeadlineExceeded):
+        # The cut is what failed. Its chain can hold the error a retry was
+        # backing off from when it came (a 429, say), which is not.
+        return TIMEOUT
     try:
         return classify_provider_failure(error)
     except Exception:  # noqa: BLE001 - classification must not mask the failure
@@ -1310,9 +1314,11 @@ class _ResolvedRouterLLM(BaseLLM):
             )
 
     async def _fail_over(
-        self, error: BaseException, deadline: AutoCallDeadline | None = None
-    ) -> bool:
-        """Move to the fallback after ``error``; whether the call may go again.
+        self, error: BaseException, deadline: AutoCallDeadline | None
+    ) -> bool | AutoCallDeadlineExceeded:
+        """Move to the fallback after ``error``: ``True`` once the call has
+        moved, ``False`` when it ends with ``error``, or the timeout it ends
+        with instead.
 
         A fallback with a known window smaller than the one this call was
         sized for is not used for it: the transcript may not fit, and a
@@ -1323,9 +1329,12 @@ class _ResolvedRouterLLM(BaseLLM):
         The move also counts against ``deadline``: looking up a fallback's
         window can wait on the shared executor. A call out of time before
         another model can start ends with a timeout, or with the model's own
-        when it was the deadline that cut it. Callers call this outside their
-        ``except`` block, so that timeout does not carry ``error`` along: a
-        refusal anywhere in its chain would make the task terminal.
+        when it was the deadline that cut it. That timeout is returned rather
+        than raised: the caller raises it after its ``except`` block, so it
+        does not carry ``error`` in its chain (a refusal there would make the
+        task terminal), and re-raises ``error`` inside the block, so ``error``
+        keeps the context it was raised with. Check for the timeout first:
+        it is truthy.
         """
         failure_code = self._record_failure(error)
         if failure_code is None:
@@ -1342,7 +1351,7 @@ class _ResolvedRouterLLM(BaseLLM):
             pass
         if isinstance(error, AutoCallDeadlineExceeded):
             return False
-        raise deadline.ran_out_after(failed_model, failure_code)
+        return deadline.ran_out_after(failed_model, failure_code)
 
     async def _move_to_fallback(self, failure_code: str) -> bool:
         """Bind the next fallback that takes the call; whether there was one.
@@ -1506,11 +1515,16 @@ class _ResolvedRouterLLM(BaseLLM):
                         **kwargs,
                     )
             except Exception as exc:
-                failure = exc
-            if await self._fail_over(failure, deadline):
-                continue
-            self._add_exhaustion_note(failure)
-            raise failure
+                outcome = await self._fail_over(exc, deadline)
+                if isinstance(outcome, AutoCallDeadlineExceeded):
+                    ran_out = outcome
+                elif outcome:
+                    continue
+                else:
+                    self._add_exhaustion_note(exc)
+                    raise
+            # Raised outside the ``except`` block: see ``_fail_over``.
+            raise ran_out
 
     async def chat(
         self,
@@ -1594,11 +1608,8 @@ class _ResolvedRouterLLM(BaseLLM):
                 tool_choice=self.compatible_tool_choice(tool_choice),
                 **call_kwargs,
             )
-            # A failure before the first chunk, raised or reported in an error
-            # chunk, is decided once this stream is closed, outside any
-            # ``except`` block (see ``_fail_over``).
-            failure: BaseException | None = None
-            error_chunk: Any = None
+            failed_over = False
+            ran_out: AutoCallDeadlineExceeded | None = None
             try:
                 started = False
                 try:
@@ -1616,17 +1627,30 @@ class _ResolvedRouterLLM(BaseLLM):
                         if getattr(
                             chunk, "type", None
                         ) == ChunkType.ERROR and isinstance(raw, BaseException):
-                            if not started:
-                                failure, error_chunk = raw, chunk
-                                break
-                            self._record_failure(raw)
+                            if started:
+                                self._record_failure(raw)
+                            else:
+                                outcome = await self._fail_over(raw, deadline)
+                                if isinstance(outcome, AutoCallDeadlineExceeded):
+                                    ran_out = outcome
+                                    break
+                                if outcome:
+                                    failed_over = True
+                                    break
                         started = True
                         yield chunk
                 except Exception as exc:
                     if started:
                         self._record_failure(exc)
                         raise
-                    failure = exc
+                    outcome = await self._fail_over(exc, deadline)
+                    if isinstance(outcome, AutoCallDeadlineExceeded):
+                        ran_out = outcome
+                    elif outcome:
+                        failed_over = True
+                    else:
+                        self._add_exhaustion_note(exc)
+                        raise
             finally:
                 aclose = getattr(stream, "aclose", None)
                 if aclose is not None:
@@ -1636,13 +1660,8 @@ class _ResolvedRouterLLM(BaseLLM):
                         logger.warning(
                             "Could not close the Auto candidate stream", exc_info=True
                         )
-            if failure is None:
+            if ran_out is not None:
+                # Raised outside the ``except`` block: see ``_fail_over``.
+                raise ran_out
+            if not failed_over:
                 return
-            if await self._fail_over(failure, deadline):
-                continue
-            if error_chunk is not None:
-                # Nowhere to move: the caller gets the error chunk, as before.
-                yield error_chunk
-                return
-            self._add_exhaustion_note(failure)
-            raise failure

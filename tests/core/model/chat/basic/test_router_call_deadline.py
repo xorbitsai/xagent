@@ -229,7 +229,7 @@ async def test_the_call_ends_by_its_deadline_when_the_fallback_is_slow_too(
 
 
 @pytest.mark.asyncio
-async def test_a_call_whose_time_is_up_does_not_move_again(monkeypatch):
+async def test_a_call_whose_time_is_up_does_not_move_again(monkeypatch, caplog):
     monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "0.15")
     monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
     first = _SlowLLM("first", delay=HANG)
@@ -247,7 +247,13 @@ async def test_a_call_whose_time_is_up_does_not_move_again(monkeypatch):
 
     assert time.monotonic() - started < PROMPT
     # The second model used the rest of the call; the third would get none.
+    # It is not moved to either, so it is not reported as failed: a move into
+    # it would be refused on entry and logged as its failure.
     assert third.calls == 0
+    assert not any(
+        record.getMessage().startswith(f"Auto candidate {THIRD} failed")
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -256,15 +262,15 @@ async def test_the_clock_starts_again_for_each_call_on_a_prepared_model(
 ):
     monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "0.8")
     monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "1.0")
-    # Under the primary limit each time, but two calls together pass the
-    # call deadline: a clock shared between them would move the second.
-    primary = _SlowLLM("primary", delay=0.6)
+    # Well under the primary limit each time, but four calls together pass
+    # the call deadline: a clock shared between them would move the last.
+    primary = _SlowLLM("primary", delay=0.3)
     fallback = _SlowLLM("fallback")
     router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
     prepared = await router.prepare_for_call(MESSAGES)
 
-    assert await prepared.chat(MESSAGES) == "primary"
-    assert await prepared.chat(MESSAGES) == "primary"
+    for _ in range(4):
+        assert await prepared.chat(MESSAGES) == "primary"
     assert fallback.calls == 0
 
 
@@ -280,6 +286,95 @@ async def test_a_model_cut_by_the_deadline_cools_down_like_a_provider_timeout(
     assert await router.chat(MESSAGES) == "fallback"
 
     assert primary.calls == 1
+
+
+class _RateLimited(Exception):
+    status_code = 429
+
+
+class _BacksOffAfterRateLimit(_SlowLLM):
+    """A 429, then a backoff the deadline cuts, as the retry wrapper sleeps one.
+
+    The wrapper sleeps inside its ``except``, so the cancellation carries the
+    429 as its context.
+    """
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        del messages, kwargs
+        self.calls += 1
+        try:
+            raise _RateLimited("rate limited")
+        except _RateLimited:
+            await asyncio.sleep(HANG)
+        return self._model_id
+
+
+@pytest.mark.asyncio
+async def test_a_cut_during_a_rate_limit_backoff_cools_down_as_a_timeout(
+    monkeypatch, caplog
+):
+    primary = _BacksOffAfterRateLimit("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+
+    assert await router.chat(MESSAGES) == "fallback"
+    # A rate limit would not cool the primary down; the cut does.
+    assert await router.chat(MESSAGES) == "fallback"
+    assert primary.calls == 1
+    assert any(
+        record.getMessage().startswith(f"Auto candidate {PRIMARY} failed")
+        and "code=timeout" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+class _FailsWithItsOwnContext(_SlowLLM):
+    """A request failure raised while handling another error, as SDKs raise them."""
+
+    def _fail(self) -> None:
+        self.calls += 1
+        try:
+            raise KeyError("the provider's own cause")
+        except KeyError:
+            raise ValueError("bad request")  # noqa: B904 - the context is the point
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        del messages, kwargs
+        self._fail()
+        return self._model_id
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        del messages, kwargs
+        self._fail()
+        yield  # pragma: no cover - makes this an async generator
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_failure_that_does_not_move_keeps_its_own_context(
+    monkeypatch, streamed
+):
+    # A caller can call the model while it handles an error of its own (the
+    # runtime's compaction fallback does). The failure must reach it with the
+    # context it was raised with: the failure classifiers read that context.
+    primary = _FailsWithItsOwnContext("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+
+    try:
+        raise RuntimeError("the caller's own error")
+    except RuntimeError:
+        with pytest.raises(ValueError) as raised:
+            if streamed:
+                async for _chunk in router.stream_chat(MESSAGES):
+                    pass
+            else:
+                await router.chat(MESSAGES)
+
+    assert isinstance(raised.value.__context__, KeyError)
+    assert fallback.calls == 0
 
 
 @pytest.mark.asyncio

@@ -4920,9 +4920,10 @@ def get_auto_primary_deadline_seconds() -> float:
     """Get how long a configured Auto model that can still fail over may run.
 
     When it runs out (for a stream: before its first chunk), that model's
-    attempt is cancelled and the call moves to the next model, which gets what
-    is left of ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``. A value at or above the
-    call deadline leaves the fallback no time.
+    attempt is cancelled and the call moves to the next model. Each model that
+    can still move gets this limit, capped by what is left of
+    ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``; the last model gets what is left. A
+    value at or above the call deadline leaves the fallback no time.
 
     Priority:
         1. XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS environment variable

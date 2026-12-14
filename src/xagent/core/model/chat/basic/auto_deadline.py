@@ -46,8 +46,9 @@ class AutoCallDeadlineExceeded(LLMTimeoutError, TimeoutError):
     """A configured Auto model ran out of its share of the call's deadline.
 
     Read as a provider timeout in both places that decide what a timeout
-    means. As a ``TimeoutError``, ``classify_provider_failure`` codes it
-    ``timeout``, which moves the call and starts the candidate cooldown. As an
+    means. The router codes it ``timeout`` before reading its chain, which
+    can hold the error a retry was backing off from when the cut came (a 429,
+    say), so it moves the call and starts the candidate cooldown. As an
     ``LLMTimeoutError``, ``retry_on`` accepts it, so a call that ran out
     entirely ends its task resumably, as a provider's own timeout does.
     """
@@ -110,11 +111,11 @@ class AutoCallDeadline:
         """The error for a call that ran out before it could move on from ``model``."""
         return AutoCallDeadlineExceeded(
             f"Auto call ran out of time before it could move on from {model} "
-            f"({failure_code}); the call's limit is {self._total_seconds:.3g}s"
+            f"({failure_code}); the call's limit is {self._total_seconds:g}s"
         )
 
     def _exceeded(self, model: str, seconds: float) -> AutoCallDeadlineExceeded:
         return AutoCallDeadlineExceeded(
-            f"Auto model {model} gave no answer within {seconds:.3g}s "
-            f"(the call's limit is {self._total_seconds:.3g}s)"
+            f"Auto model {model} gave no answer within {seconds:g}s "
+            f"(the call's limit is {self._total_seconds:g}s)"
         )

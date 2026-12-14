@@ -173,7 +173,6 @@ class Site:
             history = [
                 {
                     "created": "2026-11-11T00:00:00.000+0000",
-                    "author": {"accountId": "acc-1", "displayName": "Seeder"},
                     "items": [
                         {"field": "status", "fromString": "Open", "toString": "To Do"}
                     ],
@@ -208,7 +207,6 @@ _TOOLS = (
     "jira_update_issue",
     "jira_list_transitions",
     "jira_list_status_changes",
-    "jira_list_issue_changes",
     "jira_transition_issue",
     "jira_list_comments",
     "jira_add_comment",
@@ -272,7 +270,6 @@ _CHECKS = (
     "jira.search_issues",
     "jira.list_comments",
     "jira.list_status_changes",
-    "jira.list_issue_changes",
     "jira.get_issue",
     "jira.list_fields",
     "jira.current_user",
@@ -292,7 +289,6 @@ def test_jira_checks_the_tools_that_carry_its_calls() -> None:
         "jira_search_issues",
         "jira_list_comments",
         "jira_list_status_changes",
-        "jira_list_issue_changes",
         "jira_get_issue",
         "jira_list_fields",
         "jira_get_current_user",

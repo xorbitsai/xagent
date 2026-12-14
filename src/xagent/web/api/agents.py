@@ -1239,7 +1239,7 @@ async def preview_agent_rollback(
             agent_id=agent_id,
             version_no=version,
         )
-        return AgentRollbackPreview.model_validate(plan.preview())
+        return plan.preview()
     except agent_rollback.RollbackAgentNotFound:
         raise HTTPException(status_code=404, detail="Agent not found") from None
     except agent_rollback.RollbackVersionNotFound:
@@ -1299,11 +1299,7 @@ async def rollback_agent(
         raise HTTPException(
             status_code=500, detail="Failed to roll back agent"
         ) from None
-    return AgentRollbackResult(
-        status=result.status,
-        version_no=result.version_no,
-        restored_from_version_no=result.restored_from_version_no,
-    )
+    return result
 
 
 @operations_router.get("", response_model=List[AgentOperationResponse])

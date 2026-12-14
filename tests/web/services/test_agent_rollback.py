@@ -27,6 +27,7 @@ from xagent.web.models.config_operation import ConfigOperation
 from xagent.web.models.database import Base
 from xagent.web.models.model import Model as DBModel
 from xagent.web.models.user import User, UserModel
+from xagent.web.schemas.agent import AgentRollbackResult
 from xagent.web.services import agent_management, agent_rollback, agent_team_scope
 from xagent.web.services.agent_management import ModelSlotsUnusableError
 from xagent.web.services.agent_rollback import (
@@ -172,7 +173,7 @@ def _runner(db: Session) -> Any:
 
 async def _rollback(
     db: Session, user_id: int, agent_id: int, version_no: int
-) -> agent_rollback.RollbackResult:
+) -> AgentRollbackResult:
     return await agent_rollback.rollback_agent(
         _runner(db),
         user_id=user_id,
@@ -360,7 +361,7 @@ async def test_model_slots(sessions: sessionmaker[Session], case: str) -> None:
         models = canonical_value("models", _row(db, agent_id)["models"])
         newest = _versions(db, agent_id)[-1]
 
-    kept = [k.as_dict() for k in plan.kept_model_slots]
+    kept = [k.model_dump() for k in plan.kept_model_slots]
     if case == "present":
         assert models == {"general": old, "visual": old}
         assert kept == []
@@ -402,7 +403,7 @@ async def test_kept_slot_that_is_empty_now_stays_empty(
     with sessions() as db:
         models = canonical_value("models", _row(db, agent_id)["models"])
 
-    assert [k.as_dict() for k in plan.kept_model_slots] == [
+    assert [k.model_dump() for k in plan.kept_model_slots] == [
         {
             "slot": "visual",
             "reason": "missing",
@@ -843,11 +844,11 @@ async def test_preview_matches_the_rollback(sessions: sessionmaker[Session]) -> 
 
     assert unchanged == before
     preview = plan.preview()
-    assert preview["version_no"] == 1 and preview["current_version_no"] == 2
-    assert preview["can_roll_back"] is True and preview["problems"] == []
-    assert preview["changed_fields"] == operation["changed_fields"]
-    assert preview["changed_fields"] == ["instructions", "skills"]
-    assert [k["slot"] for k in preview["kept_models"]] == ["general"]
+    assert preview.version_no == 1 and preview.current_version_no == 2
+    assert preview.can_roll_back is True and preview.problems == []
+    assert preview.changed_fields == operation["changed_fields"]
+    assert preview.changed_fields == ["instructions", "skills"]
+    assert [k.slot for k in preview.kept_models] == ["general"]
     assert _canonical(newest["content"]) == _canonical(plan.content)
     assert result.version_no == 3
 
@@ -887,7 +888,7 @@ def _link(db: Session, user_id: int, model_id: int) -> None:
 
 async def _v1_rollback(
     db: Session, user_id: int, agent_id: int, version_no: int
-) -> agent_rollback.RollbackResult:
+) -> AgentRollbackResult:
     """A rollback as ``POST /v1/agents/{id}/rollback`` runs it."""
     return await agent_rollback.rollback_agent(
         _runner(db),

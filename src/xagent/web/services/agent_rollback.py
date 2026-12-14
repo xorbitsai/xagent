@@ -32,8 +32,8 @@ else gets "not found", like a save.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
-from typing import Any, Literal, TypeVar
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -44,6 +44,12 @@ from ...core.utils.type_check import ensure_list
 from ..models.agent import Agent, AgentOrigin
 from ..models.database import get_session_local
 from ..models.model import Model as DBModel
+from ..schemas.agent import (
+    AgentRollbackKeptModel,
+    AgentRollbackPreview,
+    AgentRollbackProblem,
+    AgentRollbackResult,
+)
 from .agent_management import (
     _KNOWLEDGE_TOOL_NOT_ENABLED,
     KnowledgeBasesNotVisibleError,
@@ -120,33 +126,6 @@ class RollbackRefused(Exception):
 
 
 @dataclass(frozen=True)
-class KeptModelSlot:
-    """A model slot that keeps its current value instead of version N's.
-
-    Version N's model no longer exists (``missing``) or is disabled
-    (``inactive``). ``current_model_id`` is ``None`` when the slot is empty
-    now, and it stays empty.
-    """
-
-    slot: str
-    reason: Literal["missing", "inactive"]
-    version_model_id: Any
-    version_model_name: str | None
-    current_model_id: Any
-    current_model_name: str | None
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "slot": self.slot,
-            "reason": self.reason,
-            "version_model_id": self.version_model_id,
-            "version_model_name": self.version_model_name,
-            "current_model_id": self.current_model_id,
-            "current_model_name": self.current_model_name,
-        }
-
-
-@dataclass(frozen=True)
 class PrelockChecks:
     """What step 1 found, for version N's values.
 
@@ -168,30 +147,26 @@ class RollbackPlan:
     current_version_no: int
     content: dict[str, Any]
     changed_fields: tuple[str, ...]
-    kept_model_slots: tuple[KeptModelSlot, ...] = ()
-    problems: tuple[RollbackProblem, ...] = field(default=())
+    kept_model_slots: tuple[AgentRollbackKeptModel, ...] = ()
+    problems: tuple[RollbackProblem, ...] = ()
 
-    def preview(self) -> dict[str, Any]:
+    def preview(self) -> AgentRollbackPreview:
         """The preview the endpoints return (without the content)."""
-        return {
-            "version_no": self.version_no,
-            "current_version_no": self.current_version_no,
-            "changed_fields": list(self.changed_fields),
-            "kept_models": [kept.as_dict() for kept in self.kept_model_slots],
-            "problems": [problem.as_dict() for problem in self.problems],
-            "can_roll_back": not self.problems,
-        }
-
-
-@dataclass(frozen=True)
-class RollbackResult:
-    """``applied``: version ``version_no`` was recorded. ``no_change``:
-    version N equals the current content and ``version_no`` is the current
-    version."""
-
-    status: Literal["applied", "no_change"]
-    version_no: int
-    restored_from_version_no: int
+        return AgentRollbackPreview(
+            version_no=self.version_no,
+            current_version_no=self.current_version_no,
+            changed_fields=list(self.changed_fields),
+            kept_models=list(self.kept_model_slots),
+            problems=[
+                AgentRollbackProblem(
+                    code=problem.code,
+                    message=problem.message,
+                    items=list(problem.items),
+                )
+                for problem in self.problems
+            ],
+            can_roll_back=not self.problems,
+        )
 
 
 # -- planning -------------------------------------------------------------
@@ -229,7 +204,7 @@ def _model_row(db: Session, value: Any) -> tuple[bool, str | None] | None:
 
 def _plan_models(
     db: Session, version_models: Any, current_models: Any
-) -> tuple[Any, tuple[KeptModelSlot, ...]]:
+) -> tuple[Any, tuple[AgentRollbackKeptModel, ...]]:
     """Version N's models, each slot whose model is gone or disabled kept.
 
     Such a slot keeps the current value, or stays empty when the current
@@ -243,7 +218,7 @@ def _plan_models(
     if not isinstance(current, Mapping):
         current = {}
     planned = dict(version_models)
-    kept: list[KeptModelSlot] = []
+    kept: list[AgentRollbackKeptModel] = []
     for slot, model in canonical_value("models", version_models).items():
         current_model = current.get(slot)
         # The slot already holds version N's value: nothing changes and there
@@ -255,7 +230,7 @@ def _plan_models(
             continue
         current_row = _model_row(db, current_model) if current_model else None
         kept.append(
-            KeptModelSlot(
+            AgentRollbackKeptModel(
                 slot=str(slot),
                 reason="missing" if found is None else "inactive",
                 version_model_id=model,
@@ -503,7 +478,7 @@ def rollback_agent_sync(
     actor: ConfigActor,
     checks: PrelockChecks,
     check_slot_models: bool = False,
-) -> RollbackResult:
+) -> AgentRollbackResult:
     """Step 2 and 3 of a rollback, in ``db``'s transaction; commits.
 
     Raises :class:`RollbackAgentNotFound`, :class:`RollbackVersionNotFound`,
@@ -560,7 +535,7 @@ def rollback_agent_sync(
         db.rollback()
         raise
     invalidate_agent_cache(user_id, int(agent_id), team_id_of(team_scope))
-    return RollbackResult(
+    return AgentRollbackResult(
         status="applied" if applied.status == "applied" else "no_change",
         # Set for both outcomes that reach here.
         version_no=int(applied.version_no or 0),
@@ -649,7 +624,7 @@ async def rollback_agent(
     version_no: int,
     actor: ConfigActor,
     check_slot_models: bool = False,
-) -> RollbackResult:
+) -> AgentRollbackResult:
     """Restore version ``version_no`` of the agent as a new version.
 
     ``check_slot_models``: see :func:`rollback_agent_sync`; ``/v1`` passes
@@ -662,7 +637,7 @@ async def rollback_agent(
         agent_id=agent_id,
         version_no=version_no,
     )
-    result: RollbackResult = await run(
+    result: AgentRollbackResult = await run(
         lambda db: rollback_agent_sync(
             db,
             user_id=user_id,

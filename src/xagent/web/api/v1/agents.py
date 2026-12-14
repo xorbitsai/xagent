@@ -906,7 +906,7 @@ async def preview_agent_rollback(
             "Failed to preview rollback of agent %s to version %s", agent_id, version
         )
         raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
-    return AgentRollbackPreview.model_validate(plan.preview())
+    return plan.preview()
 
 
 @router.post("/{agent_id}/rollback", response_model=AgentRollbackResult)
@@ -955,8 +955,4 @@ async def rollback_agent(
             "Failed to roll back agent %s to version %s", agent_id, request.version_no
         )
         raise V1ApiError(V1ErrorCode.INTERNAL_ERROR, 500) from exc
-    return AgentRollbackResult(
-        status=result.status,
-        version_no=result.version_no,
-        restored_from_version_no=result.restored_from_version_no,
-    )
+    return result

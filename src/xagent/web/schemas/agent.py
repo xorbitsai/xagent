@@ -2,7 +2,7 @@
 
 import unicodedata
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import AfterValidator, BaseModel, Field, StrictInt
 
@@ -148,7 +148,7 @@ class AgentRollbackResult(BaseModel):
     current content, nothing was recorded, and ``version_no`` is the current
     version."""
 
-    status: str
+    status: Literal["applied", "no_change"]
     version_no: int
     restored_from_version_no: int
 
@@ -164,10 +164,11 @@ class AgentRollbackProblem(BaseModel):
 class AgentRollbackKeptModel(BaseModel):
     """A model slot that keeps its current model: version N's model is gone
     (``missing``) or disabled (``inactive``). ``current_model_id`` is ``None``
-    when the slot is empty now; it stays empty."""
+    when the slot is empty now; it stays empty. A slot that already holds
+    version N's value is not listed."""
 
     slot: str
-    reason: str
+    reason: Literal["missing", "inactive"]
     version_model_id: Any
     version_model_name: Optional[str]
     current_model_id: Any

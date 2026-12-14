@@ -28,7 +28,7 @@ from xagent.web.services.task_runtime import (
 
 from .conftest import _admin_headers, _direct_db_session, _register_second_user
 
-pytestmark = pytest.mark.usefixtures("_test_db", "isolated_storage_root")
+pytestmark = pytest.mark.usefixtures("_test_db")
 
 
 def _bound_to(*extensions: str) -> dict:

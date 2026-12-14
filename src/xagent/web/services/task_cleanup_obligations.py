@@ -65,7 +65,6 @@ from .generation import tick_allowed, wait_tick
 from .task_runtime import delete_task_extensions
 from .task_workspace_cleanup import (
     WorkspaceCleanupTarget,
-    remove_task_document_cache,
     remove_task_workspace,
     unscoped_workspace_cleanup_target,
 )
@@ -111,9 +110,8 @@ MAX_ERROR_LENGTH = 2000
 #: than discharged. See :func:`workspace_obligation`.
 SCOPE_UNRESOLVED_REASON = (
     "the task's execution scope could not be resolved before its rows were "
-    "deleted; the unscoped candidates were cleared, but a workspace or "
-    "document cache directory under a scope segment cannot be located and "
-    "needs manual reconciliation"
+    "deleted; the unscoped candidates were cleared, but a workspace under a "
+    "scope segment cannot be located and needs manual reconciliation"
 )
 
 
@@ -193,15 +191,8 @@ def workspace_obligation(
     written under a scope segment is not among the candidates. Such an
     obligation is therefore never simply discharged; once its candidates are
     cleared it moves to ``abandoned`` so an operator sees it.
-
-    The locator carries the scope so the release can also remove the
-    parsed-document cache directory, which is named from it.
     """
 
-    # A target always carries the scope it captured; ``None`` exists only when
-    # an obligation is read back from a locator that predates this field (see
-    # :func:`workspace_target_from_obligation`).
-    assert target.scope_segments is not None
     return CleanupObligation(
         task_id=int(target.task_id),
         owner_id=target.owner_id,
@@ -210,7 +201,6 @@ def workspace_obligation(
         locator={
             "base_dirs": list(target.base_dirs),
             "scope_resolved": bool(scope_resolved),
-            "scope_segments": list(target.scope_segments),
         },
     )
 
@@ -285,27 +275,11 @@ def describe_cleanup_failure(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def workspace_target_from_obligation(
-    obligation: RecordedCleanupObligation,
-) -> WorkspaceCleanupTarget:
-    """The cleanup target an obligation's locator names.
-
-    The one place a locator is read back, so the inline attempt that settles
-    an obligation and the driver that retries it act on the same target.
-
-    ``scope_segments`` is ``None`` for a locator recorded before it carried
-    the field -- obligations written by a version that did not yet need the
-    cache directory. That scope is not recoverable here, so the target says so
-    and the document cache is left to its lifetime and the periodic sweep,
-    while the workspace is removed from the candidates the locator does name.
-    """
-
-    recorded_scope = obligation.locator.get("scope_segments")
+def _workspace_target(obligation: RecordedCleanupObligation) -> WorkspaceCleanupTarget:
     return WorkspaceCleanupTarget(
         task_id=obligation.task_id,
         owner_id=obligation.owner_id,
         base_dirs=tuple(str(base) for base in obligation.locator.get("base_dirs", ())),
-        scope_segments=(None if recorded_scope is None else tuple(recorded_scope)),
     )
 
 
@@ -735,13 +709,8 @@ async def _release(
     """Release one obligation's resource; raise if it was not released."""
 
     if obligation.kind is CleanupResourceKind.WORKSPACE:
-        target = workspace_target_from_obligation(obligation)
         # ``rmtree`` of a possibly large tree: off the event loop.
-        await run_tracked(remove_task_workspace, target)
-        # The parsed-document cache is outside the workspace and named from
-        # the same target; a failure here raises like the removal above, which
-        # is this obligation's retry signal.
-        await run_tracked(remove_task_document_cache, target)
+        await run_tracked(remove_task_workspace, _workspace_target(obligation))
         return
     if obligation.kind is CleanupResourceKind.RUNTIME_EXTENSION:
         context = TaskRuntimeContext(
@@ -1023,5 +992,4 @@ __all__ = [
     "settle_cleanup_attempt_no_commit",
     "settle_cleanup_attempts_sync",
     "workspace_obligation",
-    "workspace_target_from_obligation",
 ]

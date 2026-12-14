@@ -285,8 +285,10 @@ def test_no_delivery_producer_can_bypass_the_client_safe_message() -> None:
     # The resume handler's refusal to resume an actor task the host resolver
     # will not authorize sends one fixed-wording frame: 62. Refusing a
     # WAITING_FOR_USER actor task and an engine policy refusal add one each: 64.
-    assert result.error_payloads == 64, (
-        f"expected exactly 64 error payloads, matched {result.error_payloads}; "
+    # A failing host task setup or agent configuration on an actor resume
+    # answers with the same fixed wording, one frame per hook: 66.
+    assert result.error_payloads == 66, (
+        f"expected exactly 66 error payloads, matched {result.error_payloads}; "
         "review the changed sites and bump deliberately"
     )
     # Every allowlist entry must be earned by a live call site: a stale entry

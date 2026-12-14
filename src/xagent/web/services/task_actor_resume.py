@@ -14,12 +14,19 @@ from __future__ import annotations
 
 import inspect
 import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Callable
+from typing import TYPE_CHECKING
 
+from .channel_runtime import ChannelTaskMode
 from .mcp_runtime import MCPActorAuthorizationPolicy
 
+if TYPE_CHECKING:
+    from ...core.agent.service import AgentService
+    from .task_setup_snapshot import TaskSetupSnapshot
+
 ACTOR_POLICY_UNAVAILABLE = "actor_policy_unavailable"
+ACTOR_RESUME_SETUP_FAILED = "actor_resume_setup_failed"
 ACTOR_POLICY_REFUSED = "actor_policy_refused"
 ACTOR_POLICY_MISMATCH = "actor_policy_mismatch"
 
@@ -47,9 +54,34 @@ class ActorResumeRequest:
     persisted_allow_builtin_stdio: bool
 
 
+# Same shapes the host hands to a CREATE or ACTOR_INTERACTION turn: the
+# preparer returns the (possibly narrowed) snapshot the agent is built from,
+# the configurator extends the built service. Both run on the event loop.
+TaskSetupPreparer = Callable[["TaskSetupSnapshot"], Awaitable["TaskSetupSnapshot"]]
+AgentServiceConfigurator = Callable[
+    ["AgentService", int, ChannelTaskMode], Awaitable[None]
+]
+
+
+@dataclass(frozen=True)
+class ActorResumeGrant:
+    """What the host lets one actor resume run with.
+
+    A resumed agent is rebuilt from scratch, so everything the host applied on
+    CREATE and on every interaction turn (a pinned model, excluded tool
+    categories, withheld connectors, skills, memory, sharing) must be supplied
+    again here. Omitting a hook means the host has nothing to add for it.
+    """
+
+    policy: MCPActorAuthorizationPolicy
+    prepare_task_setup: TaskSetupPreparer | None = None
+    configure_agent: AgentServiceConfigurator | None = None
+
+
 # The resolver is synchronous and is called on a worker thread, so it must be
-# thread-safe. ``async def`` resolvers are rejected at registration.
-ActorResumeResolver = Callable[[ActorResumeRequest], MCPActorAuthorizationPolicy | None]
+# thread-safe. ``async def`` resolvers are rejected at registration. The
+# preparer and configurator it returns are awaited on the event loop.
+ActorResumeResolver = Callable[[ActorResumeRequest], ActorResumeGrant | None]
 
 _lock = threading.Lock()
 _resolver: ActorResumeResolver | None = None

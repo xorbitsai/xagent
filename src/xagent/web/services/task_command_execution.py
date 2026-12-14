@@ -170,6 +170,8 @@ from .task_actor_resume import (
     ACTOR_POLICY_MISMATCH,
     ACTOR_POLICY_REFUSED,
     ACTOR_POLICY_UNAVAILABLE,
+    ACTOR_RESUME_SETUP_FAILED,
+    ActorResumeGrant,
     ActorResumeRefused,
     ActorResumeRequest,
     ActorResumeUnavailable,
@@ -3770,7 +3772,8 @@ async def _resolve_actor_resume_policy(
 ) -> Any:
     """Ask the host for the current policy of an actor-marked task.
 
-    Returns the policy or a result. A host that is unavailable right now
+    Returns the host's ``ActorResumeGrant`` or a result. A host that is
+    unavailable right now
     (``ActorResumeUnavailable`` or a database fault) gives DEFERRED; every
     other failure is a terminal REJECTED.
     """
@@ -3809,7 +3812,7 @@ async def _resolve_actor_resume_policy(
         persisted_allow_builtin_stdio=stdio is True,
     )
     try:
-        policy = await run_db_io_cancellation_safe(lambda: resolver(request))
+        grant = await run_db_io_cancellation_safe(lambda: resolver(request))
     except ActorResumeRefused as exc:
         logger.info("Host refused to resume actor task %s: %s", task_id, exc)
         return _rejected(
@@ -3840,13 +3843,22 @@ async def _resolve_actor_resume_policy(
             ACTOR_POLICY_UNAVAILABLE,
             "This task cannot be resumed automatically; it needs to be re-sent.",
         )
-    if policy is None:
+    if type(grant) is not ActorResumeGrant:
+        # ``None`` is the host declining to answer; anything else is a wiring
+        # error (a bare policy is the pre-grant contract).
+        if grant is not None:
+            logger.error(
+                "Actor resume resolver returned %s instead of an ActorResumeGrant "
+                "for task %s",
+                type(grant).__name__,
+                task_id,
+            )
         return _rejected(
             ACTOR_POLICY_UNAVAILABLE,
             "This task cannot be resumed automatically; it needs to be re-sent.",
         )
     if not policy_within_persisted_authority(
-        policy,
+        grant.policy,
         persisted_identity=identity,
         persisted_allow_builtin_stdio=stdio is True,
     ):
@@ -3857,7 +3869,67 @@ async def _resolve_actor_resume_policy(
         return _rejected(
             ACTOR_POLICY_MISMATCH, "This task is no longer authorized to resume."
         )
-    return policy
+    return grant
+
+
+def _actor_resume_setup_failure(
+    exc: Exception, task_id: int, message_data: dict, stage: str
+) -> ResumeCommandResult:
+    """Map a failing host setup hook to a resume outcome.
+
+    The resume must not run without the host's setup, so a failure never falls
+    through. A transient fault is retried under the attempt budget; anything
+    else is terminal.
+    """
+
+    if (
+        isinstance(exc, ActorResumeUnavailable)
+        or is_database_unavailable(exc)
+        or is_database_pool_timeout(exc)
+    ):
+        logger.warning(
+            "Actor resume %s is temporarily unavailable for task %s; deferring "
+            "(attempt %s)",
+            stage,
+            task_id,
+            message_data.get("_durable_attempt_count"),
+            exc_info=True,
+        )
+        return ResumeCommandResult(
+            ResumeCommandOutcome.DEFERRED,
+            "Resume command is waiting for the host task setup",
+        )
+    logger.error(
+        "Actor resume %s failed for task %s",
+        stage,
+        task_id,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return ResumeCommandResult(
+        ResumeCommandOutcome.REJECTED,
+        "This task cannot be resumed automatically; it needs to be re-sent.",
+        reason_code=ACTOR_RESUME_SETUP_FAILED,
+    )
+
+
+async def _prepare_actor_resume_snapshot(
+    grant: ActorResumeGrant, snapshot: Any, task_id: int
+) -> Any:
+    """Apply the host's task setup to the snapshot the agent is built from."""
+
+    if grant.prepare_task_setup is None:
+        return snapshot
+    prepared = await grant.prepare_task_setup(snapshot)
+    if (
+        type(prepared) is not type(snapshot)
+        or prepared.task.id != snapshot.task.id
+        or prepared.task.user_id != snapshot.task.user_id
+    ):
+        raise TypeError(
+            f"Actor resume task setup for task {task_id} returned a snapshot "
+            "that is not the task's own"
+        )
+    return prepared
 
 
 async def resume_task(
@@ -4380,6 +4452,7 @@ async def resume_task(
         )
 
         actor_resume_kwargs: dict[str, Any] = {}
+        actor_resume_grant: ActorResumeGrant | None = None
         actor_marked_resume = mcp_runtime_authorization_policy_required(
             getattr(task_fields, "agent_config", None)
         )
@@ -4415,8 +4488,27 @@ async def resume_task(
                     }
                 )
                 return resolution
+            try:
+                task_setup_snapshot = await _prepare_actor_resume_snapshot(
+                    resolution, task_setup_snapshot, task_id
+                )
+            except Exception as setup_exc:
+                setup_result = _actor_resume_setup_failure(
+                    setup_exc, task_id, message_data, "task setup"
+                )
+                if setup_result.outcome is ResumeCommandOutcome.DEFERRED:
+                    return setup_result
+                await reply(
+                    {
+                        "type": "error",
+                        "message": "This task cannot be resumed. "
+                        "Please send your message again.",
+                    }
+                )
+                return setup_result
+            actor_resume_grant = resolution
             actor_resume_kwargs = {
-                "mcp_runtime_authorization_policy": resolution,
+                "mcp_runtime_authorization_policy": resolution.policy,
                 "task_mode": ChannelTaskMode.ACTOR_RESUME,
             }
 
@@ -4454,6 +4546,30 @@ async def resume_task(
                 "Actor resume policy was refused",
                 reason_code=ACTOR_POLICY_MISMATCH,
             )
+        if (
+            actor_resume_grant is not None
+            and actor_resume_grant.configure_agent is not None
+        ):
+            # The agent was rebuilt from scratch: put back what the host adds
+            # on every interaction turn (skills, memory, sharing, ...).
+            try:
+                await actor_resume_grant.configure_agent(
+                    agent_service, task_id, ChannelTaskMode.ACTOR_RESUME
+                )
+            except Exception as configure_exc:
+                configure_result = _actor_resume_setup_failure(
+                    configure_exc, task_id, message_data, "agent configuration"
+                )
+                if configure_result.outcome is ResumeCommandOutcome.DEFERRED:
+                    return configure_result
+                await reply(
+                    {
+                        "type": "error",
+                        "message": "This task cannot be resumed. "
+                        "Please send your message again.",
+                    }
+                )
+                return configure_result
         if getattr(agent_service, "supports_live_control", lambda: False)():
             if task_status not in {TaskStatus.PAUSED, TaskStatus.WAITING_FOR_USER}:
                 reason = "Task is not paused and cannot be resumed."

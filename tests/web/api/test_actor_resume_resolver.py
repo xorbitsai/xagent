@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy import exc as sa_exc
 
+from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.web.api import websocket as websocket_api
 from xagent.web.models.task import TaskStatus
 from xagent.web.services import agent_service_manager as agent_runtime_service
@@ -35,6 +36,7 @@ from xagent.web.services.mcp_runtime import (
     MCPBuiltinOAuthActorPolicyRequiredError,
 )
 from xagent.web.services.task_actor_resume import (
+    ActorResumeGrant,
     ActorResumeRefused,
     ActorResumeRequest,
     ActorResumeUnavailable,
@@ -51,8 +53,10 @@ from xagent.web.services.task_runtime import (
 )
 from xagent.web.services.task_setup_snapshot import (
     RuntimeUserFields,
+    TaskModelOverride,
     TaskSetupSnapshot,
     _TaskFields,
+    apply_task_model_override,
 )
 
 TASK_ID = 777
@@ -73,6 +77,8 @@ def _snapshot(
     marked: bool = True,
     identity: str | None = IDENTITY,
     stdio: bool = False,
+    agent_config: dict[str, Any] | None = None,
+    task_llm: Any = None,
 ) -> TaskSetupSnapshot:
     config: dict[str, Any] = {}
     if marked:
@@ -98,12 +104,12 @@ def _snapshot(
         runtime_user=RuntimeUserFields(id=OWNER_ID, is_admin=False),
         has_reconstructable_history=True,
         task_pattern="single_call",
-        task_llm=None,
+        task_llm=task_llm,
         task_fast_llm=None,
         task_vision_llm=None,
         task_compact_llm=None,
         agent=None,
-        agent_config=None,
+        agent_config=agent_config,
         excluded_agent_id=None,
     )
 
@@ -116,6 +122,7 @@ class _Harness:
         self.manager = manager or AgentServiceManager()
         self.scheduled = asyncio.Event()
         self.replies: list[dict[str, Any]] = []
+        self.create_tools = AsyncMock(return_value=([], None))
 
     async def run(self, capture: dict[str, Any] | None = None) -> Any:
         manager = self.manager
@@ -176,7 +183,7 @@ class _Harness:
                 ),
                 patch(
                     "xagent.web.services.agent_service_manager.create_default_tools",
-                    new=AsyncMock(return_value=([], None)),
+                    new=self.create_tools,
                 ),
                 patch(
                     "xagent.web.sandbox_manager.get_sandbox_manager",
@@ -200,13 +207,17 @@ def _policy(identity: str = IDENTITY, stdio: bool = False) -> Any:
     )
 
 
+def _grant(policy: Any = None, **hooks: Any) -> ActorResumeGrant:
+    return ActorResumeGrant(policy=policy or _policy(), **hooks)
+
+
 @pytest.mark.asyncio
 async def test_resolver_policy_resumes_the_marked_task() -> None:
     seen: list[ActorResumeRequest] = []
 
     def resolver(request: ActorResumeRequest) -> Any:
         seen.append(request)
-        return _policy()
+        return _grant()
 
     register_actor_resume_resolver(resolver)
     harness = _Harness(_snapshot())
@@ -229,7 +240,7 @@ async def test_resolver_policy_resumes_the_marked_task() -> None:
 
 @pytest.mark.asyncio
 async def test_policy_for_another_identity_is_rejected_without_building() -> None:
-    register_actor_resume_resolver(lambda request: _policy("toby:ws:other"))
+    register_actor_resume_resolver(lambda request: _grant(_policy("toby:ws:other")))
     harness = _Harness(_snapshot())
 
     result = await harness.run()
@@ -242,7 +253,7 @@ async def test_policy_for_another_identity_is_rejected_without_building() -> Non
 
 @pytest.mark.asyncio
 async def test_stdio_upgrade_is_rejected_without_building() -> None:
-    register_actor_resume_resolver(lambda request: _policy(stdio=True))
+    register_actor_resume_resolver(lambda request: _grant(_policy(stdio=True)))
     harness = _Harness(_snapshot(stdio=False))
 
     result = await harness.run()
@@ -254,7 +265,7 @@ async def test_stdio_upgrade_is_rejected_without_building() -> None:
 
 @pytest.mark.asyncio
 async def test_stdio_downgrade_is_allowed() -> None:
-    register_actor_resume_resolver(lambda request: _policy(stdio=False))
+    register_actor_resume_resolver(lambda request: _grant(_policy(stdio=False)))
     harness = _Harness(_snapshot(stdio=True))
 
     result = await harness.run()
@@ -323,7 +334,7 @@ async def test_missing_persisted_identity_is_rejected() -> None:
 
     def resolver(request: ActorResumeRequest) -> Any:
         calls.append(request)
-        return _policy()
+        return _grant()
 
     register_actor_resume_resolver(resolver)
     harness = _Harness(_snapshot(identity=None))
@@ -442,7 +453,7 @@ def test_marked_task_stays_eligible_once_a_resolver_is_registered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("XAGENT_SHARED_TASK_EXECUTION_ENABLED", "true")
-    register_actor_resume_resolver(lambda request: _policy())
+    register_actor_resume_resolver(lambda request: _grant())
 
     verdict = auto_recovery_eligibility(MagicMock(), _marked_channel_task())
 
@@ -457,7 +468,7 @@ def test_second_resolver_registration_is_a_wiring_error() -> None:
 
 @pytest.mark.asyncio
 async def test_re_resume_leaves_the_binding_to_the_scheduled_run() -> None:
-    answers = iter([_policy(stdio=True), _policy(stdio=False)])
+    answers = iter([_grant(_policy(stdio=True)), _grant(_policy(stdio=False))])
     register_actor_resume_resolver(lambda request: next(answers))
     first = _Harness(_snapshot(stdio=True))
     assert (await first.run()).outcome is ResumeCommandOutcome.SCHEDULED
@@ -567,7 +578,7 @@ async def test_waiting_for_user_actor_task_is_not_resumed_by_command() -> None:
 
     def resolver(request: ActorResumeRequest) -> Any:
         calls.append(request)
-        return _policy()
+        return _grant()
 
     register_actor_resume_resolver(resolver)
     harness = _Harness(_snapshot(status=TaskStatus.WAITING_FOR_USER))
@@ -614,7 +625,7 @@ async def test_actor_resume_mode_requires_a_persisted_identity_directly() -> Non
 
 @pytest.mark.asyncio
 async def test_engine_policy_refusal_maps_to_a_terminal_rejection() -> None:
-    register_actor_resume_resolver(lambda request: _policy())
+    register_actor_resume_resolver(lambda request: _grant())
     harness = _Harness(_snapshot())
     harness.manager.get_agent_for_task = AsyncMock(  # type: ignore[method-assign]
         side_effect=MCPBuiltinOAuthActorPolicyMismatchError("binding")
@@ -644,7 +655,7 @@ def test_registering_the_same_resolver_again_is_idempotent() -> None:
 
 @pytest.mark.asyncio
 async def test_resume_hands_the_validated_policy_to_the_scheduled_run() -> None:
-    register_actor_resume_resolver(lambda request: _policy())
+    register_actor_resume_resolver(lambda request: _grant())
     harness = _Harness(_snapshot())
     seen: dict[str, Any] = {}
 
@@ -883,3 +894,239 @@ async def test_unpreacquired_actor_resume_without_a_turn_is_not_announced_or_run
     # Retryable, not terminal: the failure is handled by the arm that restores
     # the task to the status it had before this attempt.
     assert "restoring prior status paused" in caplog.text.lower()
+
+
+# --- the host's task setup and agent configuration on resume ---------------
+
+
+class _NamedLLM(BaseLLM):
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @property
+    def abilities(self) -> list[str]:
+        return ["chat", "tool_calling"]
+
+    @property
+    def model_name(self) -> str:
+        return self._name
+
+    @property
+    def supports_thinking_mode(self) -> bool:
+        return False
+
+    async def chat(self, messages: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"{self._name} must not be called")
+
+
+_MCP_AND_BASIC = {
+    "instructions": "Be helpful.",
+    "skills": [],
+    "knowledge_bases": [],
+    "tool_categories": ["basic", "mcp"],
+}
+
+
+def _pinned_setup(pinned: Any, *, exclude: frozenset[str] = frozenset({"mcp"})) -> Any:
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        return apply_task_model_override(
+            snapshot,
+            TaskModelOverride(
+                llm=pinned, vision_llm=pinned, excluded_tool_categories=exclude
+            ),
+        )
+
+    return prepare
+
+
+def _tool_build_kwargs(harness: _Harness) -> dict[str, Any]:
+    harness.create_tools.assert_awaited_once()
+    return harness.create_tools.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_resume_without_host_setup_builds_the_default_agent() -> None:
+    default = _NamedLLM("default")
+    register_actor_resume_resolver(lambda request: _grant())
+    harness = _Harness(_snapshot(agent_config=_MCP_AND_BASIC, task_llm=default))
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert harness.manager._agents[TASK_ID].llm is default
+    assert _tool_build_kwargs(harness)["force_mcp_tools"] is True
+
+
+@pytest.mark.asyncio
+async def test_host_task_setup_pins_the_model_and_withholds_mcp_on_resume() -> None:
+    pinned = _NamedLLM("pinned")
+    register_actor_resume_resolver(
+        lambda request: _grant(prepare_task_setup=_pinned_setup(pinned))
+    )
+    harness = _Harness(
+        _snapshot(agent_config=_MCP_AND_BASIC, task_llm=_NamedLLM("default"))
+    )
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert harness.manager._agents[TASK_ID].llm is pinned
+    kwargs = _tool_build_kwargs(harness)
+    assert kwargs["force_mcp_tools"] is False
+    assert kwargs["llm"] is pinned
+    assert "mcp" not in kwargs["tool_selection_spec"].categories
+
+
+@pytest.mark.asyncio
+async def test_host_configurator_runs_on_the_resumed_agent() -> None:
+    calls: list[tuple[Any, int, ChannelTaskMode]] = []
+
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        calls.append((agent, task_id, mode))
+
+    register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.SCHEDULED
+    assert calls == [
+        (harness.manager._agents[TASK_ID], TASK_ID, ChannelTaskMode.ACTOR_RESUME)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_configurator_sees_the_agent_built_from_the_prepared_setup() -> None:
+    pinned = _NamedLLM("pinned")
+    seen: list[Any] = []
+
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        seen.append(agent.llm)
+
+    register_actor_resume_resolver(
+        lambda request: _grant(
+            prepare_task_setup=_pinned_setup(pinned), configure_agent=configure
+        )
+    )
+    harness = _Harness(
+        _snapshot(agent_config=_MCP_AND_BASIC, task_llm=_NamedLLM("default"))
+    )
+
+    await harness.run()
+
+    assert seen == [pinned]
+
+
+@pytest.mark.asyncio
+async def test_a_cached_default_agent_is_rebuilt_for_the_pinned_model() -> None:
+    pinned = _NamedLLM("pinned")
+    default = _NamedLLM("default")
+    snapshot = _snapshot(agent_config=_MCP_AND_BASIC, task_llm=default)
+    register_actor_resume_resolver(lambda request: _grant())
+    first = _Harness(snapshot)
+    await first.run()
+    assert first.manager._agents[TASK_ID].llm is default
+
+    clear_actor_resume_resolver()
+    register_actor_resume_resolver(
+        lambda request: _grant(prepare_task_setup=_pinned_setup(pinned))
+    )
+    second = _Harness(snapshot, manager=first.manager)
+    second.scheduled = asyncio.Event()
+    await second.run()
+
+    assert second.manager._agents[TASK_ID].llm is pinned
+
+
+@pytest.mark.asyncio
+async def test_failing_task_setup_rejects_the_resume_without_building() -> None:
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        raise RuntimeError("boom")
+
+    register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert result.reason_code == "actor_resume_setup_failed"
+    assert TASK_ID not in harness.manager._agents
+    assert not harness.scheduled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_task_setup_defers_the_resume() -> None:
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        raise ActorResumeUnavailable("warming up")
+
+    register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.DEFERRED
+    assert TASK_ID not in harness.manager._agents
+
+
+@pytest.mark.asyncio
+async def test_task_setup_returning_another_task_is_refused() -> None:
+    other = _snapshot()
+    other = TaskSetupSnapshot(
+        **{
+            **other.__dict__,
+            "task": _TaskFields(**{**other.task.__dict__, "id": TASK_ID + 1}),
+        }
+    )
+
+    async def prepare(snapshot: TaskSetupSnapshot) -> TaskSetupSnapshot:
+        return other
+
+    register_actor_resume_resolver(lambda request: _grant(prepare_task_setup=prepare))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert result.reason_code == "actor_resume_setup_failed"
+    assert TASK_ID not in harness.manager._agents
+
+
+@pytest.mark.asyncio
+async def test_failing_configurator_rejects_the_resume_before_scheduling() -> None:
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        raise RuntimeError("boom")
+
+    register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert result.reason_code == "actor_resume_setup_failed"
+    assert not harness.scheduled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_configurator_defers_the_resume() -> None:
+    async def configure(agent: Any, task_id: int, mode: ChannelTaskMode) -> None:
+        raise ActorResumeUnavailable("warming up")
+
+    register_actor_resume_resolver(lambda request: _grant(configure_agent=configure))
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.DEFERRED
+    assert not harness.scheduled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_bare_policy_is_not_a_grant() -> None:
+    register_actor_resume_resolver(lambda request: _policy())
+    harness = _Harness(_snapshot())
+
+    result = await harness.run()
+
+    assert result.outcome is ResumeCommandOutcome.REJECTED
+    assert result.reason_code == "actor_policy_unavailable"
+    assert TASK_ID not in harness.manager._agents

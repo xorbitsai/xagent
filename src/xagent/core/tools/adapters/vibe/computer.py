@@ -55,19 +55,26 @@ class ComputerToolArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    expected_frame_id: str | None = Field(
-        default=None,
-        description=(
-            "Frame ID that the action was planned against, passed as this "
-            "top-level argument (never inside metadata). Required for every "
-            "state-changing call; omit for observe or screenshot."
-        ),
-    )
+    # Some servers enforce forced tool calls with a grammar that emits object
+    # keys only in schema order (xorbitsai/inference#6420). Models write
+    # ``action`` first and then skip optional keys they do not think of, and a
+    # skipped key can never come back. So ``expected_frame_id`` is declared
+    # right after ``action`` and is required (nullable) in the model-facing
+    # schema, which makes such a grammar emit it; validation still accepts a
+    # call that omits it (see ``_normalize_preview_shapes``).
     action: ComputerActionType = Field(
         default=ComputerActionType.OBSERVE,
         description=(
             "One action to perform. Omit or use observe for internal visual "
             "context. Use screenshot to create a user-visible image artifact."
+        ),
+    )
+    expected_frame_id: str | None = Field(
+        description=(
+            "Frame ID that the action was planned against, passed as this "
+            "top-level argument (never inside metadata). Always include it: "
+            "the latest frame_id for every state-changing call, null for "
+            "observe or screenshot."
         ),
     )
     target: ComputerTarget | None = Field(
@@ -168,6 +175,9 @@ class ComputerToolArgs(BaseModel):
                     raise ValueError(
                         "target JSON must decode to an object or element ID string"
                     )
+        # Required only in the advertised schema; an omitted frame guard is
+        # still a valid observe and is rejected later for state changes.
+        normalized.setdefault("expected_frame_id", None)
         return normalized
 
     def to_action(self) -> ComputerAction:

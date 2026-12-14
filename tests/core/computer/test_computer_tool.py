@@ -587,6 +587,16 @@ async def test_computer_tool_lifts_expected_frame_id_out_of_metadata() -> None:
     assert len(factory.environments[0].executed) == 1
 
 
+def test_computer_tool_schema_requires_frame_guard_after_action() -> None:
+    """Order-enforcing tool grammars drop optional keys the model skips."""
+    schema = ComputerToolArgs.model_json_schema()
+
+    assert list(schema["properties"])[:2] == ["action", "expected_frame_id"]
+    assert "expected_frame_id" in schema["required"]
+    # The advertised requirement does not change what validation accepts.
+    assert ComputerToolArgs.model_validate({}).expected_frame_id is None
+
+
 def test_computer_tool_rejects_conflicting_metadata_frame_id() -> None:
     with pytest.raises(ValueError, match="metadata expected_frame_id conflicts"):
         ComputerToolArgs.model_validate(

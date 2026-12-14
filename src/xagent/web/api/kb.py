@@ -198,9 +198,11 @@ from ..services.kb_ingest_targets import (
     tombstone_kb_ingest_targets_for_collection,
 )
 from ..services.kb_recrawl import (
+    UNAVAILABLE_DISPATCHER_DISABLED,
+    UNAVAILABLE_QUEUE,
     delete_recrawl_schedule,
     read_recrawl_schedule,
-    recrawl_available,
+    recrawl_unavailable_reason,
     set_recrawl_frequency,
 )
 from ..services.kb_reference_protection import (
@@ -6064,19 +6066,39 @@ class RecrawlScheduleUpdate(BaseModel):
 
 
 async def _recrawl_schedule_response(
-    collection: str, storage_user_id: int, available: bool | None = None
+    collection: str,
+    storage_user_id: int,
+    unavailable_reason: str | None = None,
+    *,
+    probed: bool = False,
 ) -> Dict[str, Any]:
-    """Build the settings response; ``available`` reuses a probe already made."""
-    if available is None:
-        available, schedule = await asyncio.gather(
-            asyncio.to_thread(recrawl_available),
+    """Build the settings response; with ``probed`` it reuses a probe already made.
+
+    ``available`` stays for older clients; ``unavailable_reason`` says which
+    condition failed (see ``recrawl_unavailable_reason``), None when available.
+    """
+    if not probed:
+        unavailable_reason, schedule = await asyncio.gather(
+            asyncio.to_thread(recrawl_unavailable_reason),
             asyncio.to_thread(read_recrawl_schedule, collection, storage_user_id),
         )
     else:
         schedule = await asyncio.to_thread(
             read_recrawl_schedule, collection, storage_user_id
         )
-    return {"available": available, **schedule}
+    return {
+        "available": unavailable_reason is None,
+        "unavailable_reason": unavailable_reason,
+        **schedule,
+    }
+
+
+_RECRAWL_UNAVAILABLE_MESSAGES = {
+    UNAVAILABLE_DISPATCHER_DISABLED: (
+        "Scheduled updates are turned off on this server, so they cannot be turned on."
+    ),
+    UNAVAILABLE_QUEUE: "Background job queue is unavailable",
+}
 
 
 async def _authorize_recrawl_schedule(
@@ -6129,12 +6151,18 @@ async def put_recrawl_schedule_api(
     collection, storage_user_id = await _authorize_recrawl_schedule(
         db, _user, collection_name
     )
-    available: bool | None = None
-    if body.frequency != "off":
-        available = await asyncio.to_thread(recrawl_available)
-        if not available:
+    unavailable_reason: str | None = None
+    probed = body.frequency != "off"
+    if probed:
+        unavailable_reason = await asyncio.to_thread(recrawl_unavailable_reason)
+        if unavailable_reason is not None:
+            # The code tells clients which condition failed.
             raise HTTPException(
-                status_code=503, detail="Background job queue is unavailable"
+                status_code=503,
+                detail={
+                    "code": unavailable_reason,
+                    "message": _RECRAWL_UNAVAILABLE_MESSAGES[unavailable_reason],
+                },
             )
     recorded = await asyncio.to_thread(
         set_recrawl_frequency,
@@ -6152,7 +6180,7 @@ async def put_recrawl_schedule_api(
             ),
         )
     return await _recrawl_schedule_response(
-        collection, storage_user_id, available=available
+        collection, storage_user_id, unavailable_reason, probed=probed
     )
 
 

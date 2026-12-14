@@ -95,7 +95,7 @@ def test_get_without_a_row_never_reads_jobs(client, SessionLocal):
     )
     body = client.get(URL).json()
     assert body["source_available"] is False and body["frequency"] == "off"
-    assert body["available"] is True
+    assert body["available"] is True and body["unavailable_reason"] is None
     assert not [s for s in statements if "background_jobs" in s]
     assert client.put(URL, json={"frequency": "daily"}).status_code == 409
 
@@ -146,16 +146,48 @@ def test_queue_down_refuses_enable_only(client, SessionLocal, queue):
     assert client.put(URL, json={"frequency": "off"}).status_code == 200
 
 
-@pytest.mark.parametrize("cause", ["no-worker", "dispatcher-off"])
-def test_unavailable_backend(client, SessionLocal, queue, cause):
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [
+        ("no-broker", "queue_unavailable"),
+        ("no-worker", "queue_unavailable"),
+        ("dispatcher-off", "dispatcher_disabled"),
+        # The dispatcher setting is reported even when the queue is down too.
+        ("both", "dispatcher_disabled"),
+    ],
+)
+def test_unavailable_backend(client, SessionLocal, queue, cause, reason):
     add_row(SessionLocal, frequency="off", next_run_at=None)
-    if cause == "no-worker":
-        queue.worker = False
-    else:
-        queue.dispatcher = False
-    assert client.get(URL).json()["available"] is False
+    queue.broker = cause != "no-broker"
+    queue.worker = cause not in ("no-worker", "both")
+    queue.dispatcher = cause not in ("dispatcher-off", "both")
+    body = client.get(URL).json()
+    assert (body["available"], body["unavailable_reason"]) == (False, reason)
+    refused = client.put(URL, json={"frequency": "daily"})
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["code"] == reason
+    assert refused.json()["detail"]["message"]
+    turned_off = client.put(URL, json={"frequency": "off"})
+    assert turned_off.status_code == 200
+    # Turning off is allowed, and its response still says why turning on is not.
+    assert turned_off.json()["unavailable_reason"] == reason
+
+
+def test_disabled_dispatcher_does_not_probe_the_queue(
+    client, SessionLocal, queue, monkeypatch
+):
+    add_row(SessionLocal, frequency="off", next_run_at=None)
+    queue.dispatcher = False
+    probes: list[bool] = []
+
+    def counting(*, check_worker: bool = False) -> bool:
+        probes.append(check_worker)
+        return True
+
+    monkeypatch.setattr(kb_recrawl, "is_background_job_enqueue_available", counting)
+    assert client.get(URL).json()["unavailable_reason"] == "dispatcher_disabled"
     assert client.put(URL, json={"frequency": "daily"}).status_code == 503
-    assert client.put(URL, json={"frequency": "off"}).status_code == 200
+    assert probes == []
 
 
 def test_viewer_without_edit_right_is_refused(client, SessionLocal):

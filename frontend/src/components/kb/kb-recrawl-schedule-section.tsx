@@ -22,8 +22,12 @@ interface RecrawlLastRun {
   error_message?: string | null
 }
 
+type UnavailableReason = "dispatcher_disabled" | "queue_unavailable"
+
 interface RecrawlSchedule {
   available: boolean
+  /** Which condition makes scheduled updates unavailable; absent from older servers. */
+  unavailable_reason?: UnavailableReason | null
   source_available: boolean
   frequency: Frequency
   start_url: string | null
@@ -45,14 +49,27 @@ type LoadState =
  *
  * The two refusals the endpoint itself raises are shown in the page's own
  * language: 409 (no website import to replay) and 503 (turning on while
- * background jobs are unavailable); their `detail` is fixed English text.
+ * scheduled updates are unavailable, with `detail.code` saying why).
  * Any other failure shows its `detail` when that is a string.
  */
 function saveErrorMessage(status: number, body: unknown, t: Translate): string {
-  if (status === 409) return t("kb.recrawl.noSource")
-  if (status === 503) return t("kb.recrawl.unavailable")
   const detail = (body as { detail?: unknown } | null)?.detail
+  if (status === 409) return t("kb.recrawl.noSource")
+  if (status === 503) {
+    const code = (detail as { code?: unknown } | null)?.code
+    return unavailableMessage(code === "dispatcher_disabled" ? code : null, t)
+  }
   return typeof detail === "string" && detail ? detail : t("kb.recrawl.saveFailed")
+}
+
+/**
+ * The notice for unavailable scheduled updates. Without a known reason (an
+ * older server) it keeps the background-jobs wording.
+ */
+function unavailableMessage(reason: UnavailableReason | null | undefined, t: Translate): string {
+  return reason === "dispatcher_disabled"
+    ? t("kb.recrawl.unavailableDispatcher")
+    : t("kb.recrawl.unavailable")
 }
 
 interface KbRecrawlScheduleSectionProps {
@@ -146,7 +163,7 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
   }
 
   const { schedule } = state
-  // While background jobs are unavailable the choice is the current frequency
+  // While scheduled updates are unavailable the choice is the current frequency
   // or "off": a schedule that is already on can still be turned off.
   const selectable: Frequency[] = schedule.available
     ? ["off", "daily", "weekly"]
@@ -183,7 +200,9 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
         </div>
 
         {!schedule.available && (
-          <p className="text-sm text-muted-foreground">{t("kb.recrawl.unavailable")}</p>
+          <p className="text-sm text-muted-foreground">
+            {unavailableMessage(schedule.unavailable_reason, t)}
+          </p>
         )}
 
         {!schedule.source_available ? (

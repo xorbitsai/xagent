@@ -50,6 +50,7 @@ const URL = "http://api.local/api/kb/collections/demo%20kb/recrawl-schedule"
 
 const BASE = {
   available: true,
+  unavailable_reason: null,
   source_available: true,
   frequency: "off",
   start_url: "https://help.example.com/en/",
@@ -103,8 +104,20 @@ describe("KbRecrawlScheduleSection", () => {
     expect(await screen.findByText("kb.recrawl.loadFailed")).toBeTruthy()
   })
 
+  it.each([
+    ["queue_unavailable", "kb.recrawl.unavailable", "kb.recrawl.unavailableDispatcher"],
+    ["dispatcher_disabled", "kb.recrawl.unavailableDispatcher", "kb.recrawl.unavailable"],
+    // An older server sends no reason: the background-jobs wording stays.
+    [undefined, "kb.recrawl.unavailable", "kb.recrawl.unavailableDispatcher"],
+  ])("explains the unavailable reason %s", async (reason, expected, absent) => {
+    apiRequestMock.mockResolvedValue(response({ ...BASE, available: false, unavailable_reason: reason }))
+    renderSection()
+    expect(await screen.findByText(expected)).toBeTruthy()
+    expect(screen.queryByText(absent)).toBeNull()
+  })
+
   it("offers only off when background jobs are unavailable and nothing is scheduled", async () => {
-    apiRequestMock.mockResolvedValue(response({ ...BASE, available: false }))
+    apiRequestMock.mockResolvedValue(response({ ...BASE, available: false, unavailable_reason: "queue_unavailable" }))
     renderSection()
     await screen.findByTestId("frequency")
     expect(optionValues()).toEqual(["off"])
@@ -249,8 +262,15 @@ describe("KbRecrawlScheduleSection", () => {
       "This knowledge base has no website import yet. Import from a website once, then turn on scheduled updates.",
       "kb.recrawl.noSource",
     ],
+    [503, { code: "queue_unavailable", message: "Background job queue is unavailable" }, "kb.recrawl.unavailable"],
+    [
+      503,
+      { code: "dispatcher_disabled", message: "Scheduled updates are turned off on this server, so they cannot be turned on." },
+      "kb.recrawl.unavailableDispatcher",
+    ],
+    // An older server sends a plain string.
     [503, "Background job queue is unavailable", "kb.recrawl.unavailable"],
-  ])("shows a translated message on a %s save refusal", async (status, detail, expected) => {
+  ])("shows a translated message on a %s save refusal (%j)", async (status, detail, expected) => {
     apiRequestMock.mockResolvedValueOnce(response(BASE))
     renderSection()
     fireEvent.change(await screen.findByTestId("frequency"), { target: { value: "weekly" } })
@@ -258,7 +278,8 @@ describe("KbRecrawlScheduleSection", () => {
     fireEvent.click(screen.getByText("kb.recrawl.save"))
     // The 409 key is also the no-source hint; with a source it appears only as the error.
     expect(await screen.findByText(expected, { selector: "p.text-destructive" })).toBeTruthy()
-    expect(screen.queryByText(detail)).toBeNull()
+    const shown = typeof detail === "string" ? detail : detail.message
+    expect(screen.queryByText(shown)).toBeNull()
     expect(toastSuccessMock).not.toHaveBeenCalled()
   })
 

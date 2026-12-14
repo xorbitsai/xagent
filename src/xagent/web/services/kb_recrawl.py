@@ -121,16 +121,26 @@ def _find_row(db: Session, collection: str) -> Schedule | None:
 # ---- availability ----------------------------------------------------------
 
 
-def recrawl_available() -> bool:
-    """Whether a schedule can be turned on right now (blocking; run in a thread).
+UNAVAILABLE_DISPATCHER_DISABLED = "dispatcher_disabled"
+UNAVAILABLE_QUEUE = "queue_unavailable"
+
+
+def recrawl_unavailable_reason() -> str | None:
+    """Why a schedule cannot be turned on right now, or None when it can.
+
+    Blocking; run in a thread. The dispatcher setting is checked first, so a
+    disabled dispatcher reports ``dispatcher_disabled`` without probing the
+    queue: background imports may still work then, only scheduled ones do not.
 
     The queue condition is the one behind ``/api/jobs/capabilities``'
     ``kb_ingest_mode == "celery"``, because the client falls back to a
     synchronous import, which records nothing, whenever that says otherwise.
     """
-    return bool(get_trigger_dispatcher_enabled()) and (
-        is_background_job_enqueue_available(check_worker=True)
-    )
+    if not get_trigger_dispatcher_enabled():
+        return UNAVAILABLE_DISPATCHER_DISABLED
+    if not is_background_job_enqueue_available(check_worker=True):
+        return UNAVAILABLE_QUEUE
+    return None
 
 
 # ---- settings endpoint -----------------------------------------------------

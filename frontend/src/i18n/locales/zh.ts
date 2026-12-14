@@ -3015,6 +3015,7 @@ const zh = {
       saveFailed: "保存定时更新失败",
       loadFailed: "加载定时更新设置失败",
       unavailable: "后台任务暂时不可用，现在不能开启定时更新",
+      unavailableDispatcher: "这台服务器关闭了定时更新功能，所以不能开启定时更新。从网页导入仍然可以正常使用",
       noSource: "先用「从网页导入」导入一次，就能开启定时更新",
       startUrl: "起始网址",
       maxPages: "最多页数",

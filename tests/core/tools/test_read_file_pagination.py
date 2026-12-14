@@ -168,7 +168,9 @@ def next_offset(page: str) -> int | None:
     footer = page_footer(page)
     assert footer is not None, page[:200]
     match = re.fullmatch(
-        r"\[continues: next_offset=(\d+)\] More text follows\.", footer
+        r"\[continues: next_offset=(\d+)\] "
+        r"(?:More text follows|The rest was already returned)\.",
+        footer,
     )
     assert match is not None, footer
     return int(match.group(1))
@@ -513,8 +515,11 @@ class TestContinuingAnExtraction:
         back = await tool.run_json_async({"file_path": "report.md", "offset": 0})
 
         header = back.split("\n", 1)[0]
-        assert "0 characters after it NOT yet returned by any page" in header
+        assert "The text after this page has already been returned" in header
+        assert "read to the last page" not in header
         assert f"{len(text)} of {len(text)} (100%)" in header
+        assert back.endswith("The rest was already returned.")
+        assert next_offset(back) == next_offset(pages[0])
         assert page_body(back) == page_body(pages[0])
         assert "NOT been returned" not in pages[-1]
 

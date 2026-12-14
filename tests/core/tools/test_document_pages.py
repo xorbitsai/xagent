@@ -100,14 +100,14 @@ class TestFormatPage:
         header = page.split("\n", 1)[0]
         assert "characters 11334 to 22668" in header
         assert "of 112603" in header
-        assert "89935 characters after it NOT yet returned by any page" in header
+        assert "89935 characters after this page have NOT yet been returned" in header
         assert "about 8 more reads" in header
         assert "For a whole-document summary or answer, read to the last page" in header
         assert "next page: read_file(same file_path, offset=22668)" in header
         assert "reuses the extracted text" in header
         assert "no parser, code, shell, sandbox or re-upload needed" in header
         assert "Pages returned cover 22668 of 112603 (20%)" in header
-        assert "If you answer from part of it, say which part" in header
+        assert "If you answer from part of the document, say which part" in header
         assert page.endswith(
             "\nbody text\n[continues: next_offset=22668] More text follows."
         )
@@ -155,7 +155,7 @@ class TestFormatPage:
         assert page == header + "\ntail"
 
     def test_a_page_read_again_counts_only_the_text_still_unread(self) -> None:
-        """Going back to a page does not call text already delivered unread."""
+        """Going back once every character is returned asks for no more reads."""
         page = format_page(
             "body text",
             0,
@@ -168,10 +168,37 @@ class TestFormatPage:
         )
 
         header = page.split("\n", 1)[0]
-        assert "0 characters after it NOT yet returned by any page" in header
-        assert "about 0 more reads" in header
+        assert "The text after this page has already been returned" in header
         assert "112603 of 112603 (100%)" in header
-        assert "[continues: next_offset=11334] More text follows." in page
+        assert "read to the last page" not in header
+        assert "NOT" not in header
+        assert page.endswith(
+            "\nbody text\n[continues: next_offset=11334] The rest was already returned."
+        )
+        assert "More text follows" not in page
+
+    def test_a_page_with_the_rest_returned_names_the_text_skipped_before_it(
+        self,
+    ) -> None:
+        """Text never returned before the page is named, as on a last page."""
+        page = format_page(
+            "body text",
+            11_334,
+            22_668,
+            112_603,
+            11_334,
+            delivered=101_269,
+            unseen=0,
+            incomplete=False,
+        )
+
+        header = page.split("\n", 1)[0]
+        assert "The text after this page has already been returned" in header
+        assert (
+            "The other 11334 characters have NOT been returned in any page; read "
+            "them before a whole-document answer" in header
+        )
+        assert "read to the last page" not in header
 
     def test_the_incomplete_note_is_added_only_when_asked_for(self) -> None:
         """A later page carries the note only when the caller asks for it."""
@@ -274,14 +301,29 @@ class TestMaxPageOverhead:
             unseen=total - 1,
             incomplete=True,
         )
+        rest_returned = format_page(
+            body,
+            total - budget - 1,
+            total - 1,
+            total,
+            budget,
+            delivered=budget,
+            unseen=0,
+            incomplete=True,
+        )
 
         assert len(str(total)) == 9
         assert len(final) <= limit
         assert len(middle) <= limit
+        assert len(rest_returned) <= limit
 
     def test_the_allowance_leaves_most_of_the_limit_for_text(self) -> None:
         """The furniture is small next to the page it decorates."""
         assert 400 < max_page_overhead() < 1_000
+
+    def test_paging_still_starts_at_a_limit_of_1_695_or_below(self) -> None:
+        """Deployments whose output limit is 1,695 or more keep paging documents."""
+        assert max_page_overhead() <= 695
 
 
 class TestDocumentPageHold:

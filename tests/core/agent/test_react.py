@@ -14762,31 +14762,36 @@ def test_react_repeated_guard_marks_paged_runs() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" in prompt
-    assert "more pages may exist" in prompt
     assert (
-        "Stop paging once the results in context hold the data the latest user "
-        "request needs, such as a requested sample or first N items" in prompt
+        "The tool's own pagination and truncation guidance takes precedence over "
+        "this paragraph" in prompt
     )
     assert (
-        "needs the whole list or document, such as a summary of it, needs every page"
-        in prompt
-    )
-    assert "The tool's own pagination and truncation guidance comes first" in prompt
-    assert (
-        "The latest result has not reached the end while the tool's own paging "
-        "fields or notes give a next offset, cursor, or page, or say more follows, "
-        "even if the page is short or states a total, unless they also say there is "
-        "no next page" in prompt
+        "to fetch the next page only while the latest user request needs data the "
+        "results in context do not hold yet and more pages exist or may exist" in prompt
     )
     assert (
-        "where the tool's guidance does not say differently, a short or empty page, "
-        "a no-next-page marker, or a total the results have reached shows the end"
+        "A request for the whole list or document, such as a summary of it, needs "
+        "every page" in prompt
+    )
+    assert (
+        "once the results hold what the request needs, such as a requested sample "
+        "or first N items, stop paging and go on with any other work it asks for"
         in prompt
     )
     assert (
-        "fetch the next page while the data the request needs is not yet in hand"
-        in prompt
+        "More pages exist when the latest result's paging fields or notes give a "
+        "next offset, cursor, or page, or say more follows, even if the page is "
+        "short or states a total, unless they also say there is no next page" in prompt
     )
+    assert (
+        "a short or empty page, a no-next-page marker, or a total the results have "
+        "reached means no more pages exist" in prompt
+    )
+    assert "a full page with no paging fields means more pages may exist" in prompt
+    assert "comes first" not in prompt
+    assert "explicit total" not in prompt
+    assert "no total or last-page marker" not in prompt
 
 
 @pytest.mark.parametrize(

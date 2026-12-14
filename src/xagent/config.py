@@ -220,6 +220,8 @@ LLM_RETRY_DEADLINE_SECONDS = "XAGENT_LLM_RETRY_DEADLINE_SECONDS"
 LLM_CAPACITY_MAX_ATTEMPTS = "XAGENT_LLM_CAPACITY_MAX_ATTEMPTS"
 AUTO_PRIMARY_MAX_ATTEMPTS = "XAGENT_AUTO_PRIMARY_MAX_ATTEMPTS"
 AUTO_CANDIDATE_COOLDOWN_SECONDS = "XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS"
+AUTO_CALL_DEADLINE_SECONDS = "XAGENT_AUTO_CALL_DEADLINE_SECONDS"
+AUTO_PRIMARY_DEADLINE_SECONDS = "XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS"
 LLM_STREAM_EMPTY_DELTA_LIMIT = "XAGENT_LLM_STREAM_EMPTY_DELTA_LIMIT"
 LLM_STREAM_DEGENERATE_WINDOW = "XAGENT_LLM_STREAM_DEGENERATE_WINDOW"
 LLM_STREAM_DEGENERATE_MAX_PERIOD = "XAGENT_LLM_STREAM_DEGENERATE_MAX_PERIOD"
@@ -4883,6 +4885,53 @@ def get_auto_candidate_cooldown_seconds() -> float:
     """
     cooldown = _get_positive_float_env(AUTO_CANDIDATE_COOLDOWN_SECONDS, 300.0)
     return 300.0 if cooldown is None else cooldown
+
+
+def get_auto_call_deadline_seconds() -> float | None:
+    """Get the wall-clock limit for one configured Auto call that can fail over.
+
+    Covers the routed candidate's attempts, its retries and the failover: the
+    model that serves the call last is cancelled when this runs out, and the
+    call fails with a timeout. Applies only while the call can still move to a
+    fallback; a call that cannot move is not limited.
+
+    Priority:
+        1. XAGENT_AUTO_CALL_DEADLINE_SECONDS environment variable
+        2. 120
+
+    Returns:
+        Seconds allowed for one call, or ``None`` when set to 0, which turns
+        the limit off. Other invalid or non-positive values fall back to the
+        default.
+    """
+    raw = (os.getenv(AUTO_CALL_DEADLINE_SECONDS) or "").strip()
+    try:
+        if raw and float(raw) == 0:
+            return None
+    except ValueError:
+        pass  # logged by the helper below, which falls back to the default
+    deadline = _get_positive_float_env(AUTO_CALL_DEADLINE_SECONDS, 120.0)
+    return 120.0 if deadline is None else deadline
+
+
+def get_auto_primary_deadline_seconds() -> float:
+    """Get how long a configured Auto model that can still fail over may run.
+
+    When it runs out, that model's attempt is cancelled and the call moves to
+    the next model, which gets what is left of
+    ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``. A value at or above the call
+    deadline leaves the fallback no time.
+
+    Priority:
+        1. XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS environment variable
+        2. 60
+
+    Returns:
+        Seconds allowed per model that can still fail over; invalid or
+        non-positive values fall back to the default.
+    """
+    deadline = _get_positive_float_env(AUTO_PRIMARY_DEADLINE_SECONDS, 60.0)
+    return 60.0 if deadline is None else deadline
 
 
 def get_llm_stream_empty_delta_limit() -> int:

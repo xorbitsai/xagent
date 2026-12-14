@@ -20,7 +20,9 @@ credential, missing model) is sent once more to the fallback, and -- except
 after a rate limit -- that configured candidate is skipped in favour of the
 fallback for a cooldown (``XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS``, per
 process). A stream fails over
-only before its first chunk. A failure the request itself caused (context
+only before its first chunk. While a configured Auto call can still move, it
+also runs against a wall-clock deadline (``auto_deadline``): a slow model is
+cancelled and the call moves on. A failure the request itself caused (context
 length, an invalid request, a tool-protocol violation, a refusal that names
 the output budget) never fails over.
 
@@ -102,6 +104,7 @@ from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
 from ..task_context import model_call_task_id
 from ..types import ChunkType, StreamChunk
+from .auto_deadline import AutoCallDeadline
 from .base import BaseLLM, ChatRequestIdentity
 from .call_boundary import (
     CREDENTIAL_REJECTED,
@@ -655,6 +658,13 @@ class RouterLLM(BaseLLM):
             preferred_input_modalities=required_input_modalities,
             advisory_input_modalities=advisory_input_modalities,
         )
+        # Only a call that can move lets its candidate give up early: after
+        # fewer attempts, and (configured Auto) after its share of the deadline.
+        failover_available = await self._can_fail_over(
+            model_id, downstream, required_input_modalities
+        )
+        if failover_available:
+            downstream = self._resolve_downstream(model_id, failover_available=True)
         fallback_model = self._failover_model(model_id, required_input_modalities)
         if fallback_model is not None and self._cooling_down(downstream):
             logger.warning(
@@ -672,6 +682,7 @@ class RouterLLM(BaseLLM):
             else:
                 model_id = fallback_model
             fallback_model = None
+            failover_available = False
         context_window = await self._context_window_for(model_id, downstream)
         input_modalities = (
             await asyncio.to_thread(self._known_input_modalities, model_id)
@@ -685,6 +696,7 @@ class RouterLLM(BaseLLM):
             context_window=context_window,
             input_modalities=input_modalities,
             fallback_model=fallback_model,
+            failover_available=failover_available,
         )
 
     async def _prepare_sequential_failover(
@@ -736,6 +748,7 @@ class RouterLLM(BaseLLM):
             context_window=context_window,
             input_modalities=input_modalities,
             fallback_models=remaining,
+            failover_available=await self._any_fallback_fits(context_window, remaining),
         )
 
     async def _context_window_for(
@@ -808,10 +821,7 @@ class RouterLLM(BaseLLM):
                 select_kwargs["candidates"] = candidates
             model_id = await self._select_model(prompt, **select_kwargs)
             logger.info("xrouter selected routing profile %s", model_id)
-        downstream = self._resolve_downstream(model_id)
-        if await self._can_fail_over(model_id, downstream, preferred_input_modalities):
-            downstream = self._resolve_downstream(model_id, failover_available=True)
-        return model_id, downstream
+        return model_id, self._resolve_downstream(model_id)
 
     async def _can_fail_over(
         self,
@@ -829,17 +839,26 @@ class RouterLLM(BaseLLM):
         fallback_model = self._failover_model(model_id, required_input_modalities)
         if fallback_model is None:
             return False
-        try:
-            fallback = self._resolve_downstream(fallback_model)
-        except Exception:  # noqa: BLE001 - no fallback means no early give-up
-            return False
-        fallback_window = await self._context_window_for(fallback_model, fallback)
         window = await self._context_window_for(model_id, downstream)
-        return not (
-            fallback_window is not None
-            and window is not None
-            and fallback_window < window
-        )
+        return await self._any_fallback_fits(window, (fallback_model,))
+
+    async def _any_fallback_fits(
+        self, window: int | None, fallbacks: Sequence[str]
+    ) -> bool:
+        """Whether one of ``fallbacks`` would take a call sized for ``window``.
+
+        ``_ResolvedRouterLLM._fail_over``'s own checks: a fallback that does
+        not build, or whose known window is smaller, is passed over.
+        """
+        for fallback_model in fallbacks:
+            try:
+                fallback = self._resolve_downstream(fallback_model)
+            except Exception:  # noqa: BLE001 - one that does not build is passed over
+                continue
+            fallback_window = await self._context_window_for(fallback_model, fallback)
+            if window is None or fallback_window is None or fallback_window >= window:
+                return True
+        return False
 
     def _eligible_candidates(self) -> tuple[str, ...] | None:
         """Routed candidates left after ``XAGENT_XROUTER_EXCLUDED_MODELS``.
@@ -1218,12 +1237,18 @@ class _ResolvedRouterLLM(BaseLLM):
         input_modalities: tuple[str, ...],
         fallback_model: str | None = None,
         fallback_models: tuple[str, ...] = (),
+        failover_available: bool = False,
     ) -> None:
         self._router = router
         self._input_modalities = input_modalities
         self._fallback_models = (
             (fallback_model,) if fallback_model is not None else fallback_models
         )
+        # Whether a failure can move this call to a model that will take it:
+        # the routing decision that also limits the bound model's attempts,
+        # or, in sequential mode, whether a later candidate fits the call.
+        # Only then does the call deadline cut the bound model early.
+        self._failover_available = failover_available
         self._attempted_models = [selected_model]
         self.context_window = context_window
         self._forced_tool_choice_supported = True
@@ -1284,17 +1309,21 @@ class _ResolvedRouterLLM(BaseLLM):
                 _logged_error(error),
             )
 
-    async def _fail_over(self, error: BaseException) -> bool:
+    async def _fail_over(
+        self, error: BaseException, deadline: AutoCallDeadline | None = None
+    ) -> bool:
         """Move to the fallback after ``error``; whether the call may go again.
 
         A fallback with a known window smaller than the one this call was
         sized for is not used for it: the transcript may not fit, and a
         context-length failure ends the task where the original availability
         failure can be resumed. The cooldown still starts, so the next call
-        goes to the fallback and is compacted for its window first.
+        goes to the fallback and is compacted for its window first. Nor does
+        the call move once ``deadline`` is out: the fallback would only be
+        cancelled at once.
         """
         failure_code = self._record_failure(error)
-        if failure_code is None:
+        if failure_code is None or (deadline is not None and deadline.expired()):
             return False
         failed_model = self._selected_model
         while self._fallback_models:
@@ -1341,8 +1370,34 @@ class _ResolvedRouterLLM(BaseLLM):
             self._bind(fallback, fallback_model)
             if fallback_window is not None:
                 self.context_window = fallback_window
+            self._failover_available = await self._router._any_fallback_fits(
+                self.context_window, self._fallback_models
+            )
             return True
+        # Every fallback is used up: a later call on this model cannot move.
+        self._failover_available = False
         return False
+
+    def _call_deadline(self) -> AutoCallDeadline | None:
+        """Start the clock for one call, or ``None`` when it has no deadline.
+
+        Per call, not per object: a prepared model may serve several calls.
+        Only configured Auto, and only while the call can move: a call with
+        nowhere to move keeps running as before.
+        """
+        if not self._failover_available or not self._router.uses_configured_candidates:
+            return None
+        return AutoCallDeadline.start()
+
+    def _bounded(
+        self, deadline: AutoCallDeadline | None
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """Limit the current model's work to its share of ``deadline``."""
+        if deadline is None:
+            return contextlib.nullcontext()
+        return deadline.bound(
+            self._selected_model, failover_available=self._failover_available
+        )
 
     def _add_exhaustion_note(self, error: BaseException) -> None:
         if not self._router.uses_sequential_failover or len(self._attempted_models) < 2:
@@ -1410,15 +1465,17 @@ class _ResolvedRouterLLM(BaseLLM):
         tool_choice: str | dict[str, Any] | None,
         kwargs: dict[str, Any],
     ) -> str | dict[str, Any]:
+        deadline = self._call_deadline()
         while True:
             try:
-                return await self._method(method)(
-                    messages,
-                    tool_choice=self.compatible_tool_choice(tool_choice),
-                    **kwargs,
-                )
+                async with self._bounded(deadline):
+                    return await self._method(method)(
+                        messages,
+                        tool_choice=self.compatible_tool_choice(tool_choice),
+                        **kwargs,
+                    )
             except Exception as exc:
-                if await self._fail_over(exc):
+                if await self._fail_over(exc, deadline):
                     continue
                 self._add_exhaustion_note(exc)
                 raise
@@ -1498,6 +1555,7 @@ class _ResolvedRouterLLM(BaseLLM):
             output_config=output_config,
             **kwargs,
         )
+        deadline = self._call_deadline()
         while True:
             stream = self._downstream.stream_chat(
                 messages,
@@ -1508,12 +1566,21 @@ class _ResolvedRouterLLM(BaseLLM):
             try:
                 started = False
                 try:
-                    async for chunk in stream:
+                    chunks = aiter(stream)
+                    while True:
+                        # Only the wait for the first chunk is bounded: a
+                        # stream can move only before it, and one that has
+                        # started is not cut.
+                        async with self._bounded(None if started else deadline):
+                            try:
+                                chunk = await anext(chunks)
+                            except StopAsyncIteration:
+                                break
                         raw = getattr(chunk, "raw", None)
                         if getattr(
                             chunk, "type", None
                         ) == ChunkType.ERROR and isinstance(raw, BaseException):
-                            if not started and await self._fail_over(raw):
+                            if not started and await self._fail_over(raw, deadline):
                                 failed_over = True
                                 break
                             if started:
@@ -1524,7 +1591,7 @@ class _ResolvedRouterLLM(BaseLLM):
                     if started:
                         self._record_failure(exc)
                         raise
-                    if not await self._fail_over(exc):
+                    if not await self._fail_over(exc, deadline):
                         self._add_exhaustion_note(exc)
                         raise
                     failed_over = True

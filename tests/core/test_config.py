@@ -3387,6 +3387,51 @@ class TestLlmRetryBudgetConfig:
         monkeypatch.setenv("XAGENT_AUTO_CANDIDATE_COOLDOWN_SECONDS", value)
         assert get_auto_candidate_cooldown_seconds() == 300.0
 
+    def test_auto_call_deadline_default(self, monkeypatch):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.delenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", raising=False)
+        assert get_auto_call_deadline_seconds() == 120.0
+
+    def test_auto_call_deadline_env_override(self, monkeypatch):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "90.5")
+        assert get_auto_call_deadline_seconds() == 90.5
+
+    @pytest.mark.parametrize("value", ["0", "0.0", " 0 "])
+    def test_auto_call_deadline_zero_turns_it_off(self, monkeypatch, value):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", value)
+        assert get_auto_call_deadline_seconds() is None
+
+    @pytest.mark.parametrize("value", ["", "not-a-number", "-3", "nan", "inf"])
+    def test_auto_call_deadline_rejects_unusable_values(self, monkeypatch, value):
+        from xagent.config import get_auto_call_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", value)
+        assert get_auto_call_deadline_seconds() == 120.0
+
+    def test_auto_primary_deadline_default(self, monkeypatch):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.delenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", raising=False)
+        assert get_auto_primary_deadline_seconds() == 60.0
+
+    def test_auto_primary_deadline_env_override(self, monkeypatch):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", "45.5")
+        assert get_auto_primary_deadline_seconds() == 45.5
+
+    @pytest.mark.parametrize("value", ["", "not-a-number", "0", "-3", "nan", "inf"])
+    def test_auto_primary_deadline_rejects_unusable_values(self, monkeypatch, value):
+        from xagent.config import get_auto_primary_deadline_seconds
+
+        monkeypatch.setenv("XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS", value)
+        assert get_auto_primary_deadline_seconds() == 60.0
+
 
 class TestConnectorProbeUsersConfig:
     def test_connector_probe_users_unset(self, monkeypatch):

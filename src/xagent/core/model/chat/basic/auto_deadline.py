@@ -1,0 +1,101 @@
+"""Wall-clock deadline for a configured Auto call that can fail over (#4246).
+
+Nothing else bounds how long one model call runs. The provider timeout is per
+read, so a model that answers slowly never trips it. The retry loop's own
+deadline (``XAGENT_LLM_RETRY_DEADLINE_SECONDS``) only decides whether another
+attempt may start. A fallback then brings a full retry loop of its own. So a
+slow routed candidate could hold a call for about six minutes before the
+fallback saw it.
+
+Here one clock runs per call. A model that the call can still move away from
+is cancelled after ``XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS``. The router reads
+that as a provider timeout: the call moves on and the candidate cools down.
+The model that serves the call last is cancelled when
+``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` runs out, and the call fails with a
+timeout.
+
+Cancelling stops the provider request where the adapter can stop it. An
+adapter that reads in a worker thread (native Bedrock ``chat``) abandons that
+read instead, and the read runs out on the adapter's own timeout.
+
+``..stream_deadline`` bounds one stream wait the same way. This one is a
+context manager around a whole attempt, and raises its own ``TimeoutError``
+subclass so the router can tell its cut from a provider's.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+
+from .....config import (
+    get_auto_call_deadline_seconds,
+    get_auto_primary_deadline_seconds,
+)
+from ..exceptions import LLMTimeoutError
+
+
+class AutoCallDeadlineExceeded(LLMTimeoutError, TimeoutError):
+    """A configured Auto model ran out of its share of the call's deadline.
+
+    Read as a provider timeout in both places that decide what a timeout
+    means. As a ``TimeoutError``, ``classify_provider_failure`` codes it
+    ``timeout``, which moves the call and starts the candidate cooldown. As an
+    ``LLMTimeoutError``, ``retry_on`` accepts it, so a call that ran out
+    entirely ends its task resumably, as a provider's own timeout does.
+    """
+
+
+class AutoCallDeadline:
+    """The clock for one Auto call: when it ends, and what one model may use."""
+
+    def __init__(self, *, total_seconds: float, primary_seconds: float) -> None:
+        self._total_seconds = total_seconds
+        self._primary_seconds = primary_seconds
+        self._end = asyncio.get_running_loop().time() + total_seconds
+
+    @classmethod
+    def start(cls) -> AutoCallDeadline | None:
+        """Start one call's clock, or return ``None`` when the limit is off."""
+        total = get_auto_call_deadline_seconds()
+        if total is None:
+            return None
+        return cls(
+            total_seconds=total,
+            primary_seconds=get_auto_primary_deadline_seconds(),
+        )
+
+    def expired(self) -> bool:
+        """Whether the whole call is out of time, so no next model gets any."""
+        return asyncio.get_running_loop().time() >= self._end
+
+    @contextlib.asynccontextmanager
+    async def bound(
+        self, model: str, *, failover_available: bool
+    ) -> AsyncIterator[None]:
+        """Cancel the body when ``model``'s share of the call runs out.
+
+        A model the call can still move away from gets the primary limit, cut
+        to what is left of the call. The last model gets what is left. Only
+        this bound's own expiry becomes :class:`AutoCallDeadlineExceeded`: a
+        cancellation from outside, or a ``TimeoutError`` the model raised
+        itself, propagates unchanged.
+        """
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        when = self._end
+        if failover_available:
+            when = min(when, now + self._primary_seconds)
+        timeout = asyncio.timeout_at(when)
+        try:
+            async with timeout:
+                yield
+        except TimeoutError as exc:
+            if not timeout.expired():
+                raise
+            raise AutoCallDeadlineExceeded(
+                f"Auto model {model} gave no answer within "
+                f"{max(when - now, 0.0):.3g}s "
+                f"(the call's limit is {self._total_seconds:.3g}s)"
+            ) from exc

@@ -251,11 +251,16 @@ class FindAppConnectionTool(AbstractBaseTool):
         return None
 
 
-@register_tool(selection_gate="intrinsic")
+@register_tool(selection_gate="intrinsic_zero_tools")
 async def create_find_app_connection_tool(
     config: WebToolConfig,
 ) -> list[AbstractBaseTool]:
-    """Offer the tool only when a host set a resolver and the run can pause."""
+    """Offer the tool only when a host set a resolver and the run can pause.
+
+    Also offered to an agent with no tools selected (``tool_categories == []``,
+    the builder's default for a new agent): the tool grants no data access, it
+    only asks the owner to connect an app.
+    """
     resolver = get_connector_resolver_hook()
     if resolver is None:
         return []

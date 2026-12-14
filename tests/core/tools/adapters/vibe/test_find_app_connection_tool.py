@@ -594,3 +594,138 @@ async def test_batch_resumed_by_the_other_tools_answer(connected: bool) -> None:
     ]
     record = resumed._record_for_tool_call_id("c-connect")
     assert record.status == ("completed" if connected else "waiting_for_user")
+
+
+class _PipelineConfig(_Config):
+    """Config carrying what ``ToolFactory.create_all_tools`` reads."""
+
+    def __init__(self, spec: Any, parent_task_id: str | None = None) -> None:
+        super().__init__(parent_task_id)
+        self._spec = spec
+
+    def get_tool_selection_spec(self) -> Any:
+        return self._spec
+
+    def get_sandbox(self) -> None:
+        return None
+
+    def get_workspace_config(self) -> None:
+        return None
+
+    def get_max_output_length(self) -> None:
+        return None
+
+    def get_max_field_count(self) -> None:
+        return None
+
+    def get_max_recursion_depth(self) -> None:
+        return None
+
+
+async def _built_names(spec: Any, parent_task_id: str | None = None) -> list[str]:
+    from xagent.core.tools.adapters.vibe.factory import ToolFactory
+
+    tools = await ToolFactory.create_all_tools(
+        _PipelineConfig(spec, parent_task_id),  # type: ignore[arg-type]
+        apply_user_override_filter=False,
+    )
+    return [t.name for t in tools]
+
+
+async def _built_tool(spec: Any) -> FindAppConnectionTool:
+    from xagent.core.tools.adapters.vibe.factory import ToolRegistry
+
+    tools = await ToolRegistry.create_registered_tools(
+        _PipelineConfig(spec)  # type: ignore[arg-type]
+    )
+    [tool] = tools
+    assert isinstance(tool, FindAppConnectionTool)
+    return tool
+
+
+@pytest.mark.asyncio
+async def test_zero_tools_agent_with_a_resolver_gets_exactly_this_tool(
+    _clean_hook,
+) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    connector_resolver.set_connector_resolver_hook(FakeResolver())
+    spec = ToolSelectionSpec.from_raw(tool_categories=[])
+    assert await _built_names(spec) == ["find_app_connection"]
+
+
+@pytest.mark.asyncio
+async def test_zero_tools_agent_without_a_resolver_gets_nothing(_clean_hook) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    spec = ToolSelectionSpec.from_raw(tool_categories=[])
+    assert await _built_names(spec) == []
+
+
+@pytest.mark.asyncio
+async def test_zero_tools_agent_still_excludes_other_intrinsic_tools(
+    _clean_hook,
+) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    connector_resolver.set_connector_resolver_hook(FakeResolver())
+    names = await _built_names(ToolSelectionSpec.from_raw(tool_categories=[]))
+    assert "get_current_time" not in names
+    assert "validate_local_time" not in names
+    assert "show_result_card" not in names
+
+
+@pytest.mark.asyncio
+async def test_zero_tools_agent_does_not_offer_the_tool_to_delegated_children(
+    _clean_hook,
+) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    connector_resolver.set_connector_resolver_hook(FakeResolver())
+    spec = ToolSelectionSpec.from_raw(tool_categories=[])
+    assert await _built_names(spec, parent_task_id="p-1") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["widget", "shared_link"])
+async def test_zero_tools_agent_tool_is_still_refused_for_guest_sources(
+    source, _clean_hook
+) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    resolver = FakeResolver()
+    connector_resolver.set_connector_resolver_hook(resolver)
+    spec = ToolSelectionSpec.from_raw(tool_categories=[])
+    tool = await _built_tool(spec)
+    with _source(source):
+        result = await tool.run_json_async({"app_name": "x", "purpose": "y"})
+    assert result["status"] == "unavailable"
+    assert not resolver.requests
+
+
+@pytest.mark.parametrize(
+    "spec_kwargs",
+    [
+        {"explicit_none": True},
+        {"tool_categories": [], "extras_only_when_unconfigured": True},
+        {"tool_categories": ["other"]},
+    ],
+)
+def test_other_ways_to_reach_none_still_admit_nothing(spec_kwargs) -> None:
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    spec = ToolSelectionSpec.from_raw(**spec_kwargs)
+    assert spec.is_none()
+    assert spec.zero_tools_admitted_names() == frozenset()
+    tools = [SimpleNamespace(name="find_app_connection")]
+    assert spec.compute_allowed_names(tools) == frozenset()
+
+
+def test_zero_tools_admitted_set_is_only_this_tool_and_is_intrinsic() -> None:
+    from xagent.core.tools.adapters.vibe.base import (
+        INTRINSIC_TOOL_NAMES,
+        ZERO_TOOLS_ADMITTED_TOOL_NAMES,
+    )
+
+    assert ZERO_TOOLS_ADMITTED_TOOL_NAMES == frozenset({"find_app_connection"})
+    assert ZERO_TOOLS_ADMITTED_TOOL_NAMES <= INTRINSIC_TOOL_NAMES

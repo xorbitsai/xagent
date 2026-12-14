@@ -2,8 +2,10 @@
 
 The database is a real SQLite file, the document index is a real LanceDB
 directory and the stored pages are real files. The only replaced collaborator
-is the crawler's network side: ``Site`` stands in for ``open_probe`` and records
-every address that would have been requested.
+is the crawler's network side. Most tests let ``Site`` stand in for
+``open_probe`` and record every address that would have been requested; one
+test keeps the real ``open_probe`` and ``probe`` and replaces only the
+sessions beneath them.
 """
 
 from __future__ import annotations

@@ -1266,7 +1266,11 @@ def test_removal_failure_keeps_job_succeeded(
         assert pages["error"]
         if failure != "progress-commit":
             assert pages["error"].startswith("RuntimeError: ")
-    if failure != "progress-commit":
+    if failure == "progress-commit":
+        # The page was deleted before the progress commit failed.
+        assert world.row(gone) is None
+        assert pages["deleted_urls"] == [gone.url]
+    else:
         assert world.row(gone) is not None
     # The job's own session must still be usable for the framework's final write.
     mark_job_succeeded(world.db, job, result=outcome)

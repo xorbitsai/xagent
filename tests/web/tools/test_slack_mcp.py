@@ -1382,6 +1382,29 @@ def test_get_channel_history_passes_time_bounds_and_cursor(monkeypatch):
     }
 
 
+def test_get_channel_history_reads_newest_page_when_only_oldest_is_given(monkeypatch):
+    mock_request = Mock(return_value=MockResponse({"ok": True, "messages": []}))
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+    monkeypatch.setattr(slack.time, "time", lambda: 1797208320.5)
+
+    slack.slack_get_channel_history("C0123456789", oldest="1.0")
+    slack.slack_get_channel_history("C0123456789", oldest="1.0", cursor="abc")
+
+    first, second = (c.kwargs["params"] for c in mock_request.call_args_list)
+    assert first["latest"] == "1797208320.500000"
+    assert second["latest"] == "1797208320.500000"
+    assert second["cursor"] == "abc"
+
+
+def test_get_channel_history_leaves_latest_unset_without_oldest(monkeypatch):
+    mock_request = Mock(return_value=MockResponse({"ok": True, "messages": []}))
+    monkeypatch.setattr(slack.requests, "request", mock_request)
+
+    slack.slack_get_channel_history("C0123456789")
+
+    assert "latest" not in mock_request.call_args.kwargs["params"]
+
+
 def test_get_channel_history_reports_error_payload(monkeypatch):
     monkeypatch.setattr(
         slack.requests,

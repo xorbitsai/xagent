@@ -1352,6 +1352,10 @@ def slack_get_channel_history(
             params["oldest"] = oldest
         if latest:
             params["latest"] = latest
+        elif oldest:
+            # With oldest alone Slack pages forward from it, so the first page is the
+            # oldest messages in range; a cursor from that page also expects it.
+            params["latest"] = f"{time.time():.6f}"
         if cursor:
             params["cursor"] = cursor
         result = _request_requiring_membership(

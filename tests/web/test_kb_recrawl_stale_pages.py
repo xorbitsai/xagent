@@ -1405,7 +1405,14 @@ def test_scheduled_job_result_carries_stale_pages(
 
 @pytest.mark.parametrize(
     "failure",
-    ["listing", "egress-gate", "schedule-read", "single-delete", "progress-commit"],
+    [
+        "listing",
+        "egress-gate",
+        "schedule-read",
+        "schedule-read-before-delete",
+        "single-delete",
+        "progress-commit",
+    ],
 )
 def test_removal_failure_keeps_job_succeeded(
     world: World, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -1426,6 +1433,19 @@ def test_removal_failure_keeps_job_succeeded(
             raise RuntimeError("schedule read failed")
 
         monkeypatch.setattr(stale, "get_recrawl_skip_reason", broken_read)
+    elif failure == "schedule-read-before-delete":
+        # The check before the listing succeeds; the one before the delete,
+        # after the page was requested, fails.
+        real_read = stale.get_recrawl_skip_reason
+        requested: list[str] = []
+
+        def read_after_request(payload: dict[str, Any]) -> Optional[str]:
+            if requested:
+                raise RuntimeError("schedule read failed")
+            return real_read(payload)
+
+        monkeypatch.setattr(stale, "get_recrawl_skip_reason", read_after_request)
+        world.site.on_request = requested.append
     elif failure == "progress-commit":
 
         def failing_progress(db: Session, job: BackgroundJob, **_kwargs: Any) -> None:

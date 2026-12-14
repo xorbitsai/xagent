@@ -477,7 +477,8 @@ def remove_stale_web_pages(
 
     ``result`` is the finished scheduled import (success or partial); the pages
     it stored are never examined. The schedule is checked before the
-    candidates are listed and again before each delete. Never raises: an
+    candidates are listed and again before each delete; when no time is left
+    the step is skipped without reading the schedule. Never raises: an
     unexpected error is returned as ``status="failed"`` together with what was
     done up to that point.
     """

@@ -42,6 +42,7 @@ from xagent.web.services.agent_versions import (
     VERSIONED_FIELDS,
     ConfigActor,
     SessionBoundaryError,
+    VersionConflict,
     canonical_value,
     same_value,
 )
@@ -175,7 +176,11 @@ def _runner(db: Session) -> Any:
 
 
 async def _rollback(
-    db: Session, user_id: int, agent_id: int, version_no: int
+    db: Session,
+    user_id: int,
+    agent_id: int,
+    version_no: int,
+    base_version_no: int | None = None,
 ) -> AgentRollbackResult:
     return await agent_rollback.rollback_agent(
         _runner(db),
@@ -184,6 +189,7 @@ async def _rollback(
         agent_id=agent_id,
         version_no=version_no,
         actor=ConfigActor.user(user_id, entry_point="web"),
+        base_version_no=base_version_no,
     )
 
 
@@ -332,6 +338,91 @@ async def test_lock_time_ownership_decides(
             await _rollback(db, owner, agent_id, 1)
     with sqlite_sessions() as db:
         assert [v["kind"] for v in _versions(db, agent_id)] == ["create", "save"]
+
+
+# -- the base version --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("base", "applied"),
+    [(None, True), (3, True), (2, False), (1, False), (4, False)],
+)
+async def test_rollback_with_a_stale_base_is_refused_and_writes_nothing(
+    sessions: sessionmaker[Session], base: int | None, applied: bool
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        _save(db, user_id, agent_id, instructions="v3")
+        before = _state(sessions, agent_id)
+        if applied:
+            result = await _rollback(db, user_id, agent_id, 1, base_version_no=base)
+            assert (result.status, result.version_no) == ("applied", 4)
+        else:
+            with pytest.raises(VersionConflict) as caught:
+                await _rollback(db, user_id, agent_id, 1, base_version_no=base)
+            assert caught.value.current_version_no == 3
+    if not applied:
+        assert _state(sessions, agent_id) == before
+
+
+@pytest.mark.parametrize(
+    "case", ["not_editable", "missing_version", "stale_beats_validate", "validate"]
+)
+async def test_rollback_guard_order(sessions: sessionmaker[Session], case: str) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        other = _user(db, "other")
+        agent_id = _create(
+            db, user_id, knowledge_bases=["gone"], tool_categories=["knowledge"]
+        )
+        _save(db, user_id, agent_id, instructions="v2")
+        _save(db, user_id, agent_id, instructions="v3")
+        if case == "not_editable":
+            _raw_set(db, agent_id, user_id=other)
+        before = _state(sessions, agent_id)
+        expected: dict[str, Any] = {
+            "not_editable": (RollbackAgentNotFound, 1, 1),
+            "missing_version": (RollbackVersionNotFound, 9, 1),
+            "stale_beats_validate": (VersionConflict, 1, 1),
+            "validate": (RollbackRefused, 1, 3),
+        }
+        error, version_no, base = expected[case]
+        with pytest.raises(error):
+            await _rollback(db, user_id, agent_id, version_no, base_version_no=base)
+    assert _state(sessions, agent_id) == before
+
+
+async def test_preview_reads_the_version_number_before_the_row(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        real = agent_rollback._read_target
+        calls: list[int] = []
+
+        def read_after_a_save(*args: Any) -> Any:
+            # The first call is the pre-lock step; the second is the
+            # preview's own read.
+            calls.append(1)
+            if len(calls) == 2:
+                _save(db, user_id, agent_id, instructions="v3")
+            return real(*args)
+
+        monkeypatch.setattr(agent_rollback, "_read_target", read_after_a_save)
+        plan = await _preview(db, user_id, agent_id, 1)
+        monkeypatch.undo()
+
+        assert len(calls) == 2
+        assert plan.current_version_no == 2
+        with pytest.raises(VersionConflict) as caught:
+            await _rollback(
+                db, user_id, agent_id, 1, base_version_no=plan.current_version_no
+            )
+        assert caught.value.current_version_no == 3
 
 
 # -- model slots ------------------------------------------------------------
@@ -839,6 +930,25 @@ async def test_the_cache_is_cleared_after_the_commit(
         await _rollback(db, user_id, agent_id, 1)
 
     assert seen == ["v1"]
+
+
+async def test_rollback_with_a_stale_base_leaves_the_cache(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleared: list[Any] = []
+    monkeypatch.setattr(
+        agent_rollback, "invalidate_agent_cache", lambda *args: cleared.append(args)
+    )
+
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _create(db, user_id)
+        _save(db, user_id, agent_id, instructions="v2")
+        with pytest.raises(VersionConflict):
+            await _rollback(db, user_id, agent_id, 1, base_version_no=1)
+        assert cleared == []
+        await _rollback(db, user_id, agent_id, 1, base_version_no=2)
+        assert len(cleared) == 1
 
 
 async def test_a_gone_connector_beside_an_unshared_one_is_invalid_input(

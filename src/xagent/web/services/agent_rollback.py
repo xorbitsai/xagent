@@ -20,10 +20,13 @@ own Session, so both go through the same steps:
    model slot it would set to a model the key holder or the agent's owner
    cannot put there, as ``PATCH /v1/agents/{id}`` does
    (``_check_slot_models``); the web rollback, like the web save, does not.
+   The preview reads the newest version number before the row.
 3. Rollback only: ``apply_agent_change`` writes the new content as a
    ``rollback`` version restored from N, or nothing when it equals the
-   current content; the function commits, then clears the agent's cached
-   detail. Any failure rolls the transaction back before it propagates.
+   current content. With a base version number, a stale one is refused under
+   the row lock before version N is read again (``VersionConflict``); the
+   function commits, then clears the agent's cached detail. Any failure
+   rolls the transaction back before it propagates.
 
 Who may roll back is who may save: ``OwnedBy`` with the caller's current
 team scope, the predicate of ``AgentStore.update_agent_fields``. Everyone
@@ -259,6 +262,7 @@ def plan_rollback(
     version_no: int,
     user_id: int,
     checks: PrelockChecks,
+    known_current_version_no: int | None = None,
 ) -> RollbackPlan:
     """Decide what restoring ``version`` onto ``row`` writes and what refuses it.
 
@@ -382,7 +386,11 @@ def plan_rollback(
                 )
     return RollbackPlan(
         version_no=int(version_no),
-        current_version_no=current_version_no(db, int(row["id"])),
+        current_version_no=(
+            known_current_version_no
+            if known_current_version_no is not None
+            else current_version_no(db, int(row["id"]))
+        ),
         content=content,
         changed_fields=changed,
         kept_model_slots=kept,
@@ -440,6 +448,10 @@ def preview_rollback_sync(
     checks: PrelockChecks,
 ) -> RollbackPlan:
     """The plan a rollback would follow now; reads only."""
+    # The number is read before the row, so the preview can pair a newer row
+    # with an older number (a confirm with it is then refused and the preview
+    # read again), never an older row with a newer number.
+    known = current_version_no(db, agent_id)
     row, version = _read_target(db, user_id, agent_id, version_no)
     return plan_rollback(
         db,
@@ -448,6 +460,7 @@ def preview_rollback_sync(
         version_no=version_no,
         user_id=user_id,
         checks=checks,
+        known_current_version_no=known,
     )
 
 
@@ -460,17 +473,18 @@ def rollback_agent_sync(
     actor: ConfigActor,
     checks: PrelockChecks,
     check_slot_models: bool = False,
+    base_version_no: int | None = None,
 ) -> AgentRollbackResult:
     """Step 2 and 3 of a rollback, in ``db``'s transaction; commits.
 
     Raises :class:`RollbackAgentNotFound`, :class:`RollbackVersionNotFound`,
-    :class:`RollbackRefused`, or ``SessionBoundaryError`` when a team check
-    ends the transaction, with nothing written; with
-    ``check_slot_models`` (``/v1``) also ``ModelSlotsUnusableError``, after
-    the plan's problems, for the slots it sets to another model
-    (:func:`_assigned_slot_models`), checked for ``user_id`` and the
-    agent's owner as ``PATCH /v1/agents/{id}`` checks them. Any exception
-    rolls the session back first.
+    :class:`RollbackRefused`, ``VersionConflict`` (``agent_versions``), or
+    ``SessionBoundaryError`` when a team check ends the transaction, with
+    nothing written; with ``check_slot_models`` (``/v1``) also
+    ``ModelSlotsUnusableError``, after the plan's problems, for the slots it
+    sets to another model (:func:`_assigned_slot_models`), checked for
+    ``user_id`` and the agent's owner as ``PATCH /v1/agents/{id}`` checks
+    them. Any exception rolls the session back first.
     """
     team_scope = get_agent_team_scope(db, user_id)
     plans: list[RollbackPlan] = []
@@ -508,6 +522,7 @@ def rollback_agent_sync(
             authority=OwnedBy(user_id, team_scope),
             validate=validate,
             restored_from_version_no=int(version_no),
+            base_version_no=base_version_no,
         )
         if applied.status == "not_found":
             raise RollbackAgentNotFound(agent_id)
@@ -605,11 +620,14 @@ async def rollback_agent(
     version_no: int,
     actor: ConfigActor,
     check_slot_models: bool = False,
+    base_version_no: int | None = None,
 ) -> AgentRollbackResult:
     """Restore version ``version_no`` of the agent as a new version.
 
     ``check_slot_models``: see :func:`rollback_agent_sync`; ``/v1`` passes
-    ``True``, the web route leaves it ``False``.
+    ``True``, the web route leaves it ``False``. ``base_version_no`` is the
+    newest version number the caller saw; a stale one raises
+    ``VersionConflict`` with nothing written.
     """
     checks = await _prelock_checks(
         run,
@@ -627,6 +645,7 @@ async def rollback_agent(
             actor=actor,
             checks=checks,
             check_slot_models=check_slot_models,
+            base_version_no=base_version_no,
         )
     )
     return result

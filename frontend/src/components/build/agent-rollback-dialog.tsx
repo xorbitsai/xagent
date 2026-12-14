@@ -18,7 +18,7 @@ import type { TranslationKey } from "@/i18n/translations"
 import { apiRequest } from "@/lib/api-wrapper"
 import { cn, getApiUrl } from "@/lib/utils"
 
-import { fieldLabel, type VersionedField } from "./agent-history-labels"
+import { fieldLabel, modelSlotLabel, type VersionedField } from "./agent-history-labels"
 
 // The agent fields a workforce run's configuration fingerprint covers
 // (`_fingerprint_agent_payload` in src/xagent/web/services/workforce_snapshot.py).
@@ -66,15 +66,31 @@ const PROBLEM_KEYS: Record<string, TranslationKey> = {
   knowledge_bases_not_shared: "builds.editor.history.rollback.problems.knowledgeBasesNotShared",
 }
 
+// Why the team cannot use a refused connector (`_relabel_unshared` in
+// src/xagent/web/services/agent_management.py).
+export const UNSHARED_REASON_KEYS: Record<string, TranslationKey> = {
+  not_shared: "builds.editor.history.rollback.problems.reasons.notShared",
+  disabled: "builds.editor.history.rollback.problems.reasons.disabled",
+  unresolved: "builds.configForm.connectorNotShared.unresolved",
+}
+
 function itemName(item: unknown): string {
   if (item && typeof item === "object" && "name" in item) return String((item as { name: unknown }).name)
   return String(item)
 }
 
+function itemText(t: Translate, item: unknown): string {
+  const name = itemName(item)
+  if (!item || typeof item !== "object" || !("reason" in item)) return name
+  const reason = String((item as { reason: unknown }).reason)
+  if (!Object.prototype.hasOwnProperty.call(UNSHARED_REASON_KEYS, reason)) return name
+  return `${name} — ${t(UNSHARED_REASON_KEYS[reason])}`
+}
+
 export function problemText(t: Translate, problem: RollbackProblem): string {
   const key = PROBLEM_KEYS[problem.code]
   if (!key) return problem.message
-  return t(key, { names: problem.items.map(itemName).join(", ") })
+  return t(key, { names: problem.items.map((item) => itemText(t, item)).join(", ") })
 }
 
 interface AgentRollbackDialogProps {
@@ -135,16 +151,18 @@ export function AgentRollbackDialog({
 
   const keptModelText = (kept: KeptModel, n: number) => {
     const inactive = kept.reason === "inactive"
+    const slot = modelSlotLabel(t, kept.slot)
     const from = modelName(kept.version_model_id, kept.version_model_name)
     if (kept.current_model_id === null || kept.current_model_id === undefined) {
       return t(
         inactive
           ? "builds.editor.history.rollback.keptModelInactiveSlotEmpty"
           : "builds.editor.history.rollback.keptModelSlotEmpty",
-        { n, from },
+        { slot, n, from },
       )
     }
     return t(inactive ? "builds.editor.history.rollback.keptModelInactive" : "builds.editor.history.rollback.keptModel", {
+      slot,
       n,
       from,
       to: modelName(kept.current_model_id, kept.current_model_name),

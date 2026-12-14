@@ -33,6 +33,16 @@ const FIELD_KEYS: Record<VersionedField, TranslationKey> = {
   tool_categories: "builds.editor.history.fields.toolCategories",
 }
 
+// The slots of an agent's `models` (`AGENT_MODEL_KEYS` in
+// src/xagent/core/tools/adapters/vibe/agent_model_resolution.py), labelled as
+// the builder's model selectors are.
+export const MODEL_SLOT_KEYS: Record<string, TranslationKey> = {
+  general: "builds.configForm.model.types.general",
+  small_fast: "builds.configForm.model.types.smallFast",
+  visual: "builds.configForm.model.types.visual",
+  compact: "builds.configForm.model.types.compact",
+}
+
 const KIND_KEYS: Record<string, TranslationKey> = {
   create: "builds.editor.history.kinds.create",
   initial: "builds.editor.history.kinds.initial",
@@ -70,6 +80,11 @@ const ACTION_KEYS: Record<string, TranslationKey> = {
 export function fieldLabel(t: Translate, field: string): string {
   const key = FIELD_KEYS[field as VersionedField]
   return key ? t(key) : field
+}
+
+/** Label of a model slot; a slot it does not know shows its name. */
+export function modelSlotLabel(t: Translate, slot: string): string {
+  return Object.prototype.hasOwnProperty.call(MODEL_SLOT_KEYS, slot) ? t(MODEL_SLOT_KEYS[slot]) : slot
 }
 
 export function kindLabel(t: Translate, kind: string): string {

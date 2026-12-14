@@ -28,8 +28,20 @@ vi.mock("@/contexts/i18n-context", async () => {
   }
 })
 
-import { VERSIONED_FIELDS } from "./agent-history-labels"
-import { AgentRollbackDialog, WORKFORCE_FINGERPRINT_FIELDS, type AgentRollbackPreview } from "./agent-rollback-dialog"
+import type { Translate } from "@/contexts/i18n-context"
+
+import { MODEL_SLOT_KEYS, VERSIONED_FIELDS, modelSlotLabel } from "./agent-history-labels"
+import {
+  AgentRollbackDialog,
+  UNSHARED_REASON_KEYS,
+  WORKFORCE_FINGERPRINT_FIELDS,
+  problemText,
+  type AgentRollbackPreview,
+} from "./agent-rollback-dialog"
+
+// Returns each key with its variables, as the "keys" mode of the mocked context does.
+const keyT = ((key: string, vars?: Record<string, unknown>) =>
+  vars ? `${key}:${JSON.stringify(vars)}` : key) as Translate
 
 const json = (body: unknown, status = 200) =>
   Promise.resolve(new Response(JSON.stringify(body), { status }))
@@ -112,12 +124,12 @@ describe("AgentRollbackDialog", () => {
 
     expect(
       await screen.findByText(
-        'builds.editor.history.rollback.keptModel:{"n":1,"from":"builds.editor.history.rollback.unknownModel:{\\"id\\":\\"4\\"}","to":"gpt-current"}',
+        'builds.editor.history.rollback.keptModel:{"slot":"builds.configForm.model.types.general","n":1,"from":"builds.editor.history.rollback.unknownModel:{\\"id\\":\\"4\\"}","to":"gpt-current"}',
       ),
     ).toBeInTheDocument()
     expect(
       screen.getByText(
-        'builds.editor.history.rollback.keptModelInactiveSlotEmpty:{"n":1,"from":"old-vision"}',
+        'builds.editor.history.rollback.keptModelInactiveSlotEmpty:{"slot":"builds.configForm.model.types.visual","n":1,"from":"old-vision"}',
       ),
     ).toBeInTheDocument()
   })
@@ -161,7 +173,7 @@ describe("AgentRollbackDialog", () => {
     renderDialog()
 
     expect(await screen.findByText("这些连接器已不存在或你看不到：crm")).toBeInTheDocument()
-    expect(screen.getByText("这些连接器没有共享给团队：erp")).toBeInTheDocument()
+    expect(screen.getByText("团队用不了这些连接器：erp — 没有共享给团队")).toBeInTheDocument()
     expect(screen.queryByText(/Connector\(s\) not found/)).toBeNull()
   })
 
@@ -288,4 +300,27 @@ describe("AgentRollbackDialog", () => {
       expect(screen.queryByText(/协作组/)).toBeNull()
     },
   )
+  it("lists the four model slots the server has", () => {
+    expect(Object.keys(MODEL_SLOT_KEYS)).toEqual(["general", "small_fast", "visual", "compact"])
+  })
+
+  it.each([...Object.entries(MODEL_SLOT_KEYS), ["custom_slot", "custom_slot"], ["constructor", "constructor"]])(
+    "labels model slot %s",
+    (slot, label) => {
+      expect(modelSlotLabel(keyT, slot)).toBe(label)
+    },
+  )
+
+  it("lists the reasons the server gives", () => {
+    expect(Object.keys(UNSHARED_REASON_KEYS)).toEqual(["not_shared", "disabled", "unresolved"])
+  })
+
+  it.each([
+    ...Object.entries(UNSHARED_REASON_KEYS).map(([reason, key]) => [reason, `crm — ${key}`]),
+    ["something_new", "crm"],
+  ])("names the reason a connector is refused: %s", (reason, names) => {
+    expect(
+      problemText(keyT, { code: "connectors_not_shared", message: "", items: [{ name: "crm", reason }] }),
+    ).toBe(`builds.editor.history.rollback.problems.connectorsNotShared:${JSON.stringify({ names })}`)
+  })
 })

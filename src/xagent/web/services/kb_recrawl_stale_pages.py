@@ -2,8 +2,10 @@
 
 After a scheduled website import has stored its pages, this step looks at the
 web pages the knowledge base holds from earlier imports that the crawl did not
-reach. Each one is asked directly, with a single GET that follows no redirect,
-and the document is deleted only when the site answers 404 or 410.
+reach. Each one is asked directly with a GET that follows no redirect, one per
+fingerprint of the crawler's chain that is tried (the next one only after a
+network error or a firewall-style answer), and the document is deleted only
+when the site answers 404 or 410.
 
 The step is best-effort cleanup after the documents are already stored, so it
 never raises: a failure is reported in the returned summary and the import job
@@ -125,41 +127,50 @@ class _Summary:
         }
 
 
-def _escape_like(value: str) -> str:
-    """Escape ``\\``, ``_`` and ``%`` for a LIKE pattern using ``ESCAPE '\\'``."""
-    return value.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
-
-
 def _order_key(job_id: Any, file_id: str) -> str:
     return hashlib.sha256(f"{job_id}:{file_id}".encode()).hexdigest()
 
 
 def _step_deadline(
-    job: BackgroundJob, crawler: WebCrawler, crawl_config: WebCrawlConfig
+    job: BackgroundJob, crawler: WebCrawler, *, collection: str
 ) -> tuple[Optional[datetime], Optional[str]]:
     """Return ``(deadline, None)``, or ``(None, skip_reason)`` when no time is left.
 
     No new candidate starts after the deadline. A candidate that has started is
     allowed to finish, so the deadline leaves room for the longest request
-    part of one: every fingerprint may use the full timeout, plus the delay.
+    part of one: the crawler's worst case for one probe, plus the delay. A
+    skip is logged as a warning with the numbers it was decided on.
     """
     started = normalize_datetime_from_db(cast(datetime, job.started_at))
     if started is None:
+        logger.warning(
+            "Stale page removal skipped: job=%s collection=%s reason=%s "
+            "(the job has no start time)",
+            job.id,
+            collection,
+            SKIP_STARTED_AT_MISSING,
+        )
         return None, SKIP_STARTED_AT_MISSING
-    one_candidate = (
-        len(crawler._tls_chain) * crawl_config.timeout + crawl_config.request_delay
-    )
+    visibility = get_background_job_visibility_timeout_seconds()
+    one_candidate = crawler.probe_worst_case_seconds + crawler.config.request_delay
     now = datetime.now(timezone.utc)
     deadline = min(
         now + timedelta(seconds=_MAX_STEP_SECONDS),
         started
-        + timedelta(
-            seconds=get_background_job_visibility_timeout_seconds()
-            - _VISIBILITY_MARGIN_SECONDS
-            - one_candidate
-        ),
+        + timedelta(seconds=visibility - _VISIBILITY_MARGIN_SECONDS - one_candidate),
     )
     if now >= deadline:
+        logger.warning(
+            "Stale page removal skipped: job=%s collection=%s reason=%s "
+            "elapsed=%.0fs visibility_timeout=%ss margin=%ss one_candidate=%.0fs",
+            job.id,
+            collection,
+            SKIP_NEAR_VISIBILITY_TIMEOUT,
+            (now - started).total_seconds(),
+            visibility,
+            _VISIBILITY_MARGIN_SECONDS,
+            one_candidate,
+        )
         return None, SKIP_NEAR_VISIBILITY_TIMEOUT
     return deadline, None
 
@@ -189,8 +200,8 @@ def _list_candidates(
             .filter(
                 UploadedFile.user_id == storage_user_id,
                 UploadedFile.storage_status != "compensating",
-                UploadedFile.storage_path.like(
-                    f"{_escape_like(collection_dir + os.sep)}%", escape="\\"
+                UploadedFile.storage_path.startswith(
+                    collection_dir + os.sep, autoescape=True
                 ),
             )
             .all()
@@ -385,7 +396,7 @@ async def _examine(
         return _Examined(f"out_of_scope:{REJECTED_UNPARSABLE}", url)
     if not url_filter.is_same_domain(normalized):
         return _Examined(OUTCOME_OFF_SITE, url)
-    rejection = url_filter.rejection_reason(url, crawler._policy_user_agent)
+    rejection = crawler.scope_rejection(url)
     if rejection:
         return _Examined(f"out_of_scope:{rejection}", url)
 
@@ -399,23 +410,20 @@ async def _probe_candidates(
     job: BackgroundJob,
     payload: dict[str, Any],
     crawler: WebCrawler,
-    crawl_config: WebCrawlConfig,
     collection: str,
     storage_user_id: int,
     candidates: list[_Candidate],
     deadline: datetime,
     summary: _Summary,
 ) -> None:
-    total = min(len(candidates), STALE_PAGE_CANDIDATE_LIMIT)
+    batch = candidates[:STALE_PAGE_CANDIDATE_LIMIT]
     sent_request = False
     async with crawler.open_probe() as probe:
-        for candidate in candidates:
-            if summary.checked >= STALE_PAGE_CANDIDATE_LIMIT:
-                break
+        for candidate in batch:
             if datetime.now(timezone.utc) >= deadline:
                 break
-            if sent_request and crawl_config.request_delay > 0:
-                await asyncio.sleep(crawl_config.request_delay)
+            if sent_request and crawler.config.request_delay > 0:
+                await asyncio.sleep(crawler.config.request_delay)
             summary.checked += 1
             examined = await _examine(crawler, probe, candidate, collection=collection)
             sent_request = examined.requested
@@ -455,7 +463,7 @@ async def _probe_candidates(
                 job,
                 message="Checking pages removed from the site",
                 completed=summary.checked,
-                total=total,
+                total=len(batch),
             )
 
 
@@ -482,7 +490,7 @@ def remove_stale_web_pages(
         collection = str(payload["collection"])
         storage_user_id = int(payload["user_id"])
         crawler = WebCrawler(crawl_config)
-        deadline, skip_reason = _step_deadline(job, crawler, crawl_config)
+        deadline, skip_reason = _step_deadline(job, crawler, collection=collection)
         if deadline is None:
             summary.status = "skipped"
             summary.skip_reason = skip_reason
@@ -514,7 +522,6 @@ def remove_stale_web_pages(
                 job=job,
                 payload=payload,
                 crawler=crawler,
-                crawl_config=crawl_config,
                 collection=collection,
                 storage_user_id=storage_user_id,
                 candidates=candidates,

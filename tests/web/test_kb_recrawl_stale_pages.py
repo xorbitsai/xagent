@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Iterator, Optional
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.robotparser import RobotFileParser
 
 import pytest
@@ -894,17 +895,23 @@ def test_a_refresh_that_lands_before_the_row_delete_keeps_the_row(
     assert row is not None and row.checksum == "changed-by-a-refresh"
 
 
+@pytest.mark.parametrize(
+    ("candidates", "total"),
+    [(3, 3), (stale.STALE_PAGE_CANDIDATE_LIMIT + 1, stale.STALE_PAGE_CANDIDATE_LIMIT)],
+)
 def test_probe_phase_updates_job_progress(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, candidates: int, total: int
 ) -> None:
-    for i in range(3):
-        world.add_page(f"{SITE_URL}/p{i}", index=False)
+    world.add_pages([f"{SITE_URL}/p{i}" for i in range(candidates)])
     progress = MagicMock()
     monkeypatch.setattr(stale, "update_job_progress", progress)
 
     world.run(world.job())
 
-    assert progress.call_count >= 3
+    assert [
+        (call.kwargs["completed"], call.kwargs["total"])
+        for call in progress.call_args_list
+    ] == [(i, total) for i in range(1, total + 1)]
 
 
 @pytest.mark.parametrize("candidates", [20, 50, 51, 1000])
@@ -956,7 +963,7 @@ def test_no_new_candidate_starts_after_the_deadline(
     monkeypatch.setattr(
         stale,
         "_step_deadline",
-        lambda job, crawler, config: (
+        lambda job, crawler, **_: (
             datetime.now(timezone.utc) + timedelta(seconds=0.3),
             None,
         ),
@@ -1047,6 +1054,7 @@ def test_a_file_still_being_stored_is_not_a_candidate(world: World) -> None:
 )
 def test_deadline_respects_visibility_timeout(
     world: World,
+    caplog: pytest.LogCaptureFixture,
     started_ago: Optional[float],
     expected_in: Optional[int],
     skip: Optional[str],
@@ -1057,20 +1065,87 @@ def test_deadline_respects_visibility_timeout(
     crawler = WebCrawler(config)
     before = datetime.now(timezone.utc)
 
-    deadline, reason = stale._step_deadline(job, crawler, config)
+    with caplog.at_level(logging.WARNING, logger=stale.__name__):
+        deadline, reason = stale._step_deadline(job, crawler, collection=COLLECTION)
+    skipped_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Stale page removal skipped")
+    ]
 
     assert reason == skip
     if skip is None:
+        assert skipped_logs == []
         assert deadline is not None and expected_in is not None
         offset = (deadline - before).total_seconds()
         assert expected_in - 3 <= offset <= expected_in + 3
     else:
+        assert len(skipped_logs) == 1
+        assert f"job={job.id} " in skipped_logs[0]
+        assert f"collection={COLLECTION} " in skipped_logs[0]
+        assert f"reason={skip}" in skipped_logs[0]
         assert deadline is None
         page = world.add_page(f"{SITE_URL}/gone")
         world.site.answers[page.url] = 404
         summary = world.run(job, config=config)
         assert summary["status"] == "skipped" and summary["skip_reason"] == skip
         assert world.row(page) is not None
+
+
+class _FakeCffiSession:
+    """A curl_cffi session that answers from a table and records each GET."""
+
+    def __init__(self, answers: dict[str, int]) -> None:
+        self.answers = answers
+        self.requests: list[str] = []
+
+    async def get(self, url: str, *, allow_redirects: bool) -> Any:
+        assert allow_redirects is False
+        self.requests.append(url)
+        return SimpleNamespace(status_code=self.answers.get(url, 200))
+
+
+def test_removal_goes_through_the_real_probe_and_fingerprint_chain(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = world.add_page(f"{SITE_URL}/gone")
+    blocked = world.add_page(f"{SITE_URL}/secret/page")
+    alive = world.add_page(f"{SITE_URL}/alive")
+    sessions = {
+        "chrome116": _FakeCffiSession({gone.url: 403}),
+        "safari17_0": _FakeCffiSession({gone.url: 404}),
+        "safari15_5": _FakeCffiSession({}),
+    }
+    robots = _robots(["User-agent: *", "Disallow: /secret"])
+
+    class _SessionCrawler(WebCrawler):
+        @asynccontextmanager
+        async def _open_sessions(
+            self, httpx_headers: Any
+        ) -> AsyncIterator[dict[Any, Any]]:
+            self.url_filter.robots_parser = robots
+            yield sessions
+
+    monkeypatch.setattr(stale, "WebCrawler", _SessionCrawler)
+    monkeypatch.setattr(
+        "xagent.core.tools.core.RAG_tools.web_crawler.crawler.validate_public_http_url",
+        AsyncMock(return_value=["93.184.216.34"]),
+    )
+
+    summary = world.run(world.job(), config=world.config(tls_impersonate="auto"))
+
+    assert summary["outcomes"] == {
+        "deleted": 1,
+        "http_2xx": 1,
+        "out_of_scope:robots_txt": 1,
+    }
+    assert sorted(sessions["chrome116"].requests) == sorted([gone.url, alive.url])
+    assert sessions["safari17_0"].requests == [gone.url]
+    assert sessions["safari15_5"].requests == []
+    assert blocked.url not in sessions["chrome116"].requests
+    assert world.row(gone) is None and world.docs_of(gone) == []
+    for kept in (blocked, alive):
+        assert world.row(kept) is not None and world.docs_of(kept) == kept.doc_ids
 
 
 # ---------------------------------------------------------------------------
@@ -1194,27 +1269,19 @@ def test_manual_web_job_never_removes_pages(
     assert world.row(gone) is not None and world.docs_of(gone) == gone.doc_ids
 
 
-@pytest.mark.parametrize("answer", [404, 410])
-def test_synchronous_web_import_never_removes_pages(
-    world: World, tmp_path: Path, answer: int
-) -> None:
-    from unittest.mock import patch
-
+def _fake_sync_crawl(tmp_path: Path, url: str, title: str) -> Callable[..., Any]:
+    """A stand-in for ``run_web_ingestion`` that stores one page via the handler."""
     from xagent.core.tools.core.RAG_tools.core.schemas import WebIngestionResult
-
-    gone = world.add_page(f"{SITE_URL}/gone")
-    world.site.answers[gone.url] = answer
-    new_url = f"{SITE_URL}/new"
 
     async def crawl(*, collection: str, file_handler: Any, **_kwargs: Any) -> Any:
         page = tmp_path / "temp.md"
         page.write_text(
             render_web_page_markdown(
-                title="New", url=new_url, crawled_at=CRAWLED_AT, content="b"
+                title=title, url=url, crawled_at=CRAWLED_AT, content="b"
             ),
             encoding="utf-8",
         )
-        file_handler(page, "New", collection, new_url)
+        file_handler(page, title, collection, url)
         return WebIngestionResult(
             status="success",
             collection=collection,
@@ -1224,12 +1291,25 @@ def test_synchronous_web_import_never_removes_pages(
             documents_created=1,
             chunks_created=0,
             embeddings_created=0,
-            crawled_urls=[new_url],
+            crawled_urls=[url],
             failed_urls={},
             message="ok",
             warnings=[],
             elapsed_time_ms=1,
         )
+
+    return crawl
+
+
+@pytest.mark.parametrize("answer", [404, 410])
+def test_synchronous_web_import_never_removes_pages(
+    world: World, tmp_path: Path, answer: int
+) -> None:
+    from unittest.mock import patch
+
+    gone = world.add_page(f"{SITE_URL}/gone")
+    world.site.answers[gone.url] = answer
+    crawl = _fake_sync_crawl(tmp_path, f"{SITE_URL}/new", "New")
 
     client, headers = _kb_client(world)
     with patch("xagent.web.api.kb.run_web_ingestion", side_effect=crawl):
@@ -1243,6 +1323,50 @@ def test_synchronous_web_import_never_removes_pages(
     assert "stale_pages" not in response.json()
     assert world.site.requests == []
     assert world.row(gone) is not None and world.docs_of(gone) == gone.doc_ids
+
+
+@pytest.mark.parametrize(
+    ("url", "title"),
+    [
+        pytest.param(f"{SITE_URL}/en/a", "Plain", id="plain-url"),
+        pytest.param(f"{SITE_URL}/en/a#sec", "Plain", id="fragment-url"),
+        pytest.param(
+            f"{SITE_URL}/en/b",
+            f"Evil\n**Source:** {SITE_URL}/en/other",
+            id="title-with-newline-and-source-line",
+        ),
+    ],
+)
+def test_synchronous_import_writes_pages_the_removal_can_identify(
+    world: World, tmp_path: Path, url: str, title: str
+) -> None:
+    from unittest.mock import patch
+
+    from xagent.core.tools.core.RAG_tools.pipelines.web_ingestion import (
+        parse_web_page_sources,
+    )
+
+    crawl = _fake_sync_crawl(tmp_path, url, title)
+
+    client, headers = _kb_client(world)
+    with patch("xagent.web.api.kb.run_web_ingestion", side_effect=crawl):
+        response = client.post(
+            "/api/kb/ingest-web",
+            data={"collection": COLLECTION, "start_url": SITE_URL},
+            headers=headers,
+        )
+    assert response.status_code == 200
+
+    with world.factory() as db:
+        rows = db.query(UploadedFile).all()
+    assert len(rows) == 1
+    row = rows[0]
+    prefix = web_page_file_prefix(COLLECTION, url)
+    assert str(row.filename)[:16] == prefix
+    sources = parse_web_page_sources(Path(str(row.storage_path)).read_text("utf-8"))
+    assert [s for s in sources if web_page_file_prefix(COLLECTION, s) == prefix] == [
+        url
+    ]
 
 
 @pytest.mark.parametrize("status", ["success", "partial"])

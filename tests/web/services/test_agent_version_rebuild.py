@@ -67,6 +67,22 @@ async def test_the_rebuild_waits_for_the_run_in_progress(
     assert len(builds.services) == 2
 
 
+async def test_an_unreadable_run_status_defers_the_rebuild() -> None:
+    """``get_execution_status`` raising counts as a run in progress."""
+    builds = _Builds()
+    service = await builds.get(_at(2))
+    with patch.object(
+        service, "get_execution_status", side_effect=RuntimeError("unavailable")
+    ):
+        during = await builds.get(_at(3))
+        assert builds.manager._cached_agent_version(42) == 2
+    after = await builds.get(_at(3))
+
+    assert during is service
+    assert after is not service
+    assert len(builds.services) == 2
+
+
 async def test_a_lookup_without_a_snapshot_or_agent_does_not_compare() -> None:
     builds = _Builds()
     service = await builds.get(_at(2))
@@ -109,13 +125,22 @@ async def test_a_service_rebuilt_from_history_records_its_version() -> None:
     assert reconstructed == [one]
 
 
-async def test_a_service_cached_by_another_path_has_no_known_version() -> None:
+async def test_a_service_cached_by_another_path_is_rebuilt_on_its_next_lookup() -> None:
     builds = _Builds()
     await builds.get(_at(2))
     replacement = MagicMock()
+    replacement.get_execution_status.return_value = {
+        "is_running": False,
+        "is_resumable": False,
+    }
     builds.manager._agents[42] = replacement
 
     assert builds.manager._cached_agent_version(42) is None
+    rebuilt = await builds.get(_at(2))
+
+    assert rebuilt is not replacement
+    assert len(builds.services) == 2
+    assert builds.manager._cached_agent_version(42) == 2
 
 
 async def test_removing_the_runtime_forgets_its_version() -> None:

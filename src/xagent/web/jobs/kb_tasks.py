@@ -61,6 +61,7 @@ from ..services.kb_ingest_targets import (
     is_latest_kb_ingest_generation,
 )
 from ..services.kb_recrawl import get_recrawl_skip_reason, record_recrawl_source
+from ..services.kb_recrawl_stale_pages import remove_stale_web_pages
 from ..services.kb_reference_protection import coordinate_ingest_job
 from ..services.quota_hooks import get_standalone_gate
 from ..tracking.standalone_usage import StandaloneUsageRefused, usage_scope
@@ -991,8 +992,16 @@ def handle_kb_ingest_web(db: Session, job: BackgroundJob) -> dict[str, Any]:
             result=result_payload,
             retryable=not crawled_nothing,
         )
-    # Reached only for a success or partial result; never raises.
+    # Reached only for a success or partial result.
+    # record_recrawl_source never raises.
     record_recrawl_source(job)
+    if payload.get("recrawl_schedule_id") is not None:
+        # Outside the model and usage scopes above: it only sends page requests
+        # and deletes documents. remove_stale_web_pages never raises.
+        with user_scope_context(user_id=user_id, is_admin=False):
+            result_payload["stale_pages"] = remove_stale_web_pages(
+                db, job, crawl_config, result
+            )
     return result_payload
 
 

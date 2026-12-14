@@ -134,6 +134,10 @@ vi.mock("@/components/ui/select", () => ({
 vi.mock("@/components/build/build-file-preview-sheet", () => ({
   BuildFilePreviewSheet: () => null,
 }))
+const hostSettings = vi.hoisted(() => ({ changes: undefined as Record<string, unknown> | undefined }))
+vi.mock("@/lib/agent-builder-settings-extension", () => ({
+  useAgentBuilderSettingsExtension: () => ({ changes: hostSettings.changes }),
+}))
 vi.mock("./agent-history-panel", () => ({
   AgentHistoryPanel: (props: { hasUnsavedChanges?: boolean; onRolledBack?: () => void }) => (
     <div data-testid="history-panel" data-unsaved={String(Boolean(props.hasUnsavedChanges))}>
@@ -276,6 +280,7 @@ const savedModels = async () => {
 
 beforeEach(() => {
   apiRequestMock.mockReset()
+  hostSettings.changes = undefined
   authUser.current = { id: "1", is_admin: false }
   ;(globalThis as any).WebSocket = vi.fn()
 })
@@ -633,4 +638,42 @@ describe("AgentBuilder after a rollback reload", () => {
       })
     },
   )
+})
+
+describe("AgentBuilder tells the rollback confirmation what the reload discards", () => {
+  const logoInput = (container: HTMLElement) =>
+    container.querySelector('input[type="file"][accept="image/*"]') as HTMLInputElement
+
+  it.each([
+    ["nothing", false],
+    ["a new logo file", false],
+    ["a host settings draft", false],
+    ["the name", true],
+    ["the general model", true],
+  ] as const)("%s -> %s", async (edit, expected) => {
+    if (edit === "a host settings draft") hostSettings.changes = { policy: "draft" }
+    installApi({
+      models: null,
+      llms: [
+        { id: DEFAULT_MODEL_ID, model_name: "seeded-llm" },
+        { id: 7, model_name: "other-llm" },
+      ],
+    })
+    const { container } = render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    await waitFor(() => expect(generalSelect().value).toBe(String(DEFAULT_MODEL_ID)))
+
+    if (edit === "a new logo file") {
+      fireEvent.change(logoInput(container), {
+        target: { files: [new File(["x"], "logo.png", { type: "image/png" })] },
+      })
+      // The file was taken: its remove button is shown.
+      expect(screen.queryByRole("button", { name: "builds.configForm.logo.remove" })).not.toBeNull()
+    }
+    if (edit === "the name") fireEvent.change(nameBox(), { target: { value: "Renamed" } })
+    if (edit === "the general model") fireEvent.change(generalSelect(), { target: { value: "7" } })
+
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    expect(screen.getByTestId("history-panel")).toHaveAttribute("data-unsaved", String(expected))
+  })
 })

@@ -100,8 +100,8 @@ interface AgentRollbackDialogProps {
   onClose: () => void
   /** Called after the rollback was recorded (or changed nothing). */
   onRolledBack: (versionNo: number) => void
-  /** The editor holds changes not saved yet; the reload after a rollback
-   * discards them. */
+  /** The editor holds unsaved edits that the reload after a rollback discards;
+   * a chosen logo file and the host's settings draft are kept and not counted. */
   hasUnsavedChanges?: boolean
 }
 

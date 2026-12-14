@@ -1377,7 +1377,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     })
   }
 
-  const isDirtyBeyondGeneralModel = useMemo(() => {
+  // Edits to the fields the load effect sets again; the reload after a rollback discards them.
+  const reloadedFieldsDirty = useMemo(() => {
     if (!originalData) return false
 
     // Helper to normalize arrays for comparison
@@ -1398,9 +1399,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if (ownership !== originalOwnership) return true
     if (ownership === "team" && visibility !== (originalData.visibility === "admins" ? "admins" : "team")) return true
 
-    // Compare logo. logoRemoved only counts as a change if the agent actually
-    // had a logo to remove - e.g. upload-then-remove on a logo-less agent is a net no-op.
-    if (logoFile) return true
+    // Compare logo removal. logoRemoved only counts as a change if the agent
+    // actually had a logo to remove - e.g. upload-then-remove on a logo-less
+    // agent is a net no-op. A chosen logo file is compared outside this memo:
+    // the reload after a rollback keeps it.
     if (logoRemoved && originalData.logo_url) return true
 
     // Compare arrays
@@ -1427,7 +1429,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((modelConfig.compact || null) !== (origModels.compact || null)) return true
 
     return false
-  }, [name, description, instructions, executionMode, ownership, visibility, logoFile, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+  }, [name, description, instructions, executionMode, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+
+  // A chosen logo file is uploaded by the next save.
+  const isDirtyBeyondGeneralModel = reloadedFieldsDirty || Boolean(logoFile)
 
   const generalModelDiffers =
     (modelConfig.general || null) !== ((originalData?.models || {}).general || null)
@@ -1443,11 +1448,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // stored-slot test retires the exemption once an Update has persisted a
   // model, so re-picking the seeded one is then an ordinary unsaved edit.
   const seedStillUnsaved = !(originalData?.models || {}).general
+  const generalModelEdited =
+    generalModelDiffers &&
+    !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current)
   const publishBlockedByEdits =
-    isDirtyBeyondGeneralModel ||
-    hasHostSettingsChanges ||
-    (generalModelDiffers &&
-      !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current))
+    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited
+  // What the rollback confirmation warns about: edits its reload discards.
+  // A chosen logo file and the host's settings draft survive the reload, and
+  // the seeded general model is not an edit, as for Publish.
+  const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
 
   // After a successful save, align server-side ownership with the chosen control:
   // promote a personal agent to team (with visibility) or demote a team agent back
@@ -3064,7 +3073,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           agentId={localAgentId}
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
-          hasUnsavedChanges={isDirty}
+          hasUnsavedChanges={reloadDiscardsEdits}
           onRolledBack={() => setAgentReloadKey((n) => n + 1)}
         />
       )}

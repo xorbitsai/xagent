@@ -3356,7 +3356,7 @@ Build when you need.`,
           keptModelSlotEmpty: "{slot}: version {n} used model {from}, which no longer exists. This slot stays empty.",
           keptModelInactiveSlotEmpty: "{slot}: version {n} used model {from}, which is disabled. This slot stays empty.",
           unknownModel: "#{id}",
-          unsavedChanges: "Unsaved changes in the editor will be discarded.",
+          unsavedChanges: "Unsaved configuration changes will be discarded; a new logo that is not saved yet is kept.",
           problemsTitle: "This version can't be restored:",
           problems: {
             knowledgeToolDisabled: "It selects knowledge bases but the Knowledge tools are not enabled.",

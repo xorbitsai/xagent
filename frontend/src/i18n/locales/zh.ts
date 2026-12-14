@@ -3349,7 +3349,7 @@ const zh = {
           keptModelSlotEmpty: "{slot}：第 {n} 版用的模型 {from} 已不存在，回滚后这一项保持为空。",
           keptModelInactiveSlotEmpty: "{slot}：第 {n} 版用的模型 {from} 已停用，回滚后这一项保持为空。",
           unknownModel: "#{id}",
-          unsavedChanges: "编辑器里未保存的修改会被丢弃。",
+          unsavedChanges: "未保存的配置修改会被丢弃；尚未保存的新 Logo 会保留。",
           problemsTitle: "这一版无法恢复：",
           problems: {
             knowledgeToolDisabled: "这一版选了知识库，但没有开启知识库工具。",

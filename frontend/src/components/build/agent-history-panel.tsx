@@ -58,7 +58,7 @@ interface AgentHistoryPanelProps {
   canEdit?: boolean
   /** Called after a rollback; the caller reloads the agent's detail. */
   onRolledBack?: () => void
-  /** The editor holds unsaved changes, which that reload discards. */
+  /** The editor holds unsaved edits that the reload after a rollback discards. */
   hasUnsavedChanges?: boolean
 }
 

@@ -5,6 +5,7 @@ rename paths that remove a collection's schedule when no import blocks them.
 
 from __future__ import annotations
 
+import typing
 from collections.abc import Iterator
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -44,10 +45,26 @@ from xagent.web.services.knowledge_base_team_scope import KnowledgeBaseAccess
 
 URL = "/api/kb/collections/kb/recrawl-schedule"
 
+# Written out, not imported from the module, so a changed message fails here.
+DISPATCHER_MESSAGE = (
+    "Scheduled updates are turned off on this server, so they cannot be turned on."
+)
+BACKGROUND_JOBS_MESSAGE = (
+    "Background jobs are not enabled on this server, so scheduled updates "
+    "cannot be turned on."
+)
+QUEUE_MESSAGE = "Background job queue is unavailable"
+
 
 @pytest.fixture
 def queue(monkeypatch) -> SimpleNamespace:
-    state = SimpleNamespace(broker=True, worker=True, dispatcher=True)
+    state = SimpleNamespace(
+        broker=True,
+        worker=True,
+        dispatcher=True,
+        celery=True,
+        broker_url="redis://broker.test/1",
+    )
 
     def available(*, check_worker: bool = False) -> bool:
         return state.broker and (state.worker or not check_worker)
@@ -57,6 +74,8 @@ def queue(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(
         kb_recrawl, "get_trigger_dispatcher_enabled", lambda: state.dispatcher
     )
+    monkeypatch.setattr(kb_recrawl, "get_celery_enabled", lambda: state.celery)
+    monkeypatch.setattr(kb_recrawl, "get_celery_broker_url", lambda: state.broker_url)
     return state
 
 
@@ -147,37 +166,67 @@ def test_queue_down_refuses_enable_only(client, SessionLocal, queue):
 
 
 @pytest.mark.parametrize(
-    ("cause", "reason"),
+    ("overrides", "reason", "message"),
     [
-        ("no-broker", "queue_unavailable"),
-        ("no-worker", "queue_unavailable"),
-        ("dispatcher-off", "dispatcher_disabled"),
-        # The dispatcher setting is reported even when the queue is down too.
-        ("both", "dispatcher_disabled"),
+        ({"broker": False}, "queue_unavailable", QUEUE_MESSAGE),
+        ({"worker": False}, "queue_unavailable", QUEUE_MESSAGE),
+        ({"celery": False}, "background_jobs_disabled", BACKGROUND_JOBS_MESSAGE),
+        ({"broker_url": None}, "background_jobs_disabled", BACKGROUND_JOBS_MESSAGE),
+        # The settings are reported even when the worker is down too.
+        (
+            {"celery": False, "worker": False},
+            "background_jobs_disabled",
+            BACKGROUND_JOBS_MESSAGE,
+        ),
+        ({"dispatcher": False}, "dispatcher_disabled", DISPATCHER_MESSAGE),
+        (
+            {"dispatcher": False, "worker": False},
+            "dispatcher_disabled",
+            DISPATCHER_MESSAGE,
+        ),
+        # The dispatcher setting comes before the background-job settings.
+        (
+            {"dispatcher": False, "celery": False},
+            "dispatcher_disabled",
+            DISPATCHER_MESSAGE,
+        ),
     ],
 )
-def test_unavailable_backend(client, SessionLocal, queue, cause, reason):
+def test_unavailable_backend(client, SessionLocal, queue, overrides, reason, message):
     add_row(SessionLocal, frequency="off", next_run_at=None)
-    queue.broker = cause != "no-broker"
-    queue.worker = cause not in ("no-worker", "both")
-    queue.dispatcher = cause not in ("dispatcher-off", "both")
+    for name, value in overrides.items():
+        setattr(queue, name, value)
     body = client.get(URL).json()
     assert (body["available"], body["unavailable_reason"]) == (False, reason)
     refused = client.put(URL, json={"frequency": "daily"})
     assert refused.status_code == 503
-    assert refused.json()["detail"]["code"] == reason
-    assert refused.json()["detail"]["message"]
+    assert refused.json()["detail"] == {"code": reason, "message": message}
     turned_off = client.put(URL, json={"frequency": "off"})
     assert turned_off.status_code == 200
     # Turning off is allowed, and its response still says why turning on is not.
     assert turned_off.json()["unavailable_reason"] == reason
 
 
-def test_disabled_dispatcher_does_not_probe_the_queue(
-    client, SessionLocal, queue, monkeypatch
+def test_every_unavailable_reason_has_a_message():
+    assert set(kb_module._RECRAWL_UNAVAILABLE_MESSAGES) == set(
+        typing.get_args(kb_recrawl.RecrawlUnavailableReason)
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"dispatcher": False}, "dispatcher_disabled"),
+        ({"celery": False}, "background_jobs_disabled"),
+        ({"broker_url": None}, "background_jobs_disabled"),
+    ],
+)
+def test_settings_check_does_not_probe_the_queue(
+    client, SessionLocal, queue, monkeypatch, overrides, reason
 ):
     add_row(SessionLocal, frequency="off", next_run_at=None)
-    queue.dispatcher = False
+    for name, value in overrides.items():
+        setattr(queue, name, value)
     probes: list[bool] = []
 
     def counting(*, check_worker: bool = False) -> bool:
@@ -185,7 +234,7 @@ def test_disabled_dispatcher_does_not_probe_the_queue(
         return True
 
     monkeypatch.setattr(kb_recrawl, "is_background_job_enqueue_available", counting)
-    assert client.get(URL).json()["unavailable_reason"] == "dispatcher_disabled"
+    assert client.get(URL).json()["unavailable_reason"] == reason
     assert client.put(URL, json={"frequency": "daily"}).status_code == 503
     assert probes == []
 

@@ -104,16 +104,29 @@ describe("KbRecrawlScheduleSection", () => {
     expect(await screen.findByText("kb.recrawl.loadFailed")).toBeTruthy()
   })
 
+  const UNAVAILABLE_KEYS = [
+    "kb.recrawl.unavailable",
+    "kb.recrawl.unavailableBackgroundJobs",
+    "kb.recrawl.unavailableDispatcher",
+  ]
+
   it.each([
-    ["queue_unavailable", "kb.recrawl.unavailable", "kb.recrawl.unavailableDispatcher"],
-    ["dispatcher_disabled", "kb.recrawl.unavailableDispatcher", "kb.recrawl.unavailable"],
+    ["queue_unavailable", "kb.recrawl.unavailable"],
+    ["background_jobs_disabled", "kb.recrawl.unavailableBackgroundJobs"],
+    ["dispatcher_disabled", "kb.recrawl.unavailableDispatcher"],
     // An older server sends no reason: the background-jobs wording stays.
-    [undefined, "kb.recrawl.unavailable", "kb.recrawl.unavailableDispatcher"],
-  ])("explains the unavailable reason %s", async (reason, expected, absent) => {
+    [undefined, "kb.recrawl.unavailable"],
+    // A newer server may send a reason this page does not know.
+    ["some_future_code", "kb.recrawl.unavailable"],
+    // A name inherited from Object.prototype is not a known reason either.
+    ["toString", "kb.recrawl.unavailable"],
+  ])("explains the unavailable reason %s", async (reason, expected) => {
     apiRequestMock.mockResolvedValue(response({ ...BASE, available: false, unavailable_reason: reason }))
     renderSection()
     expect(await screen.findByText(expected)).toBeTruthy()
-    expect(screen.queryByText(absent)).toBeNull()
+    for (const other of UNAVAILABLE_KEYS.filter((key) => key !== expected)) {
+      expect(screen.queryByText(other)).toBeNull()
+    }
   })
 
   it("offers only off when background jobs are unavailable and nothing is scheduled", async () => {
@@ -124,19 +137,33 @@ describe("KbRecrawlScheduleSection", () => {
     expect(screen.getByText("kb.recrawl.unavailable")).toBeTruthy()
   })
 
-  it("keeps showing the real frequency when background jobs are unavailable", async () => {
-    apiRequestMock.mockResolvedValue(
-      response({ ...BASE, available: false, frequency: "daily", next_run_at: "2026-12-10T03:00:00+00:00" }),
-    )
-    renderSection()
-    const select = (await screen.findByTestId("frequency")) as HTMLSelectElement
-    expect(select.value).toBe("daily")
-    expect(optionValues()).toEqual(["off", "daily"])
-    expect(screen.getByText("kb.recrawl.unavailable")).toBeTruthy()
-    expect(screen.getByText(/^kb\.recrawl\.nextRun:/)).toBeTruthy()
-    // Saving the unchanged value would only be refused, so it is not offered.
-    expect((screen.getByText("kb.recrawl.save") as HTMLButtonElement).disabled).toBe(true)
-  })
+  it.each([
+    ["dispatcher_disabled", "kb.recrawl.unavailableDispatcher"],
+    ["background_jobs_disabled", "kb.recrawl.unavailableBackgroundJobs"],
+    ["queue_unavailable", "kb.recrawl.unavailable"],
+    [undefined, "kb.recrawl.unavailable"],
+  ])(
+    "hides the next update while scheduled updates are unavailable (%s)",
+    async (reason, notice) => {
+      apiRequestMock.mockResolvedValue(
+        response({
+          ...BASE,
+          available: false,
+          unavailable_reason: reason,
+          frequency: "daily",
+          next_run_at: "2026-12-10T03:00:00+00:00",
+        }),
+      )
+      renderSection()
+      const select = (await screen.findByTestId("frequency")) as HTMLSelectElement
+      expect(select.value).toBe("daily")
+      expect(optionValues()).toEqual(["off", "daily"])
+      expect(screen.getByText(notice)).toBeTruthy()
+      expect(screen.queryByText(/^kb\.recrawl\.nextRun:/)).toBeNull()
+      // Saving the unchanged value would only be refused, so it is not offered.
+      expect((screen.getByText("kb.recrawl.save") as HTMLButtonElement).disabled).toBe(true)
+    },
+  )
 
   it("can still turn a running schedule off while background jobs are unavailable", async () => {
     apiRequestMock.mockResolvedValueOnce(response({ ...BASE, available: false, frequency: "weekly" }))
@@ -268,6 +295,16 @@ describe("KbRecrawlScheduleSection", () => {
       { code: "dispatcher_disabled", message: "Scheduled updates are turned off on this server, so they cannot be turned on." },
       "kb.recrawl.unavailableDispatcher",
     ],
+    [
+      503,
+      {
+        code: "background_jobs_disabled",
+        message: "Background jobs are not enabled on this server, so scheduled updates cannot be turned on.",
+      },
+      "kb.recrawl.unavailableBackgroundJobs",
+    ],
+    // A code from a newer server that this page does not know.
+    [503, { code: "some_future_code", message: "Something new" }, "kb.recrawl.unavailable"],
     // An older server sends a plain string.
     [503, "Background job queue is unavailable", "kb.recrawl.unavailable"],
   ])("shows a translated message on a %s save refusal (%j)", async (status, detail, expected) => {

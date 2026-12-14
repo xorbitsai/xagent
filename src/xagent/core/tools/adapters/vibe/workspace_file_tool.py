@@ -53,7 +53,7 @@ _RESERVED_OUTPUT_NOTE = (
 _MIN_PAGE_BODY_CHARS = 1_000
 
 _READ_FILE_DESCRIPTION = "Read file content in workspace. Accepts either file paths (e.g., 'filename.txt') or file_ids (e.g., 'abc-123-def'). Automatically detects input type. "
-_READ_FILE_PAGING = "Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<the page's next_offset>), which reuses the extracted text; after reading a document from the start again, continue from that read's pages. offset is for those documents only and cannot be combined with start_line/end_line. "
+_READ_FILE_PAGING = "Long documents (.pdf, .docx, .xlsx, .xls, .csv, .md) come back in pages: continue with read_file(same file_path, offset=<the page's next_offset>), which reuses the extracted text; for a whole-document summary or answer, follow each page's next_offset until a page says next_offset=null, with no parser, code, shell, sandbox or re-upload needed; after reading a document from the start again, continue from that read's pages. offset is for those documents only and cannot be combined with start_line/end_line. "
 _READ_FILE_TEXT_FILES = "For ordinary text files, results may be truncated in model context; use start_line/end_line to inspect a specific 1-based inclusive line range instead of repeating the same full-file read. SVG files are XML text: use read_file for exact markup, colors, viewBox, paths, fill, stroke, and gradient values."
 
 

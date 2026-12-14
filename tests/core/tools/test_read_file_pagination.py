@@ -167,7 +167,11 @@ def next_offset(page: str) -> int | None:
         return None
     footer = page_footer(page)
     assert footer is not None, page[:200]
-    match = re.fullmatch(r"\[continues: next_offset=(\d+)\]", footer)
+    match = re.fullmatch(
+        r"\[continues: next_offset=(\d+)\] "
+        r"(?:More text follows|The rest was already returned)\.",
+        footer,
+    )
     assert match is not None, footer
     return int(match.group(1))
 
@@ -511,11 +515,11 @@ class TestContinuingAnExtraction:
         back = await tool.run_json_async({"file_path": "report.md", "offset": 0})
 
         header = back.split("\n", 1)[0]
-        assert (
-            "0 characters after this page have NOT been returned in any page yet"
-            in header
-        )
-        assert f"{len(text)} of {len(text)} characters (100%)" in header
+        assert "The text after this page has already been returned" in header
+        assert "read to the last page" not in header
+        assert f"{len(text)} of {len(text)} (100%)" in header
+        assert back.endswith("The rest was already returned.")
+        assert next_offset(back) == next_offset(pages[0])
         assert page_body(back) == page_body(pages[0])
         assert "NOT been returned" not in pages[-1]
 
@@ -539,7 +543,8 @@ class TestContinuingAnExtraction:
         assert "End of the available extracted text" in header
         skipped = total - first_end - 100
         assert f"The other {skipped} characters have NOT been returned" in header
-        assert "say which part of the document your answer covers" in header
+        assert "read them before a whole-document answer" in header
+        assert "say which part your answer covers" in header
 
 
 class TestBoundaries:
@@ -926,6 +931,11 @@ class TestLimits:
 
         assert "come back in pages" in paging.description
         assert "come back in pages" not in whole.description
+        assert (
+            "follow each page's next_offset until a page says next_offset=null"
+            in paging.description
+        )
+        assert "for a whole-document summary or answer" in paging.description
         assert "start_line/end_line" in whole.description
 
     @pytest.mark.asyncio
@@ -1366,7 +1376,9 @@ class TestTextLayerFallback:
 
         _, second_end, total = page_span(second)
         assert page_body(again) == page_body(first)
-        assert f"{second_end} of {total} characters" in again.split("\n", 1)[0]
+        assert (
+            f"Pages returned cover {second_end} of {total} (" in again.split("\n", 1)[0]
+        )
         assert recognition.calls == 1
 
 

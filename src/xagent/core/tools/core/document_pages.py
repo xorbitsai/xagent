@@ -28,26 +28,36 @@ _WIDEST_TOTAL_CHARS = 999_999_999
 # not of what is still in the model's context: a page returned earlier may have
 # been compacted away since, and a line-range read is not a page.
 _PAGE_HEADER = (
-    "[read_file: long document, returned in pages. This page: characters "
-    "{start} to {end} (half-open) of {total}. {unseen} characters after this "
-    "page have NOT been returned in any page yet (about {reads} more reads). "
-    "Continue with read_file(same file_path, offset={end}); this reuses the "
-    "text already extracted and does not parse the file again. Pages returned "
-    "from this text so far cover {delivered} of {total} characters "
-    "({percent}%). If you answer before reading the rest, say which part of the "
-    "document your answer covers.]"
+    "[read_file: long document, returned in pages. For a whole-document summary or "
+    "answer, read to the last page; next page: read_file(same file_path, "
+    "offset={end}). It reuses the extracted text: no parser, code, shell, sandbox or "
+    "re-upload needed. This page: characters {start} to {end} of {total}. "
+    "{unseen} characters after this page have NOT yet been returned (about {reads} "
+    "more reads). Pages returned cover {delivered} of {total} ({percent}%). If you "
+    "answer from part of the document, say which part.]"
 )
-_PAGE_FOOTER = "[continues: next_offset={end}]"
+_PAGE_FOOTER = "[continues: next_offset={end}] More text follows."
+# A page before the last whose following text has all been returned already, as
+# when the model goes back to check a fact. It gives no read-to-the-last-page
+# directive and does not say more text follows, so it does not send the model
+# through the document again.
+_REST_RETURNED_HEADER = (
+    "[read_file: long document, returned in pages. This page: characters {start} "
+    "to {end} of {total}. The text after this page has already been returned. "
+    "Pages returned cover {delivered} of {total} ({percent}%).]"
+)
+_REST_RETURNED_FOOTER = "[continues: next_offset={end}] The rest was already returned."
 _FINAL_PAGE_HEADER = (
     "[read_file: characters {start} to {total} of {total}. End of the available "
     "extracted text; next_offset=null. Pages returned from this text so far "
     "cover {delivered} of {total} characters ({percent}%).]"
 )
-# Appended to the last page when pages before it were never returned, as when
-# the model jumps to the end.
+# Appended to the last page, or to a page whose following text has all been
+# returned, when text before it was never returned, as when the model jumps to
+# the end.
 _FINAL_PAGE_GAP = (
-    " The other {missing} characters have NOT been returned in any page; if you "
-    "answer without them, say which part of the document your answer covers."
+    " The other {missing} characters have NOT been returned in any page; read them "
+    "before a whole-document answer, or say which part your answer covers."
 )
 # Appended to every page after the first when the text is a PDF's embedded text
 # layer: the note at offset 0 lists the pages it could not read, if any.
@@ -103,7 +113,9 @@ def format_page(
             from it cover, counting this page.
         unseen: Characters after this page that no page has returned yet. A
             page read again after later ones counts only what is still
-            missing, so it never claims text already returned is unread.
+            missing, so it never claims text already returned is unread. At 0
+            on a page before the last, the page says the text after it was
+            already returned instead of asking for the rest.
         incomplete: Whether the text is a PDF's embedded text layer only.
 
     Returns:
@@ -119,17 +131,19 @@ def format_page(
         "missing": total - delivered,
         "percent": delivered * 100 // total,
     }
-    if end < total:
+    if end < total and unseen:
         header = _PAGE_HEADER.format(**fields)
     else:
-        header = _FINAL_PAGE_HEADER.format(**fields)
+        template = _FINAL_PAGE_HEADER if end == total else _REST_RETURNED_HEADER
+        header = template.format(**fields)
         if delivered < total:
             header += _FINAL_PAGE_GAP.format(**fields)
     if incomplete:
         header += _INCOMPLETE_NOTE
     parts = [header, body]
     if end < total:
-        parts.append(_PAGE_FOOTER.format(**fields))
+        footer = _PAGE_FOOTER if unseen else _REST_RETURNED_FOOTER
+        parts.append(footer.format(**fields))
     return "\n".join(parts)
 
 
@@ -156,12 +170,18 @@ def max_page_overhead() -> int:
     # One newline separates the header from the body; a page that is not the
     # last one adds a second newline and a footer.
     paged = len(_PAGE_HEADER.format(**fields)) + len(_PAGE_FOOTER.format(**fields)) + 2
+    rest_returned = (
+        len(_REST_RETURNED_HEADER.format(**fields))
+        + len(_FINAL_PAGE_GAP.format(**fields))
+        + len(_REST_RETURNED_FOOTER.format(**fields))
+        + 2
+    )
     last = (
         len(_FINAL_PAGE_HEADER.format(**fields))
         + len(_FINAL_PAGE_GAP.format(**fields))
         + 1
     )
-    return max(paged, last) + len(_INCOMPLETE_NOTE)
+    return max(paged, rest_returned, last) + len(_INCOMPLETE_NOTE)
 
 
 @dataclass

@@ -41,7 +41,6 @@ from xagent.web.services.agent_versions import (
     VERSIONED_FIELDS,
     ConfigActor,
     SessionBoundaryError,
-    apply_agent_change,
     canonical_value,
     same_value,
 )
@@ -1051,34 +1050,6 @@ async def test_failed_commit_is_rolled_back_before_it_propagates(
 
     with sqlite_sessions() as db:
         assert [v["kind"] for v in _versions(db, agent_id)] == ["create", "save"]
-
-
-# -- the core function's kind ------------------------------------------------
-
-
-def test_core_function_takes_kind_and_restored_version_together(
-    sqlite_sessions: sessionmaker[Session],
-) -> None:
-    with sqlite_sessions() as db:
-        user_id = _user(db)
-        agent_id = _create(db, user_id)
-        actor = ConfigActor.user(user_id, entry_point="web")
-        for kwargs in (
-            {"kind": "rollback"},
-            {"restored_from_version_no": 1},
-            {"kind": "untracked"},
-        ):
-            with pytest.raises(ValueError):
-                apply_agent_change(
-                    db,
-                    agent_id,
-                    {"instructions": "x"},
-                    actor=actor,
-                    authority=agent_rollback.OwnedBy(user_id, None),
-                    **kwargs,  # type: ignore[arg-type]
-                )
-        db.rollback()
-        assert [v["kind"] for v in _versions(db, agent_id)] == ["create"]
 
 
 def test_workforce_fingerprint_fields_are_the_six_the_builder_lists() -> None:

@@ -141,7 +141,6 @@ ACTOR_KINDS: frozenset[str] = frozenset(
 _CREATE_VERSION_KIND = "create"
 _CHANGE_VERSION_KIND = "save"
 ROLLBACK_VERSION_KIND = "rollback"
-_CHANGE_KINDS: frozenset[str] = frozenset({_CHANGE_VERSION_KIND, ROLLBACK_VERSION_KIND})
 # Version rows rewritten per PostgreSQL statement by ``rewrite_agent_references``.
 _VERSION_WRITE_CHUNK = 1000
 _BASELINE_SOURCE = "baseline"
@@ -585,7 +584,6 @@ def apply_agent_change(
     actor: ConfigActor,
     authority: OwnedBy | SystemWrite,
     validate: Validate | None = None,
-    kind: str = _CHANGE_VERSION_KIND,
     restored_from_version_no: int | None = None,
 ) -> AppliedChange:
     """Apply ``change`` to one agent and record a version when it changes one.
@@ -593,10 +591,9 @@ def apply_agent_change(
     ``change`` maps column names to new values, or is a callable that receives
     a deep copy of the locked row (every column) and returns that mapping.
     Callers that change several agents call this once per agent in ascending
-    id order. A change records a version of kind ``kind``: ``save`` (the
-    default), or ``rollback`` with the restored version in
-    ``restored_from_version_no``, which only ``rollback`` takes and requires.
-    Any other combination raises ``ValueError`` before anything is read.
+    id order. A change records a ``save`` version, or, when
+    ``restored_from_version_no`` is given, a ``rollback`` version restored
+    from that version.
 
     In order:
 
@@ -635,12 +632,11 @@ def apply_agent_change(
     the caller rolls back.
     """
     agent_id = int(agent_id)
-    if kind not in _CHANGE_KINDS:
-        raise ValueError(f"Unsupported change version kind: {kind}")
-    if (kind == ROLLBACK_VERSION_KIND) != (restored_from_version_no is not None):
-        raise ValueError(
-            "restored_from_version_no is required for, and only for, a rollback"
-        )
+    kind = (
+        ROLLBACK_VERSION_KIND
+        if restored_from_version_no is not None
+        else _CHANGE_VERSION_KIND
+    )
 
     _refuse_pending(db, agent_id)
 

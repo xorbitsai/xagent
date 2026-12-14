@@ -70,7 +70,6 @@ from .agent_team_scope import (
     validate_team_agent_knowledge_bases,
 )
 from .agent_versions import (
-    ROLLBACK_VERSION_KIND,
     VERSIONED_FIELDS,
     ConfigActor,
     OwnedBy,
@@ -503,7 +502,6 @@ def rollback_agent_sync(
             actor=actor,
             authority=OwnedBy(user_id, team_scope),
             validate=validate,
-            kind=ROLLBACK_VERSION_KIND,
             restored_from_version_no=int(version_no),
         )
         if applied.status == "not_found":

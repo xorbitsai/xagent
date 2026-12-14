@@ -576,6 +576,23 @@ class WebCrawler:
         self.stop_reason: str = STOPPED_UNKNOWN
         self.start_time: Optional[float] = None
 
+    @property
+    def probe_worst_case_seconds(self) -> float:
+        """Longest time one ``probe(url)`` call can take.
+
+        Every fingerprint in the chain may use the full ``config.timeout``,
+        the address validation's DNS lookup included. The delay between
+        requests is not part of it.
+        """
+        return len(self._tls_chain) * self.config.timeout
+
+    def scope_rejection(self, url: str) -> Optional[str]:
+        """Why the crawl scope rejects ``url``, robots.txt included, or None.
+
+        Uses the user agent a crawl judges robots.txt rules for.
+        """
+        return self.url_filter.rejection_reason(url, self._policy_user_agent)
+
     def _httpx_headers(self) -> Optional[Dict[str, str]]:
         """Browser-like headers for the httpx client, or None without one.
 
@@ -616,14 +633,14 @@ class WebCrawler:
             yield probe_url
 
     async def probe(self, sessions: Dict[Optional[str], Any], url: str) -> PageProbe:
-        """Ask one page address directly, with a single GET and no redirects.
+        """Ask one page address directly: one GET per fingerprint tried, no redirects.
 
         ``url`` is requested as given. A URL the crawl scope rejects is not
         requested. Fingerprints are tried in chain order and advance only on
         the statuses a crawl also retries; any other answer is final. An error
         for this URL never raises: it becomes the ``reason`` of the result.
         """
-        rejection = self.url_filter.rejection_reason(url, self._policy_user_agent)
+        rejection = self.scope_rejection(url)
         if rejection:
             return PageProbe(gone=False, reason=f"out_of_scope:{rejection}")
 
@@ -663,20 +680,20 @@ class WebCrawler:
         """GET ``url`` once without following a redirect; return the status.
 
         Public-address validation and the egress policy check are the same as
-        for each hop of ``_get_public_response``. The total time per call is
-        bounded by ``config.timeout``: httpx's own timeout is per phase, so the
-        streaming request is wrapped in ``asyncio.timeout`` and closed without
-        reading the body; curl_cffi's non-streaming timeout covers the whole
-        transfer.
+        for each hop of ``_get_public_response``. One ``asyncio.timeout`` of
+        ``config.timeout`` covers the whole call, the validation's DNS lookup
+        included. httpx streams the response and closes it without reading
+        the body. curl_cffi reads the body; a cancelled curl_cffi request
+        removes its handle, which stops the transfer.
         """
         try:
-            url = str(httpx.URL(url))
-            await validate_public_http_url(url)
-        except ValueError as exc:
-            raise PublicNetworkPolicyError(str(exc)) from exc
-        try:
-            if fp is None:
-                async with asyncio.timeout(self.config.timeout):
+            async with asyncio.timeout(self.config.timeout):
+                try:
+                    url = str(httpx.URL(url))
+                    await validate_public_http_url(url)
+                except ValueError as exc:
+                    raise PublicNetworkPolicyError(str(exc)) from exc
+                if fp is None:
                     response = await sess.send(
                         sess.build_request("GET", url),
                         stream=True,
@@ -686,9 +703,11 @@ class WebCrawler:
                         status = int(response.status_code)
                     finally:
                         await response.aclose()
-            else:
-                response = await sess.get(url, allow_redirects=False)
-                status = int(response.status_code)
+                else:
+                    response = await sess.get(url, allow_redirects=False)
+                    status = int(response.status_code)
+        except PublicNetworkPolicyError:
+            raise
         except Exception:
             self._check_egress_policy(url)
             raise

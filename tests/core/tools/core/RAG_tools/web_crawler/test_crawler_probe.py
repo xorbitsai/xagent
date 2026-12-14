@@ -72,6 +72,8 @@ class _CffiSession:
         assert allow_redirects is False
         self.requests.append(("GET", url))
         item = self.script.pop(0)
+        if item == "hang":
+            await asyncio.sleep(30)
         if isinstance(item, Exception):
             raise item
         return _Response(item)
@@ -184,6 +186,46 @@ async def test_probe_hung_server_is_bounded_by_the_total_timeout() -> None:
     result = await asyncio.wait_for(_probe(crawler, "https://example.com/page"), 5)
 
     assert result == PageProbe(gone=False, reason="network_error")
+
+
+@pytest.mark.parametrize("tls", [None, "chrome116"])
+async def test_probe_slow_address_lookup_is_bounded_by_the_total_timeout(
+    monkeypatch: pytest.MonkeyPatch, tls: Optional[str]
+) -> None:
+    async def slow_lookup(url: str) -> list[str]:
+        await asyncio.sleep(30)
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(crawler_module, "validate_public_http_url", slow_lookup)
+    crawler = _crawler(tls=tls)
+    crawler.config = crawler.config.model_copy(update={"timeout": 0.05})
+    session: Any = _HttpxSession([404]) if tls is None else _CffiSession([404])
+    _fake_sessions(crawler, {tls: session})
+
+    result = await asyncio.wait_for(_probe(crawler, "https://example.com/page"), 5)
+
+    assert result == PageProbe(gone=False, reason="network_error")
+    assert session.requests == []
+
+
+async def test_probe_hung_server_on_the_impersonation_path_is_bounded() -> None:
+    crawler = _crawler(tls="chrome116")
+    crawler.config = crawler.config.model_copy(update={"timeout": 0.05})
+    session = _CffiSession(["hang"])
+    _fake_sessions(crawler, {"chrome116": session})
+
+    result = await asyncio.wait_for(_probe(crawler, "https://example.com/page"), 5)
+
+    assert result == PageProbe(gone=False, reason="network_error")
+
+
+@pytest.mark.parametrize(
+    ("tls", "expected"), [(None, 30), ("chrome116", 30), ("auto", 90)]
+)
+def test_probe_worst_case_counts_every_fingerprint(
+    tls: Optional[str], expected: int
+) -> None:
+    assert _crawler(tls=tls, timeout=30).probe_worst_case_seconds == expected
 
 
 async def test_probe_egress_denial_is_not_gone() -> None:
@@ -399,6 +441,6 @@ async def test_probe_requests_source_string_verbatim(start_url: str, url: str) -
 
     result = await _probe(crawler, url)
 
-    assert crawler.url_filter.rejection_reason(url, crawler._policy_user_agent) is None
+    assert crawler.scope_rejection(url) is None
     assert result.gone is True
     assert session.requests == [("GET", str(httpx.URL(url)))]

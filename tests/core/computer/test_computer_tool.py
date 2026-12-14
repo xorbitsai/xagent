@@ -597,6 +597,47 @@ def test_computer_tool_schema_requires_frame_guard_after_action() -> None:
     assert ComputerToolArgs.model_validate({}).expected_frame_id is None
 
 
+@pytest.mark.asyncio
+async def test_computer_tool_lifts_metadata_frame_beside_explicit_null() -> None:
+    """Grammar-constrained models emit the required key as null and may file
+    the real frame under metadata; the lift must still apply."""
+    factory = EnvironmentFactory()
+    tool = ComputerTool(
+        task_id="task-1",
+        workspace=object(),  # type: ignore[arg-type]
+        environment_factory=factory,
+    )
+    await tool.run_json_async({})
+
+    result = await tool.run_json_async(
+        {
+            "action": "click",
+            "expected_frame_id": None,
+            "target": {"point": {"x": 0.5, "y": 0.5}},
+            "metadata": {"expected_frame_id": "frame-1"},
+        }
+    )
+
+    assert result["success"] is True
+    assert factory.environments[0].executed[0].expected_frame_id == "frame-1"
+
+
+@pytest.mark.parametrize("placeholder", ["", "null"])
+def test_computer_tool_reads_placeholder_frame_as_absent(placeholder: str) -> None:
+    """Claude sees the nullable key as a required string and may fill it."""
+    observe = ComputerToolArgs.model_validate({"expected_frame_id": placeholder})
+    assert observe.expected_frame_id is None
+
+    lifted = ComputerToolArgs.model_validate(
+        {
+            "action": "click",
+            "expected_frame_id": placeholder,
+            "metadata": {"expected_frame_id": "frame-1"},
+        }
+    )
+    assert lifted.expected_frame_id == "frame-1"
+
+
 def test_computer_tool_rejects_conflicting_metadata_frame_id() -> None:
     with pytest.raises(ValueError, match="metadata expected_frame_id conflicts"):
         ComputerToolArgs.model_validate(

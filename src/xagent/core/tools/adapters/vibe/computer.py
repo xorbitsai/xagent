@@ -110,6 +110,11 @@ class ComputerToolArgs(BaseModel):
         if not isinstance(value, Mapping):
             return value
         normalized = dict(value)
+        # The model-facing schema requires the key, and adapters that cannot
+        # express a nullable string (Claude) make the model fill it with a
+        # placeholder for observe or screenshot. Read those as "no frame".
+        if normalized.get("expected_frame_id") in ("", "null"):
+            normalized["expected_frame_id"] = None
 
         def merge_nested_field(key: str, item: Any) -> None:
             normalized_key = "action" if key == "type" else key

@@ -121,7 +121,9 @@ def _handle_union_type(schema: Dict[str, Any], union_key: str) -> Dict[str, Any]
         if isinstance(opt, dict)
     )
     if has_null and len(options) == 2:
-        # Optional[T] — use the non-null type
+        # Optional[T] — use the non-null type, keeping the field's own
+        # description, which sits beside the union rather than inside it.
+        description = schema.get("description")
         for opt in options:
             if isinstance(opt, dict) and opt.get("type") != "null":
                 result = _fix_claude_schema(opt)
@@ -129,6 +131,8 @@ def _handle_union_type(schema: Dict[str, Any], union_key: str) -> Dict[str, Any]
                     result.copy() if isinstance(result, dict) else {"type": "string"}
                 )
                 break
+        if description is not None:
+            schema.setdefault("description", description)
     elif len(options) == 2:
         types = [opt.get("type") for opt in options if isinstance(opt, dict)]
         if set(types) == {"string", "array"}:

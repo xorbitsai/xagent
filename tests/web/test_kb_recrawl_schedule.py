@@ -22,7 +22,12 @@ import xagent.web.jobs.kb_tasks as kb_tasks_module
 from tests.web.test_retire_writers import (  # noqa: F401  # the retire_writers stubs
     steps as steps,
 )
-from xagent.config import CELERY_BROKER_URL, CELERY_ENABLED
+from xagent.config import (
+    CELERY_BROKER_URL,
+    CELERY_ENABLED,
+    REDIS_URL,
+    TRIGGER_DISPATCHER_ENABLED,
+)
 from xagent.core.file_storage.factory import get_unscoped_file_storage
 from xagent.core.tools.core.RAG_tools.core.schemas import (
     IngestionConfig,
@@ -1507,3 +1512,37 @@ def test_every_blocking_scan_step_goes_through_the_scan_pool() -> None:
             if name in starters:
                 found.append((func.name, name))
     assert found == [("_run_scan_step", "run_tracked_in")]
+
+
+def test_unavailable_reason_reads_the_background_job_settings(monkeypatch):
+    """The reason follows the real Celery and broker settings, and the settings
+    are read before anything is probed."""
+
+    def fail_probe(**_kwargs: Any) -> bool:
+        pytest.fail("the settings are checked before the probe")
+
+    monkeypatch.setattr(kb_recrawl, "is_background_job_enqueue_available", fail_probe)
+    monkeypatch.setenv(TRIGGER_DISPATCHER_ENABLED, "true")
+
+    monkeypatch.setenv(CELERY_ENABLED, "false")
+    monkeypatch.setenv(CELERY_BROKER_URL, "memory://")
+    assert kb_recrawl.recrawl_unavailable_reason() == "background_jobs_disabled"
+
+    monkeypatch.setenv(CELERY_ENABLED, "true")
+    monkeypatch.delenv(CELERY_BROKER_URL, raising=False)
+    monkeypatch.delenv(REDIS_URL, raising=False)
+    assert kb_recrawl.recrawl_unavailable_reason() == "background_jobs_disabled"
+
+    monkeypatch.setenv(CELERY_BROKER_URL, "memory://")
+    monkeypatch.setattr(
+        kb_recrawl, "is_background_job_enqueue_available", lambda **_kw: False
+    )
+    assert kb_recrawl.recrawl_unavailable_reason() == "queue_unavailable"
+
+    # The broker address can also come from the Redis URL.
+    monkeypatch.delenv(CELERY_BROKER_URL)
+    monkeypatch.setenv(REDIS_URL, "redis://r.test/0")
+    monkeypatch.setattr(
+        kb_recrawl, "is_background_job_enqueue_available", lambda **_kw: True
+    )
+    assert kb_recrawl.recrawl_unavailable_reason() is None

@@ -25,13 +25,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterator, TypeVar, cast
+from typing import Any, Callable, Final, Iterator, Literal, TypeVar, cast
 
 from sqlalchemy import case
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ...config import get_background_job_max_retries, get_trigger_dispatcher_enabled
+from ...config import (
+    get_background_job_max_retries,
+    get_celery_broker_url,
+    get_celery_enabled,
+    get_trigger_dispatcher_enabled,
+)
 from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
     resolve_ingestion_model_ids,
 )
@@ -121,16 +126,39 @@ def _find_row(db: Session, collection: str) -> Schedule | None:
 # ---- availability ----------------------------------------------------------
 
 
-def recrawl_available() -> bool:
-    """Whether a schedule can be turned on right now (blocking; run in a thread).
+RecrawlUnavailableReason = Literal[
+    "dispatcher_disabled", "background_jobs_disabled", "queue_unavailable"
+]
+UNAVAILABLE_DISPATCHER_DISABLED: Final = "dispatcher_disabled"
+UNAVAILABLE_BACKGROUND_JOBS_DISABLED: Final = "background_jobs_disabled"
+UNAVAILABLE_QUEUE: Final = "queue_unavailable"
 
-    The queue condition is the one behind ``/api/jobs/capabilities``'
-    ``kb_ingest_mode == "celery"``, because the client falls back to a
-    synchronous import, which records nothing, whenever that says otherwise.
+
+def recrawl_unavailable_reason() -> RecrawlUnavailableReason | None:
+    """Why a schedule cannot be turned on right now, or None when it can.
+
+    Blocking; run in a thread. The settings are checked before the probe, so
+    neither a disabled dispatcher nor disabled background jobs pings the
+    broker or the worker:
+
+    * ``dispatcher_disabled``: the dispatcher that runs due schedules is off;
+      background imports may still work then, only scheduled ones do not.
+    * ``background_jobs_disabled``: Celery is not enabled or has no broker
+      URL. This is configuration, not a temporary state.
+    * ``queue_unavailable``: the broker cannot be reached or no worker answers.
+
+    Together, the background-jobs and queue conditions are the one behind
+    ``/api/jobs/capabilities``' ``kb_ingest_mode == "celery"``, because the
+    client falls back to a synchronous import, which records nothing, whenever
+    that says otherwise.
     """
-    return bool(get_trigger_dispatcher_enabled()) and (
-        is_background_job_enqueue_available(check_worker=True)
-    )
+    if not get_trigger_dispatcher_enabled():
+        return UNAVAILABLE_DISPATCHER_DISABLED
+    if not get_celery_enabled() or get_celery_broker_url() is None:
+        return UNAVAILABLE_BACKGROUND_JOBS_DISABLED
+    if not is_background_job_enqueue_available(check_worker=True):
+        return UNAVAILABLE_QUEUE
+    return None
 
 
 # ---- settings endpoint -----------------------------------------------------

@@ -10,6 +10,8 @@ import { getApiUrl } from "@/lib/utils"
 import { formatTime } from "@/lib/time-utils"
 import { toast } from "@/components/ui/sonner"
 import type { Translate } from "@/contexts/i18n-context"
+import type { TranslationKey } from "@/i18n/translations"
+import { readKnowledgeBaseErrorCode } from "@/lib/kb-ingest-feedback"
 
 type Frequency = "off" | "daily" | "weekly"
 
@@ -24,8 +26,16 @@ interface RecrawlLastRun {
   pages_crawled?: number | null
 }
 
+type UnavailableReason = "dispatcher_disabled" | "background_jobs_disabled" | "queue_unavailable"
+
 interface RecrawlSchedule {
   available: boolean
+  /**
+   * Which condition makes scheduled updates unavailable (an `UnavailableReason`);
+   * absent from older servers, and possibly a code this page does not know
+   * from a newer one.
+   */
+  unavailable_reason?: string | null
   source_available: boolean
   frequency: Frequency
   start_url: string | null
@@ -47,14 +57,30 @@ type LoadState =
  *
  * The two refusals the endpoint itself raises are shown in the page's own
  * language: 409 (no website import to replay) and 503 (turning on while
- * background jobs are unavailable); their `detail` is fixed English text.
+ * scheduled updates are unavailable, with `detail.code` saying why).
  * Any other failure shows its `detail` when that is a string.
  */
 function saveErrorMessage(status: number, body: unknown, t: Translate): string {
   if (status === 409) return t("kb.recrawl.noSource")
-  if (status === 503) return t("kb.recrawl.unavailable")
+  if (status === 503) return unavailableMessage(readKnowledgeBaseErrorCode(body), t)
   const detail = (body as { detail?: unknown } | null)?.detail
   return typeof detail === "string" && detail ? detail : t("kb.recrawl.saveFailed")
+}
+
+const UNAVAILABLE_MESSAGE_KEYS: Record<UnavailableReason, TranslationKey> = {
+  dispatcher_disabled: "kb.recrawl.unavailableDispatcher",
+  background_jobs_disabled: "kb.recrawl.unavailableBackgroundJobs",
+  queue_unavailable: "kb.recrawl.unavailable",
+}
+
+/**
+ * The notice for unavailable scheduled updates. A reason this page does not
+ * know, or none (an older server), keeps the background-jobs wording.
+ */
+function unavailableMessage(reason: string | null | undefined, t: Translate): string {
+  return reason && Object.hasOwn(UNAVAILABLE_MESSAGE_KEYS, reason)
+    ? t(UNAVAILABLE_MESSAGE_KEYS[reason as UnavailableReason])
+    : t("kb.recrawl.unavailable")
 }
 
 interface KbRecrawlScheduleSectionProps {
@@ -148,7 +174,7 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
   }
 
   const { schedule } = state
-  // While background jobs are unavailable the choice is the current frequency
+  // While scheduled updates are unavailable the choice is the current frequency
   // or "off": a schedule that is already on can still be turned off.
   const selectable: Frequency[] = schedule.available
     ? ["off", "daily", "weekly"]
@@ -185,7 +211,9 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
         </div>
 
         {!schedule.available && (
-          <p className="text-sm text-muted-foreground">{t("kb.recrawl.unavailable")}</p>
+          <p className="text-sm text-muted-foreground">
+            {unavailableMessage(schedule.unavailable_reason, t)}
+          </p>
         )}
 
         {!schedule.source_available ? (
@@ -206,7 +234,10 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
           </div>
         )}
 
-        {schedule.source_available && schedule.frequency !== "off" && schedule.next_run_at && (
+        {/* While scheduled updates are unavailable the stored time is not a promise:
+            with the dispatcher or background jobs off that run never happens, so the
+            line is hidden for every reason. */}
+        {schedule.available && schedule.source_available && schedule.frequency !== "off" && schedule.next_run_at && (
           <p className="text-sm">
             {t("kb.recrawl.nextRun")}: {formatTime(schedule.next_run_at, "datetime")}
           </p>

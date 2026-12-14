@@ -69,6 +69,7 @@ class Site:
         self.open_error: Optional[Exception] = None
         self.robots: Optional[RobotFileParser] = None
         self.delay = 0.0
+        self.on_request: Optional[Callable[[str], None]] = None
 
     def make_crawler(self, config: WebCrawlConfig) -> WebCrawler:
         return _SiteCrawler(config, self)
@@ -89,6 +90,8 @@ class _SiteCrawler(WebCrawler):
 
         async def probe(url: str) -> Any:
             site.requests.append(url)
+            if site.on_request is not None:
+                site.on_request(url)
             if site.delay:
                 await asyncio.sleep(site.delay)
             answer = site.answers.get(url, site.default)
@@ -581,9 +584,49 @@ def test_skip_conditions_block_deletion(
     assert calls == []
     assert summary["status"] == "skipped"
     assert summary["skip_reason"] == reason
+    assert world.site.opened == 0 and world.site.requests == []
     assert world.row(gone) is not None and world.docs_of(gone) == gone.doc_ids
-    if setup == "near_timeout":
-        assert world.site.opened == 0
+
+
+@pytest.mark.parametrize("turn_off_at", [1, 2])
+def test_schedule_turned_off_while_probing_stops_before_the_next_delete(
+    world: World, turn_off_at: int
+) -> None:
+    pages = world.add_pages([f"{SITE_URL}/p{i}" for i in range(3)], index=True)
+    world.site.default = 404
+    schedule_id = world.schedule()
+    job = world.job(schedule_id=schedule_id)
+    order = world.url_of_candidate_order(job, pages)
+
+    def turn_off(url: str) -> None:
+        if len(world.site.requests) == turn_off_at:
+            with world.factory() as db:
+                row = db.get(KBWebRecrawlSchedule, schedule_id)
+                assert row is not None
+                setattr(row, "frequency", "off")
+                db.commit()
+
+    world.site.on_request = turn_off
+
+    summary = world.run(job)
+
+    assert summary["status"] == "skipped"
+    assert summary["skip_reason"] == "schedule_off"
+    assert summary["checked"] == turn_off_at
+    assert summary["not_checked"] == 3 - turn_off_at
+    assert sum(summary["outcomes"].values()) == summary["checked"]
+    expected = {"http_404": 1}
+    if turn_off_at == 2:
+        expected["deleted"] = 1
+    assert summary["outcomes"] == expected
+    assert summary["deleted_urls"] == order[: turn_off_at - 1]
+    assert world.site.requests == order[:turn_off_at]
+    for page in pages:
+        if page.url in summary["deleted_urls"]:
+            assert world.row(page) is None
+        else:
+            assert world.row(page) is not None
+            assert world.docs_of(page) == page.doc_ids
 
 
 @pytest.mark.parametrize(
@@ -741,18 +784,10 @@ def _change_row(world: World, page: Page) -> None:
         db.commit()
 
 
-def test_changed_file_is_not_deleted(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_changed_file_is_not_deleted(world: World) -> None:
     gone = world.add_page(f"{SITE_URL}/gone")
     world.site.answers[gone.url] = 404
-    real = stale.get_recrawl_skip_reason
-
-    def change_then_check(payload: dict[str, Any]) -> Optional[str]:
-        _change_row(world, gone)
-        return real(payload)
-
-    monkeypatch.setattr(stale, "get_recrawl_skip_reason", change_then_check)
+    world.site.on_request = lambda url: _change_row(world, gone)
 
     summary = world.run(world.job())
 
@@ -761,20 +796,16 @@ def test_changed_file_is_not_deleted(
     assert world.docs_of(gone) == gone.doc_ids
 
 
-def test_already_deleted_document_counts_as_already_gone(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_already_deleted_document_counts_as_already_gone(world: World) -> None:
     gone = world.add_page(f"{SITE_URL}/gone")
     world.site.answers[gone.url] = 404
-    real = stale.get_recrawl_skip_reason
 
-    def delete_then_check(payload: dict[str, Any]) -> Optional[str]:
+    def delete_row(url: str) -> None:
         with world.factory() as db:
             db.query(UploadedFile).filter(UploadedFile.file_id == gone.file_id).delete()
             db.commit()
-        return real(payload)
 
-    monkeypatch.setattr(stale, "get_recrawl_skip_reason", delete_then_check)
+    world.site.on_request = delete_row
 
     summary = world.run(world.job())
 
@@ -788,15 +819,9 @@ def test_concurrent_refresh_cells(
     # Before the row is first re-read: the delete changes nothing.
     first = world.add_page(f"{SITE_URL}/before")
     world.site.answers[first.url] = 404
-    real_check = stale.get_recrawl_skip_reason
-
-    def refresh_before(payload: dict[str, Any]) -> Optional[str]:
-        _change_row(world, first)
-        return real_check(payload)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(stale, "get_recrawl_skip_reason", refresh_before)
-        summary = world.run(world.job())
+    world.site.on_request = lambda url: _change_row(world, first)
+    summary = world.run(world.job())
+    world.site.on_request = None
     assert summary["outcomes"] == {"kept_changed": 1}
     assert world.docs_of(first) == first.doc_ids
 

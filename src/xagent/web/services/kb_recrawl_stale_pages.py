@@ -413,6 +413,8 @@ async def _probe_candidates(
             if examined.gone:
                 skip_reason = await asyncio.to_thread(get_recrawl_skip_reason, payload)
                 if skip_reason is not None:
+                    # The page stays; it is counted under the answer it got.
+                    summary.outcomes[outcome] += 1
                     summary.status = "skipped"
                     summary.skip_reason = skip_reason
                     return
@@ -456,8 +458,10 @@ def remove_stale_web_pages(
     """Delete the knowledge base's web pages that the site has removed.
 
     ``result`` is the finished scheduled import (success or partial); the pages
-    it stored are never examined. Never raises: an unexpected error is returned
-    as ``status="failed"`` together with what was done up to that point.
+    it stored are never examined. The schedule is checked before the
+    candidates are listed and again before each delete. Never raises: an
+    unexpected error is returned as ``status="failed"`` together with what was
+    done up to that point.
     """
     payload = dict(job.payload or {})
     assert payload.get("recrawl_schedule_id") is not None, (
@@ -470,6 +474,13 @@ def remove_stale_web_pages(
         crawler = WebCrawler(crawl_config)
         deadline, skip_reason = _step_deadline(job, crawler, crawl_config)
         if deadline is None:
+            summary.status = "skipped"
+            summary.skip_reason = skip_reason
+            return summary.as_dict()
+        # The schedule may have changed while the site was crawled; check it
+        # before any request. It is read again before each delete.
+        skip_reason = get_recrawl_skip_reason(payload)
+        if skip_reason is not None:
             summary.status = "skipped"
             summary.skip_reason = skip_reason
             return summary.as_dict()

@@ -258,6 +258,7 @@ def test_every_eviction_forgets_the_built_version() -> None:
                     (statements[0].lineno, "_agent_built_versions" in popped)
                 )
 
-    # Eight evictions, the version rebuild and ``remove_agent``.
-    assert len(evictions) == 10
+    # At least the eight evictions, the version rebuild and ``remove_agent``;
+    # fewer means the scan stopped finding them.
+    assert len(evictions) >= 10
     assert [line for line, forgets in evictions if not forgets] == []

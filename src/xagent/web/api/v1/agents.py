@@ -849,10 +849,11 @@ async def get_agent_version(
 
 
 def _refused_error(error: agent_rollback.RollbackRefused) -> V1ApiError:
-    """The connector write's ``connector_not_shared`` when the refused
-    connectors are ones the key holder can see but the team cannot use, the
-    other writes' ``invalid_input`` otherwise -- also when a connector is
-    gone, whatever else is refused with it."""
+    """The connector write's ``connector_not_shared`` when only the team
+    check refused connectors (ones the team cannot use, or, as on a save,
+    ones it cannot resolve that the agent already selects); the other
+    writes' ``invalid_input`` otherwise -- also when a connector the
+    rollback adds is gone, whatever else is refused with it."""
     problems = [problem.model_dump() for problem in error.problems]
     codes = {problem.code for problem in error.problems}
     unshared = [

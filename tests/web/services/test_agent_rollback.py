@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, event, insert, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.postgres_disposable import disposable_database_factory
+from xagent.core.tools.adapters.vibe.selection_spec import normalize_mcp_server_name
 from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
 from xagent.web.api.v1 import agents as v1_agents
 from xagent.web.api.v1.errors import V1ErrorCode
@@ -453,6 +454,26 @@ async def test_a_slot_that_already_holds_version_ns_model_is_not_listed(
 # -- references that no longer resolve (A-2) --------------------------------
 
 
+def _team_connector_check(world: _World) -> Any:
+    """A team connector check reporting, as an installed one does, each
+    explicit ``mcp:<name>`` that resolves to no connector the user can see
+    as ``unresolved``, once per normalized name. Every connector it
+    resolves counts as shared."""
+
+    def check(_db: Any, _user_id: int, _team_id: int, value: Any) -> list:
+        names = {
+            normalize_mcp_server_name(entry[len("mcp:") :])
+            for entry in value
+            if isinstance(entry, str) and entry.startswith("mcp:")
+        }
+        return [
+            {"type": "mcp", "name": name, "reason": "unresolved"}
+            for name in sorted(names - world.connectors)
+        ]
+
+    return check
+
+
 def _version_with_reference(
     db: Session, user_id: int, reference: str, world: _World
 ) -> int:
@@ -678,13 +699,6 @@ async def test_a_deleted_connector_is_reported_once_as_not_visible(
     is gone for the user, so only "not visible" is reported and ``/v1``
     answers ``invalid_input``, not ``connector_not_shared``."""
 
-    def unresolved(_db: Any, _user_id: int, _team_id: int, value: Any) -> list:
-        return [
-            {"type": "mcp", "id": None, "name": "crm", "reason": "unresolved"}
-            for entry in value
-            if entry == "mcp:crm"
-        ]
-
     with sessions() as db:
         user_id = _user(db)
         agent_id = _version_with_reference(db, user_id, "connector", world)
@@ -693,7 +707,7 @@ async def test_a_deleted_connector_is_reported_once_as_not_visible(
                 scope=lambda _db, _uid: AgentTeamScope(
                     team_id=TEAM, is_team_admin=True
                 ),
-                connector_validator=unresolved,
+                connector_validator=_team_connector_check(world),
             )
             _raw_set(db, agent_id, team_id=TEAM)
         world.connectors = set()
@@ -709,11 +723,14 @@ async def test_a_deleted_connector_is_reported_once_as_not_visible(
 
 @pytest.mark.parametrize("owner", ["personal", "team"])
 @pytest.mark.parametrize("edit", ["instructions_only", "another_tool", "respelled"])
-async def test_a_connector_the_agent_already_references_does_not_refuse_the_rollback(
+async def test_a_connector_the_agent_already_references_is_checked_as_on_a_save(
     sessions: sessionmaker[Session], world: _World, owner: str, edit: str
 ) -> None:
     """Deleting a connector leaves ``mcp:crm`` in the agent. A rollback that
-    keeps it, also spelled another way, is not refused for it."""
+    keeps it, also spelled another way, is not refused as not visible. On a
+    team agent whose tool categories change, the team check runs on the
+    whole list, as on a save, and reports the deleted connector as
+    ``unresolved``; when they stay the same it does not run."""
     later_tools = {
         "instructions_only": ["basic_tools", "mcp:crm"],
         "another_tool": ["basic_tools", "web_tools", "mcp:crm"],
@@ -726,26 +743,53 @@ async def test_a_connector_the_agent_already_references_does_not_refuse_the_roll
         _save(db, user_id, agent_id, instructions="v2")
         world.connectors = set()
         _save(db, user_id, agent_id, instructions="v3", tool_categories=later_tools)
+        check = _team_connector_check(world)
         if owner == "team":
-            agent_team_scope.set_agent_team_scope_hook(
-                lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True)
+            agent_team_scope.set_agent_team_hooks(
+                scope=lambda _db, _uid: AgentTeamScope(
+                    team_id=TEAM, is_team_admin=True
+                ),
+                connector_validator=check,
             )
             _raw_set(db, agent_id, team_id=TEAM)
+        else:
+            # Installed but not run: a personal agent has no team.
+            agent_team_scope.set_agent_team_hooks(connector_validator=check)
+        before = (_row(db, agent_id), _versions(db, agent_id))
 
         plan = await _preview(db, user_id, agent_id, 2)
-        result = await _rollback(db, user_id, agent_id, 2)
+        refused_on_team = owner == "team" and edit != "instructions_only"
+        if refused_on_team:
+            with pytest.raises(RollbackRefused) as refused:
+                await _rollback(db, user_id, agent_id, 2)
+        else:
+            result = await _rollback(db, user_id, agent_id, 2)
 
     with sessions() as db:
-        tools = _row(db, agent_id)["tool_categories"]
+        after = (_row(db, agent_id), _versions(db, agent_id))
 
-    assert plan.problems == ()
     assert plan.changed_fields == (
         ("instructions",)
         if edit == "instructions_only"
         else ("instructions", "tool_categories")
     )
-    assert result.status == "applied"
-    assert "mcp:crm" in tools
+    if refused_on_team:
+        expected = [
+            ("connectors_not_shared", [{"name": "crm", "reason": "unresolved"}])
+        ]
+        assert [(p.code, p.items) for p in plan.problems] == expected
+        assert [(p.code, p.items) for p in refused.value.problems] == expected
+        # As the /v1 connector write answers a connector the team cannot
+        # resolve.
+        assert (
+            v1_agents._refused_error(refused.value).code
+            == V1ErrorCode.CONNECTOR_NOT_SHARED
+        )
+        assert after == before
+    else:
+        assert plan.problems == ()
+        assert result.status == "applied"
+        assert "mcp:crm" in after[0]["tool_categories"]
 
 
 async def test_a_row_changed_without_a_version_is_recorded_before_the_rollback(

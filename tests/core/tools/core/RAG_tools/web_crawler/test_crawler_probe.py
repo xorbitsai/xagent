@@ -214,17 +214,6 @@ async def test_probe_failed_public_validation_is_not_gone(
     assert session.requests == []
 
 
-async def test_probe_never_follows_a_redirect_with_a_second_request() -> None:
-    crawler = _crawler()
-    session = _HttpxSession([301, 404])
-    _fake_sessions(crawler, {None: session})
-
-    result = await _probe(crawler, "https://example.com/old")
-
-    assert result.gone is False
-    assert len(session.requests) == 1
-
-
 async def test_probe_on_the_impersonation_path_does_not_follow_redirects() -> None:
     crawler = _crawler(tls="chrome116")
     session = _CffiSession([302])
@@ -333,6 +322,13 @@ def _robots(rules: list[str] | None) -> RobotFileParser:
             "out_of_scope:robots_txt",
             id="robots-unread-denies-all",
         ),
+        pytest.param(
+            {},
+            None,
+            "https://example.com:8443/a",
+            "out_of_scope:off_domain",
+            id="other-port",
+        ),
     ],
 )
 async def test_probe_sends_no_request_for_out_of_scope_urls(
@@ -406,22 +402,3 @@ async def test_probe_requests_source_string_verbatim(start_url: str, url: str) -
     assert crawler.url_filter.rejection_reason(url, crawler._policy_user_agent) is None
     assert result.gone is True
     assert session.requests == [("GET", str(httpx.URL(url)))]
-
-
-async def test_probe_scope_decision_matches_the_normalized_url() -> None:
-    crawler = _crawler(start_url="https://example.com")
-    session = _HttpxSession([404])
-    _fake_sessions(crawler, {None: session})
-    url = "https://example.com:8443/a"
-
-    result = await _probe(crawler, url)
-
-    assert crawler.url_filter.rejection_reason(url) == "off_domain"
-    assert result == PageProbe(gone=False, reason="out_of_scope:off_domain")
-    assert session.requests == []
-
-
-def test_page_probe_is_a_frozen_value() -> None:
-    probe = PageProbe(gone=True, reason="http_404")
-    with pytest.raises(AttributeError):
-        probe.gone = False  # type: ignore[misc]

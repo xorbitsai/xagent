@@ -171,7 +171,7 @@ def _list_candidates(
 
     A web page file is named ``<16 hex>_<title>.md`` and lives in the
     knowledge base's directory of its storage account. It is seen when its
-    prefix belongs to a page this crawl stored.
+    prefix belongs to a page this crawl reached.
     """
     collection_dir = str(
         get_upload_path(
@@ -503,6 +503,12 @@ def remove_stale_web_pages(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Removing stale web pages failed", exc_info=True)
+        # A failed progress commit leaves the job's session needing a rollback;
+        # the caller still writes the job's final state through it.
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            logger.warning("Rolling back the job session failed", exc_info=True)
         summary.status = "failed"
         summary.error = f"{type(exc).__name__}: {str(exc)[:_ERROR_TEXT_LIMIT]}"
     return summary.as_dict()

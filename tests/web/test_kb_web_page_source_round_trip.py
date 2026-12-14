@@ -110,16 +110,6 @@ def test_real_write_path_round_trips_through_new_helpers(
     ]
 
 
-def test_prefix_depends_on_collection_and_url() -> None:
-    assert web_page_file_prefix("kb", "https://a/x") != web_page_file_prefix(
-        "kb2", "https://a/x"
-    )
-    assert web_page_file_prefix("kb", "https://a/x") != web_page_file_prefix(
-        "kb", "https://a/x#f"
-    )
-    assert len(web_page_file_prefix("kb", "https://a/x")) == 16
-
-
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

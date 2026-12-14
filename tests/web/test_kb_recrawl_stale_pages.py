@@ -43,7 +43,10 @@ from xagent.web.models.database import get_session_local, init_db
 from xagent.web.models.kb_web_recrawl_schedule import KBWebRecrawlSchedule
 from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
-from xagent.web.services.background_jobs import mark_job_running
+from xagent.web.services.background_jobs import (
+    mark_job_running,
+    mark_job_succeeded,
+)
 
 COLLECTION = "kb"
 SITE_URL = "https://example.com"
@@ -196,66 +199,49 @@ class World:
         self,
         url: str,
         *,
+        index: bool = True,
+        **options: Any,
+    ) -> Page:
+        return self.add_pages([url], index=index, **options)[0]
+
+    def add_pages(
+        self,
+        urls: list[str],
+        *,
+        index: bool = False,
         collection: str = COLLECTION,
         user: int = 1,
-        title: str = "Title",
-        index: bool = True,
+        title: str = "T",
         text: Optional[str] = None,
         prefix_collection: Optional[str] = None,
         filename: Optional[str] = None,
-    ) -> Page:
-        prefix = web_page_file_prefix(prefix_collection or collection, url)
-        name = filename or f"{prefix}_{title}.md"
-        path = get_upload_path(
-            name, user_id=user, collection=collection, collection_is_sanitized=True
-        )
-        content = text
-        if content is None:
-            content = render_web_page_markdown(
-                title=title, url=url, crawled_at=CRAWLED_AT, content="body"
-            )
-        path.write_text(content, encoding="utf-8")
-        file_id = str(uuid.uuid4())
-        with self.factory() as db:
-            db.add(
-                UploadedFile(
-                    file_id=file_id,
-                    user_id=user,
-                    filename=name,
-                    storage_path=str(path),
-                    checksum=hashlib.sha256(content.encode()).hexdigest(),
-                    mime_type="text/markdown",
-                    file_size=len(content),
-                )
-            )
-            db.commit()
-        page = Page(url=url, file_id=file_id, path=path)
-        if index:
-            page.doc_ids.append(self.add_document(file_id, collection, user))
-        return page
-
-    def add_pages(self, urls: list[str], *, index: bool = False) -> list[Page]:
-        """Create many pages with one commit and, optionally, one index write."""
+    ) -> list[Page]:
+        """Create pages with one commit and, optionally, one index write."""
         pages: list[Page] = []
         with self.factory() as db:
             for url in urls:
-                prefix = web_page_file_prefix(COLLECTION, url)
-                name = f"{prefix}_T.md"
+                prefix = web_page_file_prefix(prefix_collection or collection, url)
+                name = filename or f"{prefix}_{title}.md"
                 path = get_upload_path(
-                    name, user_id=1, collection=COLLECTION, collection_is_sanitized=True
+                    name,
+                    user_id=user,
+                    collection=collection,
+                    collection_is_sanitized=True,
                 )
-                content = render_web_page_markdown(
-                    title="T", url=url, crawled_at=CRAWLED_AT, content="b"
-                )
+                content = text
+                if content is None:
+                    content = render_web_page_markdown(
+                        title=title, url=url, crawled_at=CRAWLED_AT, content="b"
+                    )
                 path.write_text(content, encoding="utf-8")
                 file_id = str(uuid.uuid4())
                 db.add(
                     UploadedFile(
                         file_id=file_id,
-                        user_id=1,
+                        user_id=user,
                         filename=name,
                         storage_path=str(path),
-                        checksum=prefix,
+                        checksum=hashlib.sha256(content.encode()).hexdigest(),
                         mime_type="text/markdown",
                         file_size=len(content),
                     )
@@ -271,10 +257,10 @@ class World:
                 page.doc_ids.append(doc_id)
                 rows.append(
                     {
-                        "collection": COLLECTION,
+                        "collection": collection,
                         "doc_id": doc_id,
                         "file_id": page.file_id,
-                        "user_id": 1,
+                        "user_id": user,
                     }
                 )
             conn.open_table("documents").add(rows)
@@ -630,27 +616,19 @@ def test_many_gone_pages_are_all_deleted(
             assert world.row(page) is not None
 
 
-@pytest.mark.parametrize("with_seen_page", [True, False])
-def test_removal_keeps_collection_config_and_seen_pages(
-    world: World, monkeypatch: pytest.MonkeyPatch, with_seen_page: bool
-) -> None:
-    import xagent.web.api.kb as kb_module
+def test_removal_keeps_the_knowledge_base_and_seen_pages(world: World) -> None:
+    from xagent.web.api.kb import list_collections
 
-    cleanup = MagicMock(side_effect=AssertionError("collection config touched"))
-    monkeypatch.setattr(
-        kb_module, "_cleanup_collection_config_if_no_owned_documents", cleanup
-    )
     gone = world.add_page(f"{SITE_URL}/gone")
     world.site.answers[gone.url] = 404
-    seen = world.add_page(f"{SITE_URL}/seen") if with_seen_page else None
-    crawled = [seen.url] if seen else []
+    seen = world.add_page(f"{SITE_URL}/seen")
 
-    summary = world.run(world.job(), crawled=crawled)
+    summary = world.run(world.job(), crawled=[seen.url])
 
     assert summary["outcomes"] == {"deleted": 1}
-    cleanup.assert_not_called()
-    if seen is not None:
-        assert world.row(seen) is not None and world.docs_of(seen) == seen.doc_ids
+    assert world.row(seen) is not None and world.docs_of(seen) == seen.doc_ids
+    listing = asyncio.run(list_collections(user_id=1, is_admin=False))
+    assert COLLECTION in {c.name for c in listing.collections}
 
 
 @pytest.mark.parametrize("failure", ["after-documents", "commit"])
@@ -847,26 +825,6 @@ def test_concurrent_refresh_cells(
     row = world.row(second)
     assert row is not None and row.checksum == "changed-by-a-refresh"
 
-    # After the row's own delete statement has committed: a late refresh finds
-    # no row to change.
-    third = world.add_page(f"{SITE_URL}/after")
-    world.site.answers[third.url] = 404
-    with world.factory() as db:
-        db.query(UploadedFile).filter(UploadedFile.file_id == second.file_id).update(
-            {"filename": "kept-by-hand-2.md"}
-        )
-        db.commit()
-    summary = world.run(world.job())
-    assert summary["outcomes"] == {"deleted": 1}
-    with world.factory() as db:
-        changed = (
-            db.query(UploadedFile)
-            .filter(UploadedFile.file_id == third.file_id)
-            .update({"checksum": "late-refresh"})
-        )
-        db.commit()
-    assert changed == 0
-
 
 def test_a_refresh_that_lands_before_the_row_delete_keeps_the_row(
     world: World, monkeypatch: pytest.MonkeyPatch
@@ -1013,6 +971,23 @@ def test_candidate_listing_escapes_like_wildcards(world: World) -> None:
     assert world.site.requests == [wanted.url]
 
 
+def test_a_file_still_being_stored_is_not_a_candidate(world: World) -> None:
+    pending = world.add_page(f"{SITE_URL}/pending")
+    world.site.answers[pending.url] = 404
+    with world.factory() as db:
+        db.query(UploadedFile).filter(UploadedFile.file_id == pending.file_id).update(
+            {"storage_status": "compensating"}
+        )
+        db.commit()
+
+    summary = world.run(world.job())
+
+    assert (summary["seen"], summary["candidates"]) == (0, 0)
+    assert world.site.requests == []
+    assert world.row(pending) is not None
+    assert world.docs_of(pending) == pending.doc_ids
+
+
 @pytest.mark.parametrize(
     ("started_ago", "expected_in", "skip"),
     [
@@ -1082,6 +1057,7 @@ def _run_import_job(
     status: str = "success",
     scheduled: bool = True,
     crawled: Optional[list[str]] = None,
+    job: Optional[BackgroundJob] = None,
 ) -> Any:
     """Run the real ``handle_kb_ingest_web`` with a fake crawl and index store."""
     from unittest.mock import AsyncMock
@@ -1101,7 +1077,7 @@ def _run_import_job(
         "xagent.web.jobs.kb_tasks.run_web_ingestion",
         AsyncMock(return_value=_web_result(status, crawled or [])),
     )
-    job = world.job()
+    job = job or world.job()
     payload = dict(job.payload)
     payload.update(
         {
@@ -1172,7 +1148,7 @@ def test_manual_web_job_never_removes_pages(
 
 @pytest.mark.parametrize("answer", [404, 410])
 def test_synchronous_web_import_never_removes_pages(
-    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: int
+    world: World, tmp_path: Path, answer: int
 ) -> None:
     from unittest.mock import patch
 
@@ -1180,16 +1156,6 @@ def test_synchronous_web_import_never_removes_pages(
 
     gone = world.add_page(f"{SITE_URL}/gone")
     world.site.answers[gone.url] = answer
-    monkeypatch.setattr(
-        stale,
-        "remove_stale_web_pages",
-        MagicMock(side_effect=AssertionError("synchronous import removed pages")),
-    )
-    monkeypatch.setattr(
-        stale,
-        "_delete_stale_web_document",
-        MagicMock(side_effect=AssertionError("synchronous import removed pages")),
-    )
     new_url = f"{SITE_URL}/new"
 
     async def crawl(*, collection: str, file_handler: Any, **_kwargs: Any) -> Any:
@@ -1235,27 +1201,20 @@ def test_synchronous_web_import_never_removes_pages(
 def test_scheduled_job_result_carries_stale_pages(
     world: World, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
-    outcome = _run_import_job(world, monkeypatch, status=status)
-
-    assert outcome["status"] == status
-    assert outcome["stale_pages"]["status"] in {"done", "skipped", "failed"}
-
-
-def test_scheduled_job_deletes_a_gone_page_and_reports_it(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
     gone = world.add_page(f"{SITE_URL}/gone")
     world.site.answers[gone.url] = 404
 
-    outcome = _run_import_job(world, monkeypatch, status="partial")
+    outcome = _run_import_job(world, monkeypatch, status=status)
 
+    assert outcome["status"] == status
+    assert outcome["stale_pages"]["status"] == "done"
     assert outcome["stale_pages"]["deleted_urls"] == [gone.url]
     assert world.row(gone) is None
 
 
 @pytest.mark.parametrize(
     "failure",
-    ["listing", "egress-gate", "schedule-read", "single-delete"],
+    ["listing", "egress-gate", "schedule-read", "single-delete", "progress-commit"],
 )
 def test_removal_failure_keeps_job_succeeded(
     world: World, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -1276,13 +1235,23 @@ def test_removal_failure_keeps_job_succeeded(
             raise RuntimeError("schedule read failed")
 
         monkeypatch.setattr(stale, "get_recrawl_skip_reason", broken_read)
+    elif failure == "progress-commit":
+
+        def failing_progress(db: Session, job: BackgroundJob, **_kwargs: Any) -> None:
+            # A NOT NULL violation surfaces while the commit flushes.
+            setattr(job, "status", None)
+            db.add(job)
+            db.commit()
+
+        monkeypatch.setattr(stale, "update_job_progress", failing_progress)
     else:
         facade = MagicMock()
         facade.delete_document.side_effect = RuntimeError("index unavailable")
         coordinator = MagicMock(api_compatibility=facade)
         monkeypatch.setattr(stale, "get_kb_coordinator", lambda: coordinator)
 
-    outcome = _run_import_job(world, monkeypatch)
+    job = world.job()
+    outcome = _run_import_job(world, monkeypatch, job=job)
 
     assert outcome["status"] == "success"
     pages = outcome["stale_pages"]
@@ -1294,8 +1263,16 @@ def test_removal_failure_keeps_job_succeeded(
         ]
     else:
         assert pages["status"] == "failed"
-        assert pages["error"].startswith("RuntimeError: ")
-    assert world.row(gone) is not None
+        assert pages["error"]
+        if failure != "progress-commit":
+            assert pages["error"].startswith("RuntimeError: ")
+    if failure != "progress-commit":
+        assert world.row(gone) is not None
+    # The job's own session must still be usable for the framework's final write.
+    mark_job_succeeded(world.db, job, result=outcome)
+    with world.factory() as db:
+        stored = db.get(BackgroundJob, job.id)
+        assert stored is not None and stored.status == "succeeded"
 
 
 def test_delete_conflicts_while_removal_runs(

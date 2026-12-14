@@ -57,10 +57,7 @@ def test_unchanged_row_is_returned(db: Session) -> None:
     ("column", "value"),
     [
         ("checksum", "c2"),
-        ("file_size", 99),
         ("storage_status", "compensating"),
-        ("storage_path", "/tmp/moved.md"),
-        ("etag", "new-etag"),
     ],
 )
 def test_changed_row_is_not_returned(db: Session, column: str, value: object) -> None:

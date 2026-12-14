@@ -633,6 +633,47 @@ async def test_a_deleted_connector_is_reported_once_as_not_visible(
     assert (error.code, error.http_status) == (V1ErrorCode.INVALID_INPUT, 400)
 
 
+@pytest.mark.parametrize("owner", ["personal", "team"])
+@pytest.mark.parametrize("edit", ["instructions_only", "another_tool", "respelled"])
+async def test_a_connector_the_agent_already_references_does_not_refuse_the_rollback(
+    sessions: sessionmaker[Session], world: _World, owner: str, edit: str
+) -> None:
+    """Deleting a connector leaves ``mcp:crm`` in the agent. A rollback that
+    keeps it, also spelled another way, is not refused for it."""
+    later_tools = {
+        "instructions_only": ["basic_tools", "mcp:crm"],
+        "another_tool": ["basic_tools", "web_tools", "mcp:crm"],
+        "respelled": ["basic_tools", "mcp:CRM"],
+    }[edit]
+    with sessions() as db:
+        user_id = _user(db)
+        world.connectors = {"crm"}
+        agent_id = _create(db, user_id, tool_categories=["basic_tools", "mcp:crm"])
+        _save(db, user_id, agent_id, instructions="v2")
+        world.connectors = set()
+        _save(db, user_id, agent_id, instructions="v3", tool_categories=later_tools)
+        if owner == "team":
+            agent_team_scope.set_agent_team_scope_hook(
+                lambda _db, _uid: AgentTeamScope(team_id=TEAM, is_team_admin=True)
+            )
+            _raw_set(db, agent_id, team_id=TEAM)
+
+        plan = await _preview(db, user_id, agent_id, 2)
+        result = await _rollback(db, user_id, agent_id, 2)
+
+    with sessions() as db:
+        tools = _row(db, agent_id)["tool_categories"]
+
+    assert plan.problems == ()
+    assert plan.changed_fields == (
+        ("instructions",)
+        if edit == "instructions_only"
+        else ("instructions", "tool_categories")
+    )
+    assert result.status == "applied"
+    assert "mcp:crm" in tools
+
+
 async def test_a_row_changed_without_a_version_is_recorded_before_the_rollback(
     sessions: sessionmaker[Session],
 ) -> None:

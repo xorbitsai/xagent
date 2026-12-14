@@ -311,7 +311,10 @@ def plan_rollback(
 
     - the knowledge tool is enabled when knowledge bases are selected, and
       the knowledge bases are visible (the web save's two checks);
-    - every ``mcp:<name>`` entry names a connector the user can see;
+    - every ``mcp:<name>`` entry the rollback adds (in ``version``, not in
+      ``row``, compared by :func:`normalize_mcp_server_name`) names a
+      connector the user can see; entries ``row`` already has are not
+      checked, as a save does not check them;
     - a team agent: connectors and knowledge bases that change are shared
       with the team (the save's check, ``AgentStore.update_agent_fields``);
       a connector already reported as not visible is not reported again.
@@ -346,10 +349,20 @@ def plan_rollback(
                 tuple(invisible_kbs),
             )
         )
+    # A deleted connector leaves its ``mcp:<name>`` entry in the agent, and a
+    # save does not check the entries an agent already has; only a connector
+    # the rollback adds is checked, by the name that identifies the server.
+    current_connectors = {
+        normalize_mcp_server_name(name)
+        for name in _selected_connector_names(
+            list(ensure_list(row["tool_categories"]) or [])
+        )
+    }
     invisible_connectors = [
         name
         for name in _selected_connector_names(tool_categories)
-        if normalize_mcp_server_name(name) not in checks.connector_names.visible
+        if normalize_mcp_server_name(name) not in current_connectors
+        and normalize_mcp_server_name(name) not in checks.connector_names.visible
     ]
     if invisible_connectors:
         problems.append(
@@ -363,8 +376,9 @@ def plan_rollback(
     if row["team_id"] is not None:
         team_id = int(row["team_id"])
         if "tool_categories" in changed:
-            # A connector the user cannot see is reported as not visible only:
-            # it does not exist for them, whatever the team check says of it.
+            # A connector reported above as not visible is not reported again.
+            # One the current content already selects is not in that list, so
+            # the team check reports it as it would on a save.
             invisible = {
                 normalize_mcp_server_name(name) for name in invisible_connectors
             }

@@ -85,7 +85,28 @@ def is_background_job_enqueue_available(*, check_worker: bool = False) -> bool:
 
         if celery_app.conf.task_always_eager:
             return True
-        return bool(celery_app.control.ping(timeout=0.5))
+        # With the Redis transport a ping polls for replies with a BRPOP that
+        # stays open on the server for polling_interval seconds. A ping that
+        # returns while that poll is open leaves it on the connection, and the
+        # next ping on the same pooled connection waits for it to end before
+        # polling its own reply list, so a short timeout reads a live worker
+        # as none. Each check therefore collects the reply on a connection of
+        # its own, closed here, and stops at the first reply; the ping request
+        # itself still goes out through the app's producer pool. Closing waits
+        # for the open poll to end, so with polling_interval pinned to 1 and a
+        # timeout of 1 s a check nobody answers takes about one second.
+        # socket_timeout must exceed polling_interval, or reading a poll's
+        # normal empty answer would time out. It bounds every read on this
+        # connection, so a stalled network ends the check after about 10 s
+        # (three reads of up to 3 s each plus one poll) instead of hanging.
+        # Being new, the connection also runs kombu's restore_visible once in
+        # each check nobody answers, not once every ten empty polls.
+        with celery_app.connection_for_write(
+            transport_options={"polling_interval": 1, "socket_timeout": 3}
+        ) as connection:
+            return bool(
+                celery_app.control.ping(timeout=1.0, limit=1, connection=connection)
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Celery worker health check failed: %s", exc)
         return False

@@ -7,16 +7,22 @@ attempt may start. A fallback then brings a full retry loop of its own. So a
 slow routed candidate could hold a call for about six minutes before the
 fallback saw it.
 
-Here one clock runs per call. A model that the call can still move away from
-is cancelled after ``XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS``. The router reads
-that as a provider timeout: the call moves on and the candidate cools down.
-The model that serves the call last is cancelled when
-``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` runs out, and the call fails with a
-timeout.
+Here one clock runs per call, from the moment the call is made (routing before
+it is not counted), across retries and failovers. A model that the call can
+still move away from is cancelled after ``XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS``.
+The router reads that as a provider timeout: the call moves on and the
+candidate cools down. Moving to the next model counts against the clock too,
+and no model is started once it has run out. The model that serves the call
+last is cancelled when ``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` runs out, and the
+call fails with a timeout. A stream is bounded only until its first chunk:
+once output has started, the call cannot move, and it is not cut.
 
 Cancelling stops the provider request where the adapter can stop it. An
 adapter that reads in a worker thread (native Bedrock ``chat``) abandons that
-read instead, and the read runs out on the adapter's own timeout.
+read instead, and the read runs out on the adapter's own timeout. Cleanup an
+adapter finishes before it gives up a cancellation (an OpenAI-compatible
+client's construction, a stream's close) still runs to its end, so a call can
+overrun its limit by that much.
 
 ``..stream_deadline`` bounds one stream wait the same way. This one is a
 context manager around a whole attempt, and raises its own ``TimeoutError``
@@ -66,10 +72,6 @@ class AutoCallDeadline:
             primary_seconds=get_auto_primary_deadline_seconds(),
         )
 
-    def expired(self) -> bool:
-        """Whether the whole call is out of time, so no next model gets any."""
-        return asyncio.get_running_loop().time() >= self._end
-
     @contextlib.asynccontextmanager
     async def bound(
         self, model: str, *, failover_available: bool
@@ -80,13 +82,17 @@ class AutoCallDeadline:
         to what is left of the call. The last model gets what is left. Only
         this bound's own expiry becomes :class:`AutoCallDeadlineExceeded`: a
         cancellation from outside, or a ``TimeoutError`` the model raised
-        itself, propagates unchanged.
+        itself, propagates unchanged. When the call is already out of time,
+        the body does not run at all: started, it could begin a provider
+        request before the cancellation reached it.
         """
         loop = asyncio.get_running_loop()
         now = loop.time()
         when = self._end
         if failover_available:
             when = min(when, now + self._primary_seconds)
+        if when <= now:
+            raise self._exceeded(model, 0.0)
         timeout = asyncio.timeout_at(when)
         try:
             async with timeout:
@@ -94,8 +100,21 @@ class AutoCallDeadline:
         except TimeoutError as exc:
             if not timeout.expired():
                 raise
-            raise AutoCallDeadlineExceeded(
-                f"Auto model {model} gave no answer within "
-                f"{max(when - now, 0.0):.3g}s "
-                f"(the call's limit is {self._total_seconds:.3g}s)"
-            ) from exc
+            raise self._exceeded(model, when - now) from exc
+
+    def expired(self) -> bool:
+        """Whether the call is out of time, so no further model may start."""
+        return asyncio.get_running_loop().time() >= self._end
+
+    def ran_out_after(self, model: str, failure_code: str) -> AutoCallDeadlineExceeded:
+        """The error for a call that ran out before it could move on from ``model``."""
+        return AutoCallDeadlineExceeded(
+            f"Auto call ran out of time before it could move on from {model} "
+            f"({failure_code}); the call's limit is {self._total_seconds:.3g}s"
+        )
+
+    def _exceeded(self, model: str, seconds: float) -> AutoCallDeadlineExceeded:
+        return AutoCallDeadlineExceeded(
+            f"Auto model {model} gave no answer within {seconds:.3g}s "
+            f"(the call's limit is {self._total_seconds:.3g}s)"
+        )

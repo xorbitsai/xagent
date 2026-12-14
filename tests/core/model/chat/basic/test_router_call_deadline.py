@@ -20,7 +20,10 @@ import pytest
 from xagent.core.agent.interruption import InterruptionReason, classify_run_failure
 from xagent.core.model.chat.basic import router as router_module
 from xagent.core.model.chat.basic.adapter import attach_chat_retry_wrapper
-from xagent.core.model.chat.basic.auto_deadline import AutoCallDeadline
+from xagent.core.model.chat.basic.auto_deadline import (
+    AutoCallDeadline,
+    AutoCallDeadlineExceeded,
+)
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.basic.call_boundary import (
     TIMEOUT,
@@ -429,6 +432,192 @@ async def test_a_prepared_model_left_with_nowhere_to_move_keeps_running(
     with pytest.raises(ConnectionError):
         await prepared.chat(MESSAGES)
     assert await prepared.chat(MESSAGES) == "primary"
+
+
+class _FailsFast(_SlowLLM):
+    """A model whose every call fails at once with a failover failure."""
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        del messages, kwargs
+        self.calls += 1
+        raise ConnectionError("connection reset")
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        del messages, kwargs
+        self.calls += 1
+        raise ConnectionError("connection reset")
+        yield  # pragma: no cover - makes this an async generator
+
+
+def _stall_next_window_lookup(
+    monkeypatch: pytest.MonkeyPatch, router: RouterLLM
+) -> dict[str, bool]:
+    """Make the next catalog window lookup block its worker thread.
+
+    Armed by the caller once the call is prepared, so only a lookup made
+    during the call stalls. The lookup runs in the default executor, as the
+    real one does; only the first one after arming stalls.
+    """
+    armed = {"on": False}
+
+    def lookup(_profile: str) -> int | None:
+        if armed["on"]:
+            armed["on"] = False
+            time.sleep(1.5)
+        return None
+
+    monkeypatch.setattr(router, "_profile_context_window", lookup)
+    return armed
+
+
+@pytest.mark.asyncio
+async def test_a_slow_move_to_the_fallback_ends_by_the_call_deadline(monkeypatch):
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    primary = _FailsFast("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    armed = _stall_next_window_lookup(monkeypatch, router)
+    prepared = await router.prepare_for_call(MESSAGES)
+    armed["on"] = True
+
+    started = time.monotonic()
+    with pytest.raises(AutoCallDeadlineExceeded) as raised:
+        await prepared.chat(MESSAGES)
+
+    assert time.monotonic() - started < 1.0
+    # The call was out of time before the fallback could start.
+    assert fallback.calls == 0
+    assert classify_run_failure(raised.value) == InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_a_slow_move_in_a_stream_ends_by_the_call_deadline(monkeypatch):
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    primary = _FailsFast("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    armed = _stall_next_window_lookup(monkeypatch, router)
+    prepared = await router.prepare_for_call(MESSAGES)
+    armed["on"] = True
+
+    started = time.monotonic()
+    with pytest.raises(AutoCallDeadlineExceeded):
+        async for _chunk in prepared.stream_chat(MESSAGES):
+            pass
+
+    assert time.monotonic() - started < 1.0
+    assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_move_cut_short_leaves_the_fallback_for_the_next_call(monkeypatch):
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    primary = _FailsFast("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    armed = _stall_next_window_lookup(monkeypatch, router)
+    prepared = await router.prepare_for_call(MESSAGES)
+    armed["on"] = True
+    with pytest.raises(AutoCallDeadlineExceeded):
+        await prepared.chat(MESSAGES)
+
+    # A caller reusing the prepared model can still move to the fallback.
+    assert await prepared.chat(MESSAGES) == "fallback"
+
+
+class _CredentialRejected(Exception):
+    status_code = 401
+
+
+class _Refuses(_SlowLLM):
+    """A model whose every call is refused, as a rejected credential is."""
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        del messages, kwargs
+        self.calls += 1
+        raise _CredentialRejected("invalid api key")
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        del messages, kwargs
+        self.calls += 1
+        raise _CredentialRejected("invalid api key")
+        yield  # pragma: no cover - makes this an async generator
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_refusal_whose_move_runs_out_leaves_the_task_resumable(
+    monkeypatch, streamed
+):
+    # The refusal belongs to one candidate; the call ended because time ran
+    # out before the fallback could take it, which resuming can fix.
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    primary = _Refuses("primary")
+    fallback = _SlowLLM("fallback")
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    armed = _stall_next_window_lookup(monkeypatch, router)
+    prepared = await router.prepare_for_call(MESSAGES)
+    armed["on"] = True
+
+    with pytest.raises(AutoCallDeadlineExceeded) as raised:
+        if streamed:
+            async for _chunk in prepared.stream_chat(MESSAGES):
+                pass
+        else:
+            await prepared.chat(MESSAGES)
+
+    assert classify_provider_failure(raised.value) == TIMEOUT
+    assert classify_run_failure(raised.value) == InterruptionReason.LLM_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_a_move_finished_past_the_deadline_starts_no_model(monkeypatch, caplog):
+    # Building a client is synchronous, so a move can end past the deadline
+    # without an await the deadline could cut. The model it moved to never
+    # ran, so it is neither started nor reported as failed.
+    monkeypatch.setenv("XAGENT_AUTO_CALL_DEADLINE_SECONDS", "0.3")
+    primary = _FailsFast("primary")
+    fallback = _SlowLLM("fallback", context_window=200_000)
+    router = _router(monkeypatch, {PRIMARY: primary, FALLBACK: fallback})
+    builds = [0]
+
+    def resolve(profile: str, *, limit_attempts: bool = False) -> BaseLLM:
+        del limit_attempts
+        if profile == FALLBACK:
+            builds[0] += 1
+            if builds[0] > 1:
+                time.sleep(0.4)
+            return fallback
+        return primary
+
+    router._downstream_resolver = resolve
+    prepared = await router.prepare_for_call(MESSAGES)
+
+    with pytest.raises(AutoCallDeadlineExceeded):
+        await prepared.chat(MESSAGES)
+
+    assert fallback.calls == 0
+    assert not any(
+        record.getMessage().startswith(f"Auto candidate {FALLBACK} failed")
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_bound_entered_after_the_deadline_does_not_run_its_body():
+    deadline = AutoCallDeadline(total_seconds=0.01, primary_seconds=0.01)
+    await asyncio.sleep(0.05)
+    entered = False
+
+    with pytest.raises(TimeoutError):
+        async with deadline.bound(FALLBACK, failover_available=False):
+            entered = True
+
+    assert not entered
 
 
 @pytest.mark.asyncio

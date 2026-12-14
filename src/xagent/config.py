@@ -4890,10 +4890,12 @@ def get_auto_candidate_cooldown_seconds() -> float:
 def get_auto_call_deadline_seconds() -> float | None:
     """Get the wall-clock limit for one configured Auto call that can fail over.
 
-    Covers the routed candidate's attempts, its retries and the failover: the
-    model that serves the call last is cancelled when this runs out, and the
-    call fails with a timeout. Applies only while the call can still move to a
-    fallback; a call that cannot move is not limited.
+    Applies only to a call that can move to a fallback; a call that cannot
+    move is not limited. The clock starts when the call is made and runs on
+    across the routed candidate's attempts, its retries and every failover,
+    through the last model: that model is cancelled when this runs out, and
+    the call fails with a timeout. A stream is bounded only until its first
+    chunk; once output has started, it is not cut.
 
     Priority:
         1. XAGENT_AUTO_CALL_DEADLINE_SECONDS environment variable
@@ -4917,10 +4919,10 @@ def get_auto_call_deadline_seconds() -> float | None:
 def get_auto_primary_deadline_seconds() -> float:
     """Get how long a configured Auto model that can still fail over may run.
 
-    When it runs out, that model's attempt is cancelled and the call moves to
-    the next model, which gets what is left of
-    ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``. A value at or above the call
-    deadline leaves the fallback no time.
+    When it runs out (for a stream: before its first chunk), that model's
+    attempt is cancelled and the call moves to the next model, which gets what
+    is left of ``XAGENT_AUTO_CALL_DEADLINE_SECONDS``. A value at or above the
+    call deadline leaves the fallback no time.
 
     Priority:
         1. XAGENT_AUTO_PRIMARY_DEADLINE_SECONDS environment variable

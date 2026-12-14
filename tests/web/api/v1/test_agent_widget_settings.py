@@ -255,6 +255,8 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "a.1",
         "0x7f.0.0.1",
         "0x7f",
+        " " * 249 + "a.com",
+        "\u3000" * 249 + "a.com",
     ],
     ids=[
         "scheme",
@@ -285,6 +287,8 @@ def test_allowed_domains_limits(stored, request_list, status, after, fragment):
         "numeric-last-label",
         "numeric-host-hex",
         "numeric-host-hex-last-label",
+        "254-chars-with-padding",
+        "254-chars-with-ideographic-padding",
     ],
 )
 def test_allowed_domains_rejects_bad_new_entry(bad):
@@ -309,6 +313,9 @@ def test_allowed_domains_rejects_bad_new_entry(bad):
     ("sent", "stored", "origin"),
     [
         pytest.param(" Example.COM ", "example.com", "example.com", id="case-space"),
+        pytest.param(
+            " " * 124 + "a.com" + " " * 124, "a.com", "a.com", id="253-chars-padded"
+        ),
         pytest.param("*", "*", "anything.org", id="star"),
         pytest.param("localhost:3000", "localhost:3000", "localhost:3000", id="port"),
         pytest.param("[::1]:8080", "[::1]:8080", "[::1]:8080", id="ipv6"),
@@ -388,7 +395,10 @@ def test_bad_domain_message_states_the_length_limit(monkeypatch):
     resp = _patch(holder, agent_id, {"allowed_domains": ["https://a.com"]})
 
     assert resp.status_code == 400, resp.text
-    assert "at most 7 characters" in resp.json()["error"]["message"]
+    assert (
+        "at most 7 characters as sent, whitespace included"
+        in resp.json()["error"]["message"]
+    )
 
 
 def test_allowed_domains_equal_after_normalizing_writes_nothing(caplog):

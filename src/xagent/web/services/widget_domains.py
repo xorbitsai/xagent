@@ -76,14 +76,16 @@ def parse_widget_allowed_domain(value: str, *, max_chars: int) -> str | None:
     """Return the form to store for an allowlist entry the v1 API adds, or
     ``None`` when the entry is refused.
 
-    The entry is normalized (:func:`normalize_widget_allowed_domain`) and is
-    refused when it is then longer than *max_chars*. It is accepted when it is
-    ``*``, or a host name with an optional port other than ``null`` (the
-    Origin of a sandboxed or local-file page, which would let any website
-    through), or a bracketed IPv6 address with an optional port. A host name
-    whose last label is all digits, or ``0x`` and hexadecimal digits, is read
-    by a browser as an IPv4 address, so it must be written as a dotted IPv4
-    address in canonical form (``127.0.0.1``, not ``127.1`` or ``01.2.3.4``).
+    The entry is refused when it is longer than *max_chars* as sent, so
+    whitespace that normalizing removes still counts toward the limit. It is
+    then normalized (:func:`normalize_widget_allowed_domain`) and accepted
+    when it is ``*``, or a host name with an optional port other than
+    ``null`` (the Origin of a sandboxed or local-file page, which would let
+    any website through), or a bracketed IPv6 address with an optional
+    port. A host name whose last label is all digits, or ``0x`` and
+    hexadecimal digits, is read by a browser as an IPv4 address, so it must
+    be written as a dotted IPv4 address in canonical form (``127.0.0.1``,
+    not ``127.1`` or ``01.2.3.4``).
     A port must be 1 to 65535 without a leading zero, as a browser writes it;
     ``80`` and ``443`` are accepted, since a page served on the other
     scheme's default port sends them. A bracketed address must be valid,
@@ -94,9 +96,9 @@ def parse_widget_allowed_domain(value: str, *, max_chars: int) -> str | None:
 
     The web routes do not use this rule; they only refuse blank entries.
     """
-    entry = normalize_widget_allowed_domain(value)
-    if len(entry) > max_chars:
+    if len(value) > max_chars:
         return None
+    entry = normalize_widget_allowed_domain(value)
     if entry == "*":
         return entry
     if entry == "null":

@@ -3023,6 +3023,7 @@ const zh = {
       nextRun: "下次更新时间",
       lastRun: "上次更新",
       lastRunSucceeded: "成功",
+      lastRunBlockedBySite: "成功，但网站拒绝抓取起始页以外的所有页面（例如 robots.txt 的限制），只更新了 {count} 个页面",
       lastRunFailed: "失败",
       lastRunSkipped: "已跳过",
       lastRunInProgress: "进行中",

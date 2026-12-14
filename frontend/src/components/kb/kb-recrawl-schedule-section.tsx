@@ -20,6 +20,8 @@ interface RecrawlLastRun {
   skipped?: boolean
   finished_at?: string | null
   error_message?: string | null
+  blocked_by_site?: boolean
+  pages_crawled?: number | null
 }
 
 interface RecrawlSchedule {
@@ -216,7 +218,9 @@ export function KbRecrawlScheduleSection({ collectionName, t }: KbRecrawlSchedul
             {lastRun.skipped
               ? t("kb.recrawl.lastRunSkipped")
               : lastRun.status === "succeeded"
-                ? t("kb.recrawl.lastRunSucceeded")
+                ? lastRun.blocked_by_site
+                  ? t("kb.recrawl.lastRunBlockedBySite", { count: lastRun.pages_crawled ?? 0 })
+                  : t("kb.recrawl.lastRunSucceeded")
                 : lastRun.status === "failed"
                   ? `${t("kb.recrawl.lastRunFailed")}${lastRun.error_message ? `: ${lastRun.error_message}` : ""}`
                   : lastRun.status === "cancelled"

@@ -45,6 +45,7 @@ from ..models.agent import Agent, AgentOrigin
 from ..models.database import get_session_local
 from ..models.model import Model as DBModel
 from .agent_management import (
+    _KNOWLEDGE_TOOL_NOT_ENABLED,
     KnowledgeBasesNotVisibleError,
     KnowledgeToolNotEnabledError,
     _check_slot_models,
@@ -339,8 +340,11 @@ def plan_rollback(
     problems: list[RollbackProblem] = []
     try:
         require_knowledge_tool(knowledge_bases, tool_categories)
-    except KnowledgeToolNotEnabledError as e:
-        problems.append(RollbackProblem("knowledge_tool_disabled", str(e)))
+    except KnowledgeToolNotEnabledError:
+        # Its message asks to enable the tool before saving.
+        problems.append(
+            RollbackProblem("knowledge_tool_disabled", _KNOWLEDGE_TOOL_NOT_ENABLED)
+        )
     invisible_kbs = [
         name
         for name in knowledge_bases

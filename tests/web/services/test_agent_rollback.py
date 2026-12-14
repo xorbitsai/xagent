@@ -579,8 +579,7 @@ async def test_knowledge_tool_check_applies_to_the_restored_content(
 
     assert [p.code for p in refused.value.problems] == ["knowledge_tool_disabled"]
     assert refused.value.problems[0].message == (
-        "Knowledge bases are selected but the Knowledge tool category is not "
-        "enabled. Please enable the Knowledge tools before saving."
+        "Knowledge bases are selected but the Knowledge tool category is not enabled."
     )
 
 

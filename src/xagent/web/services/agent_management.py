@@ -1642,7 +1642,8 @@ def require_knowledge_tool(
     """Refuse knowledge bases selected without the knowledge tool category.
 
     The check the web save and rollback run on the agent's resulting
-    selection; raises :class:`KnowledgeToolNotEnabledError`.
+    selection; raises :class:`KnowledgeToolNotEnabledError`, whose message is
+    the web save's ``detail``.
     """
     if knowledge_bases and KNOWLEDGE_TOOL_CATEGORY not in tool_categories:
         raise KnowledgeToolNotEnabledError(

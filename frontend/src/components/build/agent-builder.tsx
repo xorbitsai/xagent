@@ -861,8 +861,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   }, [localAgentId, previewInputsSettled, loadedAgentId, readOnly, previewHistoryRetry, openPreviewRecord, lastPreview])
 
   // Server-side creation paths persisted no model config, which rendered "--"
-  // and tripped the required-model guard on save. Seeds only once both the
-  // viewer's default and a model list containing it have landed.
+  // and tripped the required-model guard on save. Seeds once per load of the
+  // agent, once both the viewer's default and a model list containing it have
+  // landed.
   useEffect(() => {
     // Not in a read-only cross-user view: the default below is the viewer's,
     // so seeding there would render someone else's model as this agent's.
@@ -877,7 +878,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   }, [isEditMode, readOnly, originalData, modelConfig.general, models, userDefaultGeneral])
 
   // Load agent data in edit mode; a rollback bumps agentReloadKey to read it
-  // again.
+  // again, and the form then matches a fresh open.
   useEffect(() => {
     if (!isEditMode || !localAgentId) return
 
@@ -896,18 +897,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           if (!active) return
           setOriginalData(agent)
           setReadOnly(agent.can_edit === false)
-          // Same synchronous block as originalData: React 18 does not batch
-          // across the await below, so leaving this after it lets the seed
-          // effect run against a committed originalData and then be clobbered
-          // -- with the ref already stamped, it would never seed again.
-          if (agent.models) {
-            setModelConfig({
-              general: agent.models.general || null,
-              small_fast: agent.models.small_fast || null,
-              visual: agent.models.visual || null,
-              compact: agent.models.compact || null,
-            })
-          }
+          // Every load replaces all four slots, an empty `models` included,
+          // and re-arms the default-model seed, so a reload after a rollback
+          // shows what opening the agent shows. Same synchronous block as
+          // originalData: React 18 does not batch across the await below, so
+          // leaving this after it lets the seed effect run against a committed
+          // originalData and then be clobbered.
+          seededGeneralRef.current = null
+          setModelConfig({
+            general: agent.models?.general || null,
+            small_fast: agent.models?.small_fast || null,
+            visual: agent.models?.visual || null,
+            compact: agent.models?.compact || null,
+          })
           setName(agent.name || "")
           setDescription(agent.description || "")
           setInstructions(agent.instructions || "")

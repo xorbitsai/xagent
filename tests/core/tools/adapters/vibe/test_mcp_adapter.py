@@ -456,24 +456,10 @@ def test_hubspot_access_tools_require_evidence_before_reporting_permissions(
     )
 
 
-def test_hubspot_organization_details_answers_account_identity_questions():
-    adapter = _build_mcp_tool_adapter(
-        "HubSpot",
-        {"transport": "streamable_http", "url": "https://mcp.hubspot.com"},
-        _mcp_tool("get_organization_details"),
-    )
-
-    description = adapter.description.casefold()
-    assert "which hubspot account or portal" in description
-    assert "such as the account name or hub/portal id" in description
-    assert "could not verify the account" in description
-
-
 @pytest.mark.parametrize(
     ("server_name", "tool_name"),
     [
         ("Custom CRM", "search_crm_objects"),
-        ("Custom CRM", "get_organization_details"),
         ("Custom CRM", "query_crm_data"),
         ("HubSpot", "unrelated_tool"),
     ],

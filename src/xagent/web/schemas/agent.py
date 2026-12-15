@@ -137,9 +137,17 @@ AGENT_VERSION_NO_MAX = 2**31 - 1
 
 
 class AgentRollbackRequest(BaseModel):
-    """Roll the agent back to version ``version_no``."""
+    """Roll the agent back to version ``version_no``.
+
+    ``base_version_no``, when given, is the newest version number the caller
+    saw (the preview's ``current_version_no``). The rollback is refused with
+    409 ``version_conflict`` when the agent has a newer version, other than
+    an ``initial`` one, or when it is larger than the newest. Omitted or
+    ``null``: no check.
+    """
 
     version_no: StrictInt = Field(gt=0, le=AGENT_VERSION_NO_MAX)
+    base_version_no: Optional[StrictInt] = Field(None, ge=0, le=AGENT_VERSION_NO_MAX)
 
 
 class AgentRollbackResult(BaseModel):

@@ -256,7 +256,7 @@ describe("AgentRollbackDialog", () => {
     apiRequestMock.mockImplementation((url: string, options?: RequestInit) => {
       if (url.endsWith("/rollback")) {
         expect(options?.method).toBe("POST")
-        expect(options?.body).toBe(JSON.stringify({ version_no: 1 }))
+        expect(options?.body).toBe(JSON.stringify({ version_no: 1, base_version_no: 3 }))
         return json({ status: "applied", version_no: 4, restored_from_version_no: 1 })
       }
       return json(preview())
@@ -267,6 +267,173 @@ describe("AgentRollbackDialog", () => {
     fireEvent.click(confirmButton())
 
     await waitFor(() => expect(onRolledBack).toHaveBeenCalledWith(1))
+  })
+
+  it("reloads a stale preview and asks to confirm again", async () => {
+    const rollbackBodies: unknown[] = []
+    let previews = 0
+    apiRequestMock.mockImplementation((url: string, options?: RequestInit) => {
+      if (url.endsWith("/rollback")) {
+        rollbackBodies.push(JSON.parse(String(options?.body)))
+        return rollbackBodies.length === 1
+          ? json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409)
+          : json({ status: "applied", version_no: 5, restored_from_version_no: 1 })
+      }
+      previews += 1
+      return json(preview({ current_version_no: previews === 1 ? 3 : 4 }))
+    })
+    const { onRolledBack, onClose } = renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    expect(await screen.findByText("builds.editor.history.rollback.conflict")).toBeInTheDocument()
+    await waitFor(() => expect(previews).toBe(2))
+    await waitFor(() => expect(confirmButton()).toBeEnabled())
+    expect(screen.queryByText("builds.editor.history.rollback.failed")).toBeNull()
+    expect(onRolledBack).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.click(confirmButton())
+
+    await waitFor(() => expect(onRolledBack).toHaveBeenCalledWith(1))
+    expect(rollbackBodies).toEqual([
+      { version_no: 1, base_version_no: 3 },
+      { version_no: 1, base_version_no: 4 },
+    ])
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it("shows the conflict notice only once the re-read preview has loaded", async () => {
+    let previews = 0
+    let resolveSecond: (response: Response) => void = () => {}
+    const second = new Promise<Response>((resolve) => {
+      resolveSecond = resolve
+    })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) return json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409)
+      previews += 1
+      return previews === 1 ? json(preview()) : second
+    })
+    renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    expect(await screen.findByText("builds.editor.history.rollback.loading")).toBeInTheDocument()
+    await waitFor(() => expect(previews).toBe(2))
+    expect(screen.queryByText("builds.editor.history.rollback.conflict")).toBeNull()
+
+    resolveSecond(new Response(JSON.stringify(preview({ current_version_no: 4 })), { status: 200 }))
+
+    expect(await screen.findByText("builds.editor.history.rollback.conflict")).toBeInTheDocument()
+    expect(screen.queryByText("builds.editor.history.rollback.loading")).toBeNull()
+  })
+
+  it("keeps confirm disabled when the reloaded preview changes nothing", async () => {
+    let previews = 0
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) return json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409)
+      previews += 1
+      return json(previews === 1 ? preview() : preview({ current_version_no: 4, changed_fields: [] }))
+    })
+    renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    expect(await screen.findByText("builds.editor.history.rollback.noChanges")).toBeInTheDocument()
+    expect(screen.getByText("builds.editor.history.rollback.conflict")).toBeInTheDocument()
+    expect(confirmButton()).toBeDisabled()
+  })
+
+  it("shows only the load failure when the preview reload after a conflict fails", async () => {
+    let previews = 0
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) return json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409)
+      previews += 1
+      return previews === 1 ? json(preview()) : json({ detail: "boom" }, 500)
+    })
+    renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    expect(await screen.findByText("builds.editor.history.rollback.previewFailed")).toBeInTheDocument()
+    expect(screen.queryByText("builds.editor.history.rollback.conflict")).toBeNull()
+    expect(confirmButton()).toBeDisabled()
+  })
+
+  it.each<[string, string, number]>([
+    ["another version", "5", 2],
+    ["another agent", "6", 1],
+  ])("clears the conflict notice when opened for %s", async (_case, agentId, versionNo) => {
+    let previews = 0
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) return json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409)
+      previews += 1
+      if (previews === 3) return json(preview({ current_version_no: 4, changed_fields: ["skills"] }))
+      return json(preview({ current_version_no: previews === 1 ? 3 : 4 }))
+    })
+    const props = { onClose: vi.fn(), onRolledBack: vi.fn() }
+    const { rerender } = render(<AgentRollbackDialog {...props} agentId="5" versionNo={1} />)
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+    fireEvent.click(confirmButton())
+    expect(await screen.findByText("builds.editor.history.rollback.conflict")).toBeInTheDocument()
+
+    rerender(<AgentRollbackDialog {...props} agentId={agentId} versionNo={versionNo} />)
+
+    expect(
+      await screen.findByText('builds.editor.history.rollback.changes:{"fields":"builds.editor.history.fields.skills"}'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText("builds.editor.history.rollback.conflict")).toBeNull()
+  })
+
+  it("clears the conflict notice when confirming again", async () => {
+    let rollbacks = 0
+    let previews = 0
+    let resolveSecond: (response: Response) => void = () => {}
+    const second = new Promise<Response>((resolve) => {
+      resolveSecond = resolve
+    })
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) {
+        rollbacks += 1
+        return rollbacks === 1 ? json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409) : second
+      }
+      previews += 1
+      return json(preview({ current_version_no: previews === 1 ? 3 : 4 }))
+    })
+    const { onRolledBack } = renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+    fireEvent.click(confirmButton())
+    expect(await screen.findByText("builds.editor.history.rollback.conflict")).toBeInTheDocument()
+    await waitFor(() => expect(confirmButton()).toBeEnabled())
+
+    fireEvent.click(confirmButton())
+
+    await waitFor(() => expect(rollbacks).toBe(2))
+    expect(screen.queryByText("builds.editor.history.rollback.conflict")).toBeNull()
+
+    resolveSecond(new Response(JSON.stringify({ status: "applied", version_no: 5, restored_from_version_no: 1 }), { status: 200 }))
+    await waitFor(() => expect(onRolledBack).toHaveBeenCalledWith(1))
+  })
+
+  it("reports a 409 that is not a version conflict as a failed rollback", async () => {
+    let previews = 0
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url.endsWith("/rollback")) return json({ detail: { code: "something_else" } }, 409)
+      previews += 1
+      return json(preview())
+    })
+    renderDialog()
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    expect(await screen.findByText("builds.editor.history.rollback.failed")).toBeInTheDocument()
+    expect(previews).toBe(1)
+    expect(screen.queryByText("builds.editor.history.rollback.conflict")).toBeNull()
   })
 
   it("shows the checks a refused rollback returns", async () => {

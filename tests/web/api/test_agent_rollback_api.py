@@ -95,11 +95,13 @@ def _prefix(surface: str) -> str:
     return "/api" if surface == "web" else "/v1"
 
 
-def _rollback(surface: str, headers: dict[str, str], agent_id: int, n: int) -> Any:
+def _rollback(
+    surface: str, headers: dict[str, str], agent_id: int, n: int, **extra: Any
+) -> Any:
     return client.post(
         f"{_prefix(surface)}/agents/{agent_id}/rollback",
         headers=headers,
-        json={"version_no": n},
+        json={"version_no": n, **extra},
     )
 
 
@@ -246,6 +248,104 @@ def test_version_number_outside_the_column_is_422(
 
 
 @pytest.mark.parametrize("surface", SURFACES)
+def test_stale_rollback_is_409_with_the_newest_version_number(surface: str) -> None:
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    agent_id = _create(bob)
+    _save(bob, agent_id, instructions="v2")
+    _save(bob, agent_id, instructions="v3")
+    headers = bob if surface == "web" else _key(bob)
+    before = _versions(bob, agent_id)
+
+    stale = _rollback(surface, headers, agent_id, 1, base_version_no=2)
+
+    assert stale.status_code == 409, stale.text
+    if surface == "web":
+        assert stale.json()["detail"] == {
+            "code": "version_conflict",
+            "message": "The agent's latest version is not base_version_no.",
+            "current_version_no": 3,
+        }
+    else:
+        assert stale.json() == {
+            "error": {
+                "code": "version_conflict",
+                "message": "The agent's latest version is not base_version_no.",
+                "details": {"current_version_no": 3},
+            }
+        }
+    assert _versions(bob, agent_id) == before
+
+    ahead = _rollback(surface, headers, agent_id, 1, base_version_no=4)
+    assert ahead.status_code == 409, ahead.text
+    body = ahead.json()
+    message = (
+        body["detail"]["message"] if surface == "web" else body["error"]["message"]
+    )
+    assert message == "The agent's latest version is not base_version_no."
+    assert _versions(bob, agent_id) == before
+
+    current = _rollback(surface, headers, agent_id, 1, base_version_no=3)
+    assert current.status_code == 200, current.text
+    assert current.json()["version_no"] == 4
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("base", [-1, "3", 3.5, True, 2**31])
+def test_rollback_base_version_no_is_validated(surface: str, base: Any) -> None:
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    agent_id = _create(bob)
+    _save(bob, agent_id, instructions="v2")
+    headers = bob if surface == "web" else _key(bob)
+    before = _versions(bob, agent_id)
+
+    _assert_error(
+        _rollback(surface, headers, agent_id, 1, base_version_no=base),
+        surface,
+        422,
+        "invalid_input",
+    )
+    assert _versions(bob, agent_id) == before
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_rollback_with_a_null_base_is_not_checked(surface: str) -> None:
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    agent_id = _create(bob)
+    _save(bob, agent_id, instructions="v2")
+    headers = bob if surface == "web" else _key(bob)
+
+    response = _rollback(surface, headers, agent_id, 1, base_version_no=None)
+
+    assert response.status_code == 200, response.text
+    newest = _versions(bob, agent_id)[0]
+    assert (newest["kind"], newest["restored_from_version_no"]) == ("rollback", 1)
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("caller", ["outsider", "platform_admin", "policy_shared"])
+def test_a_caller_who_cannot_edit_gets_404_not_the_version_number(
+    surface: str, caller: str
+) -> None:
+    admin = _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    dave = _register_second_user("dave", "davepass1")
+    agent_id = _create(bob)
+    _save(bob, agent_id, instructions="v2")
+    if caller == "policy_shared":
+        set_workforce_policy(_VisibleAgentPolicy({agent_id}))
+    headers = {"outsider": dave, "platform_admin": admin, "policy_shared": dave}[caller]
+    request_headers = headers if surface == "web" else _key(headers)
+
+    response = _rollback(surface, request_headers, agent_id, 1, base_version_no=1)
+
+    _assert_error(response, surface, 404, "agent_not_found")
+    assert "current_version_no" not in response.text
+
+
+@pytest.mark.parametrize("surface", SURFACES)
 def test_rollback_records_the_restored_version(surface: str) -> None:
     _admin_headers()
     bob = _register_second_user("bob", "bobpass1")
@@ -371,6 +471,25 @@ def test_v1_refuses_a_model_slot_as_patch_does(surface: str) -> None:
     assert response.status_code == patch.status_code == 400, response.text
     assert response.json() == patch.json()
     assert response.json()["error"]["code"] == "model_not_assignable"
+    assert _versions(bob, agent_id) == before
+
+
+def test_v1_reports_a_stale_base_before_the_model_slot_check() -> None:
+    """The agent of ``test_v1_refuses_a_model_slot_as_patch_does``: restoring
+    version 1 sets a model the key holder cannot use. With a stale base the
+    answer is 409 ``version_conflict``, not 400 ``model_not_assignable``."""
+    _admin_headers()
+    bob = _register_second_user("bob", "bobpass1")
+    agent_id = _create(bob, models={"general": _unlinked_model("restored")})
+    _save(bob, agent_id, models={"general": _unlinked_model("current")})
+    headers = _key(bob)
+    before = _versions(bob, agent_id)
+
+    response = _rollback("v1", headers, agent_id, 1, base_version_no=1)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "version_conflict"
+    assert response.json()["error"]["details"] == {"current_version_no": 2}
     assert _versions(bob, agent_id) == before
 
 

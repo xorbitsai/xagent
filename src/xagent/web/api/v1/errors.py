@@ -121,6 +121,11 @@ class V1ErrorCode(str, Enum):
     # SDK clients can tell "bad version number" from "bad agent id or name".
     VERSION_NOT_FOUND = "version_not_found"
 
+    # The agent has a newer version than the request's base_version_no
+    # (other than an ``initial`` one), or base_version_no is larger than the
+    # newest. 409; details["current_version_no"] is the newest number.
+    VERSION_CONFLICT = "version_conflict"
+
     # No skill the key holder can see has this name (GET), or the name does
     # not address a personal skill the holder owns (PUT / DELETE). 404.
     SKILL_NOT_FOUND = "skill_not_found"
@@ -308,6 +313,7 @@ _DEFAULT_MESSAGES: dict[V1ErrorCode, str] = {
     V1ErrorCode.TEMPLATE_NOT_FOUND: "Template not found.",
     V1ErrorCode.API_KEY_NOT_FOUND: "API key not found for this agent.",
     V1ErrorCode.VERSION_NOT_FOUND: "Agent version not found.",
+    V1ErrorCode.VERSION_CONFLICT: "The agent's latest version is not base_version_no.",
     V1ErrorCode.SKILL_NOT_FOUND: "Skill not found.",
     V1ErrorCode.SKILL_ALREADY_EXISTS: "A skill with this name already exists.",
     V1ErrorCode.TASK_BUSY: "Task is currently running; retry after it completes.",

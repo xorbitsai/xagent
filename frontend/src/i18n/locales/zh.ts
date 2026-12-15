@@ -3368,6 +3368,7 @@ const zh = {
           confirm: "回滚",
           cancel: "取消",
           failed: "回滚失败。",
+          conflict: "显示这份预览之后，这个 agent 的内容又有了变化。预览已按最新内容更新，请检查后再确认一次。",
         },
         actors: {
           you: "你",

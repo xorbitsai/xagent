@@ -16,6 +16,10 @@ recording a new version.
 The first two also write the ``config_operations`` rows of the change
 (``xagent.web.services.config_operations``) in the same transaction.
 
+:func:`check_base_version` refuses a change whose caller's base version is
+stale (:class:`VersionConflict`); :func:`apply_agent_change` calls it under
+the row lock when given ``base_version_no``.
+
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
 for the history endpoints; :func:`version_content` reads one version's
@@ -141,6 +145,18 @@ ACTOR_KINDS: frozenset[str] = frozenset(
 _CREATE_VERSION_KIND = "create"
 _CHANGE_VERSION_KIND = "save"
 ROLLBACK_VERSION_KIND = "rollback"
+_INITIAL_VERSION_KIND = "initial"
+_UNTRACKED_VERSION_KIND = "untracked"
+# Every kind a version row can have; ``_insert_version`` refuses any other.
+VERSION_KINDS: frozenset[str] = frozenset(
+    {
+        _CREATE_VERSION_KIND,
+        _INITIAL_VERSION_KIND,
+        _UNTRACKED_VERSION_KIND,
+        _CHANGE_VERSION_KIND,
+        ROLLBACK_VERSION_KIND,
+    }
+)
 # Version rows rewritten per PostgreSQL statement by ``rewrite_agent_references``.
 _VERSION_WRITE_CHUNK = 1000
 _BASELINE_SOURCE = "baseline"
@@ -269,6 +285,58 @@ class VersionOneMismatch(RuntimeError):
     """
 
 
+class VersionConflict(Exception):
+    """The caller's base version is no longer the agent's latest.
+
+    Raised by :func:`check_base_version` before anything is written.
+    ``current_version_no`` is the agent's newest version number; it may be
+    shown only to callers who passed the ownership check.
+    """
+
+    def __init__(
+        self, agent_id: int, base_version_no: int, current_version_no: int
+    ) -> None:
+        self.agent_id = agent_id
+        self.base_version_no = base_version_no
+        self.current_version_no = current_version_no
+        super().__init__(
+            f"agent {agent_id}: base version {base_version_no}, "
+            f"latest version {current_version_no}"
+        )
+
+
+def check_base_version(db: Session, agent_id: int, base_version_no: int) -> int:
+    """The agent's newest version number, if ``base_version_no`` is current.
+
+    Raises :class:`VersionConflict` when ``base_version_no`` is larger than
+    the newest version number, or when a version newer than it exists whose
+    kind is not ``initial``. An ``initial`` version records content the agent
+    already had before its first recorded write, which whoever read the agent
+    before that write already saw, so it does not make a base stale. Only
+    meaningful while the caller holds the agent's row lock
+    (``_lock_and_read``): no version can be inserted for the agent until that
+    transaction ends. A failed read propagates; it is never taken as "no
+    versions".
+    """
+    agent_id = int(agent_id)
+    base = int(base_version_no)
+    latest = current_version_no(db, agent_id)
+    if base > latest:
+        raise VersionConflict(agent_id, base, latest)
+    newer = db.execute(
+        select(_VERSIONS.c.version_no)
+        .where(
+            _VERSIONS.c.agent_id == agent_id,
+            _VERSIONS.c.version_no > base,
+            _VERSIONS.c.kind != _INITIAL_VERSION_KIND,
+        )
+        .limit(1)
+    ).first()
+    if newer is not None:
+        raise VersionConflict(agent_id, base, latest)
+    return latest
+
+
 Change = Mapping[str, Any] | Callable[[dict[str, Any]], Mapping[str, Any]]
 Validate = Callable[[dict[str, Any], dict[str, Any]], None]
 
@@ -385,6 +453,8 @@ def _insert_version(
     content: dict[str, Any],
     restored_from_version_no: int | None = None,
 ) -> None:
+    if kind not in VERSION_KINDS:
+        raise ValueError(f"Unsupported agent version kind: {kind}")
     db.execute(
         insert(_VERSIONS).values(
             agent_id=agent_id,
@@ -585,6 +655,7 @@ def apply_agent_change(
     authority: OwnedBy | SystemWrite,
     validate: Validate | None = None,
     restored_from_version_no: int | None = None,
+    base_version_no: int | None = None,
 ) -> AppliedChange:
     """Apply ``change`` to one agent and record a version when it changes one.
 
@@ -593,7 +664,9 @@ def apply_agent_change(
     Callers that change several agents call this once per agent in ascending
     id order. A change records a ``save`` version, or, when
     ``restored_from_version_no`` is given, a ``rollback`` version restored
-    from that version.
+    from that version. ``base_version_no`` is the newest version number the
+    caller saw; ``None`` skips the check. A negative or non-integer value
+    raises ``ValueError`` before anything is read.
 
     In order:
 
@@ -602,21 +675,24 @@ def apply_agent_change(
     2. Lock the row and read its columns (``_lock_and_read``); with
        ``OwnedBy`` the ownership predicate is part of that query. Not found:
        ``not_found``.
-    3. Compute the change from a deep copy of what was read. A callable
-       ``change`` is held to ``validate``'s rule in step 5: it must not
+    3. With ``base_version_no``: :func:`check_base_version` under the lock;
+       a stale base raises :class:`VersionConflict` before the change is
+       computed. Without it nothing is checked.
+    4. Compute the change from a deep copy of what was read. A callable
+       ``change`` is held to ``validate``'s rule in step 6: it must not
        commit, roll back, open another session or await, and a transaction
        it ends raises :class:`SessionBoundaryError`. A requested column the
        ``agents`` table does not have raises ``ValueError``, even when other
-       values would be dropped in step 4.
-    4. Drop versioned values whose canonical form equals the stored one,
+       values would be dropped in step 5.
+    5. Drop versioned values whose canonical form equals the stored one,
        compared as JSON (:func:`same_value`), and other values equal
        (``==``) to the stored one; they are not written.
-    5. Decide: ``validate(row, change)`` (both deep copies) may raise; it
+    6. Decide: ``validate(row, change)`` (both deep copies) may raise; it
        must not commit, roll back, open another session or await, and a
        transaction it ends raises :class:`SessionBoundaryError`. It sees only
-       the values left after step 4. Up to here the only statement that
+       the values left after step 5. Up to here the only statement that
        writes is SQLite's no-op lock write.
-    6. In a savepoint (opening it flushes the session's other pending
+    7. In a savepoint (opening it flushes the session's other pending
        changes, as every ``begin_nested`` does): the baseline check records
        the stored state when the agent has no version yet (``initial``) or
        its newest version differs from it (``untracked``); one ``UPDATE``
@@ -626,7 +702,7 @@ def apply_agent_change(
        (``_record_change_operations``). The savepoint holds only these
        statements.
        A database error rolls back the savepoint only, then propagates.
-    7. Expire ``updated_at`` on the session's agent object when it wrote.
+    8. Expire ``updated_at`` on the session's agent object when it wrote.
 
     Never commits or rolls back the caller's transaction: on any exception
     the caller rolls back.
@@ -638,15 +714,26 @@ def apply_agent_change(
         else _CHANGE_VERSION_KIND
     )
 
+    if base_version_no is not None and (
+        isinstance(base_version_no, bool)
+        or not isinstance(base_version_no, int)
+        or base_version_no < 0
+    ):
+        raise ValueError("base_version_no must be a non-negative integer")
+
     _refuse_pending(db, agent_id)
 
     row = _lock_and_read(db, agent_id, authority)
     if row is None:
         return AppliedChange("not_found", agent_id)
 
+    if base_version_no is not None:
+        with db.no_autoflush:
+            check_base_version(db, agent_id, base_version_no)
+
     if callable(change):
         # Callers' code runs here under the row lock, as ``validate`` does in
-        # step 5, and is held to the same rule.
+        # step 6, and is held to the same rule.
         ends_before = root_transaction_end_count(db)
         computed = change(copy.deepcopy(row))
         if ends_before is not None and root_transaction_end_count(db) != ends_before:
@@ -693,11 +780,11 @@ def apply_agent_change(
         version_no = int(latest.version_no) if latest is not None else 0
         baseline_kind: str | None = None
         if latest is None:
-            baseline_kind = "initial"
+            baseline_kind = _INITIAL_VERSION_KIND
         elif not isinstance(latest.content, Mapping) or not same_content(
             latest.content, stored
         ):
-            baseline_kind = "untracked"
+            baseline_kind = _UNTRACKED_VERSION_KIND
         if baseline_kind is not None:
             version_no += 1
             _insert_version(
@@ -708,7 +795,9 @@ def apply_agent_change(
                 actor=_BASELINE_ACTOR,
                 content=stored,
             )
-        untracked_version_no = version_no if baseline_kind == "untracked" else None
+        untracked_version_no = (
+            version_no if baseline_kind == _UNTRACKED_VERSION_KIND else None
+        )
         if pending:
             db.execute(
                 update(Agent)

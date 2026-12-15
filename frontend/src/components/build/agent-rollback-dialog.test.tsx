@@ -269,6 +269,26 @@ describe("AgentRollbackDialog", () => {
     await waitFor(() => expect(onRolledBack).toHaveBeenCalledWith(1))
   })
 
+  it.each([
+    ["is applied", () => json({ status: "applied", version_no: 4, restored_from_version_no: 1 }), 0],
+    ["is refused", () => json({ detail: "no" }, 500), 1],
+    ["is stale", () => json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409), 1],
+    ["fails on the network", () => Promise.reject(new Error("offline")), 1],
+  ])("tells the caller when the request starts, and when it ends without a rollback (%s)", async (_l, answer, failures) => {
+    apiRequestMock.mockImplementation((url: string) => (url.endsWith("/rollback") ? answer() : json(preview())))
+    const started = vi.fn()
+    const failed = vi.fn()
+    render(
+      <AgentRollbackDialog agentId="5" versionNo={1} onClose={vi.fn()} onRolledBack={vi.fn()} onRollbackStarted={started} onRollbackFailed={failed} />,
+    )
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    await waitFor(() => expect(started).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(failed).toHaveBeenCalledTimes(failures))
+  })
+
   it("reloads a stale preview and asks to confirm again", async () => {
     const rollbackBodies: unknown[] = []
     let previews = 0

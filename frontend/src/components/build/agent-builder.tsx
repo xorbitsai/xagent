@@ -903,6 +903,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const loadInFlightRef = useRef(false)
   const pendingPushesRef = useRef<Partial<AgentConfig>[]>([])
   const loadFailedRef = useRef(false)
+  // Update's request is in flight: its response sets the form and the saved
+  // baseline, which would swallow a push made meanwhile.
+  const saveInFlightRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
@@ -910,6 +913,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     const pending = pendingPushesRef.current
     pendingPushesRef.current = []
     pending.forEach(applyFormUpdates)
+  }
+  // The rollback request ended without rolling back: no reload is coming, so
+  // the waiting pushes go into the form as it is.
+  const settleRollbackFailed = () => {
+    loadInFlightRef.current = false
+    flushPendingPushes()
   }
   const requestReload = () => {
     loadInFlightRef.current = true
@@ -933,6 +942,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       // for the same agent (the waiting pushes go into it), not for another.
       const settleFailedLoad = () => {
         loadInFlightRef.current = false
+        // The form still belongs to this agent, so the pushes go into it.
         if (String(originalDataRef.current?.id) === localAgentId) {
           flushPendingPushes()
         } else {
@@ -1725,6 +1735,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     const submittedHostSettings = hasHostSettingsChanges ? hostSettings : undefined
 
     setIsCreating(true)
+    saveInFlightRef.current = isEditMode
 
     try {
       // Convert logo to base64 if provided; an empty string tells the
@@ -1892,6 +1903,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       console.error("Failed to save agent:", error)
       toast.error(t("builds.editor.error.unknown"))
     } finally {
+      // Whatever the assistant pushed during the save goes in after the
+      // response was applied (or into the current form if the save failed),
+      // so it stays unsaved.
+      if (saveInFlightRef.current) {
+        saveInFlightRef.current = false
+        if (!loadInFlightRef.current && !loadFailedRef.current) flushPendingPushes()
+      }
       setIsCreating(false)
     }
   }
@@ -3195,6 +3213,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           canEdit={!readOnly}
           hasUnsavedChanges={reloadDiscardsEdits}
           onRolledBack={requestReload}
+          onRollbackStarted={() => {
+            // The reload that follows a rollback has not started yet; pushes
+            // made while the request is in flight wait for it.
+            loadInFlightRef.current = true
+          }}
+          onRollbackFailed={settleRollbackFailed}
         />
       )}
 
@@ -3375,7 +3399,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 applyFormUpdates(updates)
                 return
               }
-              if (loadInFlightRef.current || loadFailedRef.current) {
+              if (loadInFlightRef.current || loadFailedRef.current || saveInFlightRef.current) {
                 pendingPushesRef.current.push(updates)
                 return
               }

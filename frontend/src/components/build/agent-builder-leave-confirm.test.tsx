@@ -116,9 +116,14 @@ vi.mock("@/components/build/agent-builder-chat", () => ({
     return null
   },
 }))
-const historyProps = vi.hoisted(() => ({ current: null as null | { onRolledBack: () => void } }))
+type HistoryProps = {
+  onRolledBack: () => void
+  onRollbackStarted: () => void
+  onRollbackFailed: () => void
+}
+const historyProps = vi.hoisted(() => ({ current: null as null | HistoryProps }))
 vi.mock("@/components/build/agent-history-panel", () => ({
-  AgentHistoryPanel: (props: { onRolledBack: () => void }) => {
+  AgentHistoryPanel: (props: HistoryProps) => {
     historyProps.current = props
     return null
   },
@@ -511,11 +516,29 @@ describe("assistant edits to the open agent go into the form, not the database",
     })
     return held
   }
-  const startReload = async () => {
+  const openHistory = async () => {
     fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
     await waitFor(() => expect(historyProps.current).not.toBeNull())
+  }
+  const backToForm = () => fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+  const startReload = async () => {
+    await openHistory()
     act(() => historyProps.current!.onRolledBack())
-    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+    backToForm()
+  }
+  // Holds the saving request (PUT) until the test releases it.
+  const holdSave = () => {
+    const base = apiRequestMock.getMockImplementation()!
+    let release!: (response?: Response) => void
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+      if (o?.method === "PUT") {
+        return new Promise<Response>((resolve) => {
+          release = (override) => resolve(override ?? (base(url, o) as Promise<Response>))
+        })
+      }
+      return base(url, o)
+    })
+    return { release: (response?: Response) => release(response) }
   }
   const open = async () => {
     installApi({ models: { general: 7 } })
@@ -596,6 +619,69 @@ describe("assistant edits to the open agent go into the form, not the database",
     await act(async () => held[0](new Response("gone", { status: 404 })))
 
     expect(screen.getByText("builds.editor.error.notFound")).toBeInTheDocument()
+  })
+
+  it("a push made while a rollback request is in flight waits for the reload that follows", async () => {
+    await open()
+    const held = holdReads()
+    await openHistory()
+    act(() => historyProps.current!.onRollbackStarted())
+    backToForm()
+
+    push({ name: "waiting" })
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+
+    act(() => historyProps.current!.onRolledBack())
+    await act(async () => held[0]())
+
+    expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+  })
+
+  it("a rollback that fails puts the waiting push into the form as it is", async () => {
+    await open()
+    await openHistory()
+    act(() => historyProps.current!.onRollbackStarted())
+    backToForm()
+    push({ name: "waiting" })
+
+    act(() => historyProps.current!.onRollbackFailed())
+
+    expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+  })
+
+  describe("a push made while Update is saving", () => {
+    const startSave = async () => {
+      await open()
+      fireEvent.change(screen.getByDisplayValue("Seed Test Agent"), { target: { value: "My edit" } })
+      const save = holdSave()
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.header.updating")
+      push({ description: "from assistant" })
+      expect(screen.queryByDisplayValue("from assistant")).not.toBeInTheDocument()
+      return save
+    }
+
+    it("lands after the response is applied and keeps the page unsaved", async () => {
+      const save = await startSave()
+
+      await act(async () => save.release())
+
+      await waitFor(() => expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("My edit")).toBeInTheDocument()
+      expect(updateButton()).toBeEnabled()
+      expect(confirmLeave()).toBe(true)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it("lands in the current form when the save fails", async () => {
+      const save = await startSave()
+
+      await act(async () => save.release(new Response("{}", { status: 500 })))
+
+      await waitFor(() => expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("My edit")).toBeInTheDocument()
+      expect(updateButton()).toBeEnabled()
+    })
   })
 
   describe("a form that does not belong to the agent the page points at", () => {

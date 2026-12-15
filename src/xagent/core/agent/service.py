@@ -101,6 +101,7 @@ class AgentService:
         defer_builtin_tool_categories: tuple[str, ...] | list[str] = (),
         execution_metadata: dict[str, Any] | None = None,
         budget_policy_provider: BudgetPolicyProvider | None = None,
+        agent_tool_choice: str | None = None,
         **agent_kwargs: Any,
     ) -> None:
         self.name = name
@@ -139,6 +140,8 @@ class AgentService:
         self.defer_builtin_tool_categories = tuple(defer_builtin_tool_categories or ())
         self.execution_metadata = dict(execution_metadata or {})
         self.budget_policy_provider = budget_policy_provider
+        # ``agents.tool_choice`` of the agent this service runs for.
+        self.agent_tool_choice = agent_tool_choice
         if tools is not None and tool_config is not None:
             handoff_factory_runtime = getattr(
                 tool_config, "handoff_factory_runtime", None
@@ -745,6 +748,7 @@ class AgentService:
                 self.execution_metadata
             )
             self._execution_adapter.config.system_prompt = self.system_prompt
+            self._execution_adapter.config.agent_tool_choice = self.agent_tool_choice
             self._execution_adapter.config.preferred_input_modalities = (
                 self.preferred_input_modalities
             )
@@ -810,6 +814,7 @@ class AgentService:
                 defer_builtin_tool_categories=self.defer_builtin_tool_categories,
                 preferred_input_modalities=self.preferred_input_modalities,
                 execution_metadata=dict(self.execution_metadata),
+                agent_tool_choice=self.agent_tool_choice,
             )
         )
 

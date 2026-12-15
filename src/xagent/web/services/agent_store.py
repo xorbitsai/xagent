@@ -10,6 +10,10 @@ from typing import Any, cast
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
+from ...core.agent.llm_settings import (
+    normalize_agent_llm_field,
+    read_agent_llm_field,
+)
 from ...core.tools.adapters.vibe.base import AGENT_CONFIG_UNASSIGNABLE_CATEGORIES
 from ...core.utils.type_check import ensure_list
 from ..models.agent import Agent, AgentOrigin, AgentStatus
@@ -65,6 +69,7 @@ _AGENT_UPDATE_FIELDS = {
     "tool_categories",
     "suggested_prompts",
     "prompt_context_fields",
+    "tool_choice",
     "logo_url",
     "status",
     "widget_enabled",
@@ -211,6 +216,9 @@ class AgentStore:
             "prompt_context_fields": clean_prompt_context_fields(
                 agent.prompt_context_fields
             ),
+            "tool_choice": read_agent_llm_field(
+                "tool_choice", agent.tool_choice, agent_id=agent.id
+            ),
             "logo_url": agent.logo_url,
             "status": agent.status.value,
             "visibility": agent.visibility,
@@ -292,11 +300,12 @@ class AgentStore:
             bool(team_scope and team_scope.is_team_admin),
         )
         cached = cache_get(cache_key)
-        # Entries written before prompt_context_fields or current_version_no
-        # shipped are stale.
+        # Entries written before prompt_context_fields, tool_choice or
+        # current_version_no shipped are stale.
         if (
             isinstance(cached, dict)
             and "prompt_context_fields" in cached
+            and "tool_choice" in cached
             and "current_version_no" in cached
         ):
             return cached
@@ -421,6 +430,7 @@ class AgentStore:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
         origin: str = AgentOrigin.USER.value,
         status: AgentStatus = AgentStatus.DRAFT,
         published_at: datetime | None = None,
@@ -437,7 +447,7 @@ class AgentStore:
         """``add_agent`` (which records version 1), ``before_commit``, commit.
 
         ``before_commit`` runs after version 1 is written and must not change
-        any of the eight versioned fields. When it is given, the session is
+        any of the nine versioned fields. When it is given, the session is
         flushed after it returns and the row is re-read from the database; if
         a versioned field no longer equals version 1, ``VersionOneMismatch``
         is raised before the commit. On any exception nothing is committed and
@@ -455,6 +465,7 @@ class AgentStore:
             tool_categories=tool_categories,
             suggested_prompts=suggested_prompts,
             prompt_context_fields=prompt_context_fields,
+            tool_choice=tool_choice,
             origin=origin,
             status=status,
             published_at=published_at,
@@ -492,6 +503,7 @@ class AgentStore:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
         origin: str = AgentOrigin.USER.value,
         status: AgentStatus = AgentStatus.DRAFT,
         published_at: datetime | None = None,
@@ -538,6 +550,7 @@ class AgentStore:
             tool_categories=normalize_tool_categories(tool_categories),
             suggested_prompts=suggested_prompts or [],
             prompt_context_fields=prompt_context_fields or [],
+            tool_choice=normalize_agent_llm_field("tool_choice", tool_choice),
             origin=origin,
             status=status,
             published_at=published_at,
@@ -594,6 +607,11 @@ class AgentStore:
             )
 
         def validate(row: dict[str, Any], pending: dict[str, Any]) -> None:
+            if "tool_choice" in pending:
+                # Already normalized before the lock; this rejects any value that
+                # still is not a stored spelling.
+                normalize_agent_llm_field("tool_choice", pending["tool_choice"])
+
             if "visibility" in pending:
                 _assert_can_set_visibility(
                     team_scope, pending.get("visibility"), row["visibility"]
@@ -630,6 +648,10 @@ class AgentStore:
                 raise ValueError(
                     "Unsupported agent update fields: "
                     f"{', '.join(sorted(unknown_fields))}"
+                )
+            if "tool_choice" in change:
+                change["tool_choice"] = normalize_agent_llm_field(
+                    "tool_choice", change["tool_choice"]
                 )
             result = apply_agent_change(
                 self.db,

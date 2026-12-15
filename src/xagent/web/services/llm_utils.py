@@ -9,6 +9,11 @@ from typing import Any, Callable, List, Literal, Optional, Tuple, Union, cast
 from sqlalchemy.orm import Session, joinedload
 
 from ...config import get_auto_primary_max_attempts
+from ...core.agent.llm_settings import (
+    AgentLLMSettingsError,
+    normalize_agent_llm_field,
+    read_agent_llm_field,
+)
 from ...core.model.chat.basic.adapter import (
     attach_chat_retry_wrapper,
     create_base_llm,
@@ -1781,7 +1786,22 @@ def load_task_inline_agent_config(task: Any) -> Optional[dict]:
         "memory_similarity_threshold": raw.get("memory_similarity_threshold"),
         "is_preview": raw.get("is_preview"),
         "preview_agent_id": raw.get("preview_agent_id"),
+        "tool_choice": _inline_tool_choice(raw.get("tool_choice")),
     }
+
+
+def _inline_tool_choice(raw: Any) -> Optional[str]:
+    """The ``tool_choice`` of an inline preview config, as a runtime value.
+
+    The value comes from a client-built preview, so ``"default"`` means no
+    preference and a value outside the allowed set is ignored (logged)
+    instead of failing the preview.
+    """
+    try:
+        return normalize_agent_llm_field("tool_choice", raw)
+    except AgentLLMSettingsError:
+        logger.warning("Ignoring invalid tool_choice %r in an inline agent config", raw)
+        return None
 
 
 def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
@@ -1803,7 +1823,8 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         dict with keys: ``llms`` (tuple of 4 BaseLLM | None for
         ``general`` / ``small_fast`` / ``visual`` / ``compact``),
         ``execution_mode``, ``instructions``, ``skills``,
-        ``knowledge_bases``, ``tool_categories``.
+        ``knowledge_bases``, ``tool_categories``, ``tool_choice``
+        (``"required"``, ``"auto"`` or ``None``).
     """
     storage = UserAwareModelStorage(db)
 
@@ -1857,4 +1878,7 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         "tool_categories": list(agent.tool_categories)
         if agent.tool_categories is not None
         else None,
+        "tool_choice": read_agent_llm_field(
+            "tool_choice", agent.tool_choice, agent_id=agent.id
+        ),
     }

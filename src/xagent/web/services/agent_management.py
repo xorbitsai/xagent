@@ -17,6 +17,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
+from ...core.agent.llm_settings import normalize_agent_llm_field
 from ...core.tools.adapters.vibe.agent_model_resolution import AGENT_MODEL_KEYS
 from ...core.tools.adapters.vibe.selection_spec import normalize_mcp_server_name
 from ...core.tools.core.document_search import find_missing_knowledge_bases
@@ -47,6 +48,8 @@ from ..schemas.v1 import (
     V1_AGENT_DESCRIPTION_MAX_CHARS,
     V1_AGENT_SUGGESTED_PROMPT_MAX_CHARS,
     V1_AGENT_SUGGESTED_PROMPTS_MAX_ITEMS,
+    V1AgentCreateRequest,
+    V1AgentTemplateCreateRequest,
 )
 from ..services.agent_store import (
     AgentStore,
@@ -308,6 +311,34 @@ class AgentCreateSpec:
     prompt_context_fields: tuple[dict[str, Any], ...]
     generate_runtime_key: bool
     template_id: str | None = None
+    # "required", "auto", "default" or None; ``AgentStore.add_agent``
+    # normalizes it.
+    tool_choice: str | None = None
+
+    @classmethod
+    def from_v1_request(cls, request: V1AgentCreateRequest) -> AgentCreateSpec:
+        """The spec for a ``POST /v1/agents`` body, every field forwarded.
+
+        Callers build create specs through here so a field added to the
+        request cannot be accepted and then dropped by one entry point.
+        """
+        return cls.from_values(
+            name=request.name,
+            description=request.description,
+            instructions=request.instructions,
+            execution_mode=request.execution_mode,
+            models=request.models,
+            knowledge_bases=request.knowledge_bases,
+            skills=request.skills,
+            tool_categories=request.tool_categories,
+            suggested_prompts=request.suggested_prompts,
+            prompt_context_fields=[
+                declaration.model_dump()
+                for declaration in request.prompt_context_fields
+            ],
+            generate_runtime_key=request.generate_runtime_key,
+            tool_choice=request.tool_choice,
+        )
 
     @classmethod
     def from_values(
@@ -325,6 +356,7 @@ class AgentCreateSpec:
         prompt_context_fields: list[dict[str, Any]] | None = None,
         generate_runtime_key: bool,
         template_id: str | None = None,
+        tool_choice: str | None = None,
     ) -> AgentCreateSpec:
         frozen_models: tuple[tuple[str, int | None], ...] | None = None
         if models is not None:
@@ -347,6 +379,7 @@ class AgentCreateSpec:
             ),
             template_id=template_id,
             generate_runtime_key=generate_runtime_key,
+            tool_choice=tool_choice,
         )
 
     def model_mapping(self) -> dict[str, Any] | None:
@@ -400,6 +433,7 @@ class AgentResponseSnapshot:
     # Largest version number of the agent's history; 0 when it has none.
     current_version_no: int
     template_id: str | None = None
+    tool_choice: str | None = None
 
     def model_mapping(self) -> dict[str, Any] | None:
         return dict(self.models) if self.models is not None else None
@@ -434,6 +468,7 @@ class AgentResponseSnapshot:
             "share_enabled": self.share_enabled,
             "share_updated_at": self.share_updated_at,
             "template_id": self.template_id,
+            "tool_choice": self.tool_choice,
             "current_version_no": self.current_version_no,
         }
 
@@ -942,6 +977,7 @@ class AgentManagementService:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
         generate_runtime_key: bool = True,
         template_id: str | None = None,
         actor: ConfigActor | None = None,
@@ -969,6 +1005,7 @@ class AgentManagementService:
             tool_categories=tool_categories,
             suggested_prompts=suggested_prompts,
             prompt_context_fields=prompt_context_fields,
+            tool_choice=tool_choice,
             generate_runtime_key=generate_runtime_key,
             template_id=template_id,
             actor=actor,
@@ -988,6 +1025,7 @@ class AgentManagementService:
         tool_categories: list[str] | None = None,
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
         generate_runtime_key: bool = True,
         runtime_key_candidate: ApiKeyCandidate | None = None,
         template_id: str | None = None,
@@ -1059,6 +1097,7 @@ class AgentManagementService:
                 tool_categories=tool_categories or [],
                 suggested_prompts=suggested_prompts or [],
                 prompt_context_fields=prompt_context_fields or [],
+                tool_choice=tool_choice,
                 template_id=template_id,
                 origin=origin,
                 actor=actor,
@@ -1506,6 +1545,7 @@ def _agent_response_snapshot(payload: dict[str, Any]) -> AgentResponseSnapshot:
         share_enabled=bool(payload["share_enabled"]),
         share_updated_at=cast("str | None", payload.get("share_updated_at")),
         template_id=cast("str | None", payload.get("template_id")),
+        tool_choice=cast("str | None", payload.get("tool_choice")),
         current_version_no=int(payload["current_version_no"]),
     )
 
@@ -1859,8 +1899,8 @@ class AgentManagementRuntime:
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
         """Change the name, description, instructions, execution mode, model
-        slots, suggested prompts, prompt context fields, widget switch,
-        allowed domains or visibility of an agent.
+        slots, suggested prompts, prompt context fields, tool choice, widget
+        switch, allowed domains or visibility of an agent.
 
         Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
         :class:`InvalidWidgetDomainError`, :class:`DuplicateAgentNameError`,
@@ -1961,6 +2001,17 @@ class AgentManagementRuntime:
             return AgentManagementRuntime._get_agent_detail_sync(
                 user_id=user_id, agent_id=agent_id
             )
+        if "tool_choice" in changes:
+            # "default" is stored as NULL; it is spelled that way before the
+            # stored-value comparison below so it counts as a change exactly
+            # when the stored value is not already NULL. A value that is
+            # neither raises before anything is read or locked.
+            changes = {
+                **changes,
+                "tool_choice": normalize_agent_llm_field(
+                    "tool_choice", changes["tool_choice"]
+                ),
+            }
         SessionLocal = get_session_local()
         with SessionLocal() as db:
             # First, before any read: SQLite ignores the row lock below.
@@ -2788,6 +2839,7 @@ class AgentManagementRuntime:
                     prompt_context_fields=[
                         dict(item) for item in spec.prompt_context_fields
                     ],
+                    tool_choice=spec.tool_choice,
                     generate_runtime_key=spec.generate_runtime_key,
                     runtime_key_candidate=candidate,
                     template_id=spec.template_id,
@@ -2836,6 +2888,7 @@ class AgentManagementRuntime:
         tool_categories: list[str] | None,
         suggested_prompts: list[str] | None,
         generate_runtime_key: bool,
+        tool_choice: str | None = None,
     ) -> AgentCreateSpec:
         """Resolve a template (async I/O) into a detached create spec."""
         if self.template_manager is None:
@@ -2887,6 +2940,39 @@ class AgentManagementRuntime:
                 else agent_config.get("suggested_prompts") or []
             ),
             generate_runtime_key=generate_runtime_key,
+            tool_choice=tool_choice,
+        )
+
+    async def create_agent_from_template_v1_request(
+        self,
+        request: V1AgentTemplateCreateRequest,
+        *,
+        user_id: int,
+        is_admin: bool,
+        actor: ConfigActor | None = None,
+    ) -> AgentCreateSnapshot:
+        """Create an agent from a ``POST /v1/agents/from-template`` body.
+
+        Every request field is read here, so an entry point (this repository's
+        route or an embedding application's) cannot accept a field and then
+        drop it. The template manager is the one this runtime was built with.
+        """
+        return await self.create_agent_from_template(
+            user_id=user_id,
+            is_admin=is_admin,
+            actor=actor,
+            template_id=request.template_id,
+            name=request.name,
+            description=request.description,
+            instructions=request.instructions,
+            execution_mode=request.execution_mode,
+            models=request.models,
+            knowledge_bases=request.knowledge_bases,
+            skills=request.skills,
+            tool_categories=request.tool_categories,
+            suggested_prompts=request.suggested_prompts,
+            generate_runtime_key=request.generate_runtime_key,
+            tool_choice=request.tool_choice,
         )
 
     async def create_agent_from_template(
@@ -2906,6 +2992,7 @@ class AgentManagementRuntime:
         suggested_prompts: list[str] | None,
         generate_runtime_key: bool,
         actor: ConfigActor | None = None,
+        tool_choice: str | None = None,
     ) -> AgentCreateSnapshot:
         spec = await self._spec_from_template(
             template_id=template_id,
@@ -2919,6 +3006,7 @@ class AgentManagementRuntime:
             tool_categories=tool_categories,
             suggested_prompts=suggested_prompts,
             generate_runtime_key=generate_runtime_key,
+            tool_choice=tool_choice,
         )
         return await self.create_agent(
             user_id=user_id,

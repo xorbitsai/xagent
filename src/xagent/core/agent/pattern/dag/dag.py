@@ -454,6 +454,7 @@ class DAGPattern(AgentPattern):
         max_concurrency: int = 4,
         max_completion_replans: int = 3,
         user_interaction_enabled: bool = True,
+        react_agent_tool_choice: str | None = None,
     ) -> None:
         self.plan_generator = (
             plan_generator
@@ -465,6 +466,10 @@ class DAGPattern(AgentPattern):
         self.max_concurrency = max(1, max_concurrency)
         self.max_completion_replans = max(0, max_completion_replans)
         self.user_interaction_enabled = user_interaction_enabled
+        # The agent's tool-calling preference, handed to every step's ReAct
+        # loop. Planning, completion evaluation and the other DAG-level model
+        # calls keep their own forced tool choice.
+        self.react_agent_tool_choice = react_agent_tool_choice
         self.status = "idle"
         self.plan: ExecutionPlan | None = None
         self.active_step_id: str | None = None
@@ -1135,6 +1140,7 @@ class DAGPattern(AgentPattern):
             reasoning_mode=self.react_reasoning_mode,
             finalize_after_tool_result=False,
             user_interaction_enabled=self.user_interaction_enabled,
+            agent_tool_choice=self.react_agent_tool_choice,
         )
         react_pattern.seed_memory_input(self._memory_text(root_context))
         react_pattern.run_connectors = self.run_connectors

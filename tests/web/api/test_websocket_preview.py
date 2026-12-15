@@ -149,6 +149,38 @@ async def test_handle_build_preview_execution_uses_normal_task_flow():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sent", ["auto", "default"])
+async def test_handle_build_preview_execution_carries_tool_choice(sent):
+    message_data = {
+        "agent_id": 41,
+        "instructions": "i",
+        "execution_mode": "graph",
+        "models": {"general": 1},
+        "tool_categories": [],
+        "message": "m",
+        "tool_choice": sent,
+    }
+    with (
+        patch(
+            "xagent.web.models.database.get_db",
+            return_value=iter([MagicMock(spec=Session)]),
+        ),
+        patch(
+            "xagent.web.api.chat.create_task",
+            new=AsyncMock(return_value=MagicMock(task_id=123)),
+        ) as mock_create_task,
+        patch("xagent.web.api.websocket.handle_chat_message", new=AsyncMock()),
+        patch("xagent.web.api.websocket.manager.register_connection"),
+        patch("xagent.web.api.websocket.manager.connect", new=AsyncMock()),
+    ):
+        await handle_build_preview_execution(
+            AsyncMock(), message_data, MagicMock(spec=User, id=1, is_admin=False)
+        )
+
+    assert mock_create_task.await_args.args[0].agent_config["tool_choice"] == sent
+
+
+@pytest.mark.asyncio
 async def test_handle_build_preview_execution_does_not_use_preview_sessions():
     mock_websocket = AsyncMock()
     mock_user = MagicMock(spec=User)

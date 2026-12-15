@@ -5049,6 +5049,7 @@ async def handle_build_preview_execution(
         "tool_categories": message_data.get("tool_categories", []),
         "is_preview": True,
         "preview_agent_id": message_data.get("agent_id"),
+        "tool_choice": message_data.get("tool_choice"),
     }
     models = message_data.get("models", {})
 

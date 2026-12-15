@@ -87,6 +87,9 @@ class AgentExecutionConfig:
     preferred_input_modalities: tuple[str, ...] = ()
     execution_metadata: dict[str, Any] = field(default_factory=dict)
     budget_policy_provider: BudgetPolicyProvider | None = None
+    # ``agents.tool_choice``: "auto" lets the model answer in plain text,
+    # None or "required" keep the forced tool call.
+    agent_tool_choice: str | None = None
 
 
 class AgentExecutionAdapter:
@@ -371,6 +374,7 @@ class AgentExecutionAdapter:
                     LLMPlanGenerator(),
                     max_concurrency=self.config.dag_max_concurrency,
                     user_interaction_enabled=self.config.user_interaction_enabled,
+                    react_agent_tool_choice=self.config.agent_tool_choice,
                 ),
                 "agent_dag",
             )
@@ -389,11 +393,13 @@ class AgentExecutionAdapter:
                         defer_builtin_tool_categories=(
                             self.config.defer_builtin_tool_categories
                         ),
+                        agent_tool_choice=self.config.agent_tool_choice,
                     ),
                     dag_pattern=DAGPattern(
                         LLMPlanGenerator(),
                         max_concurrency=self.config.dag_max_concurrency,
                         user_interaction_enabled=self.config.user_interaction_enabled,
+                        react_agent_tool_choice=self.config.agent_tool_choice,
                     ),
                 ),
                 "agent_auto",
@@ -412,6 +418,7 @@ class AgentExecutionAdapter:
                     tool_parallel_enabled=self.config.tool_parallel_enabled,
                     tool_max_concurrency=self.config.tool_max_concurrency,
                     user_interaction_enabled=self.config.user_interaction_enabled,
+                    agent_tool_choice=self.config.agent_tool_choice,
                 ),
                 "agent_single_call",
             )
@@ -428,6 +435,7 @@ class AgentExecutionAdapter:
                 defer_builtin_tool_categories=(
                     self.config.defer_builtin_tool_categories
                 ),
+                agent_tool_choice=self.config.agent_tool_choice,
             ),
             "agent_react",
         )

@@ -77,6 +77,7 @@ DETAIL_KEYS = {
     "tool_categories",
     "suggested_prompts",
     "prompt_context_fields",
+    "tool_choice",
     "logo_url",
     "status",
     "published_at",

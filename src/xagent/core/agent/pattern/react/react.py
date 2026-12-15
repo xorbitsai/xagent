@@ -881,6 +881,7 @@ class ReActPattern(AgentPattern):
         # this value, and which does not count the forced answer reads.
         max_iterations: int = 200,
         tool_choice: str | dict[str, Any] | None = "required",
+        agent_tool_choice: str | None = None,
         reasoning_mode: ReActReasoningMode | str = ReActReasoningMode.TOOL_CALLING,
         finalize_after_tool_result: bool = False,
         repeated_tool_decision_after_consecutive_tool_calls: int | None = (
@@ -920,6 +921,12 @@ class ReActPattern(AgentPattern):
         self._just_auto_loaded: list[str] = []
         self.max_iterations = max_iterations
         self.tool_choice = tool_choice
+        # The agent's own tool-calling preference (``agents.tool_choice``).
+        # ``"auto"`` lets the model answer in plain text on the main loop's
+        # turns; ``None`` and ``"required"`` keep the forced tool call. Steps
+        # that need a specific tool (recovery, repeated-decision, structured
+        # output, partial delivery) ignore it and stay forced.
+        self.agent_tool_choice = agent_tool_choice
         self.reasoning_mode = ReActReasoningMode(reasoning_mode)
         self.finalize_after_tool_result = finalize_after_tool_result
         # In-turn tool concurrency (default off). When enabled, consecutive
@@ -1401,9 +1408,33 @@ class ReActPattern(AgentPattern):
                 tool_names=self._schema_tool_names(tool_schemas),
                 form_answer_continuation=form_answer_decision.applied,
                 allow_plain_text_final_answer=(
-                    not supports_forced_tool_choice and not force_final_answer_now
+                    (
+                        self.agent_tool_choice == "auto"
+                        or not supports_forced_tool_choice
+                    )
+                    and not force_final_answer_now
                 ),
             )
+            # What this call asks the model to do about tools. Resolved before
+            # the call is traced so the trace shows the effective value.
+            requested_tool_choice = (
+                "required"
+                if force_final_answer_now
+                else self.tool_choice
+                if tool_schemas
+                else None
+            )
+            if self.agent_tool_choice == "auto" and requested_tool_choice not in (
+                None,
+                "auto",
+                "none",
+            ):
+                requested_tool_choice = "auto"
+            effective_tool_choice = compatible_tool_choice_for_llm(
+                call_llm, requested_tool_choice
+            )
+            llm_metadata["agent_tool_choice"] = self.agent_tool_choice
+            llm_metadata["effective_tool_choice"] = effective_tool_choice
             # A message that arrived while the request was being prepared is
             # taken in first: nothing is traced or sent for this attempt, and
             # the retry keeps the same iteration number. A path that goes back
@@ -1440,16 +1471,6 @@ class ReActPattern(AgentPattern):
             # _structured_final_answer_plain_text_fallback).
             plain_text_fallback_outcome: str | None = None
             try:
-                requested_tool_choice = (
-                    "required"
-                    if force_final_answer_now
-                    else self.tool_choice
-                    if tool_schemas
-                    else None
-                )
-                effective_tool_choice = compatible_tool_choice_for_llm(
-                    call_llm, requested_tool_choice
-                )
                 llm_kwargs: dict[str, Any] = {
                     "messages": messages,
                     "tools": tool_schemas or None,
@@ -1581,6 +1602,10 @@ class ReActPattern(AgentPattern):
                     success=False,
                     phase="discarded_invalid_tool_protocol",
                 )
+            else:
+                answer_channel = self._answer_channel(normalized)
+                if answer_channel is not None:
+                    end_metadata["answer_channel"] = answer_channel
             if not response_already_traced:
                 await runtime.on_llm_end(
                     context=context,
@@ -2679,12 +2704,19 @@ class ReActPattern(AgentPattern):
         ):
             # The caller keeps this text as the answer; tracing it as
             # discarded would contradict what the user receives.
-            end_metadata.update(phase="structured_final_answer_plain_text_fallback")
+            end_metadata.update(
+                phase="structured_final_answer_plain_text_fallback",
+                answer_channel="plain_text",
+            )
         elif retry_is_invalid:
             end_metadata.update(
                 success=False,
                 phase="discarded_invalid_tool_protocol_retry",
             )
+        else:
+            answer_channel = self._answer_channel(normalized)
+            if answer_channel is not None:
+                end_metadata["answer_channel"] = answer_channel
         await runtime.on_llm_end(
             context=context,
             response=response,
@@ -2798,9 +2830,10 @@ class ReActPattern(AgentPattern):
     ) -> dict[str, Any] | None:
         """Return the first ``final_answer`` call that carries no answer text.
 
-        On forced-choice models ``final_answer`` is the only way ReAct can
-        reply. Auto-only models may instead return plain text, but once they
-        choose this tool an empty ``answer`` still produces a run with nothing
+        On a turn that forces a tool call ``final_answer`` is the only way
+        ReAct can reply. A turn sent with ``tool_choice="auto"`` (an auto-only
+        model, or an agent that chose auto) may instead return plain text, but
+        once the model chooses this tool an empty ``answer`` still produces a run with nothing
         streamed and nothing persisted. Treating it as a tool-protocol
         violation routes either path into the pattern's existing single repair
         retry instead of finalizing silently.
@@ -2829,6 +2862,26 @@ class ReActPattern(AgentPattern):
             and tool_call.get("name") not in control_tool_names
             for tool_call in tool_calls
         )
+
+    def _answer_channel(self, normalized: dict[str, Any]) -> str | None:
+        """How the model ended the run with this response, if it did.
+
+        ``final_answer_tool``: the batch that will run holds a ``final_answer``
+        call (one bundled with work tools is dropped, so it does not count).
+        ``plain_text``: no tool call at all and the response is final. ``None``
+        for a response that goes on to run tools or does not end the run.
+        """
+        kept, _removed = self._strip_final_answer_bundled_with_work_tools(
+            normalized.get("tool_calls") or []
+        )
+        if any(
+            isinstance(call, dict) and call.get("name") == "final_answer"
+            for call in kept
+        ):
+            return "final_answer_tool"
+        if not kept and normalized.get("done", True):
+            return "plain_text"
+        return None
 
     def _strip_final_answer_bundled_with_work_tools(
         self,

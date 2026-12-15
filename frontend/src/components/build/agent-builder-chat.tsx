@@ -104,9 +104,14 @@ interface AgentBuilderChatProps {
   onUpdateConfig: (config: Partial<AgentConfig>) => void
   availableOptions?: any
   toolCategories?: string[]
+  /**
+   * Called with true when a message is sent and with false when the
+   * assistant's turn ends, so the page knows whether a reply is running.
+   */
+  onReplyingChange?: (replying: boolean) => void
 }
 
-export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [] }: AgentBuilderChatProps) {
+export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [], onReplyingChange }: AgentBuilderChatProps) {
   const { t } = useI18n()
   const { token } = useAuth()
   const [messages, setMessages] = useState<Message[]>([])
@@ -127,13 +132,30 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
     })
   }, [t])
 
-  const [isLoading, setIsLoading] = useState(false)
+  const [isLoading, setIsLoadingState] = useState(false)
+  const onReplyingChangeRef = useRef(onReplyingChange)
+  onReplyingChangeRef.current = onReplyingChange
+  // Every change of the busy state is reported to the page in the same
+  // synchronous step. An effect would report it one scheduler task later,
+  // after a click could already have landed.
+  // The page is called only while the chat is mounted. React may run the
+  // effect cleanup and setup again on the same instance, so the callback ref
+  // stays in place and this flag is what gates the calls.
+  const mountedRef = useRef(false)
+  const setReplying = useCallback((replying: boolean) => {
+    setIsLoadingState(replying)
+    if (mountedRef.current) onReplyingChangeRef.current?.(replying)
+  }, [])
   const scrollRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<WebSocket | null>(null)
 
-  // Clean up WebSocket on unmount
+  // Clean up WebSocket on unmount. The page is told once that no reply is
+  // running, and is not called again afterwards.
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      onReplyingChangeRef.current?.(false)
+      mountedRef.current = false
       if (wsRef.current) {
         wsRef.current.close()
         wsRef.current = null
@@ -171,7 +193,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
     const newMessages: Message[] = [...messages, { role: "user", content: displayMessage, timestamp: Date.now() }]
     setMessages(newMessages)
-    setIsLoading(true)
+    setReplying(true)
 
     // Add empty assistant message for streaming
     setMessages(prev => [...prev, { role: "assistant", content: "", traceEvents: [], timestamp: Date.now() }])
@@ -246,7 +268,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
       } catch (err) {
         console.error("Failed to upload files", err);
         toast.error(err instanceof Error ? err.message : "Failed to upload files");
-        setIsLoading(false);
+        setReplying(false);
         // Nothing was sent, so the optimistic user bubble comes back out with
         // the assistant placeholder - otherwise a resubmit (which the form's
         // "not sent" hint now invites) shows the same answer twice.
@@ -362,7 +384,9 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                 if (!data.data?.expect_response && data.data?.message_type !== "question") {
                   return
                 }
-                setIsLoading(false)
+                // Only a message that waits for the user's answer ends the busy
+                // state here; the turn keeps running after any other message.
+                if (data.data?.expect_response) setReplying(false)
                 setMessages(prev => {
                   const updated = [...prev]
                   const lastMsg = updated[updated.length - 1]
@@ -436,7 +460,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                 }
               }
             } else if (data.type === "task_completed") {
-              setIsLoading(false)
+              setReplying(false)
               const taskCompletion = normalizeTaskCompletedMessage(data)
 
               // The backend no longer sends config_updates in task_completed.
@@ -501,7 +525,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
               currentReply = ""
             } else if (data.type === "error" || data.type === "task_error") {
-              setIsLoading(false)
+              setReplying(false)
               const processStatus =
                 normalizeTraceProcessStatus(data.task?.status) ||
                 normalizeTraceProcessStatus(data.status) ||
@@ -522,19 +546,19 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
         ws.onerror = (error) => {
           console.error("WebSocket error:", error)
-          setIsLoading(false)
+          setReplying(false)
           toast.error(t("builds.configForm.chat.errorConnection", { appName: branding.appName }))
         }
 
         ws.onclose = () => {
-          setIsLoading(false)
+          setReplying(false)
           wsRef.current = null
         }
       }
     } catch (error) {
       console.error(error)
       toast.error(t("builds.configForm.chat.errorInit") || "Failed to initialize connection.")
-      setIsLoading(false)
+      setReplying(false)
       // Same rollback as the upload failure above: nothing was sent, so both
       // optimistic bubbles come back out - the "not sent" hint invites a
       // resubmit that must not stack a duplicate answer over a blank
@@ -543,12 +567,12 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
       return false
     }
     return true
-  }, [messages, isLoading, token, agentConfig, onUpdateConfig])
+  }, [messages, isLoading, token, agentConfig, onUpdateConfig, setReplying])
 
   const handleStop = () => {
     if (wsRef.current) {
       wsRef.current.close()
-      setIsLoading(false)
+      setReplying(false)
     }
   }
 

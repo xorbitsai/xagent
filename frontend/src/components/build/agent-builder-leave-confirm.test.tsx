@@ -24,8 +24,10 @@ vi.mock("@/lib/utils", async () => {
   }
 })
 
-vi.mock("@/contexts/app-context-chat", () => ({
-  useApp: () => ({
+vi.mock("@/contexts/app-context-chat", () => {
+  // Stable across renders, like the real provider's value: a fresh object or
+  // callback per render would re-run the page's effects after every reload.
+  const value = {
     state: {
       messages: [],
       traceEvents: [],
@@ -45,8 +47,9 @@ vi.mock("@/contexts/app-context-chat", () => ({
     resumeTask: vi.fn(),
     openFilePreview: vi.fn(),
     requestStatus: vi.fn(),
-  }),
-}))
+  }
+  return { useApp: () => value }
+})
 
 const authUser = vi.hoisted(() => ({
   current: { id: "1", is_admin: false } as { id: string; is_admin: boolean },
@@ -56,13 +59,15 @@ vi.mock("@/contexts/auth-context", () => ({
   useAuth: () => ({ token: "token", user: authUser.current }),
 }))
 
-vi.mock("@/contexts/i18n-context", () => ({
-  useI18n: () => ({
+vi.mock("@/contexts/i18n-context", () => {
+  // Stable across renders, like the real provider's value.
+  const value = {
     locale: "en",
     t: (key: string, vars?: Record<string, string>) =>
       vars?.appName ? `${key}:${vars.appName}` : key,
-  }),
-}))
+  }
+  return { useI18n: () => value }
+})
 
 vi.mock("@/contexts/mcp-apps-context", () => ({
   useMcpApps: () => ({ apps: [], getAppIcon: () => null }),
@@ -108,6 +113,13 @@ const chatProps = vi.hoisted(() => ({ current: null as null | { onUpdateConfig: 
 vi.mock("@/components/build/agent-builder-chat", () => ({
   AgentBuilderChat: (props: { onUpdateConfig: (u: any) => void }) => {
     chatProps.current = props
+    return null
+  },
+}))
+const historyProps = vi.hoisted(() => ({ current: null as null | { onRolledBack: () => void } }))
+vi.mock("@/components/build/agent-history-panel", () => ({
+  AgentHistoryPanel: (props: { onRolledBack: () => void }) => {
+    historyProps.current = props
     return null
   },
 }))
@@ -473,78 +485,163 @@ describe("builder no longer follows the assistant to another agent", () => {
   })
 })
 
-describe("an assistant edit to the open agent is already stored", () => {
-  const settle = async (stored: { current: Record<string, unknown> }) => {
-    const gets = () =>
-      apiRequestMock.mock.calls.filter(([url, o]) => String(url).endsWith(`/api/agents/${AGENT_ID}`) && !(o as any)?.method).length
-    stored.current = { name: "Renamed by assistant" } // the assistant's write
-    const before = gets()
+describe("assistant edits to the open agent go into the form, not the database", () => {
+
+  const push = (update: Record<string, unknown>) =>
     act(() => {
-      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: stored.current.name })
+      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), ...update })
     })
-    await waitFor(() => expect(gets()).toBe(before + 1))
-    await act(async () => {})
-  }
+  const agentGets = () =>
+    apiRequestMock.mock.calls.filter(
+      ([url, o]) => String(url).endsWith(`/api/agents/${AGENT_ID}`) && !(o as any)?.method
+    ).length
+  const unsaved = () => expect(updateButton()).toBeEnabled()
 
-  it("does not prompt when the user changed nothing themselves", async () => {
-    const stored: { current: Record<string, unknown> } = { current: {} }
-    installApi({ models: { general: 7 }, storedPatch: stored })
-    render(<AgentBuilder agentId={AGENT_ID} />)
-    await loaded()
-
-    await settle(stored)
-
-    expect(screen.getByDisplayValue("Renamed by assistant")).toBeInTheDocument()
-    expect(confirmLeave()).toBe(true)
-    expect(confirmSpy).not.toHaveBeenCalled()
-  })
-
-  it("still prompts for the user's own unsaved edit in another field", async () => {
-    const stored: { current: Record<string, unknown> } = { current: {} }
-    installApi({ models: { general: 7 }, storedPatch: stored })
-    render(<AgentBuilder agentId={AGENT_ID} />)
-    await loaded()
-    fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), {
-      target: { value: "My own description" },
-    })
-
-    await settle(stored)
-
-    expect(screen.getByDisplayValue("My own description")).toBeInTheDocument()
-    expect(confirmLeave()).toBe(true)
-    expect(confirmSpy).toHaveBeenCalledTimes(1)
-  })
-
-  it("ignores a baseline re-read that returns after a save", async () => {
-    installApi({ models: { general: 7 } })
-    render(<AgentBuilder agentId={AGENT_ID} />)
-    await loaded()
+  // Holds every later read of the open agent until the test releases it.
+  const holdReads = () => {
     const base = apiRequestMock.getMockImplementation()!
-    let release: (() => void) | undefined
+    const held: Array<(response?: Response) => void> = []
     apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
-      if (String(url).endsWith(`/api/agents/${AGENT_ID}`) && !o?.method && !release) {
-        // The re-read the assistant's edit triggers: answered late, with the pre-save content.
+      if (String(url).endsWith(`/api/agents/${AGENT_ID}`) && !o?.method) {
         return new Promise<Response>((resolve) => {
-          release = () => resolve(base(url, o))
+          held.push((override) => resolve(override ?? (base(url, o) as Promise<Response>)))
         })
       }
       return base(url, o)
     })
+    return held
+  }
+  const startReload = async () => {
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    await waitFor(() => expect(historyProps.current).not.toBeNull())
+    act(() => historyProps.current!.onRolledBack())
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+  }
+  const open = async () => {
+    installApi({ models: { general: 7 } })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+  }
 
-    act(() => {
-      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: "Renamed" })
-    })
-    await waitFor(() => expect(release).toBeDefined())
-    fireEvent.click(updateButton())
-    await waitFor(() => expect(updateButton()).toBeDisabled())
+  it("a push with nothing loading is applied at once, counts as unsaved, and reads nothing from the server", async () => {
+    await open()
+    const before = agentGets()
 
-    await act(async () => {
-      release!()
-    })
-    await act(async () => {})
+    push({ name: "By assistant" })
 
-    expect(updateButton()).toBeDisabled()
+    expect(screen.getByDisplayValue("By assistant")).toBeInTheDocument()
+    unsaved()
     expect(confirmLeave()).toBe(true)
-    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(agentGets()).toBe(before)
+  })
+
+  it("pushes made while the agent reloads wait and land in arrival order once it is loaded", async () => {
+    await open()
+    const held = holdReads()
+    await startReload()
+
+    push({ name: "first" })
+    push({ name: "second", description: "from assistant" })
+    expect(screen.getByDisplayValue("Seed Test Agent")).toBeInTheDocument()
+
+    await act(async () => held[0]())
+
+    expect(screen.getByDisplayValue("second")).toBeInTheDocument()
+    expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument()
+    unsaved()
+  })
+
+  it("a push made before a reload is dropped with the rest of the unsaved form", async () => {
+    await open()
+    const held = holdReads()
+    push({ name: "early" })
+    await startReload()
+
+    await act(async () => held[0]())
+
+    expect(screen.getByDisplayValue("Seed Test Agent")).toBeInTheDocument()
+  })
+
+  it("a reload that is superseded leaves the waiting pushes for the one that replaces it", async () => {
+    await open()
+    const held = holdReads()
+    await startReload()
+    push({ name: "waiting" })
+    act(() => historyProps.current!.onRolledBack())
+
+    await act(async () => held[0]())
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+
+    await act(async () => held[1]())
+    expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+  })
+
+  it("a reload that fails keeps the form of the same agent and applies the waiting pushes to it", async () => {
+    await open()
+    const held = holdReads()
+    await startReload()
+    push({ name: "waiting" })
+
+    await act(async () => held[0](new Response("boom", { status: 500 })))
+
+    expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
+  it("a reload that finds the agent gone drops the waiting pushes", async () => {
+    await open()
+    const held = holdReads()
+    await startReload()
+    await act(async () => held[0](new Response("gone", { status: 404 })))
+
+    expect(screen.getByText("builds.editor.error.notFound")).toBeInTheDocument()
+  })
+
+  describe("a form that does not belong to the agent the page points at", () => {
+    const failFirstRead = (id: number) => {
+      const base = apiRequestMock.getMockImplementation()!
+      let failed = false
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+        if (String(url).endsWith(`/api/agents/${id}`) && !o?.method) {
+          if (!failed) {
+            failed = true
+            return Promise.resolve(new Response("boom", { status: 500 }))
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ ...agentResponse({ general: 7 }), id, name: "Server copy" }),
+              { status: 200 }
+            )
+          )
+        }
+        return base(url, o)
+      })
+    }
+
+    it.each([
+      ["opened directly", false],
+      ["entered after the assistant created it", true],
+    ])("%s: Update is disabled with a Retry, and pushes wait for the retry", async (_l, viaCreate) => {
+      const id = viaCreate ? 12 : Number(AGENT_ID)
+      installApi({ models: { general: 7 } })
+      failFirstRead(id)
+      render(viaCreate ? <AgentBuilder /> : <AgentBuilder agentId={AGENT_ID} />)
+      if (viaCreate) {
+        await waitFor(() => expect(chatProps.current).not.toBeNull())
+        act(() => chatProps.current!.onUpdateConfig({ id, created: true, name: "Fresh" }))
+      }
+      await screen.findByRole("alert")
+      expect(updateButton()).toBeDisabled()
+
+      act(() => chatProps.current!.onUpdateConfig({ id, name: "waiting" }))
+      expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+
+      await waitFor(() => expect(screen.getByDisplayValue("waiting")).toBeInTheDocument())
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+      expect(updateButton()).toBeEnabled()
+    })
   })
 })

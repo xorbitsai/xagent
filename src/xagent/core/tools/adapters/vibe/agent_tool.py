@@ -590,6 +590,39 @@ class UpdateAgentToolArgs(BaseModel):
         return v
 
 
+class BuilderPageAgent:
+    """The agent the agent builder page has open, as one builder connection knows it.
+
+    ``follow`` is the only writer. The builder chat calls it with the page's
+    agent id at the start of every message. ``follow_created`` is the one other
+    entry point: when the page has no agent open and ``create_agent`` succeeds,
+    the page enters the new agent, so that agent becomes the open one for the
+    rest of the turn. Nothing else changes it: an update of some other agent
+    never moves it. Anything that is not a positive ``int`` (``bool``
+    included) means no agent.
+    """
+
+    def __init__(self) -> None:
+        self._agent_id: int | None = None
+
+    @property
+    def agent_id(self) -> int | None:
+        return self._agent_id
+
+    def follow(self, agent_id: Any) -> None:
+        self._agent_id = (
+            agent_id
+            if isinstance(agent_id, int)
+            and not isinstance(agent_id, bool)
+            and agent_id > 0
+            else None
+        )
+
+    def follow_created(self, agent_id: int) -> None:
+        if self._agent_id is None:
+            self.follow(agent_id)
+
+
 class UpdateAgentToolResult(BaseModel):
     """Result from updating an agent."""
 
@@ -601,7 +634,13 @@ class UpdateAgentToolResult(BaseModel):
     markdown_link: str = Field(
         description="Markdown link to the agent (e.g., '[Agent Name](agent://123)')"
     )
-    status: str = Field(description="Update status")
+    status: str = Field(
+        description=(
+            "Update status: 'success' (saved), 'proposed' (placed in the agent "
+            "builder's editor for the agent the user has open; NOT saved until "
+            "the user clicks Update), or 'error'"
+        )
+    )
     message: str = Field(description="Detailed message about the updated agent")
     tool_categories: Optional[list[str]] = _STORED_TOOL_CATEGORIES_FIELD
 
@@ -810,6 +849,7 @@ class CreateAgentTool(AbstractBaseTool):
         user_id: int,
         task_id: Optional[str] = None,
         workspace_base_dir: Optional[str] = None,
+        page_agent: Optional[BuilderPageAgent] = None,
     ):
         """
         Initialize the create agent tool.
@@ -820,6 +860,8 @@ class CreateAgentTool(AbstractBaseTool):
             user_id: User ID for ownership and model access
             task_id: Task ID for context
             workspace_base_dir: Base directory for workspace files
+            page_agent: The agent builder page this tool serves, or ``None``
+                outside the builder.
         """
         self._session_factory = session_factory
         self._user_id = user_id
@@ -827,6 +869,7 @@ class CreateAgentTool(AbstractBaseTool):
         if workspace_base_dir is None:
             workspace_base_dir = str(get_uploads_dir())
         self._workspace_base_dir = workspace_base_dir
+        self._page_agent = page_agent
         self._visibility = ToolVisibility.PUBLIC
 
     @property
@@ -1133,6 +1176,9 @@ class CreateAgentTool(AbstractBaseTool):
                     f"Created DRAFT agent '{agent_name}' (ID: {agent.id}) for user {self._user_id}"
                 )
 
+                if self._page_agent is not None:
+                    self._page_agent.follow_created(int(agent.id))
+
                 return CreateAgentToolResult(
                     agent_id=agent.id,
                     agent_name=agent_name,
@@ -1185,6 +1231,7 @@ class UpdateAgentTool(AbstractBaseTool):
         user_id: int,
         task_id: Optional[str] = None,
         workspace_base_dir: Optional[str] = None,
+        page_agent: Optional[BuilderPageAgent] = None,
     ):
         """
         Initialize the update agent tool.
@@ -1195,6 +1242,9 @@ class UpdateAgentTool(AbstractBaseTool):
             user_id: User ID for ownership and access control
             task_id: Task ID for context
             workspace_base_dir: Base directory for workspace files
+            page_agent: The agent builder page this tool serves, or ``None``
+                outside the builder. An update of the agent the page has open
+                is placed in the editor instead of being saved.
         """
         self._session_factory = session_factory
         self._user_id = user_id
@@ -1202,6 +1252,7 @@ class UpdateAgentTool(AbstractBaseTool):
         if workspace_base_dir is None:
             workspace_base_dir = str(get_uploads_dir())
         self._workspace_base_dir = workspace_base_dir
+        self._page_agent = page_agent
         self._visibility = ToolVisibility.PUBLIC
 
     @property
@@ -1230,6 +1281,8 @@ class UpdateAgentTool(AbstractBaseTool):
 
         return (
             "Update an existing agent with specific capabilities during task execution. "
+            "In the agent builder, an update of the agent the user has open is placed "
+            "in the editor and not saved; the user saves it with Update. "
             "DRAFT and PUBLISHED agents can both be updated; the agent keeps its current status.\n\n"
             "Parameters:\n"
             "- agent_id: The ID of the agent to update (required)\n"
@@ -1253,9 +1306,11 @@ class UpdateAgentTool(AbstractBaseTool):
             "- agent_name: Name of the agent\n"
             "- tool_name: Tool name that can be used to call this agent\n"
             "- markdown_link: Markdown link in format [Agent Name](agent://agent_id)\n"
-            "- status: 'success' or 'error'\n"
+            "- status: 'success' (saved), 'proposed' (placed in the agent builder's "
+            "editor, NOT saved; do not retry, ask the user to click Update), or 'error'\n"
             "- message: Detailed information about the updated agent\n"
-            "- tool_categories: On success, the non-connector categories stored "
+            "- tool_categories: On success, the non-connector categories stored; "
+            "on 'proposed', the categories placed in the editor "
             "(null = unconfigured, every default tool)\n\n"
             "IMPORTANT: Updating a PUBLISHED agent does not unpublish it. "
             "It remains PUBLISHED with the updated configuration."
@@ -1446,6 +1501,35 @@ class UpdateAgentTool(AbstractBaseTool):
                         message=f"ℹ️ No updates were made to agent '{agent.name}' (ID: {agent_id}). "
                         f"Status: {agent.status.value.upper()}. "
                         f"All fields were the same or no values were provided.",
+                    ).model_dump()
+
+                # The agent open in the builder is edited through the form: the
+                # values were validated above, but nothing is written and no
+                # row is locked. The user saves them with Update.
+                if self._page_agent is not None and self._page_agent.agent_id == int(
+                    agent_id
+                ):
+                    return UpdateAgentToolResult(
+                        agent_id=agent.id,
+                        agent_name=str(agent.name),
+                        tool_name=gen_agent_tool_name(agent.id, agent.name),
+                        markdown_link=f"[{agent.name}](agent://{agent.id})",
+                        status="proposed",
+                        tool_categories=(
+                            model_categories
+                            if model_categories is not None
+                            else without_connector_categories(agent.tool_categories)
+                        ),
+                        message=(
+                            "The changes are in the agent editor and are NOT saved. "
+                            "The user saves them with the Update button. Do not call "
+                            "update_agent again for these changes, do not tell the "
+                            "user the agent is saved or ready to use, and do not "
+                            "attach a link to this agent as a next step; ask the user "
+                            "to review the editor and click Update.\n\n"
+                            "**Changes placed in the editor:**\n"
+                            + "\n".join(f"- {change}" for change in changes)
+                        ),
                     ).model_dump()
 
                 connector_note = ""

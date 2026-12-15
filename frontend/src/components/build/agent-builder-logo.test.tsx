@@ -608,10 +608,34 @@ describe("AgentBuilder history and activity", () => {
       // The chat keeps the callback it opened with, so the counter must advance functionally.
       const update = chatState.firstOnUpdateConfig!
 
-      act(() => update({ id: 5, instructions: "x" }))
+      act(() => update({ id: 5, instructions: "x", saved: true }))
       await waitFor(() => expect(reads(path)).toBe(2))
-      act(() => update({ id: 5, instructions: "y" }))
+      act(() => update({ id: 5, instructions: "y", saved: true }))
       await waitFor(() => expect(reads(path)).toBe(3))
+    },
+  )
+
+  it.each([
+    ["history", HISTORY],
+    ["activity", ACTIVITY],
+  ] as const)(
+    "does not reload the %s view after a proposed update by the AI assistant",
+    async (view, path) => {
+      await openBuilder()
+      fireEvent.click(viewTab(view))
+      await waitFor(() => expect(reads(path)).toBe(1))
+      if (view === "history")
+        expect(await screen.findByText("builds.editor.history.kinds.create")).toBeInTheDocument()
+      const update = chatState.firstOnUpdateConfig!
+
+      // The server wrote nothing for a proposal.
+      act(() => update({ id: 5, instructions: "x", saved: false }))
+      // Real time, outside act: a refetch caused by the update would show up as a second read.
+      await new Promise((done) => setTimeout(done, 50))
+
+      expect(reads(path)).toBe(1)
+      if (view === "history")
+        expect(screen.getByText("builds.editor.history.kinds.create")).toBeInTheDocument()
     },
   )
 

@@ -3284,6 +3284,10 @@ const zh = {
     },
     editor: {
       aiAssistant: "{appName} 助手",
+      loadFailed: {
+        message: "这个 agent 没有加载成功，暂时不能在这里保存。",
+        retry: "重试",
+      },
       leave: {
         confirm: "这个 agent 有未保存的修改。确定离开并放弃这些修改吗？",
         agentUpdated: "Agent {name} 已被更新",

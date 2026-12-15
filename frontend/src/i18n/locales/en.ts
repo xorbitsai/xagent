@@ -3291,6 +3291,10 @@ Build when you need.`,
     },
     editor: {
       aiAssistant: "{appName} Assistant",
+      loadFailed: {
+        message: "This agent could not be loaded, so it cannot be saved from here yet.",
+        retry: "Retry",
+      },
       leave: {
         confirm: "You have unsaved changes to this agent. Leave and discard them?",
         agentUpdated: "Agent {name} was updated",

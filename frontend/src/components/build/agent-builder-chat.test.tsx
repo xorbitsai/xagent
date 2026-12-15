@@ -474,6 +474,16 @@ describe("AgentBuilderChat", () => {
     expect(updates.find((arg) => arg?.id !== undefined)?.reportedAgentName).toBe(expected)
   })
 
+  it.each([
+    ["success", "think", "think"],
+    ["proposed", "think", "think"],
+    ["success", "turbo", undefined],
+    ["proposed", "turbo", undefined],
+  ])("a %s result forwards execution_mode %s to the form as %s", async (status, mode, expected) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { execution_mode: mode }, null, "update_agent", { status })
+    expect(updates.find((arg) => arg?.id !== undefined)?.executionMode).toBe(expected)
+  })
+
   it("passes failed task completion status into the process renderer", async () => {
     render(
       <AgentBuilderChat

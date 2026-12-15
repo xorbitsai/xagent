@@ -52,6 +52,8 @@ export interface AgentConfig {
   id?: number | string
   // Only on a create_agent result: the id names a new agent rather than one being updated.
   created?: boolean
+  // Only on a tool result: the server stored the update (status "success"); a "proposed" result stored nothing.
+  saved?: boolean
   // Only on a tool result: the name the tool reported for the agent that `id` names.
   reportedAgentName?: string
   name: string
@@ -387,7 +389,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                   if (toolArgs && typeof toolArgs === 'object') {
                     const result = data.data.result || {};
 
-                    if (result.status === "success") {
+                    if (result.status === "success" || result.status === "proposed") {
                       const configUpdates: Partial<AgentConfig> = {};
                       if (toolArgs.name) configUpdates.name = toolArgs.name;
                       if (toolArgs.description) configUpdates.description = toolArgs.description;
@@ -399,6 +401,12 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                       if (toolArgs.skills) {
                         const skills = Array.isArray(toolArgs.skills) ? toolArgs.skills : [toolArgs.skills];
                         configUpdates.selectedSkills = skills.map((skill: any) => typeof skill === 'string' ? skill : skill.name || skill.value).filter(Boolean);
+                      }
+                      if (
+                        typeof toolArgs.execution_mode === "string" &&
+                        ["flash", "balanced", "think", "auto"].includes(toolArgs.execution_mode)
+                      ) {
+                        configUpdates.executionMode = toolArgs.execution_mode;
                       }
                       // Null args leave the form alone; the result, not the args, is what was stored.
                       if (toolArgs.tool_categories != null && Array.isArray(result.tool_categories)) {
@@ -416,6 +424,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                         if (data.data.tool_name === "create_agent") configUpdates.created = true;
                       }
                       if (Object.keys(configUpdates).length > 0) {
+                        configUpdates.saved = result.status === "success";
                         onUpdateConfig(configUpdates);
                       }
                     }

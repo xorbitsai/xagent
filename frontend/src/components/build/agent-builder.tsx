@@ -4,7 +4,7 @@ import { formatToolCategory, describeToolCategory } from "@/lib/tool-category-la
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
 import { ResizableThreeColumnLayout } from "@/components/layout/resizable-three-column-layout"
-import { AgentBuilderChat } from "./agent-builder-chat"
+import { AgentBuilderChat, type AgentConfig } from "./agent-builder-chat"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
@@ -878,8 +878,48 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setModelConfig(prev => ({ ...prev, general: seeded }))
   }, [isEditMode, readOnly, originalData, modelConfig.general, models, userDefaultGeneral])
 
-  // Load agent data in edit mode; a rollback bumps agentReloadKey to read it
-  // again, and the form then matches a fresh open.
+  // What the assistant pushes into the form, field by field.
+  const applyFormUpdates = (updates: Partial<AgentConfig>) => {
+    if (updates.name !== undefined) setName(updates.name);
+    if (updates.description !== undefined) setDescription(updates.description);
+    if (updates.instructions !== undefined) setInstructions(updates.instructions);
+    if (updates.executionMode !== undefined) setExecutionMode(updates.executionMode);
+    if (updates.suggestedPrompts !== undefined) setSuggestedPrompts(updates.suggestedPrompts);
+    if (updates.modelConfig !== undefined) setModelConfig(updates.modelConfig);
+    if (updates.selectedKbs !== undefined) setSelectedKbs(updates.selectedKbs);
+    if (updates.selectedSkills !== undefined) setSelectedSkills(updates.selectedSkills);
+    const chatCategories = updates.selectedToolCategories
+    // Chat never writes connectors: keep a bare "mcp" grant or saving revokes it.
+    if (chatCategories !== undefined) setSelectedToolCategories(prev => [...chatCategories, ...prev.filter(c => c === "mcp")]);
+  }
+
+  // The assistant's edits to the open agent are not saved by the server: they
+  // are pushed into the form and the user saves them with Update. While the
+  // page is loading that agent (the first load, a reload after a rollback,
+  // the load that follows entering a created agent) the form is about to be
+  // replaced, so pushes wait in order and are applied once the load lands.
+  // When a load fails and the form belongs to some other agent, they keep
+  // waiting for Retry instead of being applied to the wrong form.
+  const loadInFlightRef = useRef(false)
+  const pendingPushesRef = useRef<Partial<AgentConfig>[]>([])
+  const loadFailedRef = useRef(false)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const originalDataRef = useRef<{ id?: unknown } | null>(null)
+  originalDataRef.current = originalData
+  const flushPendingPushes = () => {
+    const pending = pendingPushesRef.current
+    pendingPushesRef.current = []
+    pending.forEach(applyFormUpdates)
+  }
+  const requestReload = () => {
+    loadInFlightRef.current = true
+    loadFailedRef.current = false
+    setLoadFailed(false)
+    setAgentReloadKey((n) => n + 1)
+  }
+
+  // Load agent data in edit mode; requestReload() reads it again (rollback,
+  // Retry), and the form then matches a fresh open.
   useEffect(() => {
     if (!isEditMode || !localAgentId) return
 
@@ -889,7 +929,21 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     let active = true
 
     const loadAgent = async () => {
+      // A failed load leaves the form with its previous content: that is fine
+      // for the same agent (the waiting pushes go into it), not for another.
+      const settleFailedLoad = () => {
+        loadInFlightRef.current = false
+        if (String(originalDataRef.current?.id) === localAgentId) {
+          flushPendingPushes()
+        } else {
+          loadFailedRef.current = true
+          setLoadFailed(true)
+        }
+      }
       try {
+        loadInFlightRef.current = true
+        loadFailedRef.current = false
+        setLoadFailed(false)
         setLoadingAgent(true)
         const response = await apiRequest(`${getApiUrl()}/api/agents/${localAgentId}`)
         if (!active) return
@@ -935,6 +989,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           // bindings-load (which never fires onCount) can't leave "ssh" unset
           // at save time. A successful load overwrites this with the live count.
           setHasSshBindings(rawToolCategories.includes("ssh"))
+          // Same synchronous block: nothing can slip between the form being
+          // set and the waiting pushes landing on it.
+          flushPendingPushes()
+          loadInFlightRef.current = false
 
           // Admin inspecting someone else's agent: the mount-time /api/mcp/servers
           // fetch returned the admin's own servers, so the owner's mcp: entries have
@@ -964,10 +1022,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setLogoUrl(agent.logo_url || null)
           setLogoRemoved(false)
         } else if (response.status === 404) {
+          pendingPushesRef.current = []
+          loadInFlightRef.current = false
           setNotFound(true)
+        } else {
+          settleFailedLoad()
         }
       } catch (error) {
         console.error("Failed to load agent:", error)
+        if (active) settleFailedLoad()
       } finally {
         if (active) setLoadingAgent(false)
       }
@@ -1468,28 +1531,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     message: () => t("builds.editor.leave.confirm"),
   })
 
-  // The saved baseline mirrors what is stored. An edit the assistant makes to
-  // the open agent is already stored, so the baseline is re-read from the
-  // server (form fields untouched): the user's own unsaved edits stay unsaved,
-  // the assistant's do not.
-  // Until the re-read returns, the page may still count the assistant's change
-  // as unsaved: leaving asks once more, nothing is lost.
-  const baselineRequestRef = useRef(0)
-  const refreshSavedBaseline = async (agentId: string) => {
-    const request = ++baselineRequestRef.current
-    try {
-      const response = await apiRequest(`${getApiUrl()}/api/agents/${agentId}`)
-      if (!response.ok) return
-      const stored = await response.json()
-      if (request !== baselineRequestRef.current || localAgentIdRef.current !== agentId) return
-      setOriginalData((current: { id?: unknown } | null) =>
-        current && String(current.id) === agentId ? stored : current
-      )
-    } catch (error) {
-      console.error("Failed to refresh the saved agent:", error)
-    }
-  }
-
   // The assistant reported a change to an agent other than the open one. The
   // page stays where it is; opening that agent goes through the same leave
   // confirmation as any other navigation away.
@@ -1656,6 +1697,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   }
 
   const handleCreate = async () => {
+    if (loadFailed) return
     // Validation
     if (!name.trim()) {
       toast.error(t("builds.editor.validation.nameRequired"))
@@ -1750,8 +1792,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             ? await reconcileOwnership(localAgentId, originalData?.team_id)
             : { team_id: originalData?.team_id ?? null, visibility }
 
-          // A baseline re-read that started before this save is now older.
-          baselineRequestRef.current++
           // Update original data to reflect saved state
           setOriginalData({
             ...originalData,
@@ -2139,6 +2179,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
   const LeftPanel = (
     <div className="p-6 space-y-8 min-h-full bg-card/50">
+      {/* The form still belongs to another agent (or to none): saving it would write the wrong content. */}
+      {loadFailed && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+          <span>{t("builds.editor.loadFailed.message")}</span>
+          <Button size="sm" variant="outline" onClick={requestReload}>
+            {t("builds.editor.loadFailed.retry")}
+          </Button>
+        </div>
+      )}
       {/* Header moved to middle panel */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-[240px] flex-1">
@@ -2223,7 +2272,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
               <Button
                 onClick={handleCreate}
-                disabled={isCreating || loadingAgent || (isEditMode && !isDirty)}
+                disabled={isCreating || loadingAgent || loadFailed || (isEditMode && !isDirty)}
               >
                 {isCreating
                   ? isEditMode
@@ -3145,7 +3194,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
           hasUnsavedChanges={reloadDiscardsEdits}
-          onRolledBack={() => setAgentReloadKey((n) => n + 1)}
+          onRolledBack={requestReload}
         />
       )}
 
@@ -3302,40 +3351,35 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 )
                 return
               }
-              setWriteCount((n) => n + 1)
-              setAssistantWriteCount((n) => n + 1)
-              if (updates.id !== undefined && openAgentId && !updates.created) {
-                void refreshSavedBaseline(openAgentId)
+              // Only a stored update changes what Activity and History show; a proposal wrote nothing.
+              if (updates.saved) {
+                setWriteCount((n) => n + 1)
+                setAssistantWriteCount((n) => n + 1)
               }
-              if (updates.id !== undefined) {
-                if (!localAgentId) void bindPreviewTask(updates.id)
-                const id = updates.id.toString()
-                if (id !== localAgentIdRef.current) {
-                  keepPromptContextForAgentRef.current =
-                    updates.created && localAgentIdRef.current === undefined ? id : null
-                  localAgentIdRef.current = id
-                }
+              if (updates.id !== undefined && String(updates.id) !== openAgentId) {
+                // The create page entering the agent the assistant created.
+                void bindPreviewTask(updates.id)
+                const id = String(updates.id)
+                keepPromptContextForAgentRef.current = updates.created ? id : null
+                localAgentIdRef.current = id
+                // The page now loads that agent; later pushes wait for it.
+                pendingPushesRef.current = []
+                loadInFlightRef.current = true
                 setLocalAgentId(id)
                 // The address follows the page: it changes exactly when the
                 // create page enters the agent the assistant created.
-                if (!openAgentId) {
-                  const path = window.location.pathname
-                  if (path === "/build/new" || path === "/build") {
-                    window.history.replaceState(null, "", `/build/${id}`)
-                  }
+                const path = window.location.pathname
+                if (path === "/build/new" || path === "/build") {
+                  window.history.replaceState(null, "", `/build/${id}`)
                 }
+                applyFormUpdates(updates)
+                return
               }
-              if (updates.name !== undefined) setName(updates.name);
-              if (updates.description !== undefined) setDescription(updates.description);
-              if (updates.instructions !== undefined) setInstructions(updates.instructions);
-              if (updates.executionMode !== undefined) setExecutionMode(updates.executionMode);
-              if (updates.suggestedPrompts !== undefined) setSuggestedPrompts(updates.suggestedPrompts);
-              if (updates.modelConfig !== undefined) setModelConfig(updates.modelConfig);
-              if (updates.selectedKbs !== undefined) setSelectedKbs(updates.selectedKbs);
-              if (updates.selectedSkills !== undefined) setSelectedSkills(updates.selectedSkills);
-              const chatCategories = updates.selectedToolCategories
-              // Chat never writes connectors: keep a bare "mcp" grant or saving revokes it.
-              if (chatCategories !== undefined) setSelectedToolCategories(prev => [...chatCategories, ...prev.filter(c => c === "mcp")]);
+              if (loadInFlightRef.current || loadFailedRef.current) {
+                pendingPushesRef.current.push(updates)
+                return
+              }
+              applyFormUpdates(updates)
             }}
             availableOptions={{
               models: (Array.isArray(models) ? models : []).map(m => ({ id: m.id, name: m.model_name || m.model_id })),

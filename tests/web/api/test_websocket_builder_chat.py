@@ -564,6 +564,62 @@ async def test_handle_builder_chat_hides_connectors_from_current_config() -> Non
     assert "'tool_categories': ['file']" in system_prompt
 
 
+async def test_builder_chat_tools_share_the_page_agent_and_reset_it_per_message() -> (
+    None
+):
+    mock_websocket = AsyncMock()
+    runtime_loader = AsyncMock(
+        return_value=BuilderChatRuntimeInputs(
+            authorized_file_ids=(), llm=AsyncMock(), compact_llm=None
+        )
+    )
+    seen_while_running: list[int | None] = []
+    prompts: list[str] = []
+
+    with (
+        patch(
+            "xagent.web.services.builder_chat_runtime.load_builder_chat_runtime_inputs",
+            runtime_loader,
+        ),
+        patch("xagent.web.api.websocket.get_session_local", return_value=MagicMock()),
+        patch("xagent.core.agent.service.AgentService") as MockAgentService,
+        patch("xagent.core.memory.in_memory.InMemoryMemoryStore"),
+        patch("xagent.web.user_isolated_memory.UserContext"),
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_tool.CreateAgentTool"
+        ) as MockCreateAgentTool,
+        patch(
+            "xagent.core.tools.adapters.vibe.agent_tool.UpdateAgentTool"
+        ) as MockUpdateAgentTool,
+    ):
+        mock_agent_service = MockAgentService.return_value
+
+        async def execute_task(**kwargs):
+            prompts.append(kwargs["context"]["system_prompt"])
+            seen_while_running.append(mock_websocket.state.builder_page_agent.agent_id)
+            return {"output": "done", "status": "completed"}
+
+        mock_agent_service.execute_task = AsyncMock(side_effect=execute_task)
+        mock_websocket.state = MagicMock()
+        del mock_websocket.state.builder_task_id
+        del mock_websocket.state.builder_agent_service
+        del mock_websocket.state.builder_page_agent
+        user = SimpleNamespace(id=1, is_admin=False, voice=None)
+
+        for page_id in (5, None):
+            await handle_builder_chat(
+                mock_websocket,
+                {"messages": [{"role": "user", "content": "hi"}], "id": page_id},
+                user,
+            )
+
+    create_page = MockCreateAgentTool.call_args.kwargs["page_agent"]
+    update_page = MockUpdateAgentTool.call_args.kwargs["page_agent"]
+    assert create_page is update_page is mock_websocket.state.builder_page_agent
+    assert seen_while_running == [5, None]
+    assert "status `proposed`" in prompts[0]
+
+
 @pytest.mark.asyncio
 async def test_builder_review_refusal_is_visible_but_not_replayed() -> None:
     approved_history = [{"role": "assistant", "content": "An earlier answer"}]

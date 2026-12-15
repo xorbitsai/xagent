@@ -4563,6 +4563,13 @@ async def handle_builder_chat(
             "execution_mode": message_data.get("executionMode", "balanced"),
         }
 
+        # The agent the page has open is whatever it sent with this message.
+        from ...core.tools.adapters.vibe.agent_tool import BuilderPageAgent
+
+        if not hasattr(websocket.state, "builder_page_agent"):
+            websocket.state.builder_page_agent = BuilderPageAgent()
+        websocket.state.builder_page_agent.follow(current_config.get("id"))
+
         # Resolve all database-backed inputs in one worker-owned short Session.
         files = message_data.get("files", [])
         requested_file_ids: list[str] = []
@@ -4606,7 +4613,7 @@ Current Agent Configuration:
 
 Builder chat tools available in this runtime:
 - create_agent: Create a new agent with specific capabilities
-- update_agent: Update an existing agent with specific capabilities
+- update_agent: Update an agent. For the agent open in this builder, the changes go into the editor unsaved (status `proposed`) and the user saves them with Update; other agents are saved immediately
 - list_available_skills: Query the list of skills you can assign to an agent
 - list_tool_categories: Query the list of tool categories you can assign to an agent
 - list_knowledge_bases: Query the list of knowledge bases you can associate with an agent
@@ -4690,12 +4697,14 @@ clarification questions as plain assistant text.
                 user_id=user_id,
                 task_id=builder_task_id,
                 workspace_base_dir=str(get_uploads_dir() / "builder_chat"),
+                page_agent=websocket.state.builder_page_agent,
             )
             update_agent_tool = UpdateAgentTool(
                 session_factory=session_factory,
                 user_id=user_id,
                 task_id=builder_task_id,
                 workspace_base_dir=str(get_uploads_dir() / "builder_chat"),
+                page_agent=websocket.state.builder_page_agent,
             )
             list_skills_tool = ListAvailableSkillsTool()
             list_tool_categories_tool = ListToolCategoriesTool()

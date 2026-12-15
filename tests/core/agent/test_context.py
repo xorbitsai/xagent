@@ -59,6 +59,7 @@ from xagent.core.model.chat.types import (
     CONTENT_SOURCE_REASONING_FALLBACK,
 )
 from xagent.core.tools.artifacts import format_tool_result_for_observation
+from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS
 from xagent.core.tools.tool_result_spill import (
     COMPACT_SPILL_NOTICE_MAX_CHARS,
     COMPACT_SPILL_NOTICE_MAX_ENTRIES,
@@ -732,6 +733,20 @@ def test_read_file_tool_result_truncates_large_text_for_context() -> None:
     assert len(tool.metadata["raw_result"]["content_preview"]) == 12_000
     assert "start_line/end_line" in tool.metadata["raw_result"]["instruction"]
     assert len(tool.content) < len(large_text)
+
+
+def test_read_file_tool_result_truncates_page_sized_plain_text_for_context() -> None:
+    """Only a page's header earns a longer result; plain text keeps 12,000."""
+    ctx = ExecutionContext()
+    large_text = "a" * DOCUMENT_PAGE_MAX_CHARS
+
+    tool = ctx.add_tool_result("read_file", large_text, tool_call_id="tool-1")
+
+    assert (
+        tool.metadata["raw_result"]["content_preview"]
+        == large_text[: execution_module.READ_FILE_CONTEXT_LIMIT]
+    )
+    assert large_text not in tool.content
 
 
 def test_write_file_tool_call_omits_content_from_context() -> None:

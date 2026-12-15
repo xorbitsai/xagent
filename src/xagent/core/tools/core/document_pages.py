@@ -11,9 +11,17 @@ tool adapter.
 from __future__ import annotations
 
 import functools
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
+
+# The most characters one page of a document carries, its header and footer
+# included; a smaller tool output limit lowers it. It is larger than what any
+# other read_file result keeps in model context (READ_FILE_CONTEXT_LIMIT,
+# core/agent/context/execution.py), because every page is one more place for the
+# model to stop before the end of the document.
+DOCUMENT_PAGE_MAX_CHARS = 40_000
 
 # A page prints its own bounds, the document's length, the characters after it
 # no page has returned yet, the reads left and the characters pages have
@@ -65,6 +73,30 @@ _INCOMPLETE_NOTE = (
     " This text is the PDF's embedded text layer only, not a full parse; the "
     "note at offset 0 lists any pages that could not be read."
 )
+
+# How the headers above start: a page with more text after it, and the last one.
+_CONTINUING_PAGE_START = "[read_file: long document, returned in pages. "
+_FINAL_PAGE_START = "[read_file: characters "
+# A continued page starts at a character position, so its offset never has more
+# digits than _WIDEST_TOTAL_CHARS does. Text that only resembles a page can carry
+# thousands of digits on its last line, and converting those would fail the read.
+_FOOTER_LINE = re.compile(r"\[continues: next_offset=(\d{1,9})\] .+")
+
+
+def is_document_page(text: str) -> bool:
+    """Return whether ``text`` is a page :func:`format_page` assembled."""
+    return text.startswith((_CONTINUING_PAGE_START, _FINAL_PAGE_START))
+
+
+def next_page_offset(text: str) -> int | None:
+    """Return where the page after ``text`` starts.
+
+    None when ``text`` is a document's last page or not a page at all.
+    """
+    if not text.startswith(_CONTINUING_PAGE_START):
+        return None
+    footer = _FOOTER_LINE.fullmatch(text.rpartition("\n")[2])
+    return int(footer[1]) if footer else None
 
 
 def page_end(text: str, start: int, budget: int) -> int:

@@ -15,6 +15,7 @@ import pytest
 
 import xagent.core.tools.adapters.vibe.workspace_file_tool as file_tools
 import xagent.core.tools.core.workspace_file_tool as workspace_files
+from xagent.config import get_tool_max_output_length
 from xagent.core.agent import (
     ExecutionContext,
     PatternRuntime,
@@ -26,11 +27,17 @@ from xagent.core.tools.adapters.vibe.config import ToolConfig
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.output_filter import DEFAULT_TRUNCATION_MESSAGE
 from xagent.core.tools.core import document_cache
+from xagent.core.tools.core.document_pages import (
+    DOCUMENT_PAGE_MAX_CHARS,
+    max_page_overhead,
+    page_end,
+)
 from xagent.core.tools.core.pdf_text_layer import TEXT_LAYER_NOTE_PREFIX
 from xagent.core.tools.core.workspace_file_tool import (
     WorkspaceFileOperations,
     workspace_read_file,
 )
+from xagent.core.tools.tool_result_spill import SPILL_READ_TOOL_NAME
 from xagent.core.workspace import TaskWorkspace
 from xagent.providers.pdf_parser.base import ParsedTextSegment, ParseResult
 from xagent.providers.pdf_parser.deepdoc_remote import (
@@ -39,6 +46,8 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
 )
 
 PAGE_LIMIT = 12_000
+# The characters of text a full page holds once its header and footer are counted.
+BODY_BUDGET = DOCUMENT_PAGE_MAX_CHARS - max_page_overhead()
 EARLY_FACT = "EARLY: the plant was commissioned in 2019."
 MIDDLE_FACT = "MIDDLE: phase two was budgeted at 4.2 million euros."
 LATE_FACT = "LATE: the plant was never commissioned; the project was cancelled."
@@ -246,6 +255,16 @@ def core_read(
     """The core read, unchanged by paging, for comparing against."""
     operations = WorkspaceFileOperations(TaskWorkspace(task_id, str(tmp_path)))
     return operations.read_file(name, "utf-8", start_line, end_line)
+
+
+def paged_reads(text: str, budget: int) -> int:
+    """How many reads paging ``text`` at ``budget`` characters of body takes."""
+    reads = 1
+    start = page_end(text, 0, budget)
+    while start < len(text):
+        start = page_end(text, start, budget)
+        reads += 1
+    return reads
 
 
 class TestPagingThroughOneRecognition:
@@ -956,6 +975,143 @@ class TestLimits:
         assert recognition.calls == 0
 
 
+class TestDocumentPageSize:
+    """How much text one page of a long document carries."""
+
+    @pytest.fixture
+    def default_max_output_length(self, monkeypatch: pytest.MonkeyPatch) -> int:
+        """The output limit a process that does not set the variable applies."""
+        monkeypatch.delenv("XAGENT_TOOL_MAX_OUTPUT_LENGTH", raising=False)
+        return get_tool_max_output_length()
+
+    @pytest.mark.asyncio
+    async def test_a_long_document_is_read_in_far_fewer_pages(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        default_max_output_length: int,
+    ) -> None:
+        """A page carries DOCUMENT_PAGE_MAX_CHARS, not the read_tool_result size."""
+        text = long_document()
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-wide", "report.md", text)
+        tool = await read_file_tool(
+            tmp_path, "task-wide", max_output_length=default_max_output_length
+        )
+
+        pages = await read_pages(tool, "report.md")
+
+        assert len(pages) > 1
+        assert all(len(page) <= DOCUMENT_PAGE_MAX_CHARS for page in pages)
+        assert "".join(page_body(page) for page in pages) == text
+        assert len(pages) < paged_reads(text, PAGE_LIMIT - max_page_overhead())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("total", "page_count"),
+        [
+            (PAGE_LIMIT, 1),
+            (PAGE_LIMIT + 1, 1),
+            (BODY_BUDGET, 1),
+            (BODY_BUDGET + 1, 2),
+        ],
+        ids=["whole_read", "one_over_it", "a_full_body", "one_over_a_full_body"],
+    )
+    async def test_the_boundaries_between_a_whole_read_and_a_page(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        default_max_output_length: int,
+        total: int,
+        page_count: int,
+    ) -> None:
+        text = long_document(total)
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-edge", "report.md", text)
+        tool = await read_file_tool(
+            tmp_path, "task-edge", max_output_length=default_max_output_length
+        )
+
+        if total <= PAGE_LIMIT:
+            # No page header at all: the document comes back as its own text.
+            reply = await tool.run_json_async({"file_path": "report.md"})
+            assert reply == text
+            assert "returned in pages" not in reply
+            return
+
+        pages = await read_pages(tool, "report.md")
+
+        assert len(pages) == page_count
+        assert "".join(page_body(page) for page in pages) == text
+        if total <= BODY_BUDGET:
+            assert "next_offset=null" in pages[0].split("\n", 1)[0]
+        else:
+            assert "next_offset=null" not in pages[0]
+            assert "next_offset=null" in pages[-1].split("\n", 1)[0]
+
+    @pytest.mark.asyncio
+    async def test_a_lower_output_limit_lowers_a_document_page_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        text = long_document()
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-20k", "report.md", text)
+        tool = await read_file_tool(tmp_path, "task-20k", max_output_length=20_000)
+
+        pages = await read_pages(tool, "report.md")
+
+        assert len(pages) > 1
+        assert all(len(page) <= 20_000 for page in pages)
+        assert "".join(page_body(page) for page in pages) == text
+
+    @pytest.mark.asyncio
+    async def test_read_tool_result_still_pages_at_its_own_size(
+        self, tmp_path: Path, default_max_output_length: int
+    ) -> None:
+        tools = await ToolFactory.create_all_tools(
+            tool_config(tmp_path, "task-spill", default_max_output_length)
+        )
+        matches = [tool for tool in tools if tool.name == SPILL_READ_TOOL_NAME]
+
+        assert len(matches) == 1, [tool.name for tool in tools]
+        assert f"{PAGE_LIMIT:,} characters" in matches[0].description
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("total", "one_page"),
+        [(112_603, False), (BODY_BUDGET, True)],
+        ids=["paged", "one_page"],
+    )
+    async def test_the_first_page_reaches_the_context_whole(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        default_max_output_length: int,
+        total: int,
+        one_page: bool,
+    ) -> None:
+        """A page past the context limit is kept whole: its header says it is one."""
+        text = long_document(total)
+        install_recognition(monkeypatch, text)
+        write_document(tmp_path, "task-context", "report.md", text)
+        tool = await read_file_tool(
+            tmp_path, "task-context", max_output_length=default_max_output_length
+        )
+
+        page = await tool.run_json_async({"file_path": "report.md"})
+        message = ExecutionContext().add_tool_result(
+            "read_file", page, tool_call_id="call_page"
+        )
+
+        assert page_body(page) in message.content
+        assert "content_truncated" not in message.content
+        if one_page:
+            assert page_body(page) == text
+        else:
+            assert len(page) > PAGE_LIMIT
+            assert page_footer(page) in message.content
+
+
 class TestTextShapes:
     """What the page boundaries do with text that has no neat line breaks."""
 
@@ -1113,15 +1269,18 @@ class TestPaginationRecognition:
         tool = await read_file_tool(tmp_path, "task-decision")
         first = await tool.run_json_async({"file_path": "report.md"})
         offset = next_offset(first)
-        assert isinstance(
-            await tool.run_json_async({"file_path": "report.md", "offset": offset}),
-            str,
+        second = await tool.run_json_async({"file_path": "report.md", "offset": offset})
+        assert isinstance(second, str)
+        pattern = ReActPattern(
+            repeated_tool_decision_after_consecutive_work_tool_calls=2
         )
-        pattern = ReActPattern(repeated_tool_decision_after_consecutive_tool_calls=2)
-        for index, args in enumerate(
-            ({"file_path": "report.md"}, {"file_path": "report.md", "offset": offset})
+        for index, (args, result) in enumerate(
+            (
+                ({"file_path": "report.md"}, first),
+                ({"file_path": "report.md", "offset": offset}, second),
+            )
         ):
-            record = completed_call(index, "read_file", args)
+            record = completed_call(index, "read_file", args, result=result)
             pattern.tool_ledger[record.invocation_id] = record
             pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
 
@@ -1382,8 +1541,17 @@ class TestTextLayerFallback:
         assert recognition.calls == 1
 
 
-def completed_call(index: int, tool_name: str, args: dict[str, Any]) -> ToolCallRecord:
-    """One completed tool call, as the ReAct loop records it."""
+def completed_call(
+    index: int,
+    tool_name: str,
+    args: dict[str, Any],
+    result: Any = None,
+) -> ToolCallRecord:
+    """One completed tool call, as the ReAct loop records it.
+
+    ``result`` is what the tool returned; without one the call carries a
+    successful envelope, for a test that only reads the arguments back.
+    """
     return ToolCallRecord(
         tool_call_id=f"call_{index}",
         invocation_id=f"inv_{index}",
@@ -1391,5 +1559,7 @@ def completed_call(index: int, tool_name: str, args: dict[str, Any]) -> ToolCall
         args=args,
         args_hash=f"hash_{index}",
         status="completed",
-        result={"content": [{"text": "ok"}], "is_error": False},
+        result={"content": [{"text": "ok"}], "is_error": False}
+        if result is None
+        else result,
     )

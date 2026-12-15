@@ -98,6 +98,7 @@ from ....tools.adapters.vibe.mcp_approval_gate import (
     ToolCallExecutionContext,
     bind_tool_call_execution_context,
 )
+from ....tools.core.document_pages import next_page_offset
 from ....tools.tool_result_spill import (
     SPILL_READ_AVAILABLE_NOTE,
     SPILL_READ_TOOL_NAME,
@@ -6589,6 +6590,36 @@ class ReActPattern(AgentPattern):
             )
         return None
 
+    def _read_on_in_a_document(self) -> bool:
+        """Return whether the newest call read the page after the last one.
+
+        True when it is a ``read_file`` that returned text (a failed one does
+        not) and whose offset is the ``next_offset`` of the page the previous
+        ``read_file`` of the same file returned. Such calls only move forward
+        through a text of fixed length, so a run of them ends on its own; a call
+        that reads a page again, jumps ahead or starts over is not one. The
+        calls are taken in the order they were made, not from the provider-id
+        view, in which a reused id hides earlier calls.
+        """
+        records = reversed(self.tool_ledger.values())
+        newest = next(records)
+        if newest.tool_name != "read_file" or not isinstance(newest.result, str):
+            return False
+        file_path = newest.args.get("file_path")
+        for record in records:
+            if (
+                record.tool_name == "read_file"
+                and record.args.get("file_path") == file_path
+            ):
+                offset = (
+                    next_page_offset(record.result)
+                    if isinstance(record.result, str)
+                    else None
+                )
+                # A page never continues at 0, where a read starts over.
+                return bool(offset) and offset == newest.args.get("offset")
+        return False
+
     def _repeated_tool_call_metadata(
         self,
         tool_call: dict[str, Any],
@@ -6604,7 +6635,13 @@ class ReActPattern(AgentPattern):
                 tool_group
             )
             same_tool_count = len(same_tool_records)
-            if same_tool_count >= same_tool_threshold:
+            # A long document is meant to be read one page after another, and
+            # asking whether to continue on each page only adds another chance
+            # to stop before the document ends. The work-tool threshold below
+            # still covers such a run.
+            if same_tool_count >= same_tool_threshold and not (
+                self._read_on_in_a_document()
+            ):
                 metadata: dict[str, Any] = {
                     "trigger": "same_tool_successes",
                     "tool_name": tool_group,

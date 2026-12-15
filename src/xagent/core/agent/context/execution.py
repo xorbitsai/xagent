@@ -41,6 +41,10 @@ from ...tools.artifacts import (
     format_tool_result_for_observation,
     sanitize_tool_result_for_public_context,
 )
+from ...tools.core.document_pages import (
+    DOCUMENT_PAGE_MAX_CHARS,
+    is_document_page,
+)
 from ...tools.tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SPILL_UNAVAILABLE_NOTICE,
@@ -1126,10 +1130,15 @@ class ExecutionContext:
                 "reason": "read_file returned binary-like content",
                 "original_chars": len(result),
             }
-        if len(result) <= READ_FILE_CONTEXT_LIMIT:
+        limit = (
+            DOCUMENT_PAGE_MAX_CHARS
+            if is_document_page(result)
+            else READ_FILE_CONTEXT_LIMIT
+        )
+        if len(result) <= limit:
             return result
         return {
-            "content_preview": result[:READ_FILE_CONTEXT_LIMIT],
+            "content_preview": result[:limit],
             "content_truncated": True,
             "original_chars": len(result),
             "instruction": (

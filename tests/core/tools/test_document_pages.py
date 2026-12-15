@@ -7,7 +7,9 @@ from xagent.core.tools.core.document_pages import (
     _WIDEST_TOTAL_CHARS,
     DocumentPageHold,
     format_page,
+    is_document_page,
     max_page_overhead,
+    next_page_offset,
     page_end,
 )
 
@@ -269,6 +271,101 @@ class TestFormatPage:
         )
         assert "read them before a whole-document answer" in header
         assert "say which part your answer covers" in header
+
+
+class TestPageRecognition:
+    """Telling a page apart from a document's plain text."""
+
+    def test_a_page_before_the_last_one_is_a_page(self) -> None:
+        """A page that more text follows names the offset that continues it."""
+        page = format_page(
+            "body text",
+            0,
+            1_000,
+            5_000,
+            1_000,
+            delivered=1_000,
+            unseen=4_000,
+            incomplete=False,
+        )
+
+        assert is_document_page(page) is True
+        assert next_page_offset(page) == 1_000
+
+    def test_a_page_whose_rest_was_returned_is_a_page_that_moves_on(self) -> None:
+        """A page read again after the end still names where the next one starts."""
+        page = format_page(
+            "body text",
+            0,
+            1_000,
+            5_000,
+            1_000,
+            delivered=5_000,
+            unseen=0,
+            incomplete=False,
+        )
+
+        assert is_document_page(page) is True
+        assert next_page_offset(page) == 1_000
+
+    def test_the_last_page_is_a_page_that_continues_nowhere(self) -> None:
+        page = format_page(
+            "tail",
+            4_000,
+            5_000,
+            5_000,
+            1_000,
+            delivered=5_000,
+            unseen=0,
+            incomplete=False,
+        )
+
+        assert is_document_page(page) is True
+        assert next_page_offset(page) is None
+
+    def test_plain_document_text_is_not_a_page(self) -> None:
+        assert is_document_page("Report line 0001 and the detail behind it.") is False
+        assert next_page_offset("Report line 0001 and the detail behind it.") is None
+
+    def test_a_last_page_that_quotes_a_footer_continues_nowhere(self) -> None:
+        """Only a page's own footer moves the read on, never its text."""
+        page = format_page(
+            "Quoted from an earlier page:\n"
+            "[continues: next_offset=9999] More text follows.",
+            900,
+            1_000,
+            1_000,
+            100,
+            delivered=1_000,
+            unseen=0,
+            incomplete=False,
+        )
+
+        assert is_document_page(page) is True
+        assert next_page_offset(page) is None
+
+    def test_a_page_look_alike_with_thousands_of_digits_continues_nowhere(
+        self,
+    ) -> None:
+        """A text file written to look like a page must not break the read."""
+        page = format_page(
+            "body text",
+            0,
+            1_000,
+            5_000,
+            1_000,
+            delivered=1_000,
+            unseen=4_000,
+            incomplete=False,
+        )
+        header = page.split("\n", 1)[0]
+        look_alike = (
+            f"{header}\nbody text\n"
+            f"[continues: next_offset={'9' * 4_301}] More text follows."
+        )
+
+        assert is_document_page(look_alike) is True
+        assert next_page_offset(look_alike) is None
 
 
 class TestMaxPageOverhead:

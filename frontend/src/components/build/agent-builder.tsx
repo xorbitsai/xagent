@@ -896,17 +896,24 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // The assistant's edits to the open agent are not saved by the server: they
   // are pushed into the form and the user saves them with Update. While the
   // page is loading that agent (the first load, a reload after a rollback,
-  // the load that follows entering a created agent) or saving it, the form is
-  // about to be replaced, so pushes wait in order. When a load fails and the
-  // form belongs to some other agent, they keep waiting for Retry instead of
-  // being applied to the wrong form. Pushes go in only when none of these is
-  // pending, whichever of them ends last lets them in.
+  // the load that follows entering a created agent), saving it, or waiting for
+  // a rollback request to answer, the form is about to be replaced, so pushes
+  // wait in order. When a load fails and the form belongs to some other agent,
+  // they keep waiting for Retry instead of being applied to the wrong form.
+  // Each of these has its own flag, cleared only when that one thing ends.
+  // Pushes go in only when none of these is pending, whichever of them ends
+  // last lets them in.
   const loadInFlightRef = useRef(false)
   const pendingPushesRef = useRef<Partial<AgentConfig>[]>([])
   const loadFailedRef = useRef(false)
   // Update's request is in flight: its response sets the form and the saved
   // baseline, which would swallow a push made meanwhile.
   const saveInFlightRef = useRef(false)
+  // A rollback request is in flight: it either ends in a reload (which takes
+  // over the wait) or ends without rolling back (which lets the pushes in).
+  const rollbackInFlightRef = useRef(false)
+  // The user's own Create request is in flight; see onUpdateConfig.
+  const createInFlightRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
@@ -915,19 +922,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     pendingPushesRef.current = []
     pending.forEach(applyFormUpdates)
   }
-  const pageBusy = () => loadInFlightRef.current || loadFailedRef.current || saveInFlightRef.current
+  const pageBusy = () => loadInFlightRef.current || loadFailedRef.current || saveInFlightRef.current || rollbackInFlightRef.current
   // The waiting pushes go into the form only once nothing is about to replace
-  // it: no load in flight, no failed load waiting for Retry, no save in flight.
-  // Whichever of those ends last lets them in.
+  // it: no load in flight, no failed load waiting for Retry, no save in flight,
+  // no rollback request in flight. Whichever of those ends last lets them in.
   const flushPendingPushesIfIdle = () => {
     if (pageBusy()) return
     flushPendingPushes()
   }
-  // The rollback request ended without rolling back: no reload is coming, so
-  // the waiting pushes go into the form as it is, unless a save is still in
-  // flight (its end lets them in).
+  // The rollback request ended without rolling back: no reload is coming from
+  // it, so the waiting pushes go into the form as it is, unless a load or a
+  // save is still pending (the end of that one lets them in).
   const settleRollbackFailed = () => {
-    loadInFlightRef.current = false
+    rollbackInFlightRef.current = false
     flushPendingPushesIfIdle()
   }
   const requestReload = () => {
@@ -1749,6 +1756,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
     setIsCreating(true)
     saveInFlightRef.current = isEditMode
+    createInFlightRef.current = !isEditMode
 
     try {
       // Convert logo to base64 if provided; an empty string tells the
@@ -1916,9 +1924,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       console.error("Failed to save agent:", error)
       toast.error(t("builds.editor.error.unknown"))
     } finally {
+      createInFlightRef.current = false
       // Whatever the assistant pushed during the save goes in after the
       // response was applied (or into the current form if the save failed),
-      // so it stays unsaved.
+      // so it stays unsaved. If a load or a rollback request is still pending
+      // then, they wait for it to end before going into the form.
       if (saveInFlightRef.current) {
         saveInFlightRef.current = false
         flushPendingPushesIfIdle()
@@ -3225,11 +3235,16 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
           hasUnsavedChanges={reloadDiscardsEdits}
-          onRolledBack={requestReload}
+          onRolledBack={() => {
+            // The reload takes over the wait before the rollback flag is
+            // cleared, so the pushes are never let in between the two.
+            requestReload()
+            rollbackInFlightRef.current = false
+          }}
           onRollbackStarted={() => {
-            // The reload that follows a rollback has not started yet; pushes
-            // made while the request is in flight wait for it.
-            loadInFlightRef.current = true
+            // Pushes made while the request is in flight wait for its answer,
+            // whatever else is loading at the same time.
+            rollbackInFlightRef.current = true
           }}
           onRollbackFailed={settleRollbackFailed}
         />
@@ -3377,9 +3392,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               const openAgentId = localAgentIdRef.current
               // Only an agent the assistant created is entered from the create
               // page; every other agent it names gets a notice and nothing moves.
+              // While the user's own Create is in flight the page is about to
+              // open the agent that request makes, so the assistant's new agent
+              // gets a notice too instead of being entered.
               const namesOtherAgent =
                 updates.id !== undefined &&
-                (openAgentId ? String(updates.id) !== openAgentId : !updates.created)
+                (openAgentId ? String(updates.id) !== openAgentId : !updates.created || createInFlightRef.current)
               if (namesOtherAgent) {
                 announceOtherAgentUpdate(
                   updates.id as number | string,

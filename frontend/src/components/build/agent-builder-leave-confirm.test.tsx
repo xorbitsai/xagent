@@ -122,12 +122,22 @@ type HistoryProps = {
   onRollbackFailed: () => void
 }
 const historyProps = vi.hoisted(() => ({ current: null as null | HistoryProps }))
-vi.mock("@/components/build/agent-history-panel", () => ({
-  AgentHistoryPanel: (props: HistoryProps) => {
-    historyProps.current = props
-    return null
-  },
-}))
+// Most tests call the panel's callbacks directly; the ones about overlapping
+// rollbacks switch to the real panel and its real rollback dialog.
+const realHistory = vi.hoisted(() => ({ current: false }))
+vi.mock("@/components/build/agent-history-panel", async () => {
+  const actual = await vi.importActual<typeof import("@/components/build/agent-history-panel")>(
+    "@/components/build/agent-history-panel"
+  )
+  return {
+    ...actual,
+    AgentHistoryPanel: (props: HistoryProps & React.ComponentProps<typeof actual.AgentHistoryPanel>) => {
+      if (realHistory.current) return <actual.AgentHistoryPanel {...props} />
+      historyProps.current = props
+      return null
+    },
+  }
+})
 vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
@@ -309,6 +319,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  realHistory.current = false
   window.history.replaceState(null, "", "/")
   cleanup()
   vi.restoreAllMocks()
@@ -764,5 +775,434 @@ describe("assistant edits to the open agent go into the form, not the database",
       expect(confirmLeave()).toBe(true)
       expect(confirmSpy).toHaveBeenCalledTimes(1)
     })
+  })
+})
+
+describe("assistant edits that wait while loads, rollbacks and saves overlap", () => {
+  // The real history panel and its real rollback dialog drive these: only the
+  // network is replaced. Every request the test must control is held until it
+  // is released with the response the test wants.
+  type Resolver = (response?: Response) => void
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
+  const failure = (status: number) =>
+    status === 409
+      ? new Response(JSON.stringify({ detail: { code: "version_conflict" } }), { status })
+      : new Response(JSON.stringify({ detail: "x" }), { status })
+
+  const server = (opts: { holdReadsFrom?: number; failReads?: number[] } = {}) => {
+    installApi({ models: { general: 7 } })
+    const base = apiRequestMock.getMockImplementation()!
+    let readNo = 0
+    const reads: Resolver[] = []
+    const rollbacks: Resolver[] = []
+    const log: string[] = []
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+      const u = String(url)
+      if (u.endsWith(`/api/agents/${AGENT_ID}`) && !o?.method) {
+        readNo += 1
+        log.push(`GET agent #${readNo}`)
+        if (opts.failReads?.includes(readNo)) {
+          return Promise.resolve(new Response("boom", { status: 500 }))
+        }
+        if (opts.holdReadsFrom !== undefined && readNo >= opts.holdReadsFrom) {
+          return new Promise<Response>((resolve) => {
+            reads.push((override) => resolve(override ?? (base(url, o) as Promise<Response>)))
+          })
+        }
+        return base(url, o)
+      }
+      if (u.includes(`/api/agents/${AGENT_ID}/versions?`)) {
+        const version = (n: number) => ({
+          version_no: n,
+          kind: n === 1 ? "create" : "save",
+          created_at: "2026-11-01T10:00:00Z",
+          actor_kind: "user",
+          actor_user_id: 1,
+          actor_source: "web",
+          changed_fields: n === 1 ? [] : ["instructions"],
+        })
+        return Promise.resolve(ok({ current_version_no: 3, items: [version(3), version(2), version(1)] }))
+      }
+      if (u.includes(`/api/agents/${AGENT_ID}/rollback-preview`)) {
+        const v = Number(new URL(u).searchParams.get("version"))
+        return Promise.resolve(
+          ok({ version_no: v, current_version_no: 3, changed_fields: ["instructions"], kept_models: [], problems: [], can_roll_back: true })
+        )
+      }
+      if (u.endsWith(`/api/agents/${AGENT_ID}/rollback`) && o?.method === "POST") {
+        log.push("POST rollback")
+        return new Promise<Response>((resolve) => {
+          rollbacks.push((override) =>
+            resolve(override ?? ok({ status: "applied", version_no: 4, restored_from_version_no: 1 }))
+          )
+        })
+      }
+      return base(url, o)
+    })
+    return { reads, rollbacks, log }
+  }
+
+  const push = (update: Record<string, unknown>) =>
+    act(() => {
+      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), ...update })
+    })
+  const rollbackButtons = () =>
+    screen.getAllByRole("button", { name: /builds.editor.history.rollback.action/ })
+  const showHistory = async () => {
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    await waitFor(() => expect(rollbackButtons().length).toBeGreaterThan(0))
+  }
+  // The user clicks Rollback on a row, waits for the preview, clicks Confirm.
+  const rollBackRow1 = async () => {
+    fireEvent.click(rollbackButtons()[1])
+    const confirm = await screen.findByRole("button", { name: /builds.editor.history.rollback.confirm/ })
+    await waitFor(() => expect(confirm).toBeEnabled())
+    fireEvent.click(confirm)
+  }
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+  const inForm = (value: string) => screen.queryByDisplayValue(value) !== null
+  const leaveAsks = () => {
+    confirmSpy.mockClear()
+    confirmLeave()
+    return confirmSpy.mock.calls.length
+  }
+
+  beforeEach(() => {
+    realHistory.current = true
+  })
+
+  type Srv = ReturnType<typeof server>
+  // The first rollback succeeded and its reload is held; the second rollback
+  // is in flight. Returns the index of the rollback request still pending.
+  const reloadAndSecondRollbackPending = async () => {
+    const srv = server({ holdReadsFrom: 2 })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    await showHistory()
+    await rollBackRow1()
+    await act(async () => srv.rollbacks[0]())
+    await waitFor(() => expect(srv.reads.length).toBe(1))
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /builds.editor.history.rollback.confirm/ })).toBeNull()
+    )
+    await rollBackRow1()
+    await waitFor(() => expect(srv.rollbacks.length).toBe(2))
+    return { srv, rollback: 1 }
+  }
+  // The load is still pending and a rollback request is in flight.
+  const loadAndRollbackPending = async (kind: "first load" | "reload after a rollback" | "retry") => {
+    if (kind === "reload after a rollback") return reloadAndSecondRollbackPending()
+    const srv: Srv =
+      kind === "first load"
+        ? server({ holdReadsFrom: 1 })
+        : server({ failReads: [1], holdReadsFrom: 2 })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    if (kind === "retry") {
+      await screen.findByRole("alert")
+      fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+    }
+    await waitFor(() => expect(srv.reads.length).toBe(1))
+    await showHistory()
+    await rollBackRow1()
+    await waitFor(() => expect(srv.rollbacks.length).toBe(1))
+    return { srv, rollback: 0 }
+  }
+
+  it.each([
+    ["first load", 500],
+    ["first load", 409],
+    ["reload after a rollback", 500],
+    ["reload after a rollback", 409],
+    ["retry", 500],
+    ["retry", 409],
+  ] as const)(
+    "a %s still loading when the rollback request fails (status %s): the push keeps waiting for the load",
+    async (kind, status) => {
+      const { srv, rollback } = await loadAndRollbackPending(kind)
+      push({ name: "waiting" })
+
+      await act(async () => srv.rollbacks[rollback](failure(status)))
+      expect(inForm("waiting")).toBe(false)
+      expect(leaveAsks()).toBe(1)
+
+      await act(async () => srv.reads[0]())
+      await settle()
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    }
+  )
+
+  it("a failed rollback and a failed retry do not put the push into the blank form", async () => {
+    const { srv, rollback } = await loadAndRollbackPending("retry")
+    push({ name: "waiting" })
+    await act(async () => srv.rollbacks[rollback](failure(500)))
+    expect(inForm("waiting")).toBe(false)
+
+    await act(async () => srv.reads[0](new Response("boom", { status: 500 })))
+    await screen.findByText("builds.editor.loadFailed.message")
+
+    expect(inForm("waiting")).toBe(false)
+    expect(leaveAsks()).toBe(1)
+
+    fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+    await waitFor(() => expect(srv.reads.length).toBe(2))
+    await act(async () => srv.reads[1]())
+    await waitFor(() => expect(inForm("waiting")).toBe(true))
+  })
+
+  it.each([
+    ["first load", "succeeds", undefined],
+    ["reload after a rollback", "succeeds", undefined],
+    ["reload after a rollback", "fails but the form is the same agent's", new Response("boom", { status: 500 })],
+  ] as const)(
+    "a %s that %s before the rollback request answers does not let the push in",
+    async (kind, _outcome, loadResponse) => {
+      const { srv, rollback } = await loadAndRollbackPending(kind)
+      push({ name: "waiting" })
+
+      await act(async () => srv.reads[0](loadResponse))
+      await settle()
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => srv.rollbacks[rollback]())
+      await waitFor(() => expect(srv.reads.length).toBe(2))
+      expect(inForm("waiting")).toBe(false)
+      await act(async () => srv.reads[1]())
+      await settle()
+
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    }
+  )
+
+  it.each([500, 409] as const)(
+    "a rollback that fails (%s) after the load ended puts the push into the current form",
+    async (status) => {
+      const { srv, rollback } = await loadAndRollbackPending("reload after a rollback")
+      await act(async () => srv.reads[0]())
+      await settle()
+      push({ name: "waiting" })
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => srv.rollbacks[rollback](failure(status)))
+
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    }
+  )
+
+  it("a push made while a rollback request is in flight lands once the reload that follows it ends", async () => {
+    const srv = server({ holdReadsFrom: 2 })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    await showHistory()
+    await rollBackRow1()
+    await waitFor(() => expect(srv.rollbacks.length).toBe(1))
+    push({ name: "waiting" })
+    expect(inForm("waiting")).toBe(false)
+
+    await act(async () => srv.rollbacks[0]())
+    await waitFor(() => expect(srv.reads.length).toBe(1))
+    expect(inForm("waiting")).toBe(false)
+    await act(async () => srv.reads[0]())
+
+    await waitFor(() => expect(inForm("waiting")).toBe(true))
+    expect(leaveAsks()).toBe(1)
+  })
+
+  it.each([500, 409] as const)(
+    "a rollback that fails (%s) with nothing else loading puts the push into the form and reloads nothing",
+    async (status) => {
+      const srv = server({ holdReadsFrom: 2 })
+      render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      await showHistory()
+      await rollBackRow1()
+      await waitFor(() => expect(srv.rollbacks.length).toBe(1))
+      push({ name: "waiting" })
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => srv.rollbacks[0](failure(status)))
+
+      expect(inForm("waiting")).toBe(true)
+      expect(srv.log.filter((entry) => entry.startsWith("GET agent"))).toEqual(["GET agent #1"])
+      expect(leaveAsks()).toBe(1)
+    }
+  )
+
+  describe("a save in flight at the same time", () => {
+    const startSave = async (srv: Srv) => {
+      fireEvent.change(screen.getByDisplayValue("Seed Test Agent"), { target: { value: "My edit" } })
+      const save = (() => {
+        const base = apiRequestMock.getMockImplementation()!
+        let release!: Resolver
+        apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+          if (o?.method === "PUT") {
+            return new Promise<Response>((resolve) => {
+              release = (override) => resolve(override ?? (base(url, o) as Promise<Response>))
+            })
+          }
+          return base(url, o)
+        })
+        return { release: (response?: Response) => release(response) }
+      })()
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.header.updating")
+      await showHistory()
+      await rollBackRow1()
+      await waitFor(() => expect(srv.rollbacks.length).toBe(1))
+      return save
+    }
+
+    it("the reload after a rollback ends before the save: the push waits for the save", async () => {
+      const srv = server({ holdReadsFrom: 2 })
+      render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      const save = await startSave(srv)
+      push({ description: "waiting" })
+
+      await act(async () => srv.rollbacks[0]())
+      await waitFor(() => expect(srv.reads.length).toBe(1))
+      await act(async () => srv.reads[0]())
+      await settle()
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => save.release())
+      await settle()
+
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    })
+
+    it("the save ends before the reload after a rollback: the push waits for the reload", async () => {
+      const srv = server({ holdReadsFrom: 2 })
+      render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      const save = await startSave(srv)
+      push({ description: "waiting" })
+
+      await act(async () => srv.rollbacks[0]())
+      await waitFor(() => expect(srv.reads.length).toBe(1))
+      await act(async () => save.release())
+      await settle()
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => srv.reads[0]())
+      await settle()
+
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    })
+
+    it("the save ends before the rollback request answers: the push waits for the answer", async () => {
+      const srv = server({ holdReadsFrom: 2 })
+      render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      const save = await startSave(srv)
+      push({ description: "waiting" })
+
+      await act(async () => save.release())
+      await settle()
+      expect(inForm("waiting")).toBe(false)
+
+      await act(async () => srv.rollbacks[0](failure(500)))
+
+      expect(inForm("waiting")).toBe(true)
+      expect(leaveAsks()).toBe(1)
+    })
+  })
+})
+
+describe("the assistant creating an agent while the user's own Create is in flight", () => {
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
+  const push = (update: Record<string, unknown>) =>
+    act(() => {
+      chatProps.current!.onUpdateConfig(update)
+    })
+  const readsOf = (id: number) =>
+    apiRequestMock.mock.calls.filter(
+      ([url, o]) => String(url).endsWith(`/api/agents/${id}`) && !(o as any)?.method
+    ).length
+
+  // The user fills the create page and clicks Create; the POST is held.
+  const startCreate = async () => {
+    window.history.replaceState(null, "", "/build/new")
+    installApi({ models: { general: 7 } })
+    const base = apiRequestMock.getMockImplementation()!
+    let answerPost!: (response: Response) => void
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+      const u = String(url)
+      if (o?.method === "POST" && u.endsWith("/api/agents")) {
+        return new Promise<Response>((resolve) => {
+          answerPost = resolve
+        })
+      }
+      if (u.endsWith("/api/agents/12") && !o?.method) {
+        return Promise.resolve(ok({ ...agentResponse({ general: 7 }), id: 12, name: "Assistant created 12" }))
+      }
+      if (u.endsWith("/api/agents/13") && !o?.method) {
+        return Promise.resolve(ok({ ...agentResponse({ general: DEFAULT_MODEL_ID }), id: 13, name: "User created 13" }))
+      }
+      return base(url, o)
+    })
+    render(<AgentBuilder />)
+    const nameInput = await screen.findByPlaceholderText("builds.configForm.name.placeholder")
+    fireEvent.change(nameInput, { target: { value: "My draft" } })
+    const editor = document.querySelector("[contenteditable]") as HTMLElement
+    editor.textContent = "You are a new agent."
+    fireEvent.input(editor)
+    await waitFor(() => expect(generalSelect().value).toBe(String(DEFAULT_MODEL_ID)))
+    fireEvent.click(screen.getByText("builds.editor.header.create"))
+    await screen.findByText("builds.editor.header.creating")
+    return {
+      answerCreated: () =>
+        act(async () =>
+          answerPost(ok({ ...agentResponse({ general: DEFAULT_MODEL_ID }), id: 13, name: "User created 13" }))
+        ),
+      failCreate: () =>
+        act(async () => answerPost(new Response(JSON.stringify({ detail: "no" }), { status: 500 }))),
+    }
+  }
+
+  it.each([
+    ["a stored edit", { saved: true, description: "meant for 12" }],
+    ["a proposal", { saved: false, description: "meant for 12" }],
+  ])(
+    "the page does not enter the agent the assistant created, and %s for it never reaches the form of the agent the user created",
+    async (_label, update) => {
+      const create = await startCreate()
+
+      push({ id: 12, created: true, saved: true, name: "Assistant created 12", reportedAgentName: "Assistant created 12" })
+      expect(toastMock.mock.calls[0][0]).toBe("builds.editor.leave.agentCreated")
+      expect(window.location.pathname).toBe("/build/new")
+      expect(readsOf(12)).toBe(0)
+
+      push({ id: 12, ...update })
+      expect(screen.queryByDisplayValue("meant for 12")).not.toBeInTheDocument()
+
+      await create.answerCreated()
+      await waitFor(() => expect(window.location.pathname).toBe("/build/13"))
+      await waitFor(() => expect(screen.getByDisplayValue("User created 13")).toBeInTheDocument())
+
+      expect(screen.queryByDisplayValue("meant for 12")).not.toBeInTheDocument()
+      expect(screen.queryByDisplayValue("Assistant created 12")).not.toBeInTheDocument()
+      expect(readsOf(12)).toBe(0)
+    }
+  )
+
+  it("once the user's Create has ended without an agent, an agent the assistant creates is entered", async () => {
+    const create = await startCreate()
+    await create.failCreate()
+    await waitFor(() => expect(screen.queryByText("builds.editor.header.creating")).not.toBeInTheDocument())
+    expect(window.location.pathname).toBe("/build/new")
+
+    push({ id: 12, created: true, saved: true, name: "Assistant created 12" })
+
+    expect(window.location.pathname).toBe("/build/12")
+    expect(screen.getByDisplayValue("Assistant created 12")).toBeInTheDocument()
+    await waitFor(() => expect(readsOf(12)).toBeGreaterThan(0))
   })
 })

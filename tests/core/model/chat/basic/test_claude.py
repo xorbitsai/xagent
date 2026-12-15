@@ -121,6 +121,26 @@ class TestClaudeLLM:
         }
         assert fixed["properties"]["limit"] == {"type": "integer"}
 
+    def test_schema_fix_keeps_description_of_optional_field(self):
+        """Narrowing Optional[T] must not drop the field's own description."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "frame": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Frame to act on.",
+                },
+            },
+            "required": ["frame"],
+        }
+
+        fixed = _fix_pydantic_schema_for_claude(schema)
+
+        assert fixed["properties"]["frame"] == {
+            "type": "string",
+            "description": "Frame to act on.",
+        }
+
     @pytest.mark.asyncio
     async def test_stream_chat_yields_tool_call_argument_deltas(self, llm, mocker):
         """Claude input_json_delta events should surface before message stop."""

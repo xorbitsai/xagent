@@ -919,8 +919,12 @@ async def test_claim_when_the_opener_was_deleted_after_the_read_creates_nothing(
 
 
 async def test_a_hanging_row_is_postponed_within_the_budget(env, monkeypatch, caplog):
-    monkeypatch.setattr(kb_recrawl, "SCAN_BUDGET_SECONDS", 0.3)
-    monkeypatch.setattr(kb_recrawl, "RECOVERY_RESERVE_SECONDS", 0.1)
+    # The hanging row is given up on at budget - reserve (0.5s); the reserve
+    # is what the real postpone (a session and a SQLite write on the scan
+    # pool) gets. Keep it generous: on a loaded CI runner 0.1s was not enough
+    # and the write landed only after the assertions read the row.
+    monkeypatch.setattr(kb_recrawl, "SCAN_BUDGET_SECONDS", 1.5)
+    monkeypatch.setattr(kb_recrawl, "RECOVERY_RESERVE_SECONDS", 1.0)
     add_row(env.factory)
 
     async def hang(user_id, is_admin):

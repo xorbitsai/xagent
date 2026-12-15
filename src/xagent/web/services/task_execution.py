@@ -219,6 +219,7 @@ from .mcp_runtime import (
     MCPActorExecutionIdentity,
     MCPBuiltinOAuthActorPolicy,
 )
+from .task_actor_resume import policy_within_persisted_authority
 from .task_execution_controller import (
     NON_RESUMABLE_STATUSES,
     TaskControlSnapshot,
@@ -245,6 +246,10 @@ from .task_lease_service import (
     run_task_lease_heartbeat,
     run_while_task_lease_owned,
     stop_task_lease_heartbeat,
+)
+from .task_runtime import (
+    MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY,
+    mcp_runtime_authorization_policy_identity,
 )
 from .uploaded_file_store import (
     StagedUploadedFile,
@@ -3349,6 +3354,7 @@ def _acquire_resume_task_lease(
     run_not_resumable_out: list[bool] | None = None,
     ended_status_out: list[TaskStatus] | None = None,
     history_turn_id_out: list[str | None] | None = None,
+    run_mismatch_out: list[bool] | None = None,
 ) -> TaskLease | None:
     """Validate and claim a resume lease in one worker transaction.
 
@@ -3370,6 +3376,8 @@ def _acquire_resume_task_lease(
     additionally receives the row's status when the refusal found it in one
     of those statuses, whatever its run: the one case where a message that
     was never injected can be withdrawn and delivered as a new turn instead.
+    ``run_mismatch_out`` receives ``True`` when the refused claim found the
+    row on a run other than ``expected_run_id``.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:
@@ -3407,11 +3415,20 @@ def _acquire_resume_task_lease(
         )
         if lease is None:
             if refuse_terminal_status and (
-                run_not_resumable_out is not None or ended_status_out is not None
+                run_not_resumable_out is not None
+                or ended_status_out is not None
+                or run_mismatch_out is not None
             ):
                 current = db.execute(
                     select(Task.status, Task.run_id).where(Task.id == task_id)
                 ).first()
+                if (
+                    run_mismatch_out is not None
+                    and current is not None
+                    and expected_run_id is not None
+                    and current.run_id != expected_run_id
+                ):
+                    run_mismatch_out.append(True)
                 if (
                     run_not_resumable_out is not None
                     and current is not None
@@ -3945,8 +3962,8 @@ def _bind_actor_resume_execution_identity(
 ) -> None:
     """Bind the validated policy and this run's exact identity to the agent.
 
-    The policy is the one ``resume_task`` already checked against the
-    persisted identity and stdio capability; the identity is built only from
+    The policy is one the caller already checked against the persisted
+    identity and stdio capability; the identity is built only from
     this run's lease and turn. Anything incomplete raises so the run never
     continues without an identity.
     """
@@ -4035,9 +4052,9 @@ async def execute_resume_background(
     # Appended for the same reason. The facts bag this resume's settlement
     # report is built from; None means this function creates its own.
     turn_facts: TurnFacts | None = None,
-    # Appended for the same reason. Set only by ``resume_task`` for an
-    # actor-marked task, with the host policy it already checked against the
-    # persisted identity. It makes this run mint the exact execution identity
+    # Appended for the same reason. Set by ``resume_task`` and by
+    # ``resume_task_with_reply`` for an actor-marked task; both check the host
+    # policy against the persisted identity first. It makes this run mint the exact execution identity
     # for its own lease and turn and bind it to the agent; without a complete
     # identity the run fails instead of continuing without one.
     actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
@@ -4052,6 +4069,9 @@ async def execute_resume_background(
     # actual run after the identity bind (which may rebuild the agent's tools),
     # so what it adds is what the run executes with.
     actor_resume_configurator: "AgentServiceConfigurator | None" = None,
+    # Given, a claim refused for a changed run writes nothing and appends
+    # ``True``: the delivery row stays PENDING for the caller to settle.
+    run_mismatch_out: list[bool] | None = None,
 ) -> None:
     """Resume an agent execution after an interrupt/user-message checkpoint.
 
@@ -4085,6 +4105,7 @@ async def execute_resume_background(
     lease: TaskLease | None = preacquired_lease
     lease_was_preacquired = preacquired_lease is not None
     lease_released = False
+    restore_reported_to_caller = False
     settlement_error: str | None = None
     settlement_interruption: InterruptionReason | None = None
     # As for a new run that raised: a started tool attempt with no committed
@@ -4322,6 +4343,11 @@ async def execute_resume_background(
                     run_not_resumable_out=run_not_resumable_box,
                     ended_status_out=ended_status_box,
                     history_turn_id_out=history_turn_id_box,
+                    **(
+                        {"run_mismatch_out": run_mismatch_out}
+                        if run_mismatch_out is not None
+                        else {}
+                    ),
                 ),
                 # Evaluated when the cleanup runs, after the cancellation
                 # that triggers it has been recorded as explicit or not.
@@ -4345,6 +4371,10 @@ async def execute_resume_background(
                 resume_prior_status = prior_status_box[0]
             if history_turn_id_box:
                 history_turn_id = history_turn_id_box[0] or delivery_turn_id
+            if lease is None and run_mismatch_out:
+                # The run changed after the caller's check: the delivery row
+                # is keyed by task and turn, so it is not this run's to settle.
+                return
             if (
                 lease is None
                 and refuse_terminal_status
@@ -5247,8 +5277,7 @@ async def execute_resume_background(
             # lease this attempt stole via TTL expiry) falls through to the
             # settle/FAILED branch below instead of dead-ending here.
             restore_lease_to_prior_status = resume_prior_status
-            if outcome_out is not None:
-                outcome_out.restored = True
+            restore_reported_to_caller = outcome_out is not None
             logger.error(
                 "task_id=%s component=resume checkpoint could not be read; "
                 "restoring prior status %s: %s",
@@ -5421,6 +5450,9 @@ async def execute_resume_background(
                         )
                         if restored:
                             lease_released = True
+                            if restore_reported_to_caller:
+                                assert outcome_out is not None
+                                outcome_out.restored = True
                     except Exception:
                         logger.error(
                             "resume lease restore-to-prior-status failed for "
@@ -5685,16 +5717,21 @@ async def execute_resume_background(
 
 def _read_resume_identity_sync(
     task_id: int,
-) -> tuple[int, str | None, str | None] | None:
+) -> tuple[int, str | None, str | None, Any] | None:
     with get_session_local()() as db:
         row = (
-            db.query(Task.user_id, Task.source, Task.run_id)
+            db.query(Task.user_id, Task.source, Task.run_id, Task.agent_config)
             .filter(Task.id == task_id)
             .first()
         )
     if row is None:
         return None
-    return int(row[0]), (str(row[1]) if row[1] is not None else None), row[2]
+    return (
+        int(row[0]),
+        (str(row[1]) if row[1] is not None else None),
+        row[2],
+        row[3],
+    )
 
 
 async def resume_task_with_reply(
@@ -5703,6 +5740,8 @@ async def resume_task_with_reply(
     reply: Dict[str, Any],
     *,
     delivery_claimed_fresh: bool = False,
+    expected_run_id: str | None = None,
+    actor_resume_policy: MCPActorAuthorizationPolicy | None = None,
 ) -> Dict[str, Any]:
     """Record a user's reply on a waiting task and return the resumed run's result.
 
@@ -5711,13 +5750,22 @@ async def resume_task_with_reply(
     settlement and status restore are the ones every resume has. ``reply``
     holds ``execution_message``, ``display_message``, ``files``,
     ``message_metadata`` and ``turn_id``. ``delivery_claimed_fresh`` is
-    forwarded as ``execute_resume_background`` takes it. The task is settled
-    by the time this returns. Cancelling the caller does not cancel the resume.
+    forwarded as ``execute_resume_background`` takes it. ``expected_run_id``
+    refuses a task whose run changed, and ``actor_resume_policy``, checked
+    against the task's persisted authority, makes the resumed run bind its own
+    execution identity. The task is settled by the time this returns. Cancelling the caller does not cancel the resume.
 
     Raises:
         ResumeReplyNotAcceptedError: the reply was not recorded, the run was
-            not resumable, the injection was fenced, or the run was cancelled
-            (a cancelled run may already have recorded the reply).
+            not resumable, the injection was fenced, the policy is outside the
+            task's persisted authority or no actor identity could be bound
+            (only once the task was restored; otherwise that error propagates
+            as is), or the run was cancelled (a cancelled run may already have
+            recorded the reply). ``delivery_left_pending`` is True for every
+            refusal that wrote nothing to the delivery row, including a run
+            replaced after the ``expected_run_id`` check; without
+            ``expected_run_id`` that replacement settles the row as for any
+            refused resume.
         ResumeCheckpointMissingError: no checkpoint to resume from; the task
             was restored and not started over.
         TaskLeaseLostError: the task changed owner after the reply was accepted.
@@ -5731,8 +5779,26 @@ async def resume_task_with_reply(
         lambda: _read_resume_identity_sync(task_id)
     )
     if identity is None or identity[2] is None:
-        raise ResumeReplyNotAcceptedError("the task has no run to resume")
-    owner_id, source, run_id = identity
+        raise ResumeReplyNotAcceptedError(
+            "the task has no run to resume", delivery_left_pending=True
+        )
+    owner_id, source, run_id, agent_config = identity
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ResumeReplyNotAcceptedError(
+            "the task's run is no longer this one", delivery_left_pending=True
+        )
+    if actor_resume_policy is not None and not policy_within_persisted_authority(
+        actor_resume_policy,
+        persisted_identity=mcp_runtime_authorization_policy_identity(agent_config),
+        persisted_allow_builtin_stdio=(
+            isinstance(agent_config, Mapping)
+            and agent_config.get(MCP_RUNTIME_AUTHORIZATION_POLICY_STDIO_KEY) is True
+        ),
+    ):
+        raise ResumeReplyNotAcceptedError(
+            "the actor policy is outside the task's persisted authority",
+            delivery_left_pending=True,
+        )
     interaction_read = await run_db_io_cancellation_safe(
         lambda: active_interaction_id_sync(task_id)
     )
@@ -5751,8 +5817,11 @@ async def resume_task_with_reply(
     else:
         assert_never(interaction_read)
     if not background_task_manager.reserve_resume(task_id):
-        raise ResumeReplyNotAcceptedError("the task already has a resume in progress")
+        raise ResumeReplyNotAcceptedError(
+            "the task already has a resume in progress", delivery_left_pending=True
+        )
     outcome = ResumeRunOutcome()
+    run_mismatch: list[bool] = []
     bg_task: asyncio.Task[None] | None = None
     previous_task = background_task_manager.running_tasks.get(task_id)
     if previous_task is asyncio.current_task():
@@ -5768,6 +5837,7 @@ async def resume_task_with_reply(
                 previous_task=previous_task,
                 refuse_terminal_status=True,
                 delivery_claimed_fresh=delivery_claimed_fresh,
+                actor_resume_policy=actor_resume_policy,
                 pending_user_message={
                     **reply,
                     "interaction_id": interaction_id,
@@ -5775,6 +5845,7 @@ async def resume_task_with_reply(
                 delivery_turn_id=reply.get("turn_id"),
                 outcome_out=outcome,
                 restore_on_missing_checkpoint=True,
+                run_mismatch_out=run_mismatch if expected_run_id is not None else None,
             )
         )
         background_task_manager.register_reserved_resume(
@@ -5791,11 +5862,23 @@ async def resume_task_with_reply(
     unexpected = bg_task.exception()
     if outcome.result is not None:
         return outcome.result
+    if run_mismatch:
+        raise ResumeReplyNotAcceptedError(
+            "the task's run changed during the resume; the reply's delivery "
+            "is left pending for the caller",
+            delivery_left_pending=True,
+        )
     error = outcome.error or (unexpected if isinstance(unexpected, Exception) else None)
     if isinstance(error, _ResumeCheckpointMissingError) and outcome.restored:
         raise ResumeCheckpointMissingError(str(error)) from error
     if isinstance(
         error, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)
+    ):
+        raise ResumeReplyNotAcceptedError(str(error)) from error
+    if (
+        isinstance(error, ActorResumeIdentityUnavailable)
+        and actor_resume_policy
+        and outcome.restored
     ):
         raise ResumeReplyNotAcceptedError(str(error)) from error
     if error is not None:

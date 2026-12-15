@@ -14,7 +14,7 @@ import html2text
 import httpx
 from bs4 import BeautifulSoup
 
-from ....config import get_web_fetch_user_agent
+from ....config import get_web_fetch_user_agents
 from ...utils.egress_proxy import get_proxy_url as get_proxy_url
 from ...utils.egress_proxy import get_trusted_proxy_url as get_trusted_proxy_url
 from ...utils.public_network_proxy import PublicNetworkEgressProxy
@@ -49,6 +49,11 @@ FINAL_SLICE_NOTICE = "\n\n[End of page: showing characters {start}-{end} of {tot
 # Statuses a site returns when it refuses an automated client rather than
 # because the page is missing or the fetcher failed.
 SITE_BLOCKED_STATUS_CODES = frozenset({401, 403, 429, 451})
+# Statuses after which a fetch is retried once with the fallback User-Agent
+# (see config.get_web_fetch_user_agents). Not 429: another request at once
+# only adds to the rate limit. Not 451: the refusal is legal, not about the
+# client.
+USER_AGENT_RETRY_STATUS_CODES = frozenset({401, 403})
 SITE_BLOCKED_HINT = (
     "The site refused automated access; this is a restriction on the site's "
     "side, not a failure of this tool. Do not retry this URL. Tell the user "
@@ -239,13 +244,52 @@ class WebContentFetcher:
 
         logger.info("Fetching webpage content from: %s", url)
 
-        headers = {"User-Agent": get_web_fetch_user_agent()}
+        user_agents = get_web_fetch_user_agents()
+        result = await self._fetch_once(
+            url,
+            user_agents[0],
+            include_assets=include_assets,
+            asset_query=asset_query,
+            trim_boilerplate=trim_boilerplate,
+        )
+        for fallback_user_agent in user_agents[1:]:
+            if result.status_code not in USER_AGENT_RETRY_STATUS_CODES:
+                break
+            logger.info(
+                "HTTP %s for %s; retrying with the fallback User-Agent",
+                result.status_code,
+                url,
+            )
+            result = await self._fetch_once(
+                url,
+                fallback_user_agent,
+                include_assets=include_assets,
+                asset_query=asset_query,
+                trim_boilerplate=trim_boilerplate,
+            )
+        if (
+            result.error
+            and result.status_code is not None
+            and result.status_code >= 400
+        ):
+            logger.error("Webpage fetch failed: %s", result.error)
+        return result
+
+    async def _fetch_once(
+        self,
+        url: str,
+        user_agent: str,
+        *,
+        include_assets: bool,
+        asset_query: str | None,
+        trim_boilerplate: bool,
+    ) -> WebContentFetchResult:
         try:
             async with public_fetch_client(self._proxy_url) as client:
                 response = await fetch_public_http_bytes(
                     client,
                     url,
-                    headers=headers,
+                    headers={"User-Agent": user_agent},
                     timeout=10,
                     max_content_bytes=self._max_content_bytes,
                     via_proxy=bool(self._proxy_url),
@@ -302,7 +346,6 @@ class WebContentFetcher:
             blocked_by_site = _is_site_blocked_response(e.response)
             if blocked_by_site:
                 error = f"{error}. {SITE_BLOCKED_HINT}"
-            logger.error("Webpage fetch failed: %s", error)
             return WebContentFetchResult(
                 url=url,
                 content="",

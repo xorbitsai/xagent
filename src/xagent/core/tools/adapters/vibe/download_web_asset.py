@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import Any, Mapping, Type
 from urllib.parse import unquote, urlsplit
 
+import httpx
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from .....config import get_web_fetch_user_agent
+from .....config import get_web_fetch_user_agents
 from ....file_ref import build_workspace_file_ref
 from ....utils.security import fetch_public_http_bytes
 from ....utils.svg import validate_svg_bytes
@@ -18,6 +19,7 @@ from ....workspace import TaskWorkspace
 from ...core.search_result_pages import search_result_page_refusal
 from ...core.web_content import (
     DEFAULT_MAX_CONTENT_BYTES,
+    USER_AGENT_RETRY_STATUS_CODES,
     get_trusted_proxy_url,
     public_fetch_client,
 )
@@ -146,18 +148,30 @@ class DownloadWebAssetTool(AbstractBaseTool):
         if refusal is not None:
             raise SearchResultPageRefused(refusal)
         proxy_url = get_trusted_proxy_url()
-        async with public_fetch_client(proxy_url, timeout=30) as client:
-            response = await fetch_public_http_bytes(
-                client,
-                url,
-                headers={"User-Agent": get_web_fetch_user_agent()},
-                timeout=30,
-                max_content_bytes=self._max_content_bytes,
-                resource_name="remote asset",
-                require_non_empty=True,
-                via_proxy=bool(proxy_url),
-            )
-        return response.content, response.url, response.content_type
+        user_agents = get_web_fetch_user_agents()
+        for attempt, user_agent in enumerate(user_agents):
+            try:
+                async with public_fetch_client(proxy_url, timeout=30) as client:
+                    response = await fetch_public_http_bytes(
+                        client,
+                        url,
+                        headers={"User-Agent": user_agent},
+                        timeout=30,
+                        max_content_bytes=self._max_content_bytes,
+                        resource_name="remote asset",
+                        require_non_empty=True,
+                        via_proxy=bool(proxy_url),
+                    )
+            except httpx.HTTPStatusError as exc:
+                retry = (
+                    attempt + 1 < len(user_agents)
+                    and exc.response.status_code in USER_AGENT_RETRY_STATUS_CODES
+                )
+                if not retry:
+                    raise
+                continue
+            return response.content, response.url, response.content_type
+        raise AssertionError("unreachable: the last attempt returns or raises")
 
     @classmethod
     def _validate_image(

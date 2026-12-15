@@ -415,11 +415,17 @@ XINFERENCE_SAAS_VIDEO_ASYNC = "XAGENT_XINFERENCE_SAAS_VIDEO_ASYNC"
 FETCH_WEB_CONTENT_MAX_CHARS = "XAGENT_FETCH_WEB_CONTENT_MAX_CHARS"
 DEFAULT_FETCH_WEB_CONTENT_MAX_CHARS = 12_000
 WEB_FETCH_USER_AGENT = "XAGENT_WEB_FETCH_USER_AGENT"
-# Names the client honestly. A browser-like string draws CDN browser
-# challenges (a JavaScript check this fetcher cannot pass, so the site answers
-# 403), and a known crawler name such as ClaudeBot or Googlebot fails the
-# CDN's check that the request comes from that crawler's own servers.
+WEB_FETCH_FALLBACK_USER_AGENT = "XAGENT_WEB_FETCH_FALLBACK_USER_AGENT"
+# No single User-Agent passes every site's bot defence. Some sites (several
+# Australian government sites among them) refuse a client that names itself
+# as a bot, so the first request keeps this browser-like string. Others
+# (WordPress.com's CDN) answer a browser-like string with a JavaScript
+# challenge this fetcher cannot pass, so a 401/403 is retried once with the
+# fallback, which names the client.
 DEFAULT_WEB_FETCH_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+)
+DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT = (
     "Mozilla/5.0 (compatible; XagentBot/1.0; +https://xagent.co)"
 )
 TOOL_MAX_RECURSION_DEPTH = "XAGENT_TOOL_MAX_RECURSION_DEPTH"
@@ -5457,24 +5463,40 @@ def get_fetch_web_content_max_chars() -> int:
     )
 
 
-def get_web_fetch_user_agent() -> str:
-    """User-Agent sent when tools fetch public web pages and assets.
+def _get_header_value_env(env_var: str, default: str) -> str:
+    """Read an HTTP header value from the environment, or ``default``.
 
-    Used by ``fetch_web_content``, search result page fetches and
-    ``download_web_asset``. Set ``XAGENT_WEB_FETCH_USER_AGENT`` to name a
-    deployment's own client. A blank value, or one with characters an HTTP
-    header cannot carry, falls back to the default.
+    A blank value, or one that is not printable ASCII (an HTTP header cannot
+    carry it, and CR/LF would inject headers), falls back to ``default``.
     """
-    value = (os.getenv(WEB_FETCH_USER_AGENT) or "").strip()
+    value = (os.getenv(env_var) or "").strip()
     if not value:
-        return DEFAULT_WEB_FETCH_USER_AGENT
+        return default
     if not (value.isascii() and value.isprintable()):
         logger.warning(
-            "Ignoring %s: it must be printable ASCII; using the default",
-            WEB_FETCH_USER_AGENT,
+            "Ignoring %s: it must be printable ASCII; using the default", env_var
         )
-        return DEFAULT_WEB_FETCH_USER_AGENT
+        return default
     return value
+
+
+def get_web_fetch_user_agents() -> tuple[str, ...]:
+    """User-Agents to try, in order, when tools fetch public pages and assets.
+
+    Used by ``fetch_web_content``, search result page fetches and
+    ``download_web_asset``: the first is always sent, the next only after the
+    site answers 401 or 403. ``XAGENT_WEB_FETCH_USER_AGENT`` overrides the
+    first and ``XAGENT_WEB_FETCH_FALLBACK_USER_AGENT`` the fallback; set the
+    fallback to ``off`` to send only the first.
+    """
+    primary = _get_header_value_env(WEB_FETCH_USER_AGENT, DEFAULT_WEB_FETCH_USER_AGENT)
+    raw_fallback = (os.getenv(WEB_FETCH_FALLBACK_USER_AGENT) or "").strip()
+    if raw_fallback.lower() == "off":
+        return (primary,)
+    fallback = _get_header_value_env(
+        WEB_FETCH_FALLBACK_USER_AGENT, DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT
+    )
+    return (primary,) if fallback == primary else (primary, fallback)
 
 
 def get_web_search_provider() -> str:

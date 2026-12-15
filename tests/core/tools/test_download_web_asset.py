@@ -87,26 +87,48 @@ async def test_download_web_asset_registers_exact_image(
 
 
 @pytest.mark.asyncio
-async def test_download_web_asset_sends_the_configured_user_agent(
+async def test_download_web_asset_retries_a_refusal_with_the_fallback_user_agent(
     workspace: TaskWorkspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "ExampleBot/2.0")
+    monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "FirstBot/1.0")
+    monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "FallbackBot/1.0")
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    refused = httpx.Response(403, request=request)
     content = _png_bytes()
-    response = httpx.Response(
-        200,
-        content=content,
-        headers={"content-type": "image/png"},
-        request=httpx.Request("GET", "https://brand.example/logo.png"),
+    served = httpx.Response(
+        200, content=content, headers={"content-type": "image/png"}, request=request
     )
     tool = DownloadWebAssetTool(workspace)
 
     with patch(
-        "httpx.AsyncClient.stream", return_value=_ResponseContext(response)
+        "httpx.AsyncClient.stream",
+        side_effect=[_ResponseContext(refused), _ResponseContext(served)],
     ) as stream:
         result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
 
     assert result["success"] is True
-    assert stream.call_args.kwargs["headers"]["User-Agent"] == "ExampleBot/2.0"
+    assert (workspace.output_dir / "logo.png").read_bytes() == content
+    assert [c.kwargs["headers"]["User-Agent"] for c in stream.call_args_list] == [
+        "FirstBot/1.0",
+        "FallbackBot/1.0",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_does_not_retry_a_missing_asset(
+    workspace: TaskWorkspace,
+) -> None:
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    missing = httpx.Response(404, request=request)
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream", return_value=_ResponseContext(missing)
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert result["success"] is False
+    assert stream.call_count == 1
 
 
 @pytest.mark.asyncio

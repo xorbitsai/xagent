@@ -8,6 +8,7 @@ spill) may only append to the tools array; it must never alter the system text.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -202,3 +203,38 @@ async def test_senders_of_a_workspace_share_system_and_a_tool_prefix(
     turn_a = call_a["messages"][-1]["content"]
     assert "Turn-start date (Australia/Melbourne)" in turn_a
     assert "hubspot_search" in turn_a
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flash", [False, True])
+async def test_connector_discovery_order_does_not_change_prompt_prefix(
+    flash: bool,
+) -> None:
+    async def run(names: list[str]) -> list[dict[str, Any]]:
+        connectors = [ConnectorTool(name, "calendar") for name in names]
+        tools = [*connectors, FakeTool()]
+        context = ExecutionContext(created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        context.add_user_message("Find tomorrow's meetings")
+        llm = FakeLLM(
+            responses=[
+                _tool_call_response("c", "find_events", '{"query": "tomorrow"}'),
+                _final(),
+            ]
+        )
+        await ReActPattern(max_iterations=2, finalize_after_tool_result=flash).run(
+            context=context, tools=tools, llm=llm
+        )
+        assert [tool.name for tool in tools[:2]] == names
+        assert [tool.name for tool in connectors if tool.calls] == ["find_events"]
+        return llm.calls
+
+    first = await run(["list_calendars", "find_events"])
+    second = await run(["find_events", "list_calendars"])
+    assert first[0]["messages"] == second[0]["messages"]
+    assert json.dumps(first[0]["tools"]) == json.dumps(second[0]["tools"])
+    assert _names(first[0])[-2:] == ["find_events", "list_calendars"]
+    if flash:
+        assert _names(first[1]) == _names(second[1]) == ["final_answer"]
+    else:
+        _assert_prefix_stable(first[0], first[1])
+        _assert_prefix_stable(second[0], second[1])

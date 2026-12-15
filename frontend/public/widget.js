@@ -3,36 +3,65 @@
   var scriptTag = document.currentScript;
   var host = new URL(scriptTag.src).origin;
 
-  // Host-page API: window.XagentWidget.open(options). Every warning carries a
-  // fixed text plus, at most, the host page's own option names.
+  // Host-page API: window.XagentWidget.open(options), close() and isOpen(),
+  // plus OPEN_CHANGE_EVENT on window. Every warning carries a fixed text plus,
+  // at most, the host page's own option names.
   var W_NO_INSTANCE = 'Xagent Widget: XagentWidget.open() was called, but no chat widget is active on this page.';
+  var W_NO_INSTANCE_CLOSE = 'Xagent Widget: XagentWidget.close() was called, but no chat widget is active on this page.';
   var W_BAD_OPTIONS = 'Xagent Widget: XagentWidget.open() expects an options object; opening the chat without sending a message.';
   var W_UNKNOWN_OPTIONS_PREFIX = 'Xagent Widget: XagentWidget.open() ignored unknown option(s): ';
   var W_BAD_EXPANDED = 'Xagent Widget: XagentWidget.open() expanded must be true or false; ignoring it.';
+  // Dispatched on window each time a panel opens or closes, with detail.open
+  // set to its new state, so a page that opens the chat from its own control
+  // can keep that control in step. Every widget on the page sends it, while
+  // close() and isOpen() act on the newest one only, so the two agree on a
+  // page with a single widget.
+  var OPEN_CHANGE_EVENT = 'xagentwidget:openchange';
 
-  // Shared by every widget.js instance on the page: open() targets the newest
+  // Shared by every widget.js instance on the page: the API targets the newest
   // instance that is still live, and falls back to an older one once the newer
   // one is torn down. Defined before this instance can fail to initialize, so a
   // host page always gets a callable object and a console warning instead of a
-  // TypeError. Each instance assigns an equivalent function that reads only this
-  // shared list, so whichever instance assigned it last makes no difference.
+  // TypeError. Each instance assigns equivalent functions that read only this
+  // shared list, so whichever instance assigned them last makes no difference,
+  // except that a copy of an older widget.js assigns open() alone.
   function xagentOpenTargets() {
     if (!Array.isArray(window.__xagentWidgetOpenTargets)) {
       window.__xagentWidgetOpenTargets = [];
     }
     return window.__xagentWidgetOpenTargets;
   }
+  // The list also holds entries from other copies of this script on the page,
+  // which may be older and lack close or isOpen: callers check before calling.
+  function newestLiveTarget() {
+    var targets = xagentOpenTargets();
+    for (var i = targets.length - 1; i >= 0; i--) {
+      if (targets[i].isLive()) return targets[i];
+    }
+    return null;
+  }
   window.XagentWidget = {
     open: function (options) {
-      var targets = xagentOpenTargets();
-      for (var i = targets.length - 1; i >= 0; i--) {
-        if (targets[i].isLive()) {
-          targets[i].open(options);
-          return undefined;
-        }
+      var target = newestLiveTarget();
+      if (target) {
+        target.open(options);
+      } else {
+        console.warn(W_NO_INSTANCE);
       }
-      console.warn(W_NO_INSTANCE);
       return undefined;
+    },
+    close: function () {
+      var target = newestLiveTarget();
+      if (target && typeof target.close === 'function') {
+        target.close();
+      } else {
+        console.warn(W_NO_INSTANCE_CLOSE);
+      }
+      return undefined;
+    },
+    isOpen: function () {
+      var target = newestLiveTarget();
+      return !!target && typeof target.isOpen === 'function' && target.isOpen() === true;
     }
   };
 
@@ -366,6 +395,16 @@
   var iconColor = scriptTag.getAttribute('data-icon-color') || '#fff';
   var panelBgColor = scriptTag.getAttribute('data-panel-bg-color') || '#fff';
 
+  // data-hide-launcher="true" hides the floating launcher, for a page that
+  // opens and closes the chat from its own control. Read once, at load. Only
+  // "true" (trimmed, any case) hides it; a missing, empty or "false" value
+  // keeps it quietly, and any other value warns and keeps it.
+  var hideLauncherRaw = (scriptTag.getAttribute('data-hide-launcher') || '').trim().toLowerCase();
+  var hideLauncher = hideLauncherRaw === 'true';
+  if (hideLauncherRaw && hideLauncherRaw !== 'true' && hideLauncherRaw !== 'false') {
+    console.warn('Xagent Widget: data-hide-launcher must be "true" or "false"; showing the launcher.');
+  }
+
   // Read by use-websocket.ts off the iframe URL, where it outranks the browser
   // zone. Optional: absent means the iframe URL is unchanged.
   var embedTimezone = (scriptTag.getAttribute('data-timezone') || '').trim();
@@ -533,6 +572,19 @@
        flash first; revealLauncher() ends it. */
     .xagent-widget-fab-pending {
       visibility: hidden;
+    }
+
+    /* data-hide-launcher. The launcher still shows while the panel is open
+       and the chat has not confirmed its own header close control
+       (widget_chrome_ready in onChromeMessage): loading, auth-failure and
+       degraded states render no header, and the visitor must always be
+       able to close the panel. */
+    .xagent-widget-launcher-hidden .xagent-widget-fab {
+      display: none;
+    }
+
+    .xagent-widget-launcher-hidden .xagent-widget-panel.open:not(.xagent-widget-chrome-ready) ~ .xagent-widget-fab {
+      display: flex;
     }
 
     .xagent-widget-fab-enter {
@@ -758,6 +810,7 @@
   // Container
   var container = document.createElement('div');
   container.className = 'xagent-widget-container';
+  if (hideLauncher) container.classList.add('xagent-widget-launcher-hidden');
 
   // Panel
   var panel = document.createElement('div');
@@ -1023,6 +1076,7 @@
     // A host SPA removing the widget while open must not leave the host
     // page's own scroll stranded locked -- there'd be nothing left to
     // reopen and unlock it.
+    var wasOpen = isOpen;
     isOpen = false;
     applyScrollLock();
     // Belt-and-suspenders for a host SPA that re-inserts this same node
@@ -1040,6 +1094,9 @@
     // permanently-inert control from looking like it still does something.
     panel.classList.remove('open', 'xagent-widget-chrome-ready');
     fab.style.display = 'none';
+    // A host control that mirrors the panel must not stay "open" for a
+    // widget that is gone.
+    if (wasOpen) announceOpenChange();
   });
 
   // FAB
@@ -1310,12 +1367,20 @@
     mode.load(function () { frameLoadRequested = false; });
   }
 
+  // Tells the host page the panel's new state (OPEN_CHANGE_EVENT). Called
+  // last, once the change is complete, so a listener sees the settled state
+  // and may itself call open() or close().
+  function announceOpenChange() {
+    window.dispatchEvent(new CustomEvent(OPEN_CHANGE_EVENT, { detail: { open: isOpen } }));
+  }
+
   // Every open goes through here (the FAB and XagentWidget.open() alike). The
   // first open on this page view applies data-expanded here, unless an
   // explicit XagentWidget.open({ expanded }) already spent it, and reports the
   // resulting size to the iframe only when the attribute asked to expand.
   // Later opens keep whatever size was last set.
   function openPanel() {
+    var wasOpen = isOpen;
     // The launcher is the minimize control: an open while the appearance is
     // still loading must not leave it hidden.
     revealLauncher();
@@ -1341,14 +1406,17 @@
     ensureFrameLoaded();
     deliverInitialMessage();
     if (expandedOnFirstOpen) postExpandState();
+    if (!wasOpen) announceOpenChange();
   }
 
   function closePanel() {
+    var wasOpen = isOpen;
     isOpen = false;
     panel.classList.remove('open');
     showClosedIcon();
     fab.setAttribute('aria-label', 'Open chat');
     applyScrollLock();
+    if (wasOpen) announceOpenChange();
   }
 
   // Returns whether it actually expanded -- onChromeMessage uses this to
@@ -1567,8 +1635,11 @@
   // expanded sets the panel size before it opens (false only collapses it), on a
   // first open takes the place of data-expanded, and is then reported to the
   // iframe's menu. Both options are read before anything changes. The panel
-  // only ever opens here, never closes. The message is host-authored in the
-  // same way as data-initial-message: never pass visitor-controlled input.
+  // only ever opens here, never closes. In Session mode the message runs as a
+  // signed turn. Unlike data-initial-message, which is sent without the
+  // visitor doing anything, it may be what the visitor just typed into the
+  // host page's own control; it must never be text a third party can set,
+  // such as URL parameters.
   function openFromHost(options) {
     if (torndown || !panel.isConnected) return;
     var value = readOpenMessage(options);
@@ -1586,6 +1657,13 @@
     openPanel();
     if (expandedOption !== null) postExpandState();
     if (value !== null) deliverOpenMessage();
+  }
+
+  // XagentWidget.close() for this instance: closes the panel the way the
+  // header's close control does, keeping the conversation and the size.
+  function closeFromHost() {
+    if (torndown || !panel.isConnected || !isOpen) return;
+    closePanel();
   }
 
   // The header's close control lives inside the iframe's React app and has
@@ -1657,6 +1735,8 @@
   // below removes it again.
   openTarget = {
     open: openFromHost,
+    close: closeFromHost,
+    isOpen: function () { return isOpen; },
     isLive: function () { return !torndown && panel.isConnected; }
   };
   xagentOpenTargets().push(openTarget);

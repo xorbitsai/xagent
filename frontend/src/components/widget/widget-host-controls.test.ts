@@ -9,6 +9,7 @@ import { evaluateWidgetScript, stubWidgetFetch } from "@/test-utils/widget-scrip
 const HOST = "https://chat.example"
 const OPEN_CHANGE = "xagentwidget:openchange"
 const W_NO_INSTANCE_CLOSE = "Xagent Widget: XagentWidget.close() was called, but no chat widget is active on this page."
+const W_OLD_INSTANCE_CLOSE = "Xagent Widget: XagentWidget.close() was called, but the newest chat widget on this page comes from an older widget.js that does not support it."
 const W_BAD_HIDE_LAUNCHER = 'Xagent Widget: data-hide-launcher must be "true" or "false"; showing the launcher.'
 
 type Instance = {
@@ -267,7 +268,7 @@ describe("widget host controls", () => {
       expect(changes).toEqual([])
     })
 
-    it("treats a newest widget from an older widget.js, which has no close(), as no widget", () => {
+    it("warns that the newest widget comes from an older widget.js, which has no close(), without falling back", () => {
       const instance = mount()!
       instance.fab.click()
       targets().push({ open: () => {}, isLive: () => true })
@@ -275,7 +276,7 @@ describe("widget host controls", () => {
       api().close()
 
       expect(instance.panel).toHaveClass("open")
-      expect(warn.mock.calls).toEqual([[W_NO_INSTANCE_CLOSE]])
+      expect(warn.mock.calls).toEqual([[W_OLD_INSTANCE_CLOSE]])
       expect(api().isOpen()).toBe(false)
     })
   })
@@ -334,19 +335,93 @@ describe("widget host controls", () => {
       expect(changes).toEqual([true, false, true, false, true, false])
     })
 
-    it("fires after the panel's state is settled, so a listener can act on it", () => {
+    it("lets a listener close the panel from an open event; a later listener sees the nested event first", () => {
       const instance = mount()!
       const closeOnOpen = (event: Event) => {
         if ((event as CustomEvent<{ open: boolean }>).detail.open) api().close()
       }
+      const late: boolean[] = []
+      const openStates: unknown[] = []
+      const recordLate = (event: Event) => {
+        late.push((event as CustomEvent<{ open: boolean }>).detail.open)
+        openStates.push(api().isOpen())
+      }
       window.addEventListener(OPEN_CHANGE, closeOnOpen)
+      window.addEventListener(OPEN_CHANGE, recordLate)
 
       api().open()
       window.removeEventListener(OPEN_CHANGE, closeOnOpen)
+      window.removeEventListener(OPEN_CHANGE, recordLate)
 
       expect(changes).toEqual([true, false])
+      expect(late).toEqual([false, true])
+      expect(openStates).toEqual([false, false])
       expect(instance.panel).not.toHaveClass("open")
       expect(api().isOpen()).toBe(false)
+    })
+
+    it("lets a listener open the panel from a close event", () => {
+      const instance = mount()!
+      const openOnClose = (event: Event) => {
+        if (!(event as CustomEvent<{ open: boolean }>).detail.open) api().open()
+      }
+      api().open()
+      window.addEventListener(OPEN_CHANGE, openOnClose)
+
+      api().close()
+      window.removeEventListener(OPEN_CHANGE, openOnClose)
+
+      expect(changes).toEqual([true, false, true])
+      expect(instance.panel).toHaveClass("open")
+      expect(api().isOpen()).toBe(true)
+    })
+
+    it("applies the panel's state before a listener runs", () => {
+      const instance = mount()!
+      const seen: { open: boolean; panelOpen: boolean; label: string | null }[] = []
+      const inspect = (event: Event) => {
+        seen.push({
+          open: (event as CustomEvent<{ open: boolean }>).detail.open,
+          panelOpen: instance.panel.classList.contains("open"),
+          label: instance.fab.getAttribute("aria-label"),
+        })
+      }
+      window.addEventListener(OPEN_CHANGE, inspect)
+
+      api().open()
+      api().close()
+      window.removeEventListener(OPEN_CHANGE, inspect)
+
+      expect(seen).toEqual([
+        { open: true, panelOpen: true, label: "Minimize chat" },
+        { open: false, panelOpen: false, label: "Open chat" },
+      ])
+    })
+
+    it("posts both messages, in order, when a listener opens with a message from an open event", async () => {
+      const instance = mount()!
+      instance.fab.click()
+      await loaded(instance)
+      api().close()
+      const post = vi.spyOn(instance.iframe.contentWindow!, "postMessage")
+      fromIframe(instance, "open_message_request")
+      post.mockClear()
+      const reopenWithB = (event: Event) => {
+        if ((event as CustomEvent<{ open: boolean }>).detail.open) {
+          window.removeEventListener(OPEN_CHANGE, reopenWithB)
+          api().open({ message: "b" })
+        }
+      }
+      window.addEventListener(OPEN_CHANGE, reopenWithB)
+
+      api().open({ message: "a" })
+      window.removeEventListener(OPEN_CHANGE, reopenWithB)
+
+      const delivered = post.mock.calls
+        .map(([data]) => data as { type?: string; id?: string; value?: string })
+        .filter((data) => data.type === "open_message")
+        .map((data) => [data.id, data.value])
+      expect(delivered).toEqual([["1", "a"], ["2", "b"]])
     })
 
     it("reports a close when an open widget is removed from the page", async () => {
@@ -365,6 +440,44 @@ describe("widget host controls", () => {
       await teardown(instance)
 
       expect(changes).toEqual([])
+    })
+  })
+
+  describe("on a mobile-width viewport", () => {
+    const LOCKED = "xagent-widget-scroll-locked"
+    let originalInnerWidth: number
+    const scroller = () => document.scrollingElement || document.documentElement
+
+    beforeEach(() => {
+      originalInnerWidth = window.innerWidth
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 })
+    })
+
+    afterEach(() => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth })
+    })
+
+    it("locks the page scroll on open() and releases it on close(), before the listener runs", () => {
+      mountHidden()
+      const locks: { open: boolean; locked: boolean }[] = []
+      const inspect = (event: Event) => {
+        locks.push({
+          open: (event as CustomEvent<{ open: boolean }>).detail.open,
+          locked: scroller().classList.contains(LOCKED),
+        })
+      }
+      window.addEventListener(OPEN_CHANGE, inspect)
+
+      api().open()
+      expect(scroller()).toHaveClass(LOCKED)
+      api().close()
+      window.removeEventListener(OPEN_CHANGE, inspect)
+
+      expect(scroller()).not.toHaveClass(LOCKED)
+      expect(locks).toEqual([
+        { open: true, locked: true },
+        { open: false, locked: false },
+      ])
     })
   })
 })

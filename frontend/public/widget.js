@@ -8,6 +8,7 @@
   // at most, the host page's own option names.
   var W_NO_INSTANCE = 'Xagent Widget: XagentWidget.open() was called, but no chat widget is active on this page.';
   var W_NO_INSTANCE_CLOSE = 'Xagent Widget: XagentWidget.close() was called, but no chat widget is active on this page.';
+  var W_OLD_INSTANCE_CLOSE = 'Xagent Widget: XagentWidget.close() was called, but the newest chat widget on this page comes from an older widget.js that does not support it.';
   var W_BAD_OPTIONS = 'Xagent Widget: XagentWidget.open() expects an options object; opening the chat without sending a message.';
   var W_UNKNOWN_OPTIONS_PREFIX = 'Xagent Widget: XagentWidget.open() ignored unknown option(s): ';
   var W_BAD_EXPANDED = 'Xagent Widget: XagentWidget.open() expanded must be true or false; ignoring it.';
@@ -15,7 +16,12 @@
   // set to its new state, so a page that opens the chat from its own control
   // can keep that control in step. Every widget on the page sends it, while
   // close() and isOpen() act on the newest one only, so the two agree on a
-  // page with a single widget.
+  // page with a single widget. The event is sent once the open or close has
+  // finished, including the message delivery of open(), and detail.open is
+  // the state when that event was sent. A listener that itself calls open() or
+  // close() sends a nested event, which listeners registered after it receive
+  // before the outer one, so a page should read XagentWidget.isOpen() for the
+  // current state rather than rely on the order of events.
   var OPEN_CHANGE_EVENT = 'xagentwidget:openchange';
 
   // Shared by every widget.js instance on the page: the API targets the newest
@@ -54,6 +60,10 @@
       var target = newestLiveTarget();
       if (target && typeof target.close === 'function') {
         target.close();
+      } else if (target) {
+        // An older widget.js has no close(); acting on an older target
+        // instead would close a widget that is not the newest one.
+        console.warn(W_OLD_INSTANCE_CLOSE);
       } else {
         console.warn(W_NO_INSTANCE_CLOSE);
       }
@@ -574,7 +584,10 @@
       visibility: hidden;
     }
 
-    /* data-hide-launcher. The launcher still shows while the panel is open
+    /* data-hide-launcher. On desktop the panel keeps the launcher's space
+       below it, because that is where the fallback launcher reappears;
+       dropping the offset would make the panel jump when the header mounts,
+       or cover the fallback. The launcher still shows while the panel is open
        and the chat has not confirmed its own header close control
        (widget_chrome_ready in onChromeMessage): loading, auth-failure and
        degraded states render no header, and the visitor must always be
@@ -1367,9 +1380,10 @@
     mode.load(function () { frameLoadRequested = false; });
   }
 
-  // Tells the host page the panel's new state (OPEN_CHANGE_EVENT). Called
-  // last, once the change is complete, so a listener sees the settled state
-  // and may itself call open() or close().
+  // Tells the host page the panel's state (OPEN_CHANGE_EVENT, whose comment
+  // covers detail.open and nested events). Called once the open or close has
+  // finished, including open()'s message delivery, so a listener sees the
+  // state already applied.
   function announceOpenChange() {
     window.dispatchEvent(new CustomEvent(OPEN_CHANGE_EVENT, { detail: { open: isOpen } }));
   }
@@ -1379,6 +1393,8 @@
   // explicit XagentWidget.open({ expanded }) already spent it, and reports the
   // resulting size to the iframe only when the attribute asked to expand.
   // Later opens keep whatever size was last set.
+  // Returns whether it opened the panel (false when it was already open); the
+  // caller announces that, after any delivery of its own.
   function openPanel() {
     var wasOpen = isOpen;
     // The launcher is the minimize control: an open while the appearance is
@@ -1406,7 +1422,7 @@
     ensureFrameLoaded();
     deliverInitialMessage();
     if (expandedOnFirstOpen) postExpandState();
-    if (!wasOpen) announceOpenChange();
+    return !wasOpen;
   }
 
   function closePanel() {
@@ -1463,7 +1479,7 @@
     if (isOpen) {
       closePanel();
     } else {
-      openPanel();
+      if (openPanel()) announceOpenChange();
     }
   };
 
@@ -1654,15 +1670,18 @@
       if (expandedOption) expandPanel();
       else if (isExpanded) collapsePanel();
     }
-    openPanel();
+    var opened = openPanel();
     if (expandedOption !== null) postExpandState();
     if (value !== null) deliverOpenMessage();
+    // Last, so a listener that calls open() itself delivers its message after
+    // this one's, as two sequential calls would.
+    if (opened) announceOpenChange();
   }
 
   // XagentWidget.close() for this instance: closes the panel the way the
   // header's close control does, keeping the conversation and the size.
   function closeFromHost() {
-    if (torndown || !panel.isConnected || !isOpen) return;
+    if (!isOpen) return;
     closePanel();
   }
 

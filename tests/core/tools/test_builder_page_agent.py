@@ -261,6 +261,8 @@ def test_follow_created_only_fills_an_empty_page() -> None:
         ("someone else's", "not found"),
         ("archived", "Archived agents cannot be updated"),
         ("connector", "connector"),
+        ("duplicate name", "already exists"),
+        ("unknown knowledge base", "Knowledge base(s) not found"),
     ],
 )
 async def test_update_errors_ignore_the_page_agent(
@@ -288,6 +290,10 @@ async def test_update_errors_ignore_the_page_agent(
             db.commit()
     if case == "connector":
         args = {"tool_categories": ["mcp"]}
+    if case == "duplicate name":
+        args = {"name": "other"}
+    if case == "unknown knowledge base":
+        args = {"knowledge_bases": ["no_such_collection"]}
     before = _row(session_local, open_id)
 
     result = await _update(session_local, user_id, _page(target)).run_json_async(
@@ -297,6 +303,40 @@ async def test_update_errors_ignore_the_page_agent(
     assert result["status"] == "error"
     assert message in result["message"]
     assert _row(session_local, open_id) == before
+
+
+@pytest.mark.asyncio
+async def test_proposed_carries_the_normalised_values_a_save_would_store(
+    session_local: Any, monkeypatch
+) -> None:
+    async def nothing_missing(*_args: Any, **_kwargs: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(
+        "xagent.core.tools.adapters.vibe.agent_tool._missing_knowledge_bases_for_user",
+        nothing_missing,
+    )
+    user_id, (open_id, _) = _seed(session_local)
+
+    result = await _update(session_local, user_id, _page(open_id)).run_json_async(
+        {
+            "agent_id": open_id,
+            "name": "  Renamed  ",
+            "skills": ["['s1', 's2']"],
+            "knowledge_bases": "['kb1', 'kb2']",
+            "execution_mode": "think",
+            "tool_categories": [" file", "file"],
+        }
+    )
+
+    assert result["status"] == "proposed"
+    assert result["proposed"] == {
+        "name": "Renamed",
+        "skills": ["s1", "s2"],
+        "knowledge_bases": ["kb1", "kb2"],
+        "execution_mode": "think",
+        "tool_categories": ["file"],
+    }
 
 
 def test_model_facing_texts_describe_the_proposed_status() -> None:

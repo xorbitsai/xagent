@@ -1537,7 +1537,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // The browser's back and forward buttons are not covered (see leave-guard).
   const hasUnsavedEdits = isEditMode && !readOnly && publishBlockedByEdits
   useLeaveGuard({
-    hasUnsaved: () => hasUnsavedEdits,
+    // Pushes still waiting in the queue are the assistant's unsaved edits too.
+    hasUnsaved: () => hasUnsavedEdits || pendingPushesRef.current.length > 0,
     message: () => t("builds.editor.leave.confirm"),
   })
 

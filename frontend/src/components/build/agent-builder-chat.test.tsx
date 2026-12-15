@@ -480,8 +480,41 @@ describe("AgentBuilderChat", () => {
     ["success", "turbo", undefined],
     ["proposed", "turbo", undefined],
   ])("a %s result forwards execution_mode %s to the form as %s", async (status, mode, expected) => {
-    const updates = await emitAgentToolEnd(vi.fn(), { execution_mode: mode }, null, "update_agent", { status })
+    const updates = await emitAgentToolEnd(vi.fn(), { execution_mode: mode }, null, "update_agent", {
+      status,
+      ...(status === "proposed" ? { proposed: { execution_mode: mode } } : {}),
+    })
     expect(updates.find((arg) => arg?.id !== undefined)?.executionMode).toBe(expected)
+  })
+
+  it("a proposed result applies the server's values, never the raw arguments", async () => {
+    const updates = await emitAgentToolEnd(
+      vi.fn(),
+      { name: "raw name", skills: ["['s1', 's2']"], execution_mode: "flash" },
+      ["file"],
+      "update_agent",
+      { status: "proposed", proposed: { name: "Clean", skills: ["s1", "s2"], execution_mode: "think" } },
+    )
+    const update = updates.find((arg) => arg?.id !== undefined)
+    expect(update?.name).toBe("Clean")
+    expect(update?.selectedSkills).toEqual(["s1", "s2"])
+    expect(update?.executionMode).toBe("think")
+  })
+
+  it.each([
+    ["success", true],
+    ["proposed", false],
+  ])("a %s result is forwarded with saved=%s", async (status, saved) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "n" }, null, "update_agent", {
+      status,
+      ...(status === "proposed" ? { proposed: { name: "n" } } : {}),
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.saved).toBe(saved)
+  })
+
+  it("a proposed result without its values pushes no fields", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "raw name" }, null, "update_agent", { status: "proposed" })
+    expect(updates.find((arg) => arg?.id !== undefined)?.name).toBeUndefined()
   })
 
   it("passes failed task completion status into the process renderer", async () => {

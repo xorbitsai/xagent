@@ -729,5 +729,19 @@ describe("assistant edits to the open agent go into the form, not the database",
       expect(screen.queryByRole("alert")).not.toBeInTheDocument()
       expect(updateButton()).toBeEnabled()
     })
+
+    it("a push still waiting in the queue counts as unsaved when leaving", async () => {
+      installApi({ models: { general: 7 } })
+      failFirstRead(Number(AGENT_ID))
+      render(<AgentBuilder agentId={AGENT_ID} />)
+      await screen.findByRole("alert")
+      expect(confirmLeave()).toBe(true)
+      expect(confirmSpy).not.toHaveBeenCalled()
+
+      act(() => chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: "waiting" }))
+
+      expect(confirmLeave()).toBe(true)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
   })
 })

@@ -391,29 +391,33 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
 
                     if (result.status === "success" || result.status === "proposed") {
                       const configUpdates: Partial<AgentConfig> = {};
-                      if (toolArgs.name) configUpdates.name = toolArgs.name;
-                      if (toolArgs.description) configUpdates.description = toolArgs.description;
-                      if (toolArgs.instructions) configUpdates.instructions = toolArgs.instructions;
-                      if (toolArgs.knowledge_bases) {
-                        const kbs = Array.isArray(toolArgs.knowledge_bases) ? toolArgs.knowledge_bases : [toolArgs.knowledge_bases];
+                      // A proposed result carries what the server validated and
+                      // normalised (e.g. a wrapped list split into names); the
+                      // form takes that, never the model's raw arguments.
+                      const source = result.status === "proposed" ? (result.proposed ?? {}) : toolArgs;
+                      if (source.name) configUpdates.name = source.name;
+                      if (source.description) configUpdates.description = source.description;
+                      if (source.instructions) configUpdates.instructions = source.instructions;
+                      if (source.knowledge_bases) {
+                        const kbs = Array.isArray(source.knowledge_bases) ? source.knowledge_bases : [source.knowledge_bases];
                         configUpdates.selectedKbs = kbs.map((kb: any) => typeof kb === 'string' ? kb : kb.name || kb.value).filter(Boolean);
                       }
-                      if (toolArgs.skills) {
-                        const skills = Array.isArray(toolArgs.skills) ? toolArgs.skills : [toolArgs.skills];
+                      if (source.skills) {
+                        const skills = Array.isArray(source.skills) ? source.skills : [source.skills];
                         configUpdates.selectedSkills = skills.map((skill: any) => typeof skill === 'string' ? skill : skill.name || skill.value).filter(Boolean);
                       }
                       if (
-                        typeof toolArgs.execution_mode === "string" &&
-                        ["flash", "balanced", "think", "auto"].includes(toolArgs.execution_mode)
+                        typeof source.execution_mode === "string" &&
+                        ["flash", "balanced", "think", "auto"].includes(source.execution_mode)
                       ) {
-                        configUpdates.executionMode = toolArgs.execution_mode;
+                        configUpdates.executionMode = source.execution_mode;
                       }
                       // Null args leave the form alone; the result, not the args, is what was stored.
-                      if (toolArgs.tool_categories != null && Array.isArray(result.tool_categories)) {
+                      if (source.tool_categories != null && Array.isArray(result.tool_categories)) {
                         configUpdates.selectedToolCategories = result.tool_categories;
                       }
-                      if (toolArgs.suggested_prompts) {
-                        const sp = Array.isArray(toolArgs.suggested_prompts) ? toolArgs.suggested_prompts : [toolArgs.suggested_prompts];
+                      if (source.suggested_prompts) {
+                        const sp = Array.isArray(source.suggested_prompts) ? source.suggested_prompts : [source.suggested_prompts];
                         configUpdates.suggestedPrompts = sp.map((p: any) => typeof p === 'string' ? p : p.value || p.prompt).filter(Boolean);
                       }
                       if (result.agent_id) {

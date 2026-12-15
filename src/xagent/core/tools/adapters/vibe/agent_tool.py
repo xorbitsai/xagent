@@ -643,6 +643,15 @@ class UpdateAgentToolResult(BaseModel):
     )
     message: str = Field(description="Detailed message about the updated agent")
     tool_categories: Optional[list[str]] = _STORED_TOOL_CATEGORIES_FIELD
+    proposed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Only with status 'proposed': the validated, normalised values "
+            "(name, description, instructions, knowledge_bases, skills, "
+            "execution_mode, tool_categories) that were placed in the editor. "
+            "Only the fields that were given are present."
+        ),
+    )
 
 
 class ListAgentsToolArgs(BaseModel):
@@ -1515,6 +1524,14 @@ class UpdateAgentTool(AbstractBaseTool):
                         tool_name=gen_agent_tool_name(agent.id, agent.name),
                         markdown_link=f"[{agent.name}](agent://{agent.id})",
                         status="proposed",
+                        proposed={
+                            **updates,
+                            **(
+                                {"tool_categories": model_categories}
+                                if model_categories is not None
+                                else {}
+                            ),
+                        },
                         tool_categories=(
                             model_categories
                             if model_categories is not None

@@ -20,21 +20,28 @@ export type LeaveGuard = {
 }
 
 let active: LeaveGuard | null = null
-let unloadAllowed = false
+// The guard registered when allowNextUnload() was called. Only that guard's
+// own beforeunload handler lets an unload pass with it, so once that guard is
+// unmounted nothing can use it.
+let unloadAllowedFor: LeaveGuard | null = null
 
 /**
  * For a navigation the user has just confirmed through `confirmLeave()` that
  * ends in a full page load (for example logout): let the next `beforeunload`
- * pass without the browser's own prompt. Returns a function that withdraws
- * the allowance, to be called when the navigation did not happen after all.
+ * of the page whose guard is registered now pass without the browser's own
+ * prompt. The allowance belongs to that guard: any other guard, such as one
+ * registered by a page opened while the logout request is still running,
+ * still prompts. Returns a function that withdraws this allowance (not one
+ * granted later), to be called when the navigation did not happen after all.
  */
 export function allowNextUnload(): () => void {
   // Without unsaved edits there is no prompt to skip, and nothing would
   // consume the allowance.
   if (!active || !active.hasUnsaved()) return () => {}
-  unloadAllowed = true
+  const granted = active
+  unloadAllowedFor = granted
   return () => {
-    unloadAllowed = false
+    if (unloadAllowedFor === granted) unloadAllowedFor = null
   }
 }
 
@@ -55,8 +62,8 @@ export function useLeaveGuard(guard: LeaveGuard): void {
     active = handle
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (unloadAllowed) {
-        unloadAllowed = false
+      if (unloadAllowedFor === handle) {
+        unloadAllowedFor = null
         return
       }
       if (!handle.hasUnsaved()) return

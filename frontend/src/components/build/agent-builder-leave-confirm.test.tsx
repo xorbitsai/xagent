@@ -415,7 +415,7 @@ describe("builder no longer follows the assistant to another agent", () => {
     }
   })
 
-  it("the same agent id still reloads the form from the assistant's result", async () => {
+  it("the same agent id puts the assistant's values in the form", async () => {
     installApi({ models: { general: 7 } })
     render(<AgentBuilder agentId={AGENT_ID} />)
     await loaded()

@@ -149,6 +149,7 @@ class DownloadWebAssetTool(AbstractBaseTool):
             raise SearchResultPageRefused(refusal)
         proxy_url = get_trusted_proxy_url()
         user_agents = get_web_fetch_user_agents()
+        first_refusal: httpx.HTTPStatusError | None = None
         for attempt, user_agent in enumerate(user_agents):
             try:
                 async with public_fetch_client(proxy_url, timeout=30) as client:
@@ -169,7 +170,15 @@ class DownloadWebAssetTool(AbstractBaseTool):
                 )
                 if not retry:
                     raise
+                first_refusal = exc
                 continue
+            except httpx.RequestError:
+                # No HTTP answer to the retry (some sites drop or hang the
+                # connection of a client that names itself): report the
+                # refusal, which says why, not the network error.
+                if first_refusal is None:
+                    raise
+                raise first_refusal from None
             return response.content, response.url, response.content_type
         raise AssertionError("unreachable: the last attempt returns or raises")
 

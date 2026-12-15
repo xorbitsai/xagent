@@ -266,6 +266,7 @@ class WebContentFetcher:
                 include_assets=include_assets,
                 asset_query=asset_query,
                 trim_boilerplate=trim_boilerplate,
+                refusal=result,
             )
         if (
             result.error
@@ -283,7 +284,13 @@ class WebContentFetcher:
         include_assets: bool,
         asset_query: str | None,
         trim_boilerplate: bool,
+        refusal: WebContentFetchResult | None = None,
     ) -> WebContentFetchResult:
+        """Fetch ``url`` once with ``user_agent``.
+
+        On the retry, ``refusal`` is the first attempt's result. It is
+        returned if this attempt gets no HTTP answer.
+        """
         try:
             async with public_fetch_client(self._proxy_url) as client:
                 response = await fetch_public_http_bytes(
@@ -354,6 +361,19 @@ class WebContentFetcher:
                 blocked_by_site=blocked_by_site,
             )
         except httpx.RequestError as e:
+            if refusal is not None:
+                # Some sites give a client that names itself no answer at all
+                # (they drop or hang the connection). The refusal already says
+                # the site blocks automated access; a network error would hide
+                # that and invite another try.
+                logger.info(
+                    "No HTTP response to the fallback User-Agent for %s (%r); "
+                    "reporting the HTTP %s refusal",
+                    url,
+                    e,
+                    refusal.status_code,
+                )
+                return refusal
             error = f"Network error for {url}: {str(e)}"
             logger.error("Webpage fetch failed: %s", error)
             return WebContentFetchResult(url=url, content="", error=error)

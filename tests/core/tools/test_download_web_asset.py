@@ -115,6 +115,42 @@ async def test_download_web_asset_retries_a_refusal_with_the_fallback_user_agent
 
 
 @pytest.mark.asyncio
+async def test_download_web_asset_keeps_the_refusal_when_the_fallback_gets_no_answer(
+    workspace: TaskWorkspace,
+) -> None:
+    request = httpx.Request("GET", "https://brand.example/logo.png")
+    refused = httpx.Response(403, request=request)
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream",
+        side_effect=[_ResponseContext(refused), httpx.ReadTimeout("timed out")],
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert stream.call_count == 2
+    assert result["success"] is False
+    assert "403" in result["error"]
+    assert "timed out" not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_reports_a_network_error_on_the_first_attempt(
+    workspace: TaskWorkspace,
+) -> None:
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream", side_effect=httpx.ReadTimeout("timed out")
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert stream.call_count == 1
+    assert result["success"] is False
+    assert "timed out" in result["error"]
+
+
+@pytest.mark.asyncio
 async def test_download_web_asset_does_not_retry_a_missing_asset(
     workspace: TaskWorkspace,
 ) -> None:

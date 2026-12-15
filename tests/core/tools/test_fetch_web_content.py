@@ -204,6 +204,46 @@ class TestFetchWebContentTool:
         assert result["blocked_by_site"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "no_answer", [httpx.ReadTimeout("timed out"), httpx.ConnectError("dropped")]
+    )
+    async def test_fetch_keeps_the_refusal_when_the_fallback_gets_no_answer(
+        self, fetch_tool, no_answer
+    ):
+        refused = _MockStreamResponse(
+            status_code=403, reason_phrase="Forbidden", raise_status=True
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream",
+            side_effect=[_MockStreamContext(refused), no_answer],
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 2
+        assert result["success"] is False
+        assert result["status_code"] == 403
+        assert result["blocked_by_site"] is True
+        assert result["error"].startswith("HTTP 403 error")
+
+    @pytest.mark.asyncio
+    async def test_fetch_reports_a_network_error_on_the_first_attempt(self, fetch_tool):
+        with patch(
+            "httpx.AsyncClient.stream", side_effect=httpx.ConnectError("dropped")
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert stream.call_count == 1
+        assert result["success"] is False
+        assert result["status_code"] is None
+        assert result["blocked_by_site"] is False
+        assert result["error"].startswith("Network error")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("status_code", [404, 429, 451, 500])
     async def test_fetch_does_not_retry_other_failures(self, fetch_tool, status_code):
         failed = _MockStreamResponse(

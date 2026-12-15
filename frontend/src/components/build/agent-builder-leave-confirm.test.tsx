@@ -73,7 +73,7 @@ vi.mock("@/lib/branding", () => ({
 }))
 
 const toastMock = vi.hoisted(() =>
-  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() })
+  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() })
 )
 vi.mock("@/components/ui/sonner", () => ({ toast: toastMock }))
 vi.mock("sonner", () => ({ toast: toastMock }))
@@ -200,6 +200,7 @@ function installApi(opts: {
   gateAgent?: Gate
   gateDefaults?: Gate
   gateOwnerMcp?: Gate
+  storedPatch?: { current: Record<string, unknown> }
 }) {
   const defer = (gate: Gate | undefined, value: Response) => {
     if (!gate) return Promise.resolve(value)
@@ -251,7 +252,7 @@ function installApi(opts: {
         return defer(
           opts.gateAgent,
           new Response(
-            JSON.stringify({ ...agentResponse(opts.models, opts.canEdit ?? true), status: opts.status ?? "draft" }),
+            JSON.stringify({ ...agentResponse(opts.models, opts.canEdit ?? true), status: opts.status ?? "draft", ...(opts.storedPatch?.current ?? {}) }),
             { status: 200 }
           )
         )
@@ -283,6 +284,7 @@ beforeEach(() => {
   apiRequestMock.mockReset()
   routerPush.mockReset()
   toastMock.mockReset()
+  toastMock.dismiss.mockReset()
   chatProps.current = null
   authUser.current = { id: "1", is_admin: false }
   ;(globalThis as any).WebSocket = vi.fn()
@@ -320,15 +322,6 @@ describe("builder leave confirmation: what counts as unsaved", () => {
     expect(confirmSpy).toHaveBeenCalledTimes(expectedAsks)
   })
 
-  it("returns false when the user declines", async () => {
-    installApi({ models: { general: 7 } })
-    render(<AgentBuilder agentId={AGENT_ID} />)
-    await loaded()
-    fireEvent.change(nameBox(), { target: { value: "Renamed" } })
-    confirmSpy.mockReturnValue(false)
-    expect(confirmLeave()).toBe(false)
-  })
-
   it("does not ask for a draft that has no agent yet", async () => {
     installApi({ models: { general: 7 } })
     render(<AgentBuilder />)
@@ -349,43 +342,6 @@ describe("builder leave confirmation: what counts as unsaved", () => {
       expect(apiRequestMock.mock.calls.some(([, o]) => (o as any)?.method === "PUT")).toBe(true)
     )
     await waitFor(() => expect(updateButton()).toBeDisabled())
-
-    expect(confirmLeave()).toBe(true)
-    expect(confirmSpy).not.toHaveBeenCalled()
-  })
-
-  it("covers links on the page and closing the tab while edits are unsaved", async () => {
-    installApi({ models: { general: 7 } })
-    render(
-      <>
-        <a href="/somewhere">elsewhere</a>
-        <AgentBuilder agentId={AGENT_ID} />
-      </>
-    )
-    await loaded()
-
-    // Clean form: nothing intercepted.
-    const clean = new Event("beforeunload", { cancelable: true })
-    window.dispatchEvent(clean)
-    expect(clean.defaultPrevented).toBe(false)
-
-    fireEvent.change(nameBox(), { target: { value: "Renamed" } })
-    const unload = new Event("beforeunload", { cancelable: true })
-    window.dispatchEvent(unload)
-    expect(unload.defaultPrevented).toBe(true)
-
-    confirmSpy.mockReturnValue(false)
-    const notPrevented = fireEvent.click(screen.getByText("elsewhere"))
-    expect(confirmSpy).toHaveBeenCalledTimes(1)
-    expect(notPrevented).toBe(false)
-  })
-
-  it("stops guarding when the builder unmounts", async () => {
-    installApi({ models: { general: 7 } })
-    const { unmount } = render(<AgentBuilder agentId={AGENT_ID} />)
-    await loaded()
-    fireEvent.change(nameBox(), { target: { value: "Renamed" } })
-    unmount()
 
     expect(confirmLeave()).toBe(true)
     expect(confirmSpy).not.toHaveBeenCalled()
@@ -452,7 +408,36 @@ describe("builder no longer follows the assistant to another agent", () => {
     expect(toastMock).not.toHaveBeenCalled()
   })
 
-  it("create mode still enters the agent the assistant created", async () => {
+  it.each([
+    ["created", true, "builds.editor.leave.agentCreated"],
+    ["edited", false, "builds.editor.leave.agentUpdated"],
+  ])("with an agent open, an agent the assistant %s is announced with the matching wording", async (_l, created, key) => {
+    installApi({ models: { general: 7 } })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+
+    push({ id: 9, created, reportedAgentName: "Other agent" })
+
+    expect(toastMock.mock.calls[0][0]).toBe(key)
+    expect(routerPush).not.toHaveBeenCalled()
+  })
+
+  it("on the create page, an existing agent the assistant edited gets a notice and the draft stays", async () => {
+    installApi({ models: { general: 7 } })
+    render(<AgentBuilder />)
+    await waitFor(() => expect(chatProps.current).not.toBeNull())
+    const nameInput = await screen.findByPlaceholderText(/builds\.editor\.basic\.namePlaceholder|name/i)
+    fireEvent.change(nameInput, { target: { value: "My draft" } })
+
+    push({ id: 12, name: "Existing", reportedAgentName: "Existing" })
+
+    expect(toastMock.mock.calls[0][0]).toBe("builds.editor.leave.agentUpdated")
+    expect(screen.getByDisplayValue("My draft")).toBeInTheDocument()
+    expect(screen.queryByDisplayValue("Existing")).not.toBeInTheDocument()
+    expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/12"))).toBe(false)
+  })
+
+  it("on the create page, an agent the assistant created is entered", async () => {
     installApi({ models: { general: 7 } })
     render(<AgentBuilder />)
     await waitFor(() => expect(chatProps.current).not.toBeNull())
@@ -466,5 +451,59 @@ describe("builder no longer follows the assistant to another agent", () => {
         apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/12"))
       ).toBe(true)
     )
+  })
+
+  it("dismisses its notices when the builder unmounts", async () => {
+    installApi({ models: { general: 7 } })
+    const { unmount } = render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    push({ id: 9, reportedAgentName: "Other agent" })
+
+    unmount()
+
+    expect(toastMock.dismiss).toHaveBeenCalledWith("builder-agent-updated-9")
+  })
+})
+
+describe("an assistant edit to the open agent is already stored", () => {
+  const settle = async (stored: { current: Record<string, unknown> }) => {
+    const gets = () =>
+      apiRequestMock.mock.calls.filter(([url, o]) => String(url).endsWith(`/api/agents/${AGENT_ID}`) && !(o as any)?.method).length
+    stored.current = { name: "Renamed by assistant" } // the assistant's write
+    const before = gets()
+    act(() => {
+      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: stored.current.name })
+    })
+    await waitFor(() => expect(gets()).toBe(before + 1))
+    await act(async () => {})
+  }
+
+  it("does not prompt when the user changed nothing themselves", async () => {
+    const stored: { current: Record<string, unknown> } = { current: {} }
+    installApi({ models: { general: 7 }, storedPatch: stored })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+
+    await settle(stored)
+
+    expect(screen.getByDisplayValue("Renamed by assistant")).toBeInTheDocument()
+    expect(confirmLeave()).toBe(true)
+    expect(confirmSpy).not.toHaveBeenCalled()
+  })
+
+  it("still prompts for the user's own unsaved edit in another field", async () => {
+    const stored: { current: Record<string, unknown> } = { current: {} }
+    installApi({ models: { general: 7 }, storedPatch: stored })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), {
+      target: { value: "My own description" },
+    })
+
+    await settle(stored)
+
+    expect(screen.getByDisplayValue("My own description")).toBeInTheDocument()
+    expect(confirmLeave()).toBe(true)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
   })
 })

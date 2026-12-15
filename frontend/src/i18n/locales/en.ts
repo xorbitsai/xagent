@@ -3294,6 +3294,7 @@ Build when you need.`,
       leave: {
         confirm: "You have unsaved changes to this agent. Leave and discard them?",
         agentUpdated: "Agent {name} was updated",
+        agentCreated: "Agent {name} was created",
         openAgent: "Open",
       },
       stepGuide: {

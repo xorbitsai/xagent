@@ -1468,13 +1468,48 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     message: () => t("builds.editor.leave.confirm"),
   })
 
+  // The saved baseline mirrors what is stored. An edit the assistant makes to
+  // the open agent is already stored, so the baseline is re-read from the
+  // server (form fields untouched): the user's own unsaved edits stay unsaved,
+  // the assistant's do not.
+  const baselineRequestRef = useRef(0)
+  const refreshSavedBaseline = async (agentId: string) => {
+    const request = ++baselineRequestRef.current
+    try {
+      const response = await apiRequest(`${getApiUrl()}/api/agents/${agentId}`)
+      if (!response.ok) return
+      const stored = await response.json()
+      if (request !== baselineRequestRef.current || localAgentIdRef.current !== agentId) return
+      setOriginalData((current: { id?: unknown } | null) =>
+        current && String(current.id) === agentId ? stored : current
+      )
+    } catch (error) {
+      console.error("Failed to refresh the saved agent:", error)
+    }
+  }
+
   // The assistant reported a change to an agent other than the open one. The
   // page stays where it is; opening that agent goes through the same leave
   // confirmation as any other navigation away.
-  const announceOtherAgentUpdate = (otherId: number | string, reportedName?: string) => {
+  const announcedNoticeIdsRef = useRef(new Set<string>())
+  useEffect(() => {
+    const announced = announcedNoticeIdsRef.current
+    return () => {
+      announced.forEach((noticeId) => toast.dismiss(noticeId))
+      announced.clear()
+    }
+  }, [])
+  const announceOtherAgentUpdate = (
+    otherId: number | string,
+    reportedName: string | undefined,
+    created: boolean,
+  ) => {
     const id = String(otherId)
-    toast(t("builds.editor.leave.agentUpdated", { name: reportedName || `#${id}` }), {
-      id: `builder-agent-updated-${id}`,
+    const noticeId = `builder-agent-updated-${id}`
+    announcedNoticeIdsRef.current.add(noticeId)
+    const key = created ? "builds.editor.leave.agentCreated" : "builds.editor.leave.agentUpdated"
+    toast(t(key, { name: reportedName || `#${id}` }), {
+      id: noticeId,
       duration: Infinity,
       closeButton: true,
       action: {
@@ -1713,6 +1748,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             ? await reconcileOwnership(localAgentId, originalData?.team_id)
             : { team_id: originalData?.team_id ?? null, visibility }
 
+          // A baseline re-read that started before this save is now older.
+          baselineRequestRef.current++
           // Update original data to reflect saved state
           setOriginalData({
             ...originalData,
@@ -3250,16 +3287,24 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             }}
             onUpdateConfig={(updates) => {
               const openAgentId = localAgentIdRef.current
-              if (
+              // Only an agent the assistant created is entered from the create
+              // page; every other agent it names gets a notice and nothing moves.
+              const namesOtherAgent =
                 updates.id !== undefined &&
-                openAgentId &&
-                String(updates.id) !== openAgentId
-              ) {
-                announceOtherAgentUpdate(updates.id, updates.reportedAgentName ?? updates.name)
+                (openAgentId ? String(updates.id) !== openAgentId : !updates.created)
+              if (namesOtherAgent) {
+                announceOtherAgentUpdate(
+                  updates.id as number | string,
+                  updates.reportedAgentName ?? updates.name,
+                  Boolean(updates.created),
+                )
                 return
               }
               setWriteCount((n) => n + 1)
               setAssistantWriteCount((n) => n + 1)
+              if (updates.id !== undefined && openAgentId && !updates.created) {
+                void refreshSavedBaseline(openAgentId)
+              }
               if (updates.id !== undefined) {
                 if (!localAgentId) void bindPreviewTask(updates.id)
                 const id = updates.id.toString()

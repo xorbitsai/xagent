@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import Link from "next/link"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { confirmLeave, useLeaveGuard } from "./leave-guard"
+import { allowNextUnload, confirmLeave, useLeaveGuard } from "./leave-guard"
 
 function Guarded({
   unsaved,
@@ -126,5 +126,22 @@ describe("leave guard", () => {
     expect(confirmLeave()).toBe(true)
     expect(unload.defaultPrevented).toBe(false)
     expect(confirm).not.toHaveBeenCalled()
+  })
+
+  it("allowNextUnload lets exactly one page unload pass, and withdrawing restores the prompt", () => {
+    render(<Guarded unsaved={() => true} />)
+    const unload = () => {
+      const event = new Event("beforeunload", { cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+
+    allowNextUnload()
+    expect(unload()).toBe(false)
+    expect(unload()).toBe(true)
+
+    const withdraw = allowNextUnload()
+    withdraw()
+    expect(unload()).toBe(true)
   })
 })

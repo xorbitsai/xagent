@@ -20,6 +20,20 @@ export type LeaveGuard = {
 }
 
 let active: LeaveGuard | null = null
+let unloadAllowed = false
+
+/**
+ * For a navigation the user has just confirmed through `confirmLeave()` that
+ * ends in a full page load (for example logout): let the next `beforeunload`
+ * pass without the browser's own prompt. Returns a function that withdraws
+ * the allowance, to be called when the navigation did not happen after all.
+ */
+export function allowNextUnload(): () => void {
+  unloadAllowed = true
+  return () => {
+    unloadAllowed = false
+  }
+}
 
 export function confirmLeave(): boolean {
   if (!active || !active.hasUnsaved()) return true
@@ -38,6 +52,10 @@ export function useLeaveGuard(guard: LeaveGuard): void {
     active = handle
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (unloadAllowed) {
+        unloadAllowed = false
+        return
+      }
       if (!handle.hasUnsaved()) return
       e.preventDefault()
       e.returnValue = ""

@@ -395,6 +395,7 @@ describe("AgentBuilderChat", () => {
     toolParams: Record<string, unknown>,
     storedCategories: string[] | null,
     toolName = "update_agent",
+    resultExtra: Record<string, unknown> = {},
   ) => {
     render(
       <AgentBuilderChat agentConfig={agentConfig} onUpdateConfig={onUpdateConfig} />
@@ -417,7 +418,7 @@ describe("AgentBuilderChat", () => {
         data: {
           tool_name: toolName,
           tool_params: { agent_id: 7, ...toolParams },
-          result: { status: "success", agent_id: 7, tool_categories: storedCategories },
+          result: { status: "success", agent_id: 7, tool_categories: storedCategories, ...resultExtra },
         },
       }),
     })
@@ -452,6 +453,15 @@ describe("AgentBuilderChat", () => {
   ])("marks only a %s result as created", async (toolName, created) => {
     const updates = await emitAgentToolEnd(vi.fn(), { name: "Agent" }, null, toolName)
     expect(updates.find((arg) => arg?.id !== undefined)?.created).toBe(created)
+  })
+
+  it.each([
+    ["the name the result reports", { agent_name: "Reported" }, "Reported"],
+    ["no name when the result has none", {}, undefined],
+    ["no name when the reported one is empty", { agent_name: "" }, undefined],
+  ])("forwards %s", async (_label, resultExtra, expected) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "Arg name" }, null, "update_agent", resultExtra)
+    expect(updates.find((arg) => arg?.id !== undefined)?.reportedAgentName).toBe(expected)
   })
 
   it("passes failed task completion status into the process renderer", async () => {

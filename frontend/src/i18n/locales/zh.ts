@@ -3287,6 +3287,7 @@ const zh = {
       leave: {
         confirm: "这个 agent 有未保存的修改。确定离开并放弃这些修改吗？",
         agentUpdated: "Agent {name} 已被更新",
+        agentCreated: "Agent {name} 已创建",
         openAgent: "打开",
       },
       stepGuide: {

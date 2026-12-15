@@ -72,7 +72,7 @@ vi.mock("@/lib/branding", () => ({
 }))
 
 vi.mock("sonner", () => ({
-  toast: Object.assign(vi.fn(), { error: toastErrorMock, success: vi.fn() }),
+  toast: Object.assign(vi.fn(), { error: toastErrorMock, success: vi.fn(), dismiss: vi.fn() }),
 }))
 
 vi.mock("next/navigation", () => ({
@@ -500,24 +500,7 @@ describe("AgentBuilder prompt context fields", () => {
     expect(nameInputs().map((input) => input.value)).toEqual(["order_ref"])
   })
 
-  it("stays on the agent it entered when the assistant then names a second one", async () => {
-    installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
-    await renderNewAgent()
-    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
-
-    fireEvent.click(addButton())
-    fireEvent.change(nameInputs()[0], { target: { value: "customer.tier" } })
-    act(() => staleOnUpdateConfig({ id: Number(AGENT_ID), created: true }))
-    await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
-    expect(nameInputs().map((input) => input.value)).toEqual(["customer.tier"])
-
-    act(() => staleOnUpdateConfig({ id: 6, created: true }))
-
-    expect(nameInputs().map((input) => input.value)).toEqual(["customer.tier"])
-    expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/6"))).toBe(false)
-  })
-
-  it("treats an assistant update from the new-agent page as a switch, not a create", async () => {
+  it("does not treat an assistant update from the new-agent page as a switch", async () => {
     installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
     await renderNewAgent()
     const staleOnUpdateConfig = chatProps[0].onUpdateConfig
@@ -526,8 +509,8 @@ describe("AgentBuilder prompt context fields", () => {
     fireEvent.change(nameInputs()[0], { target: { value: "typed_field" } })
     act(() => staleOnUpdateConfig({ id: 6 }))
 
-    await waitFor(() => expect(nameInputs().map((input) => input.value)).toEqual(["order_id"]))
-    expect(updateButton()).toBeDisabled()
+    expect(nameInputs().map((input) => input.value)).toEqual(["typed_field"])
+    expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/6"))).toBe(false)
   })
 
   it("keeps rows when a same-agent update follows the create before its load settles", async () => {

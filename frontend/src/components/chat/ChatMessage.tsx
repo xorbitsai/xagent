@@ -36,7 +36,6 @@ import {
 import { getAgentTaskHref } from "@/lib/agent-ui-access";
 import { PersonaAvatar } from "@/components/templates/persona-avatar";
 import type { AvatarPersona } from "@/lib/page-extension-contracts";
-import { confirmLeave } from "@/lib/leave-guard"
 
 const MARKDOWN_FILE_REF_RE = /\[([^\]]+)\]\(file:(?:\/\/)?([^)]+)\)/g;
 const BACKTICK_FILE_REF_RE = /`([^`]+)`/g;
@@ -422,7 +421,6 @@ export function ChatMessage({
   );
 
   const handleAgentClick = (agentId: string, agentName: string) => {
-    if (!confirmLeave()) return;
     router.push(getAgentTaskHref(agentId));
   };
 

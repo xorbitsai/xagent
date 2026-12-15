@@ -8,6 +8,7 @@ import type { NavigationGroup, NavigationItem } from "@/lib/sidebar-navigation"
 import { resolveTranslation, type TranslationKey } from "@/i18n/translations"
 
 import { Sidebar } from "./sidebar"
+import { allowNextUnload, useLeaveGuard } from "@/lib/leave-guard"
 
 const authState = vi.hoisted(() => ({
   logout: vi.fn<() => Promise<boolean>>(),
@@ -26,18 +27,11 @@ const routerReplace = vi.hoisted(() => vi.fn())
 const appState = vi.hoisted(() => ({ lastTaskUpdate: 0 }))
 const localeState = vi.hoisted(() => ({ locale: "en" as "en" | "zh" }))
 const createSeededAgentTaskMock = vi.hoisted(() => vi.fn())
-const leaveState = vi.hoisted(() => ({ allow: true, asked: 0 }))
 
 vi.mock("next/navigation", () => ({
   usePathname: () => routeState.pathname,
   useSearchParams: () => routeState.searchParams,
   useRouter: () => ({ push: routerPush, replace: routerReplace }),
-}))
-vi.mock("@/lib/leave-guard", () => ({
-  confirmLeave: () => {
-    leaveState.asked += 1
-    return leaveState.allow
-  },
 }))
 vi.mock("next/image", () => ({ default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => <img {...props} /> }))
 vi.mock("next/link", () => ({ default: ({ children, onClick, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} onClick={(event) => { event.preventDefault(); onClick?.(event) }}>{children}</a> }))
@@ -1032,12 +1026,23 @@ describe("Sidebar teammate conversations", () => {
     expect((await screen.findByText("Ben — Support Email Specialist")).closest("a")).toHaveAttribute("href", "/task/303")
   })
 
-  describe("asks before leaving the page it is on", () => {
+  describe("asks before leaving a page that has unsaved edits", () => {
     const t = (key: Parameters<typeof resolveTranslation>[1]) => resolveTranslation("en", key)
+    function UnsavedPage({ variant }: { variant?: "mobile-home" }) {
+      useLeaveGuard({ hasUnsaved: () => true, message: () => "leave?" })
+      return <Sidebar variant={variant} />
+    }
+    let confirm: ReturnType<typeof vi.spyOn>
+    beforeEach(() => {
+      confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+      allowNextUnload()() // earlier logout tests in this file leave an allowance behind
+    })
+    afterEach(() => vi.restoreAllMocks())
+
     // A declined confirm leaves the menu open, so only open it when it is closed.
     const openStartMenu = () => {
       const trigger = screen.queryByRole("button", { name: t("workspace.startNew") })
-      if (trigger?.getAttribute("aria-expanded") !== "true" && trigger) fireEvent.click(trigger)
+      if (trigger && trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger)
     }
     const entries: Array<[string, () => void, string, "mobile-home" | undefined]> = [
       ["new task button", () => { openStartMenu(); fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.newTask")) })) }, "/task?new=", "mobile-home"],
@@ -1046,46 +1051,75 @@ describe("Sidebar teammate conversations", () => {
         openStartMenu()
         fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.addTeammate")) }))
       }, "/templates", "mobile-home"],
-      ["teammate row (first conversation lookup)", () => fireEvent.click(screen.getByRole("link", { name: /Maya/ })), "/task/101", undefined],
+      // A link: the document-level interception asks, the handler must not ask again.
+      ["teammate row (a link)", () => fireEvent.click(screen.getByRole("link", { name: /Maya/ })), "/task/101", undefined],
     ]
 
-    afterEach(() => {
-      leaveState.allow = true
-      leaveState.asked = 0
-    })
-
-    it.each(entries)("%s: declined confirm means no navigation and no request", async (_name, act, target, variant) => {
-      render(<Sidebar variant={variant} />)
+    it.each(entries)("%s: declined means no navigation and no request, accepted asks exactly once", async (_name, act, target, variant) => {
+      render(<UnsavedPage variant={variant} />)
       await screen.findByRole("link", { name: /Maya/ })
       const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
       fetchMock.mockClear()
-      leaveState.allow = false
+
       act()
       await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(leaveState.asked).toBeGreaterThan(0)
+      expect(confirm).toHaveBeenCalledTimes(1)
       expect(routerPush).not.toHaveBeenCalled()
       expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/chat/tasks"))).toBe(false)
 
-      leaveState.allow = true
+      confirm.mockClear()
+      confirm.mockReturnValue(true)
       act()
       await waitFor(() => expect(routerPush).toHaveBeenCalledWith(expect.stringContaining(target)))
+      expect(confirm).toHaveBeenCalledTimes(1)
     })
 
-    it("logout asks first and does not call the logout API when declined", async () => {
-      render(<Sidebar variant="mobile-home" />)
-      await screen.findByRole("link", { name: /Maya/ })
-      fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
-      const logoutButton = () => within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" })
+    describe("logout", () => {
+      const openMenuAndLogout = async () => {
+        render(<UnsavedPage variant="mobile-home" />)
+        await screen.findByRole("link", { name: /Maya/ })
+        fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
+        fireEvent.click(within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" }))
+      }
+      const unloadPrevented = () => {
+        const event = new Event("beforeunload", { cancelable: true })
+        window.dispatchEvent(event)
+        return event.defaultPrevented
+      }
 
-      leaveState.allow = false
-      fireEvent.click(logoutButton())
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(leaveState.asked).toBe(1)
-      expect(authState.logout).not.toHaveBeenCalled()
+      it("declined: the logout request is never made", async () => {
+        await openMenuAndLogout()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(authState.logout).not.toHaveBeenCalled()
+        expect(unloadPrevented()).toBe(true)
+      })
 
-      leaveState.allow = true
-      fireEvent.click(logoutButton())
-      await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+      it("accepted: logs out and the page load that follows gets no second prompt", async () => {
+        confirm.mockReturnValue(true)
+        let promptedDuringUnload: boolean | undefined
+        authState.logout.mockImplementation(async () => {
+          // auth-context ends logout with a full page load
+          promptedDuringUnload = unloadPrevented()
+          return true
+        })
+        await openMenuAndLogout()
+        await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(promptedDuringUnload).toBe(false)
+      })
+
+      it.each([
+        ["returns false", () => Promise.resolve(false)],
+        ["rejects", () => Promise.reject(new Error("network"))],
+      ])("accepted but logout %s: the unload prompt is back", async (_how, impl) => {
+        confirm.mockReturnValue(true)
+        authState.logout.mockImplementation(impl)
+        toast.error.mockClear()
+        await openMenuAndLogout()
+        await waitFor(() => expect(toast.error).toHaveBeenCalledWith("sidebar.user.logoutFailed"))
+        expect(unloadPrevented()).toBe(true)
+      })
     })
   })
 })

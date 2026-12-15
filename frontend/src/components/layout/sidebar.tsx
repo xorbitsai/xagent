@@ -64,7 +64,7 @@ import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import { SettingsDialog, type SettingsDialogTab } from "@/components/settings/settings-dialog"
 import { toast } from "@/components/ui/sonner"
 import type { Template } from "@/types/template"
-import { confirmLeave } from "@/lib/leave-guard"
+import { allowNextUnload, confirmLeave } from "@/lib/leave-guard"
 
 export {
   getNavigationGroupsForUser,
@@ -626,7 +626,6 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
   }, [t, templatesById])
 
   const openFirstConversation = useCallback(async (agent: AgentSummary) => {
-    if (!confirmLeave()) return
     const template = agent.template_id ? templatesById[agent.template_id] : undefined
     if (openingAgentRef.current !== null) return
 
@@ -856,7 +855,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         </div>
         {remainingNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         <div className="mx-3 my-1 h-px bg-border" />
-        <button onClick={() => void (async () => { if (!confirmLeave()) return; if (await logout()) setUserMenuOpen(false); else toast.error(t("sidebar.user.logoutFailed")) })()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
+        <button onClick={() => void (async () => { if (!confirmLeave()) return; const withdraw = allowNextUnload(); let loggedOut = false; try { loggedOut = await logout() } catch { loggedOut = false } if (!loggedOut) withdraw(); if (loggedOut) setUserMenuOpen(false); else toast.error(t("sidebar.user.logoutFailed")) })()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
       </div>}
     </>
   )

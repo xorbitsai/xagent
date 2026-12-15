@@ -26,11 +26,18 @@ const routerReplace = vi.hoisted(() => vi.fn())
 const appState = vi.hoisted(() => ({ lastTaskUpdate: 0 }))
 const localeState = vi.hoisted(() => ({ locale: "en" as "en" | "zh" }))
 const createSeededAgentTaskMock = vi.hoisted(() => vi.fn())
+const leaveState = vi.hoisted(() => ({ allow: true, asked: 0 }))
 
 vi.mock("next/navigation", () => ({
   usePathname: () => routeState.pathname,
   useSearchParams: () => routeState.searchParams,
   useRouter: () => ({ push: routerPush, replace: routerReplace }),
+}))
+vi.mock("@/lib/leave-guard", () => ({
+  confirmLeave: () => {
+    leaveState.asked += 1
+    return leaveState.allow
+  },
 }))
 vi.mock("next/image", () => ({ default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => <img {...props} /> }))
 vi.mock("next/link", () => ({ default: ({ children, onClick, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} onClick={(event) => { event.preventDefault(); onClick?.(event) }}>{children}</a> }))
@@ -1023,5 +1030,62 @@ describe("Sidebar teammate conversations", () => {
     }))
     expect(routerPush).toHaveBeenCalledWith("/task/303")
     expect((await screen.findByText("Ben — Support Email Specialist")).closest("a")).toHaveAttribute("href", "/task/303")
+  })
+
+  describe("asks before leaving the page it is on", () => {
+    const t = (key: Parameters<typeof resolveTranslation>[1]) => resolveTranslation("en", key)
+    // A declined confirm leaves the menu open, so only open it when it is closed.
+    const openStartMenu = () => {
+      const trigger = screen.queryByRole("button", { name: t("workspace.startNew") })
+      if (trigger?.getAttribute("aria-expanded") !== "true" && trigger) fireEvent.click(trigger)
+    }
+    const entries: Array<[string, () => void, string, "mobile-home" | undefined]> = [
+      ["new task button", () => { openStartMenu(); fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.newTask")) })) }, "/task?new=", "mobile-home"],
+      ["manage team button", () => fireEvent.click(screen.getByRole("button", { name: t("workspace.manageTeam") })), "/workforces?view=teammates", undefined],
+      ["add teammate button", () => {
+        openStartMenu()
+        fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.addTeammate")) }))
+      }, "/templates", "mobile-home"],
+      ["teammate row (first conversation lookup)", () => fireEvent.click(screen.getByRole("link", { name: /Maya/ })), "/task/101", undefined],
+    ]
+
+    afterEach(() => {
+      leaveState.allow = true
+      leaveState.asked = 0
+    })
+
+    it.each(entries)("%s: declined confirm means no navigation and no request", async (_name, act, target, variant) => {
+      render(<Sidebar variant={variant} />)
+      await screen.findByRole("link", { name: /Maya/ })
+      const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchMock.mockClear()
+      leaveState.allow = false
+      act()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(leaveState.asked).toBeGreaterThan(0)
+      expect(routerPush).not.toHaveBeenCalled()
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/chat/tasks"))).toBe(false)
+
+      leaveState.allow = true
+      act()
+      await waitFor(() => expect(routerPush).toHaveBeenCalledWith(expect.stringContaining(target)))
+    })
+
+    it("logout asks first and does not call the logout API when declined", async () => {
+      render(<Sidebar variant="mobile-home" />)
+      await screen.findByRole("link", { name: /Maya/ })
+      fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
+      const logoutButton = () => within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" })
+
+      leaveState.allow = false
+      fireEvent.click(logoutButton())
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(leaveState.asked).toBe(1)
+      expect(authState.logout).not.toHaveBeenCalled()
+
+      leaveState.allow = true
+      fireEvent.click(logoutButton())
+      await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+    })
   })
 })

@@ -39,6 +39,7 @@ import {
   resolveTraceProcessStatus,
 } from '@/lib/trace-process-status';
 import { getAgentTaskHref } from '@/lib/agent-ui-access';
+import { confirmLeave } from "@/lib/leave-guard"
 
 // Types
 interface ToolArgs {
@@ -2127,6 +2128,7 @@ export function TraceEventRenderer({ events, taskStatus, onOpenExecutionPlan, on
 
 
   const handleAgentClick = useCallback((agentId: string, agentName: string) => {
+    if (!confirmLeave()) return;
     router.push(getAgentTaskHref(agentId));
   }, [router]);
 

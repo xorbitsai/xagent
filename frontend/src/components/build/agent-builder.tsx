@@ -53,6 +53,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useRouter, useSearchParams } from "next/navigation"
+import { confirmLeave, useLeaveGuard } from "@/lib/leave-guard"
 import { KnowledgeBaseCreationDialog } from "@/components/kb/knowledge-base-creation-dialog"
 import { toast } from "@/components/ui/sonner"
 import { cn } from "@/lib/utils"
@@ -1457,6 +1458,37 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // A chosen logo file and the host's settings draft survive the reload, and
   // the seeded general model is not an edit, as for Publish.
   const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
+
+  // Same judgement as the publish button: the model seeded into agents stored
+  // without one is not an edit. A draft that has no agent yet is not guarded.
+  // The browser's back and forward buttons are not covered (see leave-guard).
+  const hasUnsavedEdits = isEditMode && !readOnly && publishBlockedByEdits
+  useLeaveGuard({
+    hasUnsaved: () => hasUnsavedEdits,
+    message: () => t("builds.editor.leave.confirm"),
+  })
+
+  // The assistant reported a change to an agent other than the open one. The
+  // page stays where it is; opening that agent goes through the same leave
+  // confirmation as any other navigation away.
+  const announceOtherAgentUpdate = (otherId: number | string, reportedName?: string) => {
+    const id = String(otherId)
+    toast(t("builds.editor.leave.agentUpdated", { name: reportedName || `#${id}` }), {
+      id: `builder-agent-updated-${id}`,
+      duration: Infinity,
+      closeButton: true,
+      action: {
+        label: t("builds.editor.leave.openAgent"),
+        onClick: (event) => {
+          if (!confirmLeave()) {
+            event.preventDefault()
+            return
+          }
+          router.push(`/build/${id}`)
+        },
+      },
+    })
+  }
 
   // After a successful save, align server-side ownership with the chosen control:
   // promote a personal agent to team (with visibility) or demote a team agent back
@@ -3217,6 +3249,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               modelConfig, selectedKbs, selectedSkills, selectedToolCategories
             }}
             onUpdateConfig={(updates) => {
+              const openAgentId = localAgentIdRef.current
+              if (
+                updates.id !== undefined &&
+                openAgentId &&
+                String(updates.id) !== openAgentId
+              ) {
+                announceOtherAgentUpdate(updates.id, updates.reportedAgentName ?? updates.name)
+                return
+              }
               setWriteCount((n) => n + 1)
               setAssistantWriteCount((n) => n + 1)
               if (updates.id !== undefined) {

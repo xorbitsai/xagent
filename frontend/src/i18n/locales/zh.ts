@@ -3284,6 +3284,11 @@ const zh = {
     },
     editor: {
       aiAssistant: "{appName} 助手",
+      leave: {
+        confirm: "这个 agent 有未保存的修改。确定离开并放弃这些修改吗？",
+        agentUpdated: "Agent {name} 已被更新",
+        openAgent: "打开",
+      },
       stepGuide: {
         title: "构建你的 Agent",
         describe: "描述你的 Agent",

@@ -3291,6 +3291,11 @@ Build when you need.`,
     },
     editor: {
       aiAssistant: "{appName} Assistant",
+      leave: {
+        confirm: "You have unsaved changes to this agent. Leave and discard them?",
+        agentUpdated: "Agent {name} was updated",
+        openAgent: "Open",
+      },
       stepGuide: {
         title: "Build Your Agent",
         describe: "Describe your agent",

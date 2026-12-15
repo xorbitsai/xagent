@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const routerPushMock = vi.hoisted(() => vi.fn())
+const leaveState = vi.hoisted(() => ({ allow: true }))
+vi.mock("@/lib/leave-guard", () => ({ confirmLeave: () => leaveState.allow }))
 const authState = vi.hoisted(() => ({ userId: "1", isAdmin: false }))
 const translateMock = vi.hoisted(() => {
   return (key: string, vars?: Record<string, string | number>) => {
@@ -591,6 +593,11 @@ describe("AgentTriggersDialog", () => {
     expect(screen.getByText("triggers.runs.result")).toBeInTheDocument()
     expect(routerPushMock).not.toHaveBeenCalled()
 
+    leaveState.allow = false
+    fireEvent.click(screen.getByRole("button", { name: "triggers.runs.openTask" }))
+    expect(routerPushMock).not.toHaveBeenCalled()
+
+    leaveState.allow = true
     fireEvent.click(screen.getByRole("button", { name: "triggers.runs.openTask" }))
     expect(routerPushMock).toHaveBeenCalledWith("/task/99")
 

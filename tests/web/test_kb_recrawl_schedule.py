@@ -934,6 +934,9 @@ async def test_a_hanging_row_is_postponed_within_the_budget(env, monkeypatch, ca
     caplog.set_level(logging.WARNING, logger="xagent.web.services.kb_recrawl")
 
     created = await asyncio.wait_for(kb_recrawl.scan_due_recrawl_schedules(), timeout=5)
+    # A postpone that outlived the reserve keeps running on the scan pool;
+    # wait for it so the read below does not race the write.
+    assert await drain_workers(5.0)
 
     assert created == 0
     row = get_row(env.factory)

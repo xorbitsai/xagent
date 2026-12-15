@@ -297,7 +297,8 @@ def test_read_range_caps_rows_and_flags_truncated(monkeypatch):
         ("Sheet1!A2:E7", 2),
         ("'Q4 issues'!$B$5:D", 5),
         ("A10:C12", 10),
-        ("Sheet1", 1),
+        ("Sheet5", 1),
+        ("a3:b4", 3),
     ],
 )
 def test_read_range_numbers_rows_from_the_returned_range(

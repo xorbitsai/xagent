@@ -235,7 +235,7 @@ def google_sheets_create_spreadsheet(
 
 def _first_row(a1_range: str) -> int:
     """The sheet row number of the first row in an A1 range the API returned."""
-    match = re.match(r"\$?[A-Za-z]*\$?(\d+)", a1_range.rsplit("!", 1)[-1])
+    match = re.match(r"\$?[A-Za-z]{1,3}\$?(\d+)(?::|$)", a1_range.rsplit("!", 1)[-1])
     return int(match.group(1)) if match else 1
 
 

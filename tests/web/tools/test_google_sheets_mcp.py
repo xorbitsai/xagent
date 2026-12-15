@@ -288,6 +288,7 @@ def test_read_range_caps_rows_and_flags_truncated(monkeypatch):
 
     assert result["status"] == "success"
     assert [r["values"] for r in result["rows"]] == [["0"], ["1"], ["2"]]
+    assert [r["row"] for r in result["rows"]] == [1, 2, 3]
     assert result["truncated"] is True
 
 
@@ -299,6 +300,7 @@ def test_read_range_caps_rows_and_flags_truncated(monkeypatch):
         ("A10:C12", 10),
         ("Sheet5", 1),
         ("a3:b4", 3),
+        ("'a!b'!C4:D5", 4),
     ],
 )
 def test_read_range_numbers_rows_from_the_returned_range(

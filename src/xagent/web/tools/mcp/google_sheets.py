@@ -235,6 +235,7 @@ def google_sheets_create_spreadsheet(
 
 def _first_row(a1_range: str) -> int:
     """The sheet row number of the first row in an A1 range the API returned."""
+    # The API returns a normalised range such as "Sheet1!A1:Z1000"; row 1 is a fallback.
     match = re.match(r"\$?[A-Za-z]{1,3}\$?(\d+)(?::|$)", a1_range.rsplit("!", 1)[-1])
     return int(match.group(1)) if match else 1
 
@@ -251,7 +252,9 @@ def google_sheets_read_range(
     rows are dropped and the response sets truncated=true.
     Each entry of "rows" carries "row", its row number in the sheet, and
     "values", its cells; an empty row in the range comes back with no
-    values. When you name a row to the user, use its "row" value.
+    values. The API omits trailing empty rows, so the last row may come
+    before the end of the requested range. When you name a row to the
+    user, use its "row" value.
     """
     try:
         if max_rows < 1:

@@ -203,9 +203,8 @@ async def test_task_executing_host_preloads_tool_modules_before_activation(
 ) -> None:
     """Tool modules are imported at startup, not by the first task's tool setup.
 
-    The lazy import blocks the serving event loop for seconds, so it must be
-    done before this host can claim a task command, and while still a standby
-    so activation does not pay it either.
+    They must be imported before this host can claim a task command, and while
+    still a standby so activation does not pay the import either.
     """
     from xagent.core.tools.adapters.vibe.factory import ToolRegistry
 
@@ -236,7 +235,7 @@ async def test_task_executing_host_preloads_tool_modules_before_activation(
 async def test_web_only_host_skips_tool_module_preload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A shared-mode web host never executes tasks, so it pays no import cost."""
+    """A shared-mode web host never executes tasks, so it does not preload."""
     from xagent.core.tools.adapters.vibe.factory import ToolRegistry
 
     events: list[str] = []

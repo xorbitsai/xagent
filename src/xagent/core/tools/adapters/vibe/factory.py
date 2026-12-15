@@ -171,10 +171,24 @@ class ToolRegistry:
 
         Task-executing processes call this during startup, before they claim
         task commands. The imports are synchronous and pull in heavy optional
-        dependencies (document parsers, ML libraries); done lazily by the first
-        ``create_registered_tools`` call, they block the serving event loop for
-        seconds. Same import path and failure policy as the lazy call: a
-        failure is logged and the next ``create_registered_tools`` retries.
+        dependencies (document parsers, ML libraries). Left to the first
+        ``create_registered_tools`` call, they would run on the event loop of a
+        process that is already serving, and every other coroutine on that loop
+        would wait until they finish.
+
+        Callers run this on the event loop thread, the thread that performs the
+        lazy import, so module import-time behaviour is unchanged.
+
+        The cost depends on what the process has already imported. A standalone
+        worker (``xagent.web.worker``) has loaded none of the heavy dependencies
+        by then and pays the full import here, one to a few seconds. A process
+        that runs ``xagent.web.app`` (a combined host or a standby) has already
+        imported most of them through its API routes, so this adds tens of
+        milliseconds.
+
+        Same import path and failure policy as the lazy call: a failure is
+        logged, the modules are not marked imported, and the next
+        ``create_registered_tools`` call retries.
         """
         cls._import_tool_modules()
 

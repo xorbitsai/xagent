@@ -182,9 +182,9 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
         # only admission; without it the worker serves no persistent memory,
         # because acquisition never admits lazily.
         assert order.index("memory_admission") < order.index("accept")
-        # Tool modules are imported before the first claim: imported lazily by
-        # the first task, they would block this worker's event loop for seconds.
-        assert order.index("tool_preload") < order.index("dispatch")
+    # Tool modules are imported before the bridge starts, so before this
+    # worker can claim a task: imported lazily by the first task, they would
+    # block this worker's event loop for seconds.
     assert (
         order.index("host_hooks")
         < order.index("mcp_credentials")

@@ -2989,12 +2989,14 @@ async def _preload_channel_modules_in_standby() -> None:
 def _preload_tool_modules_for_task_execution() -> None:
     """Import every tool module before this process can execute a task.
 
-    Imported lazily, the first task's tool setup blocks the serving event loop
-    for seconds. This runs during startup instead: before uvicorn serves
-    requests, or while still a standby, so activation does not pay it either.
-    On the event loop thread, the thread that imports them when lazy, so module
-    import-time behaviour is unchanged. A web-only host never executes tasks and
-    skips it. Failures are logged and retried lazily by the tool factory.
+    Gated on ``consumes_task_commands()``: a combined host imports them before
+    uvicorn serves requests, a standby while still a standby, so activation
+    does not pay the import. Why and how: ``ToolRegistry.preload_tool_modules``.
+
+    A web-only host never executes tasks and skips this. Its first tool-catalog
+    request (``GET /api/tools/available``) still imports the tool modules
+    lazily, on the serving event loop. That import is small: importing this
+    module has already loaded most of the heavy dependencies they use.
     """
     from ..core.tools.adapters.vibe.factory import ToolRegistry
     from .services.task_execution_host import consumes_task_commands

@@ -250,7 +250,10 @@ def test_read_range_returns_values(monkeypatch):
     result = json.loads(google_sheets.google_sheets_read_range("sid", "Sheet1!A1:B2"))
 
     assert result["status"] == "success"
-    assert result["values"] == [["a", "b"], ["c", "d"]]
+    assert result["rows"] == [
+        {"row": 1, "values": ["a", "b"]},
+        {"row": 2, "values": ["c", "d"]},
+    ]
     assert result["truncated"] is False
 
 
@@ -267,7 +270,7 @@ def test_read_range_defaults_missing_values_key(monkeypatch):
     result = json.loads(google_sheets.google_sheets_read_range("sid", "Sheet1!A1:B2"))
 
     assert result["status"] == "success"
-    assert result["values"] == []
+    assert result["rows"] == []
     assert result["truncated"] is False
 
 
@@ -284,8 +287,36 @@ def test_read_range_caps_rows_and_flags_truncated(monkeypatch):
     )
 
     assert result["status"] == "success"
-    assert result["values"] == [["0"], ["1"], ["2"]]
+    assert [r["values"] for r in result["rows"]] == [["0"], ["1"], ["2"]]
     assert result["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    ("returned_range", "first"),
+    [
+        ("Sheet1!A2:E7", 2),
+        ("'Q4 issues'!$B$5:D", 5),
+        ("A10:C12", 10),
+        ("Sheet1", 1),
+    ],
+)
+def test_read_range_numbers_rows_from_the_returned_range(
+    monkeypatch, returned_range, first
+):
+    spreadsheets = Mock()
+    spreadsheets.values.return_value.get.return_value.execute.return_value = {
+        "range": returned_range,
+        "values": [["open"], [], ["open"]],
+    }
+    _mock_sheets_service(monkeypatch, spreadsheets)
+
+    result = json.loads(google_sheets.google_sheets_read_range("sid", "Sheet1"))
+
+    assert result["rows"] == [
+        {"row": first, "values": ["open"]},
+        {"row": first + 1, "values": []},
+        {"row": first + 2, "values": ["open"]},
+    ]
 
 
 @pytest.mark.parametrize("bad_max_rows", [0, -1])

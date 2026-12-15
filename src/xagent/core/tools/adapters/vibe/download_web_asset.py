@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from .....config import get_web_fetch_user_agent
 from ....file_ref import build_workspace_file_ref
 from ....utils.security import fetch_public_http_bytes
 from ....utils.svg import validate_svg_bytes
@@ -17,7 +18,6 @@ from ....workspace import TaskWorkspace
 from ...core.search_result_pages import search_result_page_refusal
 from ...core.web_content import (
     DEFAULT_MAX_CONTENT_BYTES,
-    DEFAULT_USER_AGENT,
     get_trusted_proxy_url,
     public_fetch_client,
 )
@@ -150,7 +150,7 @@ class DownloadWebAssetTool(AbstractBaseTool):
             response = await fetch_public_http_bytes(
                 client,
                 url,
-                headers={"User-Agent": DEFAULT_USER_AGENT},
+                headers={"User-Agent": get_web_fetch_user_agent()},
                 timeout=30,
                 max_content_bytes=self._max_content_bytes,
                 resource_name="remote asset",

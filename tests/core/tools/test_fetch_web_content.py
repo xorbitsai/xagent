@@ -128,6 +128,24 @@ class TestFetchWebContentTool:
         assert result["error"] is None
 
     @pytest.mark.asyncio
+    async def test_fetch_sends_the_configured_user_agent(self, fetch_tool, monkeypatch):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "ExampleBot/2.0")
+        response = _MockStreamResponse(
+            body=b"<html><body><p>ok</p></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+        with patch(
+            "httpx.AsyncClient.stream", return_value=_MockStreamContext(response)
+        ) as stream:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert result["success"] is True
+        assert stream.call_args.kwargs["headers"]["User-Agent"] == "ExampleBot/2.0"
+
+    @pytest.mark.asyncio
     async def test_fetch_discovers_exact_html_assets_when_requested(self, fetch_tool):
         html = """
         <html>

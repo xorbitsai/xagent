@@ -14,6 +14,7 @@ import html2text
 import httpx
 from bs4 import BeautifulSoup
 
+from ....config import get_web_fetch_user_agent
 from ...utils.egress_proxy import get_proxy_url as get_proxy_url
 from ...utils.egress_proxy import get_trusted_proxy_url as get_trusted_proxy_url
 from ...utils.public_network_proxy import PublicNetworkEgressProxy
@@ -22,7 +23,6 @@ from .search_result_pages import search_result_page_refusal
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 DEFAULT_MAX_CONTENT_BYTES = 10 * 1024 * 1024
 MAX_DISCOVERED_ASSETS = 50
 # Page furniture that carries no answer text. Dropped only when the caller asks
@@ -239,7 +239,7 @@ class WebContentFetcher:
 
         logger.info("Fetching webpage content from: %s", url)
 
-        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        headers = {"User-Agent": get_web_fetch_user_agent()}
         try:
             async with public_fetch_client(self._proxy_url) as client:
                 response = await fetch_public_http_bytes(

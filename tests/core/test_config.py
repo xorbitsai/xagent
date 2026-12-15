@@ -5800,3 +5800,27 @@ class TestFetchWebContentBudgetConfig:
         for bad in ("abc", "999", "-5"):
             monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", bad)
             assert config.get_fetch_web_content_max_chars() == 12_000
+
+
+class TestWebFetchUserAgentConfig:
+    def test_default_names_the_client_not_a_browser(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_WEB_FETCH_USER_AGENT", raising=False)
+        user_agent = config.get_web_fetch_user_agent()
+        assert user_agent == config.DEFAULT_WEB_FETCH_USER_AGENT
+        assert "XagentBot" in user_agent
+        assert "AppleWebKit" not in user_agent
+
+    def test_override_is_used_trimmed(self, monkeypatch):
+        monkeypatch.setenv(
+            "XAGENT_WEB_FETCH_USER_AGENT",
+            "  Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai)  ",
+        )
+        assert (
+            config.get_web_fetch_user_agent()
+            == "Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai)"
+        )
+
+    @pytest.mark.parametrize("value", ["", "   ", "Bot\r\nX-Injected: 1", "Bøt/1.0"])
+    def test_blank_or_unsendable_value_keeps_the_default(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", value)
+        assert config.get_web_fetch_user_agent() == config.DEFAULT_WEB_FETCH_USER_AGENT

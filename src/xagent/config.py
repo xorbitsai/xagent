@@ -414,6 +414,14 @@ FETCH_WEB_CONTENT_BUDGET = "XAGENT_FETCH_WEB_CONTENT_BUDGET"
 XINFERENCE_SAAS_VIDEO_ASYNC = "XAGENT_XINFERENCE_SAAS_VIDEO_ASYNC"
 FETCH_WEB_CONTENT_MAX_CHARS = "XAGENT_FETCH_WEB_CONTENT_MAX_CHARS"
 DEFAULT_FETCH_WEB_CONTENT_MAX_CHARS = 12_000
+WEB_FETCH_USER_AGENT = "XAGENT_WEB_FETCH_USER_AGENT"
+# Names the client honestly. A browser-like string draws CDN browser
+# challenges (a JavaScript check this fetcher cannot pass, so the site answers
+# 403), and a known crawler name such as ClaudeBot or Googlebot fails the
+# CDN's check that the request comes from that crawler's own servers.
+DEFAULT_WEB_FETCH_USER_AGENT = (
+    "Mozilla/5.0 (compatible; XagentBot/1.0; +https://xagent.co)"
+)
 TOOL_MAX_RECURSION_DEPTH = "XAGENT_TOOL_MAX_RECURSION_DEPTH"
 TOOL_MAX_FIELD_COUNT = "XAGENT_TOOL_MAX_FIELD_COUNT"
 MAX_TRACE_PAYLOAD_BYTES = "XAGENT_MAX_TRACE_PAYLOAD_BYTES"
@@ -5447,6 +5455,26 @@ def get_fetch_web_content_max_chars() -> int:
     return _get_positive_int_env(
         FETCH_WEB_CONTENT_MAX_CHARS, DEFAULT_FETCH_WEB_CONTENT_MAX_CHARS, minimum=1_000
     )
+
+
+def get_web_fetch_user_agent() -> str:
+    """User-Agent sent when tools fetch public web pages and assets.
+
+    Used by ``fetch_web_content``, search result page fetches and
+    ``download_web_asset``. Set ``XAGENT_WEB_FETCH_USER_AGENT`` to name a
+    deployment's own client. A blank value, or one with characters an HTTP
+    header cannot carry, falls back to the default.
+    """
+    value = (os.getenv(WEB_FETCH_USER_AGENT) or "").strip()
+    if not value:
+        return DEFAULT_WEB_FETCH_USER_AGENT
+    if not (value.isascii() and value.isprintable()):
+        logger.warning(
+            "Ignoring %s: it must be printable ASCII; using the default",
+            WEB_FETCH_USER_AGENT,
+        )
+        return DEFAULT_WEB_FETCH_USER_AGENT
+    return value
 
 
 def get_web_search_provider() -> str:

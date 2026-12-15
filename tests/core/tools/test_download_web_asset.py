@@ -87,6 +87,29 @@ async def test_download_web_asset_registers_exact_image(
 
 
 @pytest.mark.asyncio
+async def test_download_web_asset_sends_the_configured_user_agent(
+    workspace: TaskWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "ExampleBot/2.0")
+    content = _png_bytes()
+    response = httpx.Response(
+        200,
+        content=content,
+        headers={"content-type": "image/png"},
+        request=httpx.Request("GET", "https://brand.example/logo.png"),
+    )
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch(
+        "httpx.AsyncClient.stream", return_value=_ResponseContext(response)
+    ) as stream:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert result["success"] is True
+    assert stream.call_args.kwargs["headers"]["User-Agent"] == "ExampleBot/2.0"
+
+
+@pytest.mark.asyncio
 async def test_download_web_asset_validates_every_redirect_hop(
     workspace: TaskWorkspace,
     allow_public_test_hosts: AsyncMock,

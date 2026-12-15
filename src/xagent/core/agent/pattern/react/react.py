@@ -4801,7 +4801,7 @@ class ReActPattern(AgentPattern):
         # Order is what a provider's prefix cache sees: the tools every sender
         # has and the control tools first, connector tools, which differ by
         # sender, last. Two senders of a workspace then share the longest
-        # possible tool prefix. Stable within each group.
+        # possible tool prefix. Preserve the host priority of shared tools.
         connector_names = set(connector_tool_sources(tools))
         shared = [
             schema
@@ -4813,6 +4813,9 @@ class ReActPattern(AgentPattern):
             for schema in external_tools
             if schema.get("function", {}).get("name") in connector_names
         ]
+        # Connector discovery order can vary across runs. Order only the
+        # advertised schemas, leaving execution and deferred loading alone.
+        connectors.sort(key=lambda schema: schema["function"]["name"])
         return [
             *shared,
             *self._builtin_tool_schemas(

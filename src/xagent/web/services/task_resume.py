@@ -910,8 +910,13 @@ def restore_reply_prelease_sync(task_lease: TaskLease) -> bool:
     directs at tasks or task_interaction_requests.
 
     Public so a host holding a lease can hand it back to WAITING_FOR_USER
-    before ``execute_task(resume_reply=...)`` re-acquires it. Blocking: async
-    callers go through ``run_db_io_cancellation_safe``.
+    before ``execute_task(resume_reply=...)`` re-acquires it. The host must
+    have stopped its heartbeat and the lease must come from a WAITING_FOR_USER
+    pause: the release writes WAITING_FOR_USER whatever the prior status was.
+    ``False`` means ownership changed. The reply's run fence does not cover
+    the window before the re-claim: another reply on the same run can take
+    the lease, and the host's reply then settles as a lease race.
+    Blocking: async callers go through ``run_db_io_cancellation_safe``.
     """
     SessionLocal = get_session_local()
     with SessionLocal() as db:

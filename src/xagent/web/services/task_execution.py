@@ -5758,11 +5758,14 @@ async def resume_task_with_reply(
     Raises:
         ResumeReplyNotAcceptedError: the reply was not recorded, the run was
             not resumable, the injection was fenced, the policy is outside the
-            task's persisted authority or no actor identity could be bound, or
-            the run was cancelled (a cancelled run may already have recorded
-            the reply). With ``expected_run_id`` set, a run replaced after the
-            check leaves the delivery row PENDING for the caller to settle;
-            without it the row is settled as for any refused resume.
+            task's persisted authority or no actor identity could be bound
+            (only once the task was restored; otherwise that error propagates
+            as is), or the run was cancelled (a cancelled run may already have
+            recorded the reply). ``delivery_left_pending`` is True for every
+            refusal that wrote nothing to the delivery row, including a run
+            replaced after the ``expected_run_id`` check; without
+            ``expected_run_id`` that replacement settles the row as for any
+            refused resume.
         ResumeCheckpointMissingError: no checkpoint to resume from; the task
             was restored and not started over.
         TaskLeaseLostError: the task changed owner after the reply was accepted.
@@ -5776,10 +5779,14 @@ async def resume_task_with_reply(
         lambda: _read_resume_identity_sync(task_id)
     )
     if identity is None or identity[2] is None:
-        raise ResumeReplyNotAcceptedError("the task has no run to resume")
+        raise ResumeReplyNotAcceptedError(
+            "the task has no run to resume", delivery_left_pending=True
+        )
     owner_id, source, run_id, agent_config = identity
     if expected_run_id is not None and run_id != expected_run_id:
-        raise ResumeReplyNotAcceptedError("the task's run is no longer this one")
+        raise ResumeReplyNotAcceptedError(
+            "the task's run is no longer this one", delivery_left_pending=True
+        )
     if actor_resume_policy is not None and not policy_within_persisted_authority(
         actor_resume_policy,
         persisted_identity=mcp_runtime_authorization_policy_identity(agent_config),
@@ -5789,7 +5796,8 @@ async def resume_task_with_reply(
         ),
     ):
         raise ResumeReplyNotAcceptedError(
-            "the actor policy is outside the task's persisted authority"
+            "the actor policy is outside the task's persisted authority",
+            delivery_left_pending=True,
         )
     interaction_read = await run_db_io_cancellation_safe(
         lambda: active_interaction_id_sync(task_id)
@@ -5809,7 +5817,9 @@ async def resume_task_with_reply(
     else:
         assert_never(interaction_read)
     if not background_task_manager.reserve_resume(task_id):
-        raise ResumeReplyNotAcceptedError("the task already has a resume in progress")
+        raise ResumeReplyNotAcceptedError(
+            "the task already has a resume in progress", delivery_left_pending=True
+        )
     outcome = ResumeRunOutcome()
     run_mismatch: list[bool] = []
     bg_task: asyncio.Task[None] | None = None
@@ -5855,7 +5865,8 @@ async def resume_task_with_reply(
     if run_mismatch:
         raise ResumeReplyNotAcceptedError(
             "the task's run changed during the resume; the reply's delivery "
-            "is left pending for the caller"
+            "is left pending for the caller",
+            delivery_left_pending=True,
         )
     error = outcome.error or (unexpected if isinstance(unexpected, Exception) else None)
     if isinstance(error, _ResumeCheckpointMissingError) and outcome.restored:
@@ -5864,7 +5875,11 @@ async def resume_task_with_reply(
         error, (_DeferredInjectionRejectedRetryableError, InputReviewRejected)
     ):
         raise ResumeReplyNotAcceptedError(str(error)) from error
-    if isinstance(error, ActorResumeIdentityUnavailable) and actor_resume_policy:
+    if (
+        isinstance(error, ActorResumeIdentityUnavailable)
+        and actor_resume_policy
+        and outcome.restored
+    ):
         raise ResumeReplyNotAcceptedError(str(error)) from error
     if error is not None:
         raise error

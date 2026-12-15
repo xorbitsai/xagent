@@ -464,9 +464,35 @@ async def test_a_fresh_claim_that_loses_the_lease_race_is_not_marked_unknown(
         delivery_claimed_fresh=True,
     )
 
-    with pytest.raises(ResumeReplyNotAcceptedError):
+    with pytest.raises(ResumeReplyNotAcceptedError) as raised:
         await _resume(db_session, task_id, _agent(), reply=fresh)
 
+    assert raised.value.delivery_left_pending is False
+    assert _delivery(db_session, task_id) == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_fenced_reply_that_loses_the_claim_to_the_same_run_settles_its_row(
+    db_session,
+):
+    task_id = _waiting_task(db_session)
+    task = _row(db_session, task_id)
+    task.runner_id = "other-runner"
+    task.status = TaskStatus.RUNNING
+    task.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    run_id = task.run_id
+    db_session.commit()
+    reply = ResumeReply(
+        execution_message="approve",
+        turn_id=TURN_ID,
+        run_id=run_id,
+        delivery_claimed_fresh=True,
+    )
+
+    with pytest.raises(ResumeReplyNotAcceptedError) as raised:
+        await _resume(db_session, task_id, _agent(), reply=reply)
+
+    assert raised.value.delivery_left_pending is False
     assert _delivery(db_session, task_id) == "failed"
 
 
@@ -596,7 +622,7 @@ async def test_a_fenced_reply_whose_run_is_replaced_says_its_delivery_is_pending
 
     with (
         patch("xagent.web.services.agent_service_manager.get_agent_manager") as manager,
-        pytest.raises(ResumeReplyNotAcceptedError, match="left pending"),
+        pytest.raises(ResumeReplyNotAcceptedError, match="left pending") as raised,
     ):
         await _resume(
             db_session,
@@ -607,6 +633,7 @@ async def test_a_fenced_reply_whose_run_is_replaced_says_its_delivery_is_pending
         )
 
     manager.return_value.rebind_actor_policy.assert_not_called()
+    assert raised.value.delivery_left_pending is True
     assert _delivery(db_session, task_id) == DELIVERY_PENDING
 
 
@@ -622,11 +649,18 @@ async def test_a_policy_for_another_run_is_refused_before_any_rebind(db_session)
 
     with (
         patch("xagent.web.services.agent_service_manager.get_agent_manager") as manager,
-        pytest.raises(ResumeReplyNotAcceptedError, match="no longer this one"),
+        pytest.raises(
+            ResumeReplyNotAcceptedError, match="no longer this one"
+        ) as raised,
     ):
         await _resume(db_session, task_id, _agent(), reply=reply)
 
     manager.return_value.rebind_actor_policy.assert_not_called()
+    assert raised.value.delivery_left_pending is True
+    row = _row(db_session, task_id)
+    assert row.status == TaskStatus.WAITING_FOR_USER
+    assert row.lease_attempt_id is None
+    assert _delivery(db_session, task_id) == DELIVERY_PENDING
 
 
 @pytest.mark.asyncio
@@ -660,10 +694,13 @@ async def test_a_policy_outside_the_persisted_authority_is_refused_untouched(
 
     with (
         patch("xagent.web.services.agent_service_manager.get_agent_manager") as manager,
-        pytest.raises(ResumeReplyNotAcceptedError, match="persisted authority"),
+        pytest.raises(
+            ResumeReplyNotAcceptedError, match="persisted authority"
+        ) as raised,
     ):
         await _resume(db_session, task_id, agent, reply=reply)
 
+    assert raised.value.delivery_left_pending is True
     manager.return_value.rebind_actor_policy.assert_not_called()
     agent.post_user_message.assert_not_awaited()
     row = _row(db_session, task_id)
@@ -712,10 +749,11 @@ async def test_an_unavailable_actor_identity_is_not_accepted_and_restores_the_ta
             "_bind_actor_resume_execution_identity",
             side_effect=task_execution_service.ActorResumeIdentityUnavailable("none"),
         ),
-        pytest.raises(ResumeReplyNotAcceptedError, match="none"),
+        pytest.raises(ResumeReplyNotAcceptedError, match="none") as raised,
     ):
         await _resume(db_session, task_id, _agent(), reply=reply)
 
+    assert raised.value.delivery_left_pending is False
     row = _row(db_session, task_id)
     assert row.status == TaskStatus.WAITING_FOR_USER
     assert row.lease_attempt_id is None
@@ -762,3 +800,28 @@ async def test_a_released_prelease_hands_over_to_the_reply_resume(db_session):
     manager.return_value.rebind_actor_policy.assert_called_once_with(task_id, _POLICY)
     assert _delivery(db_session, task_id) == DELIVERY_COMPLETED
     assert _row(db_session, task_id).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_an_unavailable_identity_whose_restore_failed_is_not_called_not_accepted(
+    db_session,
+):
+    task_id = _waiting_task(db_session, agent_config=_ACTOR_CONFIG)
+    reply = ResumeReply(
+        execution_message="approve", turn_id=TURN_ID, actor_resume_policy=_POLICY
+    )
+
+    with (
+        patch.object(
+            task_execution_service,
+            "_bind_actor_resume_execution_identity",
+            side_effect=task_execution_service.ActorResumeIdentityUnavailable("none"),
+        ),
+        patch.object(
+            task_execution_service,
+            "_restore_resumed_task_lease_to_prior_status",
+            return_value=False,
+        ),
+        pytest.raises(task_execution_service.ActorResumeIdentityUnavailable),
+    ):
+        await _resume(db_session, task_id, _agent(), reply=reply)

@@ -1626,14 +1626,22 @@ class ResumeReply:
     delivery_claimed_fresh: bool = False
     # Refuses the reply when the task's run is no longer this one.
     run_id: str | None = None
-    # The policy the original turn bound; the resumed run binds its own new
-    # lease attempt's execution identity to it.
+    # Recomputed by the host from current state, as the resume resolver does;
+    # checked against the persisted owner and stdio authority, never replayed.
     actor_resume_policy: MCPActorAuthorizationPolicy | None = None
 
 
 class ResumeReplyNotAcceptedError(RuntimeError):
     """The reply was not recorded, or this call did not run the resume (for
-    example another worker holds the lease). Quota refusals return a status dict."""
+    example another worker holds the lease). Quota refusals return a status dict.
+
+    ``delivery_left_pending`` is True when nothing was written to the reply's
+    delivery row: the host settles it. When False the row is already settled.
+    """
+
+    def __init__(self, message: str = "", *, delivery_left_pending: bool = False):
+        super().__init__(message)
+        self.delivery_left_pending = delivery_left_pending
 
 
 class ResumeCheckpointMissingError(RuntimeError):
@@ -4457,8 +4465,10 @@ class AgentServiceManager:
                 fenced as retryable (the task is then paused), its
                 ``actor_resume_policy`` is outside the task's persisted
                 authority or no actor identity could be bound, or its
-                ``run_id`` no longer matches. When the run changes after the
-                claim, the delivery row is left PENDING for the caller.
+                ``run_id`` no longer matches. ``delivery_left_pending`` on the
+                error says whether the delivery row is untouched (PENDING, the
+                caller settles it) or already settled; an identity-unavailable
+                refusal marks it ``failed`` once the task was restored.
             ResumeCheckpointMissingError: ``resume_reply`` has no checkpoint
                 to resume from; the task was restored, not started over.
             TaskLeaseLostError: the task changed owner after the reply was

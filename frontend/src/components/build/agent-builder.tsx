@@ -301,6 +301,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [logoUrl, setLogoUrl] = useState<string | null>(null)  // Existing logo URL
   const [logoRemoved, setLogoRemoved] = useState(false)  // User explicitly cleared the logo
   const [isCreating, setIsCreating] = useState(false)
+  // Whether the assistant is replying: the chat reports it to the page. On the
+  // create page the Create button waits for the reply to end.
+  const [assistantReplying, setAssistantReplying] = useState(false)
   const [isOptimizing, setIsOptimizing] = useState(false)
   const [loadingAgent, setLoadingAgent] = useState(false)
   const [originalData, setOriginalData] = useState<any>(null)
@@ -912,8 +915,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // A rollback request is in flight: it either ends in a reload (which takes
   // over the wait) or ends without rolling back (which lets the pushes in).
   const rollbackInFlightRef = useRef(false)
-  // The user's own Create request is in flight; see onUpdateConfig.
-  const createInFlightRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
@@ -1758,7 +1759,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
     setIsCreating(true)
     saveInFlightRef.current = isEditMode
-    createInFlightRef.current = !isEditMode
 
     try {
       // Convert logo to base64 if provided; an empty string tells the
@@ -1904,10 +1904,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           } else {
             pendingCreationDialogRef.current = true
           }
-          // Record the id before the next render, so an assistant result that
-          // arrives between this block and the effect that syncs the ref sees
-          // the agent the user created.
-          localAgentIdRef.current = savedAgent.id.toString()
           setLocalAgentId(savedAgent.id.toString())
 
           // Silently update URL to include ID so refreshing works
@@ -1930,7 +1926,6 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       console.error("Failed to save agent:", error)
       toast.error(t("builds.editor.error.unknown"))
     } finally {
-      createInFlightRef.current = false
       // Whatever the assistant pushed during the save goes in after the
       // response was applied (or into the current form if the save failed),
       // so it stays unsaved. If a load or a rollback request is still pending
@@ -2319,7 +2314,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
               <Button
                 onClick={handleCreate}
-                disabled={isCreating || loadingAgent || loadFailed || (isEditMode && !isDirty)}
+                disabled={isCreating || loadingAgent || loadFailed || (isEditMode ? !isDirty : assistantReplying)}
               >
                 {isCreating
                   ? isEditMode
@@ -3397,16 +3392,18 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               name, description, instructions, executionMode, suggestedPrompts,
               modelConfig, selectedKbs, selectedSkills, selectedToolCategories
             }}
+            onReplyingChange={setAssistantReplying}
+            sendBlocked={isCreating && !isEditMode}
             onUpdateConfig={(updates) => {
               const openAgentId = localAgentIdRef.current
               // Only an agent the assistant created is entered from the create
               // page; every other agent it names gets a notice and nothing moves.
-              // While the user's own Create is in flight, an agent the assistant
-              // creates only gets a notice; which agent the page ends up opening
-              // is decided by the result of the user's own Create.
+              // This mirrors BuilderPageAgent.follow_created on the server. The
+              // two stay in step because the user's own Create never runs while
+              // a reply is running on this page.
               const namesOtherAgent =
                 updates.id !== undefined &&
-                (openAgentId ? String(updates.id) !== openAgentId : !updates.created || createInFlightRef.current)
+                (openAgentId ? String(updates.id) !== openAgentId : !updates.created)
               if (namesOtherAgent) {
                 announceOtherAgentUpdate(
                   updates.id as number | string,

@@ -755,5 +755,4 @@ describe("AgentBuilderChat", () => {
 
     expect(lastReplying(onReplyingChange)).toBe(true)
   })
-
 })

@@ -109,9 +109,14 @@ interface AgentBuilderChatProps {
    * assistant's turn ends, so the page knows whether a reply is running.
    */
   onReplyingChange?: (replying: boolean) => void
+  /**
+   * True while the user's own Create is in flight on the create page. The
+   * chat sends nothing then, from the input or from a clarification form.
+   */
+  sendBlocked?: boolean
 }
 
-export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [], onReplyingChange }: AgentBuilderChatProps) {
+export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions, toolCategories = [], onReplyingChange, sendBlocked = false }: AgentBuilderChatProps) {
   const { t } = useI18n()
   const { token } = useAuth()
   const [messages, setMessages] = useState<Message[]>([])
@@ -176,7 +181,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
   }, [messages])
 
   const handleSendMessage = useCallback(async (text: string, files?: File[], metadata?: ClarificationSendMetadata) => {
-    if ((!text.trim() && (!files || files.length === 0)) || isLoading) return false
+    if ((!text.trim() && (!files || files.length === 0)) || isLoading || sendBlocked) return false
 
     let displayMessage: string | React.ReactNode = text || t("chatPage.clarification.uploadedFiles")
     if (files && files.length > 0) {
@@ -567,7 +572,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
       return false
     }
     return true
-  }, [messages, isLoading, token, agentConfig, onUpdateConfig, setReplying])
+  }, [messages, isLoading, sendBlocked, token, agentConfig, onUpdateConfig, setReplying])
 
   const handleStop = () => {
     if (wsRef.current) {
@@ -604,10 +609,11 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                 const didSend = await handleSendMessage(text, files, meta)
                 if (!didSend) {
                   // Every false return means the payload never went out -
-                  // empty input, a send already in flight, upload failure, or
-                  // a connection setup throw - so "not_sent" is accurate and
-                  // the visitor can resubmit safely. The message is a
-                  // developer diagnostic, so it stays non-user-facing.
+                  // empty input, a send already in flight, the page blocking
+                  // sends, upload failure, or a connection setup throw - so
+                  // "not_sent" is accurate and the visitor can resubmit
+                  // safely. The message is a developer diagnostic, so it
+                  // stays non-user-facing.
                   throw createClarificationSendFailure(
                     "Failed to send interaction",
                     "not_sent",
@@ -627,7 +633,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
               setFiles([])
             }
           }}
-          isLoading={isLoading}
+          isLoading={isLoading || sendBlocked}
           hideConfig={true}
           compact={true}
           files={files}

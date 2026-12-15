@@ -109,12 +109,89 @@ vi.mock("@/components/task/task-conversation-panel", () => ({
   TaskConversationPanel: () => null,
 }))
 
-const chatProps = vi.hoisted(() => ({ current: null as null | { onUpdateConfig: (u: any) => void } }))
-vi.mock("@/components/build/agent-builder-chat", () => ({
-  AgentBuilderChat: (props: { onUpdateConfig: (u: any) => void }) => {
-    chatProps.current = props
-    return null
+type ChatTestProps = {
+  onUpdateConfig: (u: any) => void
+  onReplyingChange?: (replying: boolean) => void
+  sendBlocked?: boolean
+  agentConfig: { id?: number }
+}
+const chatProps = vi.hoisted(() => ({ current: null as null | ChatTestProps }))
+// What the page gave the chat on every render, for the tests about when the
+// chat is released.
+const chatRenders = vi.hoisted(() => ({
+  current: [] as Array<{ sendBlocked: boolean; id: number | undefined }>,
+}))
+// Most tests call the chat's callbacks directly; the ones about the user's
+// Create and an assistant reply use the real chat.
+const realChat = vi.hoisted(() => ({ current: false }))
+vi.mock("@/components/build/agent-builder-chat", async () => {
+  const actual = await vi.importActual<typeof import("@/components/build/agent-builder-chat")>(
+    "@/components/build/agent-builder-chat"
+  )
+  return {
+    ...actual,
+    AgentBuilderChat: (props: ChatTestProps) => {
+      chatProps.current = props
+      chatRenders.current.push({ sendBlocked: !!props.sendBlocked, id: props.agentConfig.id })
+      if (realChat.current) return <actual.AgentBuilderChat {...(props as any)} />
+      return null
+    },
+  }
+})
+vi.mock("@/components/chat/ChatInput", () => ({
+  ChatInput: ({
+    onSend,
+    isLoading,
+  }: {
+    onSend?: (message: string) => void | Promise<void>
+    isLoading?: boolean
+  }) => (
+    <div>
+      <span data-testid="input-busy">{String(!!isLoading)}</span>
+      <button type="button" onClick={() => onSend?.("chat input message")}>
+        send-chat-input
+      </button>
+    </div>
+  ),
+}))
+vi.mock("@/components/chat/ChatMessage", () => ({
+  ChatMessage: ({
+    onSendInteraction,
+  }: {
+    onSendInteraction?: (text: string, files?: File[], meta?: unknown) => Promise<void>
+  }) => {
+    const [status, setStatus] = React.useState("idle")
+    return (
+      <div>
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              await onSendInteraction?.("answer", [], {})
+              setStatus("sent")
+            } catch {
+              setStatus("not_sent")
+            }
+          }}
+        >
+          send-interaction
+        </button>
+        <span data-testid="interaction-status">{status}</span>
+      </div>
+    )
   },
+}))
+vi.mock("@/components/ui/scroll-area", () => ({
+  ScrollArea: React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
+    ({ children, ...props }, ref) => (
+      <div ref={ref} {...props}>
+        {children}
+      </div>
+    )
+  ),
+}))
+vi.mock("@/components/file/file-attachment", () => ({
+  FileAttachment: () => null,
 }))
 type HistoryProps = {
   onRolledBack: () => void
@@ -313,6 +390,7 @@ beforeEach(() => {
   toastMock.mockReset()
   toastMock.dismiss.mockReset()
   chatProps.current = null
+  chatRenders.current = []
   historyProps.current = null
   authUser.current = { id: "1", is_admin: false }
   ;(globalThis as any).WebSocket = vi.fn()
@@ -321,6 +399,7 @@ beforeEach(() => {
 
 afterEach(() => {
   realHistory.current = false
+  realChat.current = false
   window.history.replaceState(null, "", "/")
   cleanup()
   vi.restoreAllMocks()
@@ -1141,19 +1220,51 @@ describe("assistant edits that wait while loads, rollbacks and saves overlap", (
   })
 })
 
-describe("the assistant creating an agent while the user's own Create is in flight", () => {
+class MockSocket {
+  static OPEN = 1
+  static instances: MockSocket[] = []
+  readyState = 0
+  sent: Array<Record<string, unknown>> = []
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: string }) => void) | null = null
+  onerror: ((event?: unknown) => void) | null = null
+  onclose: (() => void) | null = null
+  constructor(public url: string) {
+    MockSocket.instances.push(this)
+  }
+  send(message: string) {
+    this.sent.push(JSON.parse(message))
+  }
+  close() {
+    this.readyState = 3
+    this.onclose?.()
+  }
+  open() {
+    this.readyState = MockSocket.OPEN
+    this.onopen?.()
+  }
+  frame(payload: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(payload) })
+  }
+}
+
+describe("on the create page, the user's Create and an assistant reply", () => {
   const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
-  const push = (update: Record<string, unknown>) =>
-    act(() => {
-      chatProps.current!.onUpdateConfig(update)
-    })
-  const readsOf = (id: number) =>
+  const toolEnd = (toolName: string, result: Record<string, unknown>, params: Record<string, unknown>) => ({
+    type: "trace_event",
+    event_id: `${toolName}-end`,
+    event_type: "tool_execution_end",
+    data: { tool_name: toolName, tool_params: params, result },
+  })
+  const createButton = () =>
+    screen.getByText(/builds\.editor\.header\.(create|creating)$/).closest("button") as HTMLButtonElement
+  const createPosts = () =>
     apiRequestMock.mock.calls.filter(
-      ([url, o]) => String(url).endsWith(`/api/agents/${id}`) && !(o as any)?.method
+      ([url, o]) => String(url).endsWith("/api/agents") && (o as any)?.method === "POST"
     ).length
 
-  // The user fills the create page and clicks Create; the POST is held.
-  const startCreate = async () => {
+  // The user fills the create page; the POST is held until the test answers it.
+  const openCreatePage = async () => {
     window.history.replaceState(null, "", "/build/new")
     installApi({ models: { general: 7 } })
     const base = apiRequestMock.getMockImplementation()!
@@ -1180,8 +1291,6 @@ describe("the assistant creating an agent while the user's own Create is in flig
     editor.textContent = "You are a new agent."
     fireEvent.input(editor)
     await waitFor(() => expect(generalSelect().value).toBe(String(DEFAULT_MODEL_ID)))
-    fireEvent.click(screen.getByText("builds.editor.header.create"))
-    await screen.findByText("builds.editor.header.creating")
     return {
       answerCreated: () =>
         act(async () =>
@@ -1192,64 +1301,111 @@ describe("the assistant creating an agent while the user's own Create is in flig
     }
   }
 
-  it.each([
-    ["a stored edit", { saved: true, description: "meant for 12" }],
-    ["a proposal", { saved: false, description: "meant for 12" }],
-  ])(
-    "the page does not enter the agent the assistant created, and %s for it never reaches the form of the agent the user created",
-    async (_label, update) => {
-      const create = await startCreate()
+  describe("with the real chat", () => {
+    beforeEach(() => {
+      realChat.current = true
+      MockSocket.instances = []
+      ;(globalThis as any).WebSocket = MockSocket
+    })
 
-      push({ id: 12, created: true, saved: true, name: "Assistant created 12", reportedAgentName: "Assistant created 12" })
-      expect(toastMock.mock.calls[0][0]).toBe("builds.editor.leave.agentCreated")
-      expect(window.location.pathname).toBe("/build/new")
-      expect(readsOf(12)).toBe(0)
+    const sendFromInput = async () => {
+      fireEvent.click(screen.getByText("send-chat-input"))
+      const ws = MockSocket.instances[MockSocket.instances.length - 1]
+      await act(async () => ws.open())
+      await waitFor(() => expect(ws.sent.length).toBeGreaterThan(0))
+      return ws
+    }
 
-      push({ id: 12, ...update })
-      expect(screen.queryByDisplayValue("meant for 12")).not.toBeInTheDocument()
+    it("never run at the same time: a running reply keeps Create off, and the agent the assistant creates is entered with its proposal in the form", async () => {
+      // A reply is running first.
+      await openCreatePage()
+      const ws = await sendFromInput()
+      expect(ws.sent[0].id).toBeUndefined()
+      expect(createButton()).toBeDisabled()
+      fireEvent.click(createButton())
+      expect(createPosts()).toBe(0)
+
+      act(() => ws.frame(toolEnd("create_agent", { status: "success", agent_id: 12, agent_name: "Assistant created 12" }, { name: "Assistant created 12" })))
+      await waitFor(() => expect(window.location.pathname).toBe("/build/12"))
+      act(() =>
+        ws.frame(toolEnd("update_agent", { status: "proposed", agent_id: 12, proposed: { description: "meant for 12" } }, { agent_id: 12, description: "raw" }))
+      )
+      await waitFor(() => expect(screen.getByDisplayValue("meant for 12")).toBeInTheDocument())
+    })
+
+    it("never run at the same time: a running Create blocks the input and the clarification form, and the next message names the agent it created", async () => {
+      const create = await openCreatePage()
+      fireEvent.click(createButton())
+      await screen.findByText("builds.editor.header.creating")
+      expect(createPosts()).toBe(1)
+
+      fireEvent.click(screen.getByText("send-chat-input"))
+      fireEvent.click(screen.getByText("send-interaction"))
+      await waitFor(() => expect(screen.getByTestId("interaction-status")).toHaveTextContent("not_sent"))
+      expect(screen.getByTestId("input-busy")).toHaveTextContent("true")
+      expect(MockSocket.instances).toHaveLength(0)
 
       await create.answerCreated()
       await waitFor(() => expect(window.location.pathname).toBe("/build/13"))
-      await waitFor(() => expect(screen.getByDisplayValue("User created 13")).toBeInTheDocument())
+      await waitFor(() => expect(screen.getByTestId("input-busy")).toHaveTextContent("false"))
 
-      expect(screen.queryByDisplayValue("meant for 12")).not.toBeInTheDocument()
-      expect(screen.queryByDisplayValue("Assistant created 12")).not.toBeInTheDocument()
-      expect(readsOf(12)).toBe(0)
-    }
-  )
-
-  it("an agent the assistant creates right after the user's Create returns is announced, not entered", async () => {
-    const create = await startCreate()
-    const realPushState = window.history.pushState.bind(window.history)
-    vi.spyOn(window.history, "pushState").mockImplementation((state, unused, url) => {
-      realPushState(state, unused, url)
-      if (String(url) === "/build/13") {
-        queueMicrotask(() => {
-          chatProps.current!.onUpdateConfig({ id: 12, created: true, saved: true, name: "Assistant created 12" })
-        })
-      }
+      const ws = await sendFromInput()
+      expect(ws.sent[0].id).toBe(13)
     })
-
-    await create.answerCreated()
-    await waitFor(() => expect(window.location.pathname).toBe("/build/13"))
-    await waitFor(() => expect(screen.getByDisplayValue("User created 13")).toBeInTheDocument())
-
-    expect(readsOf(12)).toBe(0)
-    expect(readsOf(13)).toBeGreaterThan(0)
-    expect(screen.queryByDisplayValue("Assistant created 12")).not.toBeInTheDocument()
-    expect(toastMock.mock.calls.some(([m]) => m === "builds.editor.leave.agentCreated")).toBe(true)
   })
 
-  it("once the user's Create has ended without an agent, an agent the assistant creates is entered", async () => {
-    const create = await startCreate()
-    await create.failCreate()
-    await waitFor(() => expect(screen.queryByText("builds.editor.header.creating")).not.toBeInTheDocument())
-    expect(window.location.pathname).toBe("/build/new")
+  describe("with the chat's props recorded", () => {
+    const rendersAfter = (start: number) => chatRenders.current.slice(start)
 
-    push({ id: 12, created: true, saved: true, name: "Assistant created 12" })
+    it.each([
+      ["succeeds", true],
+      ["fails", false],
+    ])("the chat is released in the render that opens the created agent, or when the Create %s", async (_label, succeeds) => {
+      const create = await openCreatePage()
+      const start = chatRenders.current.length
+      fireEvent.click(createButton())
+      await screen.findByText("builds.editor.header.creating")
 
-    expect(window.location.pathname).toBe("/build/12")
-    expect(screen.getByDisplayValue("Assistant created 12")).toBeInTheDocument()
-    await waitFor(() => expect(readsOf(12)).toBeGreaterThan(0))
+      if (succeeds) await create.answerCreated()
+      else await create.failCreate()
+      await waitFor(() => expect(screen.queryByText("builds.editor.header.creating")).not.toBeInTheDocument())
+
+      const renders = rendersAfter(start)
+      expect(renders[0].sendBlocked).toBe(true)
+      expect(renders[renders.length - 1]).toEqual({ sendBlocked: false, id: succeeds ? 13 : undefined })
+      if (succeeds) {
+        // No render has the chat released while the page has no agent yet.
+        expect(renders.some((r) => !r.sendBlocked && r.id === undefined)).toBe(false)
+      }
+    })
+  })
+})
+
+describe("on an open agent, a reply and Update", () => {
+  it("a reply leaves Update alone", async () => {
+    installApi({ models: { general: 7 } })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    fireEvent.change(nameBox(), { target: { value: "Renamed" } })
+
+    act(() => chatProps.current!.onReplyingChange!(true))
+
+    expect(updateButton().closest("button")).toBeEnabled()
+  })
+
+  it("Update leaves the chat alone", async () => {
+    installApi({ models: { general: 7 } })
+    const base = apiRequestMock.getMockImplementation()!
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+      o?.method === "PUT" ? new Promise<Response>(() => {}) : base(url, o)
+    )
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    fireEvent.change(nameBox(), { target: { value: "Renamed" } })
+
+    fireEvent.click(updateButton())
+    await screen.findByText("builds.editor.header.updating")
+
+    expect(chatProps.current!.sendBlocked).toBe(false)
   })
 })

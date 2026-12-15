@@ -684,6 +684,27 @@ describe("assistant edits to the open agent go into the form, not the database",
     })
   })
 
+  it("a push made while a save and a failed rollback overlap waits for the save and stays unsaved", async () => {
+    await open()
+    fireEvent.change(screen.getByDisplayValue("Seed Test Agent"), { target: { value: "My edit" } })
+    const save = holdSave()
+    fireEvent.click(updateButton())
+    await screen.findByText("builds.editor.header.updating")
+    await openHistory()
+    act(() => historyProps.current!.onRollbackStarted())
+    backToForm()
+    push({ name: "from assistant" })
+
+    act(() => historyProps.current!.onRollbackFailed())
+    expect(screen.queryByDisplayValue("from assistant")).not.toBeInTheDocument()
+
+    await act(async () => save.release())
+
+    await waitFor(() => expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument())
+    expect(confirmLeave()).toBe(true)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+  })
+
   describe("a form that does not belong to the agent the page points at", () => {
     const failFirstRead = (id: number) => {
       const base = apiRequestMock.getMockImplementation()!

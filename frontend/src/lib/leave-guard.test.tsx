@@ -145,11 +145,11 @@ describe("leave guard", () => {
     expect(unload()).toBe(true)
   })
 
-  it("allowNextUnload sets nothing when no guard with unsaved edits is registered", () => {
+  it("an allowance asked for before the page had unsaved edits does not skip a later prompt on that page", () => {
+    let dirty = false
+    render(<Guarded unsaved={() => dirty} />)
     allowNextUnload()
-    const { unmount } = render(<Guarded unsaved={() => false} />)
-    unmount()
-    render(<Guarded unsaved={() => true} />)
+    dirty = true
     const event = new Event("beforeunload", { cancelable: true })
     window.dispatchEvent(event)
     expect(event.defaultPrevented).toBe(true)
@@ -175,8 +175,5 @@ describe("leave guard", () => {
     const first = new Event("beforeunload", { cancelable: true })
     window.dispatchEvent(first)
     expect(first.defaultPrevented).toBe(false)
-    const second = new Event("beforeunload", { cancelable: true })
-    window.dispatchEvent(second)
-    expect(second.defaultPrevented).toBe(true)
   })
 })

@@ -896,10 +896,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // The assistant's edits to the open agent are not saved by the server: they
   // are pushed into the form and the user saves them with Update. While the
   // page is loading that agent (the first load, a reload after a rollback,
-  // the load that follows entering a created agent) the form is about to be
-  // replaced, so pushes wait in order and are applied once the load lands.
-  // When a load fails and the form belongs to some other agent, they keep
-  // waiting for Retry instead of being applied to the wrong form.
+  // the load that follows entering a created agent) or saving it, the form is
+  // about to be replaced, so pushes wait in order. When a load fails and the
+  // form belongs to some other agent, they keep waiting for Retry instead of
+  // being applied to the wrong form. Pushes go in only when none of these is
+  // pending, whichever of them ends last lets them in.
   const loadInFlightRef = useRef(false)
   const pendingPushesRef = useRef<Partial<AgentConfig>[]>([])
   const loadFailedRef = useRef(false)
@@ -914,11 +915,20 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     pendingPushesRef.current = []
     pending.forEach(applyFormUpdates)
   }
+  const pageBusy = () => loadInFlightRef.current || loadFailedRef.current || saveInFlightRef.current
+  // The waiting pushes go into the form only once nothing is about to replace
+  // it: no load in flight, no failed load waiting for Retry, no save in flight.
+  // Whichever of those ends last lets them in.
+  const flushPendingPushesIfIdle = () => {
+    if (pageBusy()) return
+    flushPendingPushes()
+  }
   // The rollback request ended without rolling back: no reload is coming, so
-  // the waiting pushes go into the form as it is.
+  // the waiting pushes go into the form as it is, unless a save is still in
+  // flight (its end lets them in).
   const settleRollbackFailed = () => {
     loadInFlightRef.current = false
-    flushPendingPushes()
+    flushPendingPushesIfIdle()
   }
   const requestReload = () => {
     loadInFlightRef.current = true
@@ -942,9 +952,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       // for the same agent (the waiting pushes go into it), not for another.
       const settleFailedLoad = () => {
         loadInFlightRef.current = false
-        // The form still belongs to this agent, so the pushes go into it.
+        // The form still belongs to this agent, so the pushes go into it
+        // (unless a save is still in flight; its end lets them in).
         if (String(originalDataRef.current?.id) === localAgentId) {
-          flushPendingPushes()
+          flushPendingPushesIfIdle()
         } else {
           loadFailedRef.current = true
           setLoadFailed(true)
@@ -1000,9 +1011,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           // at save time. A successful load overwrites this with the live count.
           setHasSshBindings(rawToolCategories.includes("ssh"))
           // Same synchronous block: nothing can slip between the form being
-          // set and the waiting pushes landing on it.
-          flushPendingPushes()
+          // set and the waiting pushes landing on it. If a save is still in
+          // flight, its end lets them in instead.
           loadInFlightRef.current = false
+          flushPendingPushesIfIdle()
 
           // Admin inspecting someone else's agent: the mount-time /api/mcp/servers
           // fetch returned the admin's own servers, so the owner's mcp: entries have
@@ -1909,7 +1921,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       // so it stays unsaved.
       if (saveInFlightRef.current) {
         saveInFlightRef.current = false
-        if (!loadInFlightRef.current && !loadFailedRef.current) flushPendingPushes()
+        flushPendingPushesIfIdle()
       }
       setIsCreating(false)
     }
@@ -3400,7 +3412,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 applyFormUpdates(updates)
                 return
               }
-              if (loadInFlightRef.current || loadFailedRef.current || saveInFlightRef.current) {
+              if (pageBusy()) {
                 pendingPushesRef.current.push(updates)
                 return
               }

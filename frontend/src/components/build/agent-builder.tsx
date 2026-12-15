@@ -2352,7 +2352,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               {isEditMode && originalData?.status === "published" && (
                 <Button
                   variant="secondary"
-                  onClick={() => router.push(getAgentTaskHref(localAgentId))}
+                  onClick={() => {
+                    if (!confirmLeave()) return
+                    router.push(getAgentTaskHref(localAgentId))
+                  }}
                   disabled={isCreating || loadingAgent || publishBlockedByEdits || failedStagedTriggers.length > 0 || createdWebhookSecrets.length > 0}
                   title={publishBlockedByEdits ? t("builds.editor.header.saveBeforeChat") : undefined}
                 >

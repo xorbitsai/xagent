@@ -649,6 +649,30 @@ describe("assistant edits to the open agent go into the form, not the database",
     expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
   })
 
+  it("the Chat button asks before leaving while an assistant edit is still waiting", async () => {
+    installApi({ models: { general: 7 }, status: "published" })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    await openHistory()
+    act(() => historyProps.current!.onRollbackStarted())
+    backToForm()
+    push({ name: "waiting" })
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+    const chat = screen.getByText("builds.editor.header.startChat").closest("button")!
+    expect(chat).toBeEnabled()
+    const taskHref = `/task?agent=${AGENT_ID}`
+
+    confirmSpy.mockReturnValue(false)
+    fireEvent.click(chat)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(routerPush).not.toHaveBeenCalledWith(taskHref)
+
+    confirmSpy.mockReturnValue(true)
+    fireEvent.click(chat)
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(routerPush).toHaveBeenCalledWith(taskHref)
+  })
+
   it("a rollback that fails puts the waiting push into the form as it is", async () => {
     await open()
     await openHistory()

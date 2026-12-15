@@ -108,7 +108,8 @@ _STORED_TOOL_CATEGORIES_FIELD = Field(
     default=None,
     description=(
         "Stored non-connector tool categories; only meaningful when status is "
-        "``success``. ``null`` means unconfigured (every default tool)."
+        "``success`` or ``proposed`` (on ``proposed``, the categories placed in "
+        "the editor). ``null`` means unconfigured (every default tool)."
     ),
 )
 

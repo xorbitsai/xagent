@@ -1472,6 +1472,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // the open agent is already stored, so the baseline is re-read from the
   // server (form fields untouched): the user's own unsaved edits stay unsaved,
   // the assistant's do not.
+  // Until the re-read returns, the page may still count the assistant's change
+  // as unsaved: leaving asks once more, nothing is lost.
   const baselineRequestRef = useRef(0)
   const refreshSavedBaseline = async (agentId: string) => {
     const request = ++baselineRequestRef.current
@@ -3314,6 +3316,14 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   localAgentIdRef.current = id
                 }
                 setLocalAgentId(id)
+                // The address follows the page: it changes exactly when the
+                // create page enters the agent the assistant created.
+                if (!openAgentId) {
+                  const path = window.location.pathname
+                  if (path === "/build/new" || path === "/build") {
+                    window.history.replaceState(null, "", `/build/${id}`)
+                  }
+                }
               }
               if (updates.name !== undefined) setName(updates.name);
               if (updates.description !== undefined) setDescription(updates.description);

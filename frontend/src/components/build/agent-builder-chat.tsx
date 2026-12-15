@@ -418,14 +418,6 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                       if (Object.keys(configUpdates).length > 0) {
                         onUpdateConfig(configUpdates);
                       }
-
-                      // Update URL if agent was created
-                      if (result.agent_id) {
-                        const currentUrl = window.location.pathname;
-                        if (currentUrl === '/build/new' || currentUrl === '/build') {
-                          window.history.replaceState(null, '', `/build/${result.agent_id}`);
-                        }
-                      }
                     }
                   }
                 }

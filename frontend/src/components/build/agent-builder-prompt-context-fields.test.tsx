@@ -500,19 +500,6 @@ describe("AgentBuilder prompt context fields", () => {
     expect(nameInputs().map((input) => input.value)).toEqual(["order_ref"])
   })
 
-  it("does not treat an assistant update from the new-agent page as a switch", async () => {
-    installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
-    await renderNewAgent()
-    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
-
-    fireEvent.click(addButton())
-    fireEvent.change(nameInputs()[0], { target: { value: "typed_field" } })
-    act(() => staleOnUpdateConfig({ id: 6 }))
-
-    expect(nameInputs().map((input) => input.value)).toEqual(["typed_field"])
-    expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/6"))).toBe(false)
-  })
-
   it("keeps rows when a same-agent update follows the create before its load settles", async () => {
     installApi([])
     await renderNewAgent()

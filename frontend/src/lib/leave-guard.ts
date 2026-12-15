@@ -29,6 +29,9 @@ let unloadAllowed = false
  * the allowance, to be called when the navigation did not happen after all.
  */
 export function allowNextUnload(): () => void {
+  // Without unsaved edits there is no prompt to skip, and nothing would
+  // consume the allowance.
+  if (!active || !active.hasUnsaved()) return () => {}
   unloadAllowed = true
   return () => {
     unloadAllowed = false

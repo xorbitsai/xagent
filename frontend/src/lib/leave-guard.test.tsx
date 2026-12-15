@@ -144,4 +144,14 @@ describe("leave guard", () => {
     withdraw()
     expect(unload()).toBe(true)
   })
+
+  it("allowNextUnload sets nothing when no guard with unsaved edits is registered", () => {
+    allowNextUnload()
+    const { unmount } = render(<Guarded unsaved={() => false} />)
+    unmount()
+    render(<Guarded unsaved={() => true} />)
+    const event = new Event("beforeunload", { cancelable: true })
+    window.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+  })
 })

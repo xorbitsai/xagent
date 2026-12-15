@@ -455,6 +455,16 @@ describe("AgentBuilderChat", () => {
     expect(updates.find((arg) => arg?.id !== undefined)?.created).toBe(created)
   })
 
+  it.each(["create_agent", "update_agent"])("a %s result does not touch the address bar", async (toolName) => {
+    window.history.replaceState(null, "", "/build/new")
+    try {
+      await emitAgentToolEnd(vi.fn(), { name: "Agent" }, null, toolName)
+      expect(window.location.pathname).toBe("/build/new")
+    } finally {
+      window.history.replaceState(null, "", "/")
+    }
+  })
+
   it.each([
     ["the name the result reports", { agent_name: "Reported" }, "Reported"],
     ["no name when the result has none", {}, undefined],

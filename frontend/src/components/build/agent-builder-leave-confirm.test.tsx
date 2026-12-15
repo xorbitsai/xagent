@@ -292,6 +292,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  window.history.replaceState(null, "", "/")
   cleanup()
   vi.restoreAllMocks()
 })
@@ -422,7 +423,8 @@ describe("builder no longer follows the assistant to another agent", () => {
     expect(routerPush).not.toHaveBeenCalled()
   })
 
-  it("on the create page, an existing agent the assistant edited gets a notice and the draft stays", async () => {
+  it("on the create page, an existing agent the assistant edited gets a notice, the draft and the address stay, and a created agent is then entered", async () => {
+    window.history.replaceState(null, "", "/build/new")
     installApi({ models: { general: 7 } })
     render(<AgentBuilder />)
     await waitFor(() => expect(chatProps.current).not.toBeNull())
@@ -435,6 +437,12 @@ describe("builder no longer follows the assistant to another agent", () => {
     expect(screen.getByDisplayValue("My draft")).toBeInTheDocument()
     expect(screen.queryByDisplayValue("Existing")).not.toBeInTheDocument()
     expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/12"))).toBe(false)
+    expect(window.location.pathname).toBe("/build/new")
+
+    push({ id: 13, name: "Fresh agent", created: true })
+
+    expect(window.location.pathname).toBe("/build/13")
+    expect(screen.getByDisplayValue("Fresh agent")).toBeInTheDocument()
   })
 
   it("on the create page, an agent the assistant created is entered", async () => {
@@ -505,5 +513,38 @@ describe("an assistant edit to the open agent is already stored", () => {
     expect(screen.getByDisplayValue("My own description")).toBeInTheDocument()
     expect(confirmLeave()).toBe(true)
     expect(confirmSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("ignores a baseline re-read that returns after a save", async () => {
+    installApi({ models: { general: 7 } })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    const base = apiRequestMock.getMockImplementation()!
+    let release: (() => void) | undefined
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+      if (String(url).endsWith(`/api/agents/${AGENT_ID}`) && !o?.method && !release) {
+        // The re-read the assistant's edit triggers: answered late, with the pre-save content.
+        return new Promise<Response>((resolve) => {
+          release = () => resolve(base(url, o))
+        })
+      }
+      return base(url, o)
+    })
+
+    act(() => {
+      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: "Renamed" })
+    })
+    await waitFor(() => expect(release).toBeDefined())
+    fireEvent.click(updateButton())
+    await waitFor(() => expect(updateButton()).toBeDisabled())
+
+    await act(async () => {
+      release!()
+    })
+    await act(async () => {})
+
+    expect(updateButton()).toBeDisabled()
+    expect(confirmLeave()).toBe(true)
+    expect(confirmSpy).not.toHaveBeenCalled()
   })
 })

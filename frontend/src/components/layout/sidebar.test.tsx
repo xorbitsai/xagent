@@ -1035,7 +1035,6 @@ describe("Sidebar teammate conversations", () => {
     let confirm: ReturnType<typeof vi.spyOn>
     beforeEach(() => {
       confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
-      allowNextUnload()() // earlier logout tests in this file leave an allowance behind
     })
     afterEach(() => vi.restoreAllMocks())
 
@@ -1107,6 +1106,19 @@ describe("Sidebar teammate conversations", () => {
         await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
         expect(confirm).toHaveBeenCalledTimes(1)
         expect(promptedDuringUnload).toBe(false)
+      })
+
+      it("logging out from a page without a guard leaves no allowance behind", async () => {
+        authState.logout.mockResolvedValue(true)
+        const view = render(<Sidebar variant="mobile-home" />)
+        await screen.findByRole("link", { name: /Maya/ })
+        fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
+        fireEvent.click(within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" }))
+        await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+        view.unmount()
+
+        render(<UnsavedPage variant="mobile-home" />)
+        expect(unloadPrevented()).toBe(true)
       })
 
       it.each([

@@ -166,6 +166,33 @@ class ToolRegistry:
         return _do_register
 
     @classmethod
+    def preload_tool_modules(cls) -> None:
+        """Import and register every tool module now, ahead of the first task.
+
+        Task-executing processes call this during startup, before they claim
+        task commands. The imports are synchronous and pull in heavy optional
+        dependencies (document parsers, ML libraries). Left to the first
+        ``create_registered_tools`` call, they would run on the event loop of a
+        process that is already serving, and every other coroutine on that loop
+        would wait until they finish.
+
+        Callers run this on the event loop thread, the thread that performs the
+        lazy import, so module import-time behaviour is unchanged.
+
+        The cost depends on what the process has already imported. A standalone
+        worker (``xagent.web.worker``) has loaded none of the heavy dependencies
+        by then and pays the full import here, one to a few seconds. A process
+        that runs ``xagent.web.app`` (a combined host or a standby) has already
+        imported most of them through its API routes, so this adds tens of
+        milliseconds.
+
+        Same import path and failure policy as the lazy call: a failure is
+        logged, the modules are not marked imported, and the next
+        ``create_registered_tools`` call retries.
+        """
+        cls._import_tool_modules()
+
+    @classmethod
     def _import_tool_modules(cls):
         """Import tool modules to trigger @register_tool decorator registration."""
         if cls._modules_imported:
@@ -273,7 +300,8 @@ class ToolRegistry:
         and that creator contributes no tools. Creators rely on this and must
         not catch broadly themselves.
         """
-        # Import tool modules on first call to trigger decorator registration
+        # Import tool modules to trigger decorator registration; a no-op once
+        # startup has preloaded them (see ``preload_tool_modules``).
         cls._import_tool_modules()
 
         spec: ToolSelectionSpec | None = (

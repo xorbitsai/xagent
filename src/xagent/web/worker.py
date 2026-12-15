@@ -25,6 +25,7 @@ from ..config import (
     validate_encryption_config,
     validate_task_execution_host_config,
 )
+from ..core.tools.adapters.vibe.factory import ToolRegistry
 from ..core.tools.core.RAG_tools.storage.vector_backend import (
     lock_deployment_kb_engine,
 )
@@ -154,6 +155,8 @@ async def run_worker(
 
             if get_sandbox_idle_ttl() is not None:
                 idle_sweep = asyncio.create_task(sandbox.run_idle_sweep_loop())
+        # Before this worker claims a task; see ToolRegistry.preload_tool_modules.
+        ToolRegistry.preload_tool_modules()
         await start_task_event_bridge()
         background_task_manager.start_accepting()
         recovery = asyncio.create_task(

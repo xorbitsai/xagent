@@ -80,6 +80,11 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
         lambda: order.append("memory_admission"),
     )
     monkeypatch.setattr(
+        worker,
+        "ToolRegistry",
+        SimpleNamespace(preload_tool_modules=lambda: order.append("tool_preload")),
+    )
+    monkeypatch.setattr(
         xinference_integration,
         "register_xinference_mcp_credentials",
         lambda: order.append("mcp_credentials"),
@@ -177,9 +182,13 @@ async def test_runtime_readiness_and_shutdown_order(monkeypatch, bridge_fails):
         # only admission; without it the worker serves no persistent memory,
         # because acquisition never admits lazily.
         assert order.index("memory_admission") < order.index("accept")
+    # Tool modules are imported before the bridge starts, so before this
+    # worker can claim a task: imported lazily by the first task, they would
+    # block this worker's event loop for seconds.
     assert (
         order.index("host_hooks")
         < order.index("mcp_credentials")
+        < order.index("tool_preload")
         < order.index("bridge")
     )
     assert (

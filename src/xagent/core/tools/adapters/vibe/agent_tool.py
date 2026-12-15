@@ -2602,7 +2602,8 @@ class AgentTool(AbstractBaseTool):
             #            APIs it explicitly selected via an ``mcp:<server>``
             #            connector, never inherit every API the *user* has
             #            configured (issue #798).
-            # ``[]``  → _SpecNone (agent explicitly saved with zero tools).
+            # ``[]``  → _SpecNone (agent explicitly saved with zero tools; its
+            #            ``find_app_connection`` is never built for a child).
             # Non-empty list → _SpecByCategories (scoped to declared tools).
             from .selection_spec import (
                 ToolSelectionSpec,

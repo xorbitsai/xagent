@@ -60,6 +60,7 @@ from .base import (
     AGENT_CONFIG_UNASSIGNABLE_CATEGORIES,
     BINDING_AUTHORIZED_CATEGORIES,
     INTRINSIC_TOOL_NAMES,
+    ZERO_TOOLS_ADMITTED_TOOL_NAMES,
 )
 
 logger = logging.getLogger(__name__)
@@ -135,7 +136,8 @@ class ToolSelectionSpec(ABC):
     Three concrete subclasses, accessed through :meth:`from_raw`:
       - ``_SpecAll`` — legacy "未配置" / no restriction; build every
         default tool. Factory does not filter by name.
-      - ``_SpecNone`` — explicit "zero tools"; factory returns ``[]``.
+      - ``_SpecNone`` — "zero tools"; factory returns ``[]`` plus any
+        ``zero_tools_admitted`` tools.
       - ``_SpecByCategories`` — filter by category, with optional
         ID-level scopes (mcp_servers / published_agent_ids) and
         ``name_allowlist`` (a pure name-level filter; workforce worker
@@ -223,6 +225,14 @@ class ToolSelectionSpec(ABC):
         manager's worker tools), which stays scoped to that injection.
         """
 
+    def zero_tools_admitted_names(self) -> frozenset[str]:
+        """Intrinsic tool names a zero-tools spec still admits.
+
+        Empty for every spec except a ``_SpecNone`` built from an agent's own
+        empty ``tool_categories`` list (see ``from_raw``).
+        """
+        return frozenset()
+
     @abstractmethod
     def scoped_mcp_servers(self) -> Optional[frozenset[str]]:
         """Pre-build MCP server restriction for the MCP creator.
@@ -266,7 +276,9 @@ class ToolSelectionSpec(ABC):
         Returns:
             ``None``       — caller keeps every tool in ``all_tools``
                              (ALL mode).
-            ``frozenset()`` — caller returns ``[]`` (NONE mode).
+            ``frozenset()`` — caller returns ``[]`` (NONE mode; a NONE spec
+                             that admits ``find_app_connection`` returns that
+                             name instead).
             non-empty set  — caller filters ``all_tools`` to names
                              in the set (BY_CATEGORIES mode, plus
                              :attr:`name_allowlist` injection).
@@ -298,17 +310,21 @@ class ToolSelectionSpec(ABC):
         Empty / unset input semantics:
           - ``tool_categories=None`` → ``_SpecAll``
             (legacy "未配置" — build every default tool).
-          - ``tool_categories=[]`` → ``_SpecNone``
-            (caller explicitly selected zero tools — no tools injected).
+          - ``tool_categories=[]`` → ``_SpecNone`` (no tools injected), except
+            ``ZERO_TOOLS_ADMITTED_TOOL_NAMES`` (``find_app_connection``): the
+            agent builder saves ``[]`` for a new agent by default, so it
+            usually means "nothing chosen yet", and that tool only asks the
+            owner to connect an app.
           - ``explicit_none=True`` → ``_SpecNone`` regardless of
             ``tool_categories`` (reserved for future "zero tools"
-            product UI).
+            product UI); nothing is admitted, a deliberate decision.
           - ``extras_only_when_unconfigured=True`` with unset / empty
             categories → workforce manager runtime: ``published_agent_ids``
             declares the published-agent dispatch and ``name_allowlist``
             filters to the worker tool names (or ``_SpecNone`` when there
             is no ``published_agent_ids``). Lets an unconfigured manager
-            delegate only to its workers without inheriting the full set.
+            delegate only to its workers without inheriting the full set;
+            that ``_SpecNone`` admits nothing.
           - ``exclude_custom_api_when_unconfigured=True`` with
             ``tool_categories=None`` → ``_SpecAll`` that still builds every
             default tool but does NOT run the Custom API creator. Delegated
@@ -353,9 +369,10 @@ class ToolSelectionSpec(ABC):
                 )
             # ``None`` means truly unconfigured (legacy "all tools" behaviour).
             # An explicit empty list ``[]`` means the caller intentionally
-            # selected zero tools — return NONE so no tools are injected.
+            # selected zero tools — return NONE so no tools are injected,
+            # except the tools a new agent needs to connect its first app.
             if tool_categories is not None:
-                return _SpecNone()
+                return _SpecNone(zero_tools_admitted=ZERO_TOOLS_ADMITTED_TOOL_NAMES)
             return _SpecAll(
                 include_custom_api=not exclude_custom_api_when_unconfigured,
             )
@@ -547,7 +564,11 @@ class _SpecAll(ToolSelectionSpec):
 
 @dataclass(frozen=True)
 class _SpecNone(ToolSelectionSpec):
-    """NONE mode — explicit "zero tools" (no UI entry today, reserved).
+    """NONE mode — "zero tools" (``explicit_none`` has no UI entry today).
+
+    ``zero_tools_admitted`` names the intrinsic tools it still admits. Only
+    ``from_raw`` sets it, for an agent's own empty ``tool_categories`` list;
+    ``explicit_none`` and the workforce-manager NONE keep it empty.
 
     ``categories`` is an explicit empty frozenset so existing
     callsites that test ``spec.categories is not None`` see "set"
@@ -560,12 +581,16 @@ class _SpecNone(ToolSelectionSpec):
     categories: Optional[frozenset[str]] = field(default_factory=lambda: frozenset())
     mcp_servers: Optional[frozenset[str]] = None
     published_agent_ids: Optional[frozenset[int]] = None
+    zero_tools_admitted: frozenset[str] = field(default_factory=frozenset)
 
     def is_all(self) -> bool:
         return False
 
     def is_none(self) -> bool:
         return True
+
+    def zero_tools_admitted_names(self) -> frozenset[str]:
+        return self.zero_tools_admitted
 
     def is_by_categories(self) -> bool:
         return False
@@ -593,14 +618,18 @@ class _SpecNone(ToolSelectionSpec):
     ) -> Optional[frozenset[str]]:
         # Empty frozenset signals "filter to []" -- factory drops
         # every tool returned by the registry. Distinct from
-        # ``None`` (ALL mode, keep everything).
+        # ``None`` (ALL mode, keep everything). The one exception is
+        # ``zero_tools_admitted`` (``find_app_connection`` for an agent with an
+        # empty ``tool_categories`` list); the creator still builds it only
+        # while a host resolver is registered.
         # ``extension_tool_names`` is deliberately NOT admitted: NONE is an
         # explicit "this agent runs with zero tools" decision, so it outranks
         # a task-level contribution. Only BY_CATEGORIES needs the bypass,
         # because there "unknown category" is an accident of the category
         # taxonomy (contributed tools carry the internal ``other`` fallback)
         # rather than a deliberate exclusion.
-        return frozenset()
+        built = {getattr(tool, "name", None) for tool in all_tools}
+        return frozenset(name for name in self.zero_tools_admitted if name in built)
 
 
 @dataclass(frozen=True)

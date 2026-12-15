@@ -1343,6 +1343,22 @@ def test_select_allowed_tool_names_empty_input_returns_none() -> None:
     )
 
 
+def test_empty_tool_categories_admits_only_find_app_connection() -> None:
+    """An agent with no tools chosen still gets the tool that connects its
+    first app, and nothing else -- not even other intrinsic tools."""
+    from xagent.core.tools.adapters.vibe.selection_spec import ToolSelectionSpec
+
+    result = ToolSelectionSpec.from_raw(tool_categories=[]).compute_allowed_names(
+        [
+            _mock_tool("find_app_connection", "other"),
+            _mock_tool("get_current_time", "other"),
+            _mock_tool("show_result_card", "other"),
+            _mock_tool("calculator", "basic_tools"),
+        ],
+    )
+    assert result == frozenset({"find_app_connection"})
+
+
 def test_select_allowed_tool_names_plain_category_match() -> None:
     """Plain category entry matches tools whose
     ``metadata.category.value`` equals the entry."""

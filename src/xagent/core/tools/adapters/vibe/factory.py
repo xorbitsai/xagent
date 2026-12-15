@@ -213,9 +213,18 @@ class ToolRegistry:
         selection_gate: str | None,
     ) -> bool:
         if selection_gate == "intrinsic":
-            # Always-available tool: assemble for every non-NONE spec, but an
-            # explicit zero-tools agent still gets nothing.
+            # Always-available tool: assemble for every non-NONE spec; a
+            # zero-tools agent gets nothing.
             return spec is None or not spec.is_none()
+
+        if selection_gate == "intrinsic_zero_tools":
+            # Same, but also for a zero-tools spec that admits it (see
+            # ``ZERO_TOOLS_ADMITTED_TOOL_NAMES``).
+            return (
+                spec is None
+                or not spec.is_none()
+                or bool(spec.zero_tools_admitted_names())
+            )
 
         if spec is None or declared_cats is None:
             return True

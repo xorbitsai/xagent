@@ -53,9 +53,10 @@ BINDING_AUTHORIZED_CATEGORIES: frozenset[str] = frozenset({ToolCategory.SSH.valu
 # Tools available regardless of category selection for spec-driven
 # (``ToolSelectionSpec``) configs: their creator registers with
 # ``selection_gate="intrinsic"`` and ``compute_allowed_names`` admits their
-# names outside the category match. An explicit NONE (zero-tools) spec still
-# excludes them. Legacy allow-list / per-user override paths do a plain name
-# intersection and are not aware of this set, so they can still drop these.
+# names outside the category match. A NONE (zero-tools) spec excludes them,
+# except the names in ``ZERO_TOOLS_ADMITTED_TOOL_NAMES`` below. Legacy
+# allow-list / per-user override paths do a plain name intersection and are not
+# aware of this set, so they can still drop these.
 # Intrinsic tools that exist only while a host has registered the hook behind
 # them (``set_connector_resolver_hook``, ``set_result_card_source_resolver``).
 # They are admitted like the others when present; with no hook the creator
@@ -69,6 +70,14 @@ INTRINSIC_TOOL_NAMES: frozenset[str] = (
     frozenset({"get_current_time", "validate_local_time"})
     | HOST_REGISTERED_INTRINSIC_TOOL_NAMES
 )
+
+# The only intrinsic tool a zero-tools spec still gets: an agent saved with
+# ``tool_categories == []``. The agent builder saves ``[]`` for a new agent by
+# default, so in practice it means "nothing chosen yet", and
+# ``find_app_connection`` is how such an agent's owner connects the first app
+# from the chat. It gives no data access by itself: it only asks the owner to
+# connect an app. Every other intrinsic tool stays excluded for such agents.
+ZERO_TOOLS_ADMITTED_TOOL_NAMES: frozenset[str] = frozenset({"find_app_connection"})
 
 
 class ToolMetadata(BaseModel):

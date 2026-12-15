@@ -960,7 +960,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       const settleFailedLoad = () => {
         loadInFlightRef.current = false
         // The form still belongs to this agent, so the pushes go into it
-        // (unless a save is still in flight; its end lets them in).
+        // (unless a save or rollback request is still in flight; the end of
+        // the last one lets them in).
         if (String(originalDataRef.current?.id) === localAgentId) {
           flushPendingPushesIfIdle()
         } else {
@@ -1018,8 +1019,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           // at save time. A successful load overwrites this with the live count.
           setHasSshBindings(rawToolCategories.includes("ssh"))
           // Same synchronous block: nothing can slip between the form being
-          // set and the waiting pushes landing on it. If a save is still in
-          // flight, its end lets them in instead.
+          // set and the waiting pushes landing on it. If a save or rollback
+          // request is still in flight, the end of the last one lets them in
+          // instead.
           loadInFlightRef.current = false
           flushPendingPushesIfIdle()
 
@@ -1902,6 +1904,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           } else {
             pendingCreationDialogRef.current = true
           }
+          // Record the id before the next render, so an assistant result that
+          // arrives between this block and the effect that syncs the ref sees
+          // the agent the user created.
+          localAgentIdRef.current = savedAgent.id.toString()
           setLocalAgentId(savedAgent.id.toString())
 
           // Silently update URL to include ID so refreshing works
@@ -3236,8 +3242,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           canEdit={!readOnly}
           hasUnsavedChanges={reloadDiscardsEdits}
           onRolledBack={() => {
-            // The reload takes over the wait before the rollback flag is
-            // cleared, so the pushes are never let in between the two.
+            // Neither line below lets the waiting pushes in. The reload that
+            // starts here does, when it ends.
             requestReload()
             rollbackInFlightRef.current = false
           }}
@@ -3392,9 +3398,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               const openAgentId = localAgentIdRef.current
               // Only an agent the assistant created is entered from the create
               // page; every other agent it names gets a notice and nothing moves.
-              // While the user's own Create is in flight the page is about to
-              // open the agent that request makes, so the assistant's new agent
-              // gets a notice too instead of being entered.
+              // While the user's own Create is in flight, an agent the assistant
+              // creates only gets a notice; which agent the page ends up opening
+              // is decided by the result of the user's own Create.
               const namesOtherAgent =
                 updates.id !== undefined &&
                 (openAgentId ? String(updates.id) !== openAgentId : !updates.created || createInFlightRef.current)

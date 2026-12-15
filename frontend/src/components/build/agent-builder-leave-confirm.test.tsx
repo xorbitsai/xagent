@@ -313,6 +313,7 @@ beforeEach(() => {
   toastMock.mockReset()
   toastMock.dismiss.mockReset()
   chatProps.current = null
+  historyProps.current = null
   authUser.current = { id: "1", is_admin: false }
   ;(globalThis as any).WebSocket = vi.fn()
   confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true)
@@ -1192,6 +1193,28 @@ describe("the assistant creating an agent while the user's own Create is in flig
       expect(readsOf(12)).toBe(0)
     }
   )
+
+  it("an agent the assistant creates right after the user's Create returns is announced, not entered", async () => {
+    const create = await startCreate()
+    const realPushState = window.history.pushState.bind(window.history)
+    vi.spyOn(window.history, "pushState").mockImplementation((state, unused, url) => {
+      realPushState(state, unused, url)
+      if (String(url) === "/build/13") {
+        queueMicrotask(() => {
+          chatProps.current!.onUpdateConfig({ id: 12, created: true, saved: true, name: "Assistant created 12" })
+        })
+      }
+    })
+
+    await create.answerCreated()
+    await waitFor(() => expect(window.location.pathname).toBe("/build/13"))
+    await waitFor(() => expect(screen.getByDisplayValue("User created 13")).toBeInTheDocument())
+
+    expect(readsOf(12)).toBe(0)
+    expect(readsOf(13)).toBeGreaterThan(0)
+    expect(screen.queryByDisplayValue("Assistant created 12")).not.toBeInTheDocument()
+    expect(toastMock.mock.calls.some(([m]) => m === "builds.editor.leave.agentCreated")).toBe(true)
+  })
 
   it("once the user's Create has ended without an agent, an agent the assistant creates is entered", async () => {
     const create = await startCreate()

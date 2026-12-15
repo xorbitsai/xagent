@@ -550,6 +550,37 @@ def list_collection_uploaded_file_owner_ids(
     )
 
 
+def caller_has_uploaded_files_in_collection(
+    db: Session,
+    *,
+    collection_name: str,
+    user_id: int,
+) -> bool:
+    """Whether the caller owns an UploadedFile under the collection directory.
+
+    Caller-scoped and strict: a failed query raises so a delete-scope probe can
+    fail closed, unlike owner discovery which swallows errors.
+    """
+    safe_collection = sanitize_path_component(collection_name, "collection")
+    rows = (
+        db.query(UploadedFile.storage_path)
+        .filter(
+            UploadedFile.user_id == user_id,
+            UploadedFile.storage_path.contains(safe_collection),
+        )
+        .all()
+    )
+    return any(
+        storage_path
+        and _path_belongs_to_collection_dir(
+            str(storage_path),
+            owner_id=user_id,
+            collection_name=safe_collection,
+        )
+        for (storage_path,) in rows
+    )
+
+
 def delete_collection_physical_dir(
     db: Session,
     *,

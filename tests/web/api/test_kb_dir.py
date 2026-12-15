@@ -1087,7 +1087,7 @@ def test_kb_delete_normalizes_padded_collection_name(test_env, temp_uploads):
 
     deleted_collections: list[str] = []
 
-    def _capture_delete(collection, user_id, is_admin):
+    def _capture_delete(collection, user_id, is_admin, **_):
         deleted_collections.append(str(collection))
         from xagent.core.tools.core.RAG_tools.core.schemas import (
             CollectionOperationResult,

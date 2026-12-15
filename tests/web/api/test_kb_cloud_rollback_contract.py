@@ -110,7 +110,7 @@ def _install_leaves(
         calls.append("may_delete")
         return may_delete
 
-    def _delete_collection(collection, user_id, is_admin):
+    def _delete_collection(collection, user_id, is_admin, **_):
         calls.append("delete_collection")
         if collection_error is not None:
             raise collection_error

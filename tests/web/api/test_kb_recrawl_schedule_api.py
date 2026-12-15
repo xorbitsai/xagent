@@ -339,13 +339,13 @@ async def test_full_delete_by_a_non_owner_keeps_another_accounts_row(
     SessionLocal, endpoint
 ):
     # The caller cannot see the collection, so access resolves to their own
-    # account and the delete of an empty collection reaches ``full`` mode.
+    # account and the delete of an empty collection reaches the full path.
     add_row(SessionLocal, "kb", storage=3, opener=3)
     db = SessionLocal()
     try:
         with (
             patch.object(
-                kb_module, "_get_collection_document_counts", return_value=(0, 0)
+                kb_module, "_delete_requires_global_writable", return_value=True
             ),
             patch.object(
                 kb_module, "ensure_collection_writable_async", new=AsyncMock()
@@ -355,9 +355,6 @@ async def test_full_delete_by_a_non_owner_keeps_another_accounts_row(
                 kb_module,
                 "_perform_kb_collection_delete",
                 return_value=MagicMock(status="success", message="ok"),
-            ),
-            patch.object(
-                kb_module, "_strip_config_only_sentinel", side_effect=lambda r: r
             ),
             patch.object(kb_module, "pending_collection_async") as pending,
         ):
@@ -486,12 +483,12 @@ async def test_rename_removes_the_row_of_the_old_name(SessionLocal):
     assert get_row(SessionLocal, "kb") is None
 
 
-async def test_config_only_delete_keeps_the_row(SessionLocal):
+async def test_caller_scoped_delete_keeps_the_row(SessionLocal):
     add_row(SessionLocal, "kb")
     db = SessionLocal()
     try:
         with ExitStack() as stack:
-            _delete_patches(stack, _user(admin=False), "config_only")
+            _delete_patches(stack, _user(admin=False), "caller_scoped")
             await delete_collection_api(
                 collection_name="kb", _user=_user(admin=False), db=db
             )

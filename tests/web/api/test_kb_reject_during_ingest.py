@@ -174,7 +174,9 @@ def _delete_patches(stack: ExitStack, user: MagicMock, mode: str) -> dict[str, A
         )
     )
     stack.enter_context(
-        patch.object(kb_module, "_get_collection_delete_mode", return_value=mode)
+        patch.object(
+            kb_module, "_delete_requires_global_writable", return_value=mode == "full"
+        )
     )
     stack.enter_context(
         patch.object(kb_module, "ensure_collection_writable_async", new=AsyncMock())
@@ -184,9 +186,6 @@ def _delete_patches(stack: ExitStack, user: MagicMock, mode: str) -> dict[str, A
     )
     mocks["perform"] = stack.enter_context(
         patch.object(kb_module, "_perform_kb_collection_delete", return_value=result)
-    )
-    stack.enter_context(
-        patch.object(kb_module, "_strip_config_only_sentinel", side_effect=lambda r: r)
     )
     return mocks
 
@@ -231,10 +230,10 @@ async def test_single_delete_proceeds_when_nothing_blocks(
 
 
 @pytest.mark.asyncio
-async def test_config_only_delete_is_not_checked(db: Session):
+async def test_caller_scoped_delete_is_not_checked(db: Session):
     _add_job(db)
     with ExitStack() as stack:
-        mocks = _delete_patches(stack, _user(admin=False), "config_only")
+        mocks = _delete_patches(stack, _user(admin=False), "caller_scoped")
         await delete_collection_api(
             collection_name="kb", _user=_user(admin=False), db=db
         )

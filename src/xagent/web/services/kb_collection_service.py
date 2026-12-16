@@ -557,10 +557,7 @@ def caller_has_uploaded_files_in_collection(
     user_id: int,
 ) -> bool:
     """Whether the caller owns an UploadedFile under the collection directory.
-
-    Caller-scoped and strict: a failed query raises so a delete-scope probe can
-    fail closed, unlike owner discovery which swallows errors.
-    """
+    A failed query raises so the delete-scope probe fails closed."""
     safe_collection = sanitize_path_component(collection_name, "collection")
     rows = (
         db.query(UploadedFile.storage_path)

@@ -6542,9 +6542,8 @@ def _delete_requires_global_writable(
 def _drop_orphan_metadata_if_collection_empty(
     collection_name: str, user_id: int, db: Session
 ) -> None:
-    """Drop shared metadata once the name has no documents, no non-terminal ingest,
-    no live writer, no migration hold and no remaining config rows. Every uncertain
-    check keeps the row; ``user_id`` is never ``None``: that means tenant 0."""
+    """Drop shared metadata only when every check below proves the name abandoned;
+    an uncertain check keeps it. ``user_id`` must not be ``None`` (tenant 0)."""
     try:
         remaining = list_document_records(
             collection_name=collection_name, user_id=None, is_admin=True, max_results=1

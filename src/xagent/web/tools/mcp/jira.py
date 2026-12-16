@@ -2947,6 +2947,7 @@ def jira_create_issue(
     components: list[str] | None = None,
     status: str = "",
     allow_duplicate: bool = False,
+    check_only: bool = False,
 ) -> str:
     """
     Create one new issue. Call it once per issue the user asked for: if it
@@ -2993,6 +2994,11 @@ def jira_create_issue(
     If Jira refuses the description (for example, the project's create
     screen has no description field), the issue is created without one and
     description_dropped says so with Jira's reason.
+    check_only: leave false. The host sets it before asking the user to
+    approve a create: only the duplicate check runs and nothing is written.
+    approval_needed false means an open issue already covers the request
+    (returned as for a duplicate); true means the create still needs the
+    user's approval.
     """
     try:
         if err := _clean_text_error(summary, "summary"):
@@ -3094,6 +3100,8 @@ def jira_create_issue(
                             "jira_update_issue / jira_transition_issue if the "
                             "user wants them on the existing issue."
                         )
+                    if check_only:
+                        duplicate["approval_needed"] = False
                     return json.dumps(
                         duplicate
                         | {
@@ -3115,6 +3123,22 @@ def jira_create_issue(
                         },
                         ensure_ascii=False,
                     )
+        if check_only:
+            # No open issue covers it (or the check could not tell): the
+            # create still needs the user's approval. Nothing was written.
+            return json.dumps(
+                {
+                    "status": (
+                        "no_duplicate"
+                        if not allow_duplicate and "duplicate_check" not in extra
+                        else "not_checked"
+                    ),
+                    "created": False,
+                    "approval_needed": True,
+                }
+                | extra,
+                ensure_ascii=False,
+            )
         fields: dict[str, Any] = {
             "project": {"key": project_key},
             "summary": summary,

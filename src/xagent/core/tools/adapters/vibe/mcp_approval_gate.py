@@ -171,6 +171,11 @@ _UNSUPPORTED_PATTERN = {
 # than have valid in-flight writes settle as ``dispatch_unknown`` at this
 # default cutoff.
 _DISPATCH_OBSERVE_SECONDS = 30.0
+# Budget for the check-only call a tool may declare (see
+# ``ToolMetadata.mcp_approval_precheck_argument``). The check is advisory: past
+# this, or on any failure, the call goes to the approval hook as it would have
+# without one, and the tool's own checks still run once it is approved.
+_APPROVAL_PRECHECK_SECONDS = 20.0
 # How long the gate waits for a connector call it has given up observing to
 # actually unwind once cancelled. This is a *teardown* budget, not a response
 # budget: what it covers is the ``async with create_session(...)`` exit -
@@ -667,6 +672,28 @@ async def _call_async_hook(
     return await asyncio.wait_for(returned, timeout=timeout_seconds)
 
 
+def _precheck_settled(result: Any) -> bool:
+    """Whether a check-only result says, without error, that no approval is
+    needed: a text item holding a JSON object with ``approval_needed: false``."""
+
+    if not isinstance(result, Mapping) or result.get("is_error") is not False:
+        return False
+    content = result.get("content")
+    if not isinstance(content, list):
+        return False
+    for item in content:
+        text = item.get("text") if isinstance(item, Mapping) else None
+        if not isinstance(text, str):
+            continue
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("approval_needed") is False:
+            return True
+    return False
+
+
 def _target_write_hint(tool: Any) -> MCPWriteHint:
     # Lazy: mcp_adapter imports this module at load time.
     from .mcp_adapter import MCPWriteHint
@@ -1049,6 +1076,36 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return registration
         return None if in_scope is False else registration
 
+    async def _settled_by_precheck(self, args: Mapping[str, Any]) -> Any | None:
+        """Run the tool's declared check-only call; its result if settled.
+
+        Only a host-declared built-in tool has one (see
+        ``_APPROVAL_PRECHECK_ARGUMENTS`` in the MCP adapter): with the flag set
+        the tool writes nothing and answers ``approval_needed``. Anything but
+        an explicit ``false`` -- an error, a timeout, an unreadable answer --
+        returns None, and the call is gated exactly as without the check.
+        """
+
+        try:
+            argument = self._target.metadata.mcp_approval_precheck_argument
+        except Exception:
+            return None
+        if not isinstance(argument, str) or not argument:
+            return None
+        try:
+            result = await asyncio.wait_for(
+                self._target.run_json_async({**dict(args), argument: True}),
+                timeout=_APPROVAL_PRECHECK_SECONDS,
+            )
+        except Exception:
+            logger.warning(
+                "MCP approval pre-check failed for tool=%s; asking for approval",
+                self.name,
+                exc_info=True,
+            )
+            return None
+        return result if _precheck_settled(result) else None
+
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         context = current_tool_call_execution_context()
         registration = self._gating_registration(context)
@@ -1064,6 +1121,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # pattern would leave the host holding a persisted, clickable
             # approval prompt that nothing can ever resume.
             return dict(_UNSUPPORTED_PATTERN)
+
+        settled = await self._settled_by_precheck(args)
+        if settled is not None:
+            # The tool reported, writing nothing, that this call needs no
+            # approval (Jira's create: an open issue already covers it). Its
+            # answer is the call's result, so the user is not asked to approve
+            # a write the tool would refuse.
+            return settled
 
         try:
             call = GatedCall.from_arguments(

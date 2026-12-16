@@ -9260,3 +9260,117 @@ def test_create_issue_retry_without_description_links_the_created_issue(monkeypa
 
     assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-12"
     assert mock_request.call_count == 4
+
+
+# check_only: the host's approval gate asks the tool, before showing a create
+# card, whether an open issue already covers the request (ITDEV-1623). It must
+# never write.
+
+
+def test_create_issue_check_only_returns_the_duplicate_without_writing(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["created"] is False
+    assert result["approval_needed"] is False
+    assert result["existing_issue"]["key"] == "ENG-5"
+    assert result["existing_issue"]["url"] == "https://acme.atlassian.net/browse/ENG-5"
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_check_only_without_a_match_asks_for_approval(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-7", "Other issue")),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["approval_needed"] is True
+    assert result["created"] is False
+    assert mock_request.call_count == 2
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_check_only_asks_for_approval_when_the_check_fails(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["approval_needed"] is True
+    assert result["created"] is False
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_check_only_with_allow_duplicate_does_not_search(monkeypatch):
+    mock_request = Mock(side_effect=[MockResponse(json_data=[_SITE_A])])
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            allow_duplicate=True,
+            check_only=True,
+        )
+    )
+
+    assert result["approval_needed"] is True
+    assert result["created"] is False
+    assert [c.kwargs["method"] for c in mock_request.call_args_list] == ["GET"]
+
+
+def test_create_issue_check_only_never_sets_status_on_a_duplicate(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            status="Scheduled",
+            check_only=True,
+        )
+    )
+
+    assert result["approval_needed"] is False
+    assert "not_applied" in result
+    assert mock_request.call_count == 3

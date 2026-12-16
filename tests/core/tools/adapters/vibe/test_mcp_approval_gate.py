@@ -1955,3 +1955,221 @@ def test_gated_interaction_source_public_shape() -> None:
     assert (found.task_source, found.host_interaction_id) == ("a:b", "host-1")
     assert gated_interaction_source("host-1") is None
     assert _gated_interaction_source is gated_interaction_source
+
+
+# Approval pre-check (ITDEV-1623): a tool that declares a check-only argument is
+# asked first whether the call is already settled (for Jira's create, an open
+# issue already covers it); only an unsettled call reaches the approval hook.
+
+
+def _check_result(approval_needed: Any, *, is_error: bool = False) -> dict[str, Any]:
+    payload = {
+        "status": "duplicate",
+        "created": False,
+        "approval_needed": approval_needed,
+    }
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "structured_content": None,
+        "is_error": is_error,
+    }
+
+
+class _PrecheckTarget(_Target):
+    def __init__(self, check: Any) -> None:
+        super().__init__()
+        self._check = check
+        self._metadata = self._metadata.model_copy(
+            update={"mcp_approval_precheck_argument": "check_only"}
+        )
+
+    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        self.calls.append(dict(args))
+        if args.get("check_only") is True:
+            if isinstance(self._check, BaseException):
+                raise self._check
+            if callable(self._check):
+                return await self._check()
+            return self._check
+        return {"success": True, "arguments": dict(args)}
+
+
+def _recording_gate(seen: list[GatedCall]) -> Any:
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.require_approval("approval-1")
+
+    return gate
+
+
+@pytest.mark.asyncio
+async def test_settled_precheck_returns_without_asking_for_approval(
+    registrations: list[Any],
+) -> None:
+    settled = _check_result(False)
+    target = _PrecheckTarget(settled)
+    seen: list[GatedCall] = []
+    _register(registrations, _recording_gate(seen), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "hi"})
+
+    assert result == settled
+    assert seen == []
+    assert target.calls == [{"text": "hi", "check_only": True}]
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _check_result(True),
+        _check_result(False, is_error=True),
+        _check_result("false"),
+        {"content": [{"type": "text", "text": "not json"}], "is_error": False},
+        {"content": [], "is_error": False},
+        "plain",
+        RuntimeError("jira down"),
+    ],
+    ids=[
+        "needs-approval",
+        "error-result",
+        "non-boolean-flag",
+        "unparsable",
+        "empty",
+        "not-a-dict",
+        "raises",
+    ],
+)
+@pytest.mark.asyncio
+async def test_unsettled_precheck_still_asks_for_approval_with_the_original_arguments(
+    registrations: list[Any], check: Any
+) -> None:
+    target = _PrecheckTarget(check)
+    seen: list[GatedCall] = []
+    _register(registrations, _recording_gate(seen), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "hi"})
+
+    (call,) = seen
+    assert call.arguments == {"text": "hi"}
+    assert result["status"] == "waiting_for_user"
+    assert target.calls == [{"text": "hi", "check_only": True}]
+
+
+@pytest.mark.asyncio
+async def test_slow_precheck_falls_back_to_approval(
+    registrations: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(approval_gate_module, "_APPROVAL_PRECHECK_SECONDS", 0.01)
+
+    async def slow() -> Any:
+        await asyncio.sleep(5)
+        return _check_result(False)
+
+    target = _PrecheckTarget(slow)
+    seen: list[GatedCall] = []
+    _register(registrations, _recording_gate(seen), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await tool.run_json_async({"text": "hi"})
+
+    assert len(seen) == 1
+    assert result["status"] == "waiting_for_user"
+
+
+@pytest.mark.asyncio
+async def test_tool_without_a_precheck_is_asked_about_once(
+    registrations: list[Any],
+) -> None:
+    target = _Target()
+    seen: list[GatedCall] = []
+    _register(registrations, _recording_gate(seen), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        await tool.run_json_async({"text": "hi"})
+
+    assert len(seen) == 1
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_precheck_does_not_run_for_an_ungated_source(
+    registrations: list[Any],
+) -> None:
+    target = _PrecheckTarget(_check_result(False))
+    _register(registrations, _recording_gate([]), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context(task_source="web")):
+        result = await tool.run_json_async({"text": "hi"})
+
+    assert result == {"success": True, "arguments": {"text": "hi"}}
+    assert target.calls == [{"text": "hi"}]
+
+
+def _jira_create_tool(
+    name: str = "jira_create_issue", check_only: Any = None
+) -> MCPTool:
+    properties: dict[str, Any] = {"summary": {"type": "string"}}
+    if check_only is not None:
+        properties["check_only"] = check_only
+    return MCPTool(name=name, inputSchema={"type": "object", "properties": properties})
+
+
+@pytest.mark.parametrize(
+    ("server", "tool", "expected"),
+    [
+        ("Jira", _jira_create_tool(check_only={"type": "boolean"}), "check_only"),
+        ("jira", _jira_create_tool(check_only={"type": "boolean"}), "check_only"),
+        ("My Jira", _jira_create_tool(check_only={"type": "boolean"}), None),
+        ("Jira", _jira_create_tool(), None),
+        ("Jira", _jira_create_tool(check_only={"type": "string"}), None),
+        (
+            "Jira",
+            _jira_create_tool("jira_update_issue", check_only={"type": "boolean"}),
+            None,
+        ),
+    ],
+    ids=[
+        "builtin",
+        "builtin-lowercase",
+        "custom-server",
+        "no-check-only-in-schema",
+        "check-only-not-boolean",
+        "other-tool",
+    ],
+)
+def test_adapter_declares_the_precheck_only_for_the_builtin_jira_create(
+    server: str, tool: MCPTool, expected: str | None
+) -> None:
+    adapter = _build_mcp_tool_adapter(
+        server,
+        {"transport": "streamable_http", "url": "https://mcp.example.test"},
+        tool,
+    )
+
+    assert adapter.metadata.mcp_approval_precheck_argument == expected
+
+
+def test_sandbox_wrapper_forwards_the_precheck_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sandboxed_tool_wrapper_module,
+        "resolve_sandbox_config",
+        lambda _tool: SandboxConfig(),
+    )
+    adapter = _build_mcp_tool_adapter(
+        "Jira",
+        {"transport": "streamable_http", "url": "https://mcp.example.test"},
+        _jira_create_tool(check_only={"type": "boolean"}),
+    )
+
+    wrapped = SandboxedToolWrapper(adapter, object())
+
+    assert wrapped.metadata.mcp_approval_precheck_argument == "check_only"

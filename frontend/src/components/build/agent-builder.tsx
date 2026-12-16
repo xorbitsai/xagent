@@ -3416,7 +3416,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 // The create page entering the agent the assistant created.
                 void bindPreviewTask(updates.id)
                 const id = String(updates.id)
-                keepPromptContextForAgentRef.current = updates.created ? id : null
+                keepPromptContextForAgentRef.current = id
                 localAgentIdRef.current = id
                 // The page now loads that agent; later pushes wait for it.
                 pendingPushesRef.current = []

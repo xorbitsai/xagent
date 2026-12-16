@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 from typing import (
     Any,
@@ -68,6 +69,29 @@ def _is_deepseek_model_name(model_name: str) -> bool:
     """
     slug = model_name.strip().split(":", 1)[0]
     return any(part.lower().startswith("deepseek") for part in slug.split("/"))
+
+
+# GLM-5.3 always reasons: it reads no on/off switch, rejects
+# ``reasoning_effort="none"``, and defaults to its highest effort. ``low`` is
+# the least reasoning it accepts.
+_GLM53_MIN_REASONING_EFFORT = "low"
+# Values already at or below that floor; a request that disables thinking
+# leaves them alone instead of raising them to ``low``.
+_AT_MOST_MIN_REASONING_EFFORTS = frozenset({"none", "minimal", "low"})
+# ``glm-5.3`` not followed by another digit, so a later minor version such as
+# ``glm-5.30`` is not taken for it.
+_GLM53_NAME = re.compile(r"glm-5\.3(?!\d)")
+
+
+def _is_glm53_model_name(model_name: str) -> bool:
+    """Whether a model name names GLM-5.3 (or a variant) on any path segment.
+
+    Covers bare names (``glm-5.3``, ``glm-5.3-flash``) and vendor-prefixed
+    ones (``zai-org/GLM-5.3``), but not a later minor version such as
+    ``glm-5.30`` or ``glm-5.31-flash``.
+    """
+    slug = model_name.strip().split(":", 1)[0]
+    return any(_GLM53_NAME.match(part.lower()) for part in slug.split("/"))
 
 
 # ``PROVIDER_STATE_METADATA_KEY`` now lives in ``chat.types`` (see there for
@@ -177,11 +201,42 @@ def _openai_error_details(error: BaseException) -> list[str]:
     return details
 
 
+def _withdraw_platform_reasoning_effort(
+    completion_params: dict[str, Any],
+    platform_effort: str | None,
+    rejected_param: str | None,
+    error_code: str | None,
+) -> bool:
+    """Drop a ``reasoning_effort`` the platform added, if the endpoint refused it.
+
+    ``platform_effort`` is the value ``_apply_provider_reasoning_effort``
+    added to a request that carried none (``None`` when it added nothing).
+    Removing it sends the request as it was before the platform set a
+    value. A ``reasoning_effort`` the caller set, or one a degrade rewrote,
+    is not the platform's to withdraw: the value must still be the one added,
+    so a refusal of any other value fails the call as before.
+
+    Only a refusal of the parameter itself counts: error code
+    ``unsupported_parameter`` naming ``reasoning_effort`` as its ``param``.
+    """
+    if (
+        platform_effort is not None
+        and completion_params.get("reasoning_effort") == platform_effort
+        and error_code == "unsupported_parameter"
+        and rejected_param == "reasoning_effort"
+    ):
+        del completion_params["reasoning_effort"]
+        return True
+    return False
+
+
 def _degrade_rejected_params(
     completion_params: dict[str, Any],
     error_msg: str,
     rejected_param: str | None = None,
     error_code: str | None = None,
+    *,
+    platform_reasoning_effort: str | None = None,
 ) -> list[str]:
     """Drop or rename request parameters a compatible endpoint rejected.
 
@@ -203,6 +258,11 @@ def _degrade_rejected_params(
     the same budget ``max_completion_tokens``, and for context compaction that
     budget is what keeps a summary small enough not to re-trigger the next
     compaction.
+
+    ``platform_reasoning_effort`` is the value the platform itself added (see
+    ``_withdraw_platform_reasoning_effort``); a refusal of it drops it. The
+    ``'none'`` rewrite below is judged first, so an endpoint that asks for
+    ``none`` gets ``none``.
     """
     lowered = error_msg.lower()
     degraded: list[str] = []
@@ -245,6 +305,11 @@ def _degrade_rejected_params(
         and completion_params.get("reasoning_effort") != "none"
     ):
         completion_params["reasoning_effort"] = "none"
+        degraded.append("reasoning_effort")
+
+    if _withdraw_platform_reasoning_effort(
+        completion_params, platform_reasoning_effort, rejected_param, error_code
+    ):
         degraded.append("reasoning_effort")
 
     return degraded
@@ -735,6 +800,26 @@ class OpenAICompatibleLLM(BaseLLM):
         _ = thinking, tools, response_format, output_config, is_streaming
         return dict(extra_body)
 
+    def _apply_provider_reasoning_effort(
+        self,
+        completion_params: Dict[str, Any],
+        *,
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Hook for subclasses to set a top-level ``reasoning_effort``.
+
+        Runs on ``completion_params`` rather than ``extra_body`` because the
+        rejected-parameter degrade rewrites ``completion_params`` and the SDK
+        lets ``extra_body`` override it: a value placed in ``extra_body``
+        would silently undo that degrade on the retry.
+
+        Returns the value when it added one to a request that carried none,
+        else ``None``. Only a value it added may be withdrawn when the
+        endpoint refuses the parameter (``_withdraw_platform_reasoning_effort``).
+        """
+        _ = completion_params, thinking
+        return None
+
     async def chat(
         self,
         messages: List[Dict[str, str]],
@@ -820,6 +905,9 @@ class OpenAICompatibleLLM(BaseLLM):
             response_format=response_format,
             output_config=output_config,
             is_streaming=False,
+        )
+        platform_effort = self._apply_provider_reasoning_effort(
+            completion_params, thinking=thinking
         )
         built_response_format = response_format
 
@@ -982,6 +1070,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         error_msg,
                         _openai_rejected_param(e),
                         _openai_error_code(e),
+                        platform_reasoning_effort=platform_effort,
                     )
                     if not degraded:
                         raise
@@ -1041,8 +1130,38 @@ class OpenAICompatibleLLM(BaseLLM):
                             output_config=output_config,
                             is_streaming=False,
                         )
+                        # An endpoint that refused the platform's value on
+                        # the first call (the degrade loop withdrew it) would
+                        # refuse it again, so it is not added back.
+                        if not (
+                            platform_effort is not None
+                            and "reasoning_effort" not in completion_params
+                        ):
+                            platform_effort = (
+                                self._apply_provider_reasoning_effort(
+                                    completion_params, thinking=retry_thinking
+                                )
+                                or platform_effort
+                            )
                         built_response_format = response_format
-                        response = await _make_api_call()
+                        try:
+                            response = await _make_api_call()
+                        except openai.BadRequestError as e:
+                            # This resend has no degrade loop; only a refusal
+                            # of the platform's own value is retried, once.
+                            if not _withdraw_platform_reasoning_effort(
+                                completion_params,
+                                platform_effort,
+                                _openai_rejected_param(e),
+                                _openai_error_code(e),
+                            ):
+                                raise
+                            logger.warning(
+                                "API rejected reasoning_effort, retrying "
+                                "without it. Error: %s",
+                                _format_openai_error("OpenAI bad request", e),
+                            )
+                            response = await _make_api_call()
                         result = _process_response(
                             response, request_thinking=retry_thinking
                         )
@@ -1190,6 +1309,9 @@ class OpenAICompatibleLLM(BaseLLM):
             output_config=output_config,
             is_streaming=False,
         )
+        platform_effort = self._apply_provider_reasoning_effort(
+            completion_params, thinking=thinking
+        )
 
         async def _make_api_call() -> Any:
             assert self._client is not None
@@ -1212,6 +1334,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         error_msg,
                         _openai_rejected_param(e),
                         _openai_error_code(e),
+                        platform_reasoning_effort=platform_effort,
                     )
                     if not degraded:
                         raise
@@ -1445,6 +1568,9 @@ class OpenAICompatibleLLM(BaseLLM):
             output_config=output_config,
             is_streaming=True,
         )
+        platform_effort = self._apply_provider_reasoning_effort(
+            completion_params, thinking=thinking
+        )
 
         try:
             # Create streaming response
@@ -1490,6 +1616,7 @@ class OpenAICompatibleLLM(BaseLLM):
                         error_msg,
                         _openai_rejected_param(e),
                         _openai_error_code(e),
+                        platform_reasoning_effort=platform_effort,
                     )
                     if not degraded:
                         raise
@@ -2198,6 +2325,46 @@ class OpenAILLM(OpenAICompatibleLLM):
                 merged[key] = enabled
         updated_extra_body["chat_template_kwargs"] = merged
         return updated_extra_body
+
+    def _apply_provider_reasoning_effort(
+        self,
+        completion_params: Dict[str, Any],
+        *,
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Keep GLM-5.3 reasoning at its lowest effort unless it is wanted.
+
+        GLM-5.3 cannot turn reasoning off and defaults to its highest effort,
+        which on tool-calling turns can run for minutes. So the least it
+        accepts, ``low``, is sent when the request's own ``thinking`` setting
+        disables thinking, or when there is none and the model record lacks
+        the ``thinking_mode`` ability. A record with that ability, or a
+        request that enables thinking, keeps the server's default.
+
+        A ``reasoning_effort`` the caller already set is kept, except that a
+        request disabling thinking lowers it to ``low``; a value already at
+        or below ``low`` (such as ``none`` from the rejected-parameter
+        degrade) is never raised.
+
+        Returns ``low`` only when the request carried no ``reasoning_effort``
+        before; a caller value it lowers stays the caller's parameter, so an
+        endpoint refusing it fails the call as it did before.
+        """
+        if not _is_glm53_model_name(self.model_name):
+            return None
+
+        current = completion_params.get("reasoning_effort")
+        if thinking is not None:
+            enabled = bool(
+                thinking.get("type") == "enabled" or thinking.get("enable", False)
+            )
+            if enabled or current in _AT_MOST_MIN_REASONING_EFFORTS:
+                return None
+        elif current is not None or self.supports_thinking_mode:
+            return None
+
+        completion_params["reasoning_effort"] = _GLM53_MIN_REASONING_EFFORT
+        return _GLM53_MIN_REASONING_EFFORT if current is None else None
 
     def _apply_output_config(
         self,

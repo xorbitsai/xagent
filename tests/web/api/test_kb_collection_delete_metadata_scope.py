@@ -744,3 +744,310 @@ def test_admin_config_cleanup_failure_is_still_success(client: TestClient) -> No
     assert response.status_code == 200
     assert response.json()["status"] == "success"
     physical.assert_called()
+
+
+def _seed_background_job(
+    client: TestClient,
+    *,
+    collection: str,
+    payload_user_id: int | None,
+    actor_user_id: int = 1,
+    status: str = "pending",
+    job_type: str = "kb.ingest.web",
+) -> str:
+    from xagent.web.models.background_job import BackgroundJob
+
+    payload: dict[str, object] = {"collection": collection}
+    if payload_user_id is not None:
+        payload["user_id"] = payload_user_id
+    db = client.app.state.session_factory()
+    try:
+        job = BackgroundJob(
+            id=str(uuid.uuid4()),
+            user_id=actor_user_id,
+            job_type=job_type,
+            queue="kb",
+            status=status,
+            payload=payload,
+        )
+        db.add(job)
+        db.commit()
+        return str(job.id)
+    finally:
+        db.close()
+
+
+def _job_status(client: TestClient, job_id: str) -> str:
+    from xagent.web.models.background_job import BackgroundJob
+
+    db = client.app.state.session_factory()
+    try:
+        return str(db.get(BackgroundJob, job_id).status)
+    finally:
+        db.close()
+
+
+async def _guard_only_drop_recrawl(db, collection, user, access) -> None:
+    from xagent.web.api import kb as kb_module
+
+    kb_module._reject_if_kb_ingesting(db, collection)
+
+
+@pytest.mark.parametrize("job_type", ["kb.ingest.web", "kb.ingest.document"])
+@pytest.mark.parametrize("status", ["pending", "enqueued", "running"])
+def test_own_active_job_keeps_the_import_refusal(
+    client: TestClient, job_type: str, status: str
+) -> None:
+    _seed_metadata(SHARED)
+    job_id = _seed_background_job(
+        client,
+        collection=SHARED,
+        payload_user_id=1,
+        status=status,
+        job_type=job_type,
+    )
+
+    with patch(
+        "xagent.web.api.kb._drop_recrawl_schedule_if_idle",
+        new=_guard_only_drop_recrawl,
+    ):
+        response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 409
+    assert "still importing" in str(response.json()["detail"])
+    assert _job_status(client, job_id) == status
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+def test_own_active_job_lists_the_name_as_failed_in_batch(
+    client: TestClient, status: str
+) -> None:
+    _seed_metadata(SHARED)
+    job_id = _seed_background_job(
+        client, collection=SHARED, payload_user_id=1, status=status
+    )
+
+    with patch(
+        "xagent.web.api.kb._drop_recrawl_schedule_if_idle",
+        new=_guard_only_drop_recrawl,
+    ):
+        response = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == []
+    assert [item["name"] for item in response.json()["failed"]] == [SHARED]
+    assert _job_status(client, job_id) == status
+    assert SHARED in _metadata_names()
+
+
+def test_foreign_active_job_matches_missing_name(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    job_id = _seed_background_job(
+        client, collection=SHARED, payload_user_id=2, actor_user_id=2, status="running"
+    )
+
+    other = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert other.status_code == missing.status_code == 200
+    assert _normalized(other, SHARED) == _normalized(missing, MISSING)
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert _job_status(client, job_id) == "running"
+    assert SHARED in _metadata_names()
+
+
+def test_job_scoped_by_payload_user_not_actor(client: TestClient) -> None:
+    """A team member's job for another storage tenant must not count as the caller's."""
+    _seed_metadata(SHARED)
+    job_id = _seed_background_job(
+        client, collection=SHARED, payload_user_id=2, actor_user_id=1, status="pending"
+    )
+
+    other = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert other.status_code == missing.status_code == 200
+    assert _normalized(other, SHARED) == _normalized(missing, MISSING)
+    assert _job_status(client, job_id) == "pending"
+
+
+def test_failed_job_probe_keeps_the_freeze_fence(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+
+    with patch(
+        "xagent.web.api.kb._caller_has_active_collection_job",
+        side_effect=RuntimeError("job probe failed"),
+    ):
+        response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "kb_collection_migrating"
+
+
+def test_failed_job_probe_refuses_while_an_ingest_is_in_flight(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    job_id = _seed_background_job(
+        client, collection=SHARED, payload_user_id=1, status="pending"
+    )
+
+    with (
+        patch(
+            "xagent.web.api.kb._caller_has_active_collection_job",
+            side_effect=RuntimeError("job probe failed"),
+        ),
+        patch(
+            "xagent.web.api.kb._drop_recrawl_schedule_if_idle",
+            new=_guard_only_drop_recrawl,
+        ),
+    ):
+        response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert response.status_code == 409
+    assert "still importing" in str(response.json()["detail"])
+    assert _job_status(client, job_id) == "pending"
+    assert SHARED in _metadata_names()
+
+
+def _create_is_allowed(client: TestClient, name: str, user_id: int = 1) -> bool:
+    from fastapi import HTTPException
+
+    from xagent.web.api import kb as kb_module
+
+    try:
+        asyncio.run(
+            kb_module._ensure_collection_access(name, _User(user_id), allow_create=True)
+        )
+    except HTTPException as exc:
+        return exc.status_code != 409
+    return True
+
+
+def test_empty_stale_sole_owner_delete_releases_the_name(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == missing.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_empty_stale_delete_in_batch_releases_the_name(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert batch.status_code == 200
+    assert batch.json()["deleted"] == [SHARED]
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_stale_delete_keeps_metadata_when_other_users_documents_remain(
+    client: TestClient,
+) -> None:
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is False
+
+
+def test_stale_delete_keeps_metadata_when_ledger_scan_fails(
+    client: TestClient,
+) -> None:
+    from xagent.web.api import kb as kb_module
+
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    real_scan = kb_module.list_document_records
+
+    def _flaky_scan(*args, **kwargs):
+        if kwargs.get("is_admin"):
+            raise RuntimeError("ledger scan failed")
+        return real_scan(*args, **kwargs)
+
+    with patch("xagent.web.api.kb.list_document_records", side_effect=_flaky_scan):
+        single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+        missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+def test_orphan_cleanup_never_drops_another_tenants_config_row(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    _seed_config(SHARED, user_id=0)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == {0}
+    assert SHARED in _metadata_names()
+
+
+def test_stale_emptiness_outcomes_are_indistinguishable(client: TestClient) -> None:
+    from xagent.web.api import kb as kb_module
+
+    empty_name, kept_name, scan_name = "stale-empty", "stale-kept", "stale-scan-fail"
+    for name in (empty_name, kept_name, scan_name):
+        _seed_metadata(name)
+        _seed_config(name, user_id=1)
+    _seed_documents(kept_name, ["d1"], user_id=2)
+    real_scan = kb_module.list_document_records
+
+    def _flaky_scan(*args, **kwargs):
+        if kwargs.get("is_admin"):
+            raise RuntimeError("ledger scan failed")
+        return real_scan(*args, **kwargs)
+
+    empty = _user(client, 1).delete(f"/api/kb/collections/{empty_name}")
+    kept = _user(client, 1).delete(f"/api/kb/collections/{kept_name}")
+    with patch("xagent.web.api.kb.list_document_records", side_effect=_flaky_scan):
+        scan_failed = _user(client, 1).delete(f"/api/kb/collections/{scan_name}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    baseline = _normalized(missing, MISSING)
+    assert _normalized(empty, empty_name) == baseline
+    assert _normalized(kept, kept_name) == baseline
+    assert _normalized(scan_failed, scan_name) == baseline

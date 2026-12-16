@@ -151,6 +151,7 @@ from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
 from ..services.background_jobs import (
+    NON_TERMINAL_JOB_STATUSES,
     QUEUE_DEFAULT,
     create_background_job,
     find_active_kb_ingest_job,
@@ -6460,6 +6461,38 @@ def _cleanup_collection_config_if_no_owned_documents(
     return cleanup_counts
 
 
+def _caller_has_active_collection_job(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether this storage tenant has an unfinished job writing here; the tenant is
+    the payload's ``user_id``, not ``BackgroundJob.user_id`` (the acting member)."""
+    jobs = (
+        db.query(BackgroundJob)
+        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
+        .filter(
+            BackgroundJob.job_type.in_(
+                (
+                    BackgroundJobType.KB_INGEST_WEB.value,
+                    BackgroundJobType.KB_INGEST_DOCUMENT.value,
+                )
+            )
+        )
+        .all()
+    )
+    for job in jobs:
+        payload = job.payload
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("collection") or "") != collection_name:
+            continue
+        try:
+            if int(payload["user_id"]) == user_id:
+                return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
 def _collection_has_caller_owned_state(
     db: Session, collection_name: str, user_id: int
 ) -> bool:
@@ -6468,6 +6501,8 @@ def _collection_has_caller_owned_state(
     if list_document_records(
         collection_name=collection_name, user_id=user_id, is_admin=False
     ):
+        return True
+    if _caller_has_active_collection_job(db, collection_name, user_id):
         return True
     active_target = (
         db.query(KBIngestTarget.id)
@@ -6515,6 +6550,39 @@ def _delete_requires_global_writable(
         return True
 
 
+def _drop_orphan_metadata_if_collection_empty(
+    collection_name: str, user_id: int
+) -> None:
+    """Drop shared metadata once a global scan finds no documents and the store
+    finds no remaining config rows. ``user_id`` is never ``None``: that means tenant 0."""
+    try:
+        remaining = list_document_records(
+            collection_name=collection_name, user_id=None, is_admin=True, max_results=1
+        )
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: document ledger scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    if remaining:
+        return
+    try:
+        delete_collection_metadata_sync(
+            collection_name=collection_name,
+            user_id=user_id,
+            is_admin=False,
+            delete_orphaned_metadata=True,
+        )
+    except Exception:  # noqa: BLE001 - cleanup never changes the response
+        logger.warning(
+            "Failed to remove orphan collection metadata for %s",
+            collection_name,
+            exc_info=True,
+        )
+
+
 def _perform_caller_scoped_collection_delete(
     safe_collection: str, user_id: int, db: Session
 ) -> CollectionOperationResult:
@@ -6524,7 +6592,7 @@ def _perform_caller_scoped_collection_delete(
         db, user_id=user_id, collection=safe_collection
     )
     try:
-        delete_collection_metadata_sync(
+        cleanup_counts = delete_collection_metadata_sync(
             collection_name=safe_collection,
             user_id=user_id,
             is_admin=False,
@@ -6547,6 +6615,8 @@ def _perform_caller_scoped_collection_delete(
             affected_documents=[],
             deleted_counts={},
         )
+    if int((cleanup_counts or {}).get("config_rows", 0)) > 0:
+        _drop_orphan_metadata_if_collection_empty(safe_collection, user_id)
     return CollectionOperationResult(
         status="success",
         collection=safe_collection,

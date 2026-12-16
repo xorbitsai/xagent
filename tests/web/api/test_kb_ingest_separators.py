@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -256,12 +256,20 @@ def test_delete_collection_stale_config_stays_tenant_scoped(app_with_kb, mock_us
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
     mock_delete_collection.assert_not_called()
-    mock_delete_config.assert_called_once_with(
-        collection_name="test_collection",
-        user_id=mock_user.id,
-        is_admin=False,
-        delete_orphaned_metadata=False,
-    )
+    assert mock_delete_config.call_args_list == [
+        call(
+            collection_name="test_collection",
+            user_id=mock_user.id,
+            is_admin=False,
+            delete_orphaned_metadata=False,
+        ),
+        call(
+            collection_name="test_collection",
+            user_id=mock_user.id,
+            is_admin=False,
+            delete_orphaned_metadata=True,
+        ),
+    ]
     mock_metadata_store.delete_collection.assert_not_called()
     mock_metadata_store.delete_collection_metadata.assert_not_called()
 
@@ -280,6 +288,7 @@ def test_batch_delete_stale_config_collection_stays_tenant_scoped(
         patch("xagent.web.api.kb.get_vector_index_store") as mock_get_vector_store,
         patch(
             "xagent.web.api.kb.delete_collection_metadata_sync",
+            return_value={"config_rows": 1, "metadata_rows": 0},
         ) as mock_delete_config,
         patch("xagent.web.api.kb.delete_collection") as mock_delete_collection,
         patch("xagent.web.api.kb.delete_collection_physical_dir") as mock_physical,
@@ -313,12 +322,20 @@ def test_batch_delete_stale_config_collection_stays_tenant_scoped(
     assert resp.json()["deleted"] == ["test_collection"]
     assert resp.json()["failed"] == []
     mock_delete_collection.assert_not_called()
-    mock_delete_config.assert_called_once_with(
-        collection_name="test_collection",
-        user_id=mock_user.id,
-        is_admin=False,
-        delete_orphaned_metadata=False,
-    )
+    assert mock_delete_config.call_args_list == [
+        call(
+            collection_name="test_collection",
+            user_id=mock_user.id,
+            is_admin=False,
+            delete_orphaned_metadata=False,
+        ),
+        call(
+            collection_name="test_collection",
+            user_id=mock_user.id,
+            is_admin=False,
+            delete_orphaned_metadata=True,
+        ),
+    ]
     mock_metadata_store.delete_collection.assert_not_called()
     mock_metadata_store.delete_collection_metadata.assert_not_called()
 

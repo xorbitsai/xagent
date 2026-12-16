@@ -1404,6 +1404,19 @@ class TestSurface:
             "range": (1.0, 2.0),
         }
 
+    def test_reasoning_effort_facts_are_forwarded(self):
+        class Capable(FakeLLM):
+            supports_reasoning_effort = True  # type: ignore[assignment]
+            reasoning_effort_forwarded = False
+
+        llm = guard_llm_calls(Capable(), call_scope=ScopeProbe())
+        assert llm.supports_reasoning_effort is True
+        assert llm.reasoning_effort_forwarded is False
+
+        plain = guard_llm_calls(FakeLLM(), call_scope=ScopeProbe())
+        assert plain.supports_reasoning_effort is False
+        assert plain.reasoning_effort_forwarded is None
+
     def test_no_attribute_reaches_the_wrapped_model(self):
         llm = guard_llm_calls(FakeLLM(), call_scope=ScopeProbe())
         with pytest.raises(AttributeError):

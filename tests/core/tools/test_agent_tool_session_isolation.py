@@ -88,6 +88,7 @@ def _delegated_agent_tool() -> AgentTool:
                 models={"general": 1},
                 execution_mode=None,
                 tool_choice=None,
+                reasoning_effort=None,
             )
         ),
         user_id=1,
@@ -868,6 +869,7 @@ async def test_agent_tool_without_resolved_model_fails_closed(monkeypatch):
                 models=None,
                 execution_mode=None,
                 tool_choice=None,
+                reasoning_effort=None,
             )
         ),
         user_id=1,
@@ -960,6 +962,7 @@ async def test_empty_model_config_falls_back_to_the_configured_default(
                 models=None,
                 execution_mode=None,
                 tool_choice=None,
+                reasoning_effort=None,
             )
         ),
         user_id=7,
@@ -1051,6 +1054,7 @@ async def test_a_partial_config_without_a_general_slot_falls_back(monkeypatch, m
                 models=models,
                 execution_mode=None,
                 tool_choice=None,
+                reasoning_effort=None,
             )
         ),
         user_id=7,
@@ -1227,6 +1231,7 @@ def _real_delegated_agent_tool(
                 models={"general": 1},
                 execution_mode=execution_mode,
                 tool_choice=None,
+                reasoning_effort=None,
             )
         ),
         user_id=1,

@@ -102,6 +102,7 @@ class AgentService:
         execution_metadata: dict[str, Any] | None = None,
         budget_policy_provider: BudgetPolicyProvider | None = None,
         agent_tool_choice: str | None = None,
+        agent_reasoning_effort: str | None = None,
         **agent_kwargs: Any,
     ) -> None:
         self.name = name
@@ -142,6 +143,8 @@ class AgentService:
         self.budget_policy_provider = budget_policy_provider
         # ``agents.tool_choice`` of the agent this service runs for.
         self.agent_tool_choice = agent_tool_choice
+        # ``agents.reasoning_effort`` of the agent this service runs for.
+        self.agent_reasoning_effort = agent_reasoning_effort
         if tools is not None and tool_config is not None:
             handoff_factory_runtime = getattr(
                 tool_config, "handoff_factory_runtime", None
@@ -749,6 +752,9 @@ class AgentService:
             )
             self._execution_adapter.config.system_prompt = self.system_prompt
             self._execution_adapter.config.agent_tool_choice = self.agent_tool_choice
+            self._execution_adapter.config.agent_reasoning_effort = (
+                self.agent_reasoning_effort
+            )
             self._execution_adapter.config.preferred_input_modalities = (
                 self.preferred_input_modalities
             )
@@ -815,6 +821,7 @@ class AgentService:
                 preferred_input_modalities=self.preferred_input_modalities,
                 execution_metadata=dict(self.execution_metadata),
                 agent_tool_choice=self.agent_tool_choice,
+                agent_reasoning_effort=self.agent_reasoning_effort,
             )
         )
 

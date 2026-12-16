@@ -488,6 +488,14 @@ class BoundaryLLM(BaseLLM):
         return self._inner.supports_forced_tool_choice
 
     @property
+    def supports_reasoning_effort(self) -> bool:
+        return self._inner.supports_reasoning_effort
+
+    @property
+    def reasoning_effort_forwarded(self) -> bool | None:
+        return getattr(self._inner, "reasoning_effort_forwarded", None)
+
+    @property
     def supports_native_video_input(self) -> bool:
         return self._inner.supports_native_video_input
 

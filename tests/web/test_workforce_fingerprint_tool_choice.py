@@ -22,6 +22,7 @@ def _agent(agent_id: int, tool_choice: str | None) -> SimpleNamespace:
         skills=["s"],
         tool_categories=["web_search"],
         tool_choice=tool_choice,
+        reasoning_effort=None,
     )
 
 

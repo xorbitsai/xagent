@@ -36,6 +36,7 @@ from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage
 from ..types import PROVIDER_STATE_METADATA_KEY, ChunkType, StreamChunk
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 from .tool_choice import supports_forced_tool_choice
 
 logger = logging.getLogger(__name__)
@@ -636,6 +637,8 @@ class BedrockLLM(BaseLLM):
         )
         if selected_temperature is not None:
             inference["temperature"] = selected_temperature
+        # This model has no use for the agent's reasoning effort; never send it on.
+        pop_agent_reasoning_effort(kwargs)
         top_p = kwargs.pop("top_p", None)
         if top_p is not None:
             inference["topP"] = top_p

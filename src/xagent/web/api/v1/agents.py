@@ -321,8 +321,8 @@ async def update_agent(
     ),
 ) -> V1AgentDetail:
     """Change the name, description, instructions, execution mode, model
-    slots, suggested prompts, prompt context fields, tool choice, widget
-    switch, allowed domains or visibility of an agent.
+    slots, suggested prompts, prompt context fields, tool choice, reasoning
+    effort, widget switch, allowed domains or visibility of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
     ``suggested_prompts``, ``prompt_context_fields`` and ``allowed_domains``

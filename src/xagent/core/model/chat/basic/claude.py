@@ -27,6 +27,7 @@ from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 from .tool_choice import supports_forced_tool_choice
 
 logger = logging.getLogger(__name__)
@@ -591,6 +592,9 @@ class ClaudeLLM(BaseLLM):
                 self._convert_messages_to_anthropic_format(messages)
             )
 
+            # This model has no use for the agent's reasoning effort; never send it on.
+            pop_agent_reasoning_effort(kwargs)
+
             # Prepare the completion parameters
             completion_params: Dict[str, Any] = {
                 "model": self._model_name,
@@ -863,6 +867,9 @@ class ClaudeLLM(BaseLLM):
             system_message, anthropic_messages = (
                 self._convert_messages_to_anthropic_format(messages)
             )
+
+            # This model has no use for the agent's reasoning effort; never send it on.
+            pop_agent_reasoning_effort(kwargs)
 
             # Prepare the completion parameters
             completion_params: Dict[str, Any] = {

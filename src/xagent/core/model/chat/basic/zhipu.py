@@ -19,6 +19,7 @@ from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 
 ZhipuAiClient: "type[_ZhipuAiClient] | None"
 try:
@@ -221,6 +222,9 @@ class ZhipuLLM(BaseLLM):
         """
         self._ensure_client()
         assert self._client is not None
+
+        # This model has no use for the agent's reasoning effort; never send it on.
+        pop_agent_reasoning_effort(kwargs)
 
         # Prepare the completion parameters
         completion_params = {
@@ -450,6 +454,9 @@ class ZhipuLLM(BaseLLM):
         # Accumulated content and tool calls
         current_content = ""
         accumulated_tool_calls: Dict[str, Dict] = {}
+
+        # This model has no use for the agent's reasoning effort; never send it on.
+        pop_agent_reasoning_effort(kwargs)
 
         # Prepare the completion parameters
         completion_params = {
@@ -881,6 +888,9 @@ class ZhipuLLM(BaseLLM):
 
         self._ensure_client()
         assert self._client is not None
+
+        # This model has no use for the agent's reasoning effort; never send it on.
+        pop_agent_reasoning_effort(kwargs)
 
         # Prepare the completion parameters
         completion_params = {

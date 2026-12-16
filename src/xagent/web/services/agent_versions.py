@@ -1,6 +1,6 @@
 """Changes to an agent's versioned fields, recorded as version rows.
 
-Nine columns of an ``agents`` row are versioned (``VERSIONED_FIELDS``).
+Ten columns of an ``agents`` row are versioned (``VERSIONED_FIELDS``).
 ``AgentStore.add_agent`` records version 1 of a new agent in the transaction
 that inserts it, through the module-private ``_record_agent_created``.
 Changes made through :func:`apply_agent_change` are recorded: it updates the
@@ -81,6 +81,7 @@ VERSIONED_FIELDS: tuple[str, ...] = (
     "knowledge_bases",
     "tool_categories",
     "tool_choice",
+    "reasoning_effort",
 )
 
 # Canonical form, used to drop requested values that would not change the
@@ -105,6 +106,7 @@ VERSIONED_FIELDS: tuple[str, ...] = (
 # - tool_choice: ``None`` (no agent-level preference) is the empty value, so
 #   a version written before the field existed (key absent) equals a NULL
 #   column.
+# - reasoning_effort: the same as tool_choice.
 #
 # Canonical values are compared as their JSON text (``canonical_text``,
 # compared by ``same_value``), so ``True`` differs
@@ -118,6 +120,7 @@ _EMPTY_VALUES: dict[str, Any] = {
     "suggested_prompts": [],
     "prompt_context_fields": [],
     "tool_choice": None,
+    "reasoning_effort": None,
 }
 EMPTY_EQUIVALENT: frozenset[str] = frozenset(_EMPTY_VALUES)
 ORDER_INSENSITIVE: frozenset[str] = frozenset({"skills", "tool_categories"})
@@ -476,7 +479,7 @@ def _insert_version(
 
 
 def _read_versioned_fields(db: Session, agent_id: int) -> dict[str, Any]:
-    """The agent row's nine versioned fields as this transaction sees them.
+    """The agent row's ten versioned fields as this transaction sees them.
 
     Reads the database, not the session's object; does not flush.
     """
@@ -499,7 +502,7 @@ def _record_agent_created(db: Session, agent: Agent, *, actor: ConfigActor) -> N
     Called only by ``AgentStore.add_agent``, right after it flushes the new
     row. ``agent`` must already be flushed in ``db`` (it has an id);
     otherwise ``ValueError``. Unflushed changes to its versioned fields raise
-    :class:`PendingVersionedChange`. The version's content is the nine
+    :class:`PendingVersionedChange`. The version's content is the ten
     versioned fields as stored in the row, read back from the database. A
     ``create`` operation row attributed to ``actor`` is written with it.
 

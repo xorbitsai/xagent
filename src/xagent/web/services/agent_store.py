@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from ...core.agent.llm_settings import (
+    check_agent_llm_combination,
     normalize_agent_llm_field,
     read_agent_llm_field,
 )
@@ -70,6 +71,7 @@ _AGENT_UPDATE_FIELDS = {
     "suggested_prompts",
     "prompt_context_fields",
     "tool_choice",
+    "reasoning_effort",
     "logo_url",
     "status",
     "widget_enabled",
@@ -219,6 +221,9 @@ class AgentStore:
             "tool_choice": read_agent_llm_field(
                 "tool_choice", agent.tool_choice, agent_id=agent.id
             ),
+            "reasoning_effort": read_agent_llm_field(
+                "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
+            ),
             "logo_url": agent.logo_url,
             "status": agent.status.value,
             "visibility": agent.visibility,
@@ -300,12 +305,13 @@ class AgentStore:
             bool(team_scope and team_scope.is_team_admin),
         )
         cached = cache_get(cache_key)
-        # Entries written before prompt_context_fields, tool_choice or
-        # current_version_no shipped are stale.
+        # Entries written before prompt_context_fields, tool_choice,
+        # reasoning_effort or current_version_no shipped are stale.
         if (
             isinstance(cached, dict)
             and "prompt_context_fields" in cached
             and "tool_choice" in cached
+            and "reasoning_effort" in cached
             and "current_version_no" in cached
         ):
             return cached
@@ -431,6 +437,7 @@ class AgentStore:
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
         origin: str = AgentOrigin.USER.value,
         status: AgentStatus = AgentStatus.DRAFT,
         published_at: datetime | None = None,
@@ -447,7 +454,7 @@ class AgentStore:
         """``add_agent`` (which records version 1), ``before_commit``, commit.
 
         ``before_commit`` runs after version 1 is written and must not change
-        any of the nine versioned fields. When it is given, the session is
+        any of the ten versioned fields. When it is given, the session is
         flushed after it returns and the row is re-read from the database; if
         a versioned field no longer equals version 1, ``VersionOneMismatch``
         is raised before the commit. On any exception nothing is committed and
@@ -466,6 +473,7 @@ class AgentStore:
             suggested_prompts=suggested_prompts,
             prompt_context_fields=prompt_context_fields,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
             origin=origin,
             status=status,
             published_at=published_at,
@@ -504,6 +512,7 @@ class AgentStore:
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
         origin: str = AgentOrigin.USER.value,
         status: AgentStatus = AgentStatus.DRAFT,
         published_at: datetime | None = None,
@@ -524,6 +533,11 @@ class AgentStore:
         """
         if status == AgentStatus.PUBLISHED and published_at is None:
             published_at = datetime.now(timezone.utc)
+        stored_tool_choice = normalize_agent_llm_field("tool_choice", tool_choice)
+        stored_reasoning_effort = normalize_agent_llm_field(
+            "reasoning_effort", reasoning_effort
+        )
+        check_agent_llm_combination(stored_reasoning_effort, stored_tool_choice)
         # Widget-enabled agents always carry an embed credential; agents
         # created disabled get one when the widget is first enabled.
         if visibility is not None and visibility not in _VALID_VISIBILITIES:
@@ -550,7 +564,8 @@ class AgentStore:
             tool_categories=normalize_tool_categories(tool_categories),
             suggested_prompts=suggested_prompts or [],
             prompt_context_fields=prompt_context_fields or [],
-            tool_choice=normalize_agent_llm_field("tool_choice", tool_choice),
+            tool_choice=stored_tool_choice,
+            reasoning_effort=stored_reasoning_effort,
             origin=origin,
             status=status,
             published_at=published_at,
@@ -611,6 +626,27 @@ class AgentStore:
                 # Already normalized before the lock; this rejects any value that
                 # still is not a stored spelling.
                 normalize_agent_llm_field("tool_choice", pending["tool_choice"])
+            if "reasoning_effort" in pending:
+                normalize_agent_llm_field(
+                    "reasoning_effort", pending["reasoning_effort"]
+                )
+            if "tool_choice" in pending or "reasoning_effort" in pending:
+                # The pair as it will be stored: a stored value that is not a
+                # valid spelling reads as NULL, then the pending values apply.
+                combined = {
+                    name: read_agent_llm_field(name, row.get(name), agent_id=row["id"])
+                    for name in ("reasoning_effort", "tool_choice")
+                }
+                combined.update(
+                    {
+                        name: pending[name]
+                        for name in ("reasoning_effort", "tool_choice")
+                        if name in pending
+                    }
+                )
+                check_agent_llm_combination(
+                    combined["reasoning_effort"], combined["tool_choice"]
+                )
 
             if "visibility" in pending:
                 _assert_can_set_visibility(
@@ -652,6 +688,10 @@ class AgentStore:
             if "tool_choice" in change:
                 change["tool_choice"] = normalize_agent_llm_field(
                     "tool_choice", change["tool_choice"]
+                )
+            if "reasoning_effort" in change:
+                change["reasoning_effort"] = normalize_agent_llm_field(
+                    "reasoning_effort", change["reasoning_effort"]
                 )
             result = apply_agent_change(
                 self.db,

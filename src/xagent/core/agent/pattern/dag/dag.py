@@ -455,6 +455,7 @@ class DAGPattern(AgentPattern):
         max_completion_replans: int = 3,
         user_interaction_enabled: bool = True,
         react_agent_tool_choice: str | None = None,
+        react_agent_reasoning_effort: str | None = None,
     ) -> None:
         self.plan_generator = (
             plan_generator
@@ -470,6 +471,9 @@ class DAGPattern(AgentPattern):
         # loop. Planning, completion evaluation and the other DAG-level model
         # calls keep their own forced tool choice.
         self.react_agent_tool_choice = react_agent_tool_choice
+        # Likewise the agent's reasoning effort: only the steps' ReAct loops
+        # carry it.
+        self.react_agent_reasoning_effort = react_agent_reasoning_effort
         self.status = "idle"
         self.plan: ExecutionPlan | None = None
         self.active_step_id: str | None = None
@@ -1141,6 +1145,7 @@ class DAGPattern(AgentPattern):
             finalize_after_tool_result=False,
             user_interaction_enabled=self.user_interaction_enabled,
             agent_tool_choice=self.react_agent_tool_choice,
+            agent_reasoning_effort=self.react_agent_reasoning_effort,
         )
         react_pattern.seed_memory_input(self._memory_text(root_context))
         react_pattern.run_connectors = self.run_connectors

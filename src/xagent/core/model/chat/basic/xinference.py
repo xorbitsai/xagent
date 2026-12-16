@@ -13,6 +13,7 @@ from ..timeout_config import TimeoutConfig
 from ..token_context import add_token_usage, extract_cached_input_tokens
 from ..types import ChunkType, StreamChunk
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,9 @@ class XinferenceLLM(BaseLLM):
         Returns:
             generate_config dictionary
         """
+        # This model has no use for the agent's reasoning effort; never send it on.
+        pop_agent_reasoning_effort(kwargs)
+
         config: Dict[str, Any] = {"stream": stream}
 
         if temperature is not None:

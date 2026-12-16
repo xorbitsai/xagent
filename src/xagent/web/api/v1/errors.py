@@ -208,6 +208,11 @@ class V1ErrorCode(str, Enum):
     # 403. ``details.reason`` says why: ``team_admin_required``.
     AGENT_FORBIDDEN = "agent_forbidden"
 
+    # The agent's reasoning effort and tool choice cannot be used together:
+    # ``low``, ``medium`` and ``high`` reasoning need ``tool_choice`` ``auto``.
+    # 422.
+    AGENT_LLM_SETTINGS_CONFLICT = "agent_llm_settings_conflict"
+
     # The connector cannot be started from the API. 409.
     # ``details.reason`` says why: ``team_shared`` or ``disabled`` from the
     # check made before anything starts; otherwise the connector session's own
@@ -350,6 +355,9 @@ _DEFAULT_MESSAGES: dict[V1ErrorCode, str] = {
     V1ErrorCode.AGENT_FORBIDDEN: (
         "You do not have permission to make this change to the agent; "
         "details.reason says why."
+    ),
+    V1ErrorCode.AGENT_LLM_SETTINGS_CONFLICT: (
+        "reasoning_effort low, medium or high requires tool_choice 'auto'."
     ),
     V1ErrorCode.CONNECTOR_UNAVAILABLE: (
         "This connector cannot be started from the API; details.reason says why."

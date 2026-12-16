@@ -125,6 +125,17 @@ class BaseLLM(ABC):
         """
         return True
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """Whether the model turns the agent's ``agent_reasoning_effort``
+        into a request setting.
+
+        A model that does not drops the value instead of sending it.
+        Wrappers that do not use the generic retry delegator must explicitly
+        forward this property.
+        """
+        return False
+
     def compatible_tool_choice(
         self, tool_choice: str | dict[str, Any] | None
     ) -> str | dict[str, Any] | None:

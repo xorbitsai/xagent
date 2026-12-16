@@ -13,7 +13,12 @@ from .deepseek_tool_protocol import (  # noqa: F401 - re-exported, see below
     normalize_deepseek_response,
     restore_deepseek_reasoning_content,
 )
-from .openai import PROVIDER_STATE_METADATA_KEY, OpenAICompatibleLLM
+from .openai import (
+    PROVIDER_STATE_METADATA_KEY,
+    OpenAICompatibleLLM,
+    translate_deepseek_reasoning_effort,
+)
+from .reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +144,33 @@ class DeepSeekLLM(OpenAICompatibleLLM):
 
         return updated_kwargs
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        return True
+
+    def _translate_reasoning_effort(
+        self,
+        kwargs: Dict[str, Any],
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Apply an agent-level effort, or else the environment default.
+
+        ``DEEPSEEK_REASONING_EFFORT`` is only read when the request carries
+        neither an ``agent_reasoning_effort`` nor a caller ``reasoning_effort``,
+        so it never overrides or reinterprets an agent's value (``off``
+        included), and a request without an agent value is built exactly as
+        before. The agent key suppresses the default even when its value is
+        invalid (and so dropped): runtime paths normalize the value first, so
+        only a hand-built ReActPattern can reach that case.
+        """
+        had_effort = (
+            "reasoning_effort" in kwargs or AGENT_REASONING_EFFORT_KWARG in kwargs
+        )
+        thinking = translate_deepseek_reasoning_effort(kwargs, thinking)
+        if not had_effort:
+            kwargs.update(self._prepare_deepseek_kwargs(kwargs=kwargs))
+        return thinking
+
     def _prepare_messages_for_request(
         self,
         messages: List[Dict[str, Any]],
@@ -222,7 +254,6 @@ class DeepSeekLLM(OpenAICompatibleLLM):
             response_format=response_format,
             output_config=output_config,
         )
-        kwargs = self._prepare_deepseek_kwargs(kwargs=kwargs)
         response = await super().chat(
             messages=messages,
             temperature=temperature,
@@ -252,7 +283,6 @@ class DeepSeekLLM(OpenAICompatibleLLM):
             response_format=response_format,
             output_config=output_config,
         )
-        kwargs = self._prepare_deepseek_kwargs(kwargs=kwargs)
         stream = super().stream_chat(
             messages=messages,
             temperature=temperature,

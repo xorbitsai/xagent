@@ -218,7 +218,7 @@ def test_spec_from_v1_request_forwards_every_request_field() -> None:
         "name": "n", "description": "d", "instructions": "i",
         "execution_mode": "think", "models": {"general": 3},
         "knowledge_bases": ["kb"], "skills": ["s"], "tool_categories": ["web_search"],
-        "suggested_prompts": ["p"], "tool_choice": "auto",
+        "suggested_prompts": ["p"], "tool_choice": "auto", "reasoning_effort": "low",
         "prompt_context_fields": [{"name": "a", "max_length": 5}],
         "generate_runtime_key": False,
     })
@@ -235,9 +235,9 @@ def test_spec_from_v1_request_forwards_every_request_field() -> None:
     assert spec.prompt_context_fields == (
         {"name": "a", "max_length": 5, "description": None},
     )
-    assert spec.tool_choice == "auto"
+    assert (spec.tool_choice, spec.reasoning_effort) == ("auto", "low")
     assert spec.generate_runtime_key is False
-    assert len(type(request).model_fields) == 12  # a new field must be forwarded
+    assert len(type(request).model_fields) == 13  # a new field must be forwarded
 
 
 def test_template_request_entry_forwards_every_request_field(template_manager) -> None:
@@ -247,11 +247,12 @@ def test_template_request_entry_forwards_every_request_field(template_manager) -
             "template_id": "qa",
             "name": "from request",
             "tool_choice": "auto",
+            "reasoning_effort": "low",
             "generate_runtime_key": False,
             "suggested_prompts": ["only this"],
         }
     )
-    assert len(V1AgentTemplateCreateRequest.model_fields) == 12
+    assert len(V1AgentTemplateCreateRequest.model_fields) == 13
 
     snapshot = asyncio.run(
         AgentManagementRuntime(
@@ -264,6 +265,7 @@ def test_template_request_entry_forwards_every_request_field(template_manager) -
     assert snapshot.api_key is None and snapshot.agent.name == "from request"
     assert snapshot.agent.suggested_prompts == ("only this",)
     assert snapshot.agent.tool_choice == _column(snapshot.agent.id) == "auto"
+    assert snapshot.agent.reasoning_effort == "low"
 
 
 # ===== readback =====

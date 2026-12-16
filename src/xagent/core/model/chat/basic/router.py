@@ -119,6 +119,7 @@ from .call_boundary import (
     classify_provider_failure,
     names_output_budget,
 )
+from .reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 
 logger = logging.getLogger(__name__)
 
@@ -1258,6 +1259,9 @@ class _ResolvedRouterLLM(BaseLLM):
         self._attempted_models = [selected_model]
         self.context_window = context_window
         self._forced_tool_choice_supported = True
+        # Whether the last downstream request carried ``agent_reasoning_effort``;
+        # None until a request has been sent.
+        self.reasoning_effort_forwarded: bool | None = None
         self._bind(downstream, selected_model)
 
     def _bind(self, downstream: BaseLLM, selected_model: str) -> None:
@@ -1544,6 +1548,29 @@ class _ResolvedRouterLLM(BaseLLM):
     def supports_forced_tool_choice(self) -> bool:
         return self._forced_tool_choice_supported
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        # The effort is kept or dropped per downstream, see
+        # ``_kwargs_for_downstream``: callers can always send it.
+        return True
+
+    def _kwargs_for_downstream(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """A copy of ``kwargs`` fit for the downstream bound right now.
+
+        ``agent_reasoning_effort`` stays only when that downstream supports it,
+        so a failover between models that differ here never sends a model a
+        value it rejects. A caller's ``reasoning_effort`` is passed through.
+        ``kwargs`` itself is not changed: the next downstream decides again.
+        ``reasoning_effort_forwarded`` records the outcome.
+        """
+        downstream_kwargs = dict(kwargs)
+        if not getattr(self._downstream, "supports_reasoning_effort", False):
+            downstream_kwargs.pop(AGENT_REASONING_EFFORT_KWARG, None)
+        self.reasoning_effort_forwarded = (
+            AGENT_REASONING_EFFORT_KWARG in downstream_kwargs
+        )
+        return downstream_kwargs
+
     def _method(self, name: str) -> Callable[..., Awaitable[str | dict[str, Any]]]:
         if name == "vision_chat":
             return self._downstream.vision_chat
@@ -1563,7 +1590,7 @@ class _ResolvedRouterLLM(BaseLLM):
                     return await self._method(method)(
                         messages,
                         tool_choice=self.compatible_tool_choice(tool_choice),
-                        **kwargs,
+                        **self._kwargs_for_downstream(kwargs),
                     )
             except Exception as exc:
                 outcome = await self._fail_over(exc, deadline)
@@ -1657,7 +1684,7 @@ class _ResolvedRouterLLM(BaseLLM):
             stream = self._downstream.stream_chat(
                 messages,
                 tool_choice=self.compatible_tool_choice(tool_choice),
-                **call_kwargs,
+                **self._kwargs_for_downstream(call_kwargs),
             )
             failed_over = False
             ran_out: AutoCallDeadlineExceeded | None = None

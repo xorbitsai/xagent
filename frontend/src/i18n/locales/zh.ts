@@ -3399,6 +3399,7 @@ const zh = {
           knowledgeBases: "知识库",
           toolCategories: "工具",
           toolChoice: "调工具方式",
+          reasoningEffort: "推理强度",
         },
       },
       activity: {

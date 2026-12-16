@@ -151,6 +151,11 @@ class AzureOpenAILLM(OpenAILLM):
             is_streaming=is_streaming,
         )
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """Azure deployments do not act on an ``agent_reasoning_effort``."""
+        return False
+
     def _apply_provider_reasoning_effort(
         self,
         completion_params: Dict[str, Any],

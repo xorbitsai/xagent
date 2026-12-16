@@ -2453,6 +2453,7 @@ class AgentTool(AbstractBaseTool):
             agent_models = None
             agent_execution_mode = None
             agent_tool_choice: Optional[str] = None
+            agent_reasoning_effort: Optional[str] = None
             agent_creator_user_id: Optional[int] = None
             knowledge_base_team_id: Optional[int] = None
 
@@ -2494,6 +2495,9 @@ class AgentTool(AbstractBaseTool):
                 agent_execution_mode = agent.execution_mode
                 agent_tool_choice = read_agent_llm_field(
                     "tool_choice", agent.tool_choice, agent_id=agent.id
+                )
+                agent_reasoning_effort = read_agent_llm_field(
+                    "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
                 )
                 agent_creator_user_id = int(agent.user_id)
 
@@ -2740,6 +2744,7 @@ class AgentTool(AbstractBaseTool):
                     task_id=execution_task_id,
                     tracer=tracer,
                     agent_tool_choice=agent_tool_choice,
+                    agent_reasoning_effort=agent_reasoning_effort,
                 )
 
                 # Build execution context

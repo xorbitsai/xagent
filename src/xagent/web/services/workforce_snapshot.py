@@ -241,6 +241,8 @@ def _fingerprint_agent_payload(agent: Agent) -> dict[str, Any]:
     # existed are not rejected.
     if agent.tool_choice is not None:
         payload["tool_choice"] = agent.tool_choice
+    if agent.reasoning_effort is not None:
+        payload["reasoning_effort"] = agent.reasoning_effort
     return payload
 
 
@@ -253,7 +255,8 @@ def compute_workforce_config_fingerprint(
 
     The run snapshot only freezes prompt-building data; worker execution
     re-reads the live Agent per call (instructions, models, KBs, skills,
-    tool categories, and the tool-choice setting when the agent has one). A
+    tool categories, and the tool-choice and reasoning-effort settings when the
+    agent has them). A
     full deep-freeze is impossible — KB content, MCP
     config and model keys are inherently live — so instead this fingerprint
     is stored at run creation and re-checked at each new turn's entry:

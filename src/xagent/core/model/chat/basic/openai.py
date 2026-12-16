@@ -52,6 +52,7 @@ from ..types import (
     StreamChunk,
 )
 from .base import BaseLLM
+from .reasoning_effort import pop_agent_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,49 @@ def _is_glm53_model_name(model_name: str) -> bool:
     """
     slug = model_name.strip().split(":", 1)[0]
     return any(_GLM53_NAME.match(part.lower()) for part in slug.split("/"))
+
+
+def translate_deepseek_reasoning_effort(
+    kwargs: Dict[str, Any], thinking: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Turn an agent effort into DeepSeek's thinking switch and effort value.
+
+    Reads only ``agent_reasoning_effort``; a caller's ``reasoning_effort`` is
+    left as it is. A ``thinking`` the caller passed wins and the agent effort
+    is dropped. ``off`` disables thinking and adds no effort of its own (a
+    caller's ``reasoning_effort`` still goes out). ``low`` / ``medium`` /
+    ``high`` enable thinking and are sent as the top-level
+    ``reasoning_effort``, replacing a caller's value if both are present.
+    """
+    effort = pop_agent_reasoning_effort(kwargs)
+    if effort is None or thinking is not None:
+        return thinking
+    if effort == "off":
+        return {"type": "disabled"}
+    kwargs["reasoning_effort"] = effort
+    return {"type": "enabled"}
+
+
+def _translate_glm53_reasoning_effort(
+    kwargs: Dict[str, Any], thinking: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Turn an agent effort into GLM-5.3's effort value.
+
+    Reads only ``agent_reasoning_effort``; a caller's ``reasoning_effort`` is
+    left as it is. A ``thinking`` the caller passed wins and the agent effort
+    is dropped. ``off`` disables thinking, which the GLM-5.3 request rule then
+    sends as its lowest effort. ``low`` / ``medium`` / ``high`` are sent as
+    the top-level ``reasoning_effort``, replacing a caller's value if both
+    are present. (Only ReAct sets the agent key, and it never also sets the
+    public one; the two-key cases matter only to direct library callers.)
+    """
+    effort = pop_agent_reasoning_effort(kwargs)
+    if effort is None or thinking is not None:
+        return thinking
+    if effort == "off":
+        return {"type": "disabled"}
+    kwargs["reasoning_effort"] = effort
+    return None
 
 
 # ``PROVIDER_STATE_METADATA_KEY`` now lives in ``chat.types`` (see there for
@@ -800,6 +844,23 @@ class OpenAICompatibleLLM(BaseLLM):
         _ = thinking, tools, response_format, output_config, is_streaming
         return dict(extra_body)
 
+    def _translate_reasoning_effort(
+        self,
+        kwargs: Dict[str, Any],
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Consume ``agent_reasoning_effort`` from ``kwargs``.
+
+        Returns the ``thinking`` the request is built with and may write a
+        top-level ``reasoning_effort`` back into ``kwargs``. A model that does
+        not support the setting (``supports_reasoning_effort``) drops it and
+        returns ``thinking`` unchanged. A caller's own ``reasoning_effort`` is
+        never read or removed here; when both are present on a supporting
+        model, the agent value decides the provider ``reasoning_effort``.
+        """
+        pop_agent_reasoning_effort(kwargs)
+        return thinking
+
     def _apply_provider_reasoning_effort(
         self,
         completion_params: Dict[str, Any],
@@ -857,6 +918,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
         completion_params = {
@@ -1270,6 +1332,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare the completion parameters
         completion_params = {
@@ -1526,6 +1589,7 @@ class OpenAICompatibleLLM(BaseLLM):
         assert self._client is not None
 
         extra_body = self._prepare_extra_body(dict(kwargs.pop("extra_body", {}) or {}))
+        thinking = self._translate_reasoning_effort(kwargs, thinking)
 
         # Prepare completion parameters
         completion_params = {
@@ -2325,6 +2389,24 @@ class OpenAILLM(OpenAICompatibleLLM):
                 merged[key] = enabled
         updated_extra_body["chat_template_kwargs"] = merged
         return updated_extra_body
+
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """Only DeepSeek and GLM-5.3 models act on an agent-level effort."""
+        return _is_deepseek_model_name(self.model_name) or _is_glm53_model_name(
+            self.model_name
+        )
+
+    def _translate_reasoning_effort(
+        self,
+        kwargs: Dict[str, Any],
+        thinking: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        if not self.supports_reasoning_effort:
+            return super()._translate_reasoning_effort(kwargs, thinking)
+        if _is_deepseek_model_name(self.model_name):
+            return translate_deepseek_reasoning_effort(kwargs, thinking)
+        return _translate_glm53_reasoning_effort(kwargs, thinking)
 
     def _apply_provider_reasoning_effort(
         self,

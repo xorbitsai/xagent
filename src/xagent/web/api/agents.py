@@ -32,7 +32,12 @@ from ...core.agent.language import (
     detect_prose_script_mismatch,
     render_structured_request_language_policy,
 )
-from ...core.agent.llm_settings import normalize_agent_llm_field
+from ...core.agent.llm_settings import (
+    AgentLLMSettingsConflictError,
+    check_agent_llm_combination,
+    normalize_agent_llm_field,
+    read_agent_llm_field,
+)
 from ...core.agent.service import AgentService
 from ...core.agent.voice_policy import _VOICE_INSTRUCTIONS as _core_voice_instructions
 from ...core.memory.in_memory import InMemoryMemoryStore
@@ -169,6 +174,16 @@ class AgentCreateRequest(BaseModel):
             "platform default."
         ),
     )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "How much the model reasons: 'off', 'low', 'medium' or 'high'. "
+                "'low', 'medium' and 'high' need tool_choice 'auto' (422 "
+                "otherwise). Omit or 'default' keeps the model's own behavior."
+            ),
+        )
+    )
     logo_base64: Optional[str] = Field(
         None, description="Logo image as base64 data URL"
     )
@@ -204,6 +219,16 @@ class AgentUpdateRequest(BaseModel):
             "platform default."
         ),
     )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "None leaves the setting unchanged; 'default' restores the "
+                "model's own behavior. 'low', 'medium' and 'high' need "
+                "tool_choice 'auto' (422 otherwise)."
+            ),
+        )
+    )
     logo_base64: Optional[str] = None
     widget_enabled: Optional[bool] = None
     allowed_domains: Optional[List[WidgetAllowedDomain]] = None
@@ -234,6 +259,8 @@ class AgentResponse(BaseModel):
     prompt_context_fields: List[PromptContextFieldDeclaration]
     # "required", "auto", or null for the platform default.
     tool_choice: Optional[str] = None
+    # "off", "low", "medium", "high", or null for the model's own behavior.
+    reasoning_effort: Optional[str] = None
     logo_url: Optional[str]
     status: str
     visibility: str
@@ -804,6 +831,20 @@ async def create_agent_from_template(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _check_llm_settings_pair(
+    *, reasoning_effort: str | None, tool_choice: str | None
+) -> None:
+    """Refuse a reasoning effort and tool choice that cannot run together
+    with 422. Values may still be spelled ``"default"``."""
+    try:
+        check_agent_llm_combination(
+            normalize_agent_llm_field("reasoning_effort", reasoning_effort),
+            normalize_agent_llm_field("tool_choice", tool_choice),
+        )
+    except AgentLLMSettingsConflictError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("", response_model=AgentResponse)
 async def create_agent(
     agent_data: AgentCreateRequest,
@@ -848,6 +889,7 @@ async def create_agent(
                     for declaration in agent_data.prompt_context_fields
                 ],
                 tool_choice=agent_data.tool_choice,
+                reasoning_effort=agent_data.reasoning_effort,
                 visibility=agent_data.visibility,
                 actor=ConfigActor.user(user_id, entry_point="web"),
                 before_commit=(
@@ -868,6 +910,9 @@ async def create_agent(
             raise HTTPException(
                 status_code=400, detail="Agent with this name already exists"
             ) from exc
+        except AgentLLMSettingsConflictError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         # Save logo if provided
         if agent_data.logo_base64:
@@ -1541,6 +1586,30 @@ async def update_agent(
             ]
         if agent_data.tool_choice is not None:
             updates["tool_choice"] = agent_data.tool_choice
+        if agent_data.reasoning_effort is not None:
+            updates["reasoning_effort"] = agent_data.reasoning_effort
+        if (
+            agent_data.tool_choice is not None
+            or agent_data.reasoning_effort is not None
+        ):
+            # The pair the agent would end with, checked before any logo is
+            # deleted or saved. The write re-checks it under the row lock.
+            _check_llm_settings_pair(
+                reasoning_effort=(
+                    agent_data.reasoning_effort
+                    if agent_data.reasoning_effort is not None
+                    else read_agent_llm_field(
+                        "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
+                    )
+                ),
+                tool_choice=(
+                    agent_data.tool_choice
+                    if agent_data.tool_choice is not None
+                    else read_agent_llm_field(
+                        "tool_choice", agent.tool_choice, agent_id=agent.id
+                    )
+                ),
+            )
         if agent_data.widget_enabled is not None:
             updates["widget_enabled"] = agent_data.widget_enabled
             # Widget-enabled agents always carry an embed credential; heal
@@ -1587,6 +1656,9 @@ async def update_agent(
                 raise HTTPException(
                     status_code=400, detail="Agent with this name already exists"
                 ) from exc
+            except AgentLLMSettingsConflictError as exc:
+                db.rollback()
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
             if updated is None:
                 # Deleted, or no longer manageable by this user, since the
                 # read above; nothing was written.
@@ -2352,6 +2424,16 @@ class AgentPreviewRequest(BaseModel):
             "platform default."
         ),
     )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            None,
+            description=(
+                "How much the model reasons: 'off', 'low', 'medium' or 'high'. "
+                "'low', 'medium' and 'high' need tool_choice 'auto' (422 "
+                "otherwise). Omit or 'default' keeps the model's own behavior."
+            ),
+        )
+    )
     message: str = Field(..., description="User message to preview")
 
 
@@ -2375,6 +2457,15 @@ async def preview_agent(
     preview_sandbox_manager = None
     preview_task_id = None
     try:
+        agent_tool_choice = normalize_agent_llm_field(
+            "tool_choice", request.tool_choice
+        )
+        agent_reasoning_effort = normalize_agent_llm_field(
+            "reasoning_effort", request.reasoning_effort
+        )
+        _check_llm_settings_pair(
+            reasoning_effort=agent_reasoning_effort, tool_choice=agent_tool_choice
+        )
         # Resolve LLMs from model IDs
         default_llm = None
         fast_llm = None
@@ -2557,9 +2648,8 @@ async def preview_agent(
             tracer=tracer,
             system_prompt=enhanced_system_prompt,
             memory_enabled=False,
-            agent_tool_choice=normalize_agent_llm_field(
-                "tool_choice", request.tool_choice
-            ),
+            agent_tool_choice=agent_tool_choice,
+            agent_reasoning_effort=agent_reasoning_effort,
         )
 
         # Execute task with system prompt in context

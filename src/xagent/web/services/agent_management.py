@@ -17,7 +17,10 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
-from ...core.agent.llm_settings import normalize_agent_llm_field
+from ...core.agent.llm_settings import (
+    AgentLLMSettingsConflictError,
+    normalize_agent_llm_field,
+)
 from ...core.tools.adapters.vibe.agent_model_resolution import AGENT_MODEL_KEYS
 from ...core.tools.adapters.vibe.selection_spec import normalize_mcp_server_name
 from ...core.tools.core.document_search import find_missing_knowledge_bases
@@ -314,6 +317,7 @@ class AgentCreateSpec:
     # "required", "auto", "default" or None; ``AgentStore.add_agent``
     # normalizes it.
     tool_choice: str | None = None
+    reasoning_effort: str | None = None
 
     @classmethod
     def from_v1_request(cls, request: V1AgentCreateRequest) -> AgentCreateSpec:
@@ -338,6 +342,7 @@ class AgentCreateSpec:
             ],
             generate_runtime_key=request.generate_runtime_key,
             tool_choice=request.tool_choice,
+            reasoning_effort=request.reasoning_effort,
         )
 
     @classmethod
@@ -357,6 +362,7 @@ class AgentCreateSpec:
         generate_runtime_key: bool,
         template_id: str | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> AgentCreateSpec:
         frozen_models: tuple[tuple[str, int | None], ...] | None = None
         if models is not None:
@@ -380,6 +386,7 @@ class AgentCreateSpec:
             template_id=template_id,
             generate_runtime_key=generate_runtime_key,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
 
     def model_mapping(self) -> dict[str, Any] | None:
@@ -434,6 +441,7 @@ class AgentResponseSnapshot:
     current_version_no: int
     template_id: str | None = None
     tool_choice: str | None = None
+    reasoning_effort: str | None = None
 
     def model_mapping(self) -> dict[str, Any] | None:
         return dict(self.models) if self.models is not None else None
@@ -469,6 +477,7 @@ class AgentResponseSnapshot:
             "share_updated_at": self.share_updated_at,
             "template_id": self.template_id,
             "tool_choice": self.tool_choice,
+            "reasoning_effort": self.reasoning_effort,
             "current_version_no": self.current_version_no,
         }
 
@@ -978,6 +987,7 @@ class AgentManagementService:
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
         generate_runtime_key: bool = True,
         template_id: str | None = None,
         actor: ConfigActor | None = None,
@@ -1006,6 +1016,7 @@ class AgentManagementService:
             suggested_prompts=suggested_prompts,
             prompt_context_fields=prompt_context_fields,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
             generate_runtime_key=generate_runtime_key,
             template_id=template_id,
             actor=actor,
@@ -1026,6 +1037,7 @@ class AgentManagementService:
         suggested_prompts: list[str] | None = None,
         prompt_context_fields: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
         generate_runtime_key: bool = True,
         runtime_key_candidate: ApiKeyCandidate | None = None,
         template_id: str | None = None,
@@ -1098,6 +1110,7 @@ class AgentManagementService:
                 suggested_prompts=suggested_prompts or [],
                 prompt_context_fields=prompt_context_fields or [],
                 tool_choice=tool_choice,
+                reasoning_effort=reasoning_effort,
                 template_id=template_id,
                 origin=origin,
                 actor=actor,
@@ -1546,6 +1559,7 @@ def _agent_response_snapshot(payload: dict[str, Any]) -> AgentResponseSnapshot:
         share_updated_at=cast("str | None", payload.get("share_updated_at")),
         template_id=cast("str | None", payload.get("template_id")),
         tool_choice=cast("str | None", payload.get("tool_choice")),
+        reasoning_effort=cast("str | None", payload.get("reasoning_effort")),
         current_version_no=int(payload["current_version_no"]),
     )
 
@@ -1742,6 +1756,15 @@ def _model_snapshots(
     )
 
 
+def _llm_settings_conflict_error(exc: AgentLLMSettingsConflictError) -> Exception:
+    """The ``/v1`` error for a reasoning effort and tool choice that conflict."""
+    # Imported here: the error module sits in the API layer, which imports
+    # this service.
+    from ..api.v1.errors import V1ApiError, V1ErrorCode
+
+    return V1ApiError(V1ErrorCode.AGENT_LLM_SETTINGS_CONFLICT, 422, str(exc))
+
+
 def _same_stored(field: str, agent: Agent, value: Any) -> bool:
     """Whether ``update_agent_fields`` would leave ``field`` as stored, for
     the fields this endpoint accepts.
@@ -1899,8 +1922,9 @@ class AgentManagementRuntime:
         changes: dict[str, Any],
     ) -> AgentDetailSnapshot | None:
         """Change the name, description, instructions, execution mode, model
-        slots, suggested prompts, prompt context fields, tool choice, widget
-        switch, allowed domains or visibility of an agent.
+        slots, suggested prompts, prompt context fields, tool choice,
+        reasoning effort, widget switch, allowed domains or visibility of an
+        agent.
 
         Raises :class:`AgentTextTooLongError`, :class:`AgentListLimitError`,
         :class:`InvalidWidgetDomainError`, :class:`DuplicateAgentNameError`,
@@ -1948,6 +1972,12 @@ class AgentManagementRuntime:
         (:func:`_check_suggested_prompts`): only entries new to the list are
         checked, and a refusal raises :class:`AgentListLimitError` with
         nothing written.
+
+        A ``tool_choice`` or ``reasoning_effort`` that, with the stored value
+        of the other, would be a pair that cannot run
+        (``check_agent_llm_combination``) is refused under the lock with a
+        422 ``V1ApiError`` (``agent_llm_settings_conflict``), nothing written
+        and no unknown-outcome line logged.
 
         ``widget_enabled`` and ``allowed_domains`` are not versioned. When
         ``widget_enabled`` is sent as true and the agent has no embed key, a
@@ -2001,17 +2031,18 @@ class AgentManagementRuntime:
             return AgentManagementRuntime._get_agent_detail_sync(
                 user_id=user_id, agent_id=agent_id
             )
-        if "tool_choice" in changes:
-            # "default" is stored as NULL; it is spelled that way before the
-            # stored-value comparison below so it counts as a change exactly
-            # when the stored value is not already NULL. A value that is
-            # neither raises before anything is read or locked.
-            changes = {
-                **changes,
-                "tool_choice": normalize_agent_llm_field(
-                    "tool_choice", changes["tool_choice"]
-                ),
-            }
+        # "default" is stored as NULL; it is spelled that way before the
+        # stored-value comparison below so it counts as a change exactly
+        # when the stored value is not already NULL. A value that is
+        # neither raises before anything is read or locked.
+        changes = {
+            **changes,
+            **{
+                name: normalize_agent_llm_field(name, changes[name])
+                for name in ("tool_choice", "reasoning_effort")
+                if name in changes
+            },
+        }
         SessionLocal = get_session_local()
         with SessionLocal() as db:
             # First, before any read: SQLite ignores the row lock below.
@@ -2107,6 +2138,10 @@ class AgentManagementRuntime:
                         # its validate step, before writing, and rolled the
                         # session back.
                         raise AgentChangeForbiddenError("team_admin_required") from exc
+                    if isinstance(exc, AgentLLMSettingsConflictError):
+                        # Refused in its validate step, before writing, with
+                        # the session rolled back: a known outcome.
+                        raise _llm_settings_conflict_error(exc) from exc
                     logger.error(
                         "personal key agent update outcome unknown: "
                         "key_prefix=%s user_id=%d agent_id=%d fields=%s",
@@ -2794,13 +2829,18 @@ class AgentManagementRuntime:
             user_id=user_id,
             is_admin=is_admin,
         )
-        result = await self._run_runtime_key_delivery(
-            lambda: self._create_agent_with_retry_sync(
-                user_id=user_id,
-                spec=spec,
-                actor=actor,
+        try:
+            result = await self._run_runtime_key_delivery(
+                lambda: self._create_agent_with_retry_sync(
+                    user_id=user_id,
+                    spec=spec,
+                    actor=actor,
+                )
             )
-        )
+        except AgentLLMSettingsConflictError as exc:
+            # Raised by the agent insert before anything is staged: no row,
+            # version or runtime key was written.
+            raise _llm_settings_conflict_error(exc) from exc
         assert result is not None
         return result
 
@@ -2840,6 +2880,7 @@ class AgentManagementRuntime:
                         dict(item) for item in spec.prompt_context_fields
                     ],
                     tool_choice=spec.tool_choice,
+                    reasoning_effort=spec.reasoning_effort,
                     generate_runtime_key=spec.generate_runtime_key,
                     runtime_key_candidate=candidate,
                     template_id=spec.template_id,
@@ -2889,6 +2930,7 @@ class AgentManagementRuntime:
         suggested_prompts: list[str] | None,
         generate_runtime_key: bool,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> AgentCreateSpec:
         """Resolve a template (async I/O) into a detached create spec."""
         if self.template_manager is None:
@@ -2941,6 +2983,7 @@ class AgentManagementRuntime:
             ),
             generate_runtime_key=generate_runtime_key,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
 
     async def create_agent_from_template_v1_request(
@@ -2973,6 +3016,7 @@ class AgentManagementRuntime:
             suggested_prompts=request.suggested_prompts,
             generate_runtime_key=request.generate_runtime_key,
             tool_choice=request.tool_choice,
+            reasoning_effort=request.reasoning_effort,
         )
 
     async def create_agent_from_template(
@@ -2993,6 +3037,7 @@ class AgentManagementRuntime:
         generate_runtime_key: bool,
         actor: ConfigActor | None = None,
         tool_choice: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> AgentCreateSnapshot:
         spec = await self._spec_from_template(
             template_id=template_id,
@@ -3007,6 +3052,7 @@ class AgentManagementRuntime:
             suggested_prompts=suggested_prompts,
             generate_runtime_key=generate_runtime_key,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
         return await self.create_agent(
             user_id=user_id,

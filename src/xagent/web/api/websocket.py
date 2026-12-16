@@ -5050,6 +5050,7 @@ async def handle_build_preview_execution(
         "is_preview": True,
         "preview_agent_id": message_data.get("agent_id"),
         "tool_choice": message_data.get("tool_choice"),
+        "reasoning_effort": message_data.get("reasoning_effort"),
     }
     models = message_data.get("models", {})
 

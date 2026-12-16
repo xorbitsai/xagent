@@ -1527,20 +1527,16 @@ class UpdateAgentTool(AbstractBaseTool):
                 if self._page_agent is not None and self._page_agent.agent_id == int(
                     agent_id
                 ):
+                    proposed = dict(updates)
+                    if model_categories is not None:
+                        proposed["tool_categories"] = model_categories
                     return UpdateAgentToolResult(
                         agent_id=agent.id,
                         agent_name=str(agent.name),
                         tool_name=gen_agent_tool_name(agent.id, agent.name),
                         markdown_link=f"[{agent.name}](agent://{agent.id})",
                         status="proposed",
-                        proposed={
-                            **updates,
-                            **(
-                                {"tool_categories": model_categories}
-                                if model_categories is not None
-                                else {}
-                            ),
-                        },
+                        proposed=proposed,
                         tool_categories=(
                             model_categories
                             if model_categories is not None

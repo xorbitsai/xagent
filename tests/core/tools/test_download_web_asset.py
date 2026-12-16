@@ -41,6 +41,14 @@ def workspace(tmp_path: Path) -> TaskWorkspace:
     return TaskWorkspace("asset-test", base_dir=str(tmp_path))
 
 
+class _FailingBody(httpx.AsyncByteStream):
+    """A response body whose read times out after the headers arrived."""
+
+    async def __aiter__(self):
+        raise httpx.ReadTimeout("timed out")
+        yield b""  # pragma: no cover - makes this an async generator
+
+
 @pytest.fixture(autouse=True)
 def allow_public_test_hosts():
     with patch(
@@ -132,6 +140,30 @@ async def test_download_web_asset_keeps_the_refusal_when_the_fallback_gets_no_an
     assert result["success"] is False
     assert "403" in result["error"]
     assert "timed out" not in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_download_web_asset_reports_a_body_failure_after_the_fallback_is_served(
+    workspace: TaskWorkspace,
+) -> None:
+    # Through the real client, so httpx reports the fallback's 200 before its
+    # body fails: the site accepted this client, it did not refuse it.
+    served = httpx.Response(
+        200, headers={"content-type": "image/png"}, stream=_FailingBody()
+    )
+    tool = DownloadWebAssetTool(workspace)
+
+    with patch.object(
+        httpx.AsyncHTTPTransport,
+        "handle_async_request",
+        new=AsyncMock(side_effect=[httpx.Response(403), served]),
+    ) as send:
+        result = await tool.run_json_async({"url": "https://brand.example/logo.png"})
+
+    assert send.await_count == 2
+    assert result["success"] is False
+    assert "timed out" in result["error"]
+    assert "403" not in result["error"]
 
 
 @pytest.mark.asyncio

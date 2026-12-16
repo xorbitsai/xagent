@@ -22,6 +22,7 @@ from ...core.web_content import (
     USER_AGENT_RETRY_STATUS_CODES,
     get_trusted_proxy_url,
     public_fetch_client,
+    record_response_statuses,
 )
 from .base import AbstractBaseTool, ToolCategory, ToolVisibility
 
@@ -151,8 +152,10 @@ class DownloadWebAssetTool(AbstractBaseTool):
         user_agents = get_web_fetch_user_agents()
         first_refusal: httpx.HTTPStatusError | None = None
         for attempt, user_agent in enumerate(user_agents):
+            statuses: list[int] = []
             try:
                 async with public_fetch_client(proxy_url, timeout=30) as client:
+                    statuses = record_response_statuses(client)
                     response = await fetch_public_http_bytes(
                         client,
                         url,
@@ -173,10 +176,11 @@ class DownloadWebAssetTool(AbstractBaseTool):
                 first_refusal = exc
                 continue
             except httpx.RequestError:
-                # No HTTP answer to the retry (some sites drop or hang the
-                # connection of a client that names itself): report the
-                # refusal, which says why, not the network error.
-                if first_refusal is None:
+                # No HTTP response to the retry at all (some sites drop or
+                # hang the connection of a client that names itself): report
+                # the refusal, which says why, not the network error. A
+                # failure after a response arrived is the retry's own.
+                if first_refusal is None or statuses:
                     raise
                 raise first_refusal from None
             return response.content, response.url, response.content_type

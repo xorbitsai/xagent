@@ -20,6 +20,14 @@ from xagent.core.tools.core.web_content import (
 from xagent.core.utils.security import PrivateNetworkHostError
 
 
+class _FailingBody(httpx.AsyncByteStream):
+    """A response body whose read times out after the headers arrived."""
+
+    async def __aiter__(self):
+        raise httpx.ReadTimeout("timed out")
+        yield b""  # pragma: no cover - makes this an async generator
+
+
 @pytest.fixture
 def fetch_tool():
     return FetchWebContentTool()
@@ -227,6 +235,31 @@ class TestFetchWebContentTool:
         assert result["status_code"] == 403
         assert result["blocked_by_site"] is True
         assert result["error"].startswith("HTTP 403 error")
+
+    @pytest.mark.asyncio
+    async def test_fetch_reports_a_body_failure_after_the_fallback_is_served(
+        self, fetch_tool
+    ):
+        # Through the real client, so httpx reports the fallback's 200 before
+        # its body fails: the site accepted this client, it did not refuse it.
+        served = httpx.Response(
+            200, headers={"content-type": "text/html"}, stream=_FailingBody()
+        )
+
+        with patch.object(
+            httpx.AsyncHTTPTransport,
+            "handle_async_request",
+            new=AsyncMock(side_effect=[httpx.Response(403), served]),
+        ) as send:
+            result = await fetch_tool.run_json_async(
+                {"url": "https://example.com/page"}
+            )
+
+        assert send.await_count == 2
+        assert result["success"] is False
+        assert result["status_code"] is None
+        assert result["blocked_by_site"] is False
+        assert result["error"].startswith("Network error")
 
     @pytest.mark.asyncio
     async def test_fetch_reports_a_network_error_on_the_first_attempt(self, fetch_tool):

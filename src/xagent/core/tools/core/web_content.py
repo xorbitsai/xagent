@@ -216,6 +216,22 @@ async def public_fetch_client(
             await gate.close()
 
 
+def record_response_statuses(client: httpx.AsyncClient) -> list[int]:
+    """Record the status code of every response ``client`` receives.
+
+    httpx calls a response hook once a response has been fetched and before
+    its body is read, so an empty list after a failed request means the
+    request got no HTTP response at all.
+    """
+    statuses: list[int] = []
+
+    async def record(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
+    client.event_hooks["response"] = [*client.event_hooks["response"], record]
+    return statuses
+
+
 class WebContentFetcher:
     """Fetch webpages and convert readable HTML content to markdown."""
 
@@ -289,10 +305,12 @@ class WebContentFetcher:
         """Fetch ``url`` once with ``user_agent``.
 
         On the retry, ``refusal`` is the first attempt's result. It is
-        returned if this attempt gets no HTTP answer.
+        returned if this attempt gets no HTTP response at all.
         """
+        statuses: list[int] = []
         try:
             async with public_fetch_client(self._proxy_url) as client:
+                statuses = record_response_statuses(client)
                 response = await fetch_public_http_bytes(
                     client,
                     url,
@@ -361,11 +379,14 @@ class WebContentFetcher:
                 blocked_by_site=blocked_by_site,
             )
         except httpx.RequestError as e:
-            if refusal is not None:
+            if refusal is not None and not statuses:
                 # Some sites give a client that names itself no answer at all
                 # (they drop or hang the connection). The refusal already says
                 # the site blocks automated access; a network error would hide
-                # that and invite another try.
+                # that and invite another try. Only when no response arrived:
+                # a failure after one (reading its body, or the next hop of a
+                # redirect) means the site did answer this client, and is
+                # reported as the error it is.
                 logger.info(
                     "No HTTP response to the fallback User-Agent for %s (%r); "
                     "reporting the HTTP %s refusal",

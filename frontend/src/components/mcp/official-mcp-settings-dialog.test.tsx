@@ -781,6 +781,67 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       // that sent the request.
       expect(referenceListRenders.every((render) => render.resourceName === "ConnA")).toBe(true)
     })
+
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+
+    function unshareCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/unshare"))
+    }
+
+    async function clickDetach(expectedCalls: number) {
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(expectedCalls))
+    }
+
+    it("sends the confirmation for the connector the list was refused for", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      // The page passes a new object for the same connector while the list is
+      // open; the confirmation still goes to the connector that was refused.
+      rerender(show({ ...connectorA, transport: "custom_api" }))
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+
+      await clickDetach(2)
+      expect(unshareCalls()[1][0]).toBe("http://api.local/api/connectors/mcp/9/unshare")
+      expect(JSON.parse(unshareCalls()[1][1].body)).toEqual({ detach_agent_ids: [31] })
+    })
+
+    it("does not keep the button disabled after A was closed during a removal", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled()
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      await answer(2, refusalNaming("Agent X"))
+
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+    })
+
+    it("keeps the button disabled when an older removal answers during a newer one", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      await answer(2, refusalNaming("Agent X"))
+      await clickDetach(4)
+
+      await answer(1, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+    })
   })
 
   describe("remove from agents and make personal", () => {

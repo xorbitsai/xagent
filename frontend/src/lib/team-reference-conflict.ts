@@ -56,7 +56,7 @@ const CONFLICT_CODES: readonly string[] = [
 /** The 403 `detail` string older backends use for the connector reference refusal. */
 const LEGACY_CONNECTOR_REFERENCE_DETAIL = "connector still used by a team agent"
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
@@ -96,7 +96,7 @@ function parseSameNameConnector(value: unknown): SameNameConnector | null {
 }
 
 /** Parses every item, or returns null when any item is malformed. */
-function parseAll<T>(
+export function parseAll<T>(
   value: unknown[],
   parseItem: (item: unknown) => T | null,
 ): T[] | null {

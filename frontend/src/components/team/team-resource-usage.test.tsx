@@ -88,7 +88,8 @@ describe("TeamResourceUsage", () => {
   it("does not claim zero agents when only hidden agents use it", async () => {
     answer(200, { references: [], has_hidden_references: true })
     renderUsage()
-    expect(await screen.findByText("teamReferences.usage.hidden")).toBeInTheDocument()
+    expect(await screen.findByText("teamReferences.usage.hiddenOnly")).toBeInTheDocument()
+    expect(screen.queryByText("teamReferences.usage.hidden")).toBeNull()
     expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
     expect(screen.queryByText(/teamReferences.usage.title/)).toBeNull()
     expect(screen.queryByText("teamReferences.usage.title|0")).toBeNull()
@@ -101,5 +102,31 @@ describe("TeamResourceUsage", () => {
     expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
     expect(screen.queryByText(/teamReferences.usage.title/)).toBeNull()
     expect(screen.queryByText(/\|0$/)).toBeNull()
+  })
+
+  it("ignores an answer for a resource it no longer shows", async () => {
+    let answerFirst!: (value: unknown) => void
+    apiRequestMock
+      .mockReturnValueOnce(new Promise((resolve) => { answerFirst = resolve }))
+      .mockResolvedValueOnce({
+        status: 200,
+        json: () => Promise.resolve({ references: [ref({ id: 6, name: "Agent B" })], has_hidden_references: false }),
+      })
+    const { rerender } = renderUsage()
+    rerender(
+      <TeamResourceUsage
+        source={{ kind: "connector", connectorType: "mcp", connectorId: 4 }}
+      />,
+    )
+    expect(await screen.findByRole("link", { name: "Agent B" })).toBeInTheDocument()
+
+    answerFirst({
+      status: 200,
+      json: () => Promise.resolve({ references: [ref()], has_hidden_references: false }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(screen.getByRole("link", { name: "Agent B" })).toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "Agent A" })).toBeNull()
   })
 })

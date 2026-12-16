@@ -2704,6 +2704,7 @@ const zh = {
       none: "目前没有团队 agent 在用。",
       title: "被 {count} 个团队 agent 使用",
       hidden: "另有仅管理员可见的 agent 在用。",
+      hiddenOnly: "有仅管理员可见的 agent 在用。",
       show: "查看使用它的团队 agent",
       hide: "收起",
     },

@@ -5,14 +5,11 @@ import React, { useEffect, useState } from "react"
 import { TeamAgentReferenceItem } from "@/components/team/team-agent-reference-item"
 import { useI18n } from "@/contexts/i18n-context"
 import {
-  fetchConnectorUsage,
-  fetchKnowledgeBaseUsage,
-  type TeamResourceUsage as Usage,
+  fetchTeamResourceUsage,
+  teamResourceUsagePath,
+  type TeamResourceUsageData as Usage,
+  type TeamResourceUsageSource,
 } from "@/lib/team-resource-usage"
-
-export type TeamResourceUsageSource =
-  | { kind: "connector"; connectorType: string; connectorId: number }
-  | { kind: "knowledge_base"; collectionName: string }
 
 type LoadState =
   | { status: "loading" }
@@ -36,18 +33,11 @@ export function TeamResourceUsage({
   const { t } = useI18n()
   const [state, setState] = useState<LoadState>({ status: "loading" })
 
-  const connectorType =
-    source.kind === "connector" ? source.connectorType : null
-  const connectorId = source.kind === "connector" ? source.connectorId : null
-  const collectionName =
-    source.kind === "knowledge_base" ? source.collectionName : null
+  const path = teamResourceUsagePath(source)
 
   useEffect(() => {
     let cancelled = false
-    const request =
-      connectorType !== null && connectorId !== null
-        ? fetchConnectorUsage(connectorType, connectorId)
-        : fetchKnowledgeBaseUsage(collectionName ?? "")
+    const request = fetchTeamResourceUsage(path)
     void request.then((result) => {
       if (cancelled) return
       setState(
@@ -59,7 +49,7 @@ export function TeamResourceUsage({
     return () => {
       cancelled = true
     }
-  }, [connectorType, connectorId, collectionName])
+  }, [path])
 
   let body: React.ReactNode
   if (state.status === "loading") {
@@ -94,7 +84,11 @@ export function TeamResourceUsage({
         ) : null}
         {hasHiddenReferences ? (
           <p className="text-sm text-muted-foreground">
-            {t("teamReferences.usage.hidden")}
+            {t(
+              references.length === 0
+                ? "teamReferences.usage.hiddenOnly"
+                : "teamReferences.usage.hidden",
+            )}
           </p>
         ) : null}
       </>

@@ -511,10 +511,8 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       },
     }
 
-    // Holds the unshare POST open until the returned function answers it with
-    // the refusal for connector A.
     // The dialog also asks who uses a shared connector when it opens; that
-    // request gets an empty list, and any other request fails the test.
+    // request gets an empty list, and any other request is rejected.
     function answerUsageOrReject(url: string) {
       return url.endsWith("/usage")
         ? Promise.resolve(
@@ -529,6 +527,8 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/unshare"))
     }
 
+    // Holds the unshare POST open until the returned function answers it with
+    // the refusal for connector A.
     function holdUnshare() {
       let answer!: (response: Response) => void
       const pending = new Promise<Response>((resolve) => {
@@ -799,6 +799,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
         app: app({ auth_type: "mcp_oauth", is_custom: true, server_id: 9, shared: true, is_owner: false }),
       })
       expect(await screen.findByTestId("team-resource-usage")).toBeInTheDocument()
+      expect(await screen.findByText("teamReferences.usage.none")).toBeInTheDocument()
       expect(usageCalls().map(([url]) => url)).toEqual([
         "http://api.local/api/connectors/mcp/9/usage",
       ])
@@ -810,6 +811,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
         app: app({ transport: "custom_api", server_id: 4, shared: true, is_owner: true }),
       })
       await screen.findByTestId("team-resource-usage")
+      expect(await screen.findByText("teamReferences.usage.none")).toBeInTheDocument()
       expect(usageCalls().map(([url]) => url)).toEqual([
         "http://api.local/api/connectors/custom_api/4/usage",
       ])

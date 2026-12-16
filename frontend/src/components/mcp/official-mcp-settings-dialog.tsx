@@ -16,6 +16,7 @@ import {
 } from "@/lib/team-reference-conflict"
 import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
 import { TeamResourceUsage } from "@/components/team/team-resource-usage"
+import type { ConnectorUsageType } from "@/lib/team-resource-usage"
 
 import type { AppIntegration } from "./types"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
@@ -295,6 +296,8 @@ export function OfficialMcpSettingsDialog({
   // accepts it from any team admin: this dialog offers it only on connectors
   // the viewer owns.
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
+  const usageConnectorType: ConnectorUsageType =
+    app.transport === "custom_api" ? "custom_api" : "mcp"
   // A builtin OAuth row whose grant needs a reconnect (#2931). Connect and
   // Configure keep their own gates and both already re-run the app's login;
   // only their label changes, so the action reads as what it does.
@@ -376,10 +379,10 @@ export function OfficialMcpSettingsDialog({
           {inTeam && Number.isInteger(app.server_id) && app.shared === true && (
             <div className="mb-4 w-full max-w-sm">
               <TeamResourceUsage
-                key={`${app.transport === "custom_api" ? "custom_api" : "mcp"}:${app.server_id}`}
+                key={`${usageConnectorType}:${app.server_id}`}
                 source={{
                   kind: "connector",
-                  connectorType: app.transport === "custom_api" ? "custom_api" : "mcp",
+                  connectorType: usageConnectorType,
                   connectorId: app.server_id as number,
                 }}
               />

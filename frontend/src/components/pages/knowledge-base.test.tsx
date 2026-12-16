@@ -667,6 +667,71 @@ describe("KnowledgeBasePage", () => {
       expect(screen.queryByText("kb.detail.viewingDetails:shared")).toBeNull()
     })
 
+    it("requests again when the list is reopened", async () => {
+      mockCollections([SHARED])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("shared")
+
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      await screen.findByText("teamReferences.usage.none")
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.hide" }))
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      await screen.findByText("teamReferences.usage.none")
+
+      expect(usageCalls().map(([url]) => url)).toEqual([
+        "http://api.local/api/knowledge-bases/shared/usage",
+        "http://api.local/api/knowledge-bases/shared/usage",
+      ])
+    })
+
+    it("does not offer the usage list in manage mode", async () => {
+      mockCollections([SHARED])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("shared")
+      expect(screen.getByRole("button", { name: "teamReferences.usage.show" })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: "kb.manage.enter" }))
+
+      expect(screen.queryByRole("button", { name: "teamReferences.usage.show" })).toBeNull()
+      expect(usageCalls()).toHaveLength(0)
+    })
+
+    it("closes the list when the knowledge base stops being a team one and comes back", async () => {
+      let ownership: "team" | "personal" = "team"
+      apiRequestMock.mockImplementation((url: string, options?: { method?: string }) => {
+        if (url === "http://api.local/api/kb/collections") {
+          return Promise.resolve(createJsonResponse({ collections: [{ ...SHARED, ownership }] }))
+        }
+        if (url === "http://api.local/api/knowledge-bases/shared/usage") {
+          return Promise.resolve(createJsonResponse({ references: [], has_hidden_references: false }))
+        }
+        if (url === "http://api.local/api/knowledge-bases/shared/demote-personal" && options?.method === "POST") {
+          ownership = "personal"
+          return Promise.resolve(createStatusResponse(204))
+        }
+        if (url === "http://api.local/api/knowledge-bases/shared/promote-team" && options?.method === "POST") {
+          ownership = "team"
+          return Promise.resolve(createStatusResponse(204))
+        }
+        throw new Error(`Unhandled apiRequest: ${url}`)
+      })
+      render(<KnowledgeBasePage />)
+      await screen.findByText("shared")
+
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      await screen.findByText("teamReferences.usage.none")
+
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "teamReferences.usage.hide" })).toBeNull()
+      })
+      fireEvent.click(await screen.findByTitle("kb.ownership.makeTeam"))
+
+      expect(await screen.findByRole("button", { name: "teamReferences.usage.show" })).toBeInTheDocument()
+      expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
+      expect(usageCalls()).toHaveLength(1)
+    })
+
     it("offers no usage entry for a personal knowledge base", async () => {
       mockCollections([{ ...ONE_COLLECTION.collections[0], name: "mine" }])
       render(<KnowledgeBasePage />)

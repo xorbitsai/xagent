@@ -86,7 +86,8 @@ export function KnowledgeBasePage() {
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [ownershipChanging, setOwnershipChanging] = useState<Set<string>>(new Set())
   // Names of team knowledge bases whose usage list is open. The list requests
-  // when it opens and is requested again each time it is reopened.
+  // when it opens and is requested again each time it is reopened. A name is
+  // dropped when the knowledge base stops being a team one or disappears.
   const [usageExpanded, setUsageExpanded] = useState<Set<string>>(new Set())
   // Set when demote-personal is refused because team agents still use the
   // knowledge base; the name is kept because the list outlives the selection.
@@ -181,7 +182,16 @@ export function KnowledgeBasePage() {
       }
 
       const data = await response.json()
-      setCollections(data.collections || [])
+      const fetched: Collection[] = data.collections || []
+      setCollections(fetched)
+      // A knowledge base that stopped being a team one has no usage list to keep open.
+      const teamNames = new Set(
+        fetched.filter((c) => c.ownership === "team").map((c) => c.name),
+      )
+      setUsageExpanded((prev) => {
+        const next = new Set([...prev].filter((name) => teamNames.has(name)))
+        return next.size === prev.size ? prev : next
+      })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Unknown error")
     } finally {
@@ -606,7 +616,7 @@ export function KnowledgeBasePage() {
                       </div>
                     </div>
 
-                    {inTeam && collection.ownership === "team" && (
+                    {inTeam && !isManageMode && collection.ownership === "team" && (
                       <div
                         className="px-6 pb-4 space-y-2"
                         onClick={(e) => e.stopPropagation()}

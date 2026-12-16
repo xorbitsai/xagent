@@ -9,53 +9,68 @@
  */
 
 import { apiRequest } from "@/lib/api-wrapper"
-import { parseReference, type TeamAgentReference } from "@/lib/team-reference-conflict"
+import {
+  isRecord,
+  parseAll,
+  parseReference,
+  type TeamAgentReference,
+} from "@/lib/team-reference-conflict"
 import { getApiUrl } from "@/lib/utils"
 
-export interface TeamResourceUsage {
+export interface TeamResourceUsageData {
   references: TeamAgentReference[]
   hasHiddenReferences: boolean
 }
 
 export type TeamResourceUsageResult =
-  | { ok: true; usage: TeamResourceUsage }
+  | { ok: true; usage: TeamResourceUsageData }
   | { ok: false }
+
+export type ConnectorUsageType = "mcp" | "custom_api"
+
+export type TeamResourceUsageSource =
+  | { kind: "connector"; connectorType: ConnectorUsageType; connectorId: number }
+  | { kind: "knowledge_base"; collectionName: string }
+
+/** The usage route for a resource, with path segments encoded. */
+export function teamResourceUsagePath(source: TeamResourceUsageSource): string {
+  return source.kind === "connector"
+    ? `/api/connectors/${encodeURIComponent(source.connectorType)}/${source.connectorId}/usage`
+    : `/api/knowledge-bases/${encodeURIComponent(source.collectionName)}/usage`
+}
 
 const FAILED: TeamResourceUsageResult = { ok: false }
 
 /**
  * @param status HTTP status of the response.
- * @param body The parsed JSON body, or anything else when it could not be parsed.
+ * @param body The parsed JSON body.
  */
 export function parseTeamResourceUsage(
   status: number,
   body: unknown,
 ): TeamResourceUsageResult {
   if (status !== 200) return FAILED
-  if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return FAILED
-  }
-  const { references, has_hidden_references } = body as Record<string, unknown>
+  if (!isRecord(body)) return FAILED
+  const { references, has_hidden_references } = body
   if (!Array.isArray(references) || typeof has_hidden_references !== "boolean") {
     return FAILED
   }
-  const parsed: TeamAgentReference[] = []
-  for (const item of references) {
-    const reference = parseReference(item)
-    // A malformed entry would make the count wrong, so the whole answer fails.
-    if (reference === null) return FAILED
-    parsed.push(reference)
-  }
+  // A malformed entry would make the count wrong, so the whole answer fails.
+  const parsed = parseAll(references, parseReference)
+  if (parsed === null) return FAILED
   return {
     ok: true,
     usage: { references: parsed, hasHiddenReferences: has_hidden_references },
   }
 }
 
-async function fetchUsage(path: string): Promise<TeamResourceUsageResult> {
+/** Any failure, including a body that is not valid JSON, yields a failed result. */
+export async function fetchTeamResourceUsage(
+  path: string,
+): Promise<TeamResourceUsageResult> {
   try {
     const response = await apiRequest(`${getApiUrl()}${path}`)
-    const body: unknown = await response.json().catch(() => null)
+    const body: unknown = await response.json()
     return parseTeamResourceUsage(response.status, body)
   } catch {
     return FAILED
@@ -63,18 +78,18 @@ async function fetchUsage(path: string): Promise<TeamResourceUsageResult> {
 }
 
 export function fetchConnectorUsage(
-  connectorType: string,
+  connectorType: ConnectorUsageType,
   connectorId: number,
 ): Promise<TeamResourceUsageResult> {
-  return fetchUsage(
-    `/api/connectors/${encodeURIComponent(connectorType)}/${connectorId}/usage`,
+  return fetchTeamResourceUsage(
+    teamResourceUsagePath({ kind: "connector", connectorType, connectorId }),
   )
 }
 
 export function fetchKnowledgeBaseUsage(
   collectionName: string,
 ): Promise<TeamResourceUsageResult> {
-  return fetchUsage(
-    `/api/knowledge-bases/${encodeURIComponent(collectionName)}/usage`,
+  return fetchTeamResourceUsage(
+    teamResourceUsagePath({ kind: "knowledge_base", collectionName }),
   )
 }

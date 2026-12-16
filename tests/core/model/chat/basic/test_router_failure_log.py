@@ -379,6 +379,34 @@ async def test_a_failure_to_log_neither_masks_the_error_nor_stops_the_move(
 
 
 @pytest.mark.asyncio
+async def test_a_log_filter_that_raises_neither_stops_the_move_nor_the_cooldown() -> (
+    None
+):
+    """A filter runs in the caller, outside logging's own error handling."""
+
+    def broken_filter(record: logging.LogRecord) -> bool:
+        if "failed: task_id=" in record.getMessage():
+            raise ValueError("filter bug")
+        return True
+
+    primary = _FakeLLM(
+        "deepseek-v4.1-flash", error=openai.APIConnectionError(request=_REQUEST)
+    )
+    router = _sequential_router(
+        {PRIMARY: primary, FALLBACK: _FakeLLM("claude-haiku-5-5")}
+    )
+    prepared = await router.prepare_for_call(MESSAGES)
+    router_logger = logging.getLogger(_ROUTER_LOGGER)
+    router_logger.addFilter(broken_filter)
+    try:
+        assert await prepared.chat(MESSAGES) == "claude-haiku-5-5"
+    finally:
+        router_logger.removeFilter(broken_filter)
+
+    assert router._cooling_down(primary)
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("task_42")
 @pytest.mark.parametrize("as_error_chunk", [False, True])
 async def test_a_stream_that_fails_before_output_is_logged_once(

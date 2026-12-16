@@ -4,6 +4,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from ...core.agent.candidate_failure_trace import (
+    LLM_CANDIDATE_FAILED,
+    LLM_CANDIDATE_FAILOVER,
+)
 from ...core.agent.trace import (
     TraceAction,
     TraceCategory,
@@ -125,6 +129,10 @@ def get_event_type_mapping(event: TraceEvent) -> str:
         and category == TraceCategory.GENERAL
     ):
         return STEP_GENERAL_ERROR_EVENT_TYPE
+    elif event.event_type == LLM_CANDIDATE_FAILED:
+        return "llm_candidate_failed"
+    elif event.event_type == LLM_CANDIDATE_FAILOVER:
+        return "llm_candidate_failover"
     elif action == TraceAction.ERROR:
         return LEGACY_GENERAL_ERROR_EVENT_TYPE
     elif (

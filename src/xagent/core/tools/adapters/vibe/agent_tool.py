@@ -593,14 +593,15 @@ class UpdateAgentToolArgs(BaseModel):
 class BuilderPageAgent:
     """The agent the agent builder page has open, as one builder connection knows it.
 
-    ``follow`` is the only writer. The builder chat calls it with the page's
-    agent id at the start of every message. ``follow_created`` is the one other
-    entry point: when the page has no agent open and ``create_agent`` succeeds,
-    the page enters the new agent, so that agent becomes the open one for the
-    rest of the turn. This holds because the page does not run the user's own
-    Create while a turn is running. Nothing else changes it: an update of some
-    other agent never moves it. Anything that is not a positive ``int``
-    (``bool`` included) means no agent.
+    All writes go through ``follow``; ``follow_created`` calls it only when no
+    agent is open. The builder chat calls ``follow`` with the page's agent id
+    at the start of every message. When the page has no agent open and
+    ``create_agent`` succeeds, the page enters the new agent, so
+    ``follow_created`` makes that agent the open one for the rest of the turn.
+    This holds because the page does not run the user's own Create while a
+    turn is running. Nothing else changes it: an update of some other agent
+    never moves it. Anything that is not a positive ``int`` (``bool``
+    included) means no agent.
     """
 
     def __init__(self) -> None:

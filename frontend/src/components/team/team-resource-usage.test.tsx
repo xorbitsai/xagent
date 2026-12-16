@@ -94,6 +94,8 @@ describe("TeamResourceUsage", () => {
     renderUsage()
     expect(await screen.findByText("teamReferences.usage.hidden")).toBeInTheDocument()
     expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
+    expect(screen.queryByText(/teamReferences.usage.title/)).toBeNull()
+    expect(screen.queryByText("teamReferences.usage.title|0")).toBeNull()
   })
 
   it.each([

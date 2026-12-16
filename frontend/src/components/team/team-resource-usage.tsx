@@ -78,11 +78,13 @@ export function TeamResourceUsage({
     const { references, hasHiddenReferences } = state.usage
     body = (
       <>
-        <p className="text-sm font-medium">
-          {references.length === 0 && !hasHiddenReferences
-            ? t("teamReferences.usage.none")
-            : t("teamReferences.usage.title", { count: references.length })}
-        </p>
+        {references.length > 0 ? (
+          <p className="text-sm font-medium">
+            {t("teamReferences.usage.title", { count: references.length })}
+          </p>
+        ) : !hasHiddenReferences ? (
+          <p className="text-sm font-medium">{t("teamReferences.usage.none")}</p>
+        ) : null}
         {references.length > 0 ? (
           <ul className="space-y-2" aria-label={t("teamReferences.listLabel")}>
             {references.map((reference) => (

@@ -132,12 +132,6 @@ class ToolMetadata(BaseModel):
     # rather than the concrete adapter so wrappers that forward only
     # ``.metadata`` (e.g. the sandbox wrapper) keep the declaration.
     mcp_non_idempotent_write: Optional[bool] = None
-    # The boolean argument that turns this MCP call into a check-only call
-    # the host's approval gate runs before asking the user (see
-    # ``MCPApprovalGateTool``), or None. Declared only by the host's own
-    # table of built-in connector tools, never by a remote server, and kept
-    # here because wrappers such as the sandbox wrapper forward ``.metadata``.
-    mcp_approval_precheck_argument: Optional[str] = None
     # A local tool author's own declaration that repeating this tool with
     # identical arguments produces an additional external effect (a create,
     # a send, a submission). Opt-in via a ``non_idempotent = True`` attribute
@@ -173,11 +167,6 @@ def _non_idempotent_write_value(tool: Any) -> Optional[bool]:
     """
     declared = getattr(tool, "non_idempotent_write", None)
     return declared if isinstance(declared, bool) else None
-
-
-def _approval_precheck_argument_value(tool: Any) -> Optional[str]:
-    declared = getattr(tool, "approval_precheck_argument", None)
-    return declared if isinstance(declared, str) and declared else None
 
 
 @runtime_checkable
@@ -239,7 +228,6 @@ class AbstractBaseTool(ABC, Tool):
             # dependency on the MCP adapter.
             mcp_write_hint=_write_hint_value(self),
             mcp_non_idempotent_write=_non_idempotent_write_value(self),
-            mcp_approval_precheck_argument=_approval_precheck_argument_value(self),
             # ``is True`` so a truthy non-boolean never enrolls a tool in the
             # duplicate-write guard by accident.
             non_idempotent=getattr(self, "non_idempotent", None) is True,

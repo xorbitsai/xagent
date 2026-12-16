@@ -728,35 +728,6 @@ def _durable_upload_not_found_message(
     )
 
 
-# Built-in connector tools whose approval gate first runs the call in a
-# check-only mode, keyed like the tables above by the built-in identity. The
-# value is the boolean argument that makes the call check-only: the tool then
-# writes nothing and says whether the call still needs the user's approval
-# (Jira's create answers with an open issue that already covers the request,
-# ITDEV-1623). Applied only when the tool's own input schema declares that
-# argument as a boolean, so a server that does not know the flag never
-# receives it.
-_APPROVAL_PRECHECK_ARGUMENTS: dict[tuple[str, str], str] = {
-    ("jira", "jira_create_issue"): "check_only",
-}
-
-
-def _approval_precheck_argument(server_name: str, mcp_tool: MCPTool) -> str | None:
-    from .....builtin_identity import canonicalize_builtin_identity
-
-    argument = _APPROVAL_PRECHECK_ARGUMENTS.get(
-        (canonicalize_builtin_identity(server_name) or "", mcp_tool.name)
-    )
-    if argument is None:
-        return None
-    schema = mcp_tool.inputSchema if isinstance(mcp_tool.inputSchema, dict) else {}
-    properties = schema.get("properties")
-    declared = properties.get(argument) if isinstance(properties, dict) else None
-    if not isinstance(declared, dict) or declared.get("type") != "boolean":
-        return None
-    return argument
-
-
 def _durable_upload_fields(server_name: str, tool_name: str) -> tuple[str, ...]:
     # Use the catalog's collision normalizer rather than the generic selector
     # normalizer. In particular, ``Google_Drive`` is a valid custom name under
@@ -2500,7 +2471,6 @@ class MCPToolAdapter(AbstractBaseTool):
         durable_upload_own_file_id: bool = False,
         external_media_binding: _ExternalMediaBinding | None = None,
         workspace_download_field: str | None = None,
-        approval_precheck_argument: str | None = None,
         concurrency_safe: bool = False,
         concurrent_tools: Optional[List[str]] = None,
         raw_annotations: Optional[Mapping[str, Any]] = None,
@@ -2531,10 +2501,6 @@ class MCPToolAdapter(AbstractBaseTool):
             workspace_download_field: Host-owned result field for a built-in
                 connector download that should be registered as a durable
                 FileRef.
-            approval_precheck_argument: Host-owned boolean argument that
-                makes a built-in connector call check-only, run by the
-                approval gate before asking the user (see
-                ``_APPROVAL_PRECHECK_ARGUMENTS``).
             concurrency_safe: Whether the server operator guarantees these MCP
                 tools are both concurrency-safe and idempotent when retried
                 after interruption.
@@ -2579,7 +2545,6 @@ class MCPToolAdapter(AbstractBaseTool):
         self._durable_upload_own_file_id = durable_upload_own_file_id
         self._external_media_binding = external_media_binding
         self._workspace_download_field = workspace_download_field
-        self.approval_precheck_argument = approval_precheck_argument
         self._is_excel_tool = (
             self.source_server == "excel" and self.mcp_tool.name.startswith("excel_")
         )
@@ -5434,7 +5399,6 @@ def _build_mcp_tool_adapter(
         ),
         external_media_binding=_external_media_binding(server_name, mcp_tool.name),
         workspace_download_field=_workspace_download_field(server_name, mcp_tool.name),
-        approval_precheck_argument=_approval_precheck_argument(server_name, mcp_tool),
         concurrency_safe=concurrency_safe,
         concurrent_tools=concurrent_tools,
         # Read off the tool the loader produced -- both the direct and the

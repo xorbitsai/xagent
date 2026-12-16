@@ -359,6 +359,14 @@ def _site_web_url(sites: list[dict[str, Any]], cloud_id: str) -> str | None:
     return None
 
 
+def _same_issue_key(given: Any, key: Any) -> bool:
+    """Whether a caller-supplied key names this issue (keys are upper case;
+    surrounding blanks and case are forgiven)."""
+    return (
+        isinstance(given, str) and _is_issue_key(key) and given.strip().upper() == key
+    )
+
+
 def _is_issue_key(key: Any) -> bool:
     return isinstance(key, str) and _ISSUE_KEY_RE.fullmatch(key) is not None
 
@@ -2946,7 +2954,7 @@ def jira_create_issue(
     labels: list[str] | None = None,
     components: list[str] | None = None,
     status: str = "",
-    allow_duplicate: bool = False,
+    duplicate_of: str = "",
     check_only: bool = False,
 ) -> str:
     """
@@ -2979,26 +2987,32 @@ def jira_create_issue(
     does not report where the applied transition leads. Otherwise the
     issue is still created and status_error says why, listing the
     transitions to choose from with jira_transition_issue.
-    allow_duplicate: before creating, the project's newest 100 open issues
-    are checked for one with the same summary, or a similar one (one
-    title's meaningful words all in the other, such as a shortened title). If
-    there is one, nothing is created: status "duplicate" (same summary) or
+    duplicate_of: every call first checks the project's newest 100 open
+    issues for one with the same summary, or a similar one (one title's
+    meaningful words all in the other, such as a shortened title). If there
+    is one, nothing is created: status "duplicate" (same summary) or
     "possible_duplicate" (similar) returns that issue, with its status,
     when it was created, the start of its description and, when present,
     its web link (existing_issue.url, to give the user). Compare that
     description with this one: if it is the same request, tell the user it
-    already exists instead of creating another. Pass true when the existing
-    issue is clearly about something else (including an earlier copy of an
-    issue created on a schedule, such as last week's report), or the user
-    still wants another issue after being told. When unsure, ask the user.
+    already exists instead of creating another. Only to create another
+    issue anyway, call again with duplicate_of set to that existing
+    issue's key, and only when the existing issue is clearly about
+    something else (including an earlier copy of an issue created on a
+    schedule, such as last week's report), or the user, told about that
+    issue, still asked for another one. Permission to write without
+    confirming is not permission to duplicate. A key that is not the open
+    issue the check finds is refused the same way. When unsure, ask the
+    user.
     If Jira refuses the description (for example, the project's create
     screen has no description field), the issue is created without one and
     description_dropped says so with Jira's reason.
-    check_only: leave false. The host sets it before asking the user to
-    approve a create: only the duplicate check runs and nothing is written.
-    approval_needed false means an open issue already covers the request
-    (returned as for a duplicate); true means the create still needs the
-    user's approval.
+    check_only: true runs only the duplicate check and writes nothing.
+    Before asking the user to confirm a new issue, call with check_only=true
+    and the same arguments: a "duplicate" or "possible_duplicate" result is
+    the existing issue to tell the user about, with its link, instead of
+    asking; "no_duplicate" means none was found (and "not_checked" that the
+    check could not run), so ask, then call again without check_only.
     """
     try:
         if err := _clean_text_error(summary, "summary"):
@@ -3020,11 +3034,6 @@ def jira_create_issue(
             return err
         if status and (err := _clean_text_error(status, "status")):
             return err
-        if check_only and allow_duplicate:
-            # Nothing to check: the create still needs the user's approval.
-            return json.dumps(
-                {"status": "not_checked", "created": False, "approval_needed": True}
-            )
         # Resolved once so the duplicate check and the create hit the same
         # site with one accessible-resources lookup, which also gives the
         # site's web address for the issue link.
@@ -3063,81 +3072,83 @@ def jira_create_issue(
             return _issue_web_url(site_url, key)
 
         extra: dict[str, Any] = {}
-        if not allow_duplicate:
-            try:
-                existing = _open_issue_with_summary(cloud_id, project_key, summary)
-            except Exception as e:
-                # Fail open: the check exists to stop repeats, and an error in
-                # it (a permission the search lacks, a timeout) must not make
-                # creating impossible. The result says it was skipped.
-                extra["duplicate_check"] = (
-                    f"skipped: the duplicate check failed ({_safe_text(e)})"
+        try:
+            existing = _open_issue_with_summary(cloud_id, project_key, summary)
+        except Exception as e:
+            # Fail open: the check exists to stop repeats, and an error in
+            # it (a permission the search lacks, a timeout) must not make
+            # creating impossible. The result says it was skipped.
+            extra["duplicate_check"] = (
+                f"skipped: the duplicate check failed ({_safe_text(e)})"
+            )
+        else:
+            if existing is not None and (
+                check_only or not _same_issue_key(duplicate_of, existing[1].get("key"))
+            ):
+                kind, issue = existing
+                if url := web_url(issue.get("key")):
+                    issue["url"] = url
+                how = "the same summary" if kind == "duplicate" else "a similar summary"
+                duplicate: dict[str, Any] = {
+                    "status": kind,
+                    "created": False,
+                    "existing_issue": issue,
+                }
+                if components or status:
+                    # Nothing was written, so the model must not report
+                    # the requested components or status as set.
+                    requested = " and ".join(
+                        name
+                        for name, value in (
+                            ("components", components),
+                            ("status", status),
+                        )
+                        if value
+                    )
+                    duplicate["not_applied"] = (
+                        f"The requested {requested} {'were' if components else 'was'} not applied to "
+                        f"{issue.get('key')}; set them with "
+                        "jira_update_issue / jira_transition_issue if the "
+                        "user wants them on the existing issue."
+                    )
+                if duplicate_of and not check_only:
+                    duplicate["duplicate_of_refused"] = (
+                        f"duplicate_of {duplicate_of!r} is not the open "
+                        f"issue that matches: {issue.get('key')} is."
+                    )
+                return json.dumps(
+                    duplicate
+                    | {
+                        "message": (
+                            f"No issue was created: {issue.get('key')} "
+                            f"in this project has {how} and is "
+                            "still open. Compare its description_excerpt "
+                            "with what the user asked for: if it is the "
+                            "same request, tell the user it already "
+                            "exists and give them existing_issue.url "
+                            "(the link) when present; if it is "
+                            "clearly about something else (such as an "
+                            "earlier copy of a scheduled, recurring "
+                            "issue), or the user still wants a second "
+                            "issue after being told about this one, call "
+                            f"again with duplicate_of={issue.get('key')!r}. "
+                            "When unsure, ask the user."
+                        ),
+                    },
+                    ensure_ascii=False,
                 )
-            else:
-                if existing is not None:
-                    kind, issue = existing
-                    if url := web_url(issue.get("key")):
-                        issue["url"] = url
-                    how = (
-                        "the same summary"
-                        if kind == "duplicate"
-                        else "a similar summary"
-                    )
-                    duplicate: dict[str, Any] = {
-                        "status": kind,
-                        "created": False,
-                        "existing_issue": issue,
-                    }
-                    if components or status:
-                        # Nothing was written, so the model must not report
-                        # the requested components or status as set.
-                        requested = " and ".join(
-                            name
-                            for name, value in (
-                                ("components", components),
-                                ("status", status),
-                            )
-                            if value
-                        )
-                        duplicate["not_applied"] = (
-                            f"The requested {requested} {'were' if components else 'was'} not applied to "
-                            f"{issue.get('key')}; set them with "
-                            "jira_update_issue / jira_transition_issue if the "
-                            "user wants them on the existing issue."
-                        )
-                    if check_only:
-                        duplicate["approval_needed"] = False
-                    return json.dumps(
-                        duplicate
-                        | {
-                            "message": (
-                                f"No issue was created: {issue.get('key')} "
-                                f"in this project has {how} and is "
-                                "still open. Compare its description_excerpt "
-                                "with what the user asked for: if it is the "
-                                "same request, tell the user it already "
-                                "exists and give them existing_issue.url "
-                                "(the link) when present; if it is "
-                                "clearly about something else (such as an "
-                                "earlier copy of a scheduled, recurring "
-                                "issue), or the user still wants a second "
-                                "issue after being told, call again with "
-                                "allow_duplicate=true. When unsure, ask the "
-                                "user."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
+            if existing is not None:
+                # The caller named this very issue: a deliberate copy.
+                extra["duplicate_of"] = existing[1].get("key")
         if check_only:
-            # No open issue covers it (or the check could not tell): the
-            # create still needs the user's approval. Nothing was written.
+            # Nothing was written: no open issue matched, or the check
+            # could not run.
             return json.dumps(
                 {
                     "status": (
                         "not_checked" if "duplicate_check" in extra else "no_duplicate"
                     ),
                     "created": False,
-                    "approval_needed": True,
                 }
                 | extra,
                 ensure_ascii=False,

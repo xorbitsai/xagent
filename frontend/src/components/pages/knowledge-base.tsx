@@ -86,9 +86,13 @@ export function KnowledgeBasePage() {
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [ownershipChanging, setOwnershipChanging] = useState<Set<string>>(new Set())
   // Names of team knowledge bases whose usage list is open. The list requests
-  // when it opens and is requested again each time it is reopened. A name is
-  // dropped when the knowledge base stops being a team one or disappears.
+  // when it opens and again each time it is reopened or its version below is
+  // raised. A name is dropped when the knowledge base stops being a team one or
+  // disappears.
   const [usageExpanded, setUsageExpanded] = useState<Set<string>>(new Set())
+  // Per knowledge base name, part of its usage list's key: raising the number
+  // makes an open list request again.
+  const [usageVersions, setUsageVersions] = useState<Record<string, number>>({})
   // Set when demote-personal is refused because team agents still use the
   // knowledge base; the collection is kept because the list outlives the
   // selection and the confirmation re-sends the request for it.
@@ -215,12 +219,15 @@ export function KnowledgeBasePage() {
 
   // `detachAgentIds` is only passed from the reference list: it asks the server
   // to remove the knowledge base from exactly those agents as part of the
-  // demotion.
+  // demotion. A reference list, or a removal that did not succeed, means an open
+  // usage list may be out of date, so it is requested again. After a success the
+  // refetch below drops the list together with the team ownership.
   const handleOwnershipChange = async (
     collection: Collection,
     detachAgentIds?: number[],
   ) => {
     const action = collection.ownership === "team" ? "demote-personal" : "promote-team"
+    let usageMayBeStale = detachAgentIds !== undefined
     setOwnershipChanging((prev) => new Set(prev).add(collection.name))
     try {
       const url = `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`
@@ -235,6 +242,7 @@ export function KnowledgeBasePage() {
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
           setReferenceConflict({ conflict: classified, collection })
+          usageMayBeStale = true
           return
         }
         throw new Error(typeof body.detail === "string" ? body.detail : t("kb.ownership.failed"))
@@ -255,6 +263,7 @@ export function KnowledgeBasePage() {
           throw new Error(getBackgroundJobFailureMessage(finished, t("kb.ownership.failed")))
         }
       }
+      usageMayBeStale = false
       setReferenceConflict(null)
       toast.success(
         collection.ownership === "team"
@@ -270,6 +279,12 @@ export function KnowledgeBasePage() {
         next.delete(collection.name)
         return next
       })
+      if (usageMayBeStale) {
+        setUsageVersions((prev) => ({
+          ...prev,
+          [collection.name]: (prev[collection.name] ?? 0) + 1,
+        }))
+      }
     }
   }
 
@@ -641,7 +656,7 @@ export function KnowledgeBasePage() {
                         </Button>
                         {usageExpanded.has(collection.name) && (
                           <TeamResourceUsage
-                            key={collection.name}
+                            key={`${collection.name}:${usageVersions[collection.name] ?? 0}`}
                             source={{
                               kind: "knowledge_base",
                               collectionName: collection.name,

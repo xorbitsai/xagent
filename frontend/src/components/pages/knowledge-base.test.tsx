@@ -794,6 +794,37 @@ describe("KnowledgeBasePage", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
       expect(toastSuccessMock).not.toHaveBeenCalled()
     })
+
+    it.each([
+      ["a changed list", createStatusResponse(409, conflictBody([ref(12, "A")], { code: "team_agent_references_changed" }))],
+      ["a failed removal", createStatusResponse(500, { detail: "boom" })],
+    ])("requests an open usage list again after the refusal and after %s", async (_name, reply) => {
+      const usageUrls = () =>
+        apiRequestMock.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith("/usage"))
+      queueDemote([createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])), reply])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("demo")
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      expect(usageUrls()).toHaveLength(1)
+
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+      await screen.findByRole("alertdialog")
+      await waitFor(() => expect(usageUrls()).toHaveLength(2))
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(usageUrls()).toHaveLength(3))
+      expect(new Set(usageUrls())).toEqual(
+        new Set(["http://api.local/api/knowledge-bases/demo/usage"]),
+      )
+    })
+
+    it("does not request a usage list that is not open", async () => {
+      await openList([createStatusResponse(500, { detail: "boom" })])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(toastErrorMock).toHaveBeenCalled())
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+      expect(apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))).toEqual([])
+    })
   })
 
   it("shows the share-consequence note only for personal knowledge bases", async () => {

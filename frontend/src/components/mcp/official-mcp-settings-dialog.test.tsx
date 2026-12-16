@@ -784,10 +784,6 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
 
     const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
 
-    function unshareCalls() {
-      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/unshare"))
-    }
-
     async function clickDetach(expectedCalls: number) {
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
       await vi.waitFor(() => expect(unshareCalls()).toHaveLength(expectedCalls))
@@ -841,6 +837,24 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
 
       expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled()
       expect(screen.queryByText("Agent Y")).toBeNull()
+    })
+
+    it("does not request the usage list again for a superseded answer", async () => {
+      const usageCalls = () =>
+        apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+      rerender(show(null))
+      rerender(show(teamConnector("conn-b", "ConnB", 10)))
+      const before = usageCalls().length
+
+      await answer(1, refusalNaming("Agent X"))
+
+      expect(usageCalls()).toHaveLength(before)
+      expect(usageCalls().at(-1)![0]).toBe("http://api.local/api/connectors/mcp/10/usage")
     })
   })
 
@@ -987,6 +1001,37 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       expect(screen.getByRole("alertdialog")).toBeInTheDocument()
       expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
       expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    // One usage request when the dialog opens and one for the refusal that
+    // opens the list; `added` is what the removal's own answer adds.
+    it.each([
+      ["a changed list", () => conflictResponse([ref(12, "A")], { code: "team_agent_references_changed" }), 1],
+      ["a failed removal", () => new Response(JSON.stringify({ detail: "boom" }), { status: 500 }), 1],
+      ["a request that never reached the server", () => Promise.reject(new Error("offline")), 1],
+      ["a success", () => new Response(null, { status: 204 }), 0],
+    ])("requests the usage list again as needed after %s", async (_name, reply, added) => {
+      const usageUrls = () =>
+        apiRequestMock.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith("/usage"))
+      let answer!: (response: Response | Promise<Response>) => void
+      const { onSuccess } = await openList([
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+      ])
+      await vi.waitFor(() => expect(usageUrls()).toHaveLength(2))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+
+      await act(async () => {
+        answer(reply())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+
+      expect(usageUrls()).toEqual(
+        Array(2 + added).fill("http://api.local/api/connectors/mcp/9/usage"),
+      )
+      expect(onSuccess).toHaveBeenCalledTimes(added === 0 ? 1 : 0)
     })
   })
 

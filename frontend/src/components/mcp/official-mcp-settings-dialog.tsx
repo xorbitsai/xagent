@@ -87,6 +87,8 @@ export function OfficialMcpSettingsDialog({
   const shareRequestRef = useRef(0)
   // True while the remove-from-agents-and-make-personal request is in flight.
   const [detaching, setDetaching] = useState(false)
+  // Part of the usage list's key: raising it makes the list request again.
+  const [usageVersion, setUsageVersion] = useState(0)
 
   // Closing this dialog or moving it to another connector supersedes every
   // unshare request still in flight and drops a reference list that is still
@@ -201,7 +203,9 @@ export function OfficialMcpSettingsDialog({
   // number.
   // The toasts below depend on neither check. `detachAgentIds` is only passed
   // from the reference list: it asks the server to remove the connector from
-  // exactly those agents as part of the unshare.
+  // exactly those agents as part of the unshare. A reference list, or a removal
+  // that did not succeed, means the usage list in this dialog may be out of
+  // date, so it is requested again. A success closes the dialog instead.
   const handleToggleShare = async (
     appToShare: AppIntegration,
     share: boolean,
@@ -211,6 +215,7 @@ export function OfficialMcpSettingsDialog({
     const request = share ? null : ++shareRequestRef.current
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
     const action = share ? "share" : "unshare"
+    let usageMayBeStale = detachAgentIds !== undefined
     if (detachAgentIds) setDetaching(true)
     try {
       const url = `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`
@@ -218,6 +223,7 @@ export function OfficialMcpSettingsDialog({
         ? await api.post(url, { detach_agent_ids: detachAgentIds })
         : await apiRequest(url, { method: "POST" })
       if (response.ok) {
+        usageMayBeStale = false
         setReferenceRefusal(null)
         toast.success(share ? t('tools.mcp.sharing.shared') : t('tools.mcp.sharing.private'))
         if (onSuccess) onSuccess()
@@ -233,6 +239,7 @@ export function OfficialMcpSettingsDialog({
             liveRef.current.serverId === appToShare.server_id
           ) {
             setReferenceRefusal({ conflict: classified, app: appToShare })
+            usageMayBeStale = true
           }
         } else if (isLegacyConnectorReferenceRefusal(response.status, body)) {
           toast.error(t('tools.mcp.sharing.stillUsedByAgent'))
@@ -250,9 +257,13 @@ export function OfficialMcpSettingsDialog({
       console.error("Failed to toggle connector sharing:", error)
       toast.error(t('tools.mcp.alerts.saveFailed'))
     } finally {
-      // A superseded request leaves the flag alone: closing or moving the
-      // dialog already cleared it, and a newer request may still be running.
-      if (detachAgentIds && request === shareRequestRef.current) setDetaching(false)
+      // A superseded request changes nothing here: closing or moving the dialog
+      // already cleared the flag, and the usage list now on screen belongs to
+      // the reopened dialog or to the newer request.
+      if (request === shareRequestRef.current) {
+        if (detachAgentIds) setDetaching(false)
+        if (usageMayBeStale) setUsageVersion((version) => version + 1)
+      }
     }
   }
 
@@ -394,7 +405,7 @@ export function OfficialMcpSettingsDialog({
           {inTeam && Number.isInteger(app.server_id) && app.shared === true && (
             <div className="mb-4 w-full max-w-sm">
               <TeamResourceUsage
-                key={`${usageConnectorType}:${app.server_id}`}
+                key={`${usageConnectorType}:${app.server_id}:${usageVersion}`}
                 source={{
                   kind: "connector",
                   connectorType: usageConnectorType,

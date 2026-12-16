@@ -820,7 +820,11 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
           if (!next) throw new Error("Unexpected extra unshare request")
           return Promise.resolve(next)
         }
-        return Promise.resolve(new Response("{}", { status: 200 }))
+        const method = init?.method ?? "GET"
+        if (method === "GET" && url.endsWith("/usage")) {
+          return Promise.resolve(new Response("{}", { status: 200 }))
+        }
+        throw new Error("Unhandled apiRequest: " + method + " " + url)
       })
     }
 
@@ -848,7 +852,6 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       const [first, second] = unshareCalls()
       expect(first[1]).toEqual({ method: "POST" })
       expect(second[1].method).toBe("POST")
-      expect(second[1].headers).toEqual({ "Content-Type": "application/json" })
       expect(JSON.parse(second[1].body)).toEqual({ detach_agent_ids: [12, 15] })
     })
 

@@ -634,8 +634,8 @@ describe("KnowledgeBasePage", () => {
 
     // Answers the list fetch with a team collection, each demote POST from the
     // queue in order (the first entry is the refusal that opens the list), and
-    // every other request with an unrelated empty answer, so the replies do not
-    // depend on what else the page requests.
+    // job polls from the supplied job map; a usage GET is answered empty and any
+    // other request fails loudly so a wrong URL cannot pass as success.
     function queueDemote(
       responses: Array<ReturnType<typeof createStatusResponse> | Promise<unknown>>,
       jobs: Record<string, unknown> = {},
@@ -656,7 +656,11 @@ describe("KnowledgeBasePage", () => {
         if (jobId !== null && jobId in jobs) {
           return Promise.resolve(createJsonResponse(jobs[jobId]))
         }
-        return Promise.resolve(createJsonResponse({}))
+        const method = options?.method ?? "GET"
+        if (method === "GET" && url.endsWith("/usage")) {
+          return Promise.resolve(createJsonResponse({}))
+        }
+        throw new Error("Unhandled apiRequest: " + method + " " + url)
       })
     }
 

@@ -15,6 +15,8 @@ import {
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
 import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
+import { TeamResourceUsage } from "@/components/team/team-resource-usage"
+import type { ConnectorUsageType } from "@/lib/team-resource-usage"
 
 import type { AppIntegration } from "./types"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
@@ -294,6 +296,8 @@ export function OfficialMcpSettingsDialog({
   // accepts it from any team admin: this dialog offers it only on connectors
   // the viewer owns.
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
+  const usageConnectorType: ConnectorUsageType =
+    app.transport === "custom_api" ? "custom_api" : "mcp"
   // A builtin OAuth row whose grant needs a reconnect (#2931). Connect and
   // Configure keep their own gates and both already re-run the app's login;
   // only their label changes, so the action reads as what it does.
@@ -303,7 +307,7 @@ export function OfficialMcpSettingsDialog({
   return (
     <>
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md text-center p-0 overflow-hidden bg-white shadow-xl">
+      <DialogContent className="sm:max-w-md text-center p-0 max-h-[85vh] overflow-y-auto bg-white shadow-xl">
         <div className="relative pt-12 pb-8 px-8 flex flex-col items-center">
           <div className="absolute top-0 left-0 w-full h-24 bg-gradient-to-b from-slate-50 to-white -z-10" />
 
@@ -367,6 +371,21 @@ export function OfficialMcpSettingsDialog({
                   ? t('tools.mcp.sharing.shared')
                   : t('tools.mcp.sharing.teamTool')}
               {app.needs_config && ` · ${t('tools.mcp.sharing.needsConfig')}`}
+            </div>
+          )}
+
+          {/* Only a connector already shared with the viewer's team has a
+              usage list; a personal one has none and is never requested. */}
+          {inTeam && Number.isInteger(app.server_id) && app.shared === true && (
+            <div className="mb-4 w-full max-w-sm">
+              <TeamResourceUsage
+                key={`${usageConnectorType}:${app.server_id}`}
+                source={{
+                  kind: "connector",
+                  connectorType: usageConnectorType,
+                  connectorId: app.server_id as number,
+                }}
+              />
             </div>
           )}
 

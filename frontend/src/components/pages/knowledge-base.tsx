@@ -42,6 +42,7 @@ import {
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
 import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
+import { TeamResourceUsage } from "@/components/team/team-resource-usage"
 
 interface Collection {
   name: string
@@ -84,6 +85,10 @@ export function KnowledgeBasePage() {
   const [isManageMode, setIsManageMode] = useState(false)
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [ownershipChanging, setOwnershipChanging] = useState<Set<string>>(new Set())
+  // Names of team knowledge bases whose usage list is open. The list requests
+  // when it opens and is requested again each time it is reopened. A name is
+  // dropped when the knowledge base stops being a team one or disappears.
+  const [usageExpanded, setUsageExpanded] = useState<Set<string>>(new Set())
   // Set when demote-personal is refused because team agents still use the
   // knowledge base; the name is kept because the list outlives the selection.
   const [referenceConflict, setReferenceConflict] = useState<{
@@ -177,7 +182,16 @@ export function KnowledgeBasePage() {
       }
 
       const data = await response.json()
-      setCollections(data.collections || [])
+      const fetched: Collection[] = data.collections || []
+      setCollections(fetched)
+      // A knowledge base that stopped being a team one has no usage list to keep open.
+      const teamNames = new Set(
+        fetched.filter((c) => c.ownership === "team").map((c) => c.name),
+      )
+      setUsageExpanded((prev) => {
+        const next = new Set([...prev].filter((name) => teamNames.has(name)))
+        return next.size === prev.size ? prev : next
+      })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Unknown error")
     } finally {
@@ -188,6 +202,14 @@ export function KnowledgeBasePage() {
   const handleViewDetail = (collectionName: string) => {
     setSelectedCollection(collectionName)
     setIsDrawerOpen(true)
+  }
+
+  const toggleUsage = (name: string) => {
+    setUsageExpanded((prev) => {
+      const next = new Set(prev)
+      if (!next.delete(name)) next.add(name)
+      return next
+    })
   }
 
   const handleOwnershipChange = async (collection: Collection) => {
@@ -593,6 +615,33 @@ export function KnowledgeBasePage() {
                         )}
                       </div>
                     </div>
+
+                    {inTeam && !isManageMode && collection.ownership === "team" && (
+                      <div
+                        className="px-6 pb-4 space-y-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Button
+                          variant="link"
+                          className="h-auto p-0 text-sm"
+                          aria-expanded={usageExpanded.has(collection.name)}
+                          onClick={() => toggleUsage(collection.name)}
+                        >
+                          {usageExpanded.has(collection.name)
+                            ? t("teamReferences.usage.hide")
+                            : t("teamReferences.usage.show")}
+                        </Button>
+                        {usageExpanded.has(collection.name) && (
+                          <TeamResourceUsage
+                            key={collection.name}
+                            source={{
+                              kind: "knowledge_base",
+                              collectionName: collection.name,
+                            }}
+                          />
+                        )}
+                      </div>
+                    )}
 
                     <div className="px-6 py-4 bg-muted/30 border-t flex justify-between items-center text-sm text-muted-foreground">
                       <div className="flex items-center">

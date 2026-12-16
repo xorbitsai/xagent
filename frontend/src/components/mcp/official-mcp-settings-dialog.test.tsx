@@ -455,8 +455,14 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
   ])("when unshare is refused", ({ name, status, body, toastKey, listOpen }) => {
     it(name, async () => {
       authState.teamRole = "admin"
-      apiRequestMock.mockResolvedValue(
-        new Response(body === undefined ? null : JSON.stringify(body), { status }),
+      // Only the unshare POST gets the refusal; the usage list the dialog
+      // requests on open is answered separately.
+      apiRequestMock.mockImplementation((_url: string, init?: RequestInit) =>
+        Promise.resolve(
+          init?.method === "POST"
+            ? new Response(body === undefined ? null : JSON.stringify(body), { status })
+            : new Response(null, { status: 500 }),
+        ),
       )
       renderDialog({ app: ownedConnector(true) })
 
@@ -505,6 +511,22 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       },
     }
 
+    // The dialog also asks who uses a shared connector when it opens; that
+    // request gets an empty list, and any other request is rejected.
+    function answerUsageOrReject(url: string) {
+      return url.endsWith("/usage")
+        ? Promise.resolve(
+            new Response(JSON.stringify({ references: [], has_hidden_references: false }), {
+              status: 200,
+            }),
+          )
+        : Promise.reject(new Error(`Unexpected request: ${url}`))
+    }
+
+    function unshareCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/unshare"))
+    }
+
     // Holds the unshare POST open until the returned function answers it with
     // the refusal for connector A.
     function holdUnshare() {
@@ -513,9 +535,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
         answer = resolve
       })
       apiRequestMock.mockImplementation((url: string) =>
-        url.endsWith("/unshare")
-          ? pending
-          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+        url.endsWith("/unshare") ? pending : answerUsageOrReject(url),
       )
       return async () => {
         await act(async () => {
@@ -552,7 +572,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
           ? new Promise<Response>((resolve) => {
               answers.push(resolve)
             })
-          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+          : answerUsageOrReject(url),
       )
       return async (index: number, refusal: object) => {
         await act(async () => {
@@ -646,7 +666,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       rerender(show(null))
       rerender(show(connectorA))
       await clickUnshare()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
 
       await answer(1, refusalNaming("Agent X"))
       expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
@@ -669,7 +689,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       render(show(connectorA))
       await clickUnshare()
       await clickUnshare()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
 
       await answer(1, refusalNaming("Agent X"))
       expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
@@ -759,5 +779,63 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
 
     renderDialog({ app: ownedConnector(true) })
     expect(screen.queryByText("teamReferences.shareHint")).toBeNull()
+  })
+
+  describe("team usage section", () => {
+    function usageCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))
+    }
+
+    beforeEach(() => {
+      apiRequestMock.mockResolvedValue({
+        status: 200,
+        json: () => Promise.resolve({ references: [], has_hidden_references: false }),
+      })
+    })
+
+    it("requests and renders for a connector shared with the viewer's team", async () => {
+      authState.inTeam = true
+      renderDialog({
+        app: app({ auth_type: "mcp_oauth", is_custom: true, server_id: 9, shared: true, is_owner: false }),
+      })
+      expect(await screen.findByTestId("team-resource-usage")).toBeInTheDocument()
+      expect(await screen.findByText("teamReferences.usage.none")).toBeInTheDocument()
+      expect(usageCalls().map(([url]) => url)).toEqual([
+        "http://api.local/api/connectors/mcp/9/usage",
+      ])
+    })
+
+    it("uses the custom_api type for a custom API connector", async () => {
+      authState.inTeam = true
+      renderDialog({
+        app: app({ transport: "custom_api", server_id: 4, shared: true, is_owner: true }),
+      })
+      await screen.findByTestId("team-resource-usage")
+      expect(await screen.findByText("teamReferences.usage.none")).toBeInTheDocument()
+      expect(usageCalls().map(([url]) => url)).toEqual([
+        "http://api.local/api/connectors/custom_api/4/usage",
+      ])
+    })
+
+    it("neither requests nor renders for a personal connector", () => {
+      authState.inTeam = true
+      renderDialog({ app: app({ server_id: 9, shared: false, is_owner: true }) })
+      expect(screen.queryByTestId("team-resource-usage")).toBeNull()
+      expect(usageCalls()).toHaveLength(0)
+    })
+
+    it("neither requests nor renders outside a team", () => {
+      authState.inTeam = false
+      renderDialog({ app: app({ server_id: 9, shared: true, is_owner: true }) })
+      expect(screen.queryByTestId("team-resource-usage")).toBeNull()
+      expect(usageCalls()).toHaveLength(0)
+    })
+
+    it("neither requests nor renders without a connector id", () => {
+      authState.inTeam = true
+      renderDialog({ app: app({ shared: true, is_owner: true }) })
+      expect(screen.queryByTestId("team-resource-usage")).toBeNull()
+      expect(usageCalls()).toHaveLength(0)
+    })
   })
 })

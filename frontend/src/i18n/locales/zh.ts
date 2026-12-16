@@ -2698,6 +2698,16 @@ const zh = {
     sameNameNotice: "团队里有同名连接器 {names}，请先给其中一个改名，再转回个人。",
     changedNotice: "名单在你确认期间变了，请重新确认。",
     close: "关闭",
+    usage: {
+      loading: "正在查看哪些团队 agent 在用……",
+      unavailable: "暂时无法加载使用情况。",
+      none: "目前没有团队 agent 在用。",
+      title: "被 {count} 个团队 agent 使用",
+      hidden: "另有仅管理员可见的 agent 在用。",
+      hiddenOnly: "有仅管理员可见的 agent 在用。",
+      show: "查看使用它的团队 agent",
+      hide: "收起",
+    },
   },
   kb: {
     migration: {

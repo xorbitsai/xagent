@@ -9262,6 +9262,13 @@ def test_create_issue_retry_without_description_links_the_created_issue(monkeypa
     assert mock_request.call_count == 4
 
 
+@pytest.fixture(autouse=False)
+def one_site(monkeypatch):
+    monkeypatch.setattr(
+        jira, "_resolve_cloud_id", lambda cloud_id: cloud_id or "site-1"
+    )
+
+
 def _issues_changelog_request(histories_by_key, failing=()):
     def request(method, cloud_id, path, *, params):
         assert method == "GET"
@@ -9285,6 +9292,7 @@ def _history(hid, created, author, *items):
     return {"id": hid, "created": created, "author": author, "items": list(items)}
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_list_every_issue_with_who_and_when(monkeypatch):
     histories = {
         "KAN-4": [
@@ -9322,7 +9330,7 @@ def test_recent_changes_list_every_issue_with_who_and_when(monkeypatch):
     assert result["status"] == "success"
     assert result["issues_with_changes"] == ["KAN-4", "KAN-16"]
     assert result["issues_without_changes"] == ["KAN-7"]
-    assert result["issues_not_read"] == []
+    assert result["issues_not_fully_read"] == []
     assert result["change_count"] == 3
     by_key = {issue["issue_key"]: issue for issue in result["issues"]}
     assert [issue["issue_key"] for issue in result["issues"]] == [
@@ -9348,6 +9356,7 @@ def test_recent_changes_list_every_issue_with_who_and_when(monkeypatch):
     assert by_key["KAN-16"]["changes"][0]["to"] == "qa.txt"
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_page_back_until_the_window_is_covered(monkeypatch):
     history = [
         _history(
@@ -9372,6 +9381,7 @@ def test_recent_changes_page_back_until_the_window_is_covered(monkeypatch):
     assert issue["complete"] is True
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_keep_only_the_window(monkeypatch):
     history = [
         _history("1", "2026-12-01T10:00:00.000+0000", _ROLIE, {"field": "a"}),
@@ -9395,6 +9405,7 @@ def test_recent_changes_keep_only_the_window(monkeypatch):
     }
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_name_a_hidden_or_missing_author(monkeypatch):
     history = [
         _history("1", "2026-12-05T10:00:00.000+0000", {}, {"field": "a"}),
@@ -9413,6 +9424,7 @@ def test_recent_changes_name_a_hidden_or_missing_author(monkeypatch):
     assert [c["by"] for c in changes] == ["(hidden user)", "(no user recorded)"]
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_report_an_unreadable_issue_and_keep_the_rest(monkeypatch):
     histories = {
         "ENG-2": [_history("1", "2026-12-05T10:00:00.000+0000", _ROLIE, {"field": "a"})]
@@ -9428,12 +9440,13 @@ def test_recent_changes_report_an_unreadable_issue_and_keep_the_rest(monkeypatch
     )
 
     assert result["issues_with_changes"] == ["ENG-2"]
-    assert result["issues_not_read"] == ["ENG-1"]
+    assert result["issues_not_fully_read"] == ["ENG-1"]
     failed = result["issues"][0]
     assert failed["issue_key"] == "ENG-1"
     assert "404" in failed["error"]
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_flag_an_issue_with_too_much_history(monkeypatch):
     history = [
         _history(
@@ -9455,9 +9468,10 @@ def test_recent_changes_flag_an_issue_with_too_much_history(monkeypatch):
     [issue] = result["issues"]
     assert issue["complete"] is False
     assert [c["to"] for c in issue["changes"]] == ["6", "7", "8", "9"]
-    assert result["issues_not_read"] == ["ENG-1"]
+    assert result["issues_not_fully_read"] == ["ENG-1"]
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_filter_by_field(monkeypatch):
     history = [
         _history(
@@ -9493,6 +9507,7 @@ def test_recent_changes_filter_by_field(monkeypatch):
         ),
     ],
 )
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_reject_bad_arguments(monkeypatch, keys, kwargs, message):
     monkeypatch.setattr(jira, "_request", Mock(side_effect=AssertionError))
 
@@ -9502,6 +9517,7 @@ def test_recent_changes_reject_bad_arguments(monkeypatch, keys, kwargs, message)
     assert message in result["message"]
 
 
+@pytest.mark.usefixtures("one_site")
 def test_recent_changes_read_each_issue_once(monkeypatch):
     calls = []
     inner = _issues_changelog_request({"ENG-1": []})
@@ -9513,29 +9529,139 @@ def test_recent_changes_read_each_issue_once(monkeypatch):
     monkeypatch.setattr(jira, "_request", request)
 
     result = json.loads(
-        jira.jira_list_recent_changes(["ENG-1", "ENG-1"], since="2026-12-01T00:00:00Z")
+        jira.jira_list_recent_changes(
+            ["ENG-1", "eng-1", " ENG-1 "], since="2026-12-01T00:00:00Z"
+        )
     )
 
     assert [issue["issue_key"] for issue in result["issues"]] == ["ENG-1"]
-    assert len(set(calls)) == 1
+    # One count request and one page read, for one issue.
+    assert len(calls) == 2
 
 
-def test_recent_changes_return_bounded_json_over_the_output_cap(monkeypatch):
+@pytest.mark.usefixtures("one_site")
+def test_recent_changes_do_not_call_a_filtered_out_issue_unchanged(monkeypatch):
+    histories = {
+        "ENG-1": [
+            _history(
+                "1",
+                "2026-12-05T10:00:00.000+0000",
+                _ROLIE,
+                {"field": "Attachment", "fieldId": "attachment", "toString": "a.txt"},
+            )
+        ],
+        "ENG-2": [
+            _history("2", "2026-11-05T10:00:00.000+0000", _ROLIE, {"field": "x"})
+        ],
+    }
+    monkeypatch.setattr(jira, "_request", _issues_changelog_request(histories))
+
+    result = json.loads(
+        jira.jira_list_recent_changes(
+            ["ENG-1", "ENG-2"],
+            since="2026-12-01T00:00:00Z",
+            fields=["attachments"],
+        )
+    )
+
+    assert result["issues_without_matching_changes"] == ["ENG-1"]
+    assert result["issues"][0]["fields_in_window"] == ["Attachment"]
+    # ENG-2 has nothing in the window at all: that is "no changes".
+    assert result["issues_without_changes"] == ["ENG-2"]
+
+
+@pytest.mark.usefixtures("one_site")
+def test_recent_changes_fail_when_no_issue_can_be_read(monkeypatch):
+    monkeypatch.setattr(
+        jira,
+        "_request",
+        _issues_changelog_request({}, failing={"ENG-1", "ENG-2"}),
+    )
+
+    result = json.loads(
+        jira.jira_list_recent_changes(["ENG-1", "ENG-2"], since="2026-12-01T00:00:00Z")
+    )
+
+    assert result["status"] == "error"
+    assert "404" in result["message"]
+
+
+@pytest.mark.usefixtures("one_site")
+def test_recent_changes_flag_a_gap_left_by_a_short_page(monkeypatch):
     history = [
+        _history(str(i), "2026-12-05T10:00:00.000+0000", _ROLIE, {"field": str(i)})
+        for i in range(7)
+    ]
+
+    def request(method, cloud_id, path, *, params):
+        offset = params["startAt"]
+        # Jira answers older pages with fewer histories than asked for.
+        size = params["maxResults"] if offset + 4 >= len(history) else 2
+        return {"total": len(history), "values": history[offset : offset + size]}
+
+    monkeypatch.setattr(jira, "_request", request)
+    monkeypatch.setattr(jira, "RECENT_CHANGES_PAGE_SIZE", 4)
+
+    [issue] = json.loads(
+        jira.jira_list_recent_changes(["ENG-1"], since="2026-12-01T00:00:00Z")
+    )["issues"]
+
+    assert issue["complete"] is False
+
+
+@pytest.mark.usefixtures("one_site")
+def test_recent_changes_follow_history_added_after_the_latest_page(monkeypatch):
+    history = [
+        _history(str(i), "2026-12-05T10:00:00.000+0000", _ROLIE, {"field": str(i)})
+        for i in range(5)
+    ]
+    # Edits keep landing while the latest page is located, so it is still
+    # short of the end after the last retry and next_start_at is set.
+    totals = iter([2, 3, 4, 5])
+
+    def request(method, cloud_id, path, *, params):
+        offset = params["startAt"]
+        total = next(totals, len(history))
+        return {
+            "total": total,
+            "values": history[offset : offset + params["maxResults"]],
+        }
+
+    monkeypatch.setattr(jira, "_request", request)
+    monkeypatch.setattr(jira, "RECENT_CHANGES_PAGE_SIZE", 2)
+
+    [issue] = json.loads(
+        jira.jira_list_recent_changes(["ENG-1"], since="2026-12-01T00:00:00Z")
+    )["issues"]
+
+    assert [c["field"] for c in issue["changes"]] == ["0", "1", "2", "3", "4"]
+    assert issue["complete"] is True
+
+
+@pytest.mark.usefixtures("one_site")
+def test_recent_changes_drop_the_largest_issue_to_fit_the_output_cap(monkeypatch):
+    big = [
         _history(
             str(i),
             "2026-12-05T10:00:00.000+0000",
             _ROLIE,
             {"field": "description", "fromString": "A" * 200, "toString": "B" * 200},
         )
-        for i in range(50)
+        for i in range(20)
     ]
-    monkeypatch.setattr(jira, "_request", _issues_changelog_request({"ENG-1": history}))
+    small = [_history("1", "2026-12-05T10:00:00.000+0000", _ROLIE, {"field": "a"})]
+    monkeypatch.setattr(
+        jira, "_request", _issues_changelog_request({"ENG-1": big, "ENG-2": small})
+    )
     monkeypatch.setattr(jira, "get_tool_max_output_length", lambda: 4096)
 
-    response = jira.jira_list_recent_changes(["ENG-1"], since="2026-12-01T00:00:00Z")
+    response = jira.jira_list_recent_changes(
+        ["ENG-1", "ENG-2"], since="2026-12-01T00:00:00Z"
+    )
 
     assert len(response) <= 4096
     result = json.loads(response)
-    assert result["status"] == "error"
-    assert "fewer issue_keys" in result["message"]
+    assert result["status"] == "success"
+    assert result["issues_with_changes"] == ["ENG-2"]
+    assert result["issues_not_fully_read"] == ["ENG-1"]
+    assert "20 changes not shown" in result["issues"][0]["error"]

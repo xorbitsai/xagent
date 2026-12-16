@@ -384,7 +384,9 @@ def _jira_checks() -> ConnectorChecks:
                 },
                 assertions=(
                     StatusSuccess(),
-                    HasKeys((), ("issues", "issues_with_changes", "issues_not_read")),
+                    HasKeys(
+                        (), ("issues", "issues_with_changes", "issues_not_fully_read")
+                    ),
                     EachHasKeys(("issues",), ("issue_key", "change_count", "changes")),
                 ),
             ),

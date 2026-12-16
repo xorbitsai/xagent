@@ -22,9 +22,11 @@ from xagent.core.model.chat.basic.azure_openai import AzureOpenAILLM
 from xagent.core.model.chat.basic.base import BaseLLM
 from xagent.core.model.chat.basic.call_boundary import classify_provider_failure
 from xagent.core.model.chat.basic.dashscope import DashScopeLLM
+from xagent.core.model.chat.basic.deepseek import DeepSeekLLM
 from xagent.core.model.chat.basic.openai import (
     PROVIDER_STATE_METADATA_KEY,
     OpenAILLM,
+    _degrade_rejected_params,
     _format_openai_error,
     _model_provider_error,
     _provider_failure_kind,
@@ -566,7 +568,13 @@ class TestOpenAILLM:
             ("glm-5.3", True),
             ("glm-5.3-flash", True),
             ("zai-org/GLM-5.3", True),
+            ("GLM-5.3", True),
+            ("glm-5.3:latest", True),
+            ("z-ai/glm-5.3-flashx", True),
             ("glm-5.2", False),
+            ("glm-5.30", False),
+            ("glm-5.35", False),
+            ("glm-5.31-flash", False),
             ("zai.glm-5", False),
             ("deepseek-v4.1-flash", False),
         ],
@@ -618,13 +626,10 @@ class TestOpenAILLM:
         vision_kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert vision_kwargs["reasoning_effort"] == "low"
 
-    @pytest.mark.asyncio
-    async def test_glm53_json_retry_lowers_reasoning_effort(
-        self, mock_chat_completion, mocker
-    ):
-        """A record with thinking keeps the server default on the first call;
-        the non-JSON retry, which disables thinking, goes out at ``low``."""
-        non_json_response = SimpleNamespace(
+    @staticmethod
+    def _non_json_reasoning_response():
+        """A reply that reasoned and then answered in prose, not JSON."""
+        return SimpleNamespace(
             choices=[
                 SimpleNamespace(
                     message=SimpleNamespace(
@@ -638,6 +643,14 @@ class TestOpenAILLM:
             usage=None,
             model_dump=lambda: {"id": "glm-non-json"},
         )
+
+    @pytest.mark.asyncio
+    async def test_glm53_json_retry_lowers_reasoning_effort(
+        self, mock_chat_completion, mocker
+    ):
+        """A record with thinking keeps the server default on the first call;
+        the non-JSON retry, which disables thinking, goes out at ``low``."""
+        non_json_response = self._non_json_reasoning_response()
         mock_client = mocker.AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             non_json_response,
@@ -682,9 +695,17 @@ class TestOpenAILLM:
         for llm in (azure, openrouter, dashscope):
             assert self._glm_effort(llm) is None
 
+    @staticmethod
+    async def _call(llm, method, **kwargs):
+        messages = [{"role": "user", "content": "Hello"}]
+        if method == "stream_chat":
+            return [chunk async for chunk in llm.stream_chat(messages, **kwargs)]
+        return await getattr(llm, method)(messages, **kwargs)
+
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
     async def test_glm53_low_effort_yields_to_reasoning_effort_degrade(
-        self, mock_chat_completion, mocker
+        self, mock_chat_completion, mocker, method
     ):
         """An endpoint that asks for ``reasoning_effort='none'`` with tools
         gets ``none`` on the retry: ``low`` lives in the same top-level params
@@ -705,13 +726,15 @@ class TestOpenAILLM:
         mock_client = mocker.AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             rejected,
-            mock_chat_completion,
+            _empty_stream() if method == "stream_chat" else mock_chat_completion,
         ]
         mocker.patch(
             "xagent.core.model.chat.basic.openai.AsyncOpenAI",
             return_value=mock_client,
         )
-        llm = self._deepseek_llm(["chat", "tool_calling"], model_name="glm-5.3")
+        llm = self._deepseek_llm(
+            ["chat", "tool_calling", "vision"], model_name="glm-5.3"
+        )
         tools = [
             {
                 "type": "function",
@@ -722,13 +745,177 @@ class TestOpenAILLM:
             }
         ]
 
-        await llm.chat([{"role": "user", "content": "Hello"}], tools=tools)
+        await self._call(llm, method, tools=tools)
 
         calls = mock_client.chat.completions.create.call_args_list
         assert len(calls) == 2
         assert calls[0].kwargs["reasoning_effort"] == "low"
         assert calls[1].kwargs["reasoning_effort"] == "none"
         assert "extra_body" not in calls[1].kwargs
+
+    _EFFORT_UNSUPPORTED = (
+        "Unsupported parameter: 'reasoning_effort' is not supported with this model."
+    )
+
+    @classmethod
+    def _effort_unsupported(cls):
+        return _bad_request(
+            cls._EFFORT_UNSUPPORTED,
+            param="reasoning_effort",
+            code="unsupported_parameter",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["chat", "stream_chat", "vision_chat"])
+    async def test_glm53_low_effort_is_withdrawn_when_parameter_unsupported(
+        self, mock_chat_completion, mocker, method
+    ):
+        """An endpoint that does not know ``reasoning_effort`` gets the
+        request as it was before the platform added ``low``."""
+        mock_client = mocker.AsyncMock()
+        mock_client.chat.completions.create.side_effect = [
+            self._effort_unsupported(),
+            _empty_stream() if method == "stream_chat" else mock_chat_completion,
+        ]
+        mocker.patch(
+            "xagent.core.model.chat.basic.openai.AsyncOpenAI",
+            return_value=mock_client,
+        )
+        llm = self._deepseek_llm(["chat", "vision"], model_name="glm-5.3")
+
+        await self._call(llm, method)
+
+        calls = mock_client.chat.completions.create.call_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["reasoning_effort"] == "low"
+        assert "reasoning_effort" not in calls[1].kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_thinking", "refused_call", "expected_efforts"),
+        [
+            # First call keeps the server default; the JSON retry adds
+            # ``low``, is refused, and is sent once more without it.
+            (None, 1, [None, "low", None]),
+            # First call's ``low`` was refused and withdrawn; the JSON retry
+            # does not add it back.
+            ({"type": "disabled", "enable": False}, 0, ["low", None, None]),
+        ],
+    )
+    async def test_glm53_json_retry_withdraws_unsupported_low_effort(
+        self,
+        mock_chat_completion,
+        mocker,
+        first_thinking,
+        refused_call,
+        expected_efforts,
+    ):
+        non_json_response = self._non_json_reasoning_response()
+        replies = [non_json_response, mock_chat_completion]
+        replies.insert(refused_call, self._effort_unsupported())
+        mock_client = mocker.AsyncMock()
+        mock_client.chat.completions.create.side_effect = replies
+        mocker.patch(
+            "xagent.core.model.chat.basic.openai.AsyncOpenAI",
+            return_value=mock_client,
+        )
+        llm = self._deepseek_llm(
+            ["chat", "tool_calling", "thinking_mode"], model_name="glm-5.3"
+        )
+
+        result = await llm.chat(
+            [{"role": "user", "content": "Answer in JSON"}],
+            response_format={"type": "json_object"},
+            thinking=first_thinking,
+        )
+
+        calls = mock_client.chat.completions.create.call_args_list
+        assert [c.kwargs.get("reasoning_effort") for c in calls] == expected_efforts
+        assert result["content"] == "Hello World"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("build", "thinking", "sent"),
+        [
+            # The caller's own value, left as set.
+            ("glm", None, "high"),
+            # The caller's value, lowered to the floor: still the caller's.
+            ("glm", {"type": "disabled"}, "low"),
+            # DeepSeek's environment default arrives as a caller kwarg.
+            ("deepseek", None, "high"),
+        ],
+    )
+    async def test_refused_reasoning_effort_not_added_by_platform_still_fails(
+        self, mocker, monkeypatch, build, thinking, sent
+    ):
+        mock_client = mocker.AsyncMock()
+        mock_client.chat.completions.create.side_effect = [self._effort_unsupported()]
+        mocker.patch(
+            "xagent.core.model.chat.basic.openai.AsyncOpenAI",
+            return_value=mock_client,
+        )
+        if build == "deepseek":
+            monkeypatch.setenv("DEEPSEEK_REASONING_EFFORT", "high")
+            llm = DeepSeekLLM(api_key="k")
+            kwargs = {}
+        else:
+            llm = self._deepseek_llm(["chat"], model_name="glm-5.3")
+            kwargs = {"reasoning_effort": "high"}
+
+        with pytest.raises(ModelProviderError):
+            await llm.chat(
+                [{"role": "user", "content": "Hello"}], thinking=thinking, **kwargs
+            )
+
+        calls = mock_client.chat.completions.create.call_args_list
+        assert len(calls) == 1
+        assert calls[0].kwargs["reasoning_effort"] == sent
+
+    @pytest.mark.parametrize(
+        ("message", "param", "code", "with_tools", "expected_effort"),
+        [
+            # A known parameter with a value the endpoint dislikes is not a
+            # refusal of the parameter.
+            (
+                "Unsupported value: 'low'",
+                "reasoning_effort",
+                "unsupported_value",
+                False,
+                "low",
+            ),
+            # Without ``param`` the endpoint has not said which parameter.
+            (_EFFORT_UNSUPPORTED, None, "unsupported_parameter", False, "low"),
+            # A refusal of some other parameter.
+            (
+                "Unsupported parameter: 'seed'",
+                "seed",
+                "unsupported_parameter",
+                False,
+                "low",
+            ),
+            # Asked for ``none`` explicitly: the rewrite wins over withdrawal.
+            (
+                "Function tools with reasoning_effort are not supported; set "
+                "reasoning_effort to 'none'.",
+                "reasoning_effort",
+                "unsupported_parameter",
+                True,
+                "none",
+            ),
+        ],
+    )
+    def test_platform_effort_withdrawal_needs_a_refusal_of_the_parameter(
+        self, message, param, code, with_tools, expected_effort
+    ):
+        params = {"model": "glm-5.3", "messages": [], "reasoning_effort": "low"}
+        if with_tools:
+            params["tools"] = [{"type": "function"}]
+
+        _degrade_rejected_params(
+            params, message, param, code, platform_reasoning_effort="low"
+        )
+
+        assert params.get("reasoning_effort") == expected_effort
 
     def test_parse_stream_chunks_mixed_delta_emits_token_then_tool_call(self, llm):
         """A delta carrying text and tool-call fragments expands to a TOKEN

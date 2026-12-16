@@ -1226,7 +1226,7 @@ class OpenRouterLLM(OpenAILLM):
         completion_params: Dict[str, Any],
         *,
         thinking: Optional[Dict[str, Any]],
-    ) -> None:
+    ) -> Optional[str]:
         """Set no ``reasoning_effort``, as before ``OpenAILLM`` gained one.
 
         ``OpenAILLM`` lowers GLM-5.3 reasoning effort for generic
@@ -1234,6 +1234,6 @@ class OpenRouterLLM(OpenAILLM):
         ``reasoning`` field (see ``_prepare_provider_reasoning_extra_body``), so
         it keeps the base behavior.
         """
-        OpenAICompatibleLLM._apply_provider_reasoning_effort(
+        return OpenAICompatibleLLM._apply_provider_reasoning_effort(
             self, completion_params, thinking=thinking
         )

@@ -156,14 +156,14 @@ class AzureOpenAILLM(OpenAILLM):
         completion_params: Dict[str, Any],
         *,
         thinking: Optional[Dict[str, Any]],
-    ) -> None:
+    ) -> Optional[str]:
         """Set no ``reasoning_effort``, as before ``OpenAILLM`` gained one.
 
         ``OpenAILLM`` lowers GLM-5.3 reasoning effort for generic
         OpenAI-compatible servers. Azure deployments are not confirmed to accept that value for
         GLM models, so Azure keeps the base behavior.
         """
-        OpenAICompatibleLLM._apply_provider_reasoning_effort(
+        return OpenAICompatibleLLM._apply_provider_reasoning_effort(
             self, completion_params, thinking=thinking
         )
 

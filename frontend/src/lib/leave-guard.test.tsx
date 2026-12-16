@@ -88,10 +88,17 @@ describe("leave guard", () => {
     ["middle button", <a key="a" href="/somewhere">go</a>, { button: 1 }, false],
   ])("click on %s", (_name, anchor, init, asks) => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
-    // preventDefault in a listener keeps jsdom from attempting a navigation
-    document.addEventListener("click", (e) => e.preventDefault(), { once: true })
-    click(anchor, init)
-    expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0)
+    // preventDefault in a listener keeps jsdom from attempting a navigation.
+    // A declined click is stopped before it gets here, so the listener is
+    // removed explicitly rather than left to fire on a later row.
+    const keepJsdomHere = (e: MouseEvent) => e.preventDefault()
+    document.addEventListener("click", keepJsdomHere)
+    try {
+      click(anchor, init)
+      expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0)
+    } finally {
+      document.removeEventListener("click", keepJsdomHere)
+    }
   })
 
   it("asks nothing while there is nothing unsaved or no guard is registered", () => {

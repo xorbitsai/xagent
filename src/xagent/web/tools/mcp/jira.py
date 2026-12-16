@@ -3745,8 +3745,9 @@ def _issue_changes_in_window(
         for item in history.get("items", []):
             if not isinstance(item, dict):
                 continue
-            if isinstance(item.get("field"), str):
-                fields_in_window.add(item["field"])
+            name = item.get("field") or item.get("fieldId")
+            if isinstance(name, str):
+                fields_in_window.add(name)
             if wanted and not _change_matches(item, wanted):
                 continue
             change = _summarize_change(history, item)
@@ -3829,13 +3830,12 @@ def jira_list_recent_changes(
     even when it is the user who asked. Say which issues had no changes,
     and name each issue in issues_not_fully_read as not fully verified.
     """
-    keys = list(
-        {
-            key.strip().upper(): key.strip()
-            for key in reversed(issue_keys or [])
-            if isinstance(key, str) and key.strip()
-        }.values()
-    )[::-1]
+    keys: list[str] = []
+    seen: set[str] = set()
+    for key in issue_keys or []:
+        if isinstance(key, str) and key.strip() and key.strip().upper() not in seen:
+            seen.add(key.strip().upper())
+            keys.append(key.strip())
     if not keys:
         return _error("issue_keys must name at least one issue")
     if len(keys) > RECENT_CHANGES_MAX_ISSUES:

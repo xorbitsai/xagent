@@ -9520,7 +9520,7 @@ def test_recent_changes_reject_bad_arguments(monkeypatch, keys, kwargs, message)
 @pytest.mark.usefixtures("one_site")
 def test_recent_changes_read_each_issue_once(monkeypatch):
     calls = []
-    inner = _issues_changelog_request({"ENG-1": []})
+    inner = _issues_changelog_request({"ENG-1": [], "ENG-2": []})
 
     def request(method, cloud_id, path, *, params):
         calls.append(path)
@@ -9530,13 +9530,13 @@ def test_recent_changes_read_each_issue_once(monkeypatch):
 
     result = json.loads(
         jira.jira_list_recent_changes(
-            ["ENG-1", "eng-1", " ENG-1 "], since="2026-12-01T00:00:00Z"
+            ["ENG-1", "ENG-2", "eng-1", " ENG-1 "], since="2026-12-01T00:00:00Z"
         )
     )
 
-    assert [issue["issue_key"] for issue in result["issues"]] == ["ENG-1"]
-    # One count request and one page read, for one issue.
-    assert len(calls) == 2
+    assert [issue["issue_key"] for issue in result["issues"]] == ["ENG-1", "ENG-2"]
+    # One count request and one page read per issue.
+    assert len(calls) == 4
 
 
 @pytest.mark.usefixtures("one_site")

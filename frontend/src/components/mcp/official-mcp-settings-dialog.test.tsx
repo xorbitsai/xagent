@@ -513,15 +513,29 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
 
     // Holds the unshare POST open until the returned function answers it with
     // the refusal for connector A.
+    // The dialog also asks who uses a shared connector when it opens; that
+    // request gets an empty list, and any other request fails the test.
+    function answerUsageOrReject(url: string) {
+      return url.endsWith("/usage")
+        ? Promise.resolve(
+            new Response(JSON.stringify({ references: [], has_hidden_references: false }), {
+              status: 200,
+            }),
+          )
+        : Promise.reject(new Error(`Unexpected request: ${url}`))
+    }
+
+    function unshareCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/unshare"))
+    }
+
     function holdUnshare() {
       let answer!: (response: Response) => void
       const pending = new Promise<Response>((resolve) => {
         answer = resolve
       })
       apiRequestMock.mockImplementation((url: string) =>
-        url.endsWith("/unshare")
-          ? pending
-          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+        url.endsWith("/unshare") ? pending : answerUsageOrReject(url),
       )
       return async () => {
         await act(async () => {
@@ -558,7 +572,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
           ? new Promise<Response>((resolve) => {
               answers.push(resolve)
             })
-          : Promise.reject(new Error(`Unexpected request: ${url}`)),
+          : answerUsageOrReject(url),
       )
       return async (index: number, refusal: object) => {
         await act(async () => {
@@ -652,7 +666,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       rerender(show(null))
       rerender(show(connectorA))
       await clickUnshare()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
 
       await answer(1, refusalNaming("Agent X"))
       expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()
@@ -675,7 +689,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       render(show(connectorA))
       await clickUnshare()
       await clickUnshare()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
 
       await answer(1, refusalNaming("Agent X"))
       expect(await screen.findByRole("link", { name: "Agent X" })).toBeInTheDocument()

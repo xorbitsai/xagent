@@ -869,18 +869,25 @@ class KBApiCompatibilityFacade:
         collection: str,
         user_id: Optional[int] = None,
         is_admin: bool = False,
+        require_writable: bool = True,
     ) -> CollectionOperationResult:
         if self._coordinator is not None:
             return self._coordinator.management.delete_collection(
                 collection=collection,
                 user_id=user_id,
                 is_admin=is_admin,
+                require_writable=require_writable,
             )
 
         from ..management import collections as collections_module
 
         with self._storage_context():
-            return collections_module.delete_collection(collection, user_id, is_admin)
+            return collections_module.delete_collection(
+                collection,
+                user_id,
+                is_admin,
+                require_writable=require_writable,
+            )
 
     async def rename_collection_data(
         self,

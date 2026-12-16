@@ -479,7 +479,7 @@ def test_failed_collection_delete_leaves_directory_rows_and_hook_writes(
         db.delete(db.query(UploadedFile).filter_by(file_id=link).one())
         db.flush()
 
-    def _fail(collection, _user_id, _is_admin):
+    def _fail(collection, _user_id, _is_admin, **_):
         return CollectionOperationResult(
             status="error", collection=collection, message="listing failed"
         )

@@ -100,14 +100,17 @@ from ...core.tools.core.RAG_tools.kb.models import (
     RollbackFailedUploadIngestionRequest,
 )
 from ...core.tools.core.RAG_tools.management.migration_state import (
+    FROZEN,
     admits_collection,
     admitted_context_async,
     ensure_collection_writable,
     ensure_collection_writable_async,
     pending_collection_async,
+    read_migration_state,
     run_in_admitted_context,
 )
 from ...core.tools.core.RAG_tools.management.status import clear_ingestion_status
+from ...core.tools.core.RAG_tools.management.write_leases import live_leases
 from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
     resolve_ingestion_model_ids,
 )
@@ -146,6 +149,7 @@ from ..models.background_job import (
     BackgroundJobType,
 )
 from ..models.database import get_db, get_session_local
+from ..models.kb_ingest_target import KBIngestTarget
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
@@ -155,11 +159,13 @@ from ..services.background_jobs import (
     find_active_kb_ingest_job,
     get_non_terminal_background_job_by_idempotency_key,
     is_background_job_enqueue_available,
+    iter_non_terminal_kb_ingest_payloads,
     mark_job_failed,
 )
 from ..services.db_runtime import run_db_io_cancellation_safe
 from ..services.google_drive_download import download_google_workspace_file
 from ..services.kb_collection_service import (
+    caller_has_uploaded_files_in_collection,
     classify_collection_physical_cleanup,
     delete_collection_physical_dir,
     delete_collection_uploaded_files,
@@ -530,12 +536,14 @@ def delete_collection(
     collection: str,
     user_id: Optional[int] = None,
     is_admin: bool = False,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """API compatibility wrapper for collection deletion."""
     return _get_api_compatibility_facade().delete_collection(
         collection=collection,
         user_id=user_id,
         is_admin=is_admin,
+        require_writable=require_writable,
     )
 
 
@@ -6245,8 +6253,6 @@ class ResolvedDocumentMatch(TypedDict):
     source_path: Optional[str]
 
 
-_CONFIG_ONLY_SENTINEL_KEY = "__config_only__"
-_DeleteMode = Literal["full", "config_only"]
 _CollectionMutationMode = Literal["tenant", "global"]
 
 
@@ -6300,36 +6306,6 @@ def _get_collection_document_counts(
         ) from exc
 
     return total_count, own_count
-
-
-def _resolve_delete_mode_from_counts(
-    total_count: int,
-    own_count: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Decide full|config_only from precomputed total/own counts."""
-    if is_admin:
-        return "full"
-    if total_count > 0 and own_count == 0:
-        return "config_only"
-    return "full"
-
-
-def _get_collection_delete_mode(
-    collection_name: str,
-    user_id: int,
-    is_admin: bool,
-) -> _DeleteMode:
-    """Return full|config_only for collection delete."""
-    if not collection_name or not collection_name.strip():
-        raise HTTPException(status_code=422, detail="Collection name cannot be empty")
-    if is_admin:
-        return "full"
-
-    total_count, own_count = _get_collection_document_counts(
-        collection_name, user_id, is_admin=False
-    )
-    return _resolve_delete_mode_from_counts(total_count, own_count, is_admin=False)
 
 
 def _get_document_record_owner_id(
@@ -6448,39 +6424,6 @@ def _resolve_collection_mutation_scope(
     )
 
 
-def _remove_user_collection_config(
-    collection_name: str,
-    user_id: int,
-    *,
-    delete_orphaned_metadata: bool = False,
-) -> dict[str, int]:
-    """Remove only the caller's collection config entry.
-
-    Returns the number of rows removed so the caller can distinguish a real
-    stale-list cleanup from a delete request for a collection the user never
-    had in their KB list.
-    """
-    try:
-        cleanup_counts = delete_collection_metadata_sync(
-            collection_name=collection_name,
-            user_id=user_id,
-            is_admin=False,
-            delete_orphaned_metadata=delete_orphaned_metadata,
-        )
-    except Exception as exc:
-        logger.exception(
-            "Failed to delete collection config for %s/user_%s",
-            collection_name,
-            user_id,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to delete collection configuration: {exc}",
-        ) from exc
-
-    return cleanup_counts
-
-
 def _cleanup_collection_config_if_no_owned_documents(
     collection_name: str,
     user_id: int,
@@ -6521,61 +6464,193 @@ def _cleanup_collection_config_if_no_owned_documents(
     return cleanup_counts
 
 
-def _is_config_only_delete_result(result: CollectionOperationResult) -> bool:
-    """Return True when collection delete only removed user visibility config."""
-    return bool((result.deleted_counts or {}).get(_CONFIG_ONLY_SENTINEL_KEY))
+def _caller_has_active_collection_job(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether this storage tenant has an unfinished job writing here; the tenant is
+    the payload's ``user_id``, not ``BackgroundJob.user_id`` (the acting member)."""
+    for payload in iter_non_terminal_kb_ingest_payloads(db):
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("collection") or "") != collection_name:
+            continue
+        try:
+            if int(payload["user_id"]) == user_id:
+                return True
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
 
 
-def _strip_config_only_sentinel(
-    result: CollectionOperationResult,
-) -> CollectionOperationResult:
-    """Return ``result`` without the internal config-only sentinel key."""
-    deleted_counts = dict(result.deleted_counts or {})
-    if _CONFIG_ONLY_SENTINEL_KEY not in deleted_counts:
-        return result
-    deleted_counts.pop(_CONFIG_ONLY_SENTINEL_KEY, None)
-    return CollectionOperationResult(
-        status=result.status,
-        collection=result.collection,
-        message=result.message,
-        warnings=list(result.warnings or []),
-        affected_documents=list(result.affected_documents or []),
-        deleted_counts=deleted_counts,
-    )
-
-
-def _build_config_only_delete_result(
-    safe_collection: str,
-    cleanup_counts: dict[str, int],
-) -> CollectionOperationResult:
-    """Construct a CollectionOperationResult for config-only delete paths."""
-    removed_rows = int(cleanup_counts.get("config_rows", 0))
-    if removed_rows > 0:
-        message = (
-            f"Removed collection '{safe_collection}' from your knowledge base list."
+def _collection_has_caller_owned_state(
+    db: Session, collection_name: str, user_id: int
+) -> bool:
+    """Whether the caller owns data here: documents, in-flight ingest, targets, files.
+    Config rows are excluded because clearing a stale entry is not a data-plane write."""
+    if list_document_records(
+        collection_name=collection_name, user_id=user_id, is_admin=False
+    ):
+        return True
+    if _caller_has_active_collection_job(db, collection_name, user_id):
+        return True
+    active_target = (
+        db.query(KBIngestTarget.id)
+        .filter(
+            KBIngestTarget.user_id == user_id,
+            KBIngestTarget.collection == collection_name,
+            KBIngestTarget.deleted_at.is_(None),
         )
-    else:
-        message = f"Collection '{safe_collection}' is not in your knowledge base list."
+        .first()
+    )
+    if active_target is not None:
+        return True
+    if caller_has_uploaded_files_in_collection(
+        db, collection_name=collection_name, user_id=user_id
+    ):
+        return True
+    collection_dir = get_upload_path(
+        "", user_id=user_id, collection=collection_name, create_if_not_exists=False
+    )
+    try:
+        return collection_dir.is_dir() and any(collection_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to inspect caller storage for {collection_name!r}: {exc}"
+        ) from exc
+
+
+def _delete_requires_global_writable(
+    db: Session, collection_name: str, user: Optional[Any]
+) -> bool:
+    """Skip the global freeze fence only when the caller owns nothing, so a foreign
+    name's freeze row cannot change the response; a failed probe keeps the fence."""
+    if user is not None and bool(getattr(user, "is_admin", False)):
+        return True
+    if user is None:
+        return True
+    try:
+        return _collection_has_caller_owned_state(db, collection_name, int(user.id))
+    except Exception:  # noqa: BLE001 - fail closed
+        logger.warning(
+            "Failed to establish delete scope for %s; keeping the migration fence",
+            collection_name,
+            exc_info=True,
+        )
+        return True
+
+
+def _drop_orphan_metadata_if_collection_empty(
+    collection_name: str, user_id: int, db: Session
+) -> None:
+    """Drop shared metadata only when every check below proves the name abandoned;
+    an uncertain check keeps it. ``user_id`` must not be ``None`` (tenant 0)."""
+    try:
+        remaining = list_document_records(
+            collection_name=collection_name, user_id=None, is_admin=True, max_results=1
+        )
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: document ledger scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    if remaining:
+        return
+    try:
+        if find_active_kb_ingest_job(db, collection_name) is not None:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: ingest job scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A live lease is a writer (e.g. a synchronous ingest) that already created the
+    # row but has written no document or config yet; the name is not abandoned.
+    try:
+        if live_leases(collection_name):
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: write lease scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A migration owns this name's metadata row and re-reads it; the response
+    # must not depend on the freeze, so the row simply stays.
+    try:
+        if read_migration_state(collection_name).state == FROZEN:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: migration state read failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    try:
+        delete_collection_metadata_sync(
+            collection_name=collection_name,
+            user_id=user_id,
+            is_admin=False,
+            delete_orphaned_metadata=True,
+        )
+    except Exception:  # noqa: BLE001 - cleanup never changes the response
+        logger.warning(
+            "Failed to remove orphan collection metadata for %s",
+            collection_name,
+            exc_info=True,
+        )
+
+
+def _perform_caller_scoped_collection_delete(
+    safe_collection: str, user_id: int, db: Session
+) -> CollectionOperationResult:
+    """Clear only the caller's rows; never resolve the collection backend, since a
+    foreign name's engine binding would show in the response."""
+    # The route owns commit/rollback: committing here would also commit the
+    # deleted hook's pending writes before the config cleanup can still fail.
+    tombstone_kb_ingest_targets_for_collection(
+        db, user_id=user_id, collection=safe_collection, commit=False
+    )
+    try:
+        delete_collection_metadata_sync(
+            collection_name=safe_collection,
+            user_id=user_id,
+            is_admin=False,
+            delete_orphaned_metadata=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported as a failed delete
+        logger.exception(
+            "Failed to delete collection config for %s/user_%s",
+            safe_collection,
+            user_id,
+        )
+        return CollectionOperationResult(
+            status="error",
+            collection=safe_collection,
+            message=(
+                f"Failed to delete collection {safe_collection!r}: "
+                f"collection configuration cleanup failed: {exc}"
+            ),
+            warnings=[],
+            affected_documents=[],
+            deleted_counts={},
+        )
+    # No config rows also means a previous attempt deferred this cleanup (scan or
+    # metadata delete failed after the last row went); retry it so the name frees.
+    _drop_orphan_metadata_if_collection_empty(safe_collection, user_id, db)
     return CollectionOperationResult(
         status="success",
         collection=safe_collection,
-        message=message,
-        deleted_counts={**cleanup_counts, _CONFIG_ONLY_SENTINEL_KEY: 1},
+        message=f"Collection {safe_collection!r} deleted successfully.",
+        warnings=[],
+        affected_documents=[],
+        deleted_counts={},
     )
-
-
-def _perform_config_only_collection_delete(
-    safe_collection: str,
-    user_id: int,
-) -> CollectionOperationResult:
-    """Remove a stale user KB-list entry without touching collection documents."""
-    cleanup_counts = _remove_user_collection_config(safe_collection, user_id)
-    if int(cleanup_counts.get("config_rows", 0)) <= 0:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Collection '{safe_collection}' is not in your knowledge base list.",
-        )
-    return _build_config_only_delete_result(safe_collection, cleanup_counts)
 
 
 def _perform_kb_collection_delete(
@@ -6583,6 +6658,8 @@ def _perform_kb_collection_delete(
     user_id: int,
     is_admin: bool,
     db: Session,
+    *,
+    require_writable: bool = True,
 ) -> CollectionOperationResult:
     """Delete one KB collection through the same pipeline as the single API."""
     try:
@@ -6593,17 +6670,13 @@ def _perform_kb_collection_delete(
                 status_code=422, detail=f"Invalid collection name: {str(e)}"
             ) from e
 
-        if is_admin:
-            delete_mode = "full"
-        else:
-            delete_mode = _get_collection_delete_mode(
-                safe_collection, user_id, is_admin=False
-            )
+        if require_writable:
+            ensure_collection_writable(safe_collection)
 
-        if delete_mode == "config_only":
-            return _perform_config_only_collection_delete(safe_collection, user_id)
-        # The mode can turn full after the route's snapshot; check before any tombstone.
-        ensure_collection_writable(safe_collection)
+        if not is_admin and not require_writable:
+            return _perform_caller_scoped_collection_delete(
+                safe_collection, user_id, db
+            )
 
         mutation_scope = _resolve_collection_mutation_scope(
             collection_name=safe_collection,
@@ -6618,7 +6691,12 @@ def _perform_kb_collection_delete(
                 collection=safe_collection,
             )
 
-        result = delete_collection(safe_collection, user_id, is_admin)
+        result = delete_collection(
+            safe_collection,
+            user_id,
+            is_admin,
+            require_writable=require_writable,
+        )
 
         physical_cleanup_by_owner = {}
         # An error result deleted no document, so nothing under the directory moves.
@@ -6792,13 +6870,8 @@ async def delete_collection_api(
     _user, access = _effective_knowledge_base_user(
         db, _user, safe_collection, action="delete"
     )
-    delete_mode: _DeleteMode = (
-        "full"
-        if _user.is_admin
-        else _get_collection_delete_mode(safe_collection, int(_user.id), is_admin=False)
-    )
-    # A config-only delete removes just the caller's config row; only the data path is gated.
-    if delete_mode == "full":
+    require_writable = _delete_requires_global_writable(db, safe_collection, _user)
+    if require_writable:
         await ensure_collection_writable_async(safe_collection)
         await _drop_recrawl_schedule_if_idle(db, safe_collection, _user, access)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
@@ -6807,12 +6880,13 @@ async def delete_collection_api(
         int(_user.id),
         bool(_user.is_admin),
         db,
+        require_writable=require_writable,
     )
     if result.status in ("success", "partial_success"):
         db.commit()
     else:
         db.rollback()
-    return _strip_config_only_sentinel(result)
+    return result
 
 
 @kb_router.post(
@@ -6855,16 +6929,11 @@ async def batch_delete_collections_api(
                 effective_user, access = _effective_knowledge_base_user(
                     db, _user, safe_name, action="delete"
                 )
-                delete_mode: _DeleteMode = (
-                    "full"
-                    if effective_user.is_admin
-                    else _get_collection_delete_mode(
-                        safe_name, int(effective_user.id), is_admin=False
-                    )
+                require_writable = _delete_requires_global_writable(
+                    db, safe_name, effective_user
                 )
                 async with pending_collection_async(safe_name):
-                    # A config-only delete removes just the caller's config row; gate data deletes only.
-                    if delete_mode == "full":
+                    if require_writable:
                         await ensure_collection_writable_async(safe_name)
                         await _drop_recrawl_schedule_if_idle(
                             db, safe_name, effective_user, access
@@ -6875,6 +6944,7 @@ async def batch_delete_collections_api(
                         int(effective_user.id),
                         bool(effective_user.is_admin),
                         db,
+                        require_writable=require_writable,
                     )
                 if result.status in ("success", "partial_success"):
                     db.commit()

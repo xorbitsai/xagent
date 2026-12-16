@@ -106,7 +106,7 @@ def _fake_delete_document(collection, doc_id, user_id, is_admin):
     return kb_dir._successful_delete_result(collection, doc_id)
 
 
-def _fake_delete_collection(collection, user_id, is_admin):
+def _fake_delete_collection(collection, user_id, is_admin, **_):
     _documents().delete(f"collection = '{collection}'")
     return CollectionOperationResult(
         status="success", collection=collection, message="deleted"

@@ -108,7 +108,7 @@ def _install_leaves(
         _hit("may_delete")
         return may_delete
 
-    def _delete_collection(collection, user_id, is_admin):
+    def _delete_collection(collection, user_id, is_admin, **_):
         _hit("delete_collection")
         return SimpleNamespace(status=collection_status, message="boom")
 

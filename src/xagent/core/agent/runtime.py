@@ -513,13 +513,15 @@ class PatternRuntime:
         Callable[[LiveUserInput], Awaitable[LiveInputResult]] | None
     ) = field(default=None, init=False, repr=False)
 
-    async def _sync_cache_phase(self) -> None:
+    async def _sync_cache_phase(self, expected_wait_ms: int | None = None) -> None:
         phase = (
             "waiting"
             if self._active_tool_tasks and not self._active_llm_tasks
             else "active"
         )
-        await self._cache_session.transition(phase)
+        if phase != "waiting" or len(self._active_tool_tasks) != 1:
+            expected_wait_ms = None
+        await self._cache_session.transition(phase, expected_wait_ms=expected_wait_ms)
 
     async def finish_cache_session(self) -> None:
         self._cache_pattern_count = 0
@@ -761,7 +763,9 @@ class PatternRuntime:
                 self._preempted_llm_tasks.discard(task)
                 await self._sync_cache_phase()
 
-    async def run_tool_call(self, invoke: Callable[[], Any]) -> Any:
+    async def run_tool_call(
+        self, invoke: Callable[[], Any], *, expected_wait_ms: int | None = None
+    ) -> Any:
         """Run a tool call as a cancellable subtask owned by this runtime."""
 
         if await self._before_work_call():
@@ -784,7 +788,7 @@ class PatternRuntime:
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
         try:
-            await self._sync_cache_phase()
+            await self._sync_cache_phase(expected_wait_ms)
             result = await task
             if sample:
                 sample.finish(result)

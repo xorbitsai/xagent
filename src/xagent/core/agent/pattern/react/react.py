@@ -79,6 +79,7 @@ from ....file_ref import (
 )
 from ....guardrails.output import ProtectedInteractionError
 from ....model.chat.basic.base import compatible_tool_choice_for_llm
+from ....model.chat.cache_lifecycle import tool_wait_hint
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
 from ....tools.adapters.vibe.base import ToolCategory
@@ -7460,8 +7461,15 @@ class ReActPattern(AgentPattern):
                     self._bind_result_card_context(tool_call, tools, runtime),
                     page_scope,
                 ):
+                    # A single tool's duration cannot describe a whole batch.
+                    hint = (
+                        tool_wait_hint(tool_call["name"])
+                        if len(self.pending_tool_calls) == 1
+                        else {}
+                    )
                     result = await runtime.run_tool_call(
-                        lambda: self._execute_tool(tool_call, tools, context=context)
+                        lambda: self._execute_tool(tool_call, tools, context=context),
+                        **hint,
                     )
             except ToolCallInterrupted as exc:
                 await runtime.on_tool_cancelled(

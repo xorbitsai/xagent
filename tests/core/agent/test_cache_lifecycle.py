@@ -9,6 +9,130 @@ from xagent.core.model.chat.cache_lifecycle import agent_cache_session
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flash", [False, True])
+async def test_tool_waits_are_scoped_to_the_run_and_only_sent_while_waiting(
+    flash, monkeypatch
+):
+    from tests.core.agent.test_react import FakeLLM, FakeTool, _tool_call_response
+    from xagent.core.agent import ExecutionContext, ReActPattern
+    from xagent.core.model.chat.cache_lifecycle import xinference_tool_waits
+
+    monkeypatch.setattr(
+        "xagent.core.model.chat.cache_lifecycle.monotonic_ns", lambda: 0
+    )
+
+    async def run(wait):
+        runtime = PatternRuntime()
+        events = []
+        waiting = asyncio.Event()
+
+        async def notify(payload):
+            events.append(payload)
+            if payload["phase"] == "waiting":
+                waiting.set()
+
+        class Tool(FakeTool):
+            async def run_json_async(self, args):
+                await asyncio.wait_for(waiting.wait(), 2)
+                return await super().run_json_async(args)
+
+        runtime._cache_session.register(("server", "model"), notify)
+        context = ExecutionContext()
+        context.add_user_message("Calculate 1+1")
+        llm = FakeLLM(
+            [
+                _tool_call_response("c", "calculator", '{"expression":"1+1"}'),
+                _tool_call_response("f", "final_answer", '{"answer":"2"}'),
+            ]
+        )
+        tool = Tool()
+        with xinference_tool_waits({"calculator": wait, "other": 30}):
+            await ReActPattern(max_iterations=2, finalize_after_tool_result=flash).run(
+                context=context, tools=[tool], llm=llm, runtime=runtime
+            )
+        if runtime._cache_session._publisher is not None:
+            await runtime._cache_session._publisher
+        assert tool.calls == [{"expression": "1+1"}]
+        first = events[0]
+        assert first["phase"] == "waiting"
+        assert set(first) == {"id", "revision", "phase", "expected_wait_ms"}
+        assert first["expected_wait_ms"] == wait
+        assert events[-1]["phase"] == "finished"
+        assert all("expected_wait_ms" not in item for item in events[1:])
+
+    await asyncio.gather(run(10_000), run(20_000))
+
+
+def test_only_trusted_tool_waits_are_used():
+    from xagent.core.model.chat.cache_lifecycle import (
+        tool_wait_hint,
+        xinference_tool_waits,
+    )
+
+    with xinference_tool_waits({"a": 0, "b": 299_000}):
+        assert tool_wait_hint("a") == {"expected_wait_ms": 0}
+        assert tool_wait_hint("b") == {"expected_wait_ms": 299_000}
+        assert tool_wait_hint("unknown") == {}
+        for invalid in (True, -1, 299_001, 1.0, "10", None, {"p99": 100}):
+            with xinference_tool_waits({"a": invalid}):
+                assert tool_wait_hint("a") == {}
+        assert tool_wait_hint("a") == {"expected_wait_ms": 0}
+    assert tool_wait_hint("a") == {}
+
+
+@pytest.mark.asyncio
+async def test_queued_wait_and_heartbeats_keep_the_original_deadline(monkeypatch):
+    from xagent.core.model.chat import cache_lifecycle as hints
+
+    now_ms = 0
+    monkeypatch.setattr(hints, "monotonic_ns", lambda: now_ms * 1_000_000)
+    monkeypatch.setattr(hints, "_HEARTBEAT_INTERVAL", 0.01)
+    session = hints.AgentCacheSession()
+    updates = asyncio.Queue()
+
+    async def notify(payload):
+        nonlocal now_ms
+        now_ms += 100
+        updates.put_nowait(payload)
+
+    session.register(("server", "model"), notify)
+    await session.transition("waiting", expected_wait_ms=250)
+    now_ms = 150
+    try:
+        for remaining in (100, 0, None):
+            payload = await asyncio.wait_for(updates.get(), 1)
+            assert payload["revision"] == 1
+            assert payload.get("expected_wait_ms") == remaining
+    finally:
+        await session.transition("finished")
+        if session._publisher is not None:
+            await session._publisher
+
+
+@pytest.mark.asyncio
+async def test_overlapping_tool_retracts_an_already_sent_wait():
+    runtime = PatternRuntime()
+    events = asyncio.Queue()
+    runtime._cache_session.register(("server", "model"), events.put)
+    release = asyncio.Event()
+    first = asyncio.create_task(
+        runtime.run_tool_call(release.wait, expected_wait_ms=5000)
+    )
+    try:
+        hint = await asyncio.wait_for(events.get(), 1)
+        assert "expected_wait_ms" in hint
+        await runtime.run_tool_call(lambda: asyncio.sleep(0), expected_wait_ms=1000)
+        update = await asyncio.wait_for(events.get(), 1)
+        assert update == {"id": hint["id"], "phase": "waiting", "revision": 2}
+    finally:
+        release.set()
+        await first
+        await runtime.finish_cache_session()
+        if runtime._cache_session._publisher is not None:
+            await runtime._cache_session._publisher
+
+
+@pytest.mark.asyncio
 async def test_parallel_tools_wait_until_last_tool_finishes_then_resume() -> None:
     runtime = PatternRuntime()
     events: list[dict] = []
@@ -310,13 +434,13 @@ async def test_repeated_cancellation_still_removes_work_from_runtime(
     original_sync = runtime._sync_cache_phase
     first = True
 
-    async def sync():
+    async def sync(expected_wait_ms=None):
         nonlocal first
         if first:
             first = False
             blocking_sync.set()
             await asyncio.Event().wait()
-        await original_sync()
+        await original_sync(expected_wait_ms)
 
     async def work(**kwargs):
         try:
@@ -334,7 +458,7 @@ async def test_repeated_cancellation_still_removes_work_from_runtime(
 
     monkeypatch.setattr(runtime, "_sync_cache_phase", sync)
     if kind == "tool":
-        call = runtime.run_tool_call(work)
+        call = runtime.run_tool_call(work, expected_wait_ms=5000)
     elif kind == "llm":
         call = runtime.run_llm_call(Model())
     else:

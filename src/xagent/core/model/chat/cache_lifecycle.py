@@ -3,8 +3,11 @@
 import asyncio
 import logging
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
@@ -17,6 +20,34 @@ _ProviderKey = tuple[str, str]
 _Notify = Callable[[dict[str, Any]], Awaitable[None]]
 _background_hints: set[asyncio.Task[None]] = set()
 _warned_providers: OrderedDict[_ProviderKey, None] = OrderedDict()
+_tool_waits: ContextVar[dict[str, int] | None] = ContextVar(
+    "xinference_tool_waits", default=None
+)
+# Xavier accepts the session TTL minus its one-second grace period.
+_MAX_WAIT_MS = 299_000
+
+
+@contextmanager
+def xinference_tool_waits(waits_ms: Mapping[str, int]) -> Iterator[None]:
+    """Bind reliable, preloaded durations by advertised tool name for this run."""
+    token = _tool_waits.set(
+        {
+            name: wait
+            for name, wait in waits_ms.items()
+            if type(wait) is int and 0 <= wait <= _MAX_WAIT_MS
+        }
+    )
+    try:
+        yield
+    finally:
+        _tool_waits.reset(token)
+
+
+def tool_wait_hint(name: str) -> dict[str, int]:
+    waits = _tool_waits.get()
+    if waits is None or name not in waits:
+        return {}
+    return {"expected_wait_ms": waits[name]}
 
 
 @dataclass
@@ -24,6 +55,7 @@ class AgentCacheSession:
     id: str = field(default_factory=lambda: uuid4().hex)
     revision: int = 0
     phase: str = "active"
+    _wait_deadline_ms: int | None = field(default=None, init=False, repr=False)
     _providers: dict[_ProviderKey, _Notify] = field(default_factory=dict, repr=False)
     _finished_providers: tuple[tuple[_ProviderKey, _Notify], ...] = field(
         default=(), init=False, repr=False
@@ -47,10 +79,22 @@ class AgentCacheSession:
         finally:
             agent_cache_session.reset(token)
 
-    async def transition(self, phase: str) -> None:
+    async def transition(
+        self, phase: str, *, expected_wait_ms: int | None = None
+    ) -> None:
         """Update local state immediately; never await HTTP on the work path."""
-        if self.phase == "finished" or self.phase == phase:
+        # A second tool makes a previously published single-tool wait unreliable.
+        # Retract it with a new revision, even though the phase stays waiting.
+        retract_wait = self._wait_deadline_ms is not None and expected_wait_ms is None
+        if self.phase == "finished" or (self.phase == phase and not retract_wait):
             return
+        self._wait_deadline_ms = (
+            monotonic_ns() // 1_000_000 + expected_wait_ms
+            if phase == "waiting"
+            and type(expected_wait_ms) is int
+            and 0 <= expected_wait_ms <= _MAX_WAIT_MS
+            else None
+        )
         self.phase = phase
         self.revision += 1
         if phase == "finished":
@@ -105,6 +149,11 @@ class AgentCacheSession:
                     "revision": self.revision,
                     "phase": self.phase,
                 }
+                # Account for time queued behind a prior notification or heartbeat.
+                if self._wait_deadline_ms is not None:
+                    remaining = self._wait_deadline_ms - monotonic_ns() // 1_000_000
+                    if remaining >= 0:
+                        payload["expected_wait_ms"] = remaining
                 finished = self.phase == "finished"
                 callbacks = (
                     self._finished_providers

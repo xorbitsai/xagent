@@ -151,12 +151,12 @@ from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..schemas.background_job import BackgroundJobResponse
 from ..services.background_jobs import (
-    NON_TERMINAL_JOB_STATUSES,
     QUEUE_DEFAULT,
     create_background_job,
     find_active_kb_ingest_job,
     get_non_terminal_background_job_by_idempotency_key,
     is_background_job_enqueue_available,
+    iter_non_terminal_kb_ingest_payloads,
     mark_job_failed,
 )
 from ..services.db_runtime import run_db_io_cancellation_safe
@@ -6466,21 +6466,7 @@ def _caller_has_active_collection_job(
 ) -> bool:
     """Whether this storage tenant has an unfinished job writing here; the tenant is
     the payload's ``user_id``, not ``BackgroundJob.user_id`` (the acting member)."""
-    jobs = (
-        db.query(BackgroundJob)
-        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
-        .filter(
-            BackgroundJob.job_type.in_(
-                (
-                    BackgroundJobType.KB_INGEST_WEB.value,
-                    BackgroundJobType.KB_INGEST_DOCUMENT.value,
-                )
-            )
-        )
-        .all()
-    )
-    for job in jobs:
-        payload = job.payload
+    for payload in iter_non_terminal_kb_ingest_payloads(db):
         if not isinstance(payload, dict):
             continue
         if str(payload.get("collection") or "") != collection_name:
@@ -6496,8 +6482,8 @@ def _caller_has_active_collection_job(
 def _collection_has_caller_owned_state(
     db: Session, collection_name: str, user_id: int
 ) -> bool:
-    """Whether the caller owns collection data; config rows are excluded because
-    clearing a stale list entry is not a data-plane write the freeze fences."""
+    """Whether the caller owns data here: documents, in-flight ingest, targets, files.
+    Config rows are excluded because clearing a stale entry is not a data-plane write."""
     if list_document_records(
         collection_name=collection_name, user_id=user_id, is_admin=False
     ):
@@ -6551,10 +6537,10 @@ def _delete_requires_global_writable(
 
 
 def _drop_orphan_metadata_if_collection_empty(
-    collection_name: str, user_id: int
+    collection_name: str, user_id: int, db: Session
 ) -> None:
-    """Drop shared metadata once a global scan finds no documents and the store
-    finds no remaining config rows. ``user_id`` is never ``None``: that means tenant 0."""
+    """Drop shared metadata once the name has no documents, no non-terminal ingest and
+    no remaining config rows. ``user_id`` is never ``None``: that means tenant 0."""
     try:
         remaining = list_document_records(
             collection_name=collection_name, user_id=None, is_admin=True, max_results=1
@@ -6567,6 +6553,16 @@ def _drop_orphan_metadata_if_collection_empty(
         )
         return
     if remaining:
+        return
+    try:
+        if find_active_kb_ingest_job(db, collection_name) is not None:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: ingest job scan failed",
+            collection_name,
+            exc_info=True,
+        )
         return
     try:
         delete_collection_metadata_sync(
@@ -6615,8 +6611,8 @@ def _perform_caller_scoped_collection_delete(
             affected_documents=[],
             deleted_counts={},
         )
-    if int((cleanup_counts or {}).get("config_rows", 0)) > 0:
-        _drop_orphan_metadata_if_collection_empty(safe_collection, user_id)
+    if int(cleanup_counts.get("config_rows", 0)) > 0:
+        _drop_orphan_metadata_if_collection_empty(safe_collection, user_id, db)
     return CollectionOperationResult(
         status="success",
         collection=safe_collection,

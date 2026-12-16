@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from sqlalchemy import and_, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from ...config import (
     get_background_job_max_retries,
@@ -40,6 +40,35 @@ TERMINAL_JOB_STATUSES = frozenset(
         BackgroundJobStatus.CANCELLED.value,
     }
 )
+KB_INGEST_JOB_TYPES = (
+    BackgroundJobType.KB_INGEST_WEB.value,
+    BackgroundJobType.KB_INGEST_DOCUMENT.value,
+)
+
+
+def _non_terminal_kb_ingest_query(
+    db: Session, job_types: tuple[str, ...]
+) -> Query[BackgroundJob]:
+    """The status and job-type filters that define an unfinished KB ingest live
+    here so a new ingest type is added once."""
+    return (
+        db.query(BackgroundJob)
+        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
+        .filter(BackgroundJob.job_type.in_(job_types))
+    )
+
+
+def iter_non_terminal_kb_ingest_payloads(
+    db: Session, *, job_types: tuple[str, ...] = KB_INGEST_JOB_TYPES
+) -> Iterator[Any]:
+    """Yield payloads of unfinished KB ingest jobs without loading full rows."""
+    rows = (
+        _non_terminal_kb_ingest_query(db, job_types)
+        .with_entities(BackgroundJob.payload)
+        .all()
+    )
+    for (payload,) in rows:
+        yield payload
 
 
 def _is_redis_broker_reachable(broker_url: str) -> bool:
@@ -181,10 +210,7 @@ def find_active_kb_ingest_job(
     db: Session,
     collection: str,
     *,
-    job_types: tuple[str, ...] = (
-        BackgroundJobType.KB_INGEST_WEB.value,
-        BackgroundJobType.KB_INGEST_DOCUMENT.value,
-    ),
+    job_types: tuple[str, ...] = KB_INGEST_JOB_TYPES,
 ) -> BackgroundJob | None:
     """Return an unfinished ingest job that writes to ``collection``, if any.
 
@@ -198,12 +224,7 @@ def find_active_kb_ingest_job(
     Jobs whose payload is not a dict are skipped. Query errors propagate; they
     are never treated as "no active job".
     """
-    jobs = (
-        db.query(BackgroundJob)
-        .filter(BackgroundJob.status.in_(NON_TERMINAL_JOB_STATUSES))
-        .filter(BackgroundJob.job_type.in_(job_types))
-        .all()
-    )
+    jobs = _non_terminal_kb_ingest_query(db, job_types).all()
     for job in jobs:
         payload = job.payload
         if not isinstance(payload, dict):

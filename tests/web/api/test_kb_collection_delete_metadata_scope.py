@@ -881,6 +881,40 @@ def test_job_scoped_by_payload_user_not_actor(client: TestClient) -> None:
     assert _job_status(client, job_id) == "pending"
 
 
+def test_own_job_on_another_collection_matches_missing_name(
+    client: TestClient,
+) -> None:
+    """A caller's in-flight job under a different name must not make a frozen foreign
+    name look owned, or the fence would turn a no-op delete into a 409."""
+    elsewhere = "elsewhere"
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _freeze(SHARED)
+    job_id = _seed_background_job(
+        client,
+        collection=elsewhere,
+        payload_user_id=1,
+        actor_user_id=1,
+        status="running",
+    )
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert single.status_code == missing.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert _job_status(client, job_id) == "running"
+    assert _document_count(SHARED) == 1
+    assert SHARED in _metadata_names()
+
+
 def test_failed_job_probe_keeps_the_freeze_fence(client: TestClient) -> None:
     _seed_metadata(SHARED)
     _freeze(SHARED)
@@ -1007,6 +1041,35 @@ def test_stale_delete_keeps_metadata_when_ledger_scan_fails(
     assert single.json()["status"] == "success"
     assert _normalized(single, SHARED) == _normalized(missing, MISSING)
     assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+def test_stale_config_cleanup_keeps_metadata_while_another_tenant_imports(
+    client: TestClient,
+) -> None:
+    """A foreign in-flight ingest means the name is still being written, even with no
+    documents or config rows left, so orphan cleanup must keep the shared metadata."""
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    job_id = _seed_background_job(
+        client, collection=SHARED, payload_user_id=2, actor_user_id=2, status="running"
+    )
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert single.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert _job_status(client, job_id) == "running"
     assert SHARED in _metadata_names()
 
 

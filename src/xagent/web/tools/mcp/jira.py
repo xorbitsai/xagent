@@ -3652,6 +3652,193 @@ def jira_list_issue_changes(
         return _error(safe_message)
 
 
+# jira_list_recent_changes reads each issue's changelog in pages of this
+# size, at most this many pages per issue, before calling the issue
+# incomplete.
+RECENT_CHANGES_PAGE_SIZE = MAX_LIMIT
+RECENT_CHANGES_MAX_PAGES = 5
+RECENT_CHANGES_MAX_ISSUES = 20
+
+
+def _change_author_name(history: dict[str, Any]) -> str:
+    """Who made a changelog edit, as one name the reply can quote."""
+    author = history.get("author")
+    if not isinstance(author, dict):
+        return "(no user recorded)"
+    name = author.get("displayName")
+    return name if isinstance(name, str) and name else "(hidden user)"
+
+
+def _issue_changes_in_window(
+    issue_key: str,
+    cloud_id: str,
+    window: dict[str, datetime],
+    wanted: set[str],
+) -> dict[str, Any]:
+    """Every change to one issue inside the window, oldest first, read from
+    as many changelog pages as the window needs (up to
+    RECENT_CHANGES_MAX_PAGES). Pages can overlap at the oldest end, so each
+    history is kept once by its position in the changelog."""
+    histories: dict[int, dict[str, Any]] = {}
+    pages_read = 0
+
+    def read(start_at: int | None) -> _ChangelogPage | str:
+        nonlocal pages_read
+        pages_read += 1
+        page = _read_changelog_page(
+            issue_key, cloud_id, RECENT_CHANGES_PAGE_SIZE, start_at
+        )
+        if not isinstance(page, str):
+            offset = page.cursors["start_at"]
+            for index, history in enumerate(page.histories):
+                if isinstance(history, dict):
+                    histories[offset + index] = history
+        return page
+
+    latest = read(None)
+    if isinstance(latest, str):
+        return {"issue_key": issue_key, "error": json.loads(latest)["message"]}
+    complete = True
+    # History that landed after the latest page was located.
+    page = latest
+    while page.cursors["next_start_at"] is not None:
+        if pages_read >= RECENT_CHANGES_MAX_PAGES:
+            complete = False
+            break
+        step = read(page.cursors["next_start_at"])
+        if isinstance(step, str):
+            return {"issue_key": issue_key, "error": json.loads(step)["message"]}
+        page = step
+    # Older history, until the page that reaches back past since.
+    page = latest
+    while complete and not _window_start_reached(page, window["since"]):
+        if pages_read >= RECENT_CHANGES_MAX_PAGES:
+            complete = False
+            break
+        step = read(page.cursors["previous_start_at"])
+        if isinstance(step, str):
+            return {"issue_key": issue_key, "error": json.loads(step)["message"]}
+        page = step
+
+    changes = []
+    for index in sorted(histories):
+        history = histories[index]
+        if not _in_window(history.get("created"), window):
+            continue
+        for item in history.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            if wanted and not _change_matches(item, wanted):
+                continue
+            change = _summarize_change(history, item)
+            del change["history_id"], change["author"]
+            changes.append(
+                {"at": change.pop("at"), "by": _change_author_name(history), **change}
+            )
+    return {
+        "issue_key": issue_key,
+        "change_count": len(changes),
+        "changes": changes,
+        "complete": complete,
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+def jira_list_recent_changes(
+    issue_keys: list[str],
+    since: str,
+    until: str = "",
+    cloud_id: str = "",
+    fields: list[str] | None = None,
+) -> str:
+    """List what changed on several issues during a time window, issue by
+    issue: for each change, when (at, UTC), who made it (by), which field
+    and the value before and after. Use this for a question about several
+    issues, such as "which of my issues changed in the last 7 days and what
+    changed", after finding the issues with jira_search_issues; use
+    jira_list_issue_changes for one issue's full history.
+
+    Pass up to 20 issue_keys and since (and optionally until) as a date and
+    time with a UTC offset, such as 2026-12-04T11:50:00+08:00, worked out
+    from the current time for this question. Only changes inside the window
+    are returned, both ends included. The tool reads as much history as the
+    window needs. fields keeps only some fields, matched like
+    jira_list_issue_changes.
+
+    issues lists every issue asked for, in order, each with its
+    change_count and changes (oldest first). issues_with_changes and
+    issues_without_changes name them by key. An issue in issues_not_read
+    has an error, or complete false when its history in the window was too
+    long to read in full.
+
+    In the reply, cover every issue in issues_with_changes, and for each
+    change say what changed, who made it (by) and when; name the person
+    even when it is the user who asked. Say which issues had no changes,
+    and name any issue in issues_not_read as not verified. Values longer
+    than 300 characters are cut and flagged as in jira_list_issue_changes.
+    """
+    keys = list(
+        dict.fromkeys(key for key in issue_keys or () if isinstance(key, str) and key)
+    )
+    if not keys:
+        return _error("issue_keys must name at least one issue")
+    if len(keys) > RECENT_CHANGES_MAX_ISSUES:
+        return _error(
+            f"issue_keys can name at most {RECENT_CHANGES_MAX_ISSUES} issues per call"
+        )
+    if not since:
+        return _error(
+            "since is required: a date and time with a UTC offset, such as "
+            "2026-12-04T11:50:00+08:00"
+        )
+    window: dict[str, datetime] = {}
+    for name, value in (("since", since), ("until", until)):
+        if not value:
+            continue
+        bound = _zoned_time(value)
+        if bound is None and _has_offset(value):
+            return _error(f"{name} is out of the supported date range")
+        if bound is None:
+            return _error(
+                f"{name} must be a date and time with a UTC offset, such as "
+                "2026-12-04T11:50:00+08:00"
+            )
+        window[name] = bound
+    if "until" in window and window["since"] > window["until"]:
+        return _error("since must not be later than until")
+    wanted = {_field_key(name) for name in fields or () if isinstance(name, str)}
+
+    issues = []
+    for key in keys:
+        try:
+            issues.append(_issue_changes_in_window(key, cloud_id, window, wanted))
+        except Exception as e:
+            safe_message = _safe_text(e)
+            logger.error(f"Error listing Jira change history for {key}: {safe_message}")
+            issues.append({"issue_key": key, "error": safe_message})
+
+    read_ok = [issue for issue in issues if "error" not in issue]
+    response = _success(
+        window={name: _utc_text(bound) for name, bound in window.items()},
+        issues_with_changes=[i["issue_key"] for i in read_ok if i["change_count"]],
+        issues_without_changes=[
+            i["issue_key"] for i in read_ok if not i["change_count"] and i["complete"]
+        ],
+        issues_not_read=[
+            i["issue_key"] for i in issues if "error" in i or not i["complete"]
+        ],
+        change_count=sum(i["change_count"] for i in read_ok),
+        issues=issues,
+    )
+    if len(response) > get_tool_max_output_length():
+        return _bounded_search_error(
+            "Change history exceeds output limit; retry with fewer issue_keys, "
+            "narrow with fields, or use a shorter window",
+            get_tool_max_output_length(),
+        )
+    return response
+
+
 @mcp.tool(annotations=READ_ONLY)
 def jira_list_transitions(issue_key: str, cloud_id: str = "") -> str:
     """

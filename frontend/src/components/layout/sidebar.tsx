@@ -824,6 +824,20 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
     </>
   )
 
+  // Asked before the request is sent. A logout that fails or throws takes the
+  // unload allowance back, so the browser's prompt guards the page again.
+  const handleLogout = async () => {
+    if (!confirmLeave()) return
+    const withdraw = allowNextUnload()
+    const ok = await logout().catch(() => false)
+    if (ok) {
+      setUserMenuOpen(false)
+    } else {
+      withdraw()
+      toast.error(t("sidebar.user.logoutFailed"))
+    }
+  }
+
   const renderUserMenu = (positionClassName: string) => (
     <>
       {userMenuOpen && <div data-testid="workspace-menu" className={cn("absolute bottom-[calc(100%+8px)] z-50 max-h-[70vh] overflow-y-auto rounded-2xl border border-border bg-popover py-2 shadow-2xl", positionClassName)}>
@@ -855,7 +869,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         </div>
         {remainingNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         <div className="mx-3 my-1 h-px bg-border" />
-        <button onClick={() => void (async () => { if (!confirmLeave()) return; const withdraw = allowNextUnload(); let loggedOut = false; try { loggedOut = await logout() } catch { loggedOut = false } if (!loggedOut) withdraw(); if (loggedOut) setUserMenuOpen(false); else toast.error(t("sidebar.user.logoutFailed")) })()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
+        <button onClick={() => void handleLogout()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
       </div>}
     </>
   )

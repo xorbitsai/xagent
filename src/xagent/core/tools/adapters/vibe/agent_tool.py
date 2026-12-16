@@ -108,8 +108,7 @@ _STORED_TOOL_CATEGORIES_FIELD = Field(
     default=None,
     description=(
         "Stored non-connector tool categories; only meaningful when status is "
-        "``success`` or ``proposed`` (on ``proposed``, the categories placed in "
-        "the editor). ``null`` means unconfigured (every default tool)."
+        "``success``. ``null`` means unconfigured (every default tool)."
     ),
 )
 
@@ -644,7 +643,14 @@ class UpdateAgentToolResult(BaseModel):
         )
     )
     message: str = Field(description="Detailed message about the updated agent")
-    tool_categories: Optional[list[str]] = _STORED_TOOL_CATEGORIES_FIELD
+    tool_categories: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Stored non-connector tool categories; only meaningful when status is "
+            "``success`` or ``proposed`` (on ``proposed``, the categories placed in "
+            "the editor). ``null`` means unconfigured (every default tool)."
+        ),
+    )
     proposed: Optional[dict[str, Any]] = Field(
         default=None,
         description=(

@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from xagent.core.tools.adapters.vibe.agent_tool import (
     BuilderPageAgent,
     CreateAgentTool,
+    CreateAgentToolResult,
     UpdateAgentTool,
+    UpdateAgentToolResult,
 )
 from xagent.web.models.agent import Agent, AgentStatus
 from xagent.web.models.agent_version import AgentVersion
@@ -349,3 +351,10 @@ def test_model_facing_texts_describe_the_proposed_status() -> None:
     assert "'proposed'" in tool.description
     assert "On success or" not in tool.description
     assert "on 'proposed'" in tool.description
+
+
+def test_only_the_update_result_describes_proposed_tool_categories() -> None:
+    create = CreateAgentToolResult.model_fields["tool_categories"].description
+    update = UpdateAgentToolResult.model_fields["tool_categories"].description
+    assert "proposed" not in (create or "")
+    assert "proposed" in (update or "")

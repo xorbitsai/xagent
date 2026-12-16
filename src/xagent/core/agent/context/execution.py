@@ -41,6 +41,10 @@ from ...tools.artifacts import (
     format_tool_result_for_observation,
     sanitize_tool_result_for_public_context,
 )
+from ...tools.core.document_pages import (
+    DOCUMENT_PAGE_MAX_CHARS,
+    is_document_page,
+)
 from ...tools.tool_result_spill import (
     SPILL_RESERVED_RESULT_KEY,
     SPILL_UNAVAILABLE_NOTICE,
@@ -714,6 +718,7 @@ class ExecutionContext:
     def __post_init__(self) -> None:
         self.components.setdefault("workspace", WorkspaceComponent())
         self.components.setdefault("memory", MemoryComponent())
+        self._smallest_page_limit = DOCUMENT_PAGE_MAX_CHARS
 
     def __copy__(self) -> ExecutionContext:
         new = self.__class__.__new__(self.__class__)
@@ -1126,10 +1131,15 @@ class ExecutionContext:
                 "reason": "read_file returned binary-like content",
                 "original_chars": len(result),
             }
-        if len(result) <= READ_FILE_CONTEXT_LIMIT:
+        limit = (
+            DOCUMENT_PAGE_MAX_CHARS
+            if is_document_page(result)
+            else READ_FILE_CONTEXT_LIMIT
+        )
+        if len(result) <= limit:
             return result
         return {
-            "content_preview": result[:READ_FILE_CONTEXT_LIMIT],
+            "content_preview": result[:limit],
             "content_truncated": True,
             "original_chars": len(result),
             "instruction": (
@@ -2888,6 +2898,28 @@ class ExecutionContext:
             COMPACT_TRANSCRIPT_MESSAGE_MIN_TOKENS,
             self.compact_config.threshold // 4,
         )
+
+    def document_page_limit(self) -> int:
+        """The longest document page compaction keeps whole in this run.
+
+        Compaction leaves a read_file result above
+        ``_compact_message_max_tokens()`` out of its summary request and tells
+        the model to read it again, so a longer page would be dropped and read
+        again without end. The result is measured as the message it becomes,
+        at the four characters per token ``_compact_transcript`` counts. With
+        compaction turned off nothing is left out, so a page gets its full size.
+
+        The limit only goes down during a run. A virtual model can pick a small
+        window on one turn and a large one on the next, and a page sized for the
+        large one would be left out again on the next small turn.
+        """
+        if self.compact_config.enabled:
+            wrapper = len(self._format_tool_result("read_file", ""))
+            self._smallest_page_limit = min(
+                self._smallest_page_limit,
+                4 * self._compact_message_max_tokens() - wrapper,
+            )
+        return self._smallest_page_limit
 
     def _compact_transcript(
         self,

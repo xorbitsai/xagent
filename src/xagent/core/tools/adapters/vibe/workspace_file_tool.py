@@ -5,11 +5,12 @@ This module provides file tools that are bound to specific workspace instances.
 Each tool instance operates within its designated workspace only.
 """
 
+import contextvars
 import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 from .....core.file_ref import WORKSPACE_OUTPUT_FILES_TOOL_NAME
 from .....core.workspace import (
@@ -17,9 +18,13 @@ from .....core.workspace import (
     SPILL_DIR_NAME,
     TaskWorkspace,
 )
+from ....utils.blocking import run_blocking
 from ...core.document_pages import (
+    DOCUMENT_PAGE_MAX_CHARS,
     DocumentPageHold,
     HeldDocument,
+    bind_document_page_limit,
+    bound_document_page_limit,
     format_page,
     max_page_overhead,
     page_end,
@@ -73,6 +78,24 @@ class FileTool(FunctionTool):
     category = ToolCategory.FILE
 
 
+class _ReadFileTool(FileTool):
+    """read_file, told the page limit of the run that calls it.
+
+    FunctionTool runs a sync function in an empty context, which would hide the
+    limit the run bound around this call. Only the limit is carried over; the
+    read still sees nothing else of the caller's context.
+    """
+
+    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        return await run_blocking(
+            contextvars.Context().run, self._read, bound_document_page_limit(), args
+        )
+
+    def _read(self, page_limit: int | None, args: Mapping[str, Any]) -> Any:
+        with bind_document_page_limit(page_limit):
+            return self.run_json_sync(args)
+
+
 class WorkspaceFileTools(WorkspaceFileOperations):
     """
     Workspace-bound file tools.
@@ -82,7 +105,11 @@ class WorkspaceFileTools(WorkspaceFileOperations):
     """
 
     def __init__(
-        self, workspace: TaskWorkspace, *, page_chars: int = SPILL_READ_MAX_CHARS
+        self,
+        workspace: TaskWorkspace,
+        *,
+        page_chars: int = SPILL_READ_MAX_CHARS,
+        document_page_chars: int | None = None,
     ):
         """
         Initialize with workspace binding.
@@ -90,20 +117,30 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         Args:
             workspace: The workspace to bind to
             page_chars: How many characters one read_tool_result reply
-                carries, from spill_read_page_chars. It is fixed here, not
-                taken per call, because read_tool_result's signature is the
-                model's argument list. The inner operations object pages at
-                this size, and get_tools() states the same number, read from
-                that object, in the tool description. read_file's pages of a
-                long document stay within the same limit: a page carries at
-                most this many characters minus what its header and footer can
-                take (max_page_overhead()), and a limit that leaves fewer than
-                1,000 characters of text turns paging off, so documents come
-                back whole.
+                carries, from spill_read_page_chars, and also the length a
+                document comes back whole, with no page header, under: a
+                document no longer than this is returned as its own text. It
+                is fixed here, not taken per call, because read_tool_result's
+                signature is the model's argument list. The inner operations
+                object pages at this size, and get_tools() states the same
+                number, read from that object, in the tool description.
+            document_page_chars: The most characters one page of a long
+                document carries, its header and footer included; defaults to
+                ``page_chars``. Its upper bound is DOCUMENT_PAGE_MAX_CHARS, and
+                it should not be below ``page_chars``. A page also stays within
+                the page limit of the execution reading it
+                (ExecutionContext.document_page_limit()) and, outside an
+                execution, within ``page_chars``. It carries at most that limit
+                minus what its header and footer can take (max_page_overhead()),
+                and a ``page_chars`` leaving fewer than 1,000 characters of text
+                turns paging off, so documents come back whole.
         """
         self.inner = WorkspaceFileOperations(workspace, page_chars=page_chars)
         self.workspace = workspace
         self.read_page_chars = self.inner.read_page_chars
+        self._document_page_chars = (
+            page_chars if document_page_chars is None else document_page_chars
+        )
         self._page_budget = self.read_page_chars - max_page_overhead()
         self._held_documents = DocumentPageHold()
         if self._page_budget < _MIN_PAGE_BODY_CHARS:
@@ -190,19 +227,25 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             )
         if not offset and total <= self.read_page_chars:
             # The whole text is this read's delivery, so a page read next
-            # counts it as already covered.
+            # counts it as already covered. A longer text that still fits
+            # one page takes the page format below, which the context layer
+            # recognises by its header and leaves uncut.
             self._held_documents.record(held, 0, total)
             return text
 
         start = offset or 0
-        end = page_end(text, start, self._page_budget)
+        # A page is as long as the run making this call can keep. Outside a run
+        # nothing says how long that is, so pages stay at read_page_chars.
+        limit = min(self._document_page_chars, bound_document_page_limit() or 0)
+        budget = max(self._page_budget, limit - max_page_overhead())
+        end = page_end(text, start, budget)
         delivered, unseen = self._held_documents.record(held, start, end)
         return format_page(
             text[start:end],
             start,
             end,
             total,
-            self._page_budget,
+            budget,
             delivered=delivered,
             unseen=unseen,
             # The note at offset 0 is where a text-layer read names what it
@@ -428,7 +471,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         # A deployment whose page limit turns paging off does not promise pages.
         paging = _READ_FILE_PAGING if self._page_budget >= _MIN_PAGE_BODY_CHARS else ""
         return [
-            FileTool(
+            _ReadFileTool(
                 self.read_file,
                 name="read_file",
                 description=_READ_FILE_DESCRIPTION + paging + _READ_FILE_TEXT_FILES,
@@ -553,21 +596,30 @@ class WorkspaceFileTools(WorkspaceFileOperations):
 
 
 def create_workspace_file_tools(
-    workspace: TaskWorkspace, *, page_chars: int = SPILL_READ_MAX_CHARS
+    workspace: TaskWorkspace,
+    *,
+    page_chars: int = SPILL_READ_MAX_CHARS,
+    document_page_chars: int | None = None,
 ) -> List[FunctionTool]:
     """
     Create list of file tools bound to specified workspace
 
     Args:
         workspace: Workspace to bind to
-        page_chars: Characters per read_tool_result reply, from
-            spill_read_page_chars; read_file pages long documents within the
-            same limit (see WorkspaceFileTools)
+        page_chars: Characters per read_tool_result reply, and the length a
+            document comes back whole under, from spill_read_page_chars
+        document_page_chars: The most characters one page of a long document
+            carries, its header and footer included; defaults to ``page_chars``.
+            A page is also capped by the reading execution's
+            ``ExecutionContext.document_page_limit()``, and outside an
+            execution by ``page_chars`` (see WorkspaceFileTools)
 
     Returns:
         List of tool instances
     """
-    tools_instance = WorkspaceFileTools(workspace, page_chars=page_chars)
+    tools_instance = WorkspaceFileTools(
+        workspace, page_chars=page_chars, document_page_chars=document_page_chars
+    )
     return tools_instance.get_tools()
 
 
@@ -583,9 +635,14 @@ if TYPE_CHECKING:
 async def create_file_tools(config: "BaseToolConfig") -> List[Any]:
     """Create workspace-bound file tools.
 
-    read_tool_result and read_file page at the same limit the factory's
-    output filter applies to every tool (config.get_max_output_length()), read
-    from this same config object, so a page is never cut by that filter.
+    One read_tool_result page is worked out by spill_read_page_chars from the
+    output limit the factory's filter applies to every tool
+    (config.get_max_output_length()), read from this same config object, so a
+    page is never cut by that filter and never longer than SPILL_READ_MAX_CHARS.
+    read_file pages a long document at DOCUMENT_PAGE_MAX_CHARS, lowered to that
+    same output limit and to what the reading run keeps through compaction
+    (ExecutionContext.document_page_limit) when either is smaller, and returns a
+    document whole up to its read_tool_result page size.
     """
     if not config.get_file_tools_enabled():
         return []
@@ -595,8 +652,12 @@ async def create_file_tools(config: "BaseToolConfig") -> List[Any]:
         return []
 
     try:
-        page_chars = spill_read_page_chars(config.get_max_output_length())
-        return create_workspace_file_tools(workspace, page_chars=page_chars)
+        max_chars = config.get_max_output_length()
+        return create_workspace_file_tools(
+            workspace,
+            page_chars=spill_read_page_chars(max_chars),
+            document_page_chars=min(DOCUMENT_PAGE_MAX_CHARS, max_chars),
+        )
     except Exception as e:
         logger.warning(f"Failed to create file tools: {e}")
         return []

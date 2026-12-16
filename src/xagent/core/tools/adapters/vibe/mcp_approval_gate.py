@@ -1126,6 +1126,10 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # approval prompt that nothing can ever resume.
             return dict(_UNSUPPORTED_PATTERN)
 
+        # Before the hook on purpose: the check only reads, so running it ahead
+        # of the host's own refusals (a finished turn, a full batch) shows
+        # nothing a read-only tool could not, and an issue that already exists
+        # is answered without freezing a call that would then be refused.
         settled = await self._settled_by_precheck(args)
         if settled is not None:
             # The tool reported, writing nothing, that this call needs no

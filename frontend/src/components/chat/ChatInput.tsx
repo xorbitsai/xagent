@@ -42,6 +42,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { confirmLeave } from "@/lib/leave-guard"
 
 export type ComposerAttachmentStatus = "uploading" | "uploaded" | "failed";
 
@@ -143,7 +144,7 @@ interface ChatInputProps {
 }
 
 type ExecutionMode = "auto" | "flash" | "balanced" | "think";
-const EXECUTION_MODES: ExecutionMode[] = ["auto", "flash", "balanced", "think"];
+export const EXECUTION_MODES: ExecutionMode[] = ["auto", "flash", "balanced", "think"];
 type ExecutionModeConfig = ExecutionMode | { mode: ExecutionMode };
 
 interface AgentConfig {
@@ -1717,7 +1718,7 @@ export function ChatInput({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => router.push("/models")}>
+            <AlertDialogAction onClick={() => { if (confirmLeave()) router.push("/models") }}>
               {t("common.confirm")}
             </AlertDialogAction>
           </AlertDialogFooter>

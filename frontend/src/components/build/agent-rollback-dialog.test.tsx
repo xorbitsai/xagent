@@ -269,6 +269,29 @@ describe("AgentRollbackDialog", () => {
     await waitFor(() => expect(onRolledBack).toHaveBeenCalledWith(1))
   })
 
+  it.each([
+    ["is applied", () => json({ status: "applied", version_no: 4, restored_from_version_no: 1 }), true],
+    ["is refused", () => json({ detail: "no" }, 500), false],
+    ["is stale", () => json({ detail: { code: "version_conflict", current_version_no: 4 } }, 409), false],
+    ["fails on the network", () => Promise.reject(new Error("offline")), false],
+  ])("reports the request as pending from the send until it ends (%s)", async (_l, answer, rolledBack) => {
+    apiRequestMock.mockImplementation((url: string) => (url.endsWith("/rollback") ? answer() : json(preview())))
+    const pending = vi.fn()
+    const onRolledBack = vi.fn()
+    render(
+      <AgentRollbackDialog agentId="5" versionNo={1} onClose={vi.fn()} onRolledBack={onRolledBack} onRollbackPendingChange={pending} />,
+    )
+    await screen.findByText(/builds.editor.history.rollback.changes/)
+
+    fireEvent.click(confirmButton())
+
+    await waitFor(() => expect(pending).toHaveBeenCalledTimes(2))
+    expect(pending.mock.calls).toEqual([[true], [false]])
+    expect(onRolledBack).toHaveBeenCalledTimes(rolledBack ? 1 : 0)
+    // The caller starts its reload before it hears that the request ended.
+    if (rolledBack) expect(onRolledBack.mock.invocationCallOrder[0]).toBeLessThan(pending.mock.invocationCallOrder[1])
+  })
+
   it("reloads a stale preview and asks to confirm again", async () => {
     const rollbackBodies: unknown[] = []
     let previews = 0

@@ -64,6 +64,7 @@ import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import { SettingsDialog, type SettingsDialogTab } from "@/components/settings/settings-dialog"
 import { toast } from "@/components/ui/sonner"
 import type { Template } from "@/types/template"
+import { allowNextUnload, confirmLeave } from "@/lib/leave-guard"
 
 export {
   getNavigationGroupsForUser,
@@ -722,9 +723,9 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
           <button aria-label={t("workspace.startNew")} className={triggerClassName}><Plus className={iconClassName} /></button>
         </PopoverTrigger>
         <PopoverContent align="end" sideOffset={8} className="w-56 rounded-2xl p-1.5 shadow-xl">
-          <button onClick={() => { setStartOpen(false); router.push(`/task?new=${generateClientMessageId()}`) }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#eef1fe] text-[#2536e0]"><Sparkles className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.newTask")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
+          <button onClick={() => { if (!confirmLeave()) return; setStartOpen(false); router.push(`/task?new=${generateClientMessageId()}`) }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#eef1fe] text-[#2536e0]"><Sparkles className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.newTask")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
           <div className="my-1 h-px bg-border" />
-          <button onClick={() => { setStartOpen(false); router.push("/templates") }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#f4efff] text-[#7657d8]"><Bot className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.addTeammate")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
+          <button onClick={() => { if (!confirmLeave()) return; setStartOpen(false); router.push("/templates") }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-accent"><span className="grid h-8 w-8 place-items-center rounded-lg bg-[#f4efff] text-[#7657d8]"><Bot className="h-4 w-4" /></span><b className="text-sm font-semibold">{t("workspace.addTeammate")}</b><ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" /></button>
         </PopoverContent>
       </Popover>
   )
@@ -823,6 +824,20 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
     </>
   )
 
+  // Asked before the request is sent. A logout that fails or throws takes the
+  // unload allowance back, so the browser's prompt guards the page again.
+  const handleLogout = async () => {
+    if (!confirmLeave()) return
+    const withdraw = allowNextUnload()
+    const ok = await logout().catch(() => false)
+    if (ok) {
+      setUserMenuOpen(false)
+    } else {
+      withdraw()
+      toast.error(t("sidebar.user.logoutFailed"))
+    }
+  }
+
   const renderUserMenu = (positionClassName: string) => (
     <>
       {userMenuOpen && <div data-testid="workspace-menu" className={cn("absolute bottom-[calc(100%+8px)] z-50 max-h-[70vh] overflow-y-auto rounded-2xl border border-border bg-popover py-2 shadow-2xl", positionClassName)}>
@@ -854,7 +869,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         </div>
         {remainingNavigationGroups.map((group) => <SectionMenu key={`${group.id ?? group.title}:${pathname}`} group={group} pathname={pathname} t={t} onNavigate={() => setUserMenuOpen(false)} />)}
         <div className="mx-3 my-1 h-px bg-border" />
-        <button onClick={() => void (async () => { if (await logout()) setUserMenuOpen(false); else toast.error(t("sidebar.user.logoutFailed")) })()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
+        <button onClick={() => void handleLogout()} className="mx-2 flex w-[calc(100%-16px)] items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-red-600 hover:bg-red-50"><LogOut className="h-4 w-4" />{t("sidebar.user.logoutTitle")}</button>
       </div>}
     </>
   )
@@ -968,7 +983,7 @@ function SidebarWorkspace({ className, allowCollapse = true, profileSubtitle, va
         <div className="flex min-h-0 flex-1 flex-col px-2.5">
           <div className="flex items-center px-2 pb-2 pt-2">
             <h2 className="flex-1 text-[10.5px] font-bold uppercase tracking-[0.08em] text-[#6b6b76]">{t(view === "team" ? "workspace.yourTeam" : "workspace.recent")}</h2>
-            <button onClick={() => router.push("/workforces?view=teammates")} aria-label={t("workspace.manageTeam")} title={t("workspace.manageTeam")} className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-white hover:text-[#2536e0]"><Settings2 className="h-3.5 w-3.5" /></button>
+            <button onClick={() => { if (confirmLeave()) router.push("/workforces?view=teammates") }} aria-label={t("workspace.manageTeam")} title={t("workspace.manageTeam")} className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-white hover:text-[#2536e0]"><Settings2 className="h-3.5 w-3.5" /></button>
             <button onClick={() => setView(view === "team" ? "recent" : "team")} aria-label={t(view === "team" ? "workspace.showRecent" : "workspace.showTeam")} className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] font-medium text-muted-foreground hover:bg-white hover:text-foreground">{view === "team" ? <Clock3 className="h-3.5 w-3.5" /> : <Bot className="h-3.5 w-3.5" />}{t(view === "team" ? "workspace.recent" : "workspace.team")}</button>
           </div>
 

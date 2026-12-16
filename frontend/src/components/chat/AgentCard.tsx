@@ -5,6 +5,7 @@ import { Bot, ChevronRight } from "lucide-react";
 import { useRouter, usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { getAgentTaskHref } from "@/lib/agent-ui-access";
+import { confirmLeave } from "@/lib/leave-guard"
 
 // Base styles for agent card
 export const agentCardBaseClasses =
@@ -50,6 +51,7 @@ export function AgentCard({
         return;
       }
 
+      if (!confirmLeave()) return;
       router.push(targetUrl);
     }
   };
@@ -126,6 +128,7 @@ export function AgentChip({
       // Use custom onClick if provided
       onClick();
     } else {
+      if (!confirmLeave()) return;
       router.push(status === "draft" ? `/build/${agentId}` : getAgentTaskHref(agentId));
     }
   };

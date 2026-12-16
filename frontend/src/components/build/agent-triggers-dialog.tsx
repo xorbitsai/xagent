@@ -77,6 +77,7 @@ import {
   type ScheduleFieldsValue,
   type ScheduleRecurrence,
 } from "./agent-triggers-schedule-fields"
+import { confirmLeave } from "@/lib/leave-guard"
 
 interface GmailConnectionState {
   isConnected: boolean
@@ -2324,7 +2325,9 @@ export function AgentTriggersDialog({
                                 size="icon"
                                 className="h-6 w-6"
                                 aria-label={t("triggers.runs.openTask")}
-                                onClick={() => router.push(`/task/${run.task_id}`)}
+                                onClick={() => {
+                                  if (confirmLeave()) router.push(`/task/${run.task_id}`)
+                                }}
                               >
                                 <ExternalLink className="h-3 w-3" />
                               </Button>

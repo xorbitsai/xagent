@@ -3291,6 +3291,17 @@ Build when you need.`,
     },
     editor: {
       aiAssistant: "{appName} Assistant",
+      loadFailed: {
+        message: "This agent could not be loaded, so it cannot be saved from here yet.",
+        retry: "Retry",
+        discardConfirm: "Load the saved agent again? Unsaved configuration changes in the form are discarded; a new logo that is not saved yet and the assistant's edits still waiting are kept.",
+      },
+      leave: {
+        confirm: "You have unsaved changes to this agent. Leave and discard them?",
+        agentUpdated: "Agent {name} was updated",
+        agentCreated: "Agent {name} was created",
+        openAgent: "Open",
+      },
       stepGuide: {
         title: "Build Your Agent",
         describe: "Describe your agent",

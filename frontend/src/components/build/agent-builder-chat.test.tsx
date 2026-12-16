@@ -16,7 +16,8 @@ vi.mock("@/lib/api-wrapper", async () => {
   }
 })
 
-vi.mock("@/lib/utils", () => ({
+vi.mock("@/lib/utils", async () => ({
+  ...(await vi.importActual<typeof import("@/lib/utils")>("@/lib/utils")),
   getApiUrl: () => "http://api.local",
   getUploadApiUrl: () => "http://api.local",
 }))
@@ -42,17 +43,22 @@ vi.mock("sonner", () => ({
   },
 }))
 
-vi.mock("@/components/chat/ChatInput", () => ({
+// The real module's other exports stay: the chat reads EXECUTION_MODES from it.
+vi.mock("@/components/chat/ChatInput", async () => ({
+  ...(await vi.importActual<typeof import("@/components/chat/ChatInput")>("@/components/chat/ChatInput")),
   ChatInput: ({
     onSend,
     files = [],
     onFilesChange,
+    isLoading,
   }: {
     onSend?: (message: string) => void | Promise<void>
     files?: File[]
     onFilesChange?: (files: File[]) => void
+    isLoading?: boolean
   }) => (
     <div>
+      <span data-testid="input-busy">{String(!!isLoading)}</span>
       <button
         type="button"
         onClick={() =>
@@ -171,7 +177,8 @@ vi.mock("@/components/file/file-attachment", () => ({
   FileAttachment: () => <div>attachment</div>,
 }))
 
-vi.mock("lucide-react", () => ({
+vi.mock("lucide-react", async () => ({
+  ...(await vi.importActual<typeof import("lucide-react")>("lucide-react")),
   Bot: (props: React.SVGProps<SVGSVGElement>) => <svg {...props} />,
 }))
 
@@ -395,6 +402,7 @@ describe("AgentBuilderChat", () => {
     toolParams: Record<string, unknown>,
     storedCategories: string[] | null,
     toolName = "update_agent",
+    resultExtra: Record<string, unknown> = {},
   ) => {
     render(
       <AgentBuilderChat agentConfig={agentConfig} onUpdateConfig={onUpdateConfig} />
@@ -417,7 +425,7 @@ describe("AgentBuilderChat", () => {
         data: {
           tool_name: toolName,
           tool_params: { agent_id: 7, ...toolParams },
-          result: { status: "success", agent_id: 7, tool_categories: storedCategories },
+          result: { status: "success", agent_id: 7, tool_categories: storedCategories, ...resultExtra },
         },
       }),
     })
@@ -452,6 +460,84 @@ describe("AgentBuilderChat", () => {
   ])("marks only a %s result as created", async (toolName, created) => {
     const updates = await emitAgentToolEnd(vi.fn(), { name: "Agent" }, null, toolName)
     expect(updates.find((arg) => arg?.id !== undefined)?.created).toBe(created)
+  })
+
+  it.each(["create_agent", "update_agent"])("a %s result does not touch the address bar", async (toolName) => {
+    window.history.replaceState(null, "", "/build/new")
+    try {
+      await emitAgentToolEnd(vi.fn(), { name: "Agent" }, null, toolName)
+      expect(window.location.pathname).toBe("/build/new")
+    } finally {
+      window.history.replaceState(null, "", "/")
+    }
+  })
+
+  it.each([
+    ["the name the result reports", { agent_name: "Reported" }, "Reported"],
+    ["no name when the result has none", {}, undefined],
+    ["no name when the reported one is empty", { agent_name: "" }, undefined],
+  ])("forwards %s", async (_label, resultExtra, expected) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "Arg name" }, null, "update_agent", resultExtra)
+    expect(updates.find((arg) => arg?.id !== undefined)?.reportedAgentName).toBe(expected)
+  })
+
+  it.each([
+    ["success", "think", "think"],
+    ["proposed", "think", "think"],
+    ["success", "turbo", undefined],
+    ["proposed", "turbo", undefined],
+  ])("a %s result forwards execution_mode %s to the form as %s", async (status, mode, expected) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { execution_mode: mode }, null, "update_agent", {
+      status,
+      ...(status === "proposed" ? { proposed: { execution_mode: mode } } : {}),
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.executionMode).toBe(expected)
+  })
+
+  it("a proposed result applies the server's values, never the raw arguments", async () => {
+    const updates = await emitAgentToolEnd(
+      vi.fn(),
+      { name: "raw name", skills: ["['s1', 's2']"], execution_mode: "flash" },
+      ["file"],
+      "update_agent",
+      { status: "proposed", proposed: { name: "Clean", skills: ["s1", "s2"], execution_mode: "think" } },
+    )
+    const update = updates.find((arg) => arg?.id !== undefined)
+    expect(update?.name).toBe("Clean")
+    expect(update?.selectedSkills).toEqual(["s1", "s2"])
+    expect(update?.executionMode).toBe("think")
+  })
+
+  it("a proposed result puts the categories the result reports in the form, not the raw arguments", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { tool_categories: [" file", "file", "web"] }, ["file", "web"], "update_agent", {
+      status: "proposed",
+      proposed: { tool_categories: ["file", "web"] },
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.selectedToolCategories).toEqual(["file", "web"])
+  })
+
+  it("a proposed empty knowledge base list clears the selection", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { knowledge_bases: [] }, null, "update_agent", {
+      status: "proposed",
+      proposed: { knowledge_bases: [] },
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.selectedKbs).toEqual([])
+  })
+
+  it.each([
+    ["success", true],
+    ["proposed", false],
+  ])("a %s result is forwarded with saved=%s", async (status, saved) => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "n" }, null, "update_agent", {
+      status,
+      ...(status === "proposed" ? { proposed: { name: "n" } } : {}),
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.saved).toBe(saved)
+  })
+
+  it("a proposed result without its values pushes no fields", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { name: "raw name" }, null, "update_agent", { status: "proposed" })
+    expect(updates.find((arg) => arg?.id !== undefined)?.name).toBeUndefined()
   })
 
   it("passes failed task completion status into the process renderer", async () => {
@@ -541,5 +627,152 @@ describe("AgentBuilderChat", () => {
       const latestMessage = messages[messages.length - 1]
       expect(latestMessage).toHaveAttribute("data-process-status", "completed")
     })
+  })
+
+  const lastReplying = (spy: Mock<(replying: boolean) => void>) =>
+    spy.mock.calls[spy.mock.calls.length - 1]?.[0]
+
+  const startTurn = async (onReplyingChange: Mock<(replying: boolean) => void>) => {
+    render(
+      <AgentBuilderChat
+        agentConfig={agentConfig}
+        onUpdateConfig={vi.fn()}
+        onReplyingChange={onReplyingChange}
+      />
+    )
+    fireEvent.click(screen.getByText("send-chat-input"))
+    const ws = MockWebSocket.instances[0]
+    ws.open()
+    await waitFor(() => {
+      expect(ws.sentMessages).toHaveLength(1)
+    })
+    expect(lastReplying(onReplyingChange)).toBe(true)
+    return ws
+  }
+
+  const frame = (ws: MockWebSocket, payload: Record<string, unknown>) =>
+    ws.onmessage?.({ data: JSON.stringify(payload) })
+
+  it.each([
+    ["task_completed", (ws: MockWebSocket) => frame(ws, { type: "task_completed", success: true, status: "completed", result: "done" })],
+    // The socket close that follows an error frame would end the reply too, so
+    // these two rows keep it from firing and pin the frame's own handling.
+    ["an error frame", (ws: MockWebSocket) => { ws.close = () => {}; frame(ws, { type: "error", message: "boom" }) }],
+    ["a task_error frame", (ws: MockWebSocket) => { ws.close = () => {}; frame(ws, { type: "task_error", message: "boom" }) }],
+    ["a closed connection", (ws: MockWebSocket) => ws.onclose?.()],
+    ["a connection error", (ws: MockWebSocket) => ws.onerror?.(new Event("error"))],
+    ["a question that waits for the answer", (ws: MockWebSocket) => frame(ws, {
+      type: "trace_event",
+      event_id: "ask",
+      event_type: "agent_message",
+      data: { message: "Which one?", message_type: "question", expect_response: true },
+    })],
+  ])("reports the reply to the page from the send until the turn ends: %s", async (_label, end) => {
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    const ws = await startTurn(onReplyingChange)
+
+    end(ws)
+
+    await waitFor(() => {
+      expect(lastReplying(onReplyingChange)).toBe(false)
+    })
+  })
+
+  it("reports the end of the reply when the upload fails", async () => {
+    apiRequestMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: "nope" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      })
+    )
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    render(
+      <AgentBuilderChat
+        agentConfig={agentConfig}
+        onUpdateConfig={vi.fn()}
+        onReplyingChange={onReplyingChange}
+      />
+    )
+
+    fireEvent.click(await screen.findByText("send-file-interaction"))
+
+    await waitFor(() => {
+      expect(screen.getByText("rejected:not_sent")).toBeInTheDocument()
+    })
+    expect(onReplyingChange.mock.calls.map((call) => call[0])).toEqual([true, false])
+  })
+
+  it("reports the end of the reply when the connection setup throws", async () => {
+    class ThrowingWebSocket {
+      static OPEN = 1
+      constructor(_url: string) {
+        throw new Error("SecurityError: insecure WebSocket")
+      }
+    }
+    globalThis.WebSocket = ThrowingWebSocket as unknown as typeof WebSocket
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    render(
+      <AgentBuilderChat
+        agentConfig={agentConfig}
+        onUpdateConfig={vi.fn()}
+        onReplyingChange={onReplyingChange}
+      />
+    )
+
+    fireEvent.click(screen.getByText("send-chat-input"))
+
+    await waitFor(() => {
+      expect(lastReplying(onReplyingChange)).toBe(false)
+    })
+  })
+
+  it("keeps the chat busy through a question that does not wait, and still shows it", async () => {
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    const ws = await startTurn(onReplyingChange)
+
+    frame(ws, {
+      type: "trace_event",
+      event_id: "note",
+      event_type: "agent_message",
+      data: { message: "Quick question while I work", message_type: "question", expect_response: false },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText("Quick question while I work")).toBeInTheDocument()
+    })
+    expect(lastReplying(onReplyingChange)).toBe(true)
+    expect(screen.getByTestId("input-busy")).toHaveTextContent("true")
+    fireEvent.click(screen.getByText("send-chat-input"))
+    expect(ws.sentMessages).toHaveLength(1)
+  })
+
+  it("unmounting ends the reported reply once and never calls the page afterwards", async () => {
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    const ws = await startTurn(onReplyingChange)
+    const callsBeforeUnmount = onReplyingChange.mock.calls.length
+
+    cleanup()
+    expect(onReplyingChange).toHaveBeenCalledTimes(callsBeforeUnmount + 1)
+    expect(lastReplying(onReplyingChange)).toBe(false)
+
+    ws.onclose?.()
+    expect(onReplyingChange).toHaveBeenCalledTimes(callsBeforeUnmount + 1)
+  })
+
+  it("keeps reporting to the page after React re-runs the mount effects", async () => {
+    const onReplyingChange = vi.fn<(replying: boolean) => void>()
+    render(
+      <React.StrictMode>
+        <AgentBuilderChat
+          agentConfig={agentConfig}
+          onUpdateConfig={vi.fn()}
+          onReplyingChange={onReplyingChange}
+        />
+      </React.StrictMode>
+    )
+
+    fireEvent.click(screen.getByText("send-chat-input"))
+
+    expect(lastReplying(onReplyingChange)).toBe(true)
   })
 })

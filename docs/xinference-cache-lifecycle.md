@@ -15,6 +15,33 @@ the session metadata through the existing Xinference SDK. The runtime reports
 resumes. Parallel tools keep the waiting state until the last tool finishes.
 Pattern completion, errors, and runner cleanup report `finished`.
 
+### Optional tool wait times
+
+Hosts with reliable tool statistics can supply a snapshot for one execution.
+Use the tool names advertised to the model and integer durations in milliseconds.
+
+```python
+from xagent.core.model.chat.cache_lifecycle import xinference_tool_waits
+
+with xinference_tool_waits({"find_events": 1250}):
+    result = await pattern.run(context=context, tools=tools, llm=llm)
+```
+
+Flash and ReAct use the duration when the tool is the only pending call and
+the runtime is waiting on that tool alone. Only the remaining
+`expected_wait_ms` goes to the cache endpoint. The tool name, arguments and
+statistics stay out of the update. Overlapping tools revert to ordinary
+`waiting` with a higher revision. Heartbeats keep the original deadline.
+
+The host decides which durations are reliable before entering the context.
+Omit a tool when only a tail percentile such as P99 is available or the
+data is stale. Unknown tools and values outside the integer range 0 to
+299,000 retain ordinary phase updates. Xagent makes no statistics requests
+during dispatch. A runtime that understands the hint can use it to time
+cache retention or warmup.
+
+### Delivery and retention
+
 Updates run in the background through the existing guarded HTTP session and
 credentials, with a 500 ms timeout per attempt. A single sender coalesces pending
 transitions, so slow cache control cannot delay or lose a completed tool result.

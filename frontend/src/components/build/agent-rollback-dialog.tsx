@@ -100,6 +100,10 @@ interface AgentRollbackDialogProps {
   onClose: () => void
   /** Called after the server answered the rollback: recorded, or nothing to record because the content already equals that version (it changed after the preview). */
   onRolledBack: (versionNo: number) => void
+  /** ``true`` when the rollback request is about to be sent, ``false`` when it
+   * has ended, whatever the outcome. On a rollback, ``onRolledBack`` is called
+   * first. */
+  onRollbackPendingChange?: (pending: boolean) => void
   /** The editor holds unsaved edits that the reload after a rollback discards;
    * a chosen logo file and the host's settings draft are kept and not counted. */
   hasUnsavedChanges?: boolean
@@ -120,6 +124,7 @@ export function AgentRollbackDialog({
   versionNo,
   onClose,
   onRolledBack,
+  onRollbackPendingChange,
   hasUnsavedChanges = false,
 }: AgentRollbackDialogProps) {
   const { t } = useI18n()
@@ -192,6 +197,7 @@ export function AgentRollbackDialog({
     setSubmitting(true)
     setFailed(null)
     setConflict(false)
+    onRollbackPendingChange?.(true)
     try {
       const response = await apiRequest(`${getApiUrl()}/api/agents/${agentId}/rollback`, {
         method: "POST",
@@ -217,6 +223,7 @@ export function AgentRollbackDialog({
     } catch {
       setFailed(t("builds.editor.history.rollback.failed"))
     } finally {
+      onRollbackPendingChange?.(false)
       setSubmitting(false)
     }
   }

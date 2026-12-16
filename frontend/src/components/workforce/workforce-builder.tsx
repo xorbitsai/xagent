@@ -529,7 +529,7 @@ export function WorkforceBuilder({ workforceId }: WorkforceBuilderProps) {
             // still work) without invoking Next's router at all, keeping
             // this instance mounted -- the same fix AgentBuilder already
             // uses for the identical /build/new -> /build/[id] transition
-            // (agent-builder-chat.tsx's replaceState call). replaceState
+            // (the replaceState call in AgentBuilder's onUpdateConfig). replaceState
             // rather than pushState: this is a one-time create->save
             // transition, not a new history entry the user would ever want
             // to land back on -- pushState would leave /workforces/new on

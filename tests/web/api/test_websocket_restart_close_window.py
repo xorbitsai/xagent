@@ -145,31 +145,38 @@ async def test_abort_during_window_leaves_the_rest_open_and_counts_closed(manage
 
 
 @pytest.mark.asyncio
-async def test_command_accepted_mid_window_gets_its_reply_before_1012(manager):
+async def test_command_accepted_mid_window_gets_its_reply_before_1012(
+    manager, monkeypatch
+):
     socks, _ = _register(manager, 4)
     busy = socks[0]
-    released = asyncio.Event()
-    release_at: list[float] = []
+    snapshot_taken = asyncio.Event()
+    entered = asyncio.Event()
+    stagger = manager._close_staggered
 
-    async def command():
-        async with manager.ingress(busy):
-            await released.wait()
-            release_at.append(time.monotonic())
+    async def after_snapshot(sockets, *args, **kwargs):
+        # The first random slot can fire immediately. Admit the command after
+        # the idle snapshot but before any batch can recheck its sockets.
+        assert busy in sockets
+        snapshot_taken.set()
+        await entered.wait()
+        await stagger(sockets, *args, **kwargs)
 
+    monkeypatch.setattr(manager, "_close_staggered", after_snapshot)
     closing = asyncio.create_task(
         manager.close_for_restart(close_window_seconds=1.0, reply_deadline_seconds=5)
     )
-    await asyncio.sleep(0.05)  # inside the window, before any slot fires
-    handler = asyncio.create_task(command())
-    await asyncio.sleep(1.3)  # window over: the others are closed
-    assert all(ws.codes for ws in socks[1:])
-    assert busy.codes == []  # held for its reply
-    released.set()
-    await handler
+    await asyncio.wait_for(snapshot_taken.wait(), 3)
+    async with manager.ingress(busy):
+        entered.set()
+        await asyncio.sleep(1.3)  # window over: the others are closed
+        assert all(ws.codes for ws in socks[1:])
+        assert busy.codes == []  # held for its reply
+        release_at = time.monotonic()
     await asyncio.wait_for(closing, 3)
 
     assert busy.codes == [(1012, "Service Restart")]
-    assert busy.t0 + busy.closed_at >= release_at[0]
+    assert busy.t0 + busy.closed_at >= release_at
 
 
 @pytest.mark.asyncio

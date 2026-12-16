@@ -3284,6 +3284,17 @@ const zh = {
     },
     editor: {
       aiAssistant: "{appName} 助手",
+      loadFailed: {
+        message: "这个 agent 没有加载成功，暂时不能在这里保存。",
+        retry: "重试",
+        discardConfirm: "重新读取已保存的 agent？表单里未保存的配置修改会被丢弃；尚未保存的新 Logo 和助手还在等待的修改会保留。",
+      },
+      leave: {
+        confirm: "这个 agent 有未保存的修改。确定离开并放弃这些修改吗？",
+        agentUpdated: "Agent {name} 已被更新",
+        agentCreated: "Agent {name} 已创建",
+        openAgent: "打开",
+      },
       stepGuide: {
         title: "构建你的 Agent",
         describe: "描述你的 Agent",

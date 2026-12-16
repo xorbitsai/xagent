@@ -3,13 +3,13 @@ import { afterEach, describe, expect, it } from "vitest"
 
 import { useTurnStart } from "./use-turn-start"
 
-type OpenTask = Parameters<typeof useTurnStart>[0]
+type OpenTask = Omit<Parameters<typeof useTurnStart>[0], "isResuming"> & { isResuming?: boolean }
 
 describe("useTurnStart", () => {
   afterEach(cleanup)
 
   function renderTurnStart(task: OpenTask) {
-    const view = renderHook((open: OpenTask) => useTurnStart(open), { initialProps: task })
+    const view = renderHook((open: OpenTask) => useTurnStart({ isResuming: false, ...open }), { initialProps: task })
     const begin = () => {
       let cancel!: () => void
       act(() => { cancel = view.result.current.beginTurnStart() })
@@ -46,14 +46,17 @@ describe("useTurnStart", () => {
     expect(starting()).toBe(false)
   })
 
-  it("stays true for a later send when an earlier one is cancelled", () => {
+  it.each([
+    ["the earlier", 0],
+    ["the later", 1],
+  ])("stays true for one send when %s one is cancelled, and ends with both", (_name, first) => {
     const { begin, starting } = renderTurnStart({ taskId: 41, stateVersion: 2 })
-    const cancelFirst = begin()
-    begin()
+    const cancels = [begin(), begin()]
 
-    cancelFirst()
-
+    cancels[first]()
     expect(starting()).toBe(true)
+    cancels[1 - first]()
+    expect(starting()).toBe(false)
   })
 
   it("is true while a stopped task has been asked to go on", () => {

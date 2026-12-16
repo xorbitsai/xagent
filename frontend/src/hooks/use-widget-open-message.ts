@@ -12,6 +12,11 @@ export type WidgetOpenRequest = {
 // The console warning every open-message driver gives when its send fails.
 export const W_SEND_FAILED = "Xagent Widget: the message from XagentWidget.open() could not be sent."
 
+// Far more than a visitor asks during one answer: only a host page calling
+// open() in a loop reaches it. The message queue has its own, visible limit.
+const MAX_WAITING = 20
+export const W_TOO_MANY_WAITING = `Xagent Widget: ${MAX_WAITING} messages from XagentWidget.open() are already waiting; this one was not sent.`
+
 interface UseWidgetOpenMessageOptions {
   enabled: boolean
 }
@@ -32,6 +37,12 @@ export function useWidgetOpenMessage({ enabled }: UseWidgetOpenMessageOptions): 
   take: (seq: number) => boolean
 } {
   const [requests, setRequests] = useState<WidgetOpenRequest[]>([])
+  // The list as last set, for calls that arrive before the next render.
+  const waitingRef = useRef(requests)
+  const setWaiting = useCallback((next: WidgetOpenRequest[]) => {
+    waitingRef.current = next
+    setRequests(next)
+  }, [])
   const lastIdRef = useRef<string | null>(null)
   const seqRef = useRef(0)
 
@@ -40,21 +51,25 @@ export function useWidgetOpenMessage({ enabled }: UseWidgetOpenMessageOptions): 
     return listenForOpenMessages((message, id, continueConversation) => {
       if (id === lastIdRef.current) return
       lastIdRef.current = id
+      const waiting = waitingRef.current
+      if (continueConversation && waiting.length >= MAX_WAITING) {
+        console.warn(W_TOO_MANY_WAITING)
+        return
+      }
       seqRef.current += 1
       const seq = seqRef.current
-      setRequests((current) => (
-        continueConversation ? [...current, { seq, message, continueConversation }] : [{ seq, message }]
-      ))
+      setWaiting(continueConversation ? [...waiting, { seq, message, continueConversation }] : [{ seq, message }])
     })
-  }, [enabled])
+  }, [enabled, setWaiting])
 
   const lastTakenRef = useRef(0)
   const take = useCallback((seq: number) => {
     if (seq <= lastTakenRef.current) return false
     lastTakenRef.current = seq
-    setRequests((current) => (current[0]?.seq === seq ? current.slice(1) : current))
+    const waiting = waitingRef.current
+    if (waiting[0]?.seq === seq) setWaiting(waiting.slice(1))
     return true
-  }, [])
+  }, [setWaiting])
 
   return { request: requests[0] ?? null, take }
 }

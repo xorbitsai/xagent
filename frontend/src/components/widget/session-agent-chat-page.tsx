@@ -16,7 +16,7 @@ import { useI18n } from "@/contexts/i18n-context"
 import { VoiceCallStoreProvider } from "@/contexts/voice-call-store"
 import { useWidgetInitialMessage } from "@/hooks/use-widget-initial-message"
 import { useWidgetOpenMessage } from "@/hooks/use-widget-open-message"
-import { classifyWidgetVoiceEvent, WIDGET_VOICE_BUSY_TASK_STATUSES, widgetVoiceAnswerRequestId } from "@/hooks/use-widget-voice-call"
+import { classifyWidgetVoiceEvent, WIDGET_BUSY_TASK_STATUSES, widgetAnswerRequestId } from "@/hooks/use-widget-voice-call"
 import type { WebSocketConnection } from "@/hooks/use-websocket"
 import { readSendErrorCode } from "@/components/chat/clarification-delivery"
 import {
@@ -351,7 +351,7 @@ function SessionConversationContent({
   // message takes: sent at once when the agent is idle, taken as the answer
   // when the task waits on a question, otherwise listed in the message queue.
   const submitContinued = useCallback(async (message: string) => {
-    const requestId = widgetVoiceAnswerRequestId(state.currentTask, state.taskId)
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
     const config = requestId ? { metadata: { request_id: requestId } } : undefined
     const send = () => sendWithAttachments(message, config, [])
     try {
@@ -372,7 +372,7 @@ function SessionConversationContent({
   const queueUnavailable = newTurnDelivery !== "supported"
   const isContinueHeld = continueBusy || isAttachmentBusy
     || ((queueUnavailable || state.messageQueue.observed.status === "waiting_for_user") && isTurnStarting)
-    || (queueUnavailable && (state.isProcessing || WIDGET_VOICE_BUSY_TASK_STATUSES.includes(taskStatus)))
+    || (queueUnavailable && (state.isProcessing || WIDGET_BUSY_TASK_STATUSES.includes(taskStatus)))
 
   const { busy: openBusy } = useSessionOpenMessage({
     request: openMessage.request,
@@ -575,14 +575,14 @@ function SessionConversationContent({
   // while a send is in flight and while the task runs; the call goes on
   // meanwhile. It ends when the session is down or the page needs a reload.
   const voiceBusy = sendHeld || !isConnected || isSendInFlight
-    || WIDGET_VOICE_BUSY_TASK_STATUSES.includes(taskStatus)
+    || WIDGET_BUSY_TASK_STATUSES.includes(taskStatus)
   const voiceDisabled = status === "degraded" || status === "terminal" || isSessionInteractionLocked
   // Spoken words take the path typed ones take: the start page's send before
   // a conversation exists, the panel's send after, with the call's client
   // message id and the request id of the question this task is waiting on.
   // The config marks the message as spoken in a voice call.
   const sendSpoken = useCallback((text: string, clientMessageId: string) => {
-    const requestId = widgetVoiceAnswerRequestId(state.currentTask, state.taskId)
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
     const config = { clientMessageId, inputMode: "voice", ...(requestId ? { metadata: { request_id: requestId } } : {}) }
     return conversationEstablished
       ? sendWithAttachments(text, config, [])

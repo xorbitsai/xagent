@@ -64,7 +64,8 @@ export interface UseSessionOpenMessageInput
 // it starts. Once submitted it is the page's: the next one does not wait for it.
 //
 // `busy` is true from the render a message reaches the slot until it has
-// ended, whether it was sent, failed, dropped or submitted.
+// ended, whether it was sent, failed, dropped or submitted. A question the page
+// holds does not count: that can last a whole turn.
 export function useSessionOpenMessage({
   sendStartMessage,
   submitContinued,
@@ -101,5 +102,5 @@ export function useSessionOpenMessage({
     submitContinued(continued.message).catch(() => console.warn(W_SEND_FAILED))
   }, [continued, ready, submitContinued, take])
 
-  return { busy: busy || continued !== null }
+  return { busy: busy || (continued !== null && !isContinueHeld) }
 }

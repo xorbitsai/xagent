@@ -1274,6 +1274,13 @@ describe("PublicAgentChatPage", () => {
         app.state = { ...app.state, taskId }
         app.rerender?.((value) => value + 1)
       })
+      // A task this page creates shows as pending, without a state version,
+      // until the server reports on it.
+      app.dispatch.mockImplementation((action: { type: string; payload?: unknown }) => {
+        if (action.type !== "SET_CURRENT_TASK") return
+        app.state = { ...app.state, currentTask: action.payload as typeof app.state.currentTask }
+        app.rerender?.((value) => value + 1)
+      })
       parentPost = vi.fn((message: { type?: string }) => {
         if (message.type === "prompt_context_request") dispatchPromptContext(null)
       })
@@ -1758,17 +1765,17 @@ describe("PublicAgentChatPage", () => {
           },
         },
         {
-          name: "holds a question until the status of the restored conversation is known",
+          name: "holds a question until a restored conversation has been replayed",
           run: async () => {
+            app.state = { ...app.state, isHistoryLoading: true }
             await renderReady({ storedTaskId: 42 })
             await ask("1", "A")
+            await setStatus("completed", 1)
             await settle()
             expect(order).toEqual([])
 
-            await setStatus("running", 1)
-            await settle()
-            expect(order).toEqual([])
-            await setStatus("completed", 2)
+            app.state = { ...app.state, isHistoryLoading: false }
+            await setStatus("completed", 1)
             await waitFor(() => expect(order).toEqual(["sendMessage(A)"]))
           },
         },

@@ -452,7 +452,6 @@ describe("useSessionOpenMessage", () => {
     })
 
     it.each([
-      ["the page holds it", { isContinueHeld: true }, { isContinueHeld: false }],
       ["the socket attaches", { sessionConversationAttachment: "pending" }, { sessionConversationAttachment: "attached" }],
       ["the session refreshes", { status: "refreshing" }, { status: "active" }],
       ["the agent is unknown", { hasAgent: false }, { hasAgent: true }],
@@ -464,6 +463,22 @@ describe("useSessionOpenMessage", () => {
       expect(result.current.busy).toBe(true)
 
       update(after)
+      expect(submitted()).toEqual([["A"]])
+    })
+
+    // The page can hold a question for a whole turn.
+    it("stays in its slot while the page holds it, and counts as busy only once it can go", () => {
+      const { result, update } = mount({ sessionConversationState: "bound", status: "refreshing", isContinueHeld: true })
+      ask("A")
+      expect(result.current.busy).toBe(false)
+
+      update({ isContinueHeld: false })
+      expect(result.current.busy).toBe(true)
+      expect(submitted()).toEqual([])
+      update({ status: "active", isContinueHeld: true })
+      expect(submitted()).toEqual([])
+      expect(take).not.toHaveBeenCalled()
+      update({ isContinueHeld: false })
       expect(submitted()).toEqual([["A"]])
     })
 

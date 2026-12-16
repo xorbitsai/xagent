@@ -3,8 +3,10 @@ import { useCallback, useRef, useState } from "react"
 interface OpenTask {
   taskId: number | null
   stateVersion?: number
-  isResuming?: boolean
+  isResuming: boolean
 }
+
+const isSameState = (a: OpenTask, b: OpenTask) => a.taskId === b.taskId && a.stateVersion === b.stateVersion
 
 /**
  * Whether the open task is about to run although its status does not show it yet.
@@ -15,7 +17,8 @@ interface OpenTask {
  * turn about to start, or be refused. So `beginTurnStart()` is called for every
  * send, and `isTurnStarting` stays true until the task's state version is no
  * longer the one the send started from. A send that fails starts no turn: the
- * function `beginTurnStart()` returns takes that send back. `endTurnStart()` is
+ * function `beginTurnStart()` returns takes that send back, and only that one,
+ * since another may have been accepted at the same version. `endTurnStart()` is
  * for an accepted message the server then says it cannot run, which leaves the
  * version as it was.
  *
@@ -32,22 +35,20 @@ export function useTurnStart(task: OpenTask): {
 } {
   const taskRef = useRef(task)
   taskRef.current = task
-  const [sentFrom, setSentFrom] = useState<OpenTask | null>(null)
+  const [sends, setSends] = useState<OpenTask[]>([])
 
   const beginTurnStart = useCallback(() => {
-    const from = { ...taskRef.current }
-    setSentFrom(from)
-    return () => setSentFrom((latest) => (latest === from ? null : latest))
+    const send = { ...taskRef.current }
+    setSends((current) => [...current.filter((other) => isSameState(other, send)), send])
+    return () => setSends((current) => current.filter((other) => other !== send))
   }, [])
-  const endTurnStart = useCallback(() => setSentFrom(null), [])
+  const endTurnStart = useCallback(() => setSends([]), [])
 
-  const sendNotShown = sentFrom !== null
-    && task.taskId !== null
+  const sendNotShown = task.taskId !== null
     && task.stateVersion !== undefined
-    && sentFrom.taskId === task.taskId
-    && sentFrom.stateVersion === task.stateVersion
+    && sends.some((send) => isSameState(send, task))
   return {
-    isTurnStarting: sendNotShown || task.isResuming === true,
+    isTurnStarting: sendNotShown || task.isResuming,
     beginTurnStart,
     endTurnStart,
   }

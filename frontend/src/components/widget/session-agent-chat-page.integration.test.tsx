@@ -2837,6 +2837,36 @@ describe("SessionAgentChatPage continues from an earlier conversation", () => {
       await waitFor(() => expect(sentTypes(socket)).toEqual(["chat"]))
       expect(sentFrames(socket)[0]).toMatchObject({ message: "hi" })
     })
+
+    // This server takes no queued messages, so the question waits on the page
+    // for the whole turn.
+    it("leaves the earlier conversations open to the visitor while a question waits for the turn to end", async () => {
+      const socket = await mountWithHistory()
+      const showTask = (status: string, stateVersion: number) => {
+        const frame = taskInfo(41)
+        receive(socket, {
+          ...frame,
+          data: {
+            ...frame.data,
+            event_id: `task-info-41-${stateVersion}`,
+            data: { ...frame.data.data, status, state_version: stateVersion },
+          },
+        })
+      }
+      showTask("running", 1)
+      receive(socket, ATTACHED)
+      deliverOpenMessage("hi", { continueConversation: true })
+      await letItRun()
+      openEarlierConversation()
+      await letItRun()
+      expect(screen.getByRole("button", { name: "hand-over" })).toBeInTheDocument()
+      expect(chats(socket)).toEqual([])
+
+      showTask("completed", 2)
+
+      await waitFor(() => expect(chats(socket).map((frame) => frame.message)).toEqual(["hi"]))
+      expect(screen.queryByRole("button", { name: "hand-over" })).not.toBeInTheDocument()
+    })
   })
 
   describe("with the host page's initial message", () => {

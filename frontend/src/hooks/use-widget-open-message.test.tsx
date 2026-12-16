@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { useWidgetOpenMessage } from "./use-widget-open-message"
+import { useWidgetOpenMessage, W_TOO_MANY_WAITING } from "./use-widget-open-message"
 
 function stubParent() {
   const post = vi.fn()
@@ -143,5 +143,32 @@ describe("useWidgetOpenMessage", () => {
 
     expect(postedOfType(post, "open_message_ack")).toEqual([])
     expect(result.current.request).toBe(last)
+  })
+
+  it("keeps at most 20 waiting messages, warns about the rest, and takes more once one is gone", () => {
+    stubParent()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const { result } = renderHook(() => useWidgetOpenMessage({ enabled: true }))
+    for (let n = 1; n <= 22; n += 1) deliver(String(n), `Q${n}`, { continueConversation: true })
+    expect(warn.mock.calls).toEqual([[W_TOO_MANY_WAITING], [W_TOO_MANY_WAITING]])
+
+    act(() => { result.current.take(result.current.request!.seq) })
+    deliver("23", "Q23", { continueConversation: true })
+    const first = () => result.current.request
+    const order: string[] = []
+    for (let next = first(); next; next = first()) {
+      const { seq, message } = next
+      order.push(message)
+      act(() => { result.current.take(seq) })
+    }
+
+    expect(order).toEqual([...Array.from({ length: 19 }, (_, index) => `Q${index + 2}`), "Q23"])
+
+    // One that starts a new conversation replaces a full list too.
+    for (let n = 24; n <= 43; n += 1) deliver(String(n), `Q${n}`, { continueConversation: true })
+    deliver("44", "New")
+    expect(first()?.message).toBe("New")
+    expect(warn).toHaveBeenCalledTimes(2)
+    warn.mockRestore()
   })
 })

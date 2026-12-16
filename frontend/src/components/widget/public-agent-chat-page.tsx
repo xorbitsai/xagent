@@ -17,7 +17,7 @@ import { useWidgetOpenMessage, W_SEND_FAILED } from "@/hooks/use-widget-open-mes
 import { resolveReportedTimezone } from "@/hooks/use-websocket"
 import { usePublicFileAccessPolicy } from "@/contexts/file-access-context"
 import { VoiceCallStoreProvider } from "@/contexts/voice-call-store"
-import { classifyWidgetVoiceEvent, WIDGET_VOICE_BUSY_TASK_STATUSES, widgetVoiceAnswerRequestId } from "@/hooks/use-widget-voice-call"
+import { classifyWidgetVoiceEvent, WIDGET_BUSY_TASK_STATUSES, widgetAnswerRequestId } from "@/hooks/use-widget-voice-call"
 import { useI18n } from "@/contexts/i18n-context"
 import { uploadPublicChatFile } from "@/lib/public-chat-file-upload"
 import { normalizeUploadFileIds } from "@/lib/upload-file-ids"
@@ -459,7 +459,7 @@ function PublicConversationContent({
   const turnBusy = state.taskId === null
     ? isBootstrappingTask || isSendInFlight
     : state.isProcessing || isMessageDeliveryPending || !isConnected || isSendInFlight
-      || WIDGET_VOICE_BUSY_TASK_STATUSES.includes(taskStatus)
+      || WIDGET_BUSY_TASK_STATUSES.includes(taskStatus)
 
   // XagentWidget.open(message) from the host page starts a new conversation,
   // one message at a time. A message waits in the hook while any send is in
@@ -471,15 +471,16 @@ function PublicConversationContent({
   // so that handleSend already sees no conversation.
   // With continueConversation an open conversation is kept instead. The server
   // would put a message sent during a turn into the answer being written, so the
-  // message waits until no turn runs or is about to start, and until a restored
-  // conversation has shown its status. It is then sent as a typed one is, also
-  // as the answer when the task waits on a question. With the connection gone
-  // for good nothing more will show: the send fails and the visitor is told.
+  // message waits until no turn runs or is about to start, and until a new
+  // connection has replayed the conversation, which is what shows its status.
+  // It is then sent as a typed one is, also as the answer when the task waits on
+  // a question. With the connection gone for good nothing more will show: the
+  // send fails and the visitor is told.
   useEffect(() => {
     if (!openRequest) return
     if (!hasResolvedStoredTask || isBootstrappingTask || isSendInFlight) return
     const continued = openRequest.continueConversation && state.taskId !== null
-    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || taskStatus === "")) return
+    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || state.isHistoryLoading)) return
     if (!continued && state.taskId !== null) {
       if (resetIssuedForTaskIdRef.current !== state.taskId) {
         resetIssuedForTaskIdRef.current = state.taskId
@@ -490,7 +491,7 @@ function PublicConversationContent({
     resetIssuedForTaskIdRef.current = null
     if (!takeOpenRequest(openRequest.seq)) return
     openingTaskCreatedRef.current = false
-    const requestId = widgetVoiceAnswerRequestId(state.currentTask, state.taskId)
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
     handleSend(openRequest.message, requestId ? { metadata: { request_id: requestId } } : undefined, []).catch((error: unknown) => {
       console.warn(W_SEND_FAILED)
       // The notice the chat's input raises for its own failed send, from the
@@ -510,10 +511,10 @@ function PublicConversationContent({
     isTurnStarting,
     openRequest,
     state.currentTask,
+    state.isHistoryLoading,
     state.taskId,
     t,
     takeOpenRequest,
-    taskStatus,
     turnBusy,
   ])
 
@@ -536,7 +537,7 @@ function PublicConversationContent({
   // call's client message id, and answering the question the task is waiting
   // on (the same request id the conversation panel hands the composer).
   const sendSpoken = useCallback((text: string, clientMessageId: string) => {
-    const requestId = widgetVoiceAnswerRequestId(state.currentTask, state.taskId)
+    const requestId = widgetAnswerRequestId(state.currentTask, state.taskId)
     return handleSend(text, { clientMessageId, ...(requestId ? { metadata: { request_id: requestId } } : {}) }, [])
   }, [handleSend, state.currentTask, state.taskId])
   const openVoiceCall = useCallback(() => setVoiceOpen(true), [])

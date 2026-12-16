@@ -15,6 +15,7 @@ import {
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
 import { TeamReferenceConflictDialog } from "@/components/team/team-reference-conflict-dialog"
+import { TeamResourceUsage } from "@/components/team/team-resource-usage"
 
 import type { AppIntegration } from "./types"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
@@ -367,6 +368,21 @@ export function OfficialMcpSettingsDialog({
                   ? t('tools.mcp.sharing.shared')
                   : t('tools.mcp.sharing.teamTool')}
               {app.needs_config && ` · ${t('tools.mcp.sharing.needsConfig')}`}
+            </div>
+          )}
+
+          {/* Only a connector already shared with the viewer's team has a
+              usage list; a personal one has none and is never requested. */}
+          {inTeam && Number.isInteger(app.server_id) && app.shared === true && (
+            <div className="mb-4 w-full max-w-sm">
+              <TeamResourceUsage
+                key={`${app.transport === "custom_api" ? "custom_api" : "mcp"}:${app.server_id}`}
+                source={{
+                  kind: "connector",
+                  connectorType: app.transport === "custom_api" ? "custom_api" : "mcp",
+                  connectorId: app.server_id as number,
+                }}
+              />
             </div>
           )}
 

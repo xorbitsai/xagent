@@ -613,4 +613,78 @@ describe("KnowledgeBasePage", () => {
 
     expect(screen.getAllByText("teamReferences.shareHint")).toHaveLength(1)
   })
+
+  describe("team usage list", () => {
+    function usageCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))
+    }
+
+    function mockCollections(collections: unknown[], usage?: unknown) {
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url === "http://api.local/api/kb/collections") {
+          return Promise.resolve(createJsonResponse({ collections }))
+        }
+        if (url === "http://api.local/api/knowledge-bases/shared/usage") {
+          return Promise.resolve(createJsonResponse(
+            usage ?? { references: [], has_hidden_references: false },
+          ))
+        }
+        throw new Error(`Unhandled apiRequest: ${url}`)
+      })
+    }
+
+    const SHARED = { ...ONE_COLLECTION.collections[0], name: "shared", ownership: "team", can_delete: true }
+
+    it("requests only when the list is expanded, and not again while open", async () => {
+      mockCollections([SHARED], {
+        references: [{ id: 3, name: "Helper", status: "published", visibility: "team", origin: null }],
+        has_hidden_references: true,
+      })
+      render(<KnowledgeBasePage />)
+      await screen.findByText("shared")
+      expect(usageCalls()).toHaveLength(0)
+
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+
+      expect(await screen.findByRole("link", { name: "Helper" })).toHaveAttribute("href", "/build/3")
+      expect(screen.getByText("teamReferences.usage.hidden")).toBeInTheDocument()
+      expect(usageCalls().map(([url]) => url)).toEqual([
+        "http://api.local/api/knowledge-bases/shared/usage",
+      ])
+    })
+
+    it("collapses on a second click and does not open the detail drawer", async () => {
+      mockCollections([SHARED])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("shared")
+
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      await screen.findByText("teamReferences.usage.none")
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.hide" }))
+
+      expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
+      expect(screen.queryByTestId("kb-detail")).toBeNull()
+    })
+
+    it("offers no usage entry for a personal knowledge base", async () => {
+      mockCollections([{ ...ONE_COLLECTION.collections[0], name: "mine" }])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("mine")
+      expect(screen.queryByRole("button", { name: "teamReferences.usage.show" })).toBeNull()
+      expect(usageCalls()).toHaveLength(0)
+    })
+
+    it("offers no usage entry outside a team", async () => {
+      authMock.inTeam = false
+      try {
+        mockCollections([SHARED])
+        render(<KnowledgeBasePage />)
+        await screen.findByText("shared")
+        expect(screen.queryByRole("button", { name: "teamReferences.usage.show" })).toBeNull()
+        expect(usageCalls()).toHaveLength(0)
+      } finally {
+        authMock.inTeam = true
+      }
+    })
+  })
 })

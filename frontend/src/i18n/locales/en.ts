@@ -2705,6 +2705,15 @@ Build when you need.`,
     sameNameNotice: "The team has connectors with the same name: {names}. Rename one of them, then make this one personal.",
     changedNotice: "The list changed while you were confirming. Please review it again.",
     close: "Close",
+    usage: {
+      loading: "Checking which team agents use this...",
+      unavailable: "Could not load the team agents using this right now.",
+      none: "No team agents are using this right now.",
+      title: "Used by {count} team agents",
+      hidden: "Other agents visible only to admins are also using this.",
+      show: "Show team agents using this",
+      hide: "Hide team agents",
+    },
   },
   kb: {
     migration: {

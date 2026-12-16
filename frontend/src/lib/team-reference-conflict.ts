@@ -64,7 +64,7 @@ function isId(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value)
 }
 
-function parseReference(value: unknown): TeamAgentReference | null {
+export function parseReference(value: unknown): TeamAgentReference | null {
   if (!isRecord(value)) return null
   const { id, name, status, visibility, origin, leaves_no_tools } = value
   if (

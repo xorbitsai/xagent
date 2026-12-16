@@ -334,7 +334,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Admin viewing another user's agent: writes are owner-only, so the whole
   // builder is locked and Save/Publish/AI-assistant are hidden (#783 follow-up).
   const [readOnly, setReadOnly] = useState(false)
-  // Bumped after a rollback so the edit-mode load reads the agent again.
+  // Bumped by requestReload() (after a rollback, and by Retry) so the edit-mode
+  // load reads the agent again.
   const [agentReloadKey, setAgentReloadKey] = useState(0)
   const isFirstRender = useRef(true)
   const modelSectionRef = useRef<HTMLDivElement>(null)
@@ -902,7 +903,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // the load that follows entering a created agent), saving it, or waiting for
   // a rollback request to answer, the form is about to be replaced, so pushes
   // wait in order. When a load fails and the form belongs to some other agent,
-  // they keep waiting for Retry instead of being applied to the wrong form.
+  // or the page itself asked for that load (after a rollback, or Retry) and so
+  // knows the form is out of date, they keep waiting for Retry instead of being
+  // applied to a form that must not be saved.
   // Each of these has its own flag, cleared only when that one thing ends.
   // Pushes go in only when none of these is pending, whichever of them ends
   // last lets them in.
@@ -915,6 +918,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // A rollback request is in flight: it either ends in a reload (which takes
   // over the wait) or ends without rolling back (which lets the pushes in).
   const rollbackInFlightRef = useRef(false)
+  // The page asked to read the agent again (requestReload) and no load has
+  // succeeded since: the form holds content the page knows is out of date, so
+  // a failed load must not let anything into it or let it be saved.
+  const reloadRequestedRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
@@ -940,7 +947,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     rollbackInFlightRef.current = pending
     if (!pending) flushPendingPushesIfIdle()
   }
+  // Set by the load effect: makes the load it started in flight stop counting.
+  const cancelLoadRef = useRef(() => {})
   const requestReload = () => {
+    // A load already in flight stays valid until the effect cleanup runs after
+    // the next render; if it succeeded in that gap it would clear the mark
+    // below and let the waiting pushes into a form the reload is about to
+    // replace. Invalidate it now.
+    cancelLoadRef.current()
+    reloadRequestedRef.current = true
     loadInFlightRef.current = true
     loadFailedRef.current = false
     setLoadFailed(false)
@@ -956,16 +971,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     // agents) before its async fetches resolve, so a late response can't
     // clobber the current agent's state.
     let active = true
+    cancelLoadRef.current = () => {
+      active = false
+    }
 
     const loadAgent = async () => {
-      // A failed load leaves the form with its previous content: that is fine
-      // for the same agent (the waiting pushes go into it), not for another.
+      // A failed load leaves the form with its previous content. That content
+      // is usable only if it is this agent's and the page did not ask for this
+      // load to replace it; otherwise the page waits for Retry.
       const settleFailedLoad = () => {
         loadInFlightRef.current = false
-        // The form still belongs to this agent, so the pushes go into it
-        // (unless a save or rollback request is still in flight; the end of
-        // the last one lets them in).
-        if (String(originalDataRef.current?.id) === localAgentId) {
+        // The pushes go into the form (unless a save or rollback request is
+        // still in flight; the end of the last one lets them in).
+        if (!reloadRequestedRef.current && String(originalDataRef.current?.id) === localAgentId) {
           flushPendingPushesIfIdle()
         } else {
           loadFailedRef.current = true
@@ -982,6 +1000,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         if (response.ok) {
           const agent = await response.json()
           if (!active) return
+          reloadRequestedRef.current = false
           setOriginalData(agent)
           setReadOnly(agent.can_edit === false)
           // Every load replaces all four slots, an empty `models` included,
@@ -1475,7 +1494,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     })
   }
 
-  // Edits to the fields the load effect sets again; the reload after a rollback discards them.
+  // Edits to the fields the load effect sets again; a reload (after a rollback, or Retry) discards them.
   const reloadedFieldsDirty = useMemo(() => {
     if (!originalData) return false
 
@@ -1500,7 +1519,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     // Compare logo removal. logoRemoved only counts as a change if the agent
     // actually had a logo to remove - e.g. upload-then-remove on a logo-less
     // agent is a net no-op. A chosen logo file is compared outside this memo:
-    // the reload after a rollback keeps it.
+    // a reload (after a rollback, or Retry) keeps it.
     if (logoRemoved && originalData.logo_url) return true
 
     // Compare arrays
@@ -1551,7 +1570,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current)
   const publishBlockedByEdits =
     isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited
-  // What the rollback confirmation warns about: edits its reload discards.
+  // What the rollback confirmation and Retry warn about: edits a reload discards.
   // A chosen logo file and the host's settings draft survive the reload, and
   // the seeded general model is not an edit, as for Publish.
   const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
@@ -2223,11 +2242,18 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
   const LeftPanel = (
     <div className="p-6 space-y-8 min-h-full bg-card/50">
-      {/* The form still belongs to another agent (or to none): saving it would write the wrong content. */}
+      {/* The form belongs to another agent (or to none), or holds content the page knows is out of date: saving it would write the wrong content. */}
       {loadFailed && (
         <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
           <span>{t("builds.editor.loadFailed.message")}</span>
-          <Button size="sm" variant="outline" onClick={requestReload}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              if (reloadDiscardsEdits && !window.confirm(t("builds.editor.loadFailed.discardConfirm"))) return
+              requestReload()
+            }}
+          >
             {t("builds.editor.loadFailed.retry")}
           </Button>
         </div>

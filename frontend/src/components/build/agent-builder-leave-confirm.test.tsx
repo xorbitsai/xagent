@@ -699,16 +699,105 @@ describe("assistant edits to the open agent go into the form, not the database",
     expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
   })
 
-  it("a reload that fails keeps the form of the same agent and applies the waiting pushes to it", async () => {
+  it("a reload the page asked for that fails keeps the pushes out of the old form and Update off until Retry loads the agent", async () => {
     await open()
     const held = holdReads()
     await startReload()
     push({ name: "waiting" })
 
     await act(async () => held[0](new Response("boom", { status: 500 })))
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toBeInTheDocument()
+    expect(updateButton()).toBeDisabled()
+    push({ description: "after the failure" })
+    expect(screen.queryByDisplayValue("after the failure")).not.toBeInTheDocument()
 
+    fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+    await act(async () => held[1](new Response("boom", { status: 500 })))
+    expect(screen.getByRole("alert")).toBeInTheDocument()
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+    await act(async () => held[2]())
     expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+    expect(screen.getByDisplayValue("after the failure")).toBeInTheDocument()
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    unsaved()
+  })
+
+  it("a load still in flight when a reload is requested cannot clear the mark by succeeding in the gap before its cleanup", async () => {
+    await open()
+    const held = holdReads()
+    await startReload()
+    push({ name: "waiting" })
+
+    // The older load (held[0]) succeeds after the page asks to read again but
+    // before React renders and runs the effect cleanup that would stop it.
+    await act(async () => {
+      historyProps.current!.onRolledBack()
+      held[0]()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await waitFor(() => expect(held.length).toBe(2))
+    await act(async () => held[1](new Response("boom", { status: 500 })))
+
+    expect(screen.getByRole("alert")).toBeInTheDocument()
+    expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
+    expect(updateButton()).toBeDisabled()
+  })
+
+  it.each([
+    ["no reload asked for before", false],
+    ["after a reload that succeeded", true],
+  ])("a load the page did not ask for that fails (%s) puts the pushes into the form and keeps it usable", async (_l, reloadedBefore) => {
+    installApi({ models: { general: 7 } })
+    const view = render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    const held = holdReads()
+    if (reloadedBefore) {
+      await startReload()
+      await act(async () => held[0]())
+    }
+    const n = held.length
+    // A change of the signed-in user's admin flag reads the agent again by itself.
+    authUser.current = { id: "1", is_admin: true }
+    view.rerender(<AgentBuilder agentId={AGENT_ID} />)
+    await waitFor(() => expect(held.length).toBe(n + 1))
+    push({ name: "waiting" })
+
+    await act(async () => held[n](new Response("boom", { status: 500 })))
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
+    unsaved()
+  })
+
+  it.each([
+    ["nothing typed", false, true, 0],
+    ["typed text, declined", true, false, 1],
+    ["typed text, accepted", true, true, 1],
+  ])("Retry asks before discarding the form's unsaved edits: %s", async (_l, typed, accept, asks) => {
+    await open()
+    const held = holdReads()
+    await startReload()
+    await act(async () => held[0](new Response("boom", { status: 500 })))
+    if (typed) fireEvent.change(nameBox(), { target: { value: "typed" } })
+    confirmSpy.mockClear()
+    confirmSpy.mockReturnValue(accept)
+
+    fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
+
+    expect(confirmSpy).toHaveBeenCalledTimes(asks)
+    if (asks) expect(confirmSpy).toHaveBeenCalledWith("builds.editor.loadFailed.discardConfirm")
+    expect(held.length).toBe(accept ? 2 : 1)
+    if (!accept) {
+      expect(screen.getByDisplayValue("typed")).toBeInTheDocument()
+      expect(screen.getByRole("alert")).toBeInTheDocument()
+    } else if (typed) {
+      await act(async () => held[1]())
+      expect(screen.queryByDisplayValue("typed")).not.toBeInTheDocument()
+      expect(screen.getByDisplayValue("Seed Test Agent")).toBeInTheDocument()
+    }
   })
 
   it("a reload that finds the agent gone drops the waiting pushes", async () => {
@@ -1072,7 +1161,7 @@ describe("assistant edits that wait while loads, rollbacks and saves overlap", (
   it.each([
     ["first load", "succeeds", undefined],
     ["reload after a rollback", "succeeds", undefined],
-    ["reload after a rollback", "fails but the form is the same agent's", new Response("boom", { status: 500 })],
+    ["reload after a rollback", "fails", new Response("boom", { status: 500 })],
   ] as const)(
     "a %s that %s before the rollback request answers does not let the push in",
     async (kind, _outcome, loadResponse) => {
@@ -1082,6 +1171,9 @@ describe("assistant edits that wait while loads, rollbacks and saves overlap", (
       await act(async () => srv.reads[0](loadResponse))
       await settle()
       expect(inForm("waiting")).toBe(false)
+      // A failed reload after a rollback leaves the form from before it, so the
+      // failure message is up. (The open rollback dialog hides it from roles.)
+      expect(screen.queryByText("builds.editor.loadFailed.message") !== null).toBe(loadResponse !== undefined)
 
       await act(async () => srv.rollbacks[rollback]())
       await waitFor(() => expect(srv.reads.length).toBe(2))

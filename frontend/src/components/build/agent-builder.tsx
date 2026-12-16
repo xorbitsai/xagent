@@ -931,12 +931,14 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if (pageBusy()) return
     flushPendingPushes()
   }
-  // The rollback request ended without rolling back: no reload is coming from
-  // it, so the waiting pushes go into the form as it is, unless a load or a
-  // save is still pending (the end of that one lets them in).
-  const settleRollbackFailed = () => {
-    rollbackInFlightRef.current = false
-    flushPendingPushesIfIdle()
+  // The rollback request was sent, or has ended. A rollback has already
+  // started its reload by the time its end is reported (onRolledBack comes
+  // first), so that reload keeps the pushes waiting. An end without a rollback
+  // starts no reload: the waiting pushes go into the form as it is, unless a
+  // load or a save is still pending (the end of that one lets them in).
+  const setRollbackPending = (pending: boolean) => {
+    rollbackInFlightRef.current = pending
+    if (!pending) flushPendingPushesIfIdle()
   }
   const requestReload = () => {
     loadInFlightRef.current = true
@@ -3239,18 +3241,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
           hasUnsavedChanges={reloadDiscardsEdits}
-          onRolledBack={() => {
-            // Neither line below lets the waiting pushes in. The reload that
-            // starts here does, when it ends.
-            requestReload()
-            rollbackInFlightRef.current = false
-          }}
-          onRollbackStarted={() => {
-            // Pushes made while the request is in flight wait for its answer,
-            // whatever else is loading at the same time.
-            rollbackInFlightRef.current = true
-          }}
-          onRollbackFailed={settleRollbackFailed}
+          // The reload that starts here lets the waiting pushes in when it ends.
+          onRolledBack={requestReload}
+          // Pushes made while the request is in flight wait for its answer,
+          // whatever else is loading at the same time.
+          onRollbackPendingChange={setRollbackPending}
         />
       )}
 

@@ -203,8 +203,7 @@ vi.mock("@/components/file/file-attachment", () => ({
 }))
 type HistoryProps = {
   onRolledBack: () => void
-  onRollbackStarted: () => void
-  onRollbackFailed: () => void
+  onRollbackPendingChange: (pending: boolean) => void
 }
 const historyProps = vi.hoisted(() => ({ current: null as null | HistoryProps }))
 // Most tests call the panel's callbacks directly; the ones about overlapping
@@ -725,13 +724,17 @@ describe("assistant edits to the open agent go into the form, not the database",
     await open()
     const held = holdReads()
     await openHistory()
-    act(() => historyProps.current!.onRollbackStarted())
+    act(() => historyProps.current!.onRollbackPendingChange(true))
     backToForm()
 
     push({ name: "waiting" })
     expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
 
-    act(() => historyProps.current!.onRolledBack())
+    // The dialog's order on a rollback: the reload starts, then the request ends.
+    act(() => {
+      historyProps.current!.onRolledBack()
+      historyProps.current!.onRollbackPendingChange(false)
+    })
     await act(async () => held[0]())
 
     expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
@@ -742,7 +745,7 @@ describe("assistant edits to the open agent go into the form, not the database",
     render(<AgentBuilder agentId={AGENT_ID} />)
     await loaded()
     await openHistory()
-    act(() => historyProps.current!.onRollbackStarted())
+    act(() => historyProps.current!.onRollbackPendingChange(true))
     backToForm()
     push({ name: "waiting" })
     expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
@@ -764,11 +767,11 @@ describe("assistant edits to the open agent go into the form, not the database",
   it("a rollback that fails puts the waiting push into the form as it is", async () => {
     await open()
     await openHistory()
-    act(() => historyProps.current!.onRollbackStarted())
+    act(() => historyProps.current!.onRollbackPendingChange(true))
     backToForm()
     push({ name: "waiting" })
 
-    act(() => historyProps.current!.onRollbackFailed())
+    act(() => historyProps.current!.onRollbackPendingChange(false))
 
     expect(screen.getByDisplayValue("waiting")).toBeInTheDocument()
   })
@@ -815,11 +818,11 @@ describe("assistant edits to the open agent go into the form, not the database",
     fireEvent.click(updateButton())
     await screen.findByText("builds.editor.header.updating")
     await openHistory()
-    act(() => historyProps.current!.onRollbackStarted())
+    act(() => historyProps.current!.onRollbackPendingChange(true))
     backToForm()
     push({ name: "from assistant" })
 
-    act(() => historyProps.current!.onRollbackFailed())
+    act(() => historyProps.current!.onRollbackPendingChange(false))
     expect(screen.queryByDisplayValue("from assistant")).not.toBeInTheDocument()
 
     await act(async () => save.release())

@@ -4879,20 +4879,23 @@ def _generic_oauth_login(
         #
         # prompt=consent alone does not show the account chooser: with one
         # Google session in the browser, Google goes straight to that
-        # account's consent screen. A first connect therefore adds
-        # select_account (prompt is space-delimited). The forced-consent
-        # retry keeps consent alone, since the user just picked the account
-        # on the request it restarts.
-        if (
-            google_shared_mode
-            and google_shared_has_refresh_token
-            and not force_google_consent
-        ):
-            params["prompt"] = "select_account"
-        elif force_google_consent:
-            params["prompt"] = "consent"
-        else:
-            params["prompt"] = "select_account consent"
+        # account's consent screen. Every connect without a reusable shared
+        # token (with shared grants off, that is every connect and
+        # reconnect) therefore adds select_account (prompt is
+        # space-delimited). The forced-consent retry keeps consent alone so
+        # the user is not asked to pick an account twice in a row; it sends
+        # no login_hint, so with several Google sessions it is not pinned to
+        # the account picked on the request it restarts.
+        # google_shared_has_refresh_token is only ever set in shared mode.
+        params["prompt"] = (
+            "consent"
+            if force_google_consent
+            else (
+                "select_account"
+                if google_shared_has_refresh_token
+                else "select_account consent"
+            )
+        )
     if provider.lower() == "github":
         # GitHub signs in the browser's sole GitHub session without asking;
         # select_account forces its account picker.

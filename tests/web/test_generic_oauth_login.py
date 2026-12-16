@@ -797,15 +797,20 @@ GOOGLE_APP_IDS = sorted(
 )
 
 
+@pytest.mark.parametrize("shared_grants", [False, True])
 @pytest.mark.parametrize("app_id", [None, *GOOGLE_APP_IDS])
-def test_google_first_connect_shows_account_picker_and_consent(
-    db_session, monkeypatch, app_id
+def test_google_connect_without_reusable_token_shows_account_picker_and_consent(
+    db_session, monkeypatch, app_id, shared_grants
 ):
     """prompt=consent alone skips Google's account chooser when the browser
-    has one Google session, so a first connect must also ask for
-    select_account."""
+    has one Google session, so any connect or reconnect without a reusable
+    shared refresh token must also ask for select_account. With shared
+    grants on and no existing grant this is the production first connect."""
     db, user = db_session
     monkeypatch.setenv("XAGENT_GOOGLE_RESTRICTED_SCOPES_ENABLED", "true")
+    monkeypatch.setenv(
+        "XAGENT_GOOGLE_SHARED_OAUTH_GRANTS_ENABLED", str(shared_grants).lower()
+    )
     if app_id is not None:
         app_row = get_builtin_public_mcp_app(app_id)
         assert app_row is not None
@@ -828,6 +833,10 @@ def test_google_first_connect_shows_account_picker_and_consent(
 
     qs = parse_qs(urlparse(_location(resp)).query)
     assert qs.get("prompt") == ["select_account consent"]
+    # Shared mode needs an app; make sure the shared cases really take it.
+    expect_shared_mode = shared_grants and app_id is not None
+    state = verify_token(qs["state"][0])
+    assert bool(state.get("google_shared_mode")) is expect_shared_mode
 
 
 def test_github_connector_login_sets_prompt_select_account(db_session):

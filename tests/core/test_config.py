@@ -5800,3 +5800,52 @@ class TestFetchWebContentBudgetConfig:
         for bad in ("abc", "999", "-5"):
             monkeypatch.setenv("XAGENT_FETCH_WEB_CONTENT_MAX_CHARS", bad)
             assert config.get_fetch_web_content_max_chars() == 12_000
+
+
+class TestWebFetchUserAgentsConfig:
+    @pytest.fixture(autouse=True)
+    def _clear_env(self, monkeypatch):
+        monkeypatch.delenv("XAGENT_WEB_FETCH_USER_AGENT", raising=False)
+        monkeypatch.delenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", raising=False)
+
+    def test_default_tries_browser_like_then_named_client(self):
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+            config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT,
+        )
+        assert "AppleWebKit" in config.DEFAULT_WEB_FETCH_USER_AGENT
+        assert "XagentBot" in config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT
+
+    def test_overrides_are_used_trimmed(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "  FirstBot/1.0  ")
+        monkeypatch.setenv(
+            "XAGENT_WEB_FETCH_FALLBACK_USER_AGENT",
+            " Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai) ",
+        )
+        assert config.get_web_fetch_user_agents() == (
+            "FirstBot/1.0",
+            "Mozilla/5.0 (compatible; HiTobyBot/1.0; +https://hitoby.ai)",
+        )
+
+    @pytest.mark.parametrize("value", ["off", "OFF", " Off "])
+    def test_fallback_off_sends_only_the_first(self, monkeypatch, value):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", value)
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+        )
+
+    def test_fallback_equal_to_first_is_not_tried_twice(self, monkeypatch):
+        monkeypatch.setenv("XAGENT_WEB_FETCH_USER_AGENT", "SameBot/1.0")
+        monkeypatch.setenv("XAGENT_WEB_FETCH_FALLBACK_USER_AGENT", "SameBot/1.0")
+        assert config.get_web_fetch_user_agents() == ("SameBot/1.0",)
+
+    @pytest.mark.parametrize(
+        "env", ["XAGENT_WEB_FETCH_USER_AGENT", "XAGENT_WEB_FETCH_FALLBACK_USER_AGENT"]
+    )
+    @pytest.mark.parametrize("value", ["", "   ", "Bot\r\nX-Injected: 1", "Bøt/1.0"])
+    def test_blank_or_unsendable_value_keeps_the_default(self, monkeypatch, env, value):
+        monkeypatch.setenv(env, value)
+        assert config.get_web_fetch_user_agents() == (
+            config.DEFAULT_WEB_FETCH_USER_AGENT,
+            config.DEFAULT_WEB_FETCH_FALLBACK_USER_AGENT,
+        )

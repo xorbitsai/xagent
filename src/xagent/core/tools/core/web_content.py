@@ -14,6 +14,7 @@ import html2text
 import httpx
 from bs4 import BeautifulSoup
 
+from ....config import get_web_fetch_user_agents
 from ...utils.egress_proxy import get_proxy_url as get_proxy_url
 from ...utils.egress_proxy import get_trusted_proxy_url as get_trusted_proxy_url
 from ...utils.public_network_proxy import PublicNetworkEgressProxy
@@ -22,7 +23,6 @@ from .search_result_pages import search_result_page_refusal
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 DEFAULT_MAX_CONTENT_BYTES = 10 * 1024 * 1024
 MAX_DISCOVERED_ASSETS = 50
 # Page furniture that carries no answer text. Dropped only when the caller asks
@@ -49,6 +49,11 @@ FINAL_SLICE_NOTICE = "\n\n[End of page: showing characters {start}-{end} of {tot
 # Statuses a site returns when it refuses an automated client rather than
 # because the page is missing or the fetcher failed.
 SITE_BLOCKED_STATUS_CODES = frozenset({401, 403, 429, 451})
+# Statuses after which a fetch is retried once with the fallback User-Agent
+# (see config.get_web_fetch_user_agents). Not 429: another request at once
+# only adds to the rate limit. Not 451: the refusal is legal, not about the
+# client.
+USER_AGENT_RETRY_STATUS_CODES = frozenset({401, 403})
 SITE_BLOCKED_HINT = (
     "The site refused automated access; this is a restriction on the site's "
     "side, not a failure of this tool. Do not retry this URL. Tell the user "
@@ -211,6 +216,22 @@ async def public_fetch_client(
             await gate.close()
 
 
+def record_response_statuses(client: httpx.AsyncClient) -> list[int]:
+    """Record the status code of every response ``client`` receives.
+
+    httpx calls a response hook once a response has been fetched and before
+    its body is read, so an empty list after a failed request means the
+    request got no HTTP response at all.
+    """
+    statuses: list[int] = []
+
+    async def record(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
+    client.event_hooks["response"] = [*client.event_hooks["response"], record]
+    return statuses
+
+
 class WebContentFetcher:
     """Fetch webpages and convert readable HTML content to markdown."""
 
@@ -239,13 +260,61 @@ class WebContentFetcher:
 
         logger.info("Fetching webpage content from: %s", url)
 
-        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        user_agents = get_web_fetch_user_agents()
+        result = await self._fetch_once(
+            url,
+            user_agents[0],
+            include_assets=include_assets,
+            asset_query=asset_query,
+            trim_boilerplate=trim_boilerplate,
+        )
+        for fallback_user_agent in user_agents[1:]:
+            if result.status_code not in USER_AGENT_RETRY_STATUS_CODES:
+                break
+            logger.info(
+                "HTTP %s for %s; retrying with the fallback User-Agent",
+                result.status_code,
+                url,
+            )
+            result = await self._fetch_once(
+                url,
+                fallback_user_agent,
+                include_assets=include_assets,
+                asset_query=asset_query,
+                trim_boilerplate=trim_boilerplate,
+                refusal=result,
+            )
+        if (
+            result.error
+            and result.status_code is not None
+            and result.status_code >= 400
+        ):
+            logger.error("Webpage fetch failed: %s", result.error)
+        return result
+
+    async def _fetch_once(
+        self,
+        url: str,
+        user_agent: str,
+        *,
+        include_assets: bool,
+        asset_query: str | None,
+        trim_boilerplate: bool,
+        refusal: WebContentFetchResult | None = None,
+    ) -> WebContentFetchResult:
+        """Fetch ``url`` once with ``user_agent``.
+
+        On the retry, ``refusal`` is the first attempt's result. It is
+        returned if this attempt gets no HTTP response at all.
+        """
+        statuses: list[int] = []
         try:
             async with public_fetch_client(self._proxy_url) as client:
+                statuses = record_response_statuses(client)
                 response = await fetch_public_http_bytes(
                     client,
                     url,
-                    headers=headers,
+                    headers={"User-Agent": user_agent},
                     timeout=10,
                     max_content_bytes=self._max_content_bytes,
                     via_proxy=bool(self._proxy_url),
@@ -302,7 +371,6 @@ class WebContentFetcher:
             blocked_by_site = _is_site_blocked_response(e.response)
             if blocked_by_site:
                 error = f"{error}. {SITE_BLOCKED_HINT}"
-            logger.error("Webpage fetch failed: %s", error)
             return WebContentFetchResult(
                 url=url,
                 content="",
@@ -311,6 +379,22 @@ class WebContentFetcher:
                 blocked_by_site=blocked_by_site,
             )
         except httpx.RequestError as e:
+            if refusal is not None and not statuses:
+                # Some sites give a client that names itself no answer at all
+                # (they drop or hang the connection). The refusal already says
+                # the site blocks automated access; a network error would hide
+                # that and invite another try. Only when no response arrived:
+                # a failure after one (reading its body, or the next hop of a
+                # redirect) means the site did answer this client, and is
+                # reported as the error it is.
+                logger.info(
+                    "No HTTP response to the fallback User-Agent for %s (%r); "
+                    "reporting the HTTP %s refusal",
+                    url,
+                    e,
+                    refusal.status_code,
+                )
+                return refusal
             error = f"Network error for {url}: {str(e)}"
             logger.error("Webpage fetch failed: %s", error)
             return WebContentFetchResult(url=url, content="", error=error)

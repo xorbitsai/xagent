@@ -153,6 +153,7 @@ def test_v1_patch_stores_and_clears_a_value_and_a_repeat_writes_nothing() -> Non
     assert _column(agent_id) == "medium"
     changed = _version_count(agent_id)
     assert _v1(agent_id, {"reasoning_effort": "medium"}).status_code == 200
+    assert _version_count(agent_id) == changed
     cleared = _v1(agent_id, {"reasoning_effort": "default"})
 
     assert changed > base

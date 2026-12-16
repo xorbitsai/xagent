@@ -146,6 +146,7 @@ async def test_update_of_another_agent_is_written_and_the_open_agent_stays(
     )
 
     assert result["status"] == "success"
+    assert result["proposed"] is None
     assert _row(session_local, other_id)[1] == "new"
     assert _versions(session_local, other_id)[-1][2] == "builder_tool"
     if page is not None:
@@ -164,6 +165,7 @@ async def test_a_no_op_update_of_another_agent_never_changes_the_open_agent(
     )
 
     assert result["status"] == "success"
+    assert result["proposed"] is None
     assert page.agent_id == open_id
 
 
@@ -301,6 +303,7 @@ async def test_update_errors_ignore_the_page_agent(
     )
 
     assert result["status"] == "error"
+    assert result["proposed"] is None
     assert message in result["message"]
     assert _row(session_local, open_id) == before
 

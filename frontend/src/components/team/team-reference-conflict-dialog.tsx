@@ -41,7 +41,8 @@ export function TeamReferenceConflictDialog({
   const { t } = useI18n()
   // A same-named team connector makes a bulk removal ambiguous, so the server
   // refuses it and the administrator has to rename one of them first.
-  const canDetach = conflict !== null && conflict.sameNameConnectors.length === 0
+  const hasSameName = (conflict?.sameNameConnectors.length ?? 0) > 0
+  const canDetach = conflict !== null && !hasSameName
 
   const handleOpenChange = (open: boolean) => {
     if (!isSubmitting) onOpenChange(open)
@@ -61,7 +62,11 @@ export function TeamReferenceConflictDialog({
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
               <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             </div>
-            <AlertDialogTitle>{t(canDetach ? "teamReferences.detachTitle" : "teamReferences.title")}</AlertDialogTitle>
+            {/* Not keyed on canDetach: the title stays on screen while the dialog
+                closes, after the conflict is already cleared. */}
+            <AlertDialogTitle>
+              {t(hasSameName ? "teamReferences.title" : "teamReferences.detachTitle")}
+            </AlertDialogTitle>
           </div>
           <AlertDialogDescription asChild>
             <div className="space-y-4 text-left">

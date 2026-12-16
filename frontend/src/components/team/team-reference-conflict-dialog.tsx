@@ -61,17 +61,19 @@ export function TeamReferenceConflictDialog({
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
               <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             </div>
-            <AlertDialogTitle>{t("teamReferences.title")}</AlertDialogTitle>
+            <AlertDialogTitle>{t(canDetach ? "teamReferences.detachTitle" : "teamReferences.title")}</AlertDialogTitle>
           </div>
           <AlertDialogDescription asChild>
             <div className="space-y-4 text-left">
               {conflict ? (
                 <>
                   <p>
-                    {t("teamReferences.description", {
-                      count: conflict.references.length,
-                      name: resourceName,
-                    })}
+                    {t(
+                      canDetach
+                        ? "teamReferences.detachDescription"
+                        : "teamReferences.description",
+                      { count: conflict.references.length, name: resourceName },
+                    )}
                   </p>
 
                   {conflict.code === "team_agent_references_changed" ? (

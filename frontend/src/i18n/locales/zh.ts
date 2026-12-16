@@ -2685,6 +2685,9 @@ const zh = {
     shareHint: "设为团队后，要转回个人需要先把它从团队 agent 中移除（转回个人时可以一键完成）。",
     title: "请先从这些团队 agent 中移除",
     description: "以下 {count} 个团队 agent 正在使用 {name}，转回个人前需要先把它从这些 agent 中移除。",
+    detachTitle: "仍有团队 agent 在使用",
+    detachDescription: "以下 {count} 个团队 agent 正在使用 {name}。转回个人会把 {name} 从这些 agent 中移除。",
+    stillUsed: "{name} 未转回个人，因为仍有团队 agent 在使用它。",
     listLabel: "正在使用此资源的团队 agent",
     labels: {
       published: "已发布",

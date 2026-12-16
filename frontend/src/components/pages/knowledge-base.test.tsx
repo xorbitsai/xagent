@@ -818,6 +818,43 @@ describe("KnowledgeBasePage", () => {
       )
     })
 
+    it.each([
+      ["a success", createStatusResponse(204)],
+      ["a refusal", createStatusResponse(409, conflictBody([ref(40, "Agent of other")]))],
+    ])("keeps the list shown for one knowledge base when another gets %s", async (_name, reply) => {
+      const team = TEAM_COLLECTION.collections[0]
+      let answerOther!: (response: unknown) => void
+      const other = new Promise((resolve) => {
+        answerOther = resolve
+      })
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url === "http://api.local/api/kb/collections") {
+          return Promise.resolve(
+            createJsonResponse({ collections: [team, { ...team, name: "other" }] }),
+          )
+        }
+        if (url === "http://api.local/api/knowledge-bases/other/demote-personal") return other
+        if (url === DEMOTE_URL) {
+          return Promise.resolve(createStatusResponse(409, conflictBody([ref(12, "A")])))
+        }
+        throw new Error("Unhandled apiRequest: " + url)
+      })
+      render(<KnowledgeBasePage />)
+      await screen.findByText("other")
+      const [demo, otherButton] = screen.getAllByTitle("kb.ownership.makePersonal")
+      fireEvent.click(otherButton)
+      fireEvent.click(demo)
+      await screen.findByRole("link", { name: "A" })
+
+      answerOther(reply)
+
+      await waitFor(() =>
+        expect(toastSuccessMock.mock.calls.length + toastErrorMock.mock.calls.length).toBe(1),
+      )
+      expect(screen.getByRole("link", { name: "A" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent of other")).toBeNull()
+    })
+
     it("does not request a usage list that is not open", async () => {
       await openList([createStatusResponse(500, { detail: "boom" })])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))

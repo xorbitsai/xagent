@@ -52,7 +52,11 @@ function conflict(overrides: Partial<TeamReferenceConflict> = {}): TeamReference
 function renderDialog(
   value: TeamReferenceConflict | null,
   resourceKind: "connector" | "knowledge_base" = "connector",
-  extra: { isSubmitting?: boolean; onConfirmDetach?: (ids: number[]) => void } = {},
+  extra: {
+    isSubmitting?: boolean
+    onOpenChange?: (open: boolean) => void
+    onConfirmDetach?: (ids: number[]) => void
+  } = {},
 ) {
   return render(
     <TeamReferenceConflictDialog
@@ -60,7 +64,7 @@ function renderDialog(
       resourceKind={resourceKind}
       resourceName="Slack"
       isSubmitting={extra.isSubmitting ?? false}
-      onOpenChange={vi.fn()}
+      onOpenChange={extra.onOpenChange ?? vi.fn()}
       onConfirmDetach={extra.onConfirmDetach ?? vi.fn()}
     />,
   )
@@ -92,7 +96,7 @@ describe("TeamReferenceConflictDialog", () => {
     expect(first).toHaveAttribute("target", "_blank")
     expect(first).toHaveAttribute("rel", "noopener noreferrer")
     expect(screen.getByRole("link", { name: "B" })).toHaveAttribute("href", "/build/15")
-    expect(screen.getByText("teamReferences.description|2|Slack")).toBeInTheDocument()
+    expect(screen.getByText("teamReferences.detachDescription|2|Slack")).toBeInTheDocument()
   })
 
   it.each([
@@ -188,6 +192,12 @@ describe("TeamReferenceConflictDialog", () => {
         ? ["teamReferences.close", "teamReferences.detachAndMakePersonal"]
         : ["teamReferences.close"],
     )
+    // The text only says the removal happens here when the button offers it.
+    const [title, description] = shown
+      ? ["teamReferences.detachTitle", "teamReferences.detachDescription|1|Slack"]
+      : ["teamReferences.title", "teamReferences.description|1|Slack"]
+    expect(screen.getByRole("heading", { name: title })).toBeInTheDocument()
+    expect(screen.getByText(description)).toBeInTheDocument()
   })
 
   it("passes the ids of the listed agents when the detach button is clicked", () => {
@@ -209,5 +219,15 @@ describe("TeamReferenceConflictDialog", () => {
     expect(screen.getByRole("button", { name: "teamReferences.close" })).toBeDisabled()
     fireEvent.click(detach)
     expect(onConfirmDetach).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["closes on Escape", false, 1],
+    ["stays open on Escape while the request is in flight", true, 0],
+  ])("%s", (_name, isSubmitting, calls) => {
+    const onOpenChange = vi.fn()
+    renderDialog(conflict(), "connector", { isSubmitting, onOpenChange })
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" })
+    expect(onOpenChange).toHaveBeenCalledTimes(calls)
   })
 })

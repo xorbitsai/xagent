@@ -23,8 +23,8 @@ type LoadState =
  * mounts it only for a viewer in a team and a resource shared with that team.
  * Mount it with a `key` that identifies the resource so a different resource
  * starts from the loading state; changing the key for the same resource requests
- * the list again. A failed request shows an unavailable notice,
- * never an empty list.
+ * the list again. A failed request shows an unavailable notice, never an empty
+ * list.
  */
 export function TeamResourceUsage({
   source,

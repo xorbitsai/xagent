@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect } from "react"
+import React, { useRef, useState, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { SearchInput } from "@/components/ui/search-input"
 import { PageHeader } from "@/components/ui/page-header"
@@ -100,6 +100,10 @@ export function KnowledgeBasePage() {
     conflict: TeamReferenceConflict
     collection: Collection
   } | null>(null)
+  // Mirrors the latest render for handleOwnershipChange, whose closure outlives
+  // the render that started it.
+  const listedNameRef = useRef<string | null>(null)
+  listedNameRef.current = referenceConflict?.collection.name ?? null
 
   useEffect(() => {
     fetchCollections()
@@ -222,6 +226,8 @@ export function KnowledgeBasePage() {
   // demotion. A reference list, or a removal that did not succeed, means an open
   // usage list may be out of date, so it is requested again. After a success the
   // refetch below drops the list together with the team ownership.
+  // Changes to different knowledge bases can overlap, so an answer for one
+  // never closes or replaces the reference list shown for another.
   const handleOwnershipChange = async (
     collection: Collection,
     detachAgentIds?: number[],
@@ -241,8 +247,13 @@ export function KnowledgeBasePage() {
         // detail is a plain string, keeps the message-toast handling.
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
-          setReferenceConflict({ conflict: classified, collection })
           usageMayBeStale = true
+          const listedName = listedNameRef.current
+          if (listedName !== null && listedName !== collection.name) {
+            toast.error(t("teamReferences.stillUsed", { name: collection.name }))
+          } else {
+            setReferenceConflict({ conflict: classified, collection })
+          }
           return
         }
         throw new Error(typeof body.detail === "string" ? body.detail : t("kb.ownership.failed"))
@@ -264,7 +275,9 @@ export function KnowledgeBasePage() {
         }
       }
       usageMayBeStale = false
-      setReferenceConflict(null)
+      setReferenceConflict((prev) =>
+        prev?.collection.name === collection.name ? null : prev,
+      )
       toast.success(
         collection.ownership === "team"
           ? t("kb.ownership.personalSuccess")

@@ -69,6 +69,9 @@ vi.mock("next/navigation", () => ({
   }),
 }))
 
+const leaveState = vi.hoisted(() => ({ allow: true }))
+vi.mock("@/lib/leave-guard", () => ({ confirmLeave: () => leaveState.allow }))
+
 const useFileMentionCalls = vi.hoisted(() => [] as unknown[][])
 
 vi.mock("@/hooks/use-file-mention", () => ({
@@ -381,6 +384,16 @@ describe("ChatInput", () => {
       expect(screen.getByText("chatPage.input.noModelAlert")).toBeInTheDocument()
     })
     expect(onSend).not.toHaveBeenCalled()
+
+    // Going to the models page is a navigation away: it asks first.
+    leaveState.allow = false
+    fireEvent.click(screen.getByText("common.confirm"))
+    expect(routerPushMock).not.toHaveBeenCalled()
+    // The dialog closes on either answer; submit again to bring it back.
+    leaveState.allow = true
+    fireEvent.submit(container.querySelector("form") as HTMLFormElement)
+    fireEvent.click(await screen.findByText("common.confirm"))
+    expect(routerPushMock).toHaveBeenCalledWith("/models")
   })
 
   it("binds a new task to a selected local browser window", async () => {

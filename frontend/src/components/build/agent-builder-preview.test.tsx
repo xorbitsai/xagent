@@ -108,7 +108,9 @@ vi.mock("@/components/task/task-conversation-panel", () => ({
   },
 }))
 
-vi.mock("@/components/chat/ChatInput", () => ({
+// The real module's other exports stay: the chat reads EXECUTION_MODES from it.
+vi.mock("@/components/chat/ChatInput", async () => ({
+  ...(await vi.importActual<typeof import("@/components/chat/ChatInput")>("@/components/chat/ChatInput")),
   ChatInput: ({ onSend }: { onSend?: (message: string) => void }) => (
     <button type="button" onClick={() => onSend?.("add web search")}>send-chat-input</button>
   ),

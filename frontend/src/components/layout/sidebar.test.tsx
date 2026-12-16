@@ -8,6 +8,7 @@ import type { NavigationGroup, NavigationItem } from "@/lib/sidebar-navigation"
 import { resolveTranslation, type TranslationKey } from "@/i18n/translations"
 
 import { Sidebar } from "./sidebar"
+import { allowNextUnload, useLeaveGuard } from "@/lib/leave-guard"
 
 const authState = vi.hoisted(() => ({
   logout: vi.fn<() => Promise<boolean>>(),
@@ -1023,5 +1024,101 @@ describe("Sidebar teammate conversations", () => {
     }))
     expect(routerPush).toHaveBeenCalledWith("/task/303")
     expect((await screen.findByText("Ben — Support Email Specialist")).closest("a")).toHaveAttribute("href", "/task/303")
+  })
+
+  describe("asks before leaving a page that has unsaved edits", () => {
+    const t = (key: Parameters<typeof resolveTranslation>[1]) => resolveTranslation("en", key)
+    function UnsavedPage({ variant }: { variant?: "mobile-home" }) {
+      useLeaveGuard({ hasUnsaved: () => true, message: () => "leave?" })
+      return <Sidebar variant={variant} />
+    }
+    let confirm: ReturnType<typeof vi.spyOn>
+    beforeEach(() => {
+      confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    // A declined confirm leaves the menu open, so only open it when it is closed.
+    const openStartMenu = () => {
+      const trigger = screen.queryByRole("button", { name: t("workspace.startNew") })
+      if (trigger && trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger)
+    }
+    const entries: Array<[string, () => void, string, "mobile-home" | undefined]> = [
+      ["new task button", () => { openStartMenu(); fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.newTask")) })) }, "/task?new=", "mobile-home"],
+      ["manage team button", () => fireEvent.click(screen.getByRole("button", { name: t("workspace.manageTeam") })), "/workforces?view=teammates", undefined],
+      ["add teammate button", () => {
+        openStartMenu()
+        fireEvent.click(screen.getByRole("button", { name: new RegExp(t("workspace.addTeammate")) }))
+      }, "/templates", "mobile-home"],
+      // A link: the document-level interception asks, the handler must not ask again.
+      ["teammate row (a link)", () => fireEvent.click(screen.getByRole("link", { name: /Maya/ })), "/task/101", undefined],
+    ]
+
+    it.each(entries)("%s: declined means no navigation and no request, accepted asks exactly once", async (_name, act, target, variant) => {
+      render(<UnsavedPage variant={variant} />)
+      await screen.findByRole("link", { name: /Maya/ })
+      const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchMock.mockClear()
+
+      act()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(routerPush).not.toHaveBeenCalled()
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/chat/tasks"))).toBe(false)
+
+      confirm.mockClear()
+      confirm.mockReturnValue(true)
+      act()
+      await waitFor(() => expect(routerPush).toHaveBeenCalledWith(expect.stringContaining(target)))
+      expect(confirm).toHaveBeenCalledTimes(1)
+    })
+
+    describe("logout", () => {
+      const openMenuAndLogout = async () => {
+        render(<UnsavedPage variant="mobile-home" />)
+        await screen.findByRole("link", { name: /Maya/ })
+        fireEvent.click(screen.getByRole("button", { name: t("workspace.accountMenu") }))
+        fireEvent.click(within(screen.getByTestId("workspace-menu")).getByRole("button", { name: "sidebar.user.logoutTitle" }))
+      }
+      const unloadPrevented = () => {
+        const event = new Event("beforeunload", { cancelable: true })
+        window.dispatchEvent(event)
+        return event.defaultPrevented
+      }
+
+      it("declined: the logout request is never made", async () => {
+        await openMenuAndLogout()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(authState.logout).not.toHaveBeenCalled()
+        expect(unloadPrevented()).toBe(true)
+      })
+
+      it("accepted: logs out and the page load that follows gets no second prompt", async () => {
+        confirm.mockReturnValue(true)
+        let promptedDuringUnload: boolean | undefined
+        authState.logout.mockImplementation(async () => {
+          // auth-context ends logout with a full page load
+          promptedDuringUnload = unloadPrevented()
+          return true
+        })
+        await openMenuAndLogout()
+        await waitFor(() => expect(authState.logout).toHaveBeenCalledOnce())
+        expect(confirm).toHaveBeenCalledTimes(1)
+        expect(promptedDuringUnload).toBe(false)
+      })
+
+      it.each([
+        ["returns false", () => Promise.resolve(false)],
+        ["rejects", () => Promise.reject(new Error("network"))],
+      ])("accepted but logout %s: the unload prompt is back", async (_how, impl) => {
+        confirm.mockReturnValue(true)
+        authState.logout.mockImplementation(impl)
+        toast.error.mockClear()
+        await openMenuAndLogout()
+        await waitFor(() => expect(toast.error).toHaveBeenCalledWith("sidebar.user.logoutFailed"))
+        expect(unloadPrevented()).toBe(true)
+      })
+    })
   })
 })

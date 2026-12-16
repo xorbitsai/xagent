@@ -58,6 +58,8 @@ interface AgentHistoryPanelProps {
   canEdit?: boolean
   /** Called after a rollback; the caller reloads the agent's detail. */
   onRolledBack?: () => void
+  /** A rollback request is about to be sent (``true``) or has ended (``false``); see AgentRollbackDialog. */
+  onRollbackPendingChange?: (pending: boolean) => void
   /** The editor holds unsaved edits that the reload after a rollback discards. */
   hasUnsavedChanges?: boolean
 }
@@ -68,6 +70,7 @@ export function AgentHistoryPanel({
   refreshKey,
   canEdit = false,
   onRolledBack,
+  onRollbackPendingChange,
   hasUnsavedChanges = false,
 }: AgentHistoryPanelProps) {
   const { t, locale } = useI18n()
@@ -234,6 +237,7 @@ export function AgentHistoryPanel({
         versionNo={rollingBack}
         hasUnsavedChanges={hasUnsavedChanges}
         onClose={() => setRollingBack(null)}
+        onRollbackPendingChange={onRollbackPendingChange}
         onRolledBack={() => {
           setRollingBack(null)
           // The caller reloads the detail; its new current version reloads

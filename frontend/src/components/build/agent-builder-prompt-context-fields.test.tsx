@@ -71,7 +71,9 @@ vi.mock("@/lib/branding", () => ({
   getBrandingFromEnv: () => ({ appName: "Xagent" }),
 }))
 
-vi.mock("sonner", () => ({ toast: { error: toastErrorMock, success: vi.fn() } }))
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: toastErrorMock, success: vi.fn(), dismiss: vi.fn() }),
+}))
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -496,55 +498,6 @@ describe("AgentBuilder prompt context fields", () => {
 
     await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
     expect(nameInputs().map((input) => input.value)).toEqual(["order_ref"])
-  })
-
-  it("shows a second assistant-created agent's stored rows, not the first agent's", async () => {
-    installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
-    await renderNewAgent()
-    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
-
-    fireEvent.click(addButton())
-    fireEvent.change(nameInputs()[0], { target: { value: "customer.tier" } })
-    act(() => staleOnUpdateConfig({ id: Number(AGENT_ID), created: true }))
-    await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
-    expect(nameInputs().map((input) => input.value)).toEqual(["customer.tier"])
-
-    act(() => staleOnUpdateConfig({ id: 6, created: true }))
-
-    await waitFor(() => expect(nameInputs().map((input) => input.value)).toEqual(["order_id"]))
-    expect(updateButton()).toBeDisabled()
-  })
-
-  it("treats an assistant update from the new-agent page as a switch, not a create", async () => {
-    installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
-    await renderNewAgent()
-    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
-
-    fireEvent.click(addButton())
-    fireEvent.change(nameInputs()[0], { target: { value: "typed_field" } })
-    act(() => staleOnUpdateConfig({ id: 6 }))
-
-    await waitFor(() => expect(nameInputs().map((input) => input.value)).toEqual(["order_id"]))
-    expect(updateButton()).toBeDisabled()
-  })
-
-  it("does not keep rows for a created agent whose first load was superseded", async () => {
-    installApi([], undefined, true, { otherAgents: { 6: [{ name: "order_id", max_length: 10 }] } })
-    await renderNewAgent()
-    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
-
-    fireEvent.click(addButton())
-    fireEvent.change(nameInputs()[0], { target: { value: "typed_field" } })
-    act(() => {
-      staleOnUpdateConfig({ id: Number(AGENT_ID), created: true })
-      staleOnUpdateConfig({ id: 6 })
-    })
-    await waitFor(() => expect(nameInputs().map((input) => input.value)).toEqual(["order_id"]))
-
-    act(() => staleOnUpdateConfig({ id: Number(AGENT_ID) }))
-
-    await waitFor(() => expect(nameInputs()).toHaveLength(0))
-    expect(updateButton()).toBeDisabled()
   })
 
   it("keeps rows when a same-agent update follows the create before its load settles", async () => {

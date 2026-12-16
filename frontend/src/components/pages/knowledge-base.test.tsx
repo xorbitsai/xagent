@@ -56,6 +56,7 @@ vi.mock("lucide-react", () => {
     AlertTriangle: Icon,
     ExternalLink: Icon,
     Info: Icon,
+    Loader2: Icon,
     Plus: Icon,
     FileText: Icon,
     FolderOpen: Icon,
@@ -592,6 +593,131 @@ describe("KnowledgeBasePage", () => {
         expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("Team admin required")
       })
       expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+  })
+
+  describe("remove from agents and make personal", () => {
+    const DEMOTE_URL = "http://api.local/api/knowledge-bases/demo/demote-personal"
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+    const TEAM_COLLECTION = {
+      collections: [{ ...ONE_COLLECTION.collections[0], ownership: "team", can_delete: true }],
+    }
+
+    function ref(id: number, name: string) {
+      return { id, name, status: "draft", visibility: "team", origin: null }
+    }
+
+    function conflictBody(
+      references: ReturnType<typeof ref>[],
+      extra: Record<string, unknown> = {},
+    ) {
+      return {
+        detail: {
+          code: "team_agents_still_reference",
+          message: "knowledge base still used by a team agent",
+          references,
+          has_hidden_references: false,
+          ...extra,
+        },
+      }
+    }
+
+    // Answers the list fetch with a team collection and each demote POST from
+    // the queue, in order; the first entry is the refusal that opens the list.
+    function queueDemote(responses: Array<ReturnType<typeof createStatusResponse>>) {
+      const queue = [...responses]
+      apiRequestMock.mockImplementation((url: string, options?: { method?: string }) => {
+        if (url === "http://api.local/api/kb/collections" && !options) {
+          return Promise.resolve(createJsonResponse(TEAM_COLLECTION))
+        }
+        if (url === DEMOTE_URL && options?.method === "POST") {
+          const next = queue.shift()
+          if (!next) throw new Error("Unexpected extra demote request")
+          return Promise.resolve(next)
+        }
+        throw new Error(`Unhandled apiRequest: ${url}`)
+      })
+    }
+
+    function demoteCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => url === DEMOTE_URL)
+    }
+
+    async function openList(next: Array<ReturnType<typeof createStatusResponse>>) {
+      queueDemote([
+        createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])),
+        ...next,
+      ])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("demo")
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+      await screen.findByRole("link", { name: "A" })
+    }
+
+    it("sends the listed agent ids and treats 204 as success", async () => {
+      await openList([createStatusResponse(204)])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith("kb.ownership.personalSuccess"))
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      const calls = demoteCalls()
+      expect(calls).toHaveLength(2)
+      expect(calls[0][1]).toEqual({ method: "POST" })
+      expect(JSON.parse(calls[1][1].body)).toEqual({ detach_agent_ids: [12, 15] })
+    })
+
+    it("swaps in the new list on a changed conflict without re-sending, then sends the new ids", async () => {
+      await openList([
+        createStatusResponse(409, {
+          detail: {
+            code: "team_agent_references_changed",
+            message: "changed",
+            references: [ref(12, "A"), ref(15, "B"), ref(40, "C")],
+            has_hidden_references: false,
+          },
+        }),
+        createStatusResponse(204),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      expect(await screen.findByRole("link", { name: "C" })).toBeInTheDocument()
+      expect(screen.getByText("teamReferences.changedNotice")).toBeInTheDocument()
+      expect(demoteCalls()).toHaveLength(2)
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(demoteCalls()).toHaveLength(3))
+      expect(JSON.parse(demoteCalls()[2][1].body)).toEqual({ detach_agent_ids: [12, 15, 40] })
+    })
+
+    it("removes the button when a same-named connector is reported", async () => {
+      await openList([
+        createStatusResponse(
+          409,
+          conflictBody([ref(12, "A")], {
+            same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }],
+          }),
+        ),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
+      expect(demoteCalls()).toHaveLength(2)
+    })
+
+    it.each([
+      ["a string-detail transfer conflict", 409, { detail: "transfer already in progress" }, "transfer already in progress"],
+      ["a 403", 403, { detail: "Team admin required" }, "Team admin required"],
+      ["a 500 without a string detail", 500, { detail: { x: 1 } }, "kb.ownership.failed"],
+    ])("keeps the list open and shows the existing toast for %s", async (_name, status, body, message) => {
+      await openList([createStatusResponse(status, body)])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      await waitFor(() => expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain(message))
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+      expect(toastSuccessMock).not.toHaveBeenCalled()
     })
   })
 

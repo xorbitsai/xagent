@@ -10,6 +10,7 @@ import { useI18n } from "@/contexts/i18n-context"
 import { needsReconnect } from "@/lib/mcp-connection-status"
 import { isOAuthSuccessMessage, openOAuthAuthorizationPopup } from "@/lib/oauth-launch"
 import {
+  buildDetachRequestInit,
   classifyTeamReferenceResponse,
   isLegacyConnectorReferenceRefusal,
   type TeamReferenceConflict,
@@ -85,6 +86,8 @@ export function OfficialMcpSettingsDialog({
   // the latest unshare request sent since the dialog last opened on its
   // connector still holds the current number.
   const shareRequestRef = useRef(0)
+  // True while the remove-from-agents-and-make-personal request is in flight.
+  const [detaching, setDetaching] = useState(false)
 
   // Closing this dialog or moving it to another connector supersedes every
   // unshare request still in flight and drops a reference list that is still
@@ -92,6 +95,7 @@ export function OfficialMcpSettingsDialog({
   useEffect(() => {
     shareRequestRef.current += 1
     setReferenceRefusal(null)
+    setDetaching(false)
   }, [open, app?.id, app?.server_id])
 
   // Only reached without onConnectStart (the Tools page and the agent
@@ -196,18 +200,26 @@ export function OfficialMcpSettingsDialog({
   // The open/connector check covers a response that arrives after the render
   // that closes or moves the dialog but before the effect above takes a new
   // number.
-  // The toasts below depend on neither check.
-  const handleToggleShare = async (appToShare: AppIntegration, share: boolean) => {
+  // The toasts below depend on neither check. `detachAgentIds` is only passed
+  // from the reference list: it asks the server to remove the connector from
+  // exactly those agents as part of the unshare.
+  const handleToggleShare = async (
+    appToShare: AppIntegration,
+    share: boolean,
+    detachAgentIds?: number[],
+  ) => {
     if (!Number.isInteger(appToShare.server_id)) return
     const request = share ? null : ++shareRequestRef.current
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
     const action = share ? "share" : "unshare"
+    if (detachAgentIds) setDetaching(true)
     try {
       const response = await apiRequest(
         `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`,
-        { method: "POST" },
+        detachAgentIds ? buildDetachRequestInit(detachAgentIds) : { method: "POST" },
       )
       if (response.ok) {
+        setReferenceRefusal(null)
         toast.success(share ? t('tools.mcp.sharing.shared') : t('tools.mcp.sharing.private'))
         if (onSuccess) onSuccess()
         onOpenChange(false)
@@ -238,6 +250,10 @@ export function OfficialMcpSettingsDialog({
     } catch (error) {
       console.error("Failed to toggle connector sharing:", error)
       toast.error(t('tools.mcp.alerts.saveFailed'))
+    } finally {
+      // A superseded request leaves the flag alone: closing or moving the
+      // dialog already cleared it, and a newer request may still be running.
+      if (detachAgentIds && request === shareRequestRef.current) setDetaching(false)
     }
   }
 
@@ -508,8 +524,14 @@ export function OfficialMcpSettingsDialog({
       conflict={referenceRefusal?.conflict ?? null}
       resourceKind="connector"
       resourceName={referenceRefusal?.app.name ?? ""}
+      isSubmitting={detaching}
       onOpenChange={(next) => {
         if (!next) setReferenceRefusal(null)
+      }}
+      onConfirmDetach={(agentIds) => {
+        // Sent for the connector the list was refused for, which the guard in
+        // handleToggleShare compares with the connector now showing.
+        if (referenceRefusal) void handleToggleShare(referenceRefusal.app, false, agentIds)
       }}
     />
     </>

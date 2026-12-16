@@ -771,6 +771,122 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     })
   })
 
+  describe("remove from agents and make personal", () => {
+    const UNSHARE_URL = "http://api.local/api/connectors/mcp/9/unshare"
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+
+    function ref(id: number, name: string) {
+      return { id, name, status: "draft", visibility: "team", origin: null }
+    }
+
+    function conflictResponse(
+      references: ReturnType<typeof ref>[],
+      extra: Record<string, unknown> = {},
+    ) {
+      return new Response(
+        JSON.stringify({
+          detail: {
+            code: "team_agents_still_reference",
+            message: "connector still used by a team agent",
+            references,
+            has_hidden_references: false,
+            ...extra,
+          },
+        }),
+        { status: 409 },
+      )
+    }
+
+    async function openList() {
+      authState.teamRole = "admin"
+      const onSuccess = vi.fn()
+      const onOpenChange = vi.fn()
+      apiRequestMock.mockResolvedValueOnce(conflictResponse([ref(12, "A"), ref(15, "B")]))
+      renderDialog({ app: ownedConnector(true), onSuccess, onOpenChange })
+      fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+      await screen.findByRole("link", { name: "A" })
+      return { onSuccess, onOpenChange }
+    }
+
+    it("sends the listed agent ids as the request body", async () => {
+      await openList()
+      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalledTimes(2))
+      const [url, init] = apiRequestMock.mock.calls[1]
+      expect(url).toBe(UNSHARE_URL)
+      expect(init.method).toBe("POST")
+      expect(JSON.parse(init.body)).toEqual({ detach_agent_ids: [12, 15] })
+    })
+
+    it("closes the list and reports success when the server answers 204", async () => {
+      const { onSuccess, onOpenChange } = await openList()
+      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(toast.success).toHaveBeenCalledWith("tools.mcp.sharing.private")
+      expect(onSuccess).toHaveBeenCalledTimes(1)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    })
+
+    it("swaps in the new list on a changed conflict without re-sending, then sends the new ids", async () => {
+      await openList()
+      apiRequestMock.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: {
+              code: "team_agent_references_changed",
+              message: "changed",
+              references: [ref(12, "A"), ref(15, "B"), ref(40, "C")],
+              has_hidden_references: false,
+            },
+          }),
+          { status: 409 },
+        ),
+      )
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(await screen.findByRole("link", { name: "C" })).toBeInTheDocument()
+      expect(screen.getByText("teamReferences.changedNotice")).toBeInTheDocument()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+
+      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalledTimes(3))
+      expect(JSON.parse(apiRequestMock.mock.calls[2][1].body)).toEqual({
+        detach_agent_ids: [12, 15, 40],
+      })
+    })
+
+    it("removes the button when a same-named connector appears", async () => {
+      await openList()
+      apiRequestMock.mockResolvedValueOnce(
+        conflictResponse([ref(12, "A")], {
+          same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }],
+        }),
+      )
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
+      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ["legacy 403 string", 403, { detail: "connector still used by a team agent" }, "tools.mcp.sharing.stillUsedByAgent"],
+      ["other 403", 403, { detail: "Team admin required" }, "tools.mcp.sharing.onlyAdminMakePersonal"],
+      ["500", 500, { detail: "boom" }, "tools.mcp.alerts.saveFailed"],
+      ["409 with a string detail", 409, { detail: "busy" }, "tools.mcp.alerts.saveFailed"],
+    ])("keeps the list open and shows the page error for a %s", async (_name, status, body, toastKey) => {
+      const { onSuccess } = await openList()
+      apiRequestMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(toastKey))
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+  })
+
   it("shows the share-consequence note beside Make team only for a personal connector", () => {
     authState.teamRole = "admin"
     const { unmount } = renderDialog({ app: ownedConnector(false) })

@@ -1,10 +1,11 @@
 "use client"
 
 import React from "react"
-import { AlertTriangle, Info } from "lucide-react"
+import { AlertTriangle, Info, Loader2 } from "lucide-react"
 
 import {
   AlertDialog,
+  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -22,19 +23,38 @@ interface TeamReferenceConflictDialogProps {
   conflict: TeamReferenceConflict | null
   resourceKind: TeamReferenceResourceKind
   resourceName: string
+  /** True while the remove-and-make-personal request is in flight. */
+  isSubmitting: boolean
   onOpenChange: (open: boolean) => void
+  /** Receives the ids of the agents listed in the dialog at the time of the click. */
+  onConfirmDetach: (agentIds: number[]) => void
 }
 
 export function TeamReferenceConflictDialog({
   conflict,
   resourceKind,
   resourceName,
+  isSubmitting,
   onOpenChange,
+  onConfirmDetach,
 }: TeamReferenceConflictDialogProps) {
   const { t } = useI18n()
+  // A same-named team connector makes a bulk removal ambiguous, so the server
+  // refuses it and the administrator has to rename one of them first.
+  const canDetach = conflict !== null && conflict.sameNameConnectors.length === 0
+
+  const handleOpenChange = (open: boolean) => {
+    if (!isSubmitting) onOpenChange(open)
+  }
+
+  const handleDetach = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    if (!conflict || isSubmitting) return
+    onConfirmDetach(conflict.references.map((reference) => reference.id))
+  }
 
   return (
-    <AlertDialog open={conflict !== null} onOpenChange={onOpenChange}>
+    <AlertDialog open={conflict !== null} onOpenChange={handleOpenChange}>
       <AlertDialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <AlertDialogHeader className="space-y-3">
           <div className="flex flex-col items-center gap-3 sm:flex-row">
@@ -106,7 +126,21 @@ export function TeamReferenceConflictDialog({
         </AlertDialogHeader>
 
         <AlertDialogFooter>
-          <AlertDialogCancel>{t("teamReferences.close")}</AlertDialogCancel>
+          <AlertDialogCancel disabled={isSubmitting}>
+            {t("teamReferences.close")}
+          </AlertDialogCancel>
+          {canDetach ? (
+            <AlertDialogAction
+              onClick={handleDetach}
+              disabled={isSubmitting}
+              className="bg-destructive text-white hover:bg-destructive/90"
+            >
+              {isSubmitting ? (
+                <Loader2 className="animate-spin" aria-hidden="true" />
+              ) : null}
+              {t("teamReferences.detachAndMakePersonal")}
+            </AlertDialogAction>
+          ) : null}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

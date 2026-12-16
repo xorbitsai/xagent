@@ -38,6 +38,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { toast } from "@/components/ui/sonner"
 import { userDisplayLabel } from "@/lib/user-display"
 import {
+  buildDetachRequestInit,
   classifyTeamReferenceResponse,
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
@@ -90,10 +91,11 @@ export function KnowledgeBasePage() {
   // dropped when the knowledge base stops being a team one or disappears.
   const [usageExpanded, setUsageExpanded] = useState<Set<string>>(new Set())
   // Set when demote-personal is refused because team agents still use the
-  // knowledge base; the name is kept because the list outlives the selection.
+  // knowledge base; the collection is kept because the list outlives the
+  // selection and the confirmation re-sends the request for it.
   const [referenceConflict, setReferenceConflict] = useState<{
     conflict: TeamReferenceConflict
-    collectionName: string
+    collection: Collection
   } | null>(null)
 
   useEffect(() => {
@@ -212,13 +214,19 @@ export function KnowledgeBasePage() {
     })
   }
 
-  const handleOwnershipChange = async (collection: Collection) => {
+  // `detachAgentIds` is only passed from the reference list: it asks the server
+  // to remove the knowledge base from exactly those agents as part of the
+  // demotion.
+  const handleOwnershipChange = async (
+    collection: Collection,
+    detachAgentIds?: number[],
+  ) => {
     const action = collection.ownership === "team" ? "demote-personal" : "promote-team"
     setOwnershipChanging((prev) => new Set(prev).add(collection.name))
     try {
       const response = await apiRequest(
         `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`,
-        { method: "POST" },
+        detachAgentIds ? buildDetachRequestInit(detachAgentIds) : { method: "POST" },
       )
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
@@ -227,7 +235,7 @@ export function KnowledgeBasePage() {
         // detail is a plain string, keeps the message-toast handling.
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
-          setReferenceConflict({ conflict: classified, collectionName: collection.name })
+          setReferenceConflict({ conflict: classified, collection })
           return
         }
         throw new Error(typeof body.detail === "string" ? body.detail : t("kb.ownership.failed"))
@@ -248,6 +256,7 @@ export function KnowledgeBasePage() {
           throw new Error(getBackgroundJobFailureMessage(finished, t("kb.ownership.failed")))
         }
       }
+      setReferenceConflict(null)
       toast.success(
         collection.ownership === "team"
           ? t("kb.ownership.personalSuccess")
@@ -730,9 +739,18 @@ export function KnowledgeBasePage() {
       <TeamReferenceConflictDialog
         conflict={referenceConflict?.conflict ?? null}
         resourceKind="knowledge_base"
-        resourceName={referenceConflict?.collectionName ?? ""}
+        resourceName={referenceConflict?.collection.name ?? ""}
+        isSubmitting={
+          referenceConflict !== null &&
+          ownershipChanging.has(referenceConflict.collection.name)
+        }
         onOpenChange={(open) => {
           if (!open) setReferenceConflict(null)
+        }}
+        onConfirmDetach={(agentIds) => {
+          if (referenceConflict) {
+            void handleOwnershipChange(referenceConflict.collection, agentIds)
+          }
         }}
       />
     </div>

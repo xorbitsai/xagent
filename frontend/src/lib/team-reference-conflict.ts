@@ -165,3 +165,17 @@ export function isLegacyConnectorReferenceRefusal(
     body.detail === LEGACY_CONNECTOR_REFERENCE_DETAIL
   )
 }
+
+/**
+ * Request options for the unshare / demote-personal POST that also removes the
+ * resource from the listed team agents. The ids are exactly the references the
+ * administrator was shown; the server refuses with a changed-list conflict when
+ * the live list holds an id that is not among them.
+ */
+export function buildDetachRequestInit(agentIds: readonly number[]): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ detach_agent_ids: agentIds }),
+  }
+}

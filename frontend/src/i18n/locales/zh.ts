@@ -3398,6 +3398,7 @@ const zh = {
           models: "模型",
           knowledgeBases: "知识库",
           toolCategories: "工具",
+          toolChoice: "调工具方式",
         },
       },
       activity: {

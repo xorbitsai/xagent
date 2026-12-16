@@ -149,7 +149,7 @@ def _save(db: Session, user_id: int, agent_id: int, updates: dict[str, Any]) -> 
 
 
 def test_versioned_field_constants() -> None:
-    assert len(VERSIONED_FIELDS) == 8
+    assert len(VERSIONED_FIELDS) == 9
     assert set(VERSIONED_FIELDS) <= set(Agent.__table__.c.keys())
     assert "tool_categories" not in EMPTY_EQUIVALENT
     assert "knowledge_bases" not in ORDER_INSENSITIVE
@@ -233,6 +233,13 @@ CANONICAL_MATRIX: dict[str, list[tuple[Any, Any, bool]]] = {
         ([], None, True),
         (["a", "b"], ["b", "a"], False),
         (["a"], ["b"], True),
+    ],
+    "tool_choice": [
+        (None, None, False),
+        ("auto", "auto", False),
+        (None, "auto", True),
+        ("auto", "required", True),
+        ("required", None, True),
     ],
 }
 

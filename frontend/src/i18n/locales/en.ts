@@ -3405,6 +3405,7 @@ Build when you need.`,
           models: "Models",
           knowledgeBases: "Knowledge bases",
           toolCategories: "Tools",
+          toolChoice: "Tool calling",
         },
       },
       activity: {

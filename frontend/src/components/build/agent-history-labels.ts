@@ -18,6 +18,7 @@ export const VERSIONED_FIELDS = [
   "models",
   "knowledge_bases",
   "tool_categories",
+  "tool_choice",
 ] as const
 
 export type VersionedField = (typeof VERSIONED_FIELDS)[number]
@@ -31,6 +32,7 @@ const FIELD_KEYS: Record<VersionedField, TranslationKey> = {
   models: "builds.editor.history.fields.models",
   knowledge_bases: "builds.editor.history.fields.knowledgeBases",
   tool_categories: "builds.editor.history.fields.toolCategories",
+  tool_choice: "builds.editor.history.fields.toolChoice",
 }
 
 // The slots of an agent's `models` (`AGENT_MODEL_KEYS` in

@@ -134,6 +134,9 @@ class Agent(Base):  # type: ignore
     # [{"name": str, "max_length": int, "description": str | null}]. Signed
     # values; signed grants carry their own field set.
     prompt_context_fields = Column(JSON, nullable=True, default=list)
+    # How the model is asked to call tools: "required", "auto", or NULL for no
+    # agent-level preference (the platform default, which forces a tool call).
+    tool_choice = Column(String(16), nullable=True)
 
     # Visual
     logo_url = Column(String(500), nullable=True)

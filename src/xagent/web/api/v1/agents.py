@@ -173,22 +173,7 @@ async def create_agent(
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
             actor=ConfigActor.api_key(int(user.id), key.key_prefix),
-            spec=AgentCreateSpec.from_values(
-                name=request.name,
-                description=request.description,
-                instructions=request.instructions,
-                execution_mode=request.execution_mode,
-                models=request.models,
-                knowledge_bases=request.knowledge_bases,
-                skills=request.skills,
-                tool_categories=request.tool_categories,
-                suggested_prompts=request.suggested_prompts,
-                prompt_context_fields=[
-                    declaration.model_dump()
-                    for declaration in request.prompt_context_fields
-                ],
-                generate_runtime_key=request.generate_runtime_key,
-            ),
+            spec=AgentCreateSpec.from_v1_request(request),
         )
     except DuplicateAgentNameError:
         raise V1ApiError(
@@ -230,21 +215,11 @@ async def create_agent_from_template(
     try:
         result = await AgentManagementRuntime(
             template_manager=template_manager
-        ).create_agent_from_template(
+        ).create_agent_from_template_v1_request(
+            request,
             user_id=int(user.id),
             is_admin=bool(user.is_admin),
             actor=ConfigActor.api_key(int(user.id), key.key_prefix),
-            template_id=request.template_id,
-            name=request.name,
-            description=request.description,
-            instructions=request.instructions,
-            execution_mode=request.execution_mode,
-            models=request.models,
-            knowledge_bases=request.knowledge_bases,
-            skills=request.skills,
-            tool_categories=request.tool_categories,
-            suggested_prompts=request.suggested_prompts,
-            generate_runtime_key=request.generate_runtime_key,
         )
     except TemplateNotFoundError:
         raise V1ApiError(V1ErrorCode.TEMPLATE_NOT_FOUND, 404)
@@ -346,8 +321,8 @@ async def update_agent(
     ),
 ) -> V1AgentDetail:
     """Change the name, description, instructions, execution mode, model
-    slots, suggested prompts, prompt context fields, widget switch, allowed
-    domains or visibility of an agent.
+    slots, suggested prompts, prompt context fields, tool choice, widget
+    switch, allowed domains or visibility of an agent.
 
     Only the fields sent are changed, and of ``models`` only the slots named.
     ``suggested_prompts``, ``prompt_context_fields`` and ``allowed_domains``

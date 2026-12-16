@@ -77,6 +77,7 @@ UPDATE_FIELDS = (
     "models",
     "suggested_prompts",
     "prompt_context_fields",
+    "tool_choice",
     "widget_enabled",
     "allowed_domains",
     "visibility",
@@ -937,6 +938,7 @@ def test_cancelled_update_still_logs(caplog):
         ("instructions", True),
         ("execution_mode", True),
         ("models", True),
+        ("tool_choice", True),
     ],
 )
 def test_update_workforce_fingerprint_by_field(field, fingerprint_changes):
@@ -956,6 +958,8 @@ def test_update_workforce_fingerprint_by_field(field, fingerprint_changes):
         body = {"models": {"general": ok}}
     elif field == "execution_mode":
         body = {"execution_mode": "think"}
+    elif field == "tool_choice":
+        body = {"tool_choice": "auto"}
     else:
         body = {field: "changed"}
     assert _patch(holder, agent_id, body).status_code == 200

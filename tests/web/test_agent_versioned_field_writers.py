@@ -1,6 +1,6 @@
 """Versioned agent fields are written only through ``agent_versions``.
 
-Eight columns of an ``agents`` row are versioned (``FIELDS`` below). A change
+Nine columns of an ``agents`` row are versioned (``FIELDS`` below). A change
 to one of them must go through
 ``xagent.web.services.agent_versions.apply_agent_change``; a new agent gets
 version 1 from ``_record_agent_created`` (called by ``AgentStore.add_agent``),
@@ -87,6 +87,9 @@ SRC_ALLOWED = """
 # Import bundle dataclasses, not agents rows.
 migration/adapters/hermes.py :: HermesAdapter.parse :: attr_store :: bundle.skills
 migration/adapters/openclaw.py :: OpenClawAdapter.parse :: attr_store :: bundle.skills
+
+# ReActPattern's own constructor argument, not an agents row.
+core/agent/pattern/react/react.py :: ReActPattern.__init__ :: attr_store :: self.tool_choice
 
 # Task.execution_mode, not Agent.execution_mode.
 web/models/task.py :: Task.execution_mode_enum :: setattr :: setattr(self, 'execution_mode', value.value if value else None)
@@ -194,7 +197,7 @@ def parse_allowlist(text: str, *, categorized: bool = False) -> list[tuple[Key, 
 
 FIELDS = frozenset(
     "instructions execution_mode prompt_context_fields suggested_prompts"
-    " skills models knowledge_bases tool_categories".split()
+    " skills models knowledge_bases tool_categories tool_choice".split()
 )
 _MODEL_MODULES = frozenset({"xagent.web.models.agent", "xagent.web.models"})
 _AGENT_TABLE, _VERSION_TABLE = "agents", "agent_versions"

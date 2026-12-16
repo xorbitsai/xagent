@@ -32,6 +32,7 @@ from ...core.agent.language import (
     detect_prose_script_mismatch,
     render_structured_request_language_policy,
 )
+from ...core.agent.llm_settings import normalize_agent_llm_field
 from ...core.agent.service import AgentService
 from ...core.agent.voice_policy import _VOICE_INSTRUCTIONS as _core_voice_instructions
 from ...core.memory.in_memory import InMemoryMemoryStore
@@ -160,6 +161,14 @@ class AgentCreateRequest(BaseModel):
             "may pass to prompt context"
         ),
     )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "How the model calls tools: 'required' forces a tool call every "
+            "turn, 'auto' lets the model decide. Omit or 'default' keeps the "
+            "platform default."
+        ),
+    )
     logo_base64: Optional[str] = Field(
         None, description="Logo image as base64 data URL"
     )
@@ -187,6 +196,13 @@ class AgentUpdateRequest(BaseModel):
     )
     prompt_context_fields: Optional[PromptContextFieldList] = Field(
         None, description="None leaves the current declarations unchanged"
+    )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "None leaves the setting unchanged; 'default' restores the "
+            "platform default."
+        ),
     )
     logo_base64: Optional[str] = None
     widget_enabled: Optional[bool] = None
@@ -216,6 +232,8 @@ class AgentResponse(BaseModel):
     tool_categories: List[str]
     suggested_prompts: List[str]
     prompt_context_fields: List[PromptContextFieldDeclaration]
+    # "required", "auto", or null for the platform default.
+    tool_choice: Optional[str] = None
     logo_url: Optional[str]
     status: str
     visibility: str
@@ -829,6 +847,7 @@ async def create_agent(
                     declaration.model_dump()
                     for declaration in agent_data.prompt_context_fields
                 ],
+                tool_choice=agent_data.tool_choice,
                 visibility=agent_data.visibility,
                 actor=ConfigActor.user(user_id, entry_point="web"),
                 before_commit=(
@@ -1520,6 +1539,8 @@ async def update_agent(
                 declaration.model_dump()
                 for declaration in agent_data.prompt_context_fields
             ]
+        if agent_data.tool_choice is not None:
+            updates["tool_choice"] = agent_data.tool_choice
         if agent_data.widget_enabled is not None:
             updates["widget_enabled"] = agent_data.widget_enabled
             # Widget-enabled agents always carry an embed credential; heal
@@ -2323,6 +2344,14 @@ class AgentPreviewRequest(BaseModel):
     tool_categories: Optional[List[str]] = Field(
         None, description="Tool category names"
     )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        None,
+        description=(
+            "How the model calls tools: 'required' forces a tool call every "
+            "turn, 'auto' lets the model decide. Omit or 'default' keeps the "
+            "platform default."
+        ),
+    )
     message: str = Field(..., description="User message to preview")
 
 
@@ -2528,6 +2557,9 @@ async def preview_agent(
             tracer=tracer,
             system_prompt=enhanced_system_prompt,
             memory_enabled=False,
+            agent_tool_choice=normalize_agent_llm_field(
+                "tool_choice", request.tool_choice
+            ),
         )
 
         # Execute task with system prompt in context

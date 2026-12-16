@@ -23,6 +23,7 @@ from .....web.services.model_service import (
 # (which also keeps it patchable in tests).
 from .....web.tools.config import WebToolConfig
 from ....agent.checkpoint import ExecutionEventPersistenceError
+from ....agent.llm_settings import read_agent_llm_field
 from ....agent.result import NO_OUTPUT_PLACEHOLDER, NO_RESPONSE_PLACEHOLDER
 from ....agent.voice_policy import apply_output_voice
 from ....guardrails.output import bind_output_review_agent
@@ -2451,6 +2452,7 @@ class AgentTool(AbstractBaseTool):
             agent_tool_categories = None
             agent_models = None
             agent_execution_mode = None
+            agent_tool_choice: Optional[str] = None
             agent_creator_user_id: Optional[int] = None
             knowledge_base_team_id: Optional[int] = None
 
@@ -2490,6 +2492,9 @@ class AgentTool(AbstractBaseTool):
                 agent_tool_categories = agent.tool_categories
                 agent_models = agent.models
                 agent_execution_mode = agent.execution_mode
+                agent_tool_choice = read_agent_llm_field(
+                    "tool_choice", agent.tool_choice, agent_id=agent.id
+                )
                 agent_creator_user_id = int(agent.user_id)
 
                 # Knowledge bases resolve against the delegated agent's own
@@ -2734,6 +2739,7 @@ class AgentTool(AbstractBaseTool):
                     scope_segments=_scope_segments,
                     task_id=execution_task_id,
                     tracer=tracer,
+                    agent_tool_choice=agent_tool_choice,
                 )
 
                 # Build execution context

@@ -321,6 +321,16 @@ class V1AgentCreateRequest(BaseModel):
     tool_categories: list[str] = Field(default_factory=list)
     suggested_prompts: list[str] = Field(default_factory=list)
     prompt_context_fields: PromptContextFieldList = Field(default_factory=list)
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        default=None,
+        description=(
+            "How the model is asked to call tools. `required` makes it call a "
+            "tool on every turn (the platform default); `auto` lets the model "
+            "decide, so it may answer in plain text, which then appears all at "
+            "once instead of streaming. Omit or send `default` to keep the "
+            "platform default."
+        ),
+    )
     generate_runtime_key: bool = True
 
 
@@ -345,6 +355,16 @@ class V1AgentTemplateCreateRequest(BaseModel):
     skills: Optional[list[str]] = None
     tool_categories: Optional[list[str]] = None
     suggested_prompts: Optional[list[str]] = None
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        default=None,
+        description=(
+            "How the model is asked to call tools. `required` makes it call a "
+            "tool on every turn (the platform default); `auto` lets the model "
+            "decide, so it may answer in plain text, which then appears all at "
+            "once instead of streaming. Omit or send `default` to keep the "
+            "platform default."
+        ),
+    )
     generate_runtime_key: bool = True
 
 
@@ -381,6 +401,13 @@ class V1AgentResponse(BaseModel):
     tool_categories: list[str]
     suggested_prompts: list[str]
     prompt_context_fields: list[PromptContextFieldDeclaration]
+    tool_choice: Optional[Literal["required", "auto"]] = Field(
+        default=None,
+        description=(
+            "`required`, `auto`, or null when the agent uses the platform "
+            "default (a tool call on every turn)."
+        ),
+    )
     logo_url: Optional[str] = None
     status: str
     published_at: Optional[str] = None
@@ -491,8 +518,8 @@ class V1AgentUpdateRequest(BaseModel):
 
     Send only the fields to change (``name``, ``description``,
     ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts``,
-    ``prompt_context_fields``, ``widget_enabled``, ``allowed_domains`` and
-    ``visibility``); a field that is left out keeps its stored value, and a
+    ``prompt_context_fields``, ``tool_choice``, ``widget_enabled``,
+    ``allowed_domains`` and ``visibility``); a field that is left out keeps its stored value, and a
     field sent as null is refused. Any other field is refused.
     There is no conflict detection: of two concurrent changes to one field or
     one model slot, the later one wins.
@@ -501,9 +528,10 @@ class V1AgentUpdateRequest(BaseModel):
     the previous configuration while its cached agent runtime is alive, which
     depends on the task's state.
 
-    Changing ``instructions``, ``execution_mode`` or ``models`` also rejects, with
-    ``workforce_config_changed``, the next turn of an ongoing workforce
-    conversation in which this agent is the manager or an enabled worker. A
+    Changing ``instructions``, ``execution_mode``, ``models`` or ``tool_choice``
+    also rejects, with ``workforce_config_changed``, the next turn of an
+    ongoing workforce conversation in which this agent is the manager or an
+    enabled worker. A
     preview conversation in the workforce builder is not checked, and neither
     is a conversation that started before the check, or under an earlier
     version of it.
@@ -656,6 +684,17 @@ class V1AgentUpdateRequest(BaseModel):
             "starts, a new chat widget conversation included, and again when "
             "a later message to a task sends `prompt_context`. Context a task "
             "already stored is not checked again."
+        ),
+    )
+    tool_choice: Optional[Literal["required", "auto", "default"]] = Field(
+        default=None,
+        description=(
+            "How the model is asked to call tools: `required` (a tool call on "
+            "every turn, the platform default) or `auto` (the model decides "
+            "and may answer in plain text, which appears all at once instead "
+            "of streaming). Send `default` to return to the platform default, "
+            "which `GET /v1/agents/{agent_id}` shows as null. Omit the field "
+            "to keep it; null returns 400; any other value returns 422."
         ),
     )
     widget_enabled: Optional[StrictBool] = Field(

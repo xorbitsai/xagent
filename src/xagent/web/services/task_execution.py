@@ -2772,6 +2772,65 @@ def _read_resumed_task_agent_config_sync(task_id: int, run_id: str) -> tuple[boo
     return True, row[0]
 
 
+def _pause_task_info_fields_sync(
+    task_id: int, control_state: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Read the task fields a settled pause's ``task_info`` carries.
+
+    A client applies ``task_info`` over the task it holds, so the frame
+    carries what the history replay's ``task_info`` carries for the same
+    task: its models, and while the task still waits at this pause's state
+    version, the pending question and its interactions, from the source the
+    replay and the stream snapshot read. The question row is committed by
+    the outbound handler before the run returns, so this read after the
+    settlement commit sees it. A task that has moved on gets no waiting
+    fields: its own later frames say what it waits for.
+
+    Uses its own short session and returns only detached data. Best effort:
+    the pause is already committed, so a failed read is logged and leaves
+    the fields out of the frame.
+    """
+    from .task_command_execution import _resolve_task_llm_ids
+    from .task_interaction_read import get_pending_interaction_question
+
+    try:
+        with get_session_local()() as db:
+            task = db.query(Task).filter(Task.id == task_id).first()
+            if task is None:
+                return {}
+            (
+                model_id,
+                small_fast_model_id,
+                visual_model_id,
+                compact_model_id,
+            ) = _resolve_task_llm_ids(task, db)
+            fields: dict[str, Any] = {
+                "model_id": model_id,
+                "small_fast_model_id": small_fast_model_id,
+                "visual_model_id": visual_model_id,
+                "compact_model_id": compact_model_id,
+                "model_name": task.model_name,
+                "small_fast_model_name": task.small_fast_model_name,
+                "visual_model_name": task.visual_model_name,
+                "compact_model_name": task.compact_model_name,
+            }
+            state_version = control_state.get("state_version")
+            if task.status == TaskStatus.WAITING_FOR_USER and (
+                state_version is None or task.state_version == state_version
+            ):
+                question, interactions = get_pending_interaction_question(db, task)
+                fields["waiting_question"] = question
+                fields["waiting_interactions"] = interactions
+            return fields
+    except Exception:
+        logger.warning(
+            "Reading the pause task_info fields of task %s failed",
+            task_id,
+            exc_info=True,
+        )
+        return {}
+
+
 async def execute_task_background(
     task_id: int,
     user_message: str,
@@ -3084,6 +3143,9 @@ async def execute_task_background(
             control_event_state = finalized.report.control_state
 
             if waiting_for_control:
+                pause_fields = await run_db_io_cancellation_safe(
+                    lambda: _pause_task_info_fields_sync(task_id, control_event_state)
+                )
                 await publish_task_event(
                     create_stream_event(
                         "task_info",
@@ -3100,6 +3162,7 @@ async def execute_task_background(
                             "agent_id": broadcast_agent_meta["agent_id"],
                             "agent_name": broadcast_agent_meta["agent_name"],
                             "agent_logo_url": broadcast_agent_meta["agent_logo_url"],
+                            **pause_fields,
                             **control_event_state,
                         },
                         broadcast_meta["updated_at"] or None,
@@ -5075,6 +5138,9 @@ async def execute_resume_background(
             )
 
         if final_status in {TaskStatus.PAUSED.value, TaskStatus.WAITING_FOR_USER.value}:
+            pause_fields = await run_db_io_cancellation_safe(
+                lambda: _pause_task_info_fields_sync(task_id, report.control_state)
+            )
             await publish_task_event(
                 create_stream_event(
                     "task_info",
@@ -5088,6 +5154,7 @@ async def execute_resume_background(
                         "agent_id": task_agent_id,
                         "agent_name": agent_name,
                         "agent_logo_url": agent_logo_url,
+                        **pause_fields,
                         **report.control_state,
                     },
                 ),

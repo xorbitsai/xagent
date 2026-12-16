@@ -252,6 +252,7 @@ function StateProbe() {
       <div data-testid="waiting-interactions">{JSON.stringify(state.currentTask?.waitingInteractions || [])}</div>
       <div data-testid="task-dag-terminated-at">{state.currentTask?.dagTerminatedAt ?? ""}</div>
       <div data-testid="task-title">{state.currentTask?.title || ""}</div>
+      <div data-testid="task-model-name">{state.currentTask?.modelName || ""}</div>
       <div data-testid="task-id">{state.taskId ?? ""}</div>
       <div data-testid="task-runtime-extensions">
         {JSON.stringify(state.taskRuntimeExtensions)}
@@ -3687,6 +3688,104 @@ describe("AppProvider websocket message routing", () => {
       expect(screen.getByTestId("task-status").textContent).toBe("running")
     })
     expect(autoRecovery()).toBeNull()
+  })
+
+  it("keeps the model and the pending interaction when a settled pause's task_info leaves them out", async () => {
+    render(
+      <AppProvider token="token">
+        <SeedRunningTask />
+        <StateProbe />
+      </AppProvider>
+    )
+
+    const onMessage = webSocketOptions.current?.onMessage
+    const waitingInteractions = () => JSON.parse(screen.getByTestId("waiting-interactions").textContent || "[]")
+    const modelName = () => screen.getByTestId("task-model-name").textContent
+
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        run_id: "run-1",
+        state_version: 2,
+        control_state: "running",
+        model_name: "test-model",
+      }))
+    })
+    await waitFor(() => {
+      expect(modelName()).toBe("test-model")
+    })
+
+    // The run asks to connect an app: the live question carries the card.
+    act(() => {
+      onMessage?.({
+        type: "trace_event",
+        timestamp: "2026-05-27T05:00:01Z",
+        data: {
+          event_id: "connect-question-1",
+          event_type: "agent_message",
+          data: {
+            message: "Connect Gmail to continue",
+            expect_response: true,
+            metadata: {
+              interactions: [{
+                type: "connect_connector",
+                field: "connect",
+                interaction_id: "connect-1",
+              }],
+            },
+          },
+        },
+      })
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
+    })
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
+
+    // The settled pause's frame, from a backend that sends neither the models
+    // nor the waiting fields: neither may be erased.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "waiting_for_user",
+        run_id: "run-1",
+        state_version: 3,
+        control_state: "waiting_for_user",
+      }))
+    })
+    expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
+    expect(modelName()).toBe("test-model")
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
+
+    // A waiting frame that carries the interactions replaces the held ones.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "waiting_for_user",
+        run_id: "run-1",
+        state_version: 3,
+        control_state: "waiting_for_user",
+        waiting_question: "Connect Slack to continue",
+        waiting_interactions: [{
+          type: "connect_connector",
+          field: "connect",
+          interaction_id: "connect-2",
+        }],
+      }))
+    })
+    expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-2" }])
+
+    // A frame for a task that no longer waits clears the wait, not the model.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "running",
+        run_id: "run-2",
+        state_version: 4,
+        control_state: "running",
+      }))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId("task-status").textContent).toBe("running")
+    })
+    expect(waitingInteractions()).toEqual([])
+    expect(modelName()).toBe("test-model")
   })
 
   it("restores automatic resume from task_info without letting a stale snapshot replace a live notice", async () => {

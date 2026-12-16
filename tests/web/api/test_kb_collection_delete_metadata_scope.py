@@ -1408,3 +1408,110 @@ def test_expired_writer_lease_does_not_pin_an_abandoned_name(
     assert single.status_code == 200
     assert _normalized(single, SHARED) == _normalized(missing, MISSING)
     assert SHARED not in _metadata_names()
+
+
+def _seed_historical_target(client: TestClient, collection: str, user_id: int) -> str:
+    generation = str(uuid.uuid4())
+    db = client.app.state.session_factory()
+    try:
+        db.add(
+            KBIngestTarget(
+                user_id=user_id,
+                collection=collection,
+                target_path=f"/uploads/user_{user_id}/old.txt",
+                file_id=str(uuid.uuid4()),
+                latest_file_sha256="",
+                latest_generation_id=generation,
+                deleted_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    return generation
+
+
+def _hook_writes_a_row(db, _user_id, _name, _unused) -> None:
+    db.add(UploadedFile(user_id=9, filename="hook.txt", storage_path="/x/hook.txt"))
+    db.flush()
+
+
+def _hook_row_count(client: TestClient) -> int:
+    db = client.app.state.session_factory()
+    try:
+        return db.query(UploadedFile).filter_by(filename="hook.txt").count()
+    finally:
+        db.close()
+
+
+def _target_generations(client: TestClient, collection: str) -> set[str]:
+    db = client.app.state.session_factory()
+    try:
+        return {
+            str(row.latest_generation_id)
+            for row in db.query(KBIngestTarget).filter_by(collection=collection)
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_failed_stale_cleanup_rolls_back_hook_writes_and_tombstones(
+    client: TestClient, batch: bool
+) -> None:
+    from xagent.web.services.knowledge_base_team_scope import (
+        set_knowledge_base_team_hooks,
+        snapshot_knowledge_base_team_hooks,
+    )
+
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    generation = _seed_historical_target(client, SHARED, user_id=1)
+
+    with snapshot_knowledge_base_team_hooks(), _fail_config_delete():
+        set_knowledge_base_team_hooks(deleted=_hook_writes_a_row)
+        if batch:
+            response = _user(client, 1).post(
+                "/api/kb/collections/batch-delete",
+                json={"collection_names": [SHARED]},
+            )
+            assert [item["name"] for item in response.json()["failed"]] == [SHARED]
+        else:
+            response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+            assert response.json()["status"] == "error"
+
+    assert _hook_row_count(client) == 0
+    assert _target_generations(client, SHARED) == {generation}
+    assert _config_owner_ids(SHARED) == {1}
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_successful_stale_cleanup_commits_hook_writes_and_tombstones(
+    client: TestClient, batch: bool
+) -> None:
+    from xagent.web.services.knowledge_base_team_scope import (
+        set_knowledge_base_team_hooks,
+        snapshot_knowledge_base_team_hooks,
+    )
+
+    _seed_documents(SHARED, ["d1"], user_id=2)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    generation = _seed_historical_target(client, SHARED, user_id=1)
+
+    with snapshot_knowledge_base_team_hooks():
+        set_knowledge_base_team_hooks(deleted=_hook_writes_a_row)
+        if batch:
+            response = _user(client, 1).post(
+                "/api/kb/collections/batch-delete",
+                json={"collection_names": [SHARED]},
+            )
+            assert response.json()["deleted"] == [SHARED]
+        else:
+            response = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+            assert response.json()["status"] == "success"
+
+    assert _hook_row_count(client) == 1
+    assert generation not in _target_generations(client, SHARED)
+    assert _config_owner_ids(SHARED) == set()

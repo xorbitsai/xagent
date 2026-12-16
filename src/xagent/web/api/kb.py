@@ -6611,8 +6611,10 @@ def _perform_caller_scoped_collection_delete(
 ) -> CollectionOperationResult:
     """Clear only the caller's rows; never resolve the collection backend, since a
     foreign name's engine binding would show in the response."""
+    # The route owns commit/rollback: committing here would also commit the
+    # deleted hook's pending writes before the config cleanup can still fail.
     tombstone_kb_ingest_targets_for_collection(
-        db, user_id=user_id, collection=safe_collection
+        db, user_id=user_id, collection=safe_collection, commit=False
     )
     try:
         delete_collection_metadata_sync(

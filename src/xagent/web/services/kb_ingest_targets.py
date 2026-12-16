@@ -354,6 +354,7 @@ def tombstone_kb_ingest_targets_for_collection(
     *,
     user_id: int,
     collection: str,
+    commit: bool = True,
 ) -> int:
     targets = cast(
         list[KBIngestTarget],
@@ -376,5 +377,8 @@ def tombstone_kb_ingest_targets_for_collection(
         setattr(target, "latest_job_id", None)
         setattr(target, "deleted_at", now)
         db.add(target)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return len(targets)

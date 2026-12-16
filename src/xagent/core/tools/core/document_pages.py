@@ -14,14 +14,41 @@ import functools
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 # The most characters one page of a document carries, its header and footer
 # included; a smaller tool output limit lowers it. It is larger than what any
 # other read_file result keeps in model context (READ_FILE_CONTEXT_LIMIT,
 # core/agent/context/execution.py), because every page is one more place for the
-# model to stop before the end of the document.
+# model to stop before the end of the document. A run whose compaction keeps less
+# than this of one result reads smaller pages; see
+# ``ExecutionContext.document_page_limit``.
 DOCUMENT_PAGE_MAX_CHARS = 40_000
+
+# The longest page the agent run that is executing a tool call can use, set
+# around each call. Unset outside an agent run.
+_run_page_limit: ContextVar[int | None] = ContextVar(
+    "document_page_limit", default=None
+)
+
+
+@contextmanager
+def bind_document_page_limit(chars: int | None) -> Iterator[None]:
+    """Let the reads made inside the block return pages of up to ``chars``."""
+    token = _run_page_limit.set(chars)
+    try:
+        yield
+    finally:
+        _run_page_limit.reset(token)
+
+
+def bound_document_page_limit() -> int | None:
+    """Return the page limit of the run making this call, None outside one."""
+    return _run_page_limit.get()
+
 
 # A page prints its own bounds, the document's length, the characters after it
 # no page has returned yet, the reads left and the characters pages have

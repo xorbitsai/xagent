@@ -5,11 +5,12 @@ This module provides file tools that are bound to specific workspace instances.
 Each tool instance operates within its designated workspace only.
 """
 
+import contextvars
 import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 from .....core.file_ref import WORKSPACE_OUTPUT_FILES_TOOL_NAME
 from .....core.workspace import (
@@ -17,10 +18,13 @@ from .....core.workspace import (
     SPILL_DIR_NAME,
     TaskWorkspace,
 )
+from ....utils.blocking import run_blocking
 from ...core.document_pages import (
     DOCUMENT_PAGE_MAX_CHARS,
     DocumentPageHold,
     HeldDocument,
+    bind_document_page_limit,
+    bound_document_page_limit,
     format_page,
     max_page_overhead,
     page_end,
@@ -74,6 +78,24 @@ class FileTool(FunctionTool):
     category = ToolCategory.FILE
 
 
+class _ReadFileTool(FileTool):
+    """read_file, told the page limit of the run that calls it.
+
+    FunctionTool runs a sync function in an empty context, which would hide the
+    limit the run bound around this call. Only the limit is carried over; the
+    read still sees nothing else of the caller's context.
+    """
+
+    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        return await run_blocking(
+            contextvars.Context().run, self._read, bound_document_page_limit(), args
+        )
+
+    def _read(self, page_limit: int | None, args: Mapping[str, Any]) -> Any:
+        with bind_document_page_limit(page_limit):
+            return self.run_json_sync(args)
+
+
 class WorkspaceFileTools(WorkspaceFileOperations):
     """
     Workspace-bound file tools.
@@ -102,30 +124,31 @@ class WorkspaceFileTools(WorkspaceFileOperations):
                 signature is the model's argument list. The inner operations
                 object pages at this size, and get_tools() states the same
                 number, read from that object, in the tool description.
-            document_page_chars: How many characters one page of a long
+            document_page_chars: The most characters one page of a long
                 document carries, its header and footer included; defaults to
-                ``page_chars``. Its upper bound is DOCUMENT_PAGE_MAX_CHARS,
-                which is the longest page the context layer keeps whole, and it
-                should not be below ``page_chars``. A page carries at most this
-                many characters minus what its header and footer can take
-                (max_page_overhead()), and a limit that leaves fewer than
-                1,000 characters of text turns paging off, so documents come
-                back whole.
+                ``page_chars``. Its upper bound is DOCUMENT_PAGE_MAX_CHARS, and
+                it should not be below ``page_chars``. A page also stays within
+                the page limit of the execution reading it
+                (ExecutionContext.document_page_limit()) and, outside an
+                execution, within ``page_chars``. It carries at most that limit
+                minus what its header and footer can take (max_page_overhead()),
+                and a ``page_chars`` leaving fewer than 1,000 characters of text
+                turns paging off, so documents come back whole.
         """
         self.inner = WorkspaceFileOperations(workspace, page_chars=page_chars)
         self.workspace = workspace
         self.read_page_chars = self.inner.read_page_chars
-        document_page_limit = (
+        self._document_page_chars = (
             page_chars if document_page_chars is None else document_page_chars
         )
-        self._page_budget = document_page_limit - max_page_overhead()
+        self._page_budget = self.read_page_chars - max_page_overhead()
         self._held_documents = DocumentPageHold()
         if self._page_budget < _MIN_PAGE_BODY_CHARS:
             logger.warning(
                 "read_file will not page documents: a page limit of %d characters "
                 "is below the %d characters paging needs for a page header, a page "
                 "footer and %d characters of text",
-                document_page_limit,
+                self.read_page_chars,
                 max_page_overhead() + _MIN_PAGE_BODY_CHARS,
                 _MIN_PAGE_BODY_CHARS,
             )
@@ -211,14 +234,18 @@ class WorkspaceFileTools(WorkspaceFileOperations):
             return text
 
         start = offset or 0
-        end = page_end(text, start, self._page_budget)
+        # A page is as long as the run making this call can keep. Outside a run
+        # nothing says how long that is, so pages stay at read_page_chars.
+        limit = min(self._document_page_chars, bound_document_page_limit() or 0)
+        budget = max(self._page_budget, limit - max_page_overhead())
+        end = page_end(text, start, budget)
         delivered, unseen = self._held_documents.record(held, start, end)
         return format_page(
             text[start:end],
             start,
             end,
             total,
-            self._page_budget,
+            budget,
             delivered=delivered,
             unseen=unseen,
             # The note at offset 0 is where a text-layer read names what it
@@ -444,7 +471,7 @@ class WorkspaceFileTools(WorkspaceFileOperations):
         # A deployment whose page limit turns paging off does not promise pages.
         paging = _READ_FILE_PAGING if self._page_budget >= _MIN_PAGE_BODY_CHARS else ""
         return [
-            FileTool(
+            _ReadFileTool(
                 self.read_file,
                 name="read_file",
                 description=_READ_FILE_DESCRIPTION + paging + _READ_FILE_TEXT_FILES,
@@ -581,9 +608,11 @@ def create_workspace_file_tools(
         workspace: Workspace to bind to
         page_chars: Characters per read_tool_result reply, and the length a
             document comes back whole under, from spill_read_page_chars
-        document_page_chars: Characters per page of a long document, its
-            header and footer included; defaults to ``page_chars`` (see
-            WorkspaceFileTools)
+        document_page_chars: The most characters one page of a long document
+            carries, its header and footer included; defaults to ``page_chars``.
+            A page is also capped by the reading execution's
+            ``ExecutionContext.document_page_limit()``, and outside an
+            execution by ``page_chars`` (see WorkspaceFileTools)
 
     Returns:
         List of tool instances
@@ -611,8 +640,9 @@ async def create_file_tools(config: "BaseToolConfig") -> List[Any]:
     (config.get_max_output_length()), read from this same config object, so a
     page is never cut by that filter and never longer than SPILL_READ_MAX_CHARS.
     read_file pages a long document at DOCUMENT_PAGE_MAX_CHARS, lowered to that
-    same output limit when the limit is smaller, and returns a document whole up
-    to its read_tool_result page size.
+    same output limit and to what the reading run keeps through compaction
+    (ExecutionContext.document_page_limit) when either is smaller, and returns a
+    document whole up to its read_tool_result page size.
     """
     if not config.get_file_tools_enabled():
         return []

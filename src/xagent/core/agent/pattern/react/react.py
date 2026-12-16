@@ -98,7 +98,10 @@ from ....tools.adapters.vibe.mcp_approval_gate import (
     ToolCallExecutionContext,
     bind_tool_call_execution_context,
 )
-from ....tools.core.document_pages import next_page_offset
+from ....tools.core.document_pages import (
+    bind_document_page_limit,
+    next_page_offset,
+)
 from ....tools.tool_result_spill import (
     SPILL_READ_AVAILABLE_NOTE,
     SPILL_READ_TOOL_NAME,
@@ -7359,11 +7362,19 @@ class ReActPattern(AgentPattern):
                 return result
             await runtime.on_tool_start(tool_call=tool_call)
             try:
+                # A call made without an execution context is outside any
+                # run, so there is no page limit for it to bind.
+                page_scope = (
+                    bind_document_page_limit(context.document_page_limit())
+                    if context is not None
+                    else nullcontext()
+                )
                 with (
                     bind_tool_call_execution_context(
                         self._mcp_gate_execution_context(tool_call, context, runtime)
                     ),
                     self._bind_result_card_context(tool_call, tools, runtime),
+                    page_scope,
                 ):
                     result = await runtime.run_tool_call(
                         lambda: self._execute_tool(tool_call, tools, context=context)

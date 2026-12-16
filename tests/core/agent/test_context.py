@@ -6,6 +6,7 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -36,6 +37,7 @@ from xagent.core.agent.context.execution import (
     COMPACT_THRESHOLD_SOURCE_UNKNOWN,
     SPILL_REGISTRY_MAX_RECORDS,
     TURN_CONTEXT_HEADER,
+    derive_compact_threshold,
 )
 from xagent.core.agent.grounding import VALUE_KINDS, step_intent_not_fact_rule
 from xagent.core.agent.language import (
@@ -59,7 +61,7 @@ from xagent.core.model.chat.types import (
     CONTENT_SOURCE_REASONING_FALLBACK,
 )
 from xagent.core.tools.artifacts import format_tool_result_for_observation
-from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS
+from xagent.core.tools.core.document_pages import DOCUMENT_PAGE_MAX_CHARS, format_page
 from xagent.core.tools.tool_result_spill import (
     COMPACT_SPILL_NOTICE_MAX_CHARS,
     COMPACT_SPILL_NOTICE_MAX_ENTRIES,
@@ -2588,6 +2590,112 @@ def test_compact_request_keeps_messages_under_the_cap_verbatim() -> None:
     for index in range(7):
         assert f"ordinary-{index}:" in transcript
     assert "omitted_messages" not in request["metadata"]
+
+
+# What _format_tool_result puts in front of a read_file result, written out
+# here so the expected page lengths do not come from the code under test.
+PAGE_WRAPPER_CHARS = len("Tool read_file returned: ")
+
+
+@pytest.mark.parametrize(
+    ("context_window", "expected"),
+    [
+        (1_000_000, DOCUMENT_PAGE_MAX_CHARS),
+        (54_000, DOCUMENT_PAGE_MAX_CHARS),
+        (32_768, 4 * 6144 - PAGE_WRAPPER_CHARS),
+        (None, 4 * 8000 - PAGE_WRAPPER_CHARS),
+    ],
+    ids=["wide_window", "just_wide_enough", "small_window", "no_window"],
+)
+def test_document_page_limit_follows_the_compaction_cap(
+    monkeypatch: pytest.MonkeyPatch, context_window: int | None, expected: int
+) -> None:
+    """A page is as long as compaction keeps of one message, and no longer."""
+    monkeypatch.delenv("XAGENT_COMPACT_THRESHOLD_RATIO", raising=False)
+    context = ExecutionContext()
+    derived = derive_compact_threshold(context_window)
+    if derived is not None:
+        context.compact_config.threshold = derived[0]
+
+    assert context.document_page_limit() == expected
+
+
+def test_document_page_limit_is_the_full_page_without_compaction() -> None:
+    context = ExecutionContext()
+    context.compact_config.enabled = False
+
+    assert context.document_page_limit() == DOCUMENT_PAGE_MAX_CHARS
+
+
+def test_document_page_limit_does_not_grow_back_within_a_run() -> None:
+    """A virtual model that returns to a large window keeps the smaller page."""
+    context = ExecutionContext()
+    context.compact_config.threshold = 750_000
+    assert context.document_page_limit() == DOCUMENT_PAGE_MAX_CHARS
+
+    context.compact_config.threshold = 24_000
+    small = context.document_page_limit()
+    assert small == 24_000 - PAGE_WRAPPER_CHARS
+
+    context.compact_config.threshold = 750_000
+    assert context.document_page_limit() == small
+
+
+def _page_of(chars: int) -> str:
+    """A page from ``format_page`` whose whole text is ``chars`` characters."""
+    body = "x" * chars
+    while True:
+        page = format_page(
+            body,
+            0,
+            len(body),
+            len(body),
+            len(body),
+            delivered=len(body),
+            unseen=0,
+            incomplete=False,
+        )
+        if len(page) == chars:
+            return page
+        body = "x" * (chars - (len(page) - len(body)))
+
+
+@pytest.mark.parametrize(
+    ("extra_chars", "omitted_count"),
+    [(0, 0), (4, 1)],
+    ids=["at_the_limit", "over_it"],
+)
+def test_a_page_at_the_run_limit_survives_compaction(
+    extra_chars: int, omitted_count: int
+) -> None:
+    """A page the run bound itself to reaches the summary request whole."""
+    context = ExecutionContext()
+    context.compact_config.threshold = derive_compact_threshold(32_768)[0]
+    page = _page_of(context.document_page_limit() + extra_chars)
+    context.add_assistant_message(
+        "",
+        tool_calls=[
+            {
+                "id": "call_page",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": '{"file_path":"report.md"}',
+                },
+            }
+        ],
+    )
+    context.add_tool_result("read_file", page, tool_call_id="call_page")
+    omitted: list[dict[str, Any]] = []
+
+    transcript = context._compact_transcript(context.messages, omitted)
+
+    assert len(omitted) == omitted_count
+    if omitted_count:
+        assert "content omitted from this summary request" in transcript
+        assert page not in transcript
+    else:
+        assert page in transcript
 
 
 def test_compact_request_never_omits_an_oversized_user_requirement() -> None:

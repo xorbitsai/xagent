@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { getApiUrl } from "@/lib/utils"
 import { useI18n } from "@/contexts/i18n-context"
 import { useAuth } from "@/contexts/auth-context"
-import { apiRequest } from "@/lib/api-wrapper"
+import { api, apiRequest } from "@/lib/api-wrapper"
 import {
   getBackgroundJobFailureMessage,
   isBackgroundJobResponse,
@@ -38,7 +38,6 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { toast } from "@/components/ui/sonner"
 import { userDisplayLabel } from "@/lib/user-display"
 import {
-  buildDetachRequestInit,
   classifyTeamReferenceResponse,
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
@@ -224,10 +223,10 @@ export function KnowledgeBasePage() {
     const action = collection.ownership === "team" ? "demote-personal" : "promote-team"
     setOwnershipChanging((prev) => new Set(prev).add(collection.name))
     try {
-      const response = await apiRequest(
-        `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`,
-        detachAgentIds ? buildDetachRequestInit(detachAgentIds) : { method: "POST" },
-      )
+      const url = `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`
+      const response = detachAgentIds
+        ? await api.post(url, { detach_agent_ids: detachAgentIds })
+        : await apiRequest(url, { method: "POST" })
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
         // A 409 listing the team agents that still use the knowledge base opens

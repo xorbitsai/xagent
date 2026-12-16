@@ -3,14 +3,13 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { getApiUrl } from "@/lib/utils"
 import { Settings, Unlink, Plus, Users, UserMinus, Loader2, RefreshCw, AlertTriangle } from "lucide-react"
-import { apiRequest } from "@/lib/api-wrapper"
+import { api, apiRequest } from "@/lib/api-wrapper"
 import { toast } from "@/components/ui/sonner"
 import { useAuth } from "@/contexts/auth-context"
 import { useI18n } from "@/contexts/i18n-context"
 import { needsReconnect } from "@/lib/mcp-connection-status"
 import { isOAuthSuccessMessage, openOAuthAuthorizationPopup } from "@/lib/oauth-launch"
 import {
-  buildDetachRequestInit,
   classifyTeamReferenceResponse,
   isLegacyConnectorReferenceRefusal,
   type TeamReferenceConflict,
@@ -214,10 +213,10 @@ export function OfficialMcpSettingsDialog({
     const action = share ? "share" : "unshare"
     if (detachAgentIds) setDetaching(true)
     try {
-      const response = await apiRequest(
-        `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`,
-        detachAgentIds ? buildDetachRequestInit(detachAgentIds) : { method: "POST" },
-      )
+      const url = `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`
+      const response = detachAgentIds
+        ? await api.post(url, { detach_agent_ids: detachAgentIds })
+        : await apiRequest(url, { method: "POST" })
       if (response.ok) {
         setReferenceRefusal(null)
         toast.success(share ? t('tools.mcp.sharing.shared') : t('tools.mcp.sharing.private'))

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest"
 
 import {
-  buildDetachRequestInit,
   classifyTeamReferenceResponse,
   isLegacyConnectorReferenceRefusal,
 } from "./team-reference-conflict"
@@ -127,14 +126,5 @@ describe("isLegacyConnectorReferenceRefusal", () => {
     [409, { detail: "connector still used by a team agent" }, false],
   ])("status %s body %j -> %s", (status, payload, expected) => {
     expect(isLegacyConnectorReferenceRefusal(status, payload)).toBe(expected)
-  })
-})
-
-describe("buildDetachRequestInit", () => {
-  it("posts the agent ids as a JSON body", () => {
-    const init = buildDetachRequestInit([12, 37])
-    expect(init.method).toBe("POST")
-    expect(init.headers).toEqual({ "Content-Type": "application/json" })
-    expect(JSON.parse(init.body as string)).toEqual({ detach_agent_ids: [12, 37] })
   })
 })

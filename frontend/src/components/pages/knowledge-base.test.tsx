@@ -11,8 +11,18 @@ const authMock = vi.hoisted(() => ({
   inTeam: true,
 }))
 
+// `api.post` is the JSON-body wrapper over `apiRequest`; the mock routes it
+// through the same spy so every request is observed in one place.
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
+  api: {
+    post: (url: string, data?: unknown) =>
+      apiRequestMock(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: data ? JSON.stringify(data) : undefined,
+      }),
+  },
 }))
 
 // Partial mock: only the API base URL is stubbed. Replacing the whole module
@@ -622,9 +632,14 @@ describe("KnowledgeBasePage", () => {
       }
     }
 
-    // Answers the list fetch with a team collection and each demote POST from
-    // the queue, in order; the first entry is the refusal that opens the list.
-    function queueDemote(responses: Array<ReturnType<typeof createStatusResponse>>) {
+    // Answers the list fetch with a team collection, each demote POST from the
+    // queue in order (the first entry is the refusal that opens the list), and
+    // every other request with an unrelated empty answer, so the replies do not
+    // depend on what else the page requests.
+    function queueDemote(
+      responses: Array<ReturnType<typeof createStatusResponse> | Promise<unknown>>,
+      jobs: Record<string, unknown> = {},
+    ) {
       const queue = [...responses]
       apiRequestMock.mockImplementation((url: string, options?: { method?: string }) => {
         if (url === "http://api.local/api/kb/collections" && !options) {
@@ -635,7 +650,13 @@ describe("KnowledgeBasePage", () => {
           if (!next) throw new Error("Unexpected extra demote request")
           return Promise.resolve(next)
         }
-        throw new Error(`Unhandled apiRequest: ${url}`)
+        const jobId = url.startsWith("http://api.local/api/jobs/")
+          ? url.slice("http://api.local/api/jobs/".length)
+          : null
+        if (jobId !== null && jobId in jobs) {
+          return Promise.resolve(createJsonResponse(jobs[jobId]))
+        }
+        return Promise.resolve(createJsonResponse({}))
       })
     }
 
@@ -643,11 +664,14 @@ describe("KnowledgeBasePage", () => {
       return apiRequestMock.mock.calls.filter(([url]) => url === DEMOTE_URL)
     }
 
-    async function openList(next: Array<ReturnType<typeof createStatusResponse>>) {
-      queueDemote([
-        createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])),
-        ...next,
-      ])
+    async function openList(
+      next: Array<ReturnType<typeof createStatusResponse> | Promise<unknown>>,
+      jobs: Record<string, unknown> = {},
+    ) {
+      queueDemote(
+        [createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])), ...next],
+        jobs,
+      )
       render(<KnowledgeBasePage />)
       await screen.findByText("demo")
       fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
@@ -704,6 +728,53 @@ describe("KnowledgeBasePage", () => {
       expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
       expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
       expect(demoteCalls()).toHaveLength(2)
+    })
+
+    it("disables the button while the request is in flight and sends it only once", async () => {
+      await openList([new Promise(() => {})])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(demoteCalls()).toHaveLength(2))
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(demoteCalls()).toHaveLength(2)
+    })
+
+    it.each([
+      ["succeeded", "succeeded", true],
+      ["failed", "failed", false],
+    ])("after a 202 the list follows the background job when it %s", async (_name, jobStatus, closes) => {
+      const job = {
+        id: "job-9",
+        user_id: 1,
+        job_type: "kb.team.transfer",
+        queue: "kb",
+        attempts: 1,
+        max_attempts: 3,
+      }
+      await openList(
+        [createStatusResponse(202, { ...job, status: "enqueued" })],
+        {
+          "job-9": {
+            ...job,
+            status: jobStatus,
+            error_message: jobStatus === "failed" ? "transfer failed" : undefined,
+          },
+        },
+      )
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      if (closes) {
+        await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), { timeout: 3000 })
+        expect(toastSuccessMock).toHaveBeenCalledWith("kb.ownership.personalSuccess")
+      } else {
+        await waitFor(
+          () => expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("transfer failed"),
+          { timeout: 3000 },
+        )
+        expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+        expect(toastSuccessMock).not.toHaveBeenCalled()
+      }
     })
 
     it.each([

@@ -10,7 +10,19 @@ import type { AppIntegration } from "./types"
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const translateMock = vi.hoisted(() => (key: string) => key)
 
-vi.mock("@/lib/api-wrapper", () => ({ apiRequest: apiRequestMock }))
+// `api.post` is the JSON-body wrapper over `apiRequest`; the mock routes it
+// through the same spy so every request is observed in one place.
+vi.mock("@/lib/api-wrapper", () => ({
+  apiRequest: apiRequestMock,
+  api: {
+    post: (url: string, data?: unknown) =>
+      apiRequestMock(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: data ? JSON.stringify(data) : undefined,
+      }),
+  },
+}))
 
 vi.mock("@/lib/utils", async () => {
   const actual = await vi.importActual<typeof import("@/lib/utils")>("@/lib/utils")
@@ -797,11 +809,32 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       )
     }
 
-    async function openList() {
+    // Answers each POST to the unshare route from `posts`, in order, and every
+    // other request with an unrelated empty answer, so the replies do not depend
+    // on what else the dialog requests.
+    function routeRequests(posts: Array<Response | Promise<Response>>) {
+      const queue = [...posts]
+      apiRequestMock.mockImplementation((url: string, init?: { method?: string }) => {
+        if (url === UNSHARE_URL && init?.method === "POST") {
+          const next = queue.shift()
+          if (!next) throw new Error("Unexpected extra unshare request")
+          return Promise.resolve(next)
+        }
+        return Promise.resolve(new Response("{}", { status: 200 }))
+      })
+    }
+
+    function unshareCalls() {
+      return apiRequestMock.mock.calls.filter(
+        ([url, init]) => url === UNSHARE_URL && init?.method === "POST",
+      )
+    }
+
+    async function openList(next: Array<Response | Promise<Response>> = []) {
       authState.teamRole = "admin"
       const onSuccess = vi.fn()
       const onOpenChange = vi.fn()
-      apiRequestMock.mockResolvedValueOnce(conflictResponse([ref(12, "A"), ref(15, "B")]))
+      routeRequests([conflictResponse([ref(12, "A"), ref(15, "B")]), ...next])
       renderDialog({ app: ownedConnector(true), onSuccess, onOpenChange })
       fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
       await screen.findByRole("link", { name: "A" })
@@ -809,19 +842,18 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     }
 
     it("sends the listed agent ids as the request body", async () => {
-      await openList()
-      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      await openList([new Response(null, { status: 204 })])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
-      await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalledTimes(2))
-      const [url, init] = apiRequestMock.mock.calls[1]
-      expect(url).toBe(UNSHARE_URL)
-      expect(init.method).toBe("POST")
-      expect(JSON.parse(init.body)).toEqual({ detach_agent_ids: [12, 15] })
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+      const [first, second] = unshareCalls()
+      expect(first[1]).toEqual({ method: "POST" })
+      expect(second[1].method).toBe("POST")
+      expect(second[1].headers).toEqual({ "Content-Type": "application/json" })
+      expect(JSON.parse(second[1].body)).toEqual({ detach_agent_ids: [12, 15] })
     })
 
     it("closes the list and reports success when the server answers 204", async () => {
-      const { onSuccess, onOpenChange } = await openList()
-      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      const { onSuccess, onOpenChange } = await openList([new Response(null, { status: 204 })])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
       await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
       expect(toast.success).toHaveBeenCalledWith("tools.mcp.sharing.private")
@@ -830,8 +862,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
     })
 
     it("swaps in the new list on a changed conflict without re-sending, then sends the new ids", async () => {
-      await openList()
-      apiRequestMock.mockResolvedValueOnce(
+      await openList([
         new Response(
           JSON.stringify({
             detail: {
@@ -843,32 +874,41 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
           }),
           { status: 409 },
         ),
-      )
+        new Response(null, { status: 204 }),
+      ])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
       expect(await screen.findByRole("link", { name: "C" })).toBeInTheDocument()
       expect(screen.getByText("teamReferences.changedNotice")).toBeInTheDocument()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
       expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
 
-      apiRequestMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
-      await vi.waitFor(() => expect(apiRequestMock).toHaveBeenCalledTimes(3))
-      expect(JSON.parse(apiRequestMock.mock.calls[2][1].body)).toEqual({
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(3))
+      expect(JSON.parse(unshareCalls()[2][1].body)).toEqual({
         detach_agent_ids: [12, 15, 40],
       })
     })
 
     it("removes the button when a same-named connector appears", async () => {
-      await openList()
-      apiRequestMock.mockResolvedValueOnce(
+      await openList([
         conflictResponse([ref(12, "A")], {
           same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }],
         }),
-      )
+      ])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
       expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
       expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
-      expect(apiRequestMock).toHaveBeenCalledTimes(2)
+      expect(unshareCalls()).toHaveLength(2)
+    })
+
+    it("disables the button while the request is in flight and sends it only once", async () => {
+      await openList([new Promise<Response>(() => {})])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+      await vi.waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(unshareCalls()).toHaveLength(2)
     })
 
     it.each([
@@ -877,8 +917,7 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       ["500", 500, { detail: "boom" }, "tools.mcp.alerts.saveFailed"],
       ["409 with a string detail", 409, { detail: "busy" }, "tools.mcp.alerts.saveFailed"],
     ])("keeps the list open and shows the page error for a %s", async (_name, status, body, toastKey) => {
-      const { onSuccess } = await openList()
-      apiRequestMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
+      const { onSuccess } = await openList([new Response(JSON.stringify(body), { status })])
       fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
       await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(toastKey))
       expect(screen.getByRole("alertdialog")).toBeInTheDocument()

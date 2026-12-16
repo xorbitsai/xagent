@@ -3020,6 +3020,11 @@ def jira_create_issue(
             return err
         if status and (err := _clean_text_error(status, "status")):
             return err
+        if check_only and allow_duplicate:
+            # Nothing to check: the create still needs the user's approval.
+            return json.dumps(
+                {"status": "not_checked", "created": False, "approval_needed": True}
+            )
         # Resolved once so the duplicate check and the create hit the same
         # site with one accessible-resources lookup, which also gives the
         # site's web address for the issue link.
@@ -3129,9 +3134,7 @@ def jira_create_issue(
             return json.dumps(
                 {
                     "status": (
-                        "no_duplicate"
-                        if not allow_duplicate and "duplicate_check" not in extra
-                        else "not_checked"
+                        "not_checked" if "duplicate_check" in extra else "no_duplicate"
                     ),
                     "created": False,
                     "approval_needed": True,

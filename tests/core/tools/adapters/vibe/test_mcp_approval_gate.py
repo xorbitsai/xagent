@@ -2173,3 +2173,35 @@ def test_sandbox_wrapper_forwards_the_precheck_declaration(
     wrapped = SandboxedToolWrapper(adapter, object())
 
     assert wrapped.metadata.mcp_approval_precheck_argument == "check_only"
+
+
+@pytest.mark.asyncio
+async def test_model_supplied_check_only_is_not_sent_for_approval(
+    registrations: list[Any],
+) -> None:
+    target = _PrecheckTarget(_check_result(True))
+    seen: list[GatedCall] = []
+    _register(registrations, _recording_gate(seen), _unused_resume)
+    (tool,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        await tool.run_json_async({"text": "hi", "check_only": False})
+
+    (call,) = seen
+    assert call.arguments == {"text": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_builtin_jira_create_schema_declares_the_precheck() -> None:
+    from xagent.web.tools.mcp import jira
+
+    (create,) = [
+        t for t in await jira.mcp.list_tools() if t.name == "jira_create_issue"
+    ]
+    adapter = _build_mcp_tool_adapter(
+        "Jira",
+        {"transport": "streamable_http", "url": "https://mcp.example.test"},
+        create,
+    )
+
+    assert adapter.metadata.mcp_approval_precheck_argument == "check_only"

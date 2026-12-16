@@ -1076,6 +1076,13 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return registration
         return None if in_scope is False else registration
 
+    def _precheck_argument(self) -> str | None:
+        try:
+            argument = self._target.metadata.mcp_approval_precheck_argument
+        except Exception:
+            return None
+        return argument if isinstance(argument, str) and argument else None
+
     async def _settled_by_precheck(self, args: Mapping[str, Any]) -> Any | None:
         """Run the tool's declared check-only call; its result if settled.
 
@@ -1086,11 +1093,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
         returns None, and the call is gated exactly as without the check.
         """
 
-        try:
-            argument = self._target.metadata.mcp_approval_precheck_argument
-        except Exception:
-            return None
-        if not isinstance(argument, str) or not argument:
+        argument = self._precheck_argument()
+        if argument is None:
             return None
         try:
             result = await asyncio.wait_for(
@@ -1129,6 +1133,10 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # answer is the call's result, so the user is not asked to approve
             # a write the tool would refuse.
             return settled
+        if (argument := self._precheck_argument()) is not None and argument in args:
+            # The flag is the gate's own; a model-supplied value is dropped so
+            # the user is never asked to approve a call that only checks.
+            args = {key: value for key, value in args.items() if key != argument}
 
         try:
             call = GatedCall.from_arguments(

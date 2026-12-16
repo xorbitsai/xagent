@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from xagent.core.memory.lancedb import LanceDBMemoryStore
-from xagent.core.model.embedding import xinference
+from xagent.core.model.embedding import InvalidEmbeddingResponseError, xinference
 from xagent.core.model.embedding.xinference import XinferenceEmbedding
 
 
@@ -92,7 +92,7 @@ def test_encode_numpy_vector(vector: object) -> None:
     ],
 )
 def test_rejects_invalid_response(response: object, error: str) -> None:
-    with pytest.raises(RuntimeError, match=error):
+    with pytest.raises(InvalidEmbeddingResponseError, match=error):
         _model(response).encode("hello")
 
 
@@ -114,16 +114,27 @@ def test_rejects_invalid_response(response: object, error: str) -> None:
 )
 def test_rejects_invalid_vector_even_after_a_valid_row(vector: object) -> None:
     model = _model({"data": [{"embedding": [0.1]}, {"embedding": vector}]})
-    with pytest.raises(RuntimeError, match="dense vector"):
+    with pytest.raises(InvalidEmbeddingResponseError, match="dense vector"):
         model.encode(["a", "b"])
 
 
 def test_short_batch_is_billed_before_validation() -> None:
     model = _model(_json_response([0.1, 0.2]))
     with patch.object(xinference, "record_embedding_usage") as record_usage:
-        with pytest.raises(RuntimeError, match="expected 2, got 1"):
+        with pytest.raises(
+            InvalidEmbeddingResponseError, match="expected 2, got 1"
+        ) as exc:
             model.encode(["a", "b"])
+        assert isinstance(exc.value, RuntimeError)
         record_usage.assert_called_once_with(model, 2, 7)
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timeout"), ValueError("SDK error")])
+def test_sdk_failure_remains_retryable(error: Exception) -> None:
+    with pytest.raises(RuntimeError, match="Xinference embedding failed") as exc:
+        _model(error).encode("hello")
+    assert not isinstance(exc.value, InvalidEmbeddingResponseError)
+    assert exc.value.__cause__ is error
 
 
 def test_lancedb_accepts_xinference_json_embeddings(tmp_path: Path) -> None:

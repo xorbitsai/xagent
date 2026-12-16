@@ -10,7 +10,7 @@ from typing import Any, List, Optional, Union
 
 from ..public_xinference import PublicXinferenceClient as XinferenceClient
 from ..retrieval_metering import record_embedding_usage, reported_tokens
-from .base import BaseEmbedding
+from .base import BaseEmbedding, InvalidEmbeddingResponseError
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,8 @@ class XinferenceEmbedding(BaseEmbedding):
             or list of embedding vectors for list of texts
 
         Raises:
-            RuntimeError: If API call fails or returns invalid response
+            RuntimeError: If the API call fails.
+            InvalidEmbeddingResponseError: If the returned vectors are invalid.
         """
         model_handle = self._ensure_model_handle()
 
@@ -149,7 +150,11 @@ class XinferenceEmbedding(BaseEmbedding):
                     ("usage", "total_tokens"),
                 ),
             )
+        except Exception as exc:
+            logger.error("Xinference embedding failed: %s", exc)
+            raise RuntimeError(f"Xinference embedding failed: {exc}") from exc
 
+        try:
             if isinstance(embedding_result, Mapping):
                 data = embedding_result.get("data")
             elif hasattr(embedding_result, "data"):
@@ -165,9 +170,11 @@ class XinferenceEmbedding(BaseEmbedding):
             vectors = [_extract_dense_vector(item, i) for i, item in enumerate(items)]
             return vectors[0] if single_input else vectors
 
-        except Exception as e:
-            logger.error(f"Xinference embedding failed: {e}")
-            raise RuntimeError(f"Xinference embedding failed: {str(e)}") from e
+        except Exception as exc:
+            logger.error("Xinference embedding failed: %s", exc)
+            raise InvalidEmbeddingResponseError(
+                f"Xinference embedding failed: {exc}"
+            ) from exc
 
     def get_dimension(self) -> Optional[int]:
         """Get the embedding dimension."""

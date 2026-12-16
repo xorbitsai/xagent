@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from xagent.core.model.chat.token_context import call_with_own_usage, get_token_usage
-from xagent.core.model.embedding.base import BaseEmbedding
+from xagent.core.model.embedding.base import (
+    BaseEmbedding,
+    InvalidEmbeddingResponseError,
+)
 from xagent.core.model.model import EmbeddingModelConfig
 from xagent.providers.pdf_parser.deepdoc_remote import (
     DeepDocRemoteUnavailableError,
@@ -466,6 +469,8 @@ async def _compute_embeddings_async(
                         chunk_hash=chunk.chunk_hash,
                         metadata=chunk.metadata,
                     )
+                except InvalidEmbeddingResponseError:
+                    raise
                 except Exception as e:
                     if retry_attempt < max_retries - 1:
                         # Wait and retry (with exponential backoff)
@@ -486,32 +491,12 @@ async def _compute_embeddings_async(
                         return None
             return None
 
-    # Execute encoding for all chunks concurrently
+    # Exhausted retries return None. Let invalid responses fail the ingestion
+    # immediately instead of collecting them as skipped chunks.
     tasks = [encode_single_with_retry(chunk) for chunk in chunks]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    # Collect successful results
-    embeddings_data: List[ChunkEmbeddingData] = []
-    failed_count = 0
-    for i, result in enumerate(results):
-        if isinstance(result, Exception):
-            logger.warning(
-                "Chunk %s processing exception: %s", chunks[i].chunk_id, result
-            )
-            failed_count += 1
-        elif result is None:
-            failed_count += 1
-        elif isinstance(result, ChunkEmbeddingData):
-            # Type guard: ensure result is ChunkEmbeddingData before appending
-            embeddings_data.append(result)
-        else:
-            # Unexpected type (should not happen, but handle gracefully)
-            logger.warning(
-                "Unexpected result type for chunk %s: %s",
-                chunks[i].chunk_id,
-                type(result),
-            )
-            failed_count += 1
+    results = await asyncio.gather(*tasks)
+    embeddings_data = [result for result in results if result is not None]
+    failed_count = len(chunks) - len(embeddings_data)
 
     if failed_count > 0:
         logger.warning(
@@ -632,9 +617,11 @@ def embed_document_chunks(
         EmbeddingAdapterError: A spreadsheet chunk exceeded the token budget,
             or no chunk produced an embedding.
         VectorValidationError: The batch path got a mismatched vector count.
+        InvalidEmbeddingResponseError: The provider returned invalid embeddings.
+            Both paths propagate this failure without retrying the request.
         Exception: Raw provider errors on the batch path, which fails the whole
-            document; the async path drops failed chunks and only raises above
-            when every chunk fails. The async path calls ``asyncio.run``, so it
+            document. The async path drops chunks that exhausted their retries
+            and raises if all failed. The async path calls ``asyncio.run``, so it
             needs a thread with no running event loop.
     """
     if result is None:
@@ -872,6 +859,8 @@ def embed_document_chunks(
                     try:
                         raw_vectors = embedding_adapter.encode(batch_texts)
                         break
+                    except InvalidEmbeddingResponseError:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         if attempt >= attempts - 1:
                             raise

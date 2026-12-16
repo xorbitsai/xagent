@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 from .....config import (
     get_auto_call_deadline_seconds,
@@ -102,6 +102,16 @@ class AutoCallDeadline:
             if not timeout.expired():
                 raise
             raise self._exceeded(model, when - now) from exc
+
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        """Keep the body's time off the clock: the call may end that much later."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            yield
+        finally:
+            self._end += loop.time() - started
 
     def expired(self) -> bool:
         """Whether the call is out of time, so no further model may start."""

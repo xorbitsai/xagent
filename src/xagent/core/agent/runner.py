@@ -44,6 +44,7 @@ from ..guardrails.output import (
     resolve_output_guardrail,
 )
 from ..inline_file_delivery import InlineFileDelivery
+from ..model.chat.candidate_failure import candidate_failure_reporter
 from ..model.chat.exceptions import MODEL_PROVIDER_FAILURE_KINDS, ModelProviderError
 from ..model.chat.routing_context import xinference_routing_key
 from ..model.chat.task_context import model_call_task_id
@@ -66,6 +67,7 @@ from .budget import (
     budget_warning_handler,
     default_execution_budget_policy,
 )
+from .candidate_failure_trace import candidate_failure_trace_reporter
 from .checkpoint import (
     CheckpointCorruptError,
     CheckpointPersistenceError,
@@ -674,12 +676,16 @@ class AgentRunner:
         routing_token = None
         diagnostics_token = inference_diagnostics.start_run()
         task_id_token = None
+        failure_reporter_token = None
 
         try:
             routing_token = xinference_routing_key.set(
                 _session_routing_key(context, execution_id)
             )
             task_id_token = model_call_task_id.set(execution_id)
+            failure_reporter_token = candidate_failure_reporter.set(
+                candidate_failure_trace_reporter(runtime.tracer, execution_id)
+            )
             if inherited_budget is None:
                 policy = (
                     self.budget_policy_provider()
@@ -1053,6 +1059,8 @@ class AgentRunner:
                 xinference_routing_key.reset(routing_token)
             if task_id_token is not None:
                 model_call_task_id.reset(task_id_token)
+            if failure_reporter_token is not None:
+                candidate_failure_reporter.reset(failure_reporter_token)
             inference_diagnostics.finish_run(diagnostics_token)
             await runtime.finish_cache_session()
 

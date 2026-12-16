@@ -81,6 +81,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -102,6 +103,7 @@ from ....model import ChatModelConfig
 from ....task_runtime import normalize_input_modalities
 from ....utils.security import redact_log_text
 from ...providers import default_base_url_for_provider
+from ..candidate_failure import CandidateFailure, report_candidate_failure
 from ..task_context import model_call_task_id
 from ..types import ChunkType, StreamChunk
 from .auto_deadline import AutoCallDeadline, AutoCallDeadlineExceeded
@@ -1279,39 +1281,77 @@ class _ResolvedRouterLLM(BaseLLM):
                     abilities.append(ability)
         self._abilities = abilities
 
-    def _record_failure(self, error: BaseException) -> str | None:
-        """Start the candidate's cooldown after an availability failure.
+    async def _record_failure(
+        self, error: BaseException, deadline: AutoCallDeadline | None = None
+    ) -> str | None:
+        """Log and report the failure; cool the candidate down if unavailable.
 
         Independent of whether this call moves: a failure after output has
         reached the caller cannot be retried elsewhere, but the next call
         should still go to the fallback. Returns the failure code, if any.
-        """
-        self._log_failure(error)
-        if not self._fallback_models:
-            return None
-        failure_code = _failover_code(error)
-        if failure_code is not None:
-            self._router._start_cooldown(self._downstream, failure_code)
-        return failure_code
-
-    def _log_failure(self, error: BaseException) -> None:
-        """Log a failed candidate call with its task, model, failure code and error.
 
         Every candidate failure that raises, or that a stream reports in an
-        error chunk carrying the exception, reaches ``_record_failure``, so
-        each is logged once whether or not the call moves.
+        error chunk carrying the exception, comes here, so each is logged and
+        reported once whether or not the call moves.
         """
-        # A failure to log must not replace the provider's error or skip the
-        # cooldown and the move that follow.
-        with contextlib.suppress(Exception):
+        failure = self._describe_failure(error)
+        if failure is not None:
             logger.warning(
                 "Auto candidate %s failed: task_id=%s model=%s code=%s error=%s",
-                self._selected_model,
+                failure.candidate,
                 _logged_task_id(),
-                self._downstream.model_name,
-                _failure_code(error) or "unclassified",
-                _logged_error(error),
+                failure.model,
+                failure.error_code,
+                failure.error,
             )
+        failure_code = _failover_code(error) if self._fallback_models else None
+        if failure_code is not None:
+            self._router._start_cooldown(self._downstream, failure_code)
+        # Last: other calls must not wait for the report to see the cooldown.
+        if failure is not None:
+            await self._report(failure, deadline)
+        return failure_code
+
+    def _describe_failure(self, error: BaseException) -> CandidateFailure | None:
+        """The bound candidate's failure, for the log line and the report.
+
+        ``None`` when it cannot be described: that must not replace the
+        provider's error or skip the cooldown and the move that follow.
+        """
+        with contextlib.suppress(Exception):
+            return CandidateFailure(
+                candidate=self._selected_model,
+                model=self._downstream.model_name,
+                error_code=_failure_code(error) or "unclassified",
+                error=_logged_error(error),
+            )
+        return None
+
+    async def _report(
+        self, failure: CandidateFailure, deadline: AutoCallDeadline | None
+    ) -> None:
+        """Report ``failure`` off the call's clock.
+
+        A report can wait on the task's trace, and a slow one must not use up
+        the time the next model has to answer.
+        """
+        with contextlib.nullcontext() if deadline is None else deadline.paused():
+            await report_candidate_failure(failure)
+
+    async def _report_move(
+        self, failure: CandidateFailure | None, deadline: AutoCallDeadline | None
+    ) -> None:
+        """Report that the call moved from ``failure`` to the bound candidate."""
+        if failure is None:
+            return
+        # The call has moved: a fault in describing that must not end it.
+        with contextlib.suppress(Exception):
+            moved = replace(
+                failure,
+                next_candidate=self._selected_model,
+                next_model=self._downstream.model_name,
+            )
+            await self._report(moved, deadline)
 
     async def _fail_over(
         self, error: BaseException, deadline: AutoCallDeadline | None
@@ -1336,17 +1376,25 @@ class _ResolvedRouterLLM(BaseLLM):
         keeps the context it was raised with. Check for the timeout first:
         it is truthy.
         """
-        failure_code = self._record_failure(error)
+        # Described here, while the failed candidate is still the bound one.
+        failure = self._describe_failure(error)
+        failure_code = await self._record_failure(error, deadline)
         if failure_code is None:
             return False
         if deadline is None:
-            return await self._move_to_fallback(failure_code)
+            moved = await self._move_to_fallback(failure_code)
+            if moved:
+                await self._report_move(failure, deadline)
+            return moved
         failed_model = self._selected_model
         try:
             async with deadline.bound(failed_model, failover_available=False):
                 moved = await self._move_to_fallback(failure_code)
-            if not moved or not deadline.expired():
-                return moved
+            if not moved:
+                return False
+            if not deadline.expired():
+                await self._report_move(failure, deadline)
+                return True
         except AutoCallDeadlineExceeded:
             pass
         if isinstance(error, AutoCallDeadlineExceeded):
@@ -1628,7 +1676,7 @@ class _ResolvedRouterLLM(BaseLLM):
                             chunk, "type", None
                         ) == ChunkType.ERROR and isinstance(raw, BaseException):
                             if started:
-                                self._record_failure(raw)
+                                await self._record_failure(raw)
                             else:
                                 outcome = await self._fail_over(raw, deadline)
                                 if isinstance(outcome, AutoCallDeadlineExceeded):
@@ -1641,7 +1689,7 @@ class _ResolvedRouterLLM(BaseLLM):
                         yield chunk
                 except Exception as exc:
                     if started:
-                        self._record_failure(exc)
+                        await self._record_failure(exc)
                         raise
                     outcome = await self._fail_over(exc, deadline)
                     if isinstance(outcome, AutoCallDeadlineExceeded):

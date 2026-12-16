@@ -3001,8 +3001,9 @@ def jira_create_issue(
     something else (including an earlier copy of an issue created on a
     schedule, such as last week's report), or the user, told about that
     issue, still asked for another one. Permission to write without
-    confirming is not permission to duplicate. A key that is not the open
-    issue the check finds is refused the same way. When unsure, ask the
+    confirming is not permission to duplicate. When the check finds an
+    open match, only that issue's key creates a copy; any other key is
+    refused the same way. When unsure, ask the
     user.
     If Jira refuses the description (for example, the project's create
     screen has no description field), the issue is created without one and

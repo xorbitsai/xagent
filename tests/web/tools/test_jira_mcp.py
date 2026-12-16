@@ -7617,6 +7617,41 @@ def test_create_issue_duplicate_of_the_matching_key_creates_a_copy(monkeypatch):
     assert [c.kwargs["method"] for c in mock_request.call_args_list][-1] == "POST"
 
 
+def test_create_issue_duplicate_of_a_possible_duplicate_creates_with_status(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug in the login page")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
+            _issue_in("Backlog"),
+            _transitions(("31", "Plan it", "Scheduled")),
+            MockResponse(status_code=204),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug login page",
+            description="Steps",
+            components=["Backend"],
+            status="Scheduled",
+            duplicate_of="ENG-5",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["duplicate_of"] == "ENG-5"
+    create_call = mock_request.call_args_list[3]
+    assert create_call.kwargs["method"] == "POST"
+    assert create_call.kwargs["json"]["fields"]["components"] == [{"name": "Backend"}]
+    assert result["status_set"] == "Scheduled"
+
+
 def test_create_issue_duplicate_of_another_key_is_refused(monkeypatch):
     mock_request = Mock(
         side_effect=[

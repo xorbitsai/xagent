@@ -253,6 +253,7 @@ function StateProbe() {
       <div data-testid="task-dag-terminated-at">{state.currentTask?.dagTerminatedAt ?? ""}</div>
       <div data-testid="task-title">{state.currentTask?.title || ""}</div>
       <div data-testid="task-model-name">{state.currentTask?.modelName || ""}</div>
+      <div data-testid="task-is-dag">{String(state.currentTask?.isDag ?? "")}</div>
       <div data-testid="task-id">{state.taskId ?? ""}</div>
       <div data-testid="task-runtime-extensions">
         {JSON.stringify(state.taskRuntimeExtensions)}
@@ -3701,6 +3702,8 @@ describe("AppProvider websocket message routing", () => {
     const onMessage = webSocketOptions.current?.onMessage
     const waitingInteractions = () => JSON.parse(screen.getByTestId("waiting-interactions").textContent || "[]")
     const modelName = () => screen.getByTestId("task-model-name").textContent
+    const isDag = () => screen.getByTestId("task-is-dag").textContent
+    const bindings = () => JSON.parse(screen.getByTestId("task-runtime-extension-bindings").textContent || "[]")
 
     act(() => {
       onMessage?.(taskInfoMessage(1, {
@@ -3708,11 +3711,15 @@ describe("AppProvider websocket message routing", () => {
         state_version: 2,
         control_state: "running",
         model_name: "test-model",
+        is_dag: true,
+        runtime_extension_bindings: ["local_browser"],
       }))
     })
     await waitFor(() => {
       expect(modelName()).toBe("test-model")
     })
+    expect(isDag()).toBe("true")
+    expect(bindings()).toEqual(["local_browser"])
 
     // The run asks to connect an app: the live question carries the card.
     act(() => {
@@ -3742,7 +3749,8 @@ describe("AppProvider websocket message routing", () => {
     expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
 
     // The settled pause's frame, from a backend that sends neither the models
-    // nor the waiting fields: neither may be erased.
+    // nor the waiting fields, and never is_dag or the extension bindings: none
+    // of them may be erased.
     act(() => {
       onMessage?.(taskInfoMessage(1, {
         status: "waiting_for_user",
@@ -3753,6 +3761,8 @@ describe("AppProvider websocket message routing", () => {
     })
     expect(screen.getByTestId("task-status").textContent).toBe("waiting_for_user")
     expect(modelName()).toBe("test-model")
+    expect(isDag()).toBe("true")
+    expect(bindings()).toEqual(["local_browser"])
     expect(waitingInteractions()).toMatchObject([{ interaction_id: "connect-1" }])
 
     // A waiting frame that carries the interactions replaces the held ones.
@@ -3786,6 +3796,18 @@ describe("AppProvider websocket message routing", () => {
     })
     expect(waitingInteractions()).toEqual([])
     expect(modelName()).toBe("test-model")
+
+    // An explicit null is a value: it clears the held model.
+    act(() => {
+      onMessage?.(taskInfoMessage(1, {
+        status: "running",
+        run_id: "run-2",
+        state_version: 5,
+        control_state: "running",
+        model_name: null,
+      }))
+    })
+    expect(modelName()).toBe("")
   })
 
   it("restores automatic resume from task_info without letting a stale snapshot replace a live notice", async () => {

@@ -49,6 +49,24 @@ INTERACTIONS = [
 ]
 
 
+# Ids with no ``Model`` row: ``_resolve_task_llm_ids`` keeps such an id as
+# stored, so the frame carries exactly these values.
+MODEL_FIELDS = {
+    "model_id": "test-model-id",
+    "small_fast_model_id": "test-fast-model-id",
+    "visual_model_id": "test-visual-model-id",
+    "compact_model_id": "test-compact-model-id",
+    "model_name": "test-model",
+    "small_fast_model_name": "test-fast-model",
+    "visual_model_name": "test-visual-model",
+    "compact_model_name": "test-compact-model",
+}
+
+
+def _assert_models(fields: dict[str, Any]) -> None:
+    assert {key: fields[key] for key in MODEL_FIELDS} == MODEL_FIELDS
+
+
 @pytest.fixture()
 def db_session(tmp_path):
     init_db(db_url=f"sqlite:///{tmp_path / 'pause_task_info_fields.db'}")
@@ -74,8 +92,7 @@ def _task(
         status=status,
         execution_mode="balanced",
         source="sdk",
-        model_name="test-model",
-        compact_model_name="test-compact-model",
+        **MODEL_FIELDS,
         conversation_storage_version=1,
         lease_attempt_id=lease.attempt_id if lease is not None else None,
         runner_id=lease.runner_id if lease is not None else None,
@@ -110,18 +127,26 @@ def _task_info_frames(sink: AsyncMock) -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.asyncio
-async def test_resumed_run_waiting_for_user_announces_models_and_question(
-    db_session, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def _resume_to(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    status: str,
+    asks: bool,
+) -> tuple[Task, list[dict[str, Any]]]:
+    """Resume a paused task to a run that settles with ``status``.
+
+    Returns the settled row and the ``task_info`` frames published.
+    """
     owner, task = _task(db_session, status=TaskStatus.PAUSED)
     task_id = int(task.id)
     owner_id = int(owner.id)
 
     async def resume(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        _ask(task_id, owner_id)
+        if asks:
+            _ask(task_id, owner_id)
         return {
-            "status": "waiting_for_user",
+            "status": status,
             "success": False,
             "output": "Connect Gmail to continue",
             "metadata": {"pattern": "react"},
@@ -147,17 +172,43 @@ async def test_resumed_run_waiting_for_user_announces_models_and_question(
     db_session.expire_all()
     settled = db_session.get(Task, task_id)
     assert settled is not None
-    assert settled.status == TaskStatus.WAITING_FOR_USER
+    return settled, _task_info_frames(sink)
 
-    frames = _task_info_frames(sink)
+
+@pytest.mark.asyncio
+async def test_resumed_run_waiting_for_user_announces_models_and_question(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settled, frames = await _resume_to(
+        db_session, monkeypatch, status="waiting_for_user", asks=True
+    )
+
+    assert settled.status == TaskStatus.WAITING_FOR_USER
     assert len(frames) == 1
     frame = frames[0]
     assert frame["status"] == TaskStatus.WAITING_FOR_USER.value
     assert frame["state_version"] == settled.state_version
-    assert frame["model_name"] == "test-model"
-    assert frame["compact_model_name"] == "test-compact-model"
+    _assert_models(frame)
     assert frame["waiting_interactions"] == INTERACTIONS
     assert frame["waiting_question"].startswith("Connect Gmail to continue")
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_paused_announces_models_without_a_question(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settled, frames = await _resume_to(
+        db_session, monkeypatch, status="interrupted", asks=False
+    )
+
+    assert settled.status == TaskStatus.PAUSED
+    assert len(frames) == 1
+    frame = frames[0]
+    assert frame["status"] == TaskStatus.PAUSED.value
+    assert frame["state_version"] == settled.state_version
+    _assert_models(frame)
+    assert "waiting_question" not in frame
+    assert "waiting_interactions" not in frame
 
 
 class _NoopAgentService:
@@ -272,8 +323,7 @@ async def test_run_waiting_for_user_announces_models_and_question(
     assert len(waiting_frames) == 1
     frame = waiting_frames[0]
     assert frame["state_version"] == settled.state_version
-    assert frame["model_name"] == "test-model"
-    assert frame["compact_model_name"] == "test-compact-model"
+    _assert_models(frame)
     assert frame["waiting_interactions"] == INTERACTIONS
     assert frame["waiting_question"].startswith("Connect Gmail to continue")
 
@@ -287,7 +337,7 @@ def test_waiting_fields_only_while_the_task_waits_at_the_pause_version(
     state_version = int(task.state_version or 0)
 
     at_pause = _pause_task_info_fields_sync(task_id, {"state_version": state_version})
-    assert at_pause["model_name"] == "test-model"
+    _assert_models(at_pause)
     assert at_pause["waiting_interactions"] == INTERACTIONS
 
     # The task moved on after this pause: its own later frames say what it
@@ -295,7 +345,7 @@ def test_waiting_fields_only_while_the_task_waits_at_the_pause_version(
     moved_on = _pause_task_info_fields_sync(
         task_id, {"state_version": state_version + 1}
     )
-    assert moved_on["model_name"] == "test-model"
+    _assert_models(moved_on)
     assert "waiting_question" not in moved_on
     assert "waiting_interactions" not in moved_on
 
@@ -306,8 +356,29 @@ def test_a_paused_task_gets_no_waiting_fields(db_session) -> None:
 
     fields = _pause_task_info_fields_sync(int(task.id), {})
 
-    assert fields["model_name"] == "test-model"
+    _assert_models(fields)
+    assert "waiting_question" not in fields
     assert "waiting_interactions" not in fields
+
+
+def test_a_waiting_task_with_no_question_read_gets_no_waiting_fields(
+    db_session,
+) -> None:
+    # Nothing to read (no question row here): explicit nulls would clear the
+    # question the client already holds from the live ask.
+    _, task = _task(db_session, status=TaskStatus.WAITING_FOR_USER)
+
+    fields = _pause_task_info_fields_sync(
+        int(task.id), {"state_version": int(task.state_version or 0)}
+    )
+
+    _assert_models(fields)
+    assert "waiting_question" not in fields
+    assert "waiting_interactions" not in fields
+
+
+def test_a_missing_task_gets_no_fields(db_session) -> None:
+    assert _pause_task_info_fields_sync(404, {}) == {}
 
 
 def test_a_failed_read_leaves_the_fields_out(

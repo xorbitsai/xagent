@@ -1289,11 +1289,22 @@ const normalizeStepStatus = (status: unknown): StepExecution["status"] => {
 const getString = (value: unknown, fallback = ""): string => typeof value === "string" ? value : fallback
 const getStringArray = (value: unknown): string[] => Array.isArray(value) ? value.map(item => String(item)) : []
 
-// Task fields a task_info frame may leave out, with their wire keys. Not every
-// frame is the full task view (a settled pause's frame, for one, is reduced),
-// and SET_CURRENT_TASK merges the frame over the task held. A field the frame
-// does not carry says nothing about its value, so it is left off the task and
-// the held value stays; an explicit null on the wire still clears it.
+// Task fields a task_info frame may leave out, with their wire keys. A field
+// whose key is absent is left off the parsed task; an explicit null on the
+// wire still sets it to "none".
+//
+// What an absent field means depends on the reducer the task goes to:
+// - SET_CURRENT_TASK (the live trace_event task_info) merges it over the task
+//   held (mergeTaskSnapshot), so the held value stays. The settled pause's
+//   frame relies on this: it sends no is_dag or runtime_extension_bindings,
+//   and no waiting_* when the pending question could not be read. Frames
+//   that are otherwise full omit keys too, and keep the held value for them:
+//   the history replay sends no runtime_extension_bindings, the legacy
+//   execute_task frame no is_dag or waiting_*, and the chat routing frame no
+//   waiting_*.
+// - ADOPT_SESSION_TASK (session transport) takes the frame as the new turn's
+//   authoritative record (mergeTaskRecoverySnapshot spreads it whole), so an
+//   absent field there still reads as "none".
 const TASK_INFO_OPTIONAL_FIELDS = [
   ["modelId", "model_id"],
   ["smallFastModelId", "small_fast_model_id"],

@@ -2784,7 +2784,9 @@ def _pause_task_info_fields_sync(
     replay and the stream snapshot read. The question row is committed by
     the outbound handler before the run returns, so this read after the
     settlement commit sees it. A task that has moved on gets no waiting
-    fields: its own later frames say what it waits for.
+    fields: its own later frames say what it waits for. Neither does a read
+    that found no question at all: explicit nulls would clear the question
+    the client already holds from the live ask.
 
     Uses its own short session and returns only detached data. Best effort:
     the pause is already committed, so a failed read is logged and leaves
@@ -2819,8 +2821,9 @@ def _pause_task_info_fields_sync(
                 state_version is None or task.state_version == state_version
             ):
                 question, interactions = get_pending_interaction_question(db, task)
-                fields["waiting_question"] = question
-                fields["waiting_interactions"] = interactions
+                if question is not None or interactions is not None:
+                    fields["waiting_question"] = question
+                    fields["waiting_interactions"] = interactions
             return fields
     except Exception:
         logger.warning(

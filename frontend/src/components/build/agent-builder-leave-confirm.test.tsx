@@ -115,7 +115,12 @@ type ChatTestProps = {
   sendBlocked?: boolean
   agentConfig: { id?: number }
 }
-const chatProps = vi.hoisted(() => ({ current: null as null | ChatTestProps }))
+// `first` is the onUpdateConfig of the first render: the chat's socket keeps
+// the callback of the render that opened it, so pushes go through that one.
+const chatProps = vi.hoisted(() => ({
+  current: null as null | ChatTestProps,
+  first: null as null | ChatTestProps["onUpdateConfig"],
+}))
 // What the page gave the chat on every render, for the tests about when the
 // chat is released.
 const chatRenders = vi.hoisted(() => ({
@@ -132,6 +137,7 @@ vi.mock("@/components/build/agent-builder-chat", async () => {
     ...actual,
     AgentBuilderChat: (props: ChatTestProps) => {
       chatProps.current = props
+      chatProps.first ??= props.onUpdateConfig
       chatRenders.current.push({ sendBlocked: !!props.sendBlocked, id: props.agentConfig.id })
       if (realChat.current) return <actual.AgentBuilderChat {...(props as any)} />
       return null
@@ -392,6 +398,7 @@ beforeEach(() => {
   toastMock.mockReset()
   toastMock.dismiss.mockReset()
   chatProps.current = null
+  chatProps.first = null
   chatRenders.current = []
   historyProps.current = null
   authUser.current = { id: "1", is_admin: false }
@@ -462,7 +469,7 @@ describe("builder leave confirmation: what counts as unsaved", () => {
 describe("builder no longer follows the assistant to another agent", () => {
   const push = (update: Record<string, unknown>) =>
     act(() => {
-      chatProps.current!.onUpdateConfig(update)
+      chatProps.first!(update)
     })
 
   it("a different agent id shows a notice and leaves the page and form alone", async () => {
@@ -587,7 +594,7 @@ describe("assistant edits to the open agent go into the form, not the database",
 
   const push = (update: Record<string, unknown>) =>
     act(() => {
-      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), ...update })
+      chatProps.first!({ id: Number(AGENT_ID), ...update })
     })
   const agentGets = () =>
     apiRequestMock.mock.calls.filter(
@@ -853,12 +860,12 @@ describe("assistant edits to the open agent go into the form, not the database",
       render(viaCreate ? <AgentBuilder /> : <AgentBuilder agentId={AGENT_ID} />)
       if (viaCreate) {
         await waitFor(() => expect(chatProps.current).not.toBeNull())
-        act(() => chatProps.current!.onUpdateConfig({ id, created: true, name: "Fresh" }))
+        act(() => chatProps.first!({ id, created: true, name: "Fresh" }))
       }
       await screen.findByRole("alert")
       expect(updateButton()).toBeDisabled()
 
-      act(() => chatProps.current!.onUpdateConfig({ id, name: "waiting" }))
+      act(() => chatProps.first!({ id, name: "waiting" }))
       expect(screen.queryByDisplayValue("waiting")).not.toBeInTheDocument()
 
       fireEvent.click(screen.getByText("builds.editor.loadFailed.retry"))
@@ -876,7 +883,7 @@ describe("assistant edits to the open agent go into the form, not the database",
       expect(confirmLeave()).toBe(true)
       expect(confirmSpy).not.toHaveBeenCalled()
 
-      act(() => chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), name: "waiting" }))
+      act(() => chatProps.first!({ id: Number(AGENT_ID), name: "waiting" }))
 
       expect(confirmLeave()).toBe(true)
       expect(confirmSpy).toHaveBeenCalledTimes(1)
@@ -950,7 +957,7 @@ describe("assistant edits that wait while loads, rollbacks and saves overlap", (
 
   const push = (update: Record<string, unknown>) =>
     act(() => {
-      chatProps.current!.onUpdateConfig({ id: Number(AGENT_ID), ...update })
+      chatProps.first!({ id: Number(AGENT_ID), ...update })
     })
   const rollbackButtons = () =>
     screen.getAllByRole("button", { name: /builds.editor.history.rollback.action/ })

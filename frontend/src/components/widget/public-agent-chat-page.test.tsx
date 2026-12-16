@@ -13,7 +13,7 @@ const app = vi.hoisted(() => ({
   connectionError: null as Error | null,
   state: {
     taskId: null as number | null,
-    currentTask: null,
+    currentTask: null as null | { id: string; status: string; stateVersion?: number; waitingRequestId?: string },
     isHistoryLoading: false,
     isProcessing: false,
   },
@@ -21,6 +21,10 @@ const app = vi.hoisted(() => ({
   // Sends started through the double's sendMessage and not yet settled; the
   // double exposes it as isSendInFlight, like AppProvider does.
   sendsInFlight: 0,
+  // As AppProvider reports it: from a send until the state version moves on.
+  isTurnStarting: false,
+  isConnected: true,
+  connectionPhase: "connected",
   provider: null as null | {
     token: string
     transport?: AppProviderTransportConfig
@@ -66,6 +70,9 @@ vi.mock("@/contexts/app-context-chat", () => ({
       setTaskId: app.setTaskId,
       connectionError: app.connectionError,
       isSendInFlight: app.sendsInFlight > 0,
+      isTurnStarting: app.isTurnStarting,
+      isConnected: app.isConnected,
+      connectionPhase: app.connectionPhase,
       voiceInputEnabled:
         app.provider?.transport?.capabilities?.voice !== "disabled",
     }
@@ -325,6 +332,9 @@ describe("PublicAgentChatPage", () => {
     }
     app.rerender = null
     app.sendsInFlight = 0
+    app.isTurnStarting = false
+    app.isConnected = true
+    app.connectionPhase = "connected"
     app.provider = null
     app.startScreenProps = null
     app.conversationPanelProps = null
@@ -1246,6 +1256,7 @@ describe("PublicAgentChatPage", () => {
       app.sendMessage.mockImplementation((message: string) => {
         order.push(`sendMessage(${message})`)
         app.sendsInFlight += 1
+        app.isTurnStarting = app.state.currentTask?.stateVersion !== undefined
         app.rerender?.((value) => value + 1)
         const delivery = deferred()
         if (holdDeliveries) {
@@ -1280,15 +1291,33 @@ describe("PublicAgentChatPage", () => {
     const postedOfType = (type: string) => parentPost.mock.calls.filter(([data]) => data.type === type)
     const creates = () => order.filter((entry) => entry.startsWith("create("))
 
-    function deliverOpen(id: string, value: string) {
+    function deliverOpen(id: string, value: string, extra: Record<string, unknown> = {}) {
       window.dispatchEvent(new MessageEvent("message", {
-        data: { xagent: true, v: 1, type: "open_message", id, value },
+        data: { xagent: true, v: 1, type: "open_message", id, value, ...extra },
         source: window.parent as unknown as MessageEventSource,
       }))
     }
 
     async function deliver(id: string, value: string) {
       await act(async () => { deliverOpen(id, value) })
+    }
+
+    async function ask(id: string, value: string) {
+      await act(async () => { deliverOpen(id, value, { continueConversation: true }) })
+    }
+
+    // A status frame for the open conversation. The server raises the version
+    // each time the status changes.
+    async function setStatus(status: string, stateVersion: number, waitingRequestId?: string) {
+      await act(async () => {
+        if (app.state.currentTask?.stateVersion !== stateVersion) app.isTurnStarting = false
+        app.state = {
+          ...app.state,
+          isProcessing: status === "running",
+          currentTask: { id: String(app.state.taskId), status, stateVersion, waitingRequestId },
+        }
+        app.rerender?.((value) => value + 1)
+      })
     }
 
     // Lets every queued promise callback and effect run.
@@ -1347,6 +1376,7 @@ describe("PublicAgentChatPage", () => {
       | "previousMessageStillStarting" | "rapidClicks" | "visitorSendInFlight"
       | "startScreenDraft" | "taskCreationFails" | "sendFailsAfterTaskCreation"
       | "shareLink" | "workforceWidget" | "authenticationPending" | "pageUnmounted"
+      | "continuedConversation"
     type GuestCase = { name: string; run: () => Promise<void> }
 
     // One key per guest-mode case of an open message; a new case needs a new
@@ -1684,6 +1714,168 @@ describe("PublicAgentChatPage", () => {
           expect(creates()).toEqual([])
         },
       }],
+      continuedConversation: [
+        {
+          name: "adds a question to a finished conversation without ending it",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+
+            await ask("1", "A")
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(1))
+            await settle()
+
+            expect(order).toEqual(["sendMessage(A)"])
+            expect(app.sendMessage.mock.calls).toEqual([["A", undefined, []]])
+            expect(warn).not.toHaveBeenCalled()
+          },
+        },
+        {
+          name: "holds every question while the agent answers, then sends them in order, one per turn",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("running", 1)
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(order).toEqual([])
+
+            await setStatus("completed", 2)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            // The server accepts a message, then shows the finished turn once
+            // more before it starts the next one.
+            await setStatus("completed", 2)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            await setStatus("running", 3)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)"])
+            await setStatus("completed", 4)
+            await settle()
+            expect(order).toEqual(["sendMessage(A)", "sendMessage(B)"])
+          },
+        },
+        {
+          name: "holds a question until the status of the restored conversation is known",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await ask("1", "A")
+            await settle()
+            expect(order).toEqual([])
+
+            await setStatus("running", 1)
+            await settle()
+            expect(order).toEqual([])
+            await setStatus("completed", 2)
+            await waitFor(() => expect(order).toEqual(["sendMessage(A)"]))
+          },
+        },
+        {
+          name: "answers the question the agent is waiting on with one message, as a typed message does",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("waiting_for_user", 1, "req-1")
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(app.sendMessage.mock.calls).toEqual([["A", { metadata: { request_id: "req-1" } }, []]])
+
+            await setStatus("running", 2)
+            await setStatus("completed", 3)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+            expect(app.sendMessage.mock.calls[1]).toEqual(["B", undefined, []])
+          },
+        },
+        {
+          name: "sends a question on a connection that will not come back, so that the visitor is told",
+          run: async () => {
+            app.isConnected = false
+            app.connectionPhase = "lost"
+            await renderReady({ storedTaskId: 42 })
+            holdDeliveries = true
+
+            await ask("1", "A")
+            await waitFor(() => expect(heldDeliveries).toHaveLength(1))
+            heldDeliveries[0].reject(new Error("WebSocket is not connected"))
+            await settle()
+
+            expect(order).toEqual(["sendMessage(A)"])
+            expect(toastMock.error).toHaveBeenCalledTimes(1)
+            expect(warn.mock.calls).toEqual([[W_SEND_FAILED]])
+          },
+        },
+        {
+          name: "waits for the conversation's connection before adding a question to it",
+          run: async () => {
+            app.isConnected = false
+            app.connectionPhase = "reconnecting"
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+            await ask("1", "A")
+            await settle()
+            expect(order).toEqual([])
+
+            app.isConnected = true
+            app.connectionPhase = "connected"
+            await setStatus("completed", 1)
+            await waitFor(() => expect(order).toEqual(["sendMessage(A)"]))
+          },
+        },
+        {
+          name: "starts a conversation for a question when none is open",
+          run: async () => {
+            await renderReady()
+
+            await ask("1", "A")
+            await ask("2", "B")
+            await settle()
+            expect(order).toEqual(["create(A)", "setTaskId(101)", "sendMessage(A)"])
+            await setStatus("completed", 2)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+
+            expect(order).toEqual(["create(A)", "setTaskId(101)", "sendMessage(A)", "sendMessage(B)"])
+          },
+        },
+        {
+          name: "follows a message that starts a new conversation into that conversation",
+          run: async () => {
+            await renderReady({ storedTaskId: 42 })
+
+            await act(async () => {
+              deliverOpen("1", "A")
+              deliverOpen("2", "B", { continueConversation: true })
+            })
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(1))
+            await setStatus("completed", 2)
+            await waitFor(() => expect(app.sendMessage).toHaveBeenCalledTimes(2))
+
+            expect(order).toEqual([
+              "setTaskId(null)", "create(A)", "setTaskId(101)", "sendMessage(A)", "sendMessage(B)",
+            ])
+          },
+        },
+        {
+          name: "a question that cannot be sent raises the toast a typed one does",
+          run: async () => {
+            holdDeliveries = true
+            await renderReady({ storedTaskId: 42 })
+            await setStatus("completed", 1)
+            await ask("1", "A")
+            await waitFor(() => expect(heldDeliveries).toHaveLength(1))
+
+            heldDeliveries[0].reject(new MessageDeliveryError("Connection closed.", "outcome_unknown", {
+              connectionLost: true,
+            }))
+            await settle()
+
+            expect(toastMock.error.mock.calls).toEqual([[clientErrorTranslationKey("message_outcome_unknown")]])
+            expect(warn.mock.calls).toEqual([[W_SEND_FAILED]])
+          },
+        },
+      ],
       pageUnmounted: [{
         name: "after the page unmounts, a message is neither acknowledged nor sent",
         run: async () => {

@@ -13751,6 +13751,94 @@ describe("sends in flight", () => {
   })
 })
 
+describe("a turn about to start", () => {
+  let latestApp: ReturnType<typeof useApp> | null = null
+  function TurnProbe() {
+    latestApp = useApp()
+    return null
+  }
+  const app = () => {
+    if (!latestApp) throw new Error("TurnProbe is not mounted")
+    return latestApp
+  }
+  const receive = (type: string, fields: Partial<TestWebSocketMessage> = {}) => act(() => {
+    webSocketOptions.current?.onMessage?.({
+      type, timestamp: "2026-11-17T00:00:00Z", task_id: 5, ...fields,
+    })
+  })
+  const showTask = (status: string, stateVersion: number, fields: Record<string, unknown> = {}) => act(() => {
+    webSocketOptions.current?.onMessage?.(taskInfoMessage(5, { status, state_version: stateVersion, ...fields }))
+  })
+  const send = async () => {
+    sendChatMessageMock.mockResolvedValueOnce({ client_message_id: "turn-1", turn_id: "turn-1" })
+    await act(async () => { await app().sendMessage("hi", { clientMessageId: "turn-1" }) })
+  }
+
+  beforeEach(async () => {
+    latestApp = null
+    webSocketOptions.current = null
+    webSocketOptions.all = []
+    wsHarness.isConnected = true
+    wsHarness.connectionPhase = "connected"
+    wsHarness.loginIdentity = "auth:0"
+    sendChatMessageMock.mockReset()
+    localStorage.clear()
+    render(<AppProvider token="token"><TurnProbe /></AppProvider>)
+    act(() => app().setTaskId(5, { navigate: false }))
+    act(() => webSocketOptions.current?.onConnect?.())
+    showTask("completed", 2)
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+  })
+
+  it("is reported from an accepted send until the task's state moves on", async () => {
+    expect(app().isTurnStarting).toBe(false)
+    await send()
+    expect(app().isTurnStarting).toBe(true)
+
+    // The server shows the finished turn once more before it starts the next.
+    showTask("completed", 2)
+    expect(app().isTurnStarting).toBe(true)
+    showTask("running", 3)
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it.each(["agent_error", "error"])("ends when the server answers the accepted message with %s", async (type) => {
+    await send()
+
+    receive(type, { task_id: 6, error_code: "task_busy", message: "busy" })
+    expect(app().isTurnStarting).toBe(true)
+    receive(type, { error_code: "task_busy", message: "busy" })
+
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("ends when the turn fails before anything else shows it", async () => {
+    await send()
+    receive("task_error", { state_version: 3, status: "failed", message: "failed" })
+    expect(app().state.currentTask?.status).toBe("failed")
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("ends when a task asked to go on fails instead", () => {
+    showTask("paused", 3, { control_state: "resume_requested" })
+    receive("task_error", { state_version: 4, status: "failed", message: "failed" })
+    expect(app().state.currentTask?.status).toBe("failed")
+    expect(app().isTurnStarting).toBe(false)
+  })
+
+  it("is reported for a task stopped only to take in a message", () => {
+    showTask("paused", 3, { control_state: "resume_requested" })
+    expect(app().isTurnStarting).toBe(true)
+
+    showTask("paused", 4, { control_state: "paused" })
+    expect(app().isTurnStarting).toBe(false)
+  })
+})
+
 describe("the task state version gate", () => {
   const frame = (
     type: string,

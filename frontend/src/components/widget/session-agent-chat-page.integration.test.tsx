@@ -111,6 +111,7 @@ vi.mock("./widget-history-view", async () => {
 
 import { SessionAgentChatPage } from "./session-agent-chat-page"
 import { W_UNSUPPORTED } from "./use-session-open-message"
+import { W_SEND_FAILED } from "@/hooks/use-widget-open-message"
 
 const PARENT_ORIGIN = "https://shiftcare.example"
 const SESSION_TOKEN = "st_integration_secret"
@@ -1269,6 +1270,39 @@ describe("SessionAgentChatPage file attachments", () => {
       await act(async () => { await sending })
     })
 
+    it("holds a host page question until the message whose files are uploading has gone out", async () => {
+      const socket = await mountActive()
+      receive(socket, ATTACH_CAPABILITIES)
+      bindTask(socket)
+      receive(socket, { type: "task_completed", task_id: 42, timestamp: "2026-05-27T05:01:00Z", success: true, output: "Done" })
+      receive(socket, ATTACHED)
+      await waitFor(() => expect(screen.getByTestId("session-conversation")).toBeInTheDocument())
+      const upload = deferred<Response>()
+      fetchMock.mockReturnValueOnce(upload.promise)
+      const file = pdf("a.pdf")
+      let sending!: Promise<unknown>
+      act(() => {
+        surfaces.panel?.onAttachmentFilesChange([file])
+        sending = surfaces.panel?.onSend("from panel", { clientMessageId: "cid-panel" }, [file])
+      })
+      await waitFor(() => expect(uploadCalls()).toHaveLength(1))
+
+      act(() => {
+        window.dispatchEvent(new MessageEvent("message", {
+          data: { xagent: true, v: 1, type: "open_message", id: "1", value: "A", continueConversation: true },
+          source: EMBEDDED_PARENT as unknown as MessageEventSource,
+        }))
+      })
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+      expect(chatFrames(socket)).toHaveLength(0)
+
+      await act(async () => { upload.resolve(created(FILE_A, "a.pdf")) })
+      await waitFor(() => expect(chatFrames(socket)).toHaveLength(1))
+      expect(chatFrames(socket)[0]).toMatchObject({ message: "from panel", file_ids: [FILE_A] })
+      accept(socket, "cid-panel")
+      await act(async () => { await sending })
+    })
+
     it("does not upload or send a file attached to an answer", async () => {
       const socket = await mountActive()
       bindTask(socket)
@@ -1969,6 +2003,353 @@ describe("SessionAgentChatPage opens a new conversation from the host page", () 
   })
 })
 
+describe("SessionAgentChatPage adds the host page's question to the open conversation", () => {
+  const QUEUE_CAPABILITIES = {
+    type: "connection_capabilities",
+    capabilities: ["heartbeat", "conversation_attached", "delivery_new_turn"],
+  }
+  let warn = vi.fn()
+  let nextId = 0
+
+  const deliver = (value: string, extra: Record<string, unknown>) => {
+    nextId += 1
+    const id = String(nextId)
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", {
+        data: { xagent: true, v: 1, type: "open_message", id, value, ...extra },
+        source: EMBEDDED_PARENT as unknown as MessageEventSource,
+      }))
+    })
+  }
+  const ask = (value: string) => deliver(value, { continueConversation: true })
+  const openWarnings = () => warn.mock.calls.filter(([text]) => String(text).startsWith("Xagent Widget:"))
+  const queued = () => screen.queryByRole("list", { name: "messageQueue.listLabel" })
+  const queuedTexts = () => Array.from(queued()?.querySelectorAll("li") ?? [], (item) => item.textContent)
+  const chats = (socket: MockWebSocket) => sentFrames(socket).filter((frame) => frame.type === "chat")
+  const chatTexts = (socket: MockWebSocket) => chats(socket).map((frame) => frame.message)
+  const acceptLast = (socket: MockWebSocket) =>
+    receive(socket, { type: "message_accepted", client_message_id: chats(socket).at(-1)!.client_message_id })
+  const rejectLast = (socket: MockWebSocket, errorCode: string) =>
+    receive(socket, {
+      type: "message_rejected",
+      client_message_id: chats(socket).at(-1)!.client_message_id,
+      error_code: errorCode,
+      rejection_outcome: "not_accepted",
+    })
+  const letItRun = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)))
+  const taskStatus = (taskId: number, status: string, stateVersion: number) => ({
+    type: "trace_event",
+    timestamp: "2026-10-28T00:00:00Z",
+    data: {
+      event_id: `task-info-${taskId}-${stateVersion}`,
+      event_type: "task_info",
+      data: {
+        id: taskId,
+        title: `Task ${taskId}`,
+        status,
+        state_version: stateVersion,
+        description: "Session task",
+        created_at: "2026-10-28T00:00:00Z",
+        updated_at: "2026-10-28T00:00:00Z",
+      },
+    },
+  })
+  // A turn this page did not start is only known to the server: it refuses the
+  // first message sent into it as busy, and the message then joins the list.
+  const mountAnswering = async (first: string) => {
+    const socket = await mountConversation("running")
+    ask(first)
+    await waitFor(() => expect(chatTexts(socket)).toEqual([first]))
+    rejectLast(socket, "task_busy")
+    await waitFor(() => expect(queuedTexts()).toHaveLength(1))
+    socket.send.mockClear()
+    return socket
+  }
+  const mountConversation = async (status: string, capabilities: Record<string, unknown> = QUEUE_CAPABILITIES) => {
+    const socket = await mountActive()
+    receive(socket, capabilities)
+    receive(socket, taskStatus(41, status, 1))
+    receive(socket, ATTACHED)
+    return socket
+  }
+
+  beforeEach(() => {
+    MockWebSocket.instances = []
+    MockWebSocket.failConstruction = false
+    MockWebSocket.constructionCount = 0
+    nextId = 0
+    surfaces.real = true
+    toastError.mockReset()
+    localStorage.clear()
+    sessionStorage.clear()
+    vi.stubGlobal("WebSocket", MockWebSocket)
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 404 })))
+    vi.spyOn(console, "log").mockImplementation(() => {})
+    warn = vi.fn()
+    vi.spyOn(console, "warn").mockImplementation(warn)
+    Object.defineProperty(window, "parent", { configurable: true, value: EMBEDDED_PARENT })
+  })
+
+  afterEach(() => {
+    cleanup()
+    surfaces.real = false
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    if (originalParentDescriptor) Object.defineProperty(window, "parent", originalParentDescriptor)
+  })
+
+  it("sends it into a conversation whose agent has finished, without starting a new one", async () => {
+    const socket = await mountConversation("completed")
+
+    ask("And tomorrow?")
+
+    await waitFor(() => expect(sentTypes(socket)).toEqual(["chat"]))
+    expect(chatTexts(socket)).toEqual(["And tomorrow?"])
+    acceptLast(socket)
+    await waitFor(() => expect(screen.getByText("And tomorrow?")).toBeInTheDocument())
+    expect(sentTypes(socket)).toEqual(["chat"])
+    expect(openWarnings()).toEqual([])
+  })
+
+  it("lists the questions asked while the agent is answering, then sends them in order, one per turn", async () => {
+    const socket = await mountAnswering("A")
+
+    ask("B")
+    ask("C")
+
+    await waitFor(() => expect(queuedTexts()).toHaveLength(3))
+    expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(["A", "B", "C"])
+    expect(sentTypes(socket)).toEqual([])
+    let version = 2
+    for (const [index, question] of ["A", "B", "C"].entries()) {
+      receive(socket, taskStatus(41, "completed", version++))
+      await waitFor(() => expect(chats(socket)).toHaveLength(index + 1))
+      expect(chats(socket)[index]).toMatchObject({ message: question, delivery: "new_turn" })
+      acceptLast(socket)
+      receive(socket, taskStatus(41, "running", version++))
+      await letItRun()
+      expect(chats(socket)).toHaveLength(index + 1)
+    }
+    expect(queued()).toBeNull()
+    expect(sentTypes(socket)).toEqual(["chat", "chat", "chat"])
+    expect(openWarnings()).toEqual([])
+  })
+
+  it.each([
+    ["accepts it", (socket: MockWebSocket) => acceptLast(socket), ["B", "C"]],
+    ["refuses it as busy", (socket: MockWebSocket) => rejectLast(socket, "task_busy"), ["A", "B", "C"]],
+  ])("lists the next questions while the first is still on its way, and keeps the order when the server %s", async (_name, answer, listed) => {
+    const socket = await mountConversation("completed")
+
+    for (const question of ["A", "B", "C"]) ask(question)
+    await waitFor(() => expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(["B", "C"]))
+    expect(chatTexts(socket)).toEqual(["A"])
+
+    answer(socket)
+    await waitFor(() => expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(listed))
+    await letItRun()
+    expect(chatTexts(socket)).toEqual(["A"])
+    receive(socket, taskStatus(41, "running", 2))
+    receive(socket, taskStatus(41, "completed", 3))
+    await waitFor(() => expect(chats(socket)).toHaveLength(2))
+    expect(chatTexts(socket)).toEqual(["A", listed[0]])
+  })
+
+  it("lets the visitor remove a listed question", async () => {
+    const socket = await mountAnswering("A")
+
+    fireEvent.click(screen.getByRole("button", { name: "messageQueue.remove" }))
+
+    await waitFor(() => expect(queued()).toBeNull())
+    receive(socket, taskStatus(41, "completed", 2))
+    await letItRun()
+    expect(sentTypes(socket)).toEqual([])
+  })
+
+  it("tells the visitor when the message queue is full", async () => {
+    const socket = await mountAnswering("A")
+
+    for (const question of ["B", "C", "D", "E", "F"]) ask(question)
+
+    await waitFor(() => expect(openWarnings()).toEqual([[W_SEND_FAILED]]))
+    expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(["A", "B", "C", "D", "E"])
+    expect(toastError.mock.calls.map(([text]) => text)).toEqual(["messageQueue.full"])
+    expect(sentTypes(socket)).toEqual([])
+  })
+
+  describe("while the agent waits for an answer", () => {
+    const REQUEST_ID = "inputreq_0011223344556677889900aabbccddee"
+    const mountWaiting = async (capabilities?: Record<string, unknown>, interactions: unknown[] = []) => {
+      const socket = await mountConversation("running", capabilities)
+      receive(socket, {
+        type: "task_waiting_for_user",
+        task_id: 41,
+        timestamp: "2026-10-28T00:00:03Z",
+        question: "Which day?",
+        interactions,
+        request_id: REQUEST_ID,
+        status: "waiting_for_user",
+        state_version: 2,
+      })
+      return socket
+    }
+
+    // The server takes one answer to a question and refuses a second as stale.
+    // It accepts the answer before the task shows that it is running again.
+    it.each([
+      ["lists the others", QUEUE_CAPABILITIES, ["B", "C"]],
+      ["holds the others on a server without queued messages", ATTACH_CAPABILITIES, []],
+    ])("answers with the first question and %s until the next turn", async (_name, capabilities, listed) => {
+      const socket = await mountWaiting(capabilities)
+
+      for (const question of ["A", "B", "C"]) ask(question)
+      await letItRun()
+      expect(chatTexts(socket)).toEqual(["A"])
+      expect(chats(socket)[0].request_id).toBe(REQUEST_ID)
+      acceptLast(socket)
+      await letItRun()
+      expect(chatTexts(socket)).toEqual(["A"])
+
+      receive(socket, taskStatus(41, "running", 3))
+      await letItRun()
+      expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(listed)
+      expect(chatTexts(socket)).toEqual(["A"])
+      receive(socket, taskStatus(41, "completed", 4))
+      await waitFor(() => expect(chatTexts(socket)).toEqual(["A", "B"]))
+      expect(chats(socket)[1]).not.toHaveProperty("request_id")
+      expect(openWarnings()).toEqual([])
+    })
+
+    it("waits for the turn when the visitor has just answered in the form", async () => {
+      const socket = await mountWaiting(QUEUE_CAPABILITIES, [
+        { type: "select_one", field: "day", label: "Day", options: [{ value: "tue", label: "Tuesday" }] },
+      ])
+      fireEvent.click(await screen.findByText("Tuesday"))
+      fireEvent.click(screen.getByRole("button", { name: "chatPage.clarification.submit" }))
+      await waitFor(() => expect(chats(socket)).toHaveLength(1))
+      expect(chats(socket)[0].request_id).toBe(REQUEST_ID)
+
+      ask("A")
+      await letItRun()
+      expect(chats(socket)).toHaveLength(1)
+      acceptLast(socket)
+      await letItRun()
+      expect(chats(socket)).toHaveLength(1)
+
+      receive(socket, taskStatus(41, "running", 3))
+      await waitFor(() => expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(["A"]))
+      expect(openWarnings()).toEqual([])
+    })
+
+    it("answers with the next question when the first is refused", async () => {
+      const socket = await mountWaiting()
+      ask("A")
+      ask("B")
+      await waitFor(() => expect(chatTexts(socket)).toEqual(["A"]))
+
+      rejectLast(socket, "message_delivery_failed")
+
+      await waitFor(() => expect(chatTexts(socket)).toEqual(["A", "B"]))
+      expect(chats(socket)[1].request_id).toBe(REQUEST_ID)
+    })
+  })
+
+  it("starts a conversation when there is none, and the questions after the first follow it", async () => {
+    const socket = await mountActive()
+    receive(socket, QUEUE_CAPABILITIES)
+    for (const question of ["A", "B", "C"]) ask(question)
+    expect(sentTypes(socket)).toEqual([])
+
+    receive(socket, ATTACHED)
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A"]))
+    await letItRun()
+    expect(sentTypes(socket)).toEqual(["chat"])
+    receive(socket, taskStatus(42, "running", 1))
+    acceptLast(socket)
+
+    await waitFor(() => expect(queuedTexts().map((text) => text?.charAt(0))).toEqual(["B", "C"]))
+    expect(sentTypes(socket)).toEqual(["chat"])
+    expect(openWarnings()).toEqual([])
+  })
+
+  it("goes to the new conversation once the visitor has started one", async () => {
+    const socket = await mountConversation("completed")
+    fireEvent.click(screen.getByRole("button", { name: "widgetChat.moreOptions" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: "widgetSession.startNewConversation" }))
+    await waitFor(() => expect(sentTypes(socket)).toEqual(["new_conversation"]))
+
+    ask("A")
+    await letItRun()
+    expect(sentTypes(socket)).toEqual(["new_conversation"])
+    receive(socket, { type: "conversation_reset" })
+
+    await waitFor(() => expect(sentTypes(socket)).toEqual(["new_conversation", "chat"]))
+    receive(socket, taskStatus(42, "running", 1))
+    acceptLast(socket)
+    ask("B")
+    await waitFor(() => expect(queuedTexts()).toHaveLength(1))
+    receive(socket, taskStatus(42, "completed", 2))
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A", "B"]))
+    expect(sentTypes(socket)).toEqual(["new_conversation", "chat", "chat"])
+  })
+
+  it("follows a message that starts a new conversation into that conversation", async () => {
+    const socket = await mountConversation("completed")
+
+    deliver("new", {})
+    ask("follow-up")
+    await waitFor(() => expect(sentTypes(socket)).toEqual(["new_conversation"]))
+    await letItRun()
+    expect(sentTypes(socket)).toEqual(["new_conversation"])
+    receive(socket, { type: "conversation_reset" })
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["new"]))
+    receive(socket, taskStatus(42, "running", 1))
+    acceptLast(socket)
+
+    await waitFor(() => expect(queuedTexts()).toHaveLength(1))
+    receive(socket, taskStatus(42, "completed", 2))
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["new", "follow-up"]))
+    expect(sentTypes(socket)).toEqual(["new_conversation", "chat", "chat"])
+  })
+
+  it("waits for the turn to end on a server without queued messages, then sends the questions one turn each", async () => {
+    const socket = await mountConversation("running", ATTACH_CAPABILITIES)
+
+    ask("A")
+    ask("B")
+    await letItRun()
+    expect(sentTypes(socket)).toEqual([])
+
+    receive(socket, taskStatus(41, "completed", 2))
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A"]))
+    acceptLast(socket)
+    // The server still shows the finished turn until it starts the next one.
+    receive(socket, taskStatus(41, "completed", 2))
+    await letItRun()
+    expect(chatTexts(socket)).toEqual(["A"])
+    receive(socket, taskStatus(41, "running", 3))
+    await letItRun()
+    expect(chatTexts(socket)).toEqual(["A"])
+    receive(socket, taskStatus(41, "completed", 4))
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A", "B"]))
+    expect(sentTypes(socket)).toEqual(["chat", "chat"])
+  })
+
+  it("tells the visitor when the server refuses it, and still sends the next one", async () => {
+    const socket = await mountConversation("completed")
+    ask("A")
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A"]))
+
+    rejectLast(socket, "message_delivery_failed")
+
+    await waitFor(() => expect(openWarnings()).toEqual([[W_SEND_FAILED]]))
+    expect(toastError).toHaveBeenCalledTimes(1)
+    ask("B")
+    await waitFor(() => expect(chatTexts(socket)).toEqual(["A", "B"]))
+    expect(sentTypes(socket)).toEqual(["chat", "chat"])
+  })
+})
+
 describe("SessionAgentChatPage sends the host page's initial message", () => {
   const INITIAL_MESSAGE = "Hi, I'd like a quote"
   let initialRequests = 0
@@ -2114,9 +2495,9 @@ describe("SessionAgentChatPage continues from an earlier conversation", () => {
     fireEvent.click(screen.getByRole("button", { name: "pick-earlier" }))
   }
   const handOver = () => fireEvent.click(screen.getByRole("button", { name: "hand-over" }))
-  const deliverOpenMessage = (value: string) => act(() => {
+  const deliverOpenMessage = (value: string, extra: Record<string, unknown> = {}) => act(() => {
     window.dispatchEvent(new MessageEvent("message", {
-      data: { xagent: true, v: 1, type: "open_message", id: "1", value },
+      data: { xagent: true, v: 1, type: "open_message", id: "1", value, ...extra },
       source: EMBEDDED_PARENT as unknown as MessageEventSource,
     }))
   })
@@ -2383,6 +2764,31 @@ describe("SessionAgentChatPage continues from an earlier conversation", () => {
       await waitFor(() => expect(sentTypes(socket)).toEqual(["new_conversation"]))
       await letItRun()
       expect(sentTypes(socket)).toEqual(["new_conversation"])
+    })
+
+    it("adds a question for the open conversation to the one the hand-over starts", async () => {
+      const completed = (taskId: number) => ({
+        type: "task_completed", task_id: taskId, timestamp: "2026-10-28T00:01:00Z", success: true, output: "Done",
+      })
+      const socket = await mountWithHistory()
+      replayEarlierConversation(socket, [completed(41)])
+      openEarlierConversation()
+      handOver()
+      deliverOpenMessage("hi", { continueConversation: true })
+      receive(socket, ATTACHED)
+
+      await waitFor(() => expect(sentTypes(socket)).toEqual(["new_conversation"]))
+      await letItRun()
+      expect(sentTypes(socket)).toEqual(["new_conversation"])
+      receive(socket, { type: "conversation_reset" })
+      await waitFor(() => expect(chats(socket)).toHaveLength(1))
+      expect(chats(socket)[0]).toMatchObject({ message: CONTINUE, source_task_id: 41 })
+      accept(socket, 42)
+      receive(socket, completed(42))
+
+      await waitFor(() => expect(chats(socket)).toHaveLength(2))
+      expect(chats(socket)[1].message).toBe("hi")
+      expect(sentTypes(socket)).toEqual(["new_conversation", "chat", "chat"])
     })
 
     it("takes the visitor back to the chat when the message arrives", async () => {

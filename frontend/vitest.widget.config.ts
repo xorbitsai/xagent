@@ -48,6 +48,7 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/contexts/connector-runtime-dialog-context.tsx",
         "src/contexts/file-access-context.tsx",
         "src/hooks/use-file-mention.ts",
+        "src/hooks/use-turn-start.ts",
         "src/hooks/use-websocket.ts",
         "src/hooks/use-widget-initial-message.ts",
         "src/hooks/use-widget-open-message.ts",
@@ -215,6 +216,9 @@ const widgetConfig = mergeConfig(baseConfig, defineConfig({
         "src/hooks/use-widget-initial-message.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
         },
+        "src/hooks/use-turn-start.ts": {
+          statements: 100, branches: 100, functions: 100, lines: 100,
+        },
         "src/hooks/use-widget-open-message.ts": {
           statements: 100, branches: 100, functions: 100, lines: 100,
         },
@@ -352,6 +356,7 @@ export default defineConfig({
       "src/contexts/session-message-queue.test.ts",
       "src/components/chat/queued-message-list.test.tsx",
       "src/hooks/use-file-mention.test.tsx",
+      "src/hooks/use-turn-start.test.tsx",
       "src/hooks/use-websocket.test.ts",
       "src/hooks/use-widget-initial-message.test.tsx",
       "src/hooks/use-widget-open-message.test.tsx",

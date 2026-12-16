@@ -1,4 +1,4 @@
-import { useCallback } from "react"
+import { useCallback, useEffect } from "react"
 import { W_SEND_FAILED, type WidgetOpenRequest } from "@/hooks/use-widget-open-message"
 import {
   useFirstMessageDriver,
@@ -32,14 +32,22 @@ const warnOutcome = (outcome: FirstMessageOutcome) => {
 }
 
 export interface UseSessionOpenMessageInput
-  extends Omit<UseFirstMessageDriverInput<WidgetOpenRequest>, "send" | "onOutcome"> {
+  extends Omit<UseFirstMessageDriverInput<WidgetOpenRequest>, "take" | "send" | "onOutcome"> {
+  // False when that request was already taken.
+  take: (seq: number) => boolean
   sendStartMessage: (message: string) => Promise<void>
+  // Adds a message to the open conversation the way the composer does. Settles
+  // once the message was accepted or is listed in the message queue; rejects
+  // when it was neither, after the page has told the visitor.
+  submitContinued: (message: string) => Promise<unknown>
+  // While true a message for the open conversation stays where it is.
+  isContinueHeld: boolean
 }
 
 // Sends the host page's XagentWidget.open(message) as the first message of a
 // new conversation, through the first message driver: one message at a time,
-// a newer one replacing an older one still in the slot, nothing sent until
-// the current socket has attached, a reset at most once and no retry. Waiting
+// nothing sent until the current socket has attached, a reset at most once and
+// no retry. Which message comes next is useWidgetOpenMessage's to say. Waiting
 // for the attach means a conversation the server is still replaying is reset
 // first instead of receiving the message. Attaching does not prove there is
 // no previous conversation: if the server's replay finds nothing to send (its
@@ -48,15 +56,50 @@ export interface UseSessionOpenMessageInput
 // the start screen would be. A message that is not sent ends with its console
 // warning, unless its reset or send settles after unmount.
 //
+// A request with continueConversation goes to submitContinued instead while a
+// conversation is open. In every other phase it takes the driver's path, which
+// never resets for it: with no conversation, or one just reset, it is the first
+// message, and while one is being replaced it waits. It also waits for a message
+// the driver still has in hand, so it follows that message into the conversation
+// it starts. Once submitted it is the page's: the next one does not wait for it.
+//
 // `busy` is true from the render a message reaches the slot until it has
-// ended, whether it was sent, failed or dropped.
+// ended, whether it was sent, failed, dropped or submitted.
 export function useSessionOpenMessage({
   sendStartMessage,
+  submitContinued,
+  isContinueHeld,
   ...input
 }: UseSessionOpenMessageInput): { busy: boolean } {
+  const { request, take, status, hasAgent, sessionConversationAttachment } = input
+  const continued = request?.continueConversation
+    && input.sessionConversationState === "bound"
+    // The driver drops a message that can no longer be sent, with its warning.
+    && status !== "terminal"
+    && sessionConversationAttachment !== "unsupported"
+    ? request
+    : null
+
   const send = useCallback(
-    (request: WidgetOpenRequest) => sendStartMessage(request.message),
+    (next: WidgetOpenRequest) => sendStartMessage(next.message),
     [sendStartMessage],
   )
-  return useFirstMessageDriver({ ...input, send, onOutcome: warnOutcome })
+  const { busy } = useFirstMessageDriver({
+    ...input,
+    request: continued ? null : request,
+    send,
+    onOutcome: warnOutcome,
+  })
+
+  const ready = !busy
+    && !isContinueHeld
+    && status === "active"
+    && hasAgent
+    && sessionConversationAttachment === "attached"
+  useEffect(() => {
+    if (!continued || !ready || !take(continued.seq)) return
+    submitContinued(continued.message).catch(() => console.warn(W_SEND_FAILED))
+  }, [continued, ready, submitContinued, take])
+
+  return { busy: busy || continued !== null }
 }

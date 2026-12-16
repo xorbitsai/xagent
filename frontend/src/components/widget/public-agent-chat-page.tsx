@@ -206,6 +206,7 @@ function PublicConversationContent({
     isMessageDeliveryPending,
     voiceInputEnabled,
     isSendInFlight,
+    isTurnStarting,
   } = useApp()
   const { t } = useI18n()
   const [createTaskError, setCreateTaskError] = useState<string | null>(null)
@@ -453,18 +454,33 @@ function PublicConversationContent({
   // is ended once while that reset is still being applied.
   const resetIssuedForTaskIdRef = useRef<number | null>(null)
 
-  // XagentWidget.open(message) from the host page always starts a new
-  // conversation, one message at a time. A message waits in the hook's slot
-  // while any send is in flight: a task being created (isBootstrappingTask) or
-  // a send anywhere on the page that has not settled (isSendInFlight), whose
-  // queued delivery a reset would fail. With a conversation open it is first
-  // ended the way the "new conversation" control ends it, and the send runs in
-  // a later render. The taskId read here and the handleSend called here belong
-  // to the same render, so that handleSend already sees no conversation.
+  const taskStatus = state.currentTask?.status || ""
+  // Whether words that must not enter the turn in progress have to wait.
+  const turnBusy = state.taskId === null
+    ? isBootstrappingTask || isSendInFlight
+    : state.isProcessing || isMessageDeliveryPending || !isConnected || isSendInFlight
+      || WIDGET_VOICE_BUSY_TASK_STATUSES.includes(taskStatus)
+
+  // XagentWidget.open(message) from the host page starts a new conversation,
+  // one message at a time. A message waits in the hook while any send is in
+  // flight: a task being created (isBootstrappingTask) or a send anywhere on the
+  // page that has not settled (isSendInFlight), whose queued delivery a reset
+  // would fail. With a conversation open it is first ended the way the "new
+  // conversation" control ends it, and the send runs in a later render. The
+  // taskId read here and the handleSend called here belong to the same render,
+  // so that handleSend already sees no conversation.
+  // With continueConversation an open conversation is kept instead. The server
+  // would put a message sent during a turn into the answer being written, so the
+  // message waits until no turn runs or is about to start, and until a restored
+  // conversation has shown its status. It is then sent as a typed one is, also
+  // as the answer when the task waits on a question. With the connection gone
+  // for good nothing more will show: the send fails and the visitor is told.
   useEffect(() => {
     if (!openRequest) return
     if (!hasResolvedStoredTask || isBootstrappingTask || isSendInFlight) return
-    if (state.taskId !== null) {
+    const continued = openRequest.continueConversation && state.taskId !== null
+    if (continued && connectionPhase !== "lost" && (turnBusy || isTurnStarting || taskStatus === "")) return
+    if (!continued && state.taskId !== null) {
       if (resetIssuedForTaskIdRef.current !== state.taskId) {
         resetIssuedForTaskIdRef.current = state.taskId
         handleNewConversation()
@@ -472,26 +488,33 @@ function PublicConversationContent({
       return
     }
     resetIssuedForTaskIdRef.current = null
-    takeOpenRequest(openRequest.seq)
+    if (!takeOpenRequest(openRequest.seq)) return
     openingTaskCreatedRef.current = false
-    handleSend(openRequest.message, undefined, []).catch((error: unknown) => {
+    const requestId = widgetVoiceAnswerRequestId(state.currentTask, state.taskId)
+    handleSend(openRequest.message, requestId ? { metadata: { request_id: requestId } } : undefined, []).catch((error: unknown) => {
       console.warn(W_SEND_FAILED)
-      // The notice the start screen's input raises for its own failed send,
-      // from the same helper. Once the task exists that input has been
-      // replaced, so a lost connection shows nothing; every other failure
-      // raises the toast. A header error, when there is one, is handleSend's own.
+      // The notice the chat's input raises for its own failed send, from the
+      // same helper. Once this message's own task exists the start screen's
+      // input has been replaced, so a lost connection shows nothing; every other
+      // failure raises the toast. A header error, when there is one, is
+      // handleSend's own.
       notifySendFailure(error, t, { suppressConnectionLost: openingTaskCreatedRef.current })
     })
   }, [
+    connectionPhase,
     handleNewConversation,
     handleSend,
     hasResolvedStoredTask,
     isBootstrappingTask,
     isSendInFlight,
+    isTurnStarting,
     openRequest,
+    state.currentTask,
     state.taskId,
     t,
     takeOpenRequest,
+    taskStatus,
+    turnBusy,
   ])
 
   const [voiceOpen, setVoiceOpen] = useState(false)
@@ -506,13 +529,8 @@ function PublicConversationContent({
     }),
     classify: classifyWidgetVoiceEvent,
   }), [accessToken])
-  const taskStatus = state.currentTask?.status || ""
   // Not connected yet, or a first message still in flight, only holds the
-  // words back; a lost connection is what ends the call.
-  const voiceBusy = state.taskId === null
-    ? isBootstrappingTask || isSendInFlight
-    : state.isProcessing || isMessageDeliveryPending || !isConnected || isSendInFlight
-      || WIDGET_VOICE_BUSY_TASK_STATUSES.includes(taskStatus)
+  // words back (turnBusy); a lost connection is what ends the call.
   const voiceDisabled = state.taskId !== null && connectionPhase === "lost"
   // Spoken words are sent exactly as the composer sends typed ones: with the
   // call's client message id, and answering the question the task is waiting
@@ -621,7 +639,7 @@ function PublicConversationContent({
           transport={voiceTransport}
           taskId={state.taskId}
           messages={state.messages}
-          busy={voiceBusy}
+          busy={turnBusy}
           waiting={taskStatus === "waiting_for_user"}
           disabled={voiceDisabled}
           onSend={sendSpoken}

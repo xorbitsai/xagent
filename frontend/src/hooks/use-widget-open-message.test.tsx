@@ -9,10 +9,10 @@ function stubParent() {
   return post
 }
 
-function deliver(id: string, value: string) {
+function deliver(id: string, value: string, extra: Record<string, unknown> = {}) {
   act(() => {
     window.dispatchEvent(new MessageEvent("message", {
-      data: { xagent: true, v: 1, type: "open_message", id, value },
+      data: { xagent: true, v: 1, type: "open_message", id, value, ...extra },
       source: window.parent as unknown as MessageEventSource,
     }))
   })
@@ -61,6 +61,59 @@ describe("useWidgetOpenMessage", () => {
     expect(result.current.request).toEqual({ seq: 2, message: "B" })
     act(() => result.current.take(2))
     expect(result.current.request).toBeNull()
+  })
+
+  it("keeps every question for the current conversation, and hands them over oldest first", () => {
+    stubParent()
+    const { result } = renderOpenMessage(true)
+    const ask = (id: string, value: string) => deliver(id, value, { continueConversation: true })
+
+    ask("1", "A")
+    ask("2", "B")
+    ask("3", "C")
+
+    expect(result.current.request).toEqual({ seq: 1, message: "A", continueConversation: true })
+    act(() => result.current.take(1))
+    expect(result.current.request).toEqual({ seq: 2, message: "B", continueConversation: true })
+    act(() => result.current.take(2))
+    expect(result.current.request).toEqual({ seq: 3, message: "C", continueConversation: true })
+    act(() => result.current.take(3))
+    expect(result.current.request).toBeNull()
+  })
+
+  it("lets a request be taken only once", () => {
+    stubParent()
+    const { result } = renderOpenMessage(true)
+    deliver("1", "A", { continueConversation: true })
+    deliver("2", "B", { continueConversation: true })
+    const taken: boolean[] = []
+
+    act(() => { for (const seq of [1, 1, 2, 1]) taken.push(result.current.take(seq)) })
+
+    expect(taken).toEqual([true, false, true, false])
+    expect(result.current.request).toBeNull()
+  })
+
+  it("lets a message that starts a new conversation replace the questions still waiting, and later ones wait behind it", () => {
+    stubParent()
+    const { result } = renderOpenMessage(true)
+
+    deliver("1", "A", { continueConversation: true })
+    deliver("2", "B")
+    deliver("3", "C", { continueConversation: true })
+
+    expect(result.current.request).toEqual({ seq: 2, message: "B" })
+    act(() => result.current.take(2))
+    expect(result.current.request).toEqual({ seq: 3, message: "C", continueConversation: true })
+  })
+
+  it.each([false, "true", 1, null])("starts a new conversation when continueConversation is %j", (value) => {
+    stubParent()
+    const { result } = renderOpenMessage(true)
+
+    deliver("1", "A", { continueConversation: value })
+
+    expect(result.current.request).toEqual({ seq: 1, message: "A" })
   })
 
   it("drops a repeat of the last accepted id after subscribing again", () => {

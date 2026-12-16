@@ -683,6 +683,7 @@ describe("useHistoryContinue", () => {
       }, [])
       const takeOpen = useCallback((seq: number) => {
         setOpenRequest((current) => (current?.seq === seq ? null : current))
+        return true
       }, [])
       const { busy } = useHistoryContinue({
         ...pair,
@@ -699,6 +700,8 @@ describe("useHistoryContinue", () => {
         take: takeOpen,
         startNewConversation: openReset,
         sendStartMessage: openSend,
+        submitContinued: openSend,
+        isContinueHeld: busy,
       })
       return { busy, continueRequest, openRequest }
     }

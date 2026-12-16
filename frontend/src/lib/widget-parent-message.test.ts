@@ -268,7 +268,7 @@ describe("listenForOpenMessages", () => {
       request,
       [{ xagent: true, v: 1, type: "open_message_ack", id }, "*"],
     ])
-    expect(onMessage.mock.calls).toEqual([[expected, id]])
+    expect(onMessage.mock.calls).toEqual([[expected, id, false]])
     stop()
   })
 

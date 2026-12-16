@@ -832,7 +832,7 @@ def _microsoft_admin_consent_required_response(admin_consent_url: str) -> HTMLRe
             "<p>Your Microsoft 365 organization requires an administrator "
             "to approve this connector before anyone in your organization "
             "can use it. This is a one-time approval done by Microsoft, "
-            "not by Xagent.</p>"
+            "not by us.</p>"
             "<p>Send this link to your Microsoft 365 administrator, or open "
             f"it yourself if you are one. It stays valid for {validity_hours} "
             "hours:</p>"
@@ -897,7 +897,7 @@ def _handle_microsoft_admin_consent_return(
             content=(
                 "<h1>Response received</h1>"
                 f"<p>Microsoft sent back a response for {app_label}, but "
-                "Xagent has no way to independently confirm from this "
+                "we have no way to independently confirm from this "
                 "redirect alone that your organization's admin actually "
                 "granted consent -- that record lives entirely on "
                 "Microsoft's side.</p>"

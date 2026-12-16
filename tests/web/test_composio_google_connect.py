@@ -752,7 +752,18 @@ def test_startup_converges_the_google_rows_with_the_switches(
     assert drive.oauth_scopes == drive_scopes
 
 
-def test_startup_keeps_an_administrators_drive_description(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "edited",
+    [
+        "Our own words",
+        # Built on the earlier default, but no longer exactly it.
+        "Access the Google Drive files Xagent is allowed to use, including reading "
+        "documents and managing those files. Ask IT before connecting.",
+    ],
+)
+def test_startup_keeps_an_administrators_drive_description(
+    tmp_path, monkeypatch, edited
+):
     for backend_env, _ in SWITCHES.values():
         monkeypatch.delenv(backend_env, raising=False)
     monkeypatch.delenv(RESTRICTED_FLAG, raising=False)
@@ -760,7 +771,7 @@ def test_startup_keeps_an_administrators_drive_description(tmp_path, monkeypatch
     engine = get_engine()
     with Session(engine) as db:
         drive = db.query(PublicMCPApp).filter_by(app_id="google-drive").one()
-        drive.description = "Our own words"
+        drive.description = edited
         db.commit()
 
     _switch_on(monkeypatch, "google-drive")
@@ -768,7 +779,56 @@ def test_startup_keeps_an_administrators_drive_description(tmp_path, monkeypatch
 
     with Session(engine) as db:
         drive = db.query(PublicMCPApp).filter_by(app_id="google-drive").one()
-        assert drive.description == "Our own words"
+        assert drive.description == edited
+
+
+@pytest.mark.parametrize("through_composio", [False, True])
+@pytest.mark.parametrize(
+    "earlier_description",
+    [
+        "Access Google Drive files selected through Google's file picker or "
+        "created by Xagent, including reading documents and managing those files.",
+        "Access the Google Drive files Xagent is allowed to use, including reading "
+        "documents and managing those files.",
+    ],
+)
+def test_startup_replaces_the_earlier_drive_descriptions(
+    tmp_path, monkeypatch, earlier_description, through_composio
+):
+    """Catalog rows are seeded once, so a reworded default reaches an existing
+    deployment only through the startup sync."""
+    for backend_env, _ in SWITCHES.values():
+        monkeypatch.delenv(backend_env, raising=False)
+    monkeypatch.delenv(RESTRICTED_FLAG, raising=False)
+    init_db(db_url=f"sqlite:///{tmp_path / 'startup.db'}")
+    engine = get_engine()
+    with Session(engine) as db:
+        drive = db.query(PublicMCPApp).filter_by(app_id="google-drive").one()
+        drive.description = earlier_description
+        db.commit()
+
+    if through_composio:
+        _switch_on(monkeypatch, "google-drive")
+    assert _initialize_database_schema(engine) == []
+
+    with Session(engine) as db:
+        description = mcp_apps.get_app_by_id(db, "google-drive")["description"]
+    assert description == _catalog("google-drive")["description"]
+    assert "xagent" not in description.lower()
+
+    # The new text is a default too, so the next startup has nothing to write.
+    updates = []
+
+    def record_updates(_conn, _cursor, statement, _params, _context, _many):
+        if statement.upper().startswith("UPDATE PUBLIC_MCP_APPS"):
+            updates.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_updates)
+    try:
+        assert _initialize_database_schema(engine) == []
+    finally:
+        event.remove(engine, "before_cursor_execute", record_updates)
+    assert updates == []
 
 
 # --- Native shared Google grants ---------------------------------------------------

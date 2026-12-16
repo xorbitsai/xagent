@@ -573,7 +573,7 @@ def get_builtin_oauth_provider_rows() -> list[dict[str, Any]]:
 
 GOOGLE_DRIVE_PICKER_DESCRIPTION = (
     "Access Google Drive files selected through Google's file picker or "
-    "created by Xagent, including reading documents and managing those files."
+    "created by this app, including reading documents and managing those files."
 )
 # While Drive goes through Composio, one card covers several connects: Toby's
 # new ones go through Composio's Google app with full Drive access, a web
@@ -581,8 +581,17 @@ GOOGLE_DRIVE_PICKER_DESCRIPTION = (
 # native Toby grants keep drive.file, the files Xagent created (#3649). This
 # description has to be true of all of them.
 GOOGLE_DRIVE_COMPOSIO_DESCRIPTION = (
-    "Access the Google Drive files Xagent is allowed to use, including reading "
+    "Access the Google Drive files this app is allowed to use, including reading "
     "documents and managing those files."
+)
+# Both defaults as worded before they stopped naming the product. Kept because
+# existing catalog rows still hold them, and sync_google_scope_policy replaces a
+# description only when it is exactly a default it knows.
+_EARLIER_GOOGLE_DRIVE_DESCRIPTIONS = (
+    "Access Google Drive files selected through Google's file picker or "
+    "created by Xagent, including reading documents and managing those files.",
+    "Access the Google Drive files Xagent is allowed to use, including reading "
+    "documents and managing those files.",
 )
 
 
@@ -2536,7 +2545,8 @@ def sync_google_scope_policy(bind: Connection) -> None:
     administrator's choice, so while the switch is on Gmail is shown again at
     each startup (as it is while the gate is open). The Drive switch owns only Drive's default
     description, which is admin-editable, so only the other switch value's
-    default is replaced, re-checked inside the UPDATE itself.
+    default and the earlier wording of either are replaced, re-checked inside
+    the UPDATE itself.
     """
     app_ids = {"google-drive", "gmail"}
     fields = ("oauth_scopes", "is_visible_in_connector")
@@ -2554,6 +2564,10 @@ def sync_google_scope_policy(bind: Connection) -> None:
         GOOGLE_DRIVE_PICKER_DESCRIPTION
         if drive_description == GOOGLE_DRIVE_COMPOSIO_DESCRIPTION
         else GOOGLE_DRIVE_COMPOSIO_DESCRIPTION
+    )
+    replaced_drive_descriptions = (
+        other_drive_description,
+        *_EARLIER_GOOGLE_DRIVE_DESCRIPTIONS,
     )
     if not get_google_restricted_scopes():
         # Narrow scopes without hiding an existing production Drive connector.
@@ -2576,11 +2590,11 @@ def sync_google_scope_policy(bind: Connection) -> None:
         }
         if (
             row["app_id"] == "google-drive"
-            and row["description"] == other_drive_description
+            and row["description"] in replaced_drive_descriptions
         ):
             changes["description"] = sa.case(
                 (
-                    PUBLIC_MCP_APPS_TABLE.c.description == other_drive_description,
+                    PUBLIC_MCP_APPS_TABLE.c.description == row["description"],
                     drive_description,
                 ),
                 else_=PUBLIC_MCP_APPS_TABLE.c.description,

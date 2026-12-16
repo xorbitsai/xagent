@@ -4507,7 +4507,10 @@ async def handle_builder_chat(
     from ...core.agent.context.enrichment import build_skill_context
     from ...core.agent.service import AgentService
     from ...core.memory.in_memory import InMemoryMemoryStore
-    from ...core.tools.adapters.vibe.agent_tool import without_connector_categories
+    from ...core.tools.adapters.vibe.agent_tool import (
+        BuilderPageAgent,
+        without_connector_categories,
+    )
     from ...skills.utils import create_skill_manager
     from ..services.agent_prompt import apply_user_voice, voice_from_runtime_user
     from ..services.builder_chat_runtime import load_builder_chat_runtime_inputs
@@ -4564,8 +4567,6 @@ async def handle_builder_chat(
         }
 
         # The agent the page has open is whatever it sent with this message.
-        from ...core.tools.adapters.vibe.agent_tool import BuilderPageAgent
-
         if not hasattr(websocket.state, "builder_page_agent"):
             websocket.state.builder_page_agent = BuilderPageAgent()
         websocket.state.builder_page_agent.follow(current_config.get("id"))

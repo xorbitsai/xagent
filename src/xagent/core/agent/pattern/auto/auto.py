@@ -237,8 +237,8 @@ class _AutoChildRuntime:
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
 
-    async def run_tool_call(self, invoke: Any) -> Any:
-        return await self.parent.run_tool_call(invoke)
+    async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
+        return await self.parent.run_tool_call(invoke, **kwargs)
 
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)

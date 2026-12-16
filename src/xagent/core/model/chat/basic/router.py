@@ -1296,14 +1296,16 @@ class _ResolvedRouterLLM(BaseLLM):
         """
         failure = self._describe_failure(error)
         if failure is not None:
-            logger.warning(
-                "Auto candidate %s failed: task_id=%s model=%s code=%s error=%s",
-                failure.candidate,
-                _logged_task_id(),
-                failure.model,
-                failure.error_code,
-                failure.error,
-            )
+            # A failure to log must not skip the cooldown and the move either.
+            with contextlib.suppress(Exception):
+                logger.warning(
+                    "Auto candidate %s failed: task_id=%s model=%s code=%s error=%s",
+                    failure.candidate,
+                    _logged_task_id(),
+                    failure.model,
+                    failure.error_code,
+                    failure.error,
+                )
         failure_code = _failover_code(error) if self._fallback_models else None
         if failure_code is not None:
             self._router._start_cooldown(self._downstream, failure_code)
@@ -1344,7 +1346,8 @@ class _ResolvedRouterLLM(BaseLLM):
         """Report that the call moved from ``failure`` to the bound candidate."""
         if failure is None:
             return
-        # The call has moved: a fault in describing that must not end it.
+        # ``model_name`` is the adapter's own property. The call has moved, so a
+        # fault in reading it must not end the call.
         with contextlib.suppress(Exception):
             moved = replace(
                 failure,

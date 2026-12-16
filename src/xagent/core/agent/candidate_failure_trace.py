@@ -1,11 +1,11 @@
 """Puts an Auto call's failed candidates and moves on the run's trace.
 
-An admin looks a task up by its id and finds which model failed, with what
-error, and which model the call moved to.
+Each event says which model failed, with what error, and, for a move, which
+model the call went to next.
 
 The events are always audit-only. They name the model and the provider's error,
-which no end user should see, and what an end user reads leaves audit-only
-events out. An admin view has to let these in by their stored names.
+which no end user should see. No view in this repository shows audit-only
+events; an admin view built on it has to let these in by their stored names.
 """
 
 from __future__ import annotations

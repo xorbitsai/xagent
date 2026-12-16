@@ -44,7 +44,10 @@ async def report_candidate_failure(failure: CandidateFailure) -> None:
     """Report ``failure`` to the current run, if there is one.
 
     Best effort: the caller is handling a provider error, and a report that
-    cannot be made must not replace that error or stop the move.
+    cannot be made must not replace that error or stop the move. That includes
+    an event write refused because the run lost its task. Such a run makes at
+    most the rest of this call before its next strict event write ends it. One
+    failed write in a healthy run must not cost it the next model.
     """
     reporter = candidate_failure_reporter.get()
     if reporter is None:

@@ -289,6 +289,31 @@ async def test_a_broken_reporter_changes_neither_the_move_nor_the_error(
 
 
 @pytest.mark.asyncio
+async def test_a_run_cancelled_during_a_report_starts_no_further_model() -> None:
+    """Best effort covers a report that fails, not a run that is stopped."""
+    fallback = _FakeLLM("claude-haiku-5-5")
+    router = _router(_FakeLLM("deepseek-v4.1-flash", error=_unavailable()), fallback)
+    prepared = await router.prepare_for_call(MESSAGES)
+    reporting = asyncio.Event()
+
+    async def receive(_failure: CandidateFailure) -> None:
+        reporting.set()
+        await asyncio.Event().wait()
+
+    token = candidate_failure_reporter.set(receive)
+    try:
+        call = asyncio.create_task(prepared.chat(MESSAGES))
+        await reporting.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    finally:
+        candidate_failure_reporter.reset(token)
+
+    assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_the_cooldown_starts_before_the_failure_is_reported() -> None:
     """A slow report must not keep other calls on the failed candidate."""
     cooling_down: list[bool] = []
@@ -309,9 +334,10 @@ async def test_the_cooldown_starts_before_the_failure_is_reported() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("slow_report", ["failure", "move"])
 async def test_a_slow_report_costs_the_call_none_of_its_time(
-    monkeypatch: pytest.MonkeyPatch, slow_report: str
+    monkeypatch: pytest.MonkeyPatch, slow_report: str, stream: bool
 ) -> None:
     """A slow trace store must not use up the time the fallback has to answer."""
     fallback = _FakeLLM("claude-haiku-5-5")
@@ -329,7 +355,11 @@ async def test_a_slow_report_costs_the_call_none_of_its_time(
 
     token = candidate_failure_reporter.set(receive)
     try:
-        assert await prepared.chat(MESSAGES) == "claude-haiku-5-5"
+        if stream:
+            chunks = [chunk async for chunk in prepared.stream_chat(MESSAGES)]
+            assert [chunk.content for chunk in chunks] == ["claude-haiku-5-5"]
+        else:
+            assert await prepared.chat(MESSAGES) == "claude-haiku-5-5"
     finally:
         candidate_failure_reporter.reset(token)
 

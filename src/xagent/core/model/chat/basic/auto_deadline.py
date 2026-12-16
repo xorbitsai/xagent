@@ -17,6 +17,12 @@ last is cancelled when ``XAGENT_AUTO_CALL_DEADLINE_SECONDS`` runs out, and the
 call fails with a timeout. A stream is bounded only until its first chunk:
 once output has started, the call cannot move, and it is not cut.
 
+Telling the run about a failure or a move is not the call's own work, so the
+clock stands still for it (``paused``) and the call can end that much later. It
+is not capped: a trace write that has started runs to its end even when it is
+cancelled, so a cap would not shorten the wait. It would only take the time
+from the next model.
+
 Cancelling stops the provider request where the adapter can stop it. An
 adapter that reads in a worker thread (native Bedrock ``chat``) abandons that
 read instead, and the read runs out on the adapter's own timeout. Cleanup an

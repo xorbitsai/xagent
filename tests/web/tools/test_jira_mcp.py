@@ -7549,7 +7549,7 @@ def test_create_issue_returns_existing_issue_with_same_summary(monkeypatch):
     assert result["existing_issue"]["key"] == "ENG-5"
     assert result["existing_issue"]["description_excerpt"] == "Login fails"
     assert "description_excerpt_truncated" not in result["existing_issue"]
-    assert "allow_duplicate" in result["message"]
+    assert "duplicate_of='ENG-5'" in result["message"]
     methods = [c.kwargs["method"] for c in mock_request.call_args_list]
     assert "POST" not in methods
     search_call = mock_request.call_args_list[1]
@@ -7591,10 +7591,12 @@ def test_create_issue_creates_when_no_recent_issue_matches(monkeypatch):
     assert create_call.kwargs["url"].endswith("/site-a/rest/api/2/issue")
 
 
-def test_create_issue_allow_duplicate_skips_the_check(monkeypatch):
+def test_create_issue_duplicate_of_the_matching_key_creates_a_copy(monkeypatch):
     mock_request = Mock(
         side_effect=[
             MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
             MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
         ]
     )
@@ -7605,13 +7607,117 @@ def test_create_issue_allow_duplicate_skips_the_check(monkeypatch):
             project_key="ENG",
             summary="New bug",
             description="Steps",
-            allow_duplicate=True,
+            duplicate_of=" eng-5 ",
         )
     )
 
     assert result["status"] == "success"
     assert result["issue"]["key"] == "ENG-9"
-    assert [c.kwargs["method"] for c in mock_request.call_args_list] == ["GET", "POST"]
+    assert result["duplicate_of"] == "ENG-5"
+    assert [c.kwargs["method"] for c in mock_request.call_args_list][-1] == "POST"
+
+
+def test_create_issue_duplicate_of_a_possible_duplicate_creates_with_status(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug in the login page")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
+            _issue_in("Backlog"),
+            _transitions(("31", "Plan it", "Scheduled")),
+            MockResponse(status_code=204),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug login page",
+            description="Steps",
+            components=["Backend"],
+            status="Scheduled",
+            duplicate_of="ENG-5",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["duplicate_of"] == "ENG-5"
+    create_call = mock_request.call_args_list[3]
+    assert create_call.kwargs["method"] == "POST"
+    assert create_call.kwargs["json"]["fields"]["components"] == [{"name": "Backend"}]
+    assert result["status_set"] == "Scheduled"
+
+
+def test_create_issue_duplicate_of_another_key_is_refused(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            duplicate_of="ENG-4",
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["created"] is False
+    assert result["existing_issue"]["key"] == "ENG-5"
+    assert "ENG-5" in result["duplicate_of_refused"]
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_duplicate_of_without_a_match_creates_as_usual(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-7", "Other issue")),
+            MockResponse(json_data={"key": "ENG-9", "id": "10009"}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            duplicate_of="ENG-5",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "duplicate_of" not in result
+
+
+def test_create_issue_has_no_switch_that_skips_the_duplicate_check():
+    with pytest.raises(TypeError):
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            allow_duplicate=True,
+        )
+
+
+def test_create_issue_doc_says_to_check_before_confirming_and_how_to_copy():
+    doc = " ".join(jira.jira_create_issue.__doc__.split())
+    assert "call with check_only=true" in doc
+    assert "duplicate_of set to that existing issue's key" in doc
+    assert (
+        "Permission to write without confirming is not permission to duplicate" in doc
+    )
 
 
 def test_create_issue_still_creates_when_duplicate_check_fails(monkeypatch):
@@ -7980,7 +8086,7 @@ def test_create_issue_flags_a_shortened_summary_as_possible_duplicate(monkeypatc
     assert result["created"] is False
     assert result["existing_issue"]["key"] == "ENG-1549"
     assert result["existing_issue"]["description_excerpt"] == "Toby made 4 copies"
-    assert "allow_duplicate" in result["message"]
+    assert "duplicate_of='ENG-1549'" in result["message"]
     assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
     read_call = mock_request.call_args_list[2]
     assert read_call.kwargs["url"].endswith("/rest/api/2/issue/ENG-1549")
@@ -9260,3 +9366,146 @@ def test_create_issue_retry_without_description_links_the_created_issue(monkeypa
 
     assert result["issue_url"] == "https://acme.atlassian.net/browse/ENG-12"
     assert mock_request.call_count == 4
+
+
+# check_only: the model checks for an open issue before asking the user to
+# confirm a create (ITDEV-1623). It must never write.
+
+
+def test_create_issue_check_only_returns_the_duplicate_without_writing(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["created"] is False
+    assert result["existing_issue"]["key"] == "ENG-5"
+    assert result["existing_issue"]["url"] == "https://acme.atlassian.net/browse/ENG-5"
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_check_only_without_a_match_says_so(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-7", "Other issue")),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["status"] == "no_duplicate"
+    assert result["created"] is False
+    assert mock_request.call_count == 2
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_check_only_says_when_the_check_could_not_run(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            MockResponse(status_code=403, json_data={"errorMessages": ["no"]}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG", summary="New bug", description="Steps", check_only=True
+        )
+    )
+
+    assert result["status"] == "not_checked"
+    assert "duplicate check" in result["duplicate_check"]
+    assert result["created"] is False
+    assert mock_request.call_count == 2
+
+
+def test_create_issue_check_only_with_duplicate_of_still_writes_nothing(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            duplicate_of="ENG-5",
+            check_only=True,
+        )
+    )
+
+    assert result["status"] == "duplicate"
+    assert result["created"] is False
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]
+
+
+def test_create_issue_check_only_never_sets_status_on_a_duplicate(monkeypatch):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug",
+            description="Steps",
+            status="Scheduled",
+            check_only=True,
+        )
+    )
+
+    assert "not_applied" in result
+    assert mock_request.call_count == 3
+
+
+def test_create_issue_check_only_returns_a_possible_duplicate_without_writing(
+    monkeypatch,
+):
+    mock_request = Mock(
+        side_effect=[
+            MockResponse(json_data=[_SITE_A]),
+            _recent_page(_hit("ENG-5", "New bug in the login page")),
+            MockResponse(json_data={"fields": {"description": "Login fails"}}),
+        ]
+    )
+    monkeypatch.setattr(jira.requests, "request", mock_request)
+
+    result = json.loads(
+        jira.jira_create_issue(
+            project_key="ENG",
+            summary="New bug login page",
+            description="Steps",
+            check_only=True,
+        )
+    )
+
+    assert result["status"] == "possible_duplicate"
+    assert "POST" not in [c.kwargs["method"] for c in mock_request.call_args_list]

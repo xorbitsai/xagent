@@ -184,3 +184,59 @@ async def test_llm_call_end_trace_records_how_the_answer_arrived(
     await _run_one_turn(llm, "auto", forced=False)
 
     assert ended[-1]["answer_channel"] == channel
+
+
+def _batch(*calls: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "tool_calls": [
+            {"id": f"c{i}", "name": name, "args": args}
+            for i, (name, args) in enumerate(calls)
+        ]
+    }
+
+
+_ASK = ("ask_user_question", {"message": "Which one?"})
+_FINAL_ARGS = ("final_answer", json.loads(_FINAL))
+
+
+def _send(expect_response: bool) -> tuple[str, dict[str, Any]]:
+    return ("send_message", {"message": "Note.", "expect_response": expect_response})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch", "interaction", "channel"),
+    [
+        (_batch(_ASK, _FINAL_ARGS), True, None),
+        (_batch(_send(True), _FINAL_ARGS), True, None),
+        (_batch(_send(False), _FINAL_ARGS), True, "final_answer_tool"),
+        (_batch(_send(False), _FINAL_ARGS), False, None),
+        (_batch(_FINAL_ARGS, _send(False)), False, None),
+    ],
+    ids=[
+        "ask_pauses",
+        "send_expecting_reply_pauses",
+        "send_without_reply_continues",
+        "interaction_disabled_send_first",
+        "interaction_disabled_send_last",
+    ],
+)
+async def test_answer_channel_skips_a_final_answer_the_run_cancels(
+    batch, interaction, channel, monkeypatch
+) -> None:
+    """A ``final_answer`` behind a control call that waits for the user, or in
+    a batch with a disabled user-interaction tool, is cancelled, so that
+    response's LLM END trace must not report an answer."""
+    llm = _ScriptedLLM([batch, _FINAL_CALL], supports_forced_tool_choice=True)
+    ended = await _spy(monkeypatch, "on_llm_end")
+    pattern = ReActPattern(
+        max_iterations=3,
+        agent_tool_choice="auto",
+        user_interaction_enabled=interaction,
+    )
+    context = ExecutionContext(execution_id="agent-tool-choice")
+    context.add_user_message("Reply.")
+
+    await pattern.run(context=context, tools=[], llm=llm)
+
+    assert ended[0].get("answer_channel") == channel

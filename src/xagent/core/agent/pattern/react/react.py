@@ -2866,22 +2866,50 @@ class ReActPattern(AgentPattern):
     def _answer_channel(self, normalized: dict[str, Any]) -> str | None:
         """How the model ended the run with this response, if it did.
 
-        ``final_answer_tool``: the batch that will run holds a ``final_answer``
-        call (one bundled with work tools is dropped, so it does not count).
-        ``plain_text``: no tool call at all and the response is final. ``None``
-        for a response that goes on to run tools or does not end the run.
+        ``final_answer_tool``: the batch that will run reaches a
+        ``final_answer`` call (one bundled with work tools is dropped, so it
+        does not count). ``plain_text``: no tool call at all and the response
+        is final. ``None`` for a response that goes on to run tools or does
+        not end the run, including a batch whose ``final_answer`` is
+        cancelled: a disabled user-interaction control tool cancels the whole
+        batch, and a control call that waits for the user cancels every call
+        after it.
         """
         kept, _removed = self._strip_final_answer_bundled_with_work_tools(
             normalized.get("tool_calls") or []
         )
-        if any(
-            isinstance(call, dict) and call.get("name") == "final_answer"
-            for call in kept
+        if (
+            self._disabled_control_tool_index(
+                kept, user_interaction_enabled=self.user_interaction_enabled
+            )
+            is not None
         ):
-            return "final_answer_tool"
+            return None
+        for call in kept:
+            if not isinstance(call, dict):
+                continue
+            if self._control_call_waits_for_user(call):
+                return None
+            if call.get("name") == "final_answer":
+                return "final_answer_tool"
         if not kept and normalized.get("done", True):
             return "plain_text"
         return None
+
+    @staticmethod
+    def _control_call_waits_for_user(call: dict[str, Any]) -> bool:
+        """Whether running this call pauses the run for the user.
+
+        Mirrors ``_handle_control_tool``: ``ask_user_question`` always waits,
+        and ``send_message`` waits when ``bool(expect_response)`` is true.
+        """
+        name = call.get("name")
+        if name == "ask_user_question":
+            return True
+        if name == "send_message":
+            args = call.get("args")
+            return isinstance(args, dict) and bool(args.get("expect_response", False))
+        return False
 
     def _strip_final_answer_bundled_with_work_tools(
         self,

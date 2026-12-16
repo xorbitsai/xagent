@@ -16,7 +16,8 @@ vi.mock("@/lib/api-wrapper", async () => {
   }
 })
 
-vi.mock("@/lib/utils", () => ({
+vi.mock("@/lib/utils", async () => ({
+  ...(await vi.importActual<typeof import("@/lib/utils")>("@/lib/utils")),
   getApiUrl: () => "http://api.local",
   getUploadApiUrl: () => "http://api.local",
 }))
@@ -42,7 +43,9 @@ vi.mock("sonner", () => ({
   },
 }))
 
-vi.mock("@/components/chat/ChatInput", () => ({
+// The real module's other exports stay: the chat reads EXECUTION_MODES from it.
+vi.mock("@/components/chat/ChatInput", async () => ({
+  ...(await vi.importActual<typeof import("@/components/chat/ChatInput")>("@/components/chat/ChatInput")),
   ChatInput: ({
     onSend,
     files = [],
@@ -174,7 +177,8 @@ vi.mock("@/components/file/file-attachment", () => ({
   FileAttachment: () => <div>attachment</div>,
 }))
 
-vi.mock("lucide-react", () => ({
+vi.mock("lucide-react", async () => ({
+  ...(await vi.importActual<typeof import("lucide-react")>("lucide-react")),
   Bot: (props: React.SVGProps<SVGSVGElement>) => <svg {...props} />,
 }))
 

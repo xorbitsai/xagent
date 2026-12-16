@@ -144,7 +144,7 @@ interface ChatInputProps {
 }
 
 type ExecutionMode = "auto" | "flash" | "balanced" | "think";
-const EXECUTION_MODES: ExecutionMode[] = ["auto", "flash", "balanced", "think"];
+export const EXECUTION_MODES: ExecutionMode[] = ["auto", "flash", "balanced", "think"];
 type ExecutionModeConfig = ExecutionMode | { mode: ExecutionMode };
 
 interface AgentConfig {

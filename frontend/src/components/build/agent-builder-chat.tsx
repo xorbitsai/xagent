@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react"
 import { Bot } from "lucide-react"
 import { ChatMessage } from "@/components/chat/ChatMessage"
-import { ChatInput } from "@/components/chat/ChatInput"
+import { ChatInput, EXECUTION_MODES } from "@/components/chat/ChatInput"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useAuth } from "@/contexts/auth-context"
 import { getApiUrl, getUploadApiUrl } from "@/lib/utils"
@@ -435,10 +435,7 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                         const skills = Array.isArray(source.skills) ? source.skills : [source.skills];
                         configUpdates.selectedSkills = skills.map((skill: any) => typeof skill === 'string' ? skill : skill.name || skill.value).filter(Boolean);
                       }
-                      if (
-                        typeof source.execution_mode === "string" &&
-                        ["flash", "balanced", "think", "auto"].includes(source.execution_mode)
-                      ) {
+                      if (EXECUTION_MODES.includes(source.execution_mode)) {
                         configUpdates.executionMode = source.execution_mode;
                       }
                       // Null args leave the form alone; the result, not the args, is what was stored.

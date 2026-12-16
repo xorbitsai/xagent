@@ -138,7 +138,9 @@ vi.mock("@/components/build/agent-builder-chat", async () => {
     },
   }
 })
-vi.mock("@/components/chat/ChatInput", () => ({
+// The real module's other exports stay: the chat reads EXECUTION_MODES from it.
+vi.mock("@/components/chat/ChatInput", async () => ({
+  ...(await vi.importActual<typeof import("@/components/chat/ChatInput")>("@/components/chat/ChatInput")),
   ChatInput: ({
     onSend,
     isLoading,

@@ -1,8 +1,8 @@
 """Utilities for handling schema migrations and backward compatibility."""
 
-import fcntl
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple, cast
 
@@ -506,7 +506,6 @@ def migrate_embeddings_table(
             vector_dim = None
 
         if vector_dim is None:
-            _release_migration_lock(lock_fd)
             return {
                 "success": False,
                 "source_table": legacy_table_name,
@@ -521,7 +520,6 @@ def migrate_embeddings_table(
                 target_table = conn.open_table(primary_table_name)
                 target_dim = _get_vector_dimension_from_table(target_table)
                 if target_dim is not None and target_dim != vector_dim:
-                    _release_migration_lock(lock_fd)
                     return {
                         "success": False,
                         "source_table": legacy_table_name,
@@ -702,7 +700,15 @@ def _acquire_migration_lock(db_uri: str, table_name: str) -> Optional[int]:
 
         try:
             # Try to acquire exclusive lock (non-blocking)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if sys.platform == "win32":
+                import msvcrt
+
+                # Each descriptor opens at offset zero, so all workers lock the same byte.
+                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             logger.info("Acquired migration lock for '%s' at %s", table_name, lock_path)
             return lock_fd
         except (IOError, OSError):
@@ -723,7 +729,7 @@ def _release_migration_lock(lock_fd: Optional[int]) -> None:
     """
     if lock_fd is not None and lock_fd >= 0:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            # Closing this descriptor releases its lock on both platforms.
             os.close(lock_fd)
         except Exception:
             pass

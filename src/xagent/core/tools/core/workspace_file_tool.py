@@ -543,8 +543,8 @@ class WorkspaceFileOperations:
                 offset. read_spilled_result rejects a value outside 1 to
                 SPILL_READ_MAX_CHARS with ValueError on every read.
                 read_file here returns a file whole, or the lines asked for;
-                the model-facing read_file pages long documents within the
-                same limit (see WorkspaceFileTools in adapters/vibe).
+                the model-facing read_file pages long documents at a limit of
+                its own (see WorkspaceFileTools in adapters/vibe).
         """
         self.workspace = workspace
         self.read_page_chars = page_chars

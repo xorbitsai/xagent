@@ -17,6 +17,7 @@ const unknownOptionsWarning = (keys: string) => (
   `Xagent Widget: XagentWidget.open() ignored unknown option(s): ${keys}.`
 )
 const W_BAD_EXPANDED = "Xagent Widget: XagentWidget.open() expanded must be true or false; ignoring it."
+const W_BAD_CONTINUE = "Xagent Widget: XagentWidget.open() continueConversation must be true or false; ignoring it."
 const DUPLICATE_GRANT_WARNING = "Xagent Widget: this grant is single-use; mint a fresh grant before remounting the widget [duplicate_init]."
 
 type Instance = {
@@ -123,6 +124,7 @@ const openDeliveries = (instance: Instance) => deliveriesOfType(instance, "open_
 const expandStates = (instance: Instance) => deliveriesOfType(instance, "widget_expand_state")
 const expandState = (expanded: boolean) => ({ xagent: true, v: 1, type: "widget_expand_state", expanded })
 const delivery = (id: string, value: string) => ({ xagent: true, v: 1, type: "open_message", id, value })
+const continued = (id: string, value: string) => ({ ...delivery(id, value), continueConversation: true })
 
 function firePageTransition(type: "pagehide" | "pageshow") {
   const event = new Event(type) as PageTransitionEvent & { persisted: boolean }
@@ -295,7 +297,7 @@ describe("XagentWidget.open", () => {
     it("knows exactly the options these rows cover", () => {
       const declared = widgetScript.match(/var OPEN_OPTION_KEYS = (\[[^\]]*\]);/)
       expect(declared).not.toBeNull()
-      expect(JSON.parse(declared![1].replace(/'/g, '"'))).toEqual(["message", "expanded"])
+      expect(JSON.parse(declared![1].replace(/'/g, '"'))).toEqual(["message", "expanded", "continueConversation"])
     })
   })
 
@@ -392,6 +394,79 @@ describe("XagentWidget.open", () => {
     expect(openDeliveries(instance)).toHaveLength(3)
   })
 
+  describe("open({ message, continueConversation })", () => {
+    const ready = async () => {
+      const instance = mountGuest()
+      await openAndLoad(instance)
+      fromIframe(instance, "open_message_request")
+      return instance
+    }
+
+    it.each([
+      { name: "true", value: true, posted: continued("1", "hi"), warnings: [] },
+      { name: "false", value: false, posted: delivery("1", "hi"), warnings: [] },
+      { name: "undefined", value: undefined, posted: delivery("1", "hi"), warnings: [] },
+      { name: "a string", value: "true", posted: delivery("1", "hi"), warnings: [[W_BAD_CONTINUE]] },
+      { name: "null", value: null, posted: delivery("1", "hi"), warnings: [[W_BAD_CONTINUE]] },
+    ])("posts the message for $name", async ({ value, posted, warnings }) => {
+      const instance = await ready()
+
+      open({ message: "hi", continueConversation: value })
+
+      expect(openDeliveries(instance)).toEqual([posted])
+      expect(warn.mock.calls).toEqual(warnings)
+    })
+
+    it("only opens the panel when there is no message", async () => {
+      const instance = await ready()
+
+      open({ continueConversation: true })
+
+      expect(instance.panel).toHaveClass("open")
+      expect(openDeliveries(instance)).toEqual([])
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it("ignores the option on a prototype the host page did not mean to pass", async () => {
+      const instance = await ready()
+
+      open(Object.assign(Object.create({ continueConversation: true }), { message: "hi" }))
+
+      expect(openDeliveries(instance)).toEqual([delivery("1", "hi")])
+    })
+
+    it("delivers every question asked before the chat has loaded, in order, each after the one before is acknowledged", async () => {
+      const instance = mountGuest()
+      for (const message of ["A", "B", "C"]) open({ message, continueConversation: true })
+      await loaded(instance)
+
+      fromIframe(instance, "open_message_request")
+      expect(openDeliveries(instance)).toEqual([continued("1", "A")])
+      fromIframe(instance, "open_message_ack", { id: "1" })
+      expect(openDeliveries(instance).slice(1)).toEqual([continued("2", "B")])
+      // An acknowledgement repeated for an earlier question skips nothing.
+      fromIframe(instance, "open_message_ack", { id: "1" })
+      fromIframe(instance, "open_message_ack", { id: "2" })
+      expect(openDeliveries(instance).slice(2)).toEqual([continued("3", "C")])
+      fromIframe(instance, "open_message_ack", { id: "3" })
+      fromIframe(instance, "open_message_request")
+      expect(openDeliveries(instance)).toHaveLength(3)
+    })
+
+    it("waits behind a message that starts a new conversation, which itself replaces everything still waiting", async () => {
+      const instance = mountGuest()
+      open({ message: "dropped", continueConversation: true })
+      open({ message: "new" })
+      open({ message: "follow-up", continueConversation: true })
+      await loaded(instance)
+
+      fromIframe(instance, "open_message_request")
+      fromIframe(instance, "open_message_ack", { id: "2" })
+
+      expect(openDeliveries(instance)).toEqual([delivery("2", "new"), continued("3", "follow-up")])
+    })
+  })
+
   describe("routes open() to the newest live instance", () => {
     it("and falls back as instances are torn down", async () => {
       const older = mountGuest("key-one")
@@ -483,9 +558,10 @@ describe("XagentWidget.open", () => {
 
   describe("round-trips an open message and its acknowledgement between the real widget.js and the iframe listener", () => {
     it.each([
-      { name: "a short message", message: "hi" },
-      { name: "a message at the shared length cap", message: "x".repeat(MAX_INITIAL_MESSAGE_LENGTH) },
-    ])("$name", ({ message }) => {
+      { name: "a short message", message: "hi", continueConversation: false },
+      { name: "a question for the current conversation", message: "hi", continueConversation: true },
+      { name: "a message at the shared length cap", message: "x".repeat(MAX_INITIAL_MESSAGE_LENGTH), continueConversation: false },
+    ])("$name", ({ message, continueConversation }) => {
       const instance = mountGuest()
       const parentPost = vi.fn()
       vi.stubGlobal("parent", { postMessage: parentPost })
@@ -501,7 +577,7 @@ describe("XagentWidget.open", () => {
       const [[request]] = parentPost.mock.calls
 
       toWidget(request)
-      open({ message })
+      open({ message, continueConversation })
       expect(instance.post).toHaveBeenCalledTimes(1)
       const [[delivered]] = instance.post.mock.calls
       window.dispatchEvent(new MessageEvent("message", {
@@ -509,7 +585,7 @@ describe("XagentWidget.open", () => {
         source: window.parent as unknown as MessageEventSource,
       }))
 
-      expect(onMessage.mock.calls).toEqual([[message, (delivered as { id: string }).id]])
+      expect(onMessage.mock.calls).toEqual([[message, (delivered as { id: string }).id, continueConversation]])
       expect(parentPost).toHaveBeenCalledTimes(2)
       const [, [acknowledgement]] = parentPost.mock.calls
       toWidget(acknowledgement)

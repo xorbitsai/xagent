@@ -59,6 +59,7 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
 )
+from xagent.core.tools.core.document_pages import format_page
 from xagent.core.tools.tool_result_spill import SPILL_READ_TOOL_NAME
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
 
@@ -79,6 +80,11 @@ class CalculatorArgs(BaseModel):
 class WriteFileArgs(BaseModel):
     file_path: str
     content: str
+
+
+class ReadFileArgs(BaseModel):
+    file_path: str
+    offset: int | None = None
 
 
 class SearchArgs(BaseModel):
@@ -14638,6 +14644,106 @@ def _record_completed_calls(
         pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
 
 
+# One page of the fake document the paging tests read, in characters; the
+# number of pages it holds is _PAGE_TOTAL // _PAGE_SIZE.
+_PAGE_SIZE = 4_000
+_PAGE_TOTAL = 60_000
+
+
+def _document_page(index: int) -> str:
+    """One page of a fake document, in the format read_file hands the model."""
+    start = index * _PAGE_SIZE
+    end = min(start + _PAGE_SIZE, _PAGE_TOTAL)
+    return format_page(
+        f"page {index:02d}".ljust(end - start, "x"),
+        start,
+        end,
+        _PAGE_TOTAL,
+        _PAGE_SIZE,
+        delivered=end,
+        unseen=_PAGE_TOTAL - end,
+        incomplete=False,
+    )
+
+
+def _record_document_read(
+    pattern: ReActPattern,
+    index: int,
+    *,
+    file_path: str = "report.md",
+    offset: int | None = None,
+    tool_call_id: str | None = None,
+) -> None:
+    """Record one read_file call of page ``index``, as the loop records it."""
+    position = len(pattern.tool_ledger)
+    args: dict[str, Any] = {"file_path": file_path}
+    page_offset = index * _PAGE_SIZE if offset is None else offset
+    if page_offset:
+        args["offset"] = page_offset
+    record = ToolCallRecord(
+        tool_call_id=tool_call_id or f"call_{position}",
+        invocation_id=f"inv_{position}",
+        tool_name="read_file",
+        args=args,
+        args_hash=f"hash_{position}",
+        status="completed",
+        result=_document_page(index),
+    )
+    pattern.tool_ledger[record.invocation_id] = record
+    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
+
+
+def _record_read_result(
+    pattern: ReActPattern,
+    *,
+    offset: int,
+    result: Any,
+    status: str = "completed",
+    tool_call_id: str | None = None,
+) -> None:
+    """Record one read_file call of "report.md" that ended as ``result`` says."""
+    position = len(pattern.tool_ledger)
+    record = ToolCallRecord(
+        tool_call_id=tool_call_id or f"call_{position}",
+        invocation_id=f"inv_{position}",
+        tool_name="read_file",
+        args={"file_path": "report.md", "offset": offset},
+        args_hash=f"hash_{position}",
+        status=status,
+        result=result,
+    )
+    pattern.tool_ledger[record.invocation_id] = record
+    pattern.tool_call_id_index[record.tool_call_id] = record.invocation_id
+
+
+class _FakeDocumentReadTool:
+    """A read_file stand-in handing back real-format pages of one document."""
+
+    def __init__(self, pages: list[str]) -> None:
+        self.pages = pages
+        self.calls: list[dict[str, Any]] = []
+
+        class Metadata:
+            name = "read_file"
+            description = "Read one page of a document in the workspace."
+
+        self.metadata = Metadata()
+
+    def args_type(self) -> type[BaseModel]:
+        return ReadFileArgs
+
+    async def run_json_async(self, args: dict[str, Any]) -> Any:
+        self.calls.append(args)
+        return self.pages[(args.get("offset") or 0) // _PAGE_SIZE]
+
+
+def _paging_pattern() -> ReActPattern:
+    """A pattern whose read_file and list_files counts share one tool group."""
+    pattern = ReActPattern()
+    pattern._tool_decision_groups_by_name = {"read_file": "file", "list_files": "file"}
+    return pattern
+
+
 def _react_mcp_tool_adapter(tool_name: str):
     from xagent.core.tools.adapters.vibe.mcp_adapter import MCPToolAdapter
 
@@ -14925,6 +15031,190 @@ def test_react_repeated_guard_leaves_unpaged_runs_unmarked() -> None:
     )
     prompt = messages[-1]["content"]
     assert "paging through a list" not in prompt
+
+
+@pytest.mark.parametrize("reads", [4, 5, 9], ids=["fourth", "fifth", "ninth"])
+def test_react_reading_the_pages_in_order_asks_for_no_decision(reads: int) -> None:
+    """A document read page after page is not a loop to break."""
+    pattern = _paging_pattern()
+    for index in range(reads):
+        _record_document_read(pattern, index)
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+def test_react_the_work_tool_threshold_still_asks_about_a_tenth_page() -> None:
+    pattern = _paging_pattern()
+    for index in range(10):
+        _record_document_read(pattern, index)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "work_tool_attempts"
+    assert metadata["paginated"] is True
+
+
+def test_react_listing_a_directory_between_pages_asks_for_no_decision() -> None:
+    pattern = _paging_pattern()
+    for index in range(3):
+        _record_document_read(pattern, index)
+    listed = ToolCallRecord(
+        tool_call_id="call_list",
+        invocation_id="inv_list",
+        tool_name="list_files",
+        args={"directory_path": "."},
+        args_hash="hash_list",
+        status="completed",
+        result={"files": []},
+    )
+    pattern.tool_ledger[listed.invocation_id] = listed
+    pattern.tool_call_id_index[listed.tool_call_id] = listed.invocation_id
+    for index in range(3, 6):
+        _record_document_read(pattern, index)
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+def test_react_two_documents_read_alternately_ask_for_no_decision() -> None:
+    pattern = _paging_pattern()
+    for index in range(4):
+        _record_document_read(pattern, index, file_path="report.md")
+        _record_document_read(pattern, index, file_path="appendix.md")
+
+    assert pattern._repeated_tool_call_metadata({"name": "read_file"}) is None
+
+
+@pytest.mark.parametrize(
+    "last_read",
+    [
+        {"index": 2},
+        {"index": 4},
+        {"index": 3, "offset": 12_001},
+        {"index": 0},
+        {"index": 3, "file_path": "input/report.md"},
+    ],
+    ids=["reread", "skipped", "off_by_one", "from_the_start", "other_name"],
+)
+def test_react_a_read_that_is_not_the_next_page_still_asks_for_a_decision(
+    last_read: dict[str, Any],
+) -> None:
+    pattern = _paging_pattern()
+    for index in range(3):
+        _record_document_read(pattern, index)
+    _record_document_read(pattern, **last_read)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_a_look_alike_page_at_offset_zero_still_asks_for_a_decision() -> None:
+    """A footer that continues at 0 asks for a read that starts the file over."""
+    pattern = _paging_pattern()
+    page = format_page(
+        "body text",
+        0,
+        100,
+        200,
+        100,
+        delivered=100,
+        unseen=100,
+        incomplete=False,
+    )
+    look_alike = page.rsplit("\n", 1)[0] + "\n[continues: next_offset=0] x"
+    for _ in range(4):
+        _record_read_result(pattern, offset=0, result=look_alike)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_reading_the_first_page_again_after_the_last_still_asks() -> None:
+    """A read with no offset after the last page starts the file over."""
+    pattern = _paging_pattern()
+    for index in range(12, _PAGE_TOTAL // _PAGE_SIZE):
+        _record_document_read(pattern, index)
+    _record_document_read(pattern, 0)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+@pytest.mark.parametrize(
+    ("reread_index", "reused_id"),
+    [(1, "A"), (3, "D")],
+    ids=["first_id", "last_id"],
+)
+def test_react_a_page_reread_under_a_reused_provider_id_still_asks_for_a_decision(
+    reread_index: int, reused_id: str
+) -> None:
+    """A reused provider id hides earlier calls; the run is still not in order."""
+    pattern = _paging_pattern()
+    for index, call_id in enumerate(("A", "B", "C", "D")):
+        _record_document_read(pattern, index, tool_call_id=call_id)
+    for _ in range(2):
+        _record_document_read(pattern, reread_index, tool_call_id=reused_id)
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+def test_react_a_failed_read_never_continues_a_document() -> None:
+    """A failed page read is not the read a continuation is measured from."""
+    pattern = _paging_pattern()
+    for index, call_id in enumerate(("A", "B", "C", "D", "E")):
+        _record_document_read(pattern, index, tool_call_id=call_id)
+    _record_read_result(
+        pattern,
+        offset=5 * _PAGE_SIZE,
+        result={"success": False, "error": "the page could not be read"},
+        status="failed",
+        tool_call_id="A",
+    )
+
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+    # The read after it succeeds, but the read it would continue from failed.
+    _record_document_read(pattern, 6, tool_call_id="F")
+    metadata = pattern._repeated_tool_call_metadata({"name": "read_file"})
+
+    assert metadata is not None
+    assert metadata["trigger"] == "same_tool_successes"
+
+
+@pytest.mark.asyncio
+async def test_react_five_pages_in_a_row_never_ask_whether_to_continue() -> None:
+    """The model reads five pages and answers, with no decision turn between."""
+    tool = _FakeDocumentReadTool([_document_page(index) for index in range(5)])
+    calls: list[dict[str, Any]] = []
+    for index in range(5):
+        args: dict[str, Any] = {"file_path": "report.md"}
+        if index:
+            args["offset"] = index * _PAGE_SIZE
+        calls.append(
+            _tool_call_response(f"call_page_{index}", "read_file", json.dumps(args))
+        )
+    llm = FakeLLM([*calls, final_answer_response("The report is summarised.")])
+    pattern = ReActPattern(max_iterations=8)
+    context = ExecutionContext()
+    context.add_user_message("Summarise the report.")
+
+    result = await pattern.run(context=context, tools=[tool], llm=llm)
+
+    assert result["success"] is True
+    assert len(tool.calls) == 5
+    assert all(_schema_names(call) != ["react_decision"] for call in llm.calls)
 
 
 @pytest.mark.asyncio

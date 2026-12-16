@@ -53,12 +53,12 @@ export interface UseFirstMessageDriverInput<R extends { seq: number }> {
 }
 
 // Sends a message from a slot as the first message of a new conversation. One
-// message is handled at a time: while it is in hand (`active`), a newer one
-// waits in the slot and replaces any older one still there. Nothing is sent
-// until the current socket has attached, a conversation that is still bound is
-// reset first, a message is reset at most once, and a failure is never
-// retried. Every way a message ends is reported through onOutcome, except a
-// reset or send that settles after unmount, which reports nothing.
+// message is handled at a time: while it is in hand (`active`), the next one
+// waits in the slot, which its owner fills. Nothing is sent until the current
+// socket has attached, a conversation that is still bound is reset first, a
+// message is reset at most once, and a failure is never retried. Every way a
+// message ends is reported through onOutcome, except a reset or send that
+// settles after unmount, which reports nothing.
 //
 // `busy` is true from the render a request reaches the slot until its
 // message has ended, whether it was sent, failed or dropped.

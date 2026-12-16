@@ -53,7 +53,7 @@ const en = {
       addedToDefault: "Added to your connected apps · {scope}",
       scopeLocal: "Local",
       scopeRemote: "Remote",
-      canDo: "What your team can now do",
+      canDo: "What I can now do",
       continueHint: "I haven't picked up your request yet.",
       continueFailed: "Couldn't continue the task. Try again.",
       continue: "Continue",

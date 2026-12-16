@@ -53,7 +53,7 @@ const zh = {
       addedToDefault: "已添加到你的已连接应用 · {scope}",
       scopeLocal: "本地",
       scopeRemote: "远程",
-      canDo: "你的团队现在可以做什么",
+      canDo: "我现在可以做什么",
       continueHint: "我还没有继续处理你的请求。",
       continueFailed: "未能继续任务，请重试。",
       continue: "继续",

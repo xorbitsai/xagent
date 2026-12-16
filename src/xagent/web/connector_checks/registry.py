@@ -375,6 +375,22 @@ def _jira_checks() -> ConnectorChecks:
                 ),
             ),
             ReadCheck(
+                "jira.list_recent_changes",
+                "jira_list_recent_changes",
+                {
+                    "cloud_id": tenant,
+                    "issue_keys": [seeded_issue],
+                    "since": "2000-01-01T00:00:00+00:00",
+                },
+                assertions=(
+                    StatusSuccess(),
+                    HasKeys(
+                        (), ("issues", "issues_with_changes", "issues_not_fully_read")
+                    ),
+                    EachHasKeys(("issues",), ("issue_key", "change_count", "changes")),
+                ),
+            ),
+            ReadCheck(
                 "jira.get_issue",
                 "jira_get_issue",
                 {"cloud_id": tenant, "issue_key": seeded_issue},

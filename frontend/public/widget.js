@@ -12,6 +12,7 @@
   var W_BAD_OPTIONS = 'Xagent Widget: XagentWidget.open() expects an options object; opening the chat without sending a message.';
   var W_UNKNOWN_OPTIONS_PREFIX = 'Xagent Widget: XagentWidget.open() ignored unknown option(s): ';
   var W_BAD_EXPANDED = 'Xagent Widget: XagentWidget.open() expanded must be true or false; ignoring it.';
+  var W_BAD_CONTINUE = 'Xagent Widget: XagentWidget.open() continueConversation must be true or false; ignoring it.';
   // Dispatched on window each time a panel opens or closes, with detail.open
   // set to its new state, so a page that opens the chat from its own control
   // can keep that control in step. Every widget on the page sends it, while
@@ -1074,7 +1075,7 @@
     torndown = true;
     // open() falls back to an older live instance from now on, and nothing
     // this instance still holds can be delivered.
-    openMessageSlot = null;
+    openMessages = [];
     var openTargets = xagentOpenTargets();
     var openTargetIndex = openTargets.indexOf(openTarget);
     if (openTargetIndex !== -1) openTargets.splice(openTargetIndex, 1);
@@ -1285,13 +1286,14 @@
   var initialMessageRequested = false;
   var initialMessageDelivered = false;
 
-  // XagentWidget.open() state for this instance: one slot for the newest
-  // unacknowledged message; whether the iframe has asked for open messages at
-  // least once (it stays set, so a reloaded iframe's next request gets the
-  // pending message again); the per-instance id counter; and this instance's
-  // entry in the shared target list, set once it registers.
-  var OPEN_OPTION_KEYS = ['message', 'expanded'];
-  var openMessageSlot = null;
+  // XagentWidget.open() state for this instance: the messages the iframe has
+  // not acknowledged, oldest first, posted one at a time from the front;
+  // whether the iframe has asked for open messages at least once (it stays set,
+  // so a reloaded iframe's next request gets the pending message again); the
+  // per-instance id counter; and this instance's entry in the shared target
+  // list, set once it registers.
+  var OPEN_OPTION_KEYS = ['message', 'expanded', 'continueConversation'];
+  var openMessages = [];
   var openMessageRequested = false;
   var openMessageSeq = 0;
   var openTarget = null;
@@ -1608,17 +1610,17 @@
     return value;
   }
 
-  // open()'s expanded option: true or false, or null when it is absent,
-  // undefined, or unusable. A non-boolean value warns with a fixed text; options
+  // One of open()'s boolean options: true or false, or null when it is absent,
+  // undefined, or unusable. A non-boolean value warns with the given text; options
   // that are not an object already got W_BAD_OPTIONS from readOpenMessage.
   // Same rules as there: own properties only, and a throwing getter is not caught.
-  function readOpenExpanded(options) {
+  function readOpenBoolean(options, key, warning) {
     if (options === null || typeof options !== 'object' || Array.isArray(options)) return null;
-    if (!Object.prototype.hasOwnProperty.call(options, 'expanded')) return null;
-    var raw = options.expanded;
+    if (!Object.prototype.hasOwnProperty.call(options, key)) return null;
+    var raw = options[key];
     if (raw === undefined) return null;
     if (typeof raw === 'boolean') return raw;
-    console.warn(W_BAD_EXPANDED);
+    console.warn(warning);
     return null;
   }
 
@@ -1635,35 +1637,43 @@
 
   // Posted whether or not the panel is still open: the call asked for this
   // message to be sent. Before the iframe's first request there is no listener
-  // to post to, so the slot waits for that request.
+  // to post to, so the messages wait for that request. One is posted at a time
+  // and its ack brings the next, because the iframe recognizes a repeat only by
+  // the last id it accepted. continueConversation is posted only when asked for.
   function deliverOpenMessage() {
-    if (torndown || !openMessageSlot || !openMessageRequested || !iframe.contentWindow) return;
-    iframe.contentWindow.postMessage(
-      { xagent: true, v: 1, type: 'open_message', id: openMessageSlot.id, value: openMessageSlot.value },
-      host
-    );
+    if (torndown || !openMessages.length || !openMessageRequested || !iframe.contentWindow) return;
+    iframe.contentWindow.postMessage(openMessages[0], host);
   }
 
   // XagentWidget.open() for this instance. A usable message permanently spends
   // data-initial-message (marked before openPanel(), whose own delivery attempt
-  // must already see it spent), replaces any message still waiting for its ack,
-  // and goes to the iframe once the iframe listens for open messages. A boolean
-  // expanded sets the panel size before it opens (false only collapses it), on a
-  // first open takes the place of data-expanded, and is then reported to the
-  // iframe's menu. Both options are read before anything changes. The panel
-  // only ever opens here, never closes. In Session mode the message runs as a
-  // signed turn. Unlike data-initial-message, which is sent without the
+  // must already see it spent) and goes to the iframe once the iframe listens for
+  // open messages. It starts a new conversation and replaces every message still
+  // waiting for its ack; with continueConversation it is added to the
+  // conversation already open and waits behind them instead.
+  // A boolean expanded sets the panel size before it opens (false only collapses
+  // it), on a first open takes the place of data-expanded, and is then reported
+  // to the iframe's menu. All options are read before anything changes. The
+  // panel only ever opens here, never closes. In Session mode the message runs as
+  // a signed turn. Unlike data-initial-message, which is sent without the
   // visitor doing anything, it may be what the visitor just typed into the
   // host page's own control; it must never be text a third party can set,
   // such as URL parameters.
   function openFromHost(options) {
     if (torndown || !panel.isConnected) return;
     var value = readOpenMessage(options);
-    var expandedOption = readOpenExpanded(options);
+    var expandedOption = readOpenBoolean(options, 'expanded', W_BAD_EXPANDED);
+    var continueOption = readOpenBoolean(options, 'continueConversation', W_BAD_CONTINUE);
     if (value !== null) {
       initialMessageDelivered = true;
       openMessageSeq += 1;
-      openMessageSlot = { id: String(openMessageSeq), value: value };
+      var openMessage = { xagent: true, v: 1, type: 'open_message', id: String(openMessageSeq), value: value };
+      if (continueOption) {
+        openMessage.continueConversation = true;
+        openMessages.push(openMessage);
+      } else {
+        openMessages = [openMessage];
+      }
     }
     if (expandedOption !== null) {
       initialSizeApplied = true;
@@ -1741,9 +1751,12 @@
       openMessageRequested = true;
       deliverOpenMessage();
     } else if (data.type === 'open_message_ack') {
-      // Only the ack for the message in the slot clears it: an ack for one a
+      // Only the ack for the message last posted clears it: an ack for one a
       // later call already replaced leaves the newer message pending.
-      if (openMessageSlot && data.id === openMessageSlot.id) openMessageSlot = null;
+      if (openMessages.length && data.id === openMessages[0].id) {
+        openMessages.shift();
+        deliverOpenMessage();
+      }
     }
   }
   window.addEventListener('message', onChromeMessage);

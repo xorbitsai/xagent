@@ -158,9 +158,11 @@ function postOpenMessageAck(id: string): void {
 // sends through XagentWidget.open(), for as long as the caller keeps it.
 // widget.js re-sends its pending message after each request until the ack for
 // that id arrives, so one id can reach onMessage more than once; deduplication
-// belongs to the caller. Values follow the data-initial-message rules.
+// belongs to the caller. Values follow the data-initial-message rules. A message
+// is for the conversation already open only when continueConversation is exactly
+// true; without it the message starts a new conversation.
 export function listenForOpenMessages(
-  onMessage: (message: string, id: string) => void,
+  onMessage: (message: string, id: string, continueConversation: boolean) => void,
 ): () => void {
   if (window.parent === window) return () => undefined
   const handleMessage = (event: MessageEvent) => {
@@ -172,7 +174,7 @@ export function listenForOpenMessages(
     const message = value.trim()
     if (!message || message.length > MAX_INITIAL_MESSAGE_LENGTH) return
     postOpenMessageAck(id)
-    onMessage(message, id)
+    onMessage(message, id, data.continueConversation === true)
   }
   window.addEventListener("message", handleMessage)
   postToParentWidget("open_message_request")

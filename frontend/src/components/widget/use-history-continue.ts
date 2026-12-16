@@ -22,8 +22,8 @@ export interface UseHistoryContinueInput
   // message still in its own slot does not count: this driver never waits
   // for one. The order runs the other way only through the page: a page that
   // also runs the open message driver passes this hook's `busy` into that
-  // driver's `isMessageDeliveryPending`, so an open message waits until the
-  // continuation has ended.
+  // driver's `isMessageDeliveryPending` and `isContinueHeld`, so an open
+  // message waits until the continuation has ended.
   isMessageDeliveryPending: boolean
   sendContinueMessage: (message: string, sourceTaskId: number) => Promise<void>
 }

@@ -535,6 +535,7 @@ import {
   type WebSocketConnection,
   type WebSocketConnectionFailure,
 } from "@/hooks/use-websocket"
+import { useTurnStart } from "@/hooks/use-turn-start"
 import { ResendWaiters, mayResend, sendWithResend, type ResendOwnership } from "./chat-delivery-resend"
 import { deriveConnectionNotice, type ConnectionNotice } from "./connection-notice"
 import {
@@ -2903,6 +2904,9 @@ interface AppContextType {
   isMessageDeliveryPending: boolean
   // Some sendMessage call has not settled yet, on any transport.
   isSendInFlight: boolean
+  // The open task is about to run although its status does not show it yet, as
+  // between a sent message's acceptance and its turn. See useTurnStart.
+  isTurnStarting: boolean
   isSessionInteractionLocked: boolean
   sessionConversationState: SessionConversationState["phase"]
   sessionConversationAttachment: SessionConversationAttachment
@@ -3057,6 +3061,13 @@ export function AppProvider({
     undefined,
     createInitialState,
   )
+  const { isTurnStarting, beginTurnStart, endTurnStart } = useTurnStart({
+    taskId: state.taskId,
+    stateVersion: state.currentTask?.stateVersion,
+    // A frame that ends the task can leave the last control state in place.
+    isResuming: state.currentTask?.controlState === "resume_requested"
+      && !isTerminalTaskStatus(state.currentTask.status),
+  })
   const pendingTaskToExecuteRef = useRef<{ description: string } | null>(null)
   const firstGateTaskIdRef = useRef<number | null>(null)
   const startDelayedPlaybackRef = useRef<() => void>(() => {})
@@ -4449,6 +4460,10 @@ export function AppProvider({
       }
       return
     }
+
+    // Each of these can be the only answer to a message already accepted, and
+    // none moves the state version held here.
+    if (!isMessageForOtherTask && ["agent_error", "error", "task_error"].includes(message.type)) endTurnStart()
 
     switch (message.type) {
       case "trace_event":
@@ -7598,7 +7613,7 @@ export function AppProvider({
         }
         break
     }
-  }, [applyMessageQueue, applySessionStop, isSessionAttachmentComplete, trustLegacyErrorProse])
+  }, [applyMessageQueue, applySessionStop, endTurnStart, isSessionAttachmentComplete, trustLegacyErrorProse])
 
   const handleSessionMessage = (
     message: WebSocketMessage,
@@ -8681,15 +8696,19 @@ export function AppProvider({
   const trackedSendMessage = useCallback<AppContextType["sendMessage"]>(async (...args) => {
     sendCallsInFlightRef.current += 1
     setSendCallsInFlight(sendCallsInFlightRef.current)
+    const cancelTurnStart = beginTurnStart()
     try {
       return await sendMessage(...args)
+    } catch (error) {
+      cancelTurnStart()
+      throw error
     } finally {
       sendCallsInFlightRef.current -= 1
       // Defensive only: React already drops an update to an unmounted
       // provider without a warning, so nothing observable depends on this.
       if (mountedRef.current) setSendCallsInFlight(sendCallsInFlightRef.current)
     }
-  }, [sendMessage])
+  }, [beginTurnStart, sendMessage])
 
   const submitQueuedMessage = useCallback<SessionMessageQueueControls["submit"]>(async (text, options, send) => {
     const queueOn = isMessageQueueOn()
@@ -9270,6 +9289,7 @@ export function AppProvider({
             state.sessionConversation.phase === "reset_requested",
           isMessageDeliveryPending: messageDeliveryCount > 0,
           isSendInFlight: sendCallsInFlight > 0,
+          isTurnStarting,
           isSessionInteractionLocked:
             state.sessionConversation.phase === "reload_required",
           sessionConversationState: state.sessionConversation.phase,

@@ -508,6 +508,22 @@ describe("AgentBuilderChat", () => {
     expect(update?.executionMode).toBe("think")
   })
 
+  it("a proposed result puts the categories the result reports in the form, not the raw arguments", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { tool_categories: [" file", "file", "web"] }, ["file", "web"], "update_agent", {
+      status: "proposed",
+      proposed: { tool_categories: ["file", "web"] },
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.selectedToolCategories).toEqual(["file", "web"])
+  })
+
+  it("a proposed empty knowledge base list clears the selection", async () => {
+    const updates = await emitAgentToolEnd(vi.fn(), { knowledge_bases: [] }, null, "update_agent", {
+      status: "proposed",
+      proposed: { knowledge_bases: [] },
+    })
+    expect(updates.find((arg) => arg?.id !== undefined)?.selectedKbs).toEqual([])
+  })
+
   it.each([
     ["success", true],
     ["proposed", false],

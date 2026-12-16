@@ -438,7 +438,8 @@ export function AgentBuilderChat({ agentConfig, onUpdateConfig, availableOptions
                       if (EXECUTION_MODES.includes(source.execution_mode)) {
                         configUpdates.executionMode = source.execution_mode;
                       }
-                      // Null args leave the form alone; the result, not the args, is what was stored.
+                      // Null args leave the form alone; the result, not the args, holds what
+                      // the server accepted (stored on success, placed in the form on proposed).
                       if (source.tool_categories != null && Array.isArray(result.tool_categories)) {
                         configUpdates.selectedToolCategories = result.tool_categories;
                       }

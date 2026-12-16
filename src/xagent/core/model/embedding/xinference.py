@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Mapping, Sequence
+from numbers import Real
 from typing import Any, List, Optional, Union
 
 from ..public_xinference import PublicXinferenceClient as XinferenceClient
@@ -10,6 +13,42 @@ from ..retrieval_metering import record_embedding_usage, reported_tokens
 from .base import BaseEmbedding
 
 logger = logging.getLogger(__name__)
+
+
+def _as_sequence(value: object, name: str) -> Sequence[object]:
+    # NumPy arrays expose tolist() but do not implement the Sequence ABC.
+    if hasattr(value, "tolist") and not isinstance(value, Mapping):
+        value = value.tolist()
+    if isinstance(value, (Mapping, str, bytes, bytearray)) or not isinstance(
+        value, Sequence
+    ):
+        raise ValueError(f"{name} must be a sequence")
+    if len(value) == 0:
+        raise ValueError(f"Empty {name}")
+    return value
+
+
+def _extract_dense_vector(item: object, index: int) -> list[float]:
+    if isinstance(item, Mapping):
+        if "embedding" not in item:
+            raise ValueError(f"Embedding item {index} is missing 'embedding'")
+        item = item["embedding"]
+    elif hasattr(item, "embedding"):
+        item = item.embedding
+
+    values = _as_sequence(item, f"dense vector at index {index}")
+    vector: list[float] = []
+    for value in values:
+        if isinstance(value, Real) and not isinstance(value, bool):
+            float_value = float(value)
+            if math.isfinite(float_value):
+                vector.append(float_value)
+                continue
+        raise ValueError(
+            f"Expected finite numbers in dense vector at index {index}, "
+            f"got {type(value).__name__}"
+        )
+    return vector
 
 
 class XinferenceEmbedding(BaseEmbedding):
@@ -111,32 +150,20 @@ class XinferenceEmbedding(BaseEmbedding):
                 ),
             )
 
-            # Xinference returns an Embedding object with data field
-            if hasattr(embedding_result, "data"):
-                embeddings_data = embedding_result.data
-            elif isinstance(embedding_result, dict):
-                embeddings_data = embedding_result.get("data", [])
+            if isinstance(embedding_result, Mapping):
+                data = embedding_result.get("data")
+            elif hasattr(embedding_result, "data"):
+                data = embedding_result.data
             else:
-                embeddings_data = embedding_result
+                data = embedding_result
 
-            if not embeddings_data:
-                raise RuntimeError(f"Empty embedding response: {embedding_result}")
-
-            # Extract embedding vectors
-            if single_input:
-                if hasattr(embeddings_data[0], "embedding"):
-                    embedding: List[float] = embeddings_data[0].embedding
-                else:
-                    embedding = embeddings_data[0]
-                return embedding
-            else:
-                if hasattr(embeddings_data[0], "embedding"):
-                    embedding_list: List[List[float]] = [
-                        emb.embedding for emb in embeddings_data
-                    ]
-                else:
-                    embedding_list = embeddings_data
-                return embedding_list
+            items = _as_sequence(data, "embedding response data")
+            if len(items) != len(texts):
+                raise ValueError(
+                    f"Embedding count mismatch: expected {len(texts)}, got {len(items)}"
+                )
+            vectors = [_extract_dense_vector(item, i) for i, item in enumerate(items)]
+            return vectors[0] if single_input else vectors
 
         except Exception as e:
             logger.error(f"Xinference embedding failed: {e}")

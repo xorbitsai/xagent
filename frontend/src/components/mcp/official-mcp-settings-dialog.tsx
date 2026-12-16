@@ -304,7 +304,7 @@ export function OfficialMcpSettingsDialog({
   return (
     <>
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md text-center p-0 overflow-hidden bg-white shadow-xl">
+      <DialogContent className="sm:max-w-md text-center p-0 max-h-[85vh] overflow-y-auto bg-white shadow-xl">
         <div className="relative pt-12 pb-8 px-8 flex flex-col items-center">
           <div className="absolute top-0 left-0 w-full h-24 bg-gradient-to-b from-slate-50 to-white -z-10" />
 

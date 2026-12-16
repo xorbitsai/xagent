@@ -660,10 +660,11 @@ describe("KnowledgeBasePage", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
       await screen.findByText("teamReferences.usage.none")
+      expect(screen.queryByText("kb.detail.viewingDetails:shared")).toBeNull()
       fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.hide" }))
 
       expect(screen.queryByText("teamReferences.usage.none")).toBeNull()
-      expect(screen.queryByTestId("kb-detail")).toBeNull()
+      expect(screen.queryByText("kb.detail.viewingDetails:shared")).toBeNull()
     })
 
     it("offers no usage entry for a personal knowledge base", async () => {

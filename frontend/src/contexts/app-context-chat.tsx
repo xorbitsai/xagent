@@ -1289,6 +1289,41 @@ const normalizeStepStatus = (status: unknown): StepExecution["status"] => {
 const getString = (value: unknown, fallback = ""): string => typeof value === "string" ? value : fallback
 const getStringArray = (value: unknown): string[] => Array.isArray(value) ? value.map(item => String(item)) : []
 
+// Task fields a task_info frame may leave out, with their wire keys. A field
+// whose key is absent is left off the parsed task; an explicit null on the
+// wire still sets it to "none".
+//
+// What an absent field means depends on the reducer the task goes to:
+// - SET_CURRENT_TASK (the live trace_event task_info) merges it over the task
+//   held (mergeTaskSnapshot), so the held value stays. The settled pause's
+//   frame relies on this: it sends no is_dag or runtime_extension_bindings,
+//   and no waiting_* when the pending question could not be read. Frames
+//   that are otherwise full omit keys too, and keep the held value for them:
+//   the history replay sends no runtime_extension_bindings, the legacy
+//   execute_task frame no is_dag or waiting_*, and the chat routing frame no
+//   waiting_*.
+// - ADOPT_SESSION_TASK (session transport) takes the frame as the new turn's
+//   authoritative record (mergeTaskRecoverySnapshot spreads it whole), so an
+//   absent field there still reads as "none".
+const TASK_INFO_OPTIONAL_FIELDS = [
+  ["modelId", "model_id"],
+  ["smallFastModelId", "small_fast_model_id"],
+  ["visualModelId", "visual_model_id"],
+  ["compactModelId", "compact_model_id"],
+  ["modelName", "model_name"],
+  ["smallFastModelName", "small_fast_model_name"],
+  ["visualModelName", "visual_model_name"],
+  ["compactModelName", "compact_model_name"],
+  ["executionMode", "execution_mode"],
+  ["isDag", "is_dag"],
+  ["agentId", "agent_id"],
+  ["agentName", "agent_name"],
+  ["agentLogoUrl", "agent_logo_url"],
+  ["runtimeExtensionBindings", "runtime_extension_bindings"],
+  ["waitingQuestion", "waiting_question"],
+  ["waitingInteractions", "waiting_interactions"],
+] as const
+
 const taskFromTaskInfoData = (
   taskData: Record<string, unknown>,
   taskId: number,
@@ -1324,7 +1359,7 @@ const taskFromTaskInfoData = (
     ? taskFence
     : undefined
 
-  return {
+  const task: Task = {
     id: String(taskId),
     title: taskData.title as string,
     description: taskData.description as string,
@@ -1363,6 +1398,16 @@ const taskFromTaskInfoData = (
       : {}),
     ...(autoResumeEndedAt ? { autoResumeEndedAt } : {}),
   }
+  for (const [field, wireKey] of TASK_INFO_OPTIONAL_FIELDS) {
+    if (!hasOwn(taskData, wireKey)) delete task[field]
+  }
+  // The waiting fields belong to the wait: a frame for a task that is not
+  // waiting clears them, as UPDATE_TASK_STATUS does.
+  if (task.status !== "waiting_for_user") {
+    task.waitingQuestion = undefined
+    task.waitingInteractions = undefined
+  }
+  return task
 }
 
 const getWebSocketErrorCodeField = (message: WebSocketMessage): {

@@ -100,14 +100,17 @@ from ...core.tools.core.RAG_tools.kb.models import (
     RollbackFailedUploadIngestionRequest,
 )
 from ...core.tools.core.RAG_tools.management.migration_state import (
+    FROZEN,
     admits_collection,
     admitted_context_async,
     ensure_collection_writable,
     ensure_collection_writable_async,
     pending_collection_async,
+    read_migration_state,
     run_in_admitted_context,
 )
 from ...core.tools.core.RAG_tools.management.status import clear_ingestion_status
+from ...core.tools.core.RAG_tools.management.write_leases import live_leases
 from ...core.tools.core.RAG_tools.pipelines.document_ingestion import (
     resolve_ingestion_model_ids,
 )
@@ -6539,8 +6542,9 @@ def _delete_requires_global_writable(
 def _drop_orphan_metadata_if_collection_empty(
     collection_name: str, user_id: int, db: Session
 ) -> None:
-    """Drop shared metadata once the name has no documents, no non-terminal ingest and
-    no remaining config rows. ``user_id`` is never ``None``: that means tenant 0."""
+    """Drop shared metadata once the name has no documents, no non-terminal ingest,
+    no live writer, no migration hold and no remaining config rows. Every uncertain
+    check keeps the row; ``user_id`` is never ``None``: that means tenant 0."""
     try:
         remaining = list_document_records(
             collection_name=collection_name, user_id=None, is_admin=True, max_results=1
@@ -6560,6 +6564,30 @@ def _drop_orphan_metadata_if_collection_empty(
     except Exception:  # noqa: BLE001 - uncertain keeps the metadata
         logger.warning(
             "Kept collection metadata for %s: ingest job scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A live lease is a writer (e.g. a synchronous ingest) that already created the
+    # row but has written no document or config yet; the name is not abandoned.
+    try:
+        if live_leases(collection_name):
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: write lease scan failed",
+            collection_name,
+            exc_info=True,
+        )
+        return
+    # A migration owns this name's metadata row and re-reads it; the response
+    # must not depend on the freeze, so the row simply stays.
+    try:
+        if read_migration_state(collection_name).state == FROZEN:
+            return
+    except Exception:  # noqa: BLE001 - uncertain keeps the metadata
+        logger.warning(
+            "Kept collection metadata for %s: migration state read failed",
             collection_name,
             exc_info=True,
         )
@@ -6588,7 +6616,7 @@ def _perform_caller_scoped_collection_delete(
         db, user_id=user_id, collection=safe_collection
     )
     try:
-        cleanup_counts = delete_collection_metadata_sync(
+        delete_collection_metadata_sync(
             collection_name=safe_collection,
             user_id=user_id,
             is_admin=False,
@@ -6611,8 +6639,9 @@ def _perform_caller_scoped_collection_delete(
             affected_documents=[],
             deleted_counts={},
         )
-    if int(cleanup_counts.get("config_rows", 0)) > 0:
-        _drop_orphan_metadata_if_collection_empty(safe_collection, user_id, db)
+    # No config rows also means a previous attempt deferred this cleanup (scan or
+    # metadata delete failed after the last row went); retry it so the name frees.
+    _drop_orphan_metadata_if_collection_empty(safe_collection, user_id, db)
     return CollectionOperationResult(
         status="success",
         collection=safe_collection,

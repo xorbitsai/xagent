@@ -1114,3 +1114,297 @@ def test_stale_emptiness_outcomes_are_indistinguishable(client: TestClient) -> N
     assert _normalized(empty, empty_name) == baseline
     assert _normalized(kept, kept_name) == baseline
     assert _normalized(scan_failed, scan_name) == baseline
+
+
+def _failing_global_scan() -> patch:
+    from xagent.web.api import kb as kb_module
+
+    real_scan = kb_module.list_document_records
+
+    def _scan(*args, **kwargs):
+        if kwargs.get("is_admin"):
+            raise RuntimeError("ledger scan failed")
+        return real_scan(*args, **kwargs)
+
+    return patch("xagent.web.api.kb.list_document_records", side_effect=_scan)
+
+
+def _failing_orphan_metadata_delete() -> patch:
+    from xagent.web.api import kb as kb_module
+
+    real_delete = kb_module.delete_collection_metadata_sync
+
+    def _delete(**kwargs):
+        if kwargs.get("delete_orphaned_metadata"):
+            raise RuntimeError("orphan metadata delete failed")
+        return real_delete(**kwargs)
+
+    return patch(
+        "xagent.web.api.kb.delete_collection_metadata_sync", side_effect=_delete
+    )
+
+
+def test_retry_after_ledger_scan_failure_releases_the_name(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _failing_global_scan():
+        first = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+        missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert first.status_code == 200
+    assert first.json()["status"] == "success"
+    assert _normalized(first, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+    retry = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "success"
+    assert _normalized(retry, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_retry_after_ledger_scan_failure_releases_the_name_in_batch(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _failing_global_scan():
+        first = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+        )
+        missing = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+        )
+
+    assert first.status_code == 200
+    assert first.json()["deleted"] == [SHARED]
+    assert _normalized(first, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+    retry = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+
+    assert retry.status_code == 200
+    assert retry.json()["deleted"] == [SHARED]
+    assert _normalized(retry, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_retry_after_metadata_delete_failure_releases_the_name(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _failing_orphan_metadata_delete():
+        first = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+        missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert first.status_code == 200
+    assert first.json()["status"] == "success"
+    assert _normalized(first, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+    retry = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert retry.status_code == 200
+    assert _normalized(retry, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_retry_after_metadata_delete_failure_releases_the_name_in_batch(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with _failing_orphan_metadata_delete():
+        first = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+        )
+        missing = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+        )
+
+    assert first.status_code == 200
+    assert first.json()["deleted"] == [SHARED]
+    assert _normalized(first, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+    retry = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+
+    assert retry.status_code == 200
+    assert retry.json()["deleted"] == [SHARED]
+    assert _normalized(retry, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_coordinator_deferral_then_caller_scoped_retry_releases_the_name(
+    client: TestClient,
+) -> None:
+    """The full delete keeps the metadata when its global scan fails; the caller's
+    documents are gone, so the next delete reaches the caller-scoped cleanup."""
+    from xagent.core.tools.core.RAG_tools.kb.collection_handle import (
+        LanceDBCollectionHandle,
+    )
+
+    _seed_documents(SHARED, ["d1"], user_id=1)
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    real_list = LanceDBCollectionHandle.list_collection_documents
+
+    def _flaky(self, *args, **kwargs):
+        if kwargs.get("is_admin"):
+            raise OSError("global scan failed")
+        return real_list(self, *args, **kwargs)
+
+    with patch.object(LanceDBCollectionHandle, "list_collection_documents", _flaky):
+        first = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+
+    assert first.status_code == 200
+    assert first.json()["status"] == "success"
+    assert _document_count(SHARED) == 0
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+    retry = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert retry.status_code == 200
+    assert _normalized(retry, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is True
+
+
+def test_frozen_empty_name_keeps_metadata_after_stale_config_cleanup(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    _freeze(SHARED)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+def test_frozen_empty_name_keeps_metadata_after_stale_config_cleanup_in_batch(
+    client: TestClient,
+) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+    _freeze(SHARED)
+
+    batch = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+    )
+    batch_missing = _user(client, 1).post(
+        "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+    )
+
+    assert batch.status_code == 200
+    assert batch.json()["deleted"] == [SHARED]
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+def test_migration_state_read_failure_keeps_metadata(client: TestClient) -> None:
+    _seed_metadata(SHARED)
+    _seed_config(SHARED, user_id=1)
+
+    with patch(
+        "xagent.web.api.kb.read_migration_state",
+        side_effect=RuntimeError("migration state read failed"),
+    ):
+        single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+        missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert single.json()["status"] == "success"
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _config_owner_ids(SHARED) == set()
+    assert SHARED in _metadata_names()
+
+
+def test_fresh_collection_with_live_writer_keeps_metadata(client: TestClient) -> None:
+    """A synchronous ingest holds a write lease from before it creates the metadata
+    row until after it saves the config; a stranger's delete must not free the name
+    in that window (metadata, no config, no documents, no background job)."""
+    from xagent.core.tools.core.RAG_tools.management.write_leases import (
+        acquire_lease,
+        release_leases,
+    )
+
+    _seed_metadata(SHARED)
+    lease_id = acquire_lease(SHARED, "test-sync-ingest")
+    try:
+        single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+        missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+        batch = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [SHARED]}
+        )
+        batch_missing = _user(client, 1).post(
+            "/api/kb/collections/batch-delete", json={"collection_names": [MISSING]}
+        )
+    finally:
+        release_leases([lease_id])
+
+    assert single.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert _normalized(batch, SHARED) == _normalized(batch_missing, MISSING)
+    assert SHARED in _metadata_names()
+    assert _create_is_allowed(client, SHARED) is False
+
+
+def test_expired_writer_lease_does_not_pin_an_abandoned_name(
+    client: TestClient,
+) -> None:
+    """A lease that expired (crashed writer) no longer describes a live collection,
+    so the orphaned metadata is reclaimed like any other stale name."""
+    from xagent.core.tools.core.RAG_tools.LanceDB.schema_manager import (
+        _safe_close_table,
+    )
+    from xagent.core.tools.core.RAG_tools.management.write_leases import acquire_lease
+    from xagent.core.tools.core.RAG_tools.storage.factory import get_metadata_store
+
+    _seed_metadata(SHARED)
+    acquire_lease(SHARED, "test-crashed-ingest")
+
+    # Leases are live for minutes; move the row's expiry into the past so the
+    # delete sees the same expired state a crashed writer leaves behind.
+    table = (
+        get_metadata_store().get_raw_connection().open_table("collection_write_leases")
+    )
+    try:
+        table.update(f"name = '{SHARED}'", {"expires_at": datetime(2000, 1, 1)})
+    finally:
+        _safe_close_table(table)
+
+    single = _user(client, 1).delete(f"/api/kb/collections/{SHARED}")
+    missing = _user(client, 1).delete(f"/api/kb/collections/{MISSING}")
+
+    assert single.status_code == 200
+    assert _normalized(single, SHARED) == _normalized(missing, MISSING)
+    assert SHARED not in _metadata_names()

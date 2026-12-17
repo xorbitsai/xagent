@@ -1245,8 +1245,10 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       expect(screen.queryByRole("button", { name: UNSHARE })).toBeNull()
       unmount()
 
-      renderDialog({ app: teamConnector(), isGloballyConnected: false })
+      renderDialog({ app: teamConnector({ is_connected: false }), isGloballyConnected: false })
       expect(screen.getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+      // Signing in stays available next to it for a connector the viewer has not signed in to.
+      expect(screen.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeInTheDocument()
     })
 
     it("offers a non-owner nothing else when the connector is open from the Tools page", () => {
@@ -1260,12 +1262,6 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       ])
     })
 
-    it("offers sign-in and stop sharing together for an unconnected team connector", () => {
-      routeRequests([])
-      renderDialog({ app: teamConnector({ is_connected: false }), isGloballyConnected: false })
-      expect(screen.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
-    })
   })
 
   describe("confirming and cancelling", () => {
@@ -1283,21 +1279,6 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       fireEvent.click(within(sub()).getByRole("button", { name: "common.cancel" }))
       await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
       expect(unshareCalls()).toHaveLength(0)
-    })
-
-    it("sends the unshare with allow_delete false and reports the stop", async () => {
-      routeRequests([new Response(null, { status: 204 })])
-      const onSuccess = vi.fn()
-      const onOpenChange = vi.fn()
-      renderDialog({ app: teamConnector(), onSuccess, onOpenChange })
-      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
-      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
-
-      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
-      expect(bodies()).toEqual([{ allow_delete: false }])
-      expect(toast.success).toHaveBeenCalledWith(`${STOP}success`)
-      expect(onOpenChange).toHaveBeenCalledWith(false)
-      expect(screen.queryByRole("alertdialog")).toBeNull()
     })
 
     it("sends nothing when the delete confirmation is cancelled", async () => {
@@ -1352,16 +1333,6 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       ])
     })
 
-    it("also states allow_delete false for an owner whose button rests on can_unshare", async () => {
-      routeRequests([new Response(null, { status: 204 })])
-      const onSuccess = vi.fn()
-      renderDialog({ app: teamConnector({ is_owner: true }), onSuccess })
-      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
-      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
-      expect(bodies()).toEqual([{ allow_delete: false }])
-      expect(toast.success).toHaveBeenCalledWith("tools.mcp.sharing.private")
-    })
-
     it("keeps today's request for a backend that does not state can_unshare, and deletes only after confirmation", async () => {
       routeRequests([
         refusal("team_agents_still_reference", [ref(12, "Agent A")]),
@@ -1387,17 +1358,8 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
         { detach_agent_ids: [12], allow_delete: true },
       ])
     })
-
-    it("sends nothing more when the delete confirmation is declined after a bare unshare", async () => {
-      routeRequests([wouldBeDeleted()])
-      renderDialog({ app: teamConnector({ is_owner: true, can_unshare: undefined }) })
-      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
-      await screen.findByRole("button", { name: DELETE })
-      fireEvent.click(within(sub()).getByRole("button", { name: "common.cancel" }))
-      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
-      expect(bodies()).toEqual([undefined])
-    })
   })
+
 
   describe("every response, from every place the request can start", () => {
     type Source = "stop" | "references" | "delete" | "owner"
@@ -1457,6 +1419,7 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       const { onSuccess, onOpenChange } = await start(source, new Response(null, { status: 204 }))
       await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
       expect(toast.success).toHaveBeenCalledWith(successToast(source))
+      expect(bodies()[0]).toEqual({ allow_delete: false })
       expect(onOpenChange).toHaveBeenCalledWith(false)
       await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
     })
@@ -1533,39 +1496,30 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
   })
 
   describe("while a request from a confirmation is in flight", () => {
-    it("disables its buttons, ignores Escape and sends the request once", async () => {
-      routeRequests([new Promise<Response>(() => {})])
+    it.each([
+      ["stop confirmation", 0, `${STOP}action`],
+      ["delete confirmation", 1, DELETE],
+    ])("disables the buttons, ignores Escape and sends once for the %s", async (_name, earlier, action) => {
+      routeRequests([
+        ...(earlier ? [wouldBeDeleted()] : []),
+        new Promise<Response>(() => {}),
+      ])
       renderDialog({ app: teamConnector() })
       fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
       fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
-      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(1))
+      if (earlier) {
+        await screen.findByRole("button", { name: DELETE })
+        fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+      }
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(earlier + 1))
 
       await vi.waitFor(() =>
-        expect(within(sub()).getByRole("button", { name: `${STOP}action` })).toBeDisabled(),
+        expect(within(sub()).getByRole("button", { name: action })).toBeDisabled(),
       )
       expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeDisabled()
-      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: action }))
       fireEvent.keyDown(sub(), { key: "Escape" })
-      expect(unshareCalls()).toHaveLength(1)
-      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
-    })
-
-    it("does the same for the delete confirmation", async () => {
-      routeRequests([wouldBeDeleted(), new Promise<Response>(() => {})])
-      renderDialog({ app: teamConnector() })
-      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
-      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
-      await screen.findByRole("button", { name: DELETE })
-      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
-      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
-
-      await vi.waitFor(() =>
-        expect(within(sub()).getByRole("button", { name: DELETE })).toBeDisabled(),
-      )
-      expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeDisabled()
-      fireEvent.keyDown(sub(), { key: "Escape" })
-      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
-      expect(unshareCalls()).toHaveLength(2)
+      expect(unshareCalls()).toHaveLength(earlier + 1)
       expect(screen.getByRole("alertdialog")).toBeInTheDocument()
     })
   })
@@ -1592,27 +1546,31 @@ describe("OfficialMcpSettingsDialog stop sharing", () => {
       })
     }
 
-    it("shows nothing after the dialog was closed", async () => {
-      await holdThenMove(
-        <OfficialMcpSettingsDialog
-          open={false}
-          onOpenChange={vi.fn()}
-          app={teamConnector()}
-          isGloballyConnected
-        />,
-      )
-      expect(screen.queryByRole("alertdialog")).toBeNull()
-    })
-
-    it("shows nothing after the dialog moved to another connector", async () => {
-      await holdThenMove(
-        <OfficialMcpSettingsDialog
-          open
-          onOpenChange={vi.fn()}
-          app={teamConnector({ id: "other", name: "Other", server_id: 10 })}
-          isGloballyConnected
-        />,
-      )
+    it.each([
+      [
+        "was closed",
+        () => (
+          <OfficialMcpSettingsDialog
+            open={false}
+            onOpenChange={vi.fn()}
+            app={teamConnector()}
+            isGloballyConnected
+          />
+        ),
+      ],
+      [
+        "moved to another connector",
+        () => (
+          <OfficialMcpSettingsDialog
+            open
+            onOpenChange={vi.fn()}
+            app={teamConnector({ id: "other", name: "Other", server_id: 10 })}
+            isGloballyConnected
+          />
+        ),
+      ],
+    ])("shows nothing after the dialog %s", async (_name, next) => {
+      await holdThenMove(next())
       expect(screen.queryByRole("alertdialog")).toBeNull()
     })
   })

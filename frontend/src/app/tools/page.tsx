@@ -616,8 +616,8 @@ function ToolsPageContent() {
       const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
 
       // Create an AppIntegration-like object for the dialog. The sanitized
-      // sharing status is spread FIRST: today it carries exactly the three
-      // sharing keys, but spreading it last would let any extra key a future
+      // sharing status is spread FIRST: it carries only the sanitized
+      // sharing fields, but spreading it last would let any extra key a future
       // sanitizer change lets through silently override the identity fields
       // set below (server_id, is_connected, auth_type).
       setEditingOfficialApp({
@@ -1550,7 +1550,7 @@ function ToolsPageContent() {
           setIsOfficialAppDialogOpen(nextOpen)
         }}
         app={editingOfficialApp}
-        isGloballyConnected={true} // In tools page, official apps are always already connected
+        isGloballyConnected={true} // Keeps the Connect button away: this page only opens connectors that are listed for the viewer, including team connectors the viewer never signed in to
         onSuccess={loadMCPServers}
       />
     </div>

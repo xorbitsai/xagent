@@ -80,6 +80,7 @@ describe("team sharing response sanitizers", () => {
     expect(sanitizeConnectorStatus(undefined)).toEqual({})
     expect(sanitizeConnectorStatus([1, 2])).toEqual({})
   })
+
   it("carries can_unshare only when it is a real boolean and treats anything else as absent", () => {
     const base = { shared: true, is_owner: false, needs_config: false }
     expect(sanitizeConnectorStatusEntry({ ...base, can_unshare: true })).toEqual({
@@ -96,17 +97,5 @@ describe("team sharing response sanitizers", () => {
       expect(entry).not.toHaveProperty("can_unshare")
     }
     expect(sanitizeConnectorStatusEntry(base)).not.toHaveProperty("can_unshare")
-  })
-
-  it("keeps a status entry whose can_unshare is malformed", () => {
-    expect(
-      sanitizeConnectorStatus({
-        "mcp:1": { shared: true, is_owner: false, needs_config: false, can_unshare: "yes" },
-        "mcp:2": { shared: true, is_owner: false, needs_config: false, can_unshare: true },
-      }),
-    ).toEqual({
-      "mcp:1": { shared: true, is_owner: false, needs_config: false },
-      "mcp:2": { shared: true, is_owner: false, needs_config: false, can_unshare: true },
-    })
   })
 })

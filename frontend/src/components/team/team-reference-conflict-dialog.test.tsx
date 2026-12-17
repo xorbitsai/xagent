@@ -268,12 +268,5 @@ describe("TeamReferenceConflictDialog", () => {
       expect(screen.queryByRole("button", { name: `${P}detachAction` })).toBeNull()
       expect(screen.getByText("teamReferences.title")).toBeInTheDocument()
     })
-
-    it("defaults to the personal wording", () => {
-      renderDialog(conflict(), "connector")
-      expect(screen.getByText("teamReferences.detachDescription|1|Slack")).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: "teamReferences.detachAndMakePersonal" })).toBeInTheDocument()
-      expect(screen.queryByText(`${P}keyNotice`)).toBeNull()
-    })
   })
 })

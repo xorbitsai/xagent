@@ -33,7 +33,7 @@ interface TeamReferenceConflictDialogProps {
   resourceKind: TeamReferenceResourceKind
   resourceName: string
   variant?: TeamReferenceDialogVariant
-  /** True while the remove-and-make-personal request is in flight. */
+  /** True while the request that removes the resource from the listed agents is in flight. */
   isSubmitting: boolean
   onOpenChange: (open: boolean) => void
   /** Receives the ids of the agents listed in the dialog at the time of the click. */

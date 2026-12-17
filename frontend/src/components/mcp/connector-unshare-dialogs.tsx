@@ -1,6 +1,6 @@
 "use client"
 
-import React from "react"
+import React, { useState } from "react"
 import { AlertTriangle, Loader2 } from "lucide-react"
 
 import {
@@ -41,7 +41,11 @@ function ConfirmDialog({
   descriptionKeys,
 }: ConfirmDialogProps) {
   const { t } = useI18n()
-  const name = connectorName ?? ""
+  // The last connector shown keeps naming the dialog while it fades out, after
+  // connectorName has already gone back to null.
+  const [lastName, setLastName] = useState("")
+  if (connectorName !== null && connectorName !== lastName) setLastName(connectorName)
+  const name = connectorName ?? lastName
 
   const handleConfirm = (event: React.MouseEvent<HTMLButtonElement>) => {
     // The caller decides from the response whether this dialog stays open.

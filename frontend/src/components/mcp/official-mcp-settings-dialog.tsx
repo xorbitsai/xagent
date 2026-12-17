@@ -212,29 +212,19 @@ export function OfficialMcpSettingsDialog({
   // Toggle team-sharing for the connector. server_id is the numeric connector
   // id. Unshare is offered to whoever the backend says may stop sharing (see
   // canUnshare below); the owner's button sends it directly, anyone else's
-  // first asks for confirmation.
-  // The response tells what to do next, whichever place the request came from:
-  //  - 204, or 404 because the connector is no longer shared: done; close
-  //    everything and refresh.
-  //  - 409 listing the team agents that still use the connector: open the
-  //    reference list, replacing whatever was showing.
-  //  - 409 connector_would_be_deleted: nobody else holds the connector, so
-  //    stopping the sharing would delete it; open the delete confirmation.
-  //  - 403 with the legacy reference string (a backend that predates the list),
-  //    any other 403 (a role that changed after the page loaded), or anything
-  //    else: keep what is showing and explain with a toast.
-  // A list or confirmation is opened only for the latest unshare request: its
-  // number must still be current, so no later unshare request was sent and the
-  // dialog was not closed or moved to another connector meanwhile. The
-  // open/connector check covers a response that arrives after the render that
-  // closes or moves the dialog but before the effect above takes a new number.
-  // The toasts below depend on neither check.
-  // The request body states allow_delete: false whenever the button was shown
-  // on the backend's own can_unshare answer, so a backend that cannot honour it
+  // first asks for confirmation. The response decides what opens next.
+  // A reference list or delete confirmation is opened only for the latest
+  // unshare request: its number must still be current, so no later request was
+  // sent and the dialog was not closed or moved to another connector meanwhile.
+  // The open/connector check covers a response that arrives after the render
+  // that closes or moves the dialog but before the effect above takes a new
+  // number.
+  // The body states allow_delete: false whenever the button was shown on the
+  // backend's own can_unshare answer, so a backend that cannot honour the field
   // refuses the request instead of deleting without the confirmation. A button
-  // shown on the fallback rule sends what it always sent. A reference list, or
-  // a request carrying agent ids that did not succeed, means the usage list in
-  // this dialog may be out of date, so it is requested again.
+  // shown on the fallback rule sends what it always sent.
+  // The usage list is requested again after a reference list, or after a
+  // request carrying agent ids that did not succeed, since it may be out of date.
   const handleToggleShare = async (
     appToShare: AppIntegration,
     share: boolean,
@@ -434,7 +424,7 @@ export function OfficialMcpSettingsDialog({
               would render "Private" from a shared field nobody set.
               typeof app.shared === "boolean" holds for a well-formed answer
               from the sharing route -- the picker's merge and the Tools page's
-              own lookup both only ever write a sanitized triple -- or for a
+              own lookup both only ever write the sanitized sharing fields -- or for a
               shared field the /api/mcp/apps listing itself chose to supply
               (sanitizeAppIntegrations does not strip unknown fields).
               Number.isInteger(app.server_id) is what keeps that second case

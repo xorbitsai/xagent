@@ -297,7 +297,9 @@ async def run_agent(
             await runtime.finish_cache_session()
             publisher = runtime._cache_session._publisher
             if publisher is not None:
-                await asyncio.wait_for(asyncio.shield(publisher), timeout=2)
+                # Allow one in-flight update, two terminal attempts (3 s each)
+                # and the retry delay before closing the HTTP session.
+                await asyncio.wait_for(asyncio.shield(publisher), timeout=10)
         finally:
             xinference_routing_key.reset(token)
             await llm.close()

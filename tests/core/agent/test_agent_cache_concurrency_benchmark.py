@@ -106,6 +106,7 @@ async def test_admission_orders_waiters_without_interrupting_active_work(policy,
 async def test_cancelled_terminal_update_keeps_retry_acknowledgement_reportable(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("xagent.core.model.chat.cache_lifecycle._HINT_TIMEOUT", 0.1)
     attempts = []
     cancelled = asyncio.Event()
     never = asyncio.Event()

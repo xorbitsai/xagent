@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 
+from xagent.core.tools.adapters.vibe.workspace_file_tool import WorkspaceFileTools
 from xagent.core.tools.core import pdf_text_layer, workspace_file_tool
 from xagent.core.tools.core.document_cache import cache_dir_for_workspace
 from xagent.core.tools.core.document_parser import (
@@ -46,6 +47,7 @@ from xagent.providers.pdf_parser.deepdoc_remote import (
     REASON_PDF_PASSWORD,
     REASON_PDF_TOO_MANY_PAGES,
     REASON_REJECTED,
+    REASON_TOO_MANY_PAGES,
     RECOGNITION_MAX_PAGES,
     DeepDocRemoteError,
     DeepDocRemoteUnavailableError,
@@ -1368,13 +1370,7 @@ class TestCapacityRetry:
 
 
 class TestRefusalPageCount:
-    """A refusal that says nothing gets the page count read from the text layer.
-
-    The cause of a generic 400 stays unknown: the count, and the service's page
-    limit when the count is over it, are background for the model rather than a
-    diagnosis of what the service objected to. A refusal that already named its
-    cause keeps its wording untouched.
-    """
+    """Keep the service's diagnosis separate from the PDF's measured size."""
 
     @pytest.fixture(autouse=True)
     def local_deepdoc_disabled(self, monkeypatch):
@@ -1409,7 +1405,7 @@ class TestRefusalPageCount:
             f"{TEXT_LAYER_NOTE_PREFIX}{REASON_REJECTED} without saying why; "
             "the PDF has 37 pages)."
         )
-        assert "accepts at most" not in document.text
+        assert "the published reference limit" not in document.text
 
     @pytest.mark.parametrize(
         ("total_pages", "counted"),
@@ -1428,15 +1424,15 @@ class TestRefusalPageCount:
             pytest.param(
                 RECOGNITION_MAX_PAGES + 1,
                 f"{REASON_REJECTED} without saying why; the PDF has "
-                f"{RECOGNITION_MAX_PAGES + 1} pages, and the service accepts at "
-                f"most {RECOGNITION_MAX_PAGES} pages in one request",
+                f"{RECOGNITION_MAX_PAGES + 1} pages, and the published reference "
+                f"limit is {RECOGNITION_MAX_PAGES} pages per request",
                 id="one-over-the-limit",
             ),
             pytest.param(
                 245,
                 f"{REASON_REJECTED} without saying why; the PDF has 245 pages, "
-                f"and the service accepts at most {RECOGNITION_MAX_PAGES} pages "
-                "in one request",
+                f"and the published reference limit is {RECOGNITION_MAX_PAGES} "
+                "pages per request",
                 id="far-over-the-limit",
             ),
         ],
@@ -1483,6 +1479,171 @@ class TestRefusalPageCount:
 
         assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{reason}).")
         assert "without saying why" not in document.text
+
+    @pytest.mark.parametrize(
+        "total_pages", [RECOGNITION_MAX_PAGES, RECOGNITION_MAX_PAGES + 1, 220]
+    )
+    def test_service_outage_keeps_its_cause_and_reports_an_independent_limit(
+        self, monkeypatch, tmp_path, total_pages
+    ):
+        pdf = write_pdf(tmp_path / "scan.pdf", [None] * total_pages)
+        outage = "the document recognition service failed (HTTP 503)"
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(outage)
+        )
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert outage in message
+        assert "no readable embedded text" in message
+        assert "without saying why" not in message
+        assert REASON_PDF_TOO_MANY_PAGES not in message
+        if total_pages > RECOGNITION_MAX_PAGES:
+            # The measured size is a statement of its own, kept apart from the
+            # service's reason rather than folded into it.
+            counted = f"{outage}. Separately, the PDF has {total_pages} pages"
+            assert counted in message
+            published = (
+                f"the published reference limit is {RECOGNITION_MAX_PAGES} pages"
+                " per request"
+            )
+            assert published in message
+            # A count over the published limit is background: the endpoint's
+            # operator may have raised the cap, so the outage neither rules out
+            # another attempt nor requires a smaller document.
+            assert "Retrying the same PDF" not in message
+            assert "smaller PDF" not in message
+        else:
+            assert f"{outage}. Separately" not in message
+            assert f"the PDF has {total_pages} pages" not in message
+            assert str(RECOGNITION_MAX_PAGES) not in message
+
+    def test_a_generic_400_over_the_limit_does_not_advise_a_split(
+        self, monkeypatch, tmp_path
+    ):
+        """A refusal that did not name the size leaves the size as background."""
+        total_pages = RECOGNITION_MAX_PAGES + 20
+        pdf = write_pdf(tmp_path / "scan.pdf", [None] * total_pages)
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(REASON_REJECTED)
+        )
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        counted = (
+            f"{REASON_REJECTED} without saying why; the PDF has {total_pages} "
+            "pages, and the published reference limit is "
+            f"{RECOGNITION_MAX_PAGES} pages per request"
+        )
+        assert counted in message
+        assert "no readable embedded text" in message
+        assert "Retrying the same PDF" not in message
+        assert "smaller PDF" not in message
+
+    @pytest.mark.parametrize(
+        ("reason", "counted"),
+        [
+            pytest.param(
+                REASON_PDF_TOO_MANY_PAGES,
+                f"{REASON_PDF_TOO_MANY_PAGES}. The text layer counted 220 pages",
+                id="pdf-too-many-pages",
+            ),
+            pytest.param(
+                REASON_TOO_MANY_PAGES,
+                f"{REASON_TOO_MANY_PAGES}. The text layer counted 220 pages, and "
+                f"the published reference limit is {RECOGNITION_MAX_PAGES} pages "
+                "per request",
+                id="gateway-too-many-pages",
+            ),
+        ],
+    )
+    def test_a_page_count_refusal_keeps_the_smaller_pdf_advice(
+        self, monkeypatch, tmp_path, reason, counted
+    ):
+        """The service's own size verdict is the one case a split is the answer.
+
+        Both authoritative reasons are covered -- the client's wording for the
+        ``pdf_too_many_pages`` code and the gateway's own ``too_many_ocr_pages``
+        -- because the advice is tied to the refusal, not to the number this
+        side measured or to the published limit that number is compared with.
+        The count is the one this side measured, and the published limit is
+        stated once: the client's sentence already carries it, the gateway's
+        does not.
+        """
+        total_pages = 220
+        pdf = write_pdf(tmp_path / "scan.pdf", [None] * total_pages)
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(reason)
+        )
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert f"Could not read scan.pdf: {counted}" in message
+        assert message.count(str(RECOGNITION_MAX_PAGES)) == 1
+        assert "no readable embedded text" in message
+        assert "Retrying the same PDF will not bypass the page limit." in message
+        assert "Ask for a smaller PDF containing the requested pages." in message
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            pytest.param(REASON_PDF_TOO_MANY_PAGES, id="pdf-too-many-pages"),
+            pytest.param(REASON_TOO_MANY_PAGES, id="gateway-too-many-pages"),
+        ],
+    )
+    def test_a_page_count_refusal_below_the_reference_still_advises_a_split(
+        self, monkeypatch, tmp_path, reason
+    ):
+        """A refusal under 200 pages is still the service's verdict on this PDF.
+
+        The published number is a reference, not the cap of the endpoint this
+        client talks to, so a deployment may refuse a document under it; the
+        advice follows the refusal, and the count this side measured adds no
+        limit of its own.
+        """
+        pdf = write_pdf(tmp_path / "scan.pdf", [None] * 150)
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(reason)
+        )
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert message.startswith(f"Could not read scan.pdf: {reason}, and")
+        assert "The text layer counted" not in message
+        assert "the published reference limit" not in message
+        assert "no readable embedded text" in message
+        assert "Retrying the same PDF will not bypass the page limit." in message
+        assert "Ask for a smaller PDF containing the requested pages." in message
+
+    def test_long_text_pdf_keeps_the_limit_beside_the_answerable_text(
+        self, monkeypatch, tmp_path, document_cache_root
+    ):
+        workspace = TaskWorkspace("manual", str(tmp_path))
+        heading = "Section 3: Warehouse Safety Checks"
+        write_pdf(
+            workspace.input_dir / "manual.pdf",
+            ["One", "Two", heading]
+            + ["Safety procedure for warehouse machinery."] * 247,
+        )
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "500")
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "_run_parse",
+            failing_run_parse(REASON_PDF_TOO_MANY_PAGES),
+        )
+        tools = WorkspaceFileTools(workspace, page_chars=12_000)
+        first = tools.read_file("manual.pdf")
+        assert "[continues: next_offset=" in first
+        note, pages = first.split("\n\n", 1)
+        assert REASON_PDF_TOO_MANY_PAGES in note
+        assert note.count("200") == 1
+        assert "250 pages" in note
+        assert "include the recognition limit" in note
+        assert f"--- Page 3 ---\n{heading}" in pages
 
     def test_a_scanned_pdf_reports_the_count_too(self, monkeypatch, pdf):
         """The error a purely scanned PDF raises carries the same counted reason."""

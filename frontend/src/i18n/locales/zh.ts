@@ -3550,6 +3550,7 @@ const zh = {
         optimizeSuccess: "优化指令成功",
         charCount: "字符数：{count}",
       },
+      modelCallSettingsScope: "“工具使用”和“推理强度”只作用于智能体逐步执行任务并作答（ReAct）的模型调用，包括计划中的各个步骤；不影响选择处理方式、此时直接给出的回答、制定计划、计划完成后写出的最终回答，以及平台自身的检查和纠正。",
       toolChoice: {
         label: "工具使用",
         default: {

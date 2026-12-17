@@ -13,6 +13,11 @@ const taskConversationPanelMock = vi.hoisted(() => vi.fn())
 const closeFilePreviewMock = vi.hoisted(() => vi.fn())
 const connectMcpDialogMock = vi.hoisted(() => vi.fn())
 const multiSelectMock = vi.hoisted(() => vi.fn())
+const selectMock = vi.hoisted(() => vi.fn())
+const selectRadixMock = vi.hoisted(() => vi.fn())
+const flowViewMock = vi.hoisted(() => vi.fn())
+const sshBindingsMock = vi.hoisted(() => vi.fn())
+const authState = vi.hoisted(() => ({ inTeam: false }))
 
 vi.mock("@/lib/api-wrapper", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api-wrapper")>(
@@ -56,7 +61,7 @@ vi.mock("@/contexts/app-context-chat", () => ({
 }))
 
 vi.mock("@/contexts/auth-context", () => ({
-  useAuth: () => ({ token: "token" }),
+  useAuth: () => ({ token: "token", inTeam: authState.inTeam }),
 }))
 
 vi.mock("@/contexts/i18n-context", () => ({
@@ -137,6 +142,20 @@ vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
 
+vi.mock("@/components/build/agent-ssh-bindings", () => ({
+  AgentSshBindings: (props: unknown) => {
+    sshBindingsMock(props)
+    return null
+  },
+}))
+
+vi.mock("@/components/build/agent-flow-view", () => ({
+  AgentFlowView: (props: unknown) => {
+    flowViewMock(props)
+    return null
+  },
+}))
+
 vi.mock("@/components/mcp/connect-mcp-dialog", () => ({
   ConnectMcpDialog: (props: unknown) => {
     connectMcpDialogMock(props)
@@ -167,7 +186,18 @@ vi.mock("@/components/ui/multi-select", () => ({
 }))
 
 vi.mock("@/components/ui/select", () => ({
-  Select: () => null,
+  Select: (props: unknown) => {
+    selectMock(props)
+    return null
+  },
+  SelectRadix: (props: unknown) => {
+    selectRadixMock(props)
+    return null
+  },
+  SelectTrigger: () => null,
+  SelectValue: () => null,
+  SelectContent: () => null,
+  SelectItem: () => null,
 }))
 
 vi.mock("@/components/build/build-file-preview-sheet", () => ({
@@ -209,6 +239,8 @@ describe("AgentBuilder preview", () => {
     selectedTemplateId = null
     savedPreview = null
     previewState = { messages: [], currentTask: null, taskId: null, isProcessing: false }
+    authState.inTeam = false
+    for (const mock of [multiSelectMock, selectMock, selectRadixMock, flowViewMock, sshBindingsMock]) mock.mockClear()
     apiRequestMock.mockReset()
     setTaskIdMock.mockReset()
     sendMessageMock.mockReset()
@@ -418,6 +450,14 @@ describe("AgentBuilder preview", () => {
     }
   })
 
+  it("explains which model calls the tool use and reasoning effort settings reach", async () => {
+    render(<AgentBuilder agentId="42" />)
+    await screen.findByDisplayValue("Existing SSH agent")
+    const scope = screen.getByTestId("model-call-settings-scope")
+    expect(scope).toHaveTextContent("builds.configForm.modelCallSettingsScope")
+    expect(screen.getByTestId("reasoning-effort-options").parentElement).toContainElement(scope)
+  })
+
   describe("tool use setting", () => {
     const pressed = (value: string) =>
       screen.getByTestId(`tool-choice-${value}`).getAttribute("aria-pressed")
@@ -453,6 +493,9 @@ describe("AgentBuilder preview", () => {
       fireEvent.click(updateButton)
       await waitFor(() => expect(putBody).toBeDefined())
       expect(putBody?.tool_choice).toBe("auto")
+      // The saved value is the new baseline: nothing is left to save and Publish is open.
+      await waitFor(() => expect(screen.getByRole("button", { name: "builds.editor.header.update" })).toBeDisabled())
+      expect(screen.getByRole("button", { name: "builds.editor.header.publish" })).not.toBeDisabled()
     })
 
     it("sends 'default' on save and null in the preview when left at Default", async () => {
@@ -531,6 +574,9 @@ describe("AgentBuilder preview", () => {
       fireEvent.click(updateButton)
       await waitFor(() => expect(putBody).toBeDefined())
       expect(putBody?.reasoning_effort).toBe("default")
+      // The saved value is the new baseline: nothing is left to save and Publish is open.
+      await waitFor(() => expect(screen.getByRole("button", { name: "builds.editor.header.update" })).toBeDisabled())
+      expect(screen.getByRole("button", { name: "builds.editor.header.publish" })).not.toBeDisabled()
     })
 
     it("flags required tool use with low effort and clears when effort is set to off", async () => {
@@ -731,8 +777,301 @@ describe("AgentBuilder preview", () => {
     })
   })
 
+  describe("while a new agent is being created", () => {
+    let resolvePost!: () => void
+    let resolveGet!: () => void
+    let createdAgent: Record<string, unknown> | undefined
+
+    const fillCreateForm = async () => {
+      fireEvent.change(await screen.findByPlaceholderText("builds.configForm.name.placeholder"), { target: { value: "New agent" } })
+      fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), { target: { value: "New description" } })
+      const editor = document.querySelector("[contenteditable]") as HTMLElement
+      editor.textContent = "New instructions"
+      fireEvent.input(editor)
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+      fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+      // The default model has to be in place before Create accepts the form.
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /builds.editor.stepGuide.configure/ }).querySelector("svg")).not.toBeNull()
+      })
+    }
+    const createButton = () => screen.getByRole("button", { name: /builds.editor.header.create/ })
+    const editor = () => document.querySelector("[contenteditable]") as HTMLElement
+    const expectLocked = (locked: boolean) => {
+      for (const control of [
+        screen.getByTestId("tool-choice-required"),
+        screen.getByTestId("reasoning-effort-off"),
+        screen.getByPlaceholderText("builds.configForm.name.placeholder"),
+      ]) {
+        if (locked) expect(control).toBeDisabled()
+        else expect(control).toBeEnabled()
+      }
+      expect(editor().getAttribute("contenteditable")).toBe(locked ? "false" : "true")
+    }
+
+    const mockCreate = (handlers: {
+      post: () => Promise<Response>
+      get?: () => Promise<Response>
+    }) => {
+      const baseImpl = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/agents") && init?.method === "POST") {
+          createdAgent = { ...JSON.parse(init.body as string), id: 43, team_id: null, can_edit: true, status: "draft", logo_url: null }
+          return handlers.post()
+        }
+        if (url.endsWith("/api/agents/43") && handlers.get) return handlers.get()
+        if (url.endsWith("/api/agents/43/triggers")) return Promise.resolve(new Response("[]"))
+        return baseImpl(url, init)
+      })
+    }
+
+    beforeEach(() => {
+      createdAgent = undefined
+    })
+
+    it("locks the form from the click on Create until the created agent has loaded", async () => {
+      mockCreate({
+        post: () => new Promise<Response>((resolve) => {
+          resolvePost = () => resolve(new Response(JSON.stringify(createdAgent)))
+        }),
+        get: () => new Promise<Response>((resolve) => {
+          resolveGet = () => resolve(new Response(JSON.stringify(createdAgent)))
+        }),
+      })
+      render(<AgentBuilder />)
+      await fillCreateForm()
+      expectLocked(false)
+
+      fireEvent.click(createButton())
+      await waitFor(() => expect(resolvePost).toBeDefined())
+      expectLocked(true)
+
+      // The request was answered; the saved agent is still being read.
+      await act(async () => resolvePost())
+      await waitFor(() => expect(resolveGet).toBeDefined())
+      expectLocked(true)
+
+      await act(async () => resolveGet())
+      await waitFor(() => expectLocked(false))
+      expect(screen.getByPlaceholderText("builds.configForm.name.placeholder")).toHaveValue("New agent")
+      expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true")
+      expect(screen.getByTestId("reasoning-effort-high").getAttribute("aria-pressed")).toBe("true")
+    })
+
+    it.each(["the request is rejected", "the request fails", "the created agent cannot be read"])(
+      "unlocks the form with the entered values when %s",
+      async (failure) => {
+        mockCreate({
+          post: () =>
+            failure === "the request is rejected"
+              ? Promise.resolve(new Response(JSON.stringify({ detail: "no" }), { status: 500 }))
+              : failure === "the request fails"
+                ? Promise.reject(new Error("network down"))
+                : Promise.resolve(new Response(JSON.stringify(createdAgent))),
+          get: () => Promise.resolve(new Response(JSON.stringify({ detail: "gone" }), { status: 500 })),
+        })
+        vi.spyOn(console, "error").mockImplementation(() => {})
+        render(<AgentBuilder />)
+        await fillCreateForm()
+
+        fireEvent.click(createButton())
+        if (failure === "the created agent cannot be read") {
+          await waitFor(() => expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/agents/43"))).toBe(true))
+        } else {
+          await waitFor(() => expect(toast.error).toHaveBeenCalled())
+        }
+        await waitFor(() => expectLocked(false))
+        expect(screen.getByPlaceholderText("builds.configForm.name.placeholder")).toHaveValue("New agent")
+        expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true")
+        expect(editor().textContent).toBe("New instructions")
+      },
+    )
+
+    // Every control that edits the agent receives the lock, whatever kind it is.
+    describe("pickers, flow view and paste", () => {
+      const pickerPlaceholders = [
+        "builds.configForm.knowledgeBase.placeholder",
+        "builds.configForm.skills.placeholder",
+        "builds.configForm.tools.placeholder",
+      ]
+      const lockedAgent = async () => {
+        authState.inTeam = true
+        availableTools = [{ name: "basic_tools", category: "basic_tools", enabled: true }]
+        const baseImpl = apiRequestMock.getMockImplementation()!
+        apiRequestMock.mockImplementation((url: string, init?: RequestInit) =>
+          url.endsWith("/api/skills/")
+            ? Promise.resolve(new Response(JSON.stringify([{ name: "skill-a", description: "A" }])))
+            : baseImpl(url, init),
+        )
+        mockCreate({
+          post: () => new Promise<Response>((resolve) => {
+            resolvePost = () => resolve(new Response(JSON.stringify(createdAgent)))
+          }),
+          get: () => new Promise<Response>((resolve) => {
+            resolveGet = () => resolve(new Response(JSON.stringify(createdAgent)))
+          }),
+        })
+        render(<AgentBuilder />)
+        await fillCreateForm()
+        // The team pickers need the team ownership; the other model slots live in a dialog.
+        act(() => selectRadixMock.mock.lastCall?.[0].onValueChange("team"))
+        fireEvent.click(screen.getByText("builds.configForm.model.configure"))
+        fireEvent.click(screen.getByText("builds.editor.viewTabs.flow"))
+        await waitFor(() => expect(flowViewMock).toHaveBeenCalled())
+      }
+      type Props = { disabled?: boolean; placeholder?: string; value?: string }
+      const since = (mock: typeof selectMock, from: number): Props[] => mock.mock.calls.slice(from).map(([props]) => props)
+
+      it("passes the lock to every picker, both team selects and the flow view, and releases it after the load", async () => {
+        await lockedAgent()
+        const marks = {
+          select: selectMock.mock.calls.length,
+          multi: multiSelectMock.mock.calls.length,
+          radix: selectRadixMock.mock.calls.length,
+          flow: flowViewMock.mock.calls.length,
+          ssh: sshBindingsMock.mock.calls.length,
+        }
+        // The open model dialog hides the header from the accessibility tree.
+        fireEvent.click(screen.getByRole("button", { name: /builds.editor.header.create/, hidden: true }))
+        await waitFor(() => expect(resolvePost).toBeDefined())
+        await waitFor(() => expect(flowViewMock.mock.lastCall?.[0].readOnly).toBe(true))
+
+        expect(since(selectMock, marks.select).length).toBeGreaterThanOrEqual(4)
+        expect(since(selectMock, marks.select).every((props) => props.disabled === true)).toBe(true)
+        for (const placeholder of pickerPlaceholders) {
+          const calls = since(multiSelectMock, marks.multi).filter((props) => props.placeholder === placeholder)
+          expect(calls.length).toBeGreaterThan(0)
+          expect(calls.every((props) => props.disabled === true)).toBe(true)
+        }
+        const radixLocked = since(selectRadixMock, marks.radix)
+        expect(new Set(radixLocked.map((props) => props.value))).toEqual(new Set(["team"]))
+        expect(radixLocked.length).toBeGreaterThan(0)
+        expect(radixLocked.every((props) => props.disabled === true)).toBe(true)
+        expect(flowViewMock.mock.calls.slice(marks.flow).every(([props]) => props.readOnly === true)).toBe(true)
+        expect(sshBindingsMock.mock.calls.slice(marks.ssh).every(([props]) => props.readOnly === true)).toBe(true)
+
+        await act(async () => resolvePost())
+        await waitFor(() => expect(resolveGet).toBeDefined())
+        await act(async () => resolveGet())
+        await waitFor(() => expectLocked(false))
+        fireEvent.change(screen.getByPlaceholderText("builds.configForm.name.placeholder"), { target: { value: "Renamed" } })
+        expect(selectMock.mock.lastCall?.[0].disabled).toBe(false)
+        for (const placeholder of pickerPlaceholders) {
+          const latest = multiSelectMock.mock.calls.filter(([props]) => props.placeholder === placeholder).pop()
+          expect(latest?.[0].disabled).toBe(false)
+        }
+        expect(selectRadixMock.mock.lastCall?.[0].disabled).toBe(false)
+        expect(flowViewMock.mock.lastCall?.[0].readOnly).toBe(false)
+        expect(sshBindingsMock.mock.lastCall?.[0].readOnly).toBe(false)
+      })
+
+      it("ignores a paste while locked and accepts one again after the load", async () => {
+        mockCreate({
+          post: () => new Promise<Response>((resolve) => {
+            resolvePost = () => resolve(new Response(JSON.stringify(createdAgent)))
+          }),
+          get: () => new Promise<Response>((resolve) => {
+            resolveGet = () => resolve(new Response(JSON.stringify(createdAgent)))
+          }),
+        })
+        render(<AgentBuilder />)
+        await fillCreateForm()
+        const paste = () => fireEvent.paste(editor(), { clipboardData: { getData: () => " pasted" } })
+
+        fireEvent.click(createButton())
+        await waitFor(() => expect(resolvePost).toBeDefined())
+        paste()
+        expect(editor().textContent).toBe("New instructions")
+
+        await act(async () => resolvePost())
+        await waitFor(() => expect(resolveGet).toBeDefined())
+        paste()
+        expect(editor().textContent).toBe("New instructions")
+        await act(async () => resolveGet())
+        await waitFor(() => expectLocked(false))
+        expect(editor().textContent).toBe("New instructions")
+        paste()
+        expect(editor().textContent).toContain("pasted")
+      })
+    })
+
+    it("keeps the form editable while an update of an existing agent is saving", async () => {
+      let resolvePut!: () => void
+      const baseImpl = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, init?: RequestInit) =>
+        url.endsWith("/api/agents/42") && init?.method === "PUT"
+          ? new Promise<Response>((resolve) => {
+              resolvePut = () => resolve(new Response(JSON.stringify({ id: 42, logo_url: null })))
+            })
+          : baseImpl(url, init),
+      )
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.change(screen.getByDisplayValue("Existing SSH agent"), { target: { value: "Renamed" } })
+      fireEvent.click(screen.getByRole("button", { name: "builds.editor.header.update" }))
+      await waitFor(() => expect(resolvePut).toBeDefined())
+      expectLocked(false)
+      await act(async () => resolvePut())
+    })
+
+    it("disables Create while the instructions are being optimized on the create page", async () => {
+      let resolveOptimize!: () => void
+      const baseImpl = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, init?: RequestInit) =>
+        url.endsWith("/api/agents/optimize-instructions")
+          ? new Promise<Response>((resolve) => {
+              resolveOptimize = () => resolve(new Response(JSON.stringify({ optimized_instructions: "Better instructions" })))
+            })
+          : baseImpl(url, init),
+      )
+      render(<AgentBuilder />)
+      await fillCreateForm()
+      expect(createButton()).toBeEnabled()
+
+      fireEvent.click(screen.getByRole("button", { name: /builds.configForm.instructions.optimize/ }))
+      await waitFor(() => expect(resolveOptimize).toBeDefined())
+      expect(createButton()).toBeDisabled()
+      fireEvent.paste(editor(), { clipboardData: { getData: () => " pasted" } })
+      expect(editor().textContent).toBe("New instructions")
+
+      await act(async () => resolveOptimize())
+      await waitFor(() => expect(createButton()).toBeEnabled())
+    })
+  })
+
   describe("configuration completion", () => {
     const configStep = () => screen.getByRole("button", { name: /builds.editor.stepGuide.configure/ })
+
+    it.each([
+      { toolChoice: "default", completedBanner: false },
+      { toolChoice: "auto", completedBanner: true },
+    ])("shows the completed banner only for a pair the server accepts (tool use $toolChoice, effort high)", async ({ toolChoice, completedBanner }) => {
+      const baseImpl = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, init?: RequestInit) =>
+        url.endsWith("/api/chat/task/create")
+          ? Promise.resolve(new Response(JSON.stringify({ task_id: 123, status: "pending" })))
+          : baseImpl(url, init),
+      )
+      const { rerender } = render(<AgentBuilder />)
+      fireEvent.change(await screen.findByPlaceholderText("builds.configForm.name.placeholder"), { target: { value: "New agent" } })
+      fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), { target: { value: "New description" } })
+      const editor = document.querySelector("[contenteditable]") as HTMLElement
+      editor.textContent = "New instructions"
+      fireEvent.input(editor)
+      fireEvent.click(screen.getByTestId(`tool-choice-${toolChoice}`))
+      fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+      // The preview stays available while the pair is rejected by the server.
+      await waitFor(() => {
+        if (!sendMessageMock.mock.calls.length) fireEvent.click(screen.getByText("send-preview-message"))
+        expect(sendMessageMock).toHaveBeenCalled()
+      })
+      previewState = { messages: [{ role: "user" }], currentTask: { id: "123", status: "completed" }, taskId: 123, isProcessing: false }
+      rerender(<AgentBuilder />)
+      const previewStep = screen.getByRole("button", { name: /builds.editor.stepGuide.preview/ })
+      expect(previewStep.querySelector("svg")).not.toBeNull()
+      expect(screen.getByRole("button", { name: /builds.editor.stepGuide.configure/ }).querySelector("svg") !== null).toBe(completedBanner)
+      expect(screen.queryByText("builds.editor.stepGuide.completed") !== null).toBe(completedBanner)
+    })
 
     it("allows a model-only agent without optional tools, skills, or connections", async () => {
       storedToolCategories = []

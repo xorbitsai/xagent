@@ -338,8 +338,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [logoUrl, setLogoUrl] = useState<string | null>(null)  // Existing logo URL
   const [logoRemoved, setLogoRemoved] = useState(false)  // User explicitly cleared the logo
   const [isCreating, setIsCreating] = useState(false)
+  // From the click on Create (create page only) until the created agent's first
+  // load ends, the form cannot be edited: the request already holds the values
+  // from the click, and the load replaces the form with the saved agent.
+  const [manualCreatePending, setManualCreatePending] = useState(false)
   // Whether the assistant is replying: the chat reports it to the page. On the
-  // create page the Create button waits for the reply to end.
+  // create page the Create button waits for the reply to end, and for a running
+  // instruction optimization to end.
   const [assistantReplying, setAssistantReplying] = useState(false)
   const [isOptimizing, setIsOptimizing] = useState(false)
   const [loadingAgent, setLoadingAgent] = useState(false)
@@ -371,6 +376,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Admin viewing another user's agent: writes are owner-only, so the whole
   // builder is locked and Save/Publish/AI-assistant are hidden (#783 follow-up).
   const [readOnly, setReadOnly] = useState(false)
+  // The form's own controls (the fieldset, the instructions editor and paste,
+  // the logo, the pickers and the flow view) are disabled while this is set: a
+  // read-only view, or a create whose saved agent is still being loaded. The
+  // dialogs outside the fieldset stay usable.
+  const formLocked = readOnly || manualCreatePending
   // Bumped by requestReload() (after a rollback, and by Retry) so the edit-mode
   // load reads the agent again.
   const [agentReloadKey, setAgentReloadKey] = useState(0)
@@ -629,6 +639,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Inserts the clipboard text as plain text with <br> line breaks, in place
   // of the current selection, and leaves the caret after the inserted text.
   const handleInstructionsPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    // Same condition as the editor's contentEditable: a locked editor takes no paste.
+    if (formLocked || isOptimizing) return;
     e.preventDefault();
     const pastedText = normalizeLineBreaks(e.clipboardData.getData("text/plain"));
 
@@ -673,7 +685,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if (!editor) return;
 
     const handleClick = (e: MouseEvent) => {
-      if (readOnly) return;
+      if (formLocked) return;
       const target = e.target as HTMLElement;
       const deleteBtn = target.closest('.file-chip-delete');
       if (deleteBtn) {
@@ -691,7 +703,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
     editor.addEventListener('click', handleClick);
     return () => editor.removeEventListener('click', handleClick);
-  }, [readOnly]);
+  }, [formLocked]);
 
   // Sync state -> DOM
   useEffect(() => {
@@ -1128,7 +1140,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         console.error("Failed to load agent:", error)
         if (active) settleFailedLoad()
       } finally {
-        if (active) setLoadingAgent(false)
+        if (active) {
+          setLoadingAgent(false)
+          setManualCreatePending(false)
+        }
       }
     }
 
@@ -1833,7 +1848,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     const submittedHostSettings = hasHostSettingsChanges ? hostSettings : undefined
 
     setIsCreating(true)
+    if (!isEditMode) setManualCreatePending(true)
     saveInFlightRef.current = isEditMode
+    // Set once the created agent's id is handed to the load effect, which then
+    // owns clearing manualCreatePending.
+    let enteredCreatedAgent = false
 
     try {
       // Convert logo to base64 if provided; an empty string tells the
@@ -1983,6 +2002,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           } else {
             pendingCreationDialogRef.current = true
           }
+          enteredCreatedAgent = true
           setLocalAgentId(savedAgent.id.toString())
 
           // Silently update URL to include ID so refreshing works
@@ -2014,6 +2034,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         flushPendingPushesIfIdle()
       }
       setIsCreating(false)
+      if (!enteredCreatedAgent) setManualCreatePending(false)
     }
   }
 
@@ -2193,7 +2214,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const describeStepCompleted = Boolean(name.trim() && description.trim() && instructions.trim())
   // Plain agents need a model, not an arbitrary optional tool or connector.
   // Templates still require their declared capabilities before this step completes.
+  // A tool-use and reasoning-effort pair the server rejects blocks Create, so the
+  // step is not complete while it is selected (Preview stays available).
   const configStepCompleted = Boolean(modelConfig.general)
+    && !reasoningEffortConflict
     && !isTemplateRequirementsPending
     && (!isTemplateBuildFlow || (
       !templateMissingKb && !templateMissingSkills && !templateMissingTools && !templateMissingMcp
@@ -2400,7 +2424,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
               <Button
                 onClick={handleCreate}
-                disabled={isCreating || loadingAgent || loadFailed || reasoningEffortConflict || (isEditMode ? !isDirty : assistantReplying)}
+                disabled={isCreating || loadingAgent || loadFailed || reasoningEffortConflict || (isEditMode ? !isDirty : assistantReplying || isOptimizing)}
               >
                 {isCreating
                   ? isEditMode
@@ -2498,7 +2522,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         </div>
       )}
 
-      <fieldset disabled={readOnly} className={viewMode === "config" ? "contents" : "hidden"}>
+      <fieldset disabled={formLocked} className={viewMode === "config" ? "contents" : "hidden"}>
       <div className="space-y-6">
         {/* Logo Upload: a distribution's avatar panel stands in for it. */}
         {builderSettings.avatarPanel ?? (
@@ -2507,8 +2531,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           <div className="flex items-center gap-4">
             <div className="relative h-16 w-16">
               <div
-                className={`h-16 w-16 rounded-lg border border-dashed border-muted-foreground/50 flex items-center justify-center bg-background overflow-hidden transition-colors ${readOnly ? "cursor-default" : "cursor-pointer hover:bg-muted/50"}`}
-                onClick={readOnly ? undefined : () => fileInputRef.current?.click()}
+                className={`h-16 w-16 rounded-lg border border-dashed border-muted-foreground/50 flex items-center justify-center bg-background overflow-hidden transition-colors ${formLocked ? "cursor-default" : "cursor-pointer hover:bg-muted/50"}`}
+                onClick={formLocked ? undefined : () => fileInputRef.current?.click()}
               >
                 {logoSrc ? (
                   <img src={logoSrc} alt="Logo" className="h-full w-full object-cover" />
@@ -2516,7 +2540,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   <Upload className="h-6 w-6 text-muted-foreground" />
                 )}
               </div>
-              {!readOnly && (logoFile || logoUrl) && (
+              {!formLocked && (logoFile || logoUrl) && (
                 <button
                   type="button"
                   onClick={handleRemoveLogo}
@@ -2585,7 +2609,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
           <div className="relative" ref={containerRef}>
             <FileMentionDropdown
-              show={fileMention.showFilePicker}
+              show={fileMention.showFilePicker && !formLocked}
               isLoading={fileMention.isLoadingFiles}
               filteredFiles={fileMention.filteredFiles}
               selectedFileIndex={fileMention.selectedFileIndex}
@@ -2603,7 +2627,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             >
               <div
                 ref={instructionsRef}
-                contentEditable={!isOptimizing && !readOnly}
+                contentEditable={!isOptimizing && !formLocked}
                 className="h-[220px] min-h-[150px] max-h-[520px] w-full rounded-md bg-transparent px-3 py-2 font-mono text-sm outline-none overflow-y-auto resize-y break-words whitespace-pre-wrap text-left"
                 onInput={handleInstructionsInput}
                 onKeyDown={fileMention.handleKeyDown}
@@ -2733,6 +2757,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             ))}
           </div>
           <p className="text-xs text-muted-foreground">{t("builds.configForm.reasoningEffort.note")}</p>
+          <p className="text-xs text-muted-foreground" data-testid="model-call-settings-scope">
+            {t("builds.configForm.modelCallSettingsScope")}
+          </p>
           {reasoningEffortConflict && (
             <p className="text-xs text-destructive" role="alert" data-testid="reasoning-effort-conflict">
               {t("builds.configForm.reasoningEffort.conflict")}
@@ -2765,7 +2792,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               </div>
               <Select
                 value={modelConfig.general?.toString() || ""}
-                disabled={readOnly}
+                disabled={formLocked}
                 onValueChange={(value) => setModelConfig(prev => ({
                   ...prev,
                   general: value ? Number(value) : null
@@ -2810,7 +2837,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.small_fast?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       small_fast: value ? Number(value) : null
@@ -2830,7 +2857,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.visual?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       visual: value ? Number(value) : null
@@ -2850,7 +2877,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.compact?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       compact: value ? Number(value) : null
@@ -2920,7 +2947,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             }}
             options={kbOptions}
             placeholder={t("builds.configForm.knowledgeBase.placeholder")}
-            disabled={readOnly}
+            disabled={formLocked}
           />
           {/* The picker stays mounted so saved KBs remain visible; a reload
               after creating a KB keeps the loaded list without a status line. */}
@@ -2961,7 +2988,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               onValuesChange={setSelectedSkills}
               options={skillOptions}
               placeholder={t("builds.configForm.skills.placeholder")}
-              disabled={readOnly}
+              disabled={formLocked}
             />
           ) : (
             <BuilderListStatus status={skillsStatus} onRetry={retrySkills}>
@@ -3004,7 +3031,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               onValuesChange={setSelectedToolCategories}
               options={toolCategoryOptions}
               placeholder={t("builds.configForm.tools.placeholder")}
-              disabled={readOnly}
+              disabled={formLocked}
             />
           ) : (
             <BuilderListStatus status={toolsStatus} onRetry={retryTools}>
@@ -3283,7 +3310,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         <div className={getConfigSectionClasses(false)}>
           <AgentSshBindings
             agentId={localAgentId}
-            readOnly={readOnly}
+            readOnly={formLocked}
             onCount={handleSshBindingCount}
           />
         </div>
@@ -3344,7 +3371,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             <div className="text-xs text-muted-foreground mb-2">
               {t("builds.configForm.ownership.hint")}
             </div>
-            <SelectRadix value={ownership} onValueChange={(v) => setOwnership(v as "personal" | "team")}>
+            <SelectRadix disabled={formLocked} value={ownership} onValueChange={(v) => setOwnership(v as "personal" | "team")}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
@@ -3360,7 +3387,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 <div className="text-xs text-muted-foreground mb-2">
                   {t("builds.configForm.visibility.desc")}
                 </div>
-                <SelectRadix value={visibility} onValueChange={(v) => setVisibility(v as "team" | "admins")}>
+                <SelectRadix disabled={formLocked} value={visibility} onValueChange={(v) => setVisibility(v as "team" | "admins")}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
@@ -3409,7 +3436,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             executionMode={executionMode as "flash" | "balanced" | "think"}
             instructions={instructions}
             onInstructionsChange={setInstructions}
-            readOnly={readOnly}
+            readOnly={formLocked}
             kbSelected={selectedKbs}
             kbOptions={kbOptions}
             onKbChange={(values) => {

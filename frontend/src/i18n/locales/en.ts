@@ -3557,6 +3557,7 @@ Build when you need.`,
         optimizeSuccess: "Instructions optimized successfully",
         charCount: "Characters: {count}",
       },
+      modelCallSettingsScope: "Tool use and Reasoning effort apply to the model calls in which the agent works through a task step by step and answers (ReAct), including the steps of a plan. They do not apply to choosing how to handle a request, answers given directly at that point, planning, the final answer written after a plan finishes, or the platform's own checks and corrections.",
       toolChoice: {
         label: "Tool use",
         default: {

@@ -72,20 +72,61 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
-def _stdio_launch_identity(command: str, args: object, cwd: object) -> str | None:
-    """Canonical, non-secret launch identity of a stdio connection.
+def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
+    """Non-secret environment pairs that can select a stdio server's destination.
+
+    A stdio connector's destination is not always on its command line. The
+    Magento connector, for example, keeps ``MAGENTO_BASE_URL`` and
+    ``MAGENTO_STORE_CODE`` in its environment while ``MAGENTO_ACCESS_TOKEN``
+    carries the credential. Editing that origin or store must change the
+    connection identity, while rotating the token must keep it so an allow rule
+    survives the refresh.
+
+    Entries whose key :func:`_is_sensitive_runtime_key` already classifies as a
+    credential are excluded; every other pair is included verbatim, ordered by
+    key. Missing ``env`` means the row configures no environment and yields an
+    empty list. Evidence a launcher cannot receive -- a non-mapping ``env``, a
+    non-string key, or a non-string value -- returns ``None`` so the caller
+    withholds a reusable proof instead of hashing an approximation.
+    """
+
+    if env is None:
+        return []
+    if not isinstance(env, Mapping):
+        return None
+    pairs: list[list[str]] = []
+    for key, value in env.items():
+        if not isinstance(key, str) or not key:
+            return None
+        if not isinstance(value, str):
+            return None
+        if _is_sensitive_runtime_key(key):
+            continue
+        pairs.append([key, value])
+    pairs.sort(key=lambda pair: pair[0])
+    return pairs
+
+
+def _stdio_connection_identity(
+    command: str, args: object, cwd: object, env: object
+) -> str | None:
+    """Canonical, non-secret identity of a stdio connection.
 
     ``command``, the ordered ``args`` and ``cwd`` decide which server process
-    the launcher starts. The fields are encoded as one JSON array so their
-    boundaries are explicit: ``["a b"]`` and ``["a", "b"]`` cannot collide, and
-    a list and a tuple of the same strings produce the same digest.
+    the launcher starts; the non-secret ``env`` entries decide which destination
+    (origin, store view, tenant, workspace) that process talks to. The fields
+    are encoded as one JSON array so their boundaries are explicit:
+    ``["a b"]`` and ``["a", "b"]`` cannot collide, and a list and a tuple of the
+    same strings produce the same digest.
 
     ``None`` (or an absent key) means the default: no arguments, inherited
-    working directory. A raw string ``args`` is a sequence of characters, not
-    an argv, and a non-string entry or a non-path ``cwd`` cannot be proven to
-    be what the launcher receives, so all of those return ``None`` and the
-    caller falls back to one-time approval.
+    working directory, no environment configuration. A raw string ``args`` is a
+    sequence of characters, not an argv, and a non-string entry, a non-path
+    ``cwd``, or malformed ``env`` cannot be proven to be what the launcher
+    receives, so all of those return ``None`` and the caller falls back to
+    one-time approval.
     """
+
     if args is None:
         normalized_args: list[str] = []
     elif isinstance(args, (list, tuple)):
@@ -109,8 +150,11 @@ def _stdio_launch_identity(command: str, args: object, cwd: object) -> str | Non
             return None
     else:
         return None
+    non_secret_env = _stdio_non_secret_env_pairs(env)
+    if non_secret_env is None:
+        return None
     return json.dumps(
-        [command, normalized_args, normalized_cwd],
+        [command, normalized_args, normalized_cwd, non_secret_env],
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -125,21 +169,31 @@ def mcp_adapter_connection_fingerprint(
     mapping -- never from a fresh database read or model arguments -- and is
     computed from the active transport and what that transport runs:
 
-    * ``stdio`` hashes the launch identity: ``command``, the ordered ``args``
-      and ``cwd``. ``args`` are editable on the connector row and select the
-      package or entry point the launcher starts, so two rows that differ only
-      in ``args`` are different servers, not the same identity. A connector
-      row edited from a remote transport to stdio can keep a stale ``url``;
-      the launch identity, not the leftover URL, is what runs.
+    * ``stdio`` hashes the launch and destination identity: ``command``, the
+      ordered ``args``, ``cwd`` and the non-secret ``env`` pairs. ``args`` are
+      editable on the connector row and select the package or entry point the
+      launcher starts, so two rows that differ only in ``args`` are different
+      servers, not the same identity. ``env`` can select the *destination* the
+      started server talks to -- an origin, store view, tenant, workspace or
+      region -- even when ``command``, ``args`` and ``cwd`` are unchanged, as
+      the Magento connector's ``MAGENTO_BASE_URL`` and ``MAGENTO_STORE_CODE``
+      do, so those values are part of the identity too. A connector row edited
+      from a remote transport to stdio can keep a stale ``url``; the launch and
+      destination identity, not the leftover URL, is what runs.
     * A remote transport (``sse``, ``streamable_http``, ``websocket``) hashes
       the ``url``.
 
-    Header values, ``env`` values, auth configuration, refresh callbacks, tool
-    arguments and stdio fields that do not select the server process
-    (``encoding``, ``encoding_error_handler``, ``session_kwargs``,
-    ``sandbox_required``) are excluded entirely, so rotating a credential
-    carried in a header or an environment variable keeps the same identity and
-    a host can keep an allow rule across that refresh.
+    Header values, credential-shaped ``env`` entries, auth configuration,
+    refresh callbacks, tool arguments and stdio fields that do not select the
+    server process or its destination (``encoding``,
+    ``encoding_error_handler``, ``session_kwargs``, ``sandbox_required``) are
+    excluded entirely. An ``env`` key counts as a credential when
+    :func:`_is_sensitive_runtime_key` -- the classifier the runtime redactor
+    uses -- recognizes it (``*_TOKEN``, ``*_SECRET``, ``*_API_KEY``,
+    ``PASSWORD``, ...), so rotating such a credential keeps the same identity
+    and a host can keep an allow rule across that refresh. A non-secret
+    destination value is not excluded: editing it changes the identity and
+    falls back to one-time approval.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -152,20 +206,35 @@ def mcp_adapter_connection_fingerprint(
       host config builder from the resolved catalog app; its fingerprint is
       ``builtin:<catalog app_id>``, matching the standing allow-rule contract.
     * Every other connection hashes the active transport plus its endpoint (a
-      remote ``url``) or canonical launch array (stdio). Missing or malformed
+      remote ``url``) or canonical stdio identity. Missing or malformed
       transport/endpoint/launch evidence -- including stdio ``args`` that are
-      not a list/tuple of strings -- returns ``None`` so callers fail closed to
-      one-time approval.
+      not a list/tuple of strings and an ``env`` that is not a mapping of
+      strings -- returns ``None`` so callers fail closed to one-time approval.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must select the
-    endpoint by the same active transport and hash the same stdio launch fields
-    (``command``, ordered ``args`` and ``cwd``). The staged ``xagent-saas``
-    approval ledger (``xorbitsai/xagent-saas#4218``) hashes the stored ``url``
-    first and needs that follow-up: after a remote-to-stdio edit the row can
-    retain the old URL, and an ``args`` edit is invisible to a command-only
-    digest, so either case would not match a freshly built adapter until the
-    host shares this algorithm.
+    endpoint by the same active transport and hash the same stdio fields
+    (``command``, ordered ``args``, ``cwd`` and the same non-secret ``env``
+    pairs). The staged ``xagent-saas`` approval ledger
+    (``xorbitsai/xagent-saas#4218``) hashes the stored ``url`` first and needs
+    that follow-up: after a remote-to-stdio edit the row can retain the old
+    URL, and an ``args`` or destination-``env`` edit is invisible to a
+    command-only digest, so either case would not match a freshly built adapter
+    until the host shares this algorithm.
+
+    Cutover
+    -------
+    This digest is not compatible with the one in the preceding release. That
+    version hashed ``transport`` plus ``[command, args, cwd]`` for stdio, so
+    every ordinary stdio fingerprint changes here even when the command, args
+    and cwd did not, and a destination-``env`` edit changes it as well. A host
+    that persists and compares fingerprints must recompute them with this
+    algorithm; comparing a stored value from the old layout must keep failing
+    closed to one-time approval. That failure is the intended upgrade behavior,
+    not a regression: the old value does not describe the connection this
+    release dispatches, and accepting it would reintroduce the destination
+    defect this contract exists to prevent. The staged SaaS ledger consumer
+    inherits the same cutover together with the parity change above.
     """
 
     if not isinstance(connection, Mapping):
@@ -185,12 +254,15 @@ def mcp_adapter_connection_fingerprint(
         command = connection.get("command")
         if not isinstance(command, str) or not command.strip():
             return None
-        launch = _stdio_launch_identity(
-            command, connection.get("args"), connection.get("cwd")
+        connection_identity = _stdio_connection_identity(
+            command,
+            connection.get("args"),
+            connection.get("cwd"),
+            connection.get("env"),
         )
-        if launch is None:
+        if connection_identity is None:
             return None
-        digest_input = f"{transport}\n{launch}"
+        digest_input = f"{transport}\n{connection_identity}"
     else:
         url = connection.get("url")
         if not isinstance(url, str) or not url.strip():

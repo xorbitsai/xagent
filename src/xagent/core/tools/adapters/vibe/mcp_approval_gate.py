@@ -85,13 +85,19 @@ incorrectness rather than an error.
    The gate also binds the authorized ``adapter_connection_fingerprint`` across
    the dispatch it covers, for the initial allow and for replay, and the MCP
    adapter refuses a connection whose fingerprint differs before it dispatches.
-   A 401 retry that refreshes credentials for the *same* transport/endpoint
-   keeps the fingerprint and is allowed; a retry or resume that would dispatch
-   on a replacement endpoint is refused instead of succeeding on a connection
-   no decision covered. That refusal only stops the dispatch; it never grants
-   or renews approval. When the adapter cannot prove an identity, the value is
-   ``None`` and the host remains responsible for keeping that call on the
-   one-time approval path.
+   For stdio the proof covers the command, ordered args, cwd and the non-secret
+   destination environment (origin, store view, tenant, workspace), while
+   credential-shaped env values stay excluded. A 401 retry that refreshes
+   credentials for the *same* transport, launch and destination keeps the
+   fingerprint and is allowed; a retry or resume that would dispatch on a
+   replacement endpoint is refused instead of succeeding on a connection no
+   decision covered. A fingerprint frozen by a release that predates the
+   current stdio layout also differs and must fall back to one-time approval;
+   see ``connector_runtime.mcp_adapter_connection_fingerprint``.
+   That refusal only stops the dispatch; it never grants or renews approval.
+   When the adapter cannot prove an identity, the value is ``None`` and the
+   host remains responsible for keeping that call on the one-time approval
+   path.
 
 Host integration: which ``task_source`` to register
 ---------------------------------------------------

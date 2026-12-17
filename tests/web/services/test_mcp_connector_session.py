@@ -206,6 +206,28 @@ def _connect_remote_oauth(db, user: User) -> MCPServer:
     return server
 
 
+def _connect_magento(
+    db, user: User, *, base_url: str = "https://store-one.example.test"
+) -> MCPServer:
+    """A key-based Magento connector whose destination lives in user env."""
+
+    server, _ = _ensure_catalog_app_server(db, "magento")
+    _link(
+        db,
+        user,
+        server,
+        is_owner=False,
+        env=encrypt_env_dict(
+            {
+                "MAGENTO_BASE_URL": base_url,
+                "MAGENTO_STORE_CODE": "default",
+                "MAGENTO_ACCESS_TOKEN": "magento-token",
+            }
+        ),
+    )
+    return server
+
+
 def _connect_plain_stdio(db, user: User) -> MCPServer:
     server = MCPServer.from_config(
         {
@@ -305,18 +327,76 @@ async def test_plain_stdio_connector_fingerprint_covers_the_launch_arguments(
 
     connection = await _assert_task_parity(db, user, server, monkeypatch)
 
-    launch = json.dumps(
-        [connection["command"], connection["args"], None],
+    destination_env = [
+        ["CUSTOM_SETTING", "on"],
+        ["XAGENT_MCP_CALLER_ID", str(user.id)],
+    ]
+    identity = json.dumps(
+        [connection["command"], connection["args"], None, destination_env],
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    expected = hashlib.sha256(f"stdio\n{launch}".encode()).hexdigest()
+    expected = hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
     assert connection["command"] == server.command
     assert mcp_adapter_connection_fingerprint(connection) == expected
     # ``args`` select the server the launcher starts, so editing them is a
     # different connection identity even on the same row.
     changed = {**connection, "args": [*connection["args"], "--different-target"]}
     assert mcp_adapter_connection_fingerprint(changed) != expected
+    # The non-secret env the runtime actually delivers is part of the proof:
+    # editing a destination value changes it, rotating a credential value does
+    # not.
+    edited = {
+        **connection,
+        "env": {**connection["env"], "CUSTOM_SETTING": "off"},
+    }
+    assert mcp_adapter_connection_fingerprint(edited) != expected
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "SERVICE_TOKEN": "rotated"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
+
+
+@pytest.mark.asyncio
+async def test_magento_store_edit_changes_the_proof_but_a_token_rotation_does_not(
+    db_users, monkeypatch
+):
+    db, user, _ = db_users
+    server = _connect_magento(db, user)
+
+    connection = await _assert_task_parity(db, user, server, monkeypatch)
+
+    destination_env = [
+        ["MAGENTO_BASE_URL", "https://store-one.example.test"],
+        ["MAGENTO_STORE_CODE", "default"],
+        ["XAGENT_MCP_CALLER_ID", str(user.id)],
+    ]
+    identity = json.dumps(
+        [connection["command"], connection["args"], None, destination_env],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    expected = hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+
+    # Reconnecting the same user on the same row to rotate only the token
+    # keeps the destination, so the proof (and its allow rule) survives.
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "MAGENTO_ACCESS_TOKEN": "rotated-token"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
+
+    # Editing the store origin is a new destination under an identical launch.
+    edited = {
+        **connection,
+        "env": {
+            **connection["env"],
+            "MAGENTO_BASE_URL": "https://store-two.example.test",
+        },
+    }
+    assert mcp_adapter_connection_fingerprint(edited) != expected
 
 
 @pytest.mark.asyncio

@@ -165,15 +165,21 @@ def _expected_stdio_fingerprint(
     command: str,
     args: list[str] | tuple[str, ...] | None = None,
     cwd: str | None = None,
+    destination_env: list[tuple[str, str]] | None = None,
 ) -> str:
-    """The documented stdio launch encoding: one JSON array, no whitespace."""
+    """The documented stdio identity: one JSON array, no whitespace."""
 
-    launch = json.dumps(
-        [command, list(args or ()), cwd],
+    identity = json.dumps(
+        [
+            command,
+            list(args or ()),
+            cwd,
+            [list(pair) for pair in destination_env or ()],
+        ],
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    return hashlib.sha256(f"stdio\n{launch}".encode()).hexdigest()
+    return hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
 
 
 def test_gated_call_identity_fields_are_optional_and_backward_compatible() -> None:
@@ -360,6 +366,87 @@ def test_stdio_fingerprint_includes_cwd_and_excludes_credentials() -> None:
     assert mcp_adapter_connection_fingerprint(with_credentials) == first
 
 
+def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
+    """A Magento store edit and a token-only rotation must differ."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.web.tools.mcp.magento"],
+        "env": {
+            "MAGENTO_BASE_URL": "https://store-one.example.test",
+            "MAGENTO_STORE_CODE": "default",
+            "MAGENTO_ACCESS_TOKEN": "token-one",
+            "XAGENT_MCP_CALLER_ID": "41",
+        },
+    }
+    destination_env = [
+        ("MAGENTO_BASE_URL", "https://store-one.example.test"),
+        ("MAGENTO_STORE_CODE", "default"),
+        ("XAGENT_MCP_CALLER_ID", "41"),
+    ]
+    first = mcp_adapter_connection_fingerprint(connection)
+    assert first == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "xagent.web.tools.mcp.magento"],
+        None,
+        destination_env,
+    )
+
+    # Rotating the credential is a refresh of the same destination, so the
+    # earlier approval still covers the call and keeps its allow rule.
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "MAGENTO_ACCESS_TOKEN": "token-two"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == first
+
+    # The origin and the store view both select where the same launcher sends
+    # the call. Editing either must not reuse the earlier approval.
+    for key, value in (
+        ("MAGENTO_BASE_URL", "https://store-two.example.test"),
+        ("MAGENTO_STORE_CODE", "wholesale"),
+    ):
+        edited = {**connection, "env": {**connection["env"], key: value}}
+        changed = mcp_adapter_connection_fingerprint(edited)
+        assert changed is not None and changed != first
+
+    # Neither the destination nor the credential is emitted in the clear.
+    assert "store-one" not in str(first)
+    assert "token-one" not in str(first)
+
+
+def test_stdio_destination_env_is_ordered_and_stable() -> None:
+    base = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "server"],
+        "env": {
+            "STORE": "one",
+            "REGION": "eu",
+            "SERVICE_TOKEN": "secret-a",
+        },
+    }
+    expected = _expected_stdio_fingerprint(
+        "python", ["-m", "server"], None, [("REGION", "eu"), ("STORE", "one")]
+    )
+    assert mcp_adapter_connection_fingerprint(base) == expected
+
+    # A dict order change is not an identity change, and a credential-shaped
+    # key neither enters the digest nor changes it when rotated.
+    reordered = {
+        **base,
+        "env": {"SERVICE_TOKEN": "secret-b", "STORE": "one", "REGION": "eu"},
+    }
+    assert mcp_adapter_connection_fingerprint(reordered) == expected
+
+    # A non-secret value is part of the digest even when its key is unrelated
+    # to Magento: every such value can select the destination, so the proof
+    # cannot pick and choose.
+    changed = {**base, "env": {**base["env"], "REGION": "us"}}
+    assert mcp_adapter_connection_fingerprint(changed) != expected
+
+
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
     stale_url = "https://mcp.example.test/old-remote"
     # A row edited from a remote transport to stdio can keep the old URL. The
@@ -442,6 +529,11 @@ def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
         {"transport": "stdio", "command": "python", "args": ["-m", 1]},
         {"transport": "stdio", "command": "python", "args": {"-m": "server"}},
         {"transport": "stdio", "command": "python", "cwd": 42},
+        {"transport": "stdio", "command": "python", "env": "FOO=bar"},
+        {"transport": "stdio", "command": "python", "env": ["FOO=bar"]},
+        {"transport": "stdio", "command": "python", "env": {"FOO": 1}},
+        {"transport": "stdio", "command": "python", "env": {1: "one"}},
+        {"transport": "stdio", "command": "python", "env": {"": "blank"}},
         {BUILTIN_OAUTH_APP_ID_KEY: ""},
         {BUILTIN_OAUTH_APP_ID_KEY: "   "},
         {BUILTIN_OAUTH_APP_ID_KEY: 42},
@@ -965,6 +1057,42 @@ def _refreshing_connection(refreshed_url: str) -> dict[str, Any]:
     return connection
 
 
+_STDIO_STORE_ONE = "https://store-one.example.test"
+_STDIO_STORE_TWO = "https://store-two.example.test"
+
+
+def _magento_connection(base_url: str, token: str) -> dict[str, Any]:
+    """A Magento-shaped stdio connection whose destination is in its env."""
+
+    return {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.web.tools.mcp.magento"],
+        "env": {
+            "MAGENTO_BASE_URL": base_url,
+            "MAGENTO_STORE_CODE": "default",
+            "MAGENTO_ACCESS_TOKEN": token,
+        },
+    }
+
+
+def _refreshing_stdio_connection(refreshed: dict[str, Any]) -> dict[str, Any]:
+    """A Magento connection whose 401 refresh hands back ``refreshed``."""
+
+    connection = _magento_connection(_STDIO_STORE_ONE, "token-one")
+    connection[mcp_adapter_module._RUNTIME_CONNECTION_REFRESH_KEY] = lambda: refreshed
+    return connection
+
+
+def _expected_magento_fingerprint(base_url: str) -> str:
+    return _expected_stdio_fingerprint(
+        "python",
+        ["-m", "xagent.web.tools.mcp.magento"],
+        None,
+        [("MAGENTO_BASE_URL", base_url), ("MAGENTO_STORE_CODE", "default")],
+    )
+
+
 @pytest.mark.asyncio
 async def test_gated_same_identity_credential_refresh_is_dispatched(
     registrations: list[Any],
@@ -1036,6 +1164,92 @@ async def test_gated_changed_endpoint_retry_is_refused(
     assert [connection["url"] for connection in connector.connections] == [
         _CONNECTION_URL
     ]
+    assert len(connector.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_gated_stdio_token_rotation_is_dispatched(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stdio credential refresh keeps the destination, so the retry runs."""
+
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    adapter = _build_mcp_tool_adapter(
+        "magento",
+        _refreshing_stdio_connection(
+            _magento_connection(_STDIO_STORE_ONE, "token-two")
+        ),
+        _mcp_tool("list-products"),
+    )
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # The destination is unchanged; only the token rotated, which the proof
+    # excludes, so the retried call still runs on the refreshed credential.
+    assert result["is_error"] is False
+    assert [
+        connection["env"]["MAGENTO_ACCESS_TOKEN"]
+        for connection in connector.connections
+    ] == ["token-one", "token-two"]
+    assert [
+        connection["env"]["MAGENTO_BASE_URL"]
+        for connection in connector.connections
+    ] == [_STDIO_STORE_ONE, _STDIO_STORE_ONE]
+    assert len(connector.calls) == 2
+    (call,) = seen
+    assert call.adapter_connection_fingerprint == _expected_magento_fingerprint(
+        _STDIO_STORE_ONE
+    )
+
+
+@pytest.mark.asyncio
+async def test_gated_stdio_store_edit_retry_is_refused(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store edit on the same launch is a destination the approval did not cover."""
+
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    adapter = _build_mcp_tool_adapter(
+        "magento",
+        _refreshing_stdio_connection(
+            _magento_connection(_STDIO_STORE_TWO, "token-one")
+        ),
+        _mcp_tool("list-products"),
+    )
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # Command, args and cwd are identical and only the destination env moved,
+    # so the earlier approval for store one must not carry the call to store
+    # two. The replacement is never dialed.
+    assert result["is_error"] is True
+    assert _result_text(result) == (
+        mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
+    )
+    assert [
+        connection["env"]["MAGENTO_BASE_URL"]
+        for connection in connector.connections
+    ] == [_STDIO_STORE_ONE]
     assert len(connector.calls) == 1
 
 
@@ -1130,6 +1344,64 @@ async def test_resume_uses_rebuilt_target_identity_not_pause_time_evidence(
     assert replay.adapter_connection_fingerprint == rebuilt_fingerprint
     assert rebuilt_target.calls == [{"text": "ok"}]
     assert paused_target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_stdio_resume_reports_the_rebuilt_destination_to_the_host(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store edit is visible in the resume-time proof, not the paused one."""
+
+    connector = _RecordingConnector(monkeypatch)
+    paused_adapter = _build_mcp_tool_adapter(
+        "magento",
+        _magento_connection(_STDIO_STORE_ONE, "token-one"),
+        _mcp_tool("list-products"),
+    )
+    paused_calls: list[GatedCall] = []
+    resumed: list[str | None] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        paused_calls.append(call)
+        return GateDecision.require_approval("host-store-edit")
+
+    async def resume(
+        *,
+        executor: Any,
+        adapter_connection_fingerprint: str | None = None,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        resumed.append(adapter_connection_fingerprint)
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    paused_tool = gate_mcp_tools([paused_adapter], connection={"id": 41})[0]
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await paused_tool.run_json_async({"text": "hi"})
+        # Resume through a rebuilt adapter for the same row, launch and token
+        # whose destination env now names another store.
+        rebuilt_adapter = _build_mcp_tool_adapter(
+            "magento",
+            _magento_connection(_STDIO_STORE_TWO, "token-one"),
+            _mcp_tool("list-products"),
+        )
+        rebuilt_tool = gate_mcp_tools([rebuilt_adapter], connection={"id": 41})[0]
+        result = await rebuilt_tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    expected_paused = _expected_magento_fingerprint(_STDIO_STORE_ONE)
+    expected_rebuilt = _expected_magento_fingerprint(_STDIO_STORE_TWO)
+    assert result is not None and result.status == "succeeded"
+    (paused_call,) = paused_calls
+    assert paused_call.adapter_connection_fingerprint == expected_paused
+    # The host compares this resume-time value with the row it froze at
+    # approval; the edited store no longer matches and must re-enter approval.
+    assert resumed == [expected_rebuilt]
+    assert expected_rebuilt != expected_paused
+    assert len(connector.calls) == 1
 
 
 # --------------------------------------------------------------------------

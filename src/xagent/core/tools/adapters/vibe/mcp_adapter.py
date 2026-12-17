@@ -2654,14 +2654,17 @@ class MCPToolAdapter(AbstractBaseTool):
         Computed live from the adapter's retained connection mapping, so a
         connection edit the adapter sees is reflected immediately and no fresh
         database lookup can substitute the configured row for the live adapter.
-        The endpoint is selected by the active transport, and a stdio launch
-        hashes its command, ordered args and cwd, so neither a stale field nor
-        an edited launch argument can stand in for the connection that runs.
+        The endpoint is selected by the active transport. A stdio connection
+        hashes its command, ordered args, cwd and non-secret destination env
+        (origin, store view, tenant) while excluding credential-shaped env
+        values, so neither a stale field nor an edited launch or destination
+        value can stand in for the connection that runs.
 
         A gated dispatch is constrained to this value, including an auth retry
         and a resumed replay: :meth:`_unapproved_connection_result` refuses a
         replacement connection, while a credential refresh that keeps the
-        transport and endpoint keeps this fingerprint and is allowed.
+        transport, launch and destination keeps this fingerprint and is
+        allowed.
         """
 
         return mcp_adapter_connection_fingerprint(self.connection)

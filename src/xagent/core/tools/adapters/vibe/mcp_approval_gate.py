@@ -60,6 +60,18 @@ incorrectness rather than an error.
    ledger froze at approval time, and refuse on mismatch. Until it does, the
    "approved call == executed call" property is *not* enforced anywhere.
 
+3. **Re-validate the lossless adapter identity on resume when available.** The
+   initial :class:`GatedCall` carries optional ``adapter_operation_id`` and
+   ``adapter_connection_fingerprint`` evidence. A resume hook whose signature
+   accepts either keyword (explicitly or through ``**kwargs``) receives the same
+   values under those keyword names, and :class:`MCPApprovalReplayContext`
+   publishes them inside the replayed call. Both default to ``None`` and stay
+   ``None`` when the wrapped adapter could not prove them (legacy or missing
+   evidence); a host must compare the values against its frozen row and keep the
+   one-time approval path on a mismatch or missing proof, never infer identity
+   from the model-facing ``tool_name``. Hooks that accept neither keyword keep
+   the previous call shape for backward compatibility.
+
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
 The ``"slack"`` example above is deliberately a *host-stamped* value, not one
@@ -402,6 +414,11 @@ class MCPApprovalReplayContext:
     interaction_id: str
     arguments_sha256: str
     execution_context: ToolCallExecutionContext
+    # Optional lossless adapter identity re-published during replay. Both are
+    # None for legacy callers or when the wrapped adapter cannot prove them;
+    # a host that re-validates a resumed call must fail closed on missing proof.
+    adapter_operation_id: str | None = None
+    adapter_connection_fingerprint: str | None = None
 
 
 class MCPApprovalReplayExecutor:
@@ -713,6 +730,46 @@ def _ensure_awaitable(returned: Any) -> Any:
     if not inspect.isawaitable(returned):
         raise TypeError("MCP approval gate hooks must be async")
     return returned
+
+
+def _resume_hook_identity_kwargs(
+    hook: GateResumeHook,
+    *,
+    adapter_operation_id: str | None,
+    adapter_connection_fingerprint: str | None,
+) -> dict[str, str | None]:
+    """Identity keywords to pass to a resume hook without breaking old signatures.
+
+    A hook receives the optional values when it names them explicitly or accepts
+    ``**kwargs``. Older hooks that accept neither keep their existing call shape;
+    a hook with an uninspectable callable signature is treated as legacy.
+    """
+
+    try:
+        parameters = tuple(inspect.signature(hook).parameters.values())
+    except (TypeError, ValueError):
+        return {}
+    accepts_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
+    )
+    accepted_names = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }
+    }
+    values = {
+        "adapter_operation_id": adapter_operation_id,
+        "adapter_connection_fingerprint": adapter_connection_fingerprint,
+    }
+    return {
+        name: value
+        for name, value in values.items()
+        if accepts_kwargs or name in accepted_names
+    }
 
 
 async def _call_async_hook(
@@ -1276,6 +1333,19 @@ class MCPApprovalGateTool(AbstractBaseTool):
             return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
 
         connector_ref = self._connector_ref
+        try:
+            adapter_operation_id = self.adapter_operation_id
+            adapter_connection_fingerprint = self.adapter_connection_fingerprint
+        except Exception:
+            logger.warning(
+                "MCP approval resume failed to read adapter identity; refusing dispatch. "
+                "tool=%s task_id=%s tool_call_id=%s",
+                self.name,
+                context.task_id,
+                context.tool_call_id,
+                exc_info=True,
+            )
+            return ToolInteractionSettlement.failed(result=dict(_GATE_FAILURE))
         used = False
 
         async def execute(arguments: Mapping[str, Any]) -> Any:
@@ -1288,13 +1358,15 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 tool_name=self.name,
                 arguments=arguments,
                 execution_context=context,
-                adapter_operation_id=self.adapter_operation_id,
-                adapter_connection_fingerprint=self.adapter_connection_fingerprint,
+                adapter_operation_id=adapter_operation_id,
+                adapter_connection_fingerprint=adapter_connection_fingerprint,
             )
             replay = MCPApprovalReplayContext(
                 interaction_id=host_interaction_id,
                 arguments_sha256=canonical.arguments_sha256,
                 execution_context=context,
+                adapter_operation_id=canonical.adapter_operation_id,
+                adapter_connection_fingerprint=canonical.adapter_connection_fingerprint,
             )
             token = _CURRENT_REPLAY_CONTEXT.set(replay)
             try:
@@ -1313,6 +1385,11 @@ class MCPApprovalGateTool(AbstractBaseTool):
         )
 
         try:
+            identity_kwargs = _resume_hook_identity_kwargs(
+                registration.resume,
+                adapter_operation_id=adapter_operation_id,
+                adapter_connection_fingerprint=adapter_connection_fingerprint,
+            )
             result = await _call_resume_hook(
                 registration.resume,
                 registration.timeout_seconds,
@@ -1324,6 +1401,7 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 tool_name=self.name,
                 execution_context=context,
                 executor=executor,
+                **identity_kwargs,
             )
             if not isinstance(result, ToolInteractionSettlement):
                 raise TypeError(

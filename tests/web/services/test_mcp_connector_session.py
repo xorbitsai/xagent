@@ -7,6 +7,7 @@ connection each hands to the MCP loader.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from xagent.builtin_identity import owned_catalog_marker
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
     ConnectorRef,
+    mcp_adapter_connection_fingerprint,
 )
 from xagent.core.tools.adapters.vibe.mcp_adapter import (
     MCPFailurePhase,
@@ -290,6 +292,43 @@ async def test_builtin_oauth_connector_starts_with_the_users_token(
     assert connection["args"] == ["-m", "xagent.web.tools.mcp.github"]
     assert connection["env"]["GITHUB_ACCESS_TOKEN"] == "gh-token"
     assert connection[BUILTIN_OAUTH_APP_ID_KEY] == "github"
+    assert mcp_adapter_connection_fingerprint(connection) == "builtin:github"
+
+
+@pytest.mark.asyncio
+async def test_plain_stdio_connector_fingerprint_matches_4218_endpoint_algorithm(
+    db_users, monkeypatch
+):
+    db, user, _ = db_users
+    server = _connect_plain_stdio(db, user)
+
+    connection = await _assert_task_parity(db, user, server, monkeypatch)
+
+    expected = hashlib.sha256(f"stdio\n{server.command}".encode()).hexdigest()
+    assert connection["command"] == server.command
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport", "url"),
+    [
+        ("streamable_http", "https://mcp.example.test/mcp"),
+        ("sse", "https://mcp.example.test/sse"),
+    ],
+)
+async def test_plain_remote_connector_fingerprint_matches_4218_endpoint_algorithm(
+    db_users, monkeypatch, transport, url
+):
+    db, user, _ = db_users
+    server = _connect_plain_remote(db, user, transport=transport, url=url)
+
+    connection = await _assert_task_parity(db, user, server, monkeypatch)
+
+    expected = hashlib.sha256(f"{transport}\n{url}".encode()).hexdigest()
+    assert connection["transport"] == transport
+    assert connection["url"] == url
+    assert mcp_adapter_connection_fingerprint(connection) == expected
 
 
 @pytest.mark.asyncio

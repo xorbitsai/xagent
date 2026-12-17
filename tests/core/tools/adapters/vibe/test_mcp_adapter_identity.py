@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+from mcp.types import CallToolResult
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel
 
+from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_module
 from xagent.core.tools.adapters.vibe.sandboxed_tool import (
     sandboxed_tool_wrapper as wrapper_module,
@@ -25,11 +28,17 @@ from xagent.core.tools.adapters.vibe.mcp_adapter import _build_mcp_tool_adapter
 from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
     GatedCall,
     GateDecision,
+    MCPApprovalReplayContext,
     ToolCallExecutionContext,
+    ToolInteractionSettlement,
     bind_tool_call_execution_context,
+    current_mcp_approval_replay_context,
     gate_mcp_tools,
     register_mcp_approval_gate,
     unregister_mcp_approval_gate,
+)
+from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
+    OutputFilteredToolWrapper,
 )
 from xagent.core.tools.adapters.vibe.sandboxed_tool.sandbox_config import SandboxConfig
 from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
@@ -51,6 +60,7 @@ class _FakeTarget(AbstractBaseTool):
         self._operation_id = operation_id
         self._connection_fingerprint = connection_fingerprint
         self.calls: list[dict[str, Any]] = []
+        self.replay_contexts: list[Any] = []
         self._metadata = ToolMetadata(name=self.name)
 
     @property
@@ -85,6 +95,7 @@ class _FakeTarget(AbstractBaseTool):
 
     async def run_json_async(self, args: Mapping[str, Any]) -> Any:
         self.calls.append(dict(args))
+        self.replay_contexts.append(current_mcp_approval_replay_context())
         return {"success": True}
 
 
@@ -112,11 +123,11 @@ def registrations() -> list[Any]:
         unregister_mcp_approval_gate(handle)
 
 
-def _register(registrations: list[Any], gate: Any) -> None:
+def _register(
+    registrations: list[Any], gate: Any, resume: Any = _unused_resume
+) -> None:
     registrations.append(
-        register_mcp_approval_gate(
-            task_source="slack", gate=gate, resume=_unused_resume
-        )
+        register_mcp_approval_gate(task_source="slack", gate=gate, resume=resume)
     )
 
 
@@ -446,3 +457,226 @@ async def test_gate_fails_closed_when_target_identity_accessor_raises(
     assert result["status"] == "error"
     assert seen == []
     assert target.calls == []
+
+
+def test_replay_context_identity_fields_default_none_for_legacy_construction() -> None:
+    replay = MCPApprovalReplayContext(
+        interaction_id="host-legacy",
+        arguments_sha256="a" * 64,
+        execution_context=_context(),
+    )
+    assert replay.adapter_operation_id is None
+    assert replay.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_name", ["save-file", "save_file"])
+async def test_raw_operation_id_is_the_wire_call_tool_name(
+    monkeypatch: pytest.MonkeyPatch, raw_name: str
+) -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeSession:
+        async def initialize(self) -> None:
+            return None
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any], **_: Any
+        ) -> CallToolResult:
+            captured.append((name, dict(arguments)))
+            return CallToolResult(content=[], isError=False)
+
+    @asynccontextmanager
+    async def fake_create_session(_connection: Any):
+        yield FakeSession()
+
+    monkeypatch.setattr(mcp_adapter_module, "create_session", fake_create_session)
+    adapter = _build_mcp_tool_adapter("docs", _custom_connection(), _mcp_tool(raw_name))
+
+    result = await adapter.run_json_async({"text": "hi"})
+
+    assert adapter.name == "mcp_docs_save_file"
+    assert adapter.adapter_operation_id == raw_name
+    assert captured == [(raw_name, {"text": "hi"})]
+    assert result["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_resume_carries_distinct_raw_operation_identity_and_replay_context(
+    registrations: list[Any],
+) -> None:
+    call_order: list[str] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        call_order.append("gate")
+        return GateDecision.require_approval(f"host-{len(call_order)}")
+
+    resumed: list[tuple[str, str | None, str | None]] = []
+
+    async def resume(
+        *,
+        interaction_id: str,
+        executor: Any,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        resumed.append(
+            (interaction_id, adapter_operation_id, adapter_connection_fingerprint)
+        )
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    dash = _FakeTarget(operation_id="save-file", connection_fingerprint="a" * 64)
+    underscore = _FakeTarget(operation_id="save_file", connection_fingerprint="a" * 64)
+    dash_tool = gate_mcp_tools([dash], connection={"id": 41})[0]
+    underscore_tool = gate_mcp_tools([underscore], connection={"id": 41})[0]
+
+    with bind_tool_call_execution_context(_context()):
+        dash_paused = await dash_tool.run_json_async({"text": "dash"})
+        underscore_paused = await underscore_tool.run_json_async({"text": "underscore"})
+        dash_result = await dash_tool.resume_user_interaction(
+            interaction_id=dash_paused["interaction_id"], response="approve"
+        )
+        underscore_result = await underscore_tool.resume_user_interaction(
+            interaction_id=underscore_paused["interaction_id"], response="approve"
+        )
+
+    assert dash_result is not None and dash_result.status == "succeeded"
+    assert underscore_result is not None and underscore_result.status == "succeeded"
+    assert resumed == [
+        ("host-1", "save-file", "a" * 64),
+        ("host-2", "save_file", "a" * 64),
+    ]
+    assert dash.replay_contexts[0].adapter_operation_id == "save-file"
+    assert dash.replay_contexts[0].adapter_connection_fingerprint == "a" * 64
+    assert underscore.replay_contexts[0].adapter_operation_id == "save_file"
+    assert underscore.replay_contexts[0].adapter_connection_fingerprint == "a" * 64
+    assert dash.calls == [{"text": "ok"}]
+    assert underscore.calls == [{"text": "ok"}]
+
+
+@pytest.mark.asyncio
+async def test_resume_missing_identity_reaches_decision_as_none(
+    registrations: list[Any],
+) -> None:
+    sentinel = object()
+    captured: dict[str, object] = {}
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("host-missing")
+
+    async def resume(
+        *,
+        executor: Any,
+        adapter_operation_id: object = sentinel,
+        adapter_connection_fingerprint: object = sentinel,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        captured["adapter_operation_id"] = adapter_operation_id
+        captured["adapter_connection_fingerprint"] = adapter_connection_fingerprint
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    target = _FakeTarget()
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await gated.run_json_async({"text": "hi"})
+        result = await gated.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert result is not None and result.status == "succeeded"
+    assert captured == {
+        "adapter_operation_id": None,
+        "adapter_connection_fingerprint": None,
+    }
+    replay = target.replay_contexts[0]
+    assert replay.adapter_operation_id is None
+    assert replay.adapter_connection_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_resume_hook_signature_without_identity_still_works(
+    registrations: list[Any],
+) -> None:
+    called: dict[str, object] = {}
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("host-legacy")
+
+    async def resume(
+        *,
+        interaction_id: str,
+        response: str,
+        connector_ref: Any,
+        tool_name: str,
+        execution_context: ToolCallExecutionContext,
+        executor: Any,
+    ) -> ToolInteractionSettlement:
+        called.update(
+            interaction_id=interaction_id,
+            response=response,
+            connector_ref=connector_ref,
+            tool_name=tool_name,
+            execution_context=execution_context,
+        )
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    target = _FakeTarget(operation_id="save-file", connection_fingerprint="b" * 64)
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await gated.run_json_async({"text": "hi"})
+        result = await gated.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert result is not None and result.status == "succeeded"
+    assert called["interaction_id"] == "host-legacy"
+    assert called["tool_name"] == "mcp_docs_save_file"
+    assert target.replay_contexts[0].adapter_operation_id == "save-file"
+    assert target.replay_contexts[0].adapter_connection_fingerprint == "b" * 64
+
+
+@pytest.mark.asyncio
+async def test_output_filtered_and_sandbox_wrapper_stacking_preserves_identity(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        wrapper_module, "resolve_sandbox_config", lambda _tool: SandboxConfig()
+    )
+    adapter = _build_mcp_tool_adapter(
+        "docs", _custom_connection(), _mcp_tool("save-file")
+    )
+    sandbox_wrapper = SandboxedToolWrapper(adapter, object())
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.deny(message="stop")
+
+    _register(registrations, gate)
+    # Production order: output filter wraps the gate wrapping the sandbox wrapper.
+    (gated,) = gate_mcp_tools([sandbox_wrapper], connection={"id": 41})
+    outer_filter = OutputFilteredToolWrapper(
+        gated, max_chars=10000, max_fields=100, max_recursion=10
+    )
+    with bind_tool_call_execution_context(_context()):
+        await outer_filter.run_json_async({"text": "hi"})
+    # Gate directly wraps an output-filtered sandbox wrapper.
+    filtered_sandbox = OutputFilteredToolWrapper(
+        sandbox_wrapper, max_chars=10000, max_fields=100, max_recursion=10
+    )
+    (gated_outer,) = gate_mcp_tools([filtered_sandbox], connection={"id": 41})
+    with bind_tool_call_execution_context(_context()):
+        await gated_outer.run_json_async({"text": "hi"})
+
+    assert len(seen) == 2
+    for call in seen:
+        assert call.tool_name == "mcp_docs_save_file"
+        assert call.adapter_operation_id == "save-file"
+        assert call.adapter_connection_fingerprint == _expected_custom_fingerprint()

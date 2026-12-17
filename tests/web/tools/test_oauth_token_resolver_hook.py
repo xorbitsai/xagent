@@ -15,6 +15,7 @@ from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
     ConnectorRuntimeError,
+    mcp_adapter_connection_fingerprint,
 )
 from xagent.core.tools.adapters.vibe.mcp_adapter import (
     MCPToolAdapter,
@@ -363,6 +364,7 @@ async def test_builtin_oauth_server_uses_stable_app_id_and_canonical_runtime_con
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "hook-token"
     assert "WRONG_TOKEN" not in configs[0]["config"]["env"]
     assert configs[0]["config"][BUILTIN_OAUTH_APP_ID_KEY] == "gmail"
+    assert mcp_adapter_connection_fingerprint(configs[0]["config"]) == "builtin:gmail"
 
 
 _GMAIL_LAUNCH_CONFIG = {

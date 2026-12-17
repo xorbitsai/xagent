@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from tests.shared.async_waits import DB_PROGRESS_TIMEOUT
 from xagent.core.execution_scope import ExecutionScope
+from xagent.core.tools.adapters.vibe.connector_runtime import BUILTIN_OAUTH_APP_ID_KEY
 from xagent.core.utils.encryption import encrypt_value
 from xagent.web import mcp_apps
 from xagent.web.api import mcp as mcp_api
@@ -1529,6 +1530,7 @@ async def test_actor_slack_missing_credential_uses_paired_trusted_grant(
     assert '"version":2' in serialized
     assert '"capabilities":["read"]' in serialized
     assert callable(configs[0]["config"][SLACK_ACTOR_RUNTIME_REFRESH_KEY])
+    assert configs[0]["config"][BUILTIN_OAUTH_APP_ID_KEY] == "slack"
 
 
 @pytest.mark.asyncio
@@ -1595,6 +1597,8 @@ async def test_actor_slack_invocation_refresh_keeps_actor_and_scope_isolated(
     assert [request.scope for request in seen] == [scope_a, scope_b, scope_a, scope_b]
     assert connection_a["env"]["SLACK_ACCESS_TOKEN"] == "token-turn-1-3"
     assert connection_b["env"]["SLACK_ACCESS_TOKEN"] == "token-turn-2-4"
+    assert connection_a[BUILTIN_OAUTH_APP_ID_KEY] == "slack"
+    assert connection_b[BUILTIN_OAUTH_APP_ID_KEY] == "slack"
     assert SLACK_ACTOR_RUNTIME_REFRESH_KEY not in connection_a
     assert SLACK_ACTOR_RUNTIME_REFRESH_KEY not in connection_b
 

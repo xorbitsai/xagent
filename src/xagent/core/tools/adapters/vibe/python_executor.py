@@ -5,9 +5,11 @@ Framework wrapper around the pure Python executor tool
 
 import asyncio
 import logging
-from typing import Any, Dict, Mapping, Optional, Type
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator, Mapping, Optional, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .....config import get_python_executor_timeout_seconds, in_sandbox_tool_runner
 from ....workspace import TaskWorkspace
@@ -24,18 +26,93 @@ from .sandboxed_tool.sandbox_config import sandbox_config
 
 logger = logging.getLogger(__name__)
 
+_REJECT_RAW_PYTHON_CONTROLS: ContextVar[bool] = ContextVar(
+    "xagent_reject_raw_python_controls", default=False
+)
+_ALLOWED_PYTHON_CONTROLS = frozenset("\t\r\n")
+_RAW_CONTROL_CHARACTER_MESSAGE = (
+    "Python source contains a raw C0 control character. Re-read the exact "
+    "original value (for example with json.dumps or repr) before retrying. "
+    "Do not simply delete the control character or keep the adjacent digits "
+    "in its place. If the value must contain a control character, write it "
+    'as a Python escape sequence in the source, for example "\\x19". '
+    "Tabs, carriage returns, and line feeds are allowed."
+)
+
+
+class RawPythonControlCharacterError(Exception):
+    """Raised when enabled control-character rejection finds raw C0 controls.
+
+    Kept outside ``ValueError``/``AssertionError`` on purpose: Pydantic wraps
+    those into a ``ValidationError`` whose default rendering echoes the input,
+    and the input is the Python source that must not leak.
+    """
+
+
+@contextmanager
+def reject_raw_python_controls() -> Iterator[None]:
+    """Reject raw C0 control characters in Python source in this context.
+
+    Disabled by default, so existing callers keep their current behavior.
+    The setting is scoped to the current context and task, restored on exit
+    (including exceptions), and nests safely.
+    """
+    token = _REJECT_RAW_PYTHON_CONTROLS.set(True)
+    try:
+        yield
+    finally:
+        _REJECT_RAW_PYTHON_CONTROLS.reset(token)
+
+
+def _raw_control_character_or_none(code: str) -> str | None:
+    for character in code:
+        if character not in _ALLOWED_PYTHON_CONTROLS and ord(character) < 0x20:
+            return character
+    return None
+
+
+def _reject_raw_python_controls_in_code(code: str) -> None:
+    if not _REJECT_RAW_PYTHON_CONTROLS.get():
+        return
+    if _raw_control_character_or_none(code) is not None:
+        raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
+
 
 class PythonExecutorFunctionTool(FunctionTool):
     """Python executor tool with CODE_EXECUTION category."""
 
     category = ToolCategory.CODE_EXECUTION
 
+    def _validate_python_arguments(self, args: Mapping[str, Any]) -> None:
+        # FunctionTool runs the wrapped callable in a fresh context, so check
+        # here, in the caller's context, before that context is dropped.
+        code = args.get("code")
+        if isinstance(code, str):
+            _reject_raw_python_controls_in_code(code)
+
+    def run_json_sync(self, args: Mapping[str, Any]) -> Any:
+        self._validate_python_arguments(args)
+        return super().run_json_sync(args)
+
+    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
+        self._validate_python_arguments(args)
+        return await super().run_json_async(args)
+
 
 class PythonExecutorArgs(BaseModel):
+    # A validation error must never echo the Python source it rejected.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     code: str = Field(description="Python code to execute")
     capture_output: bool = Field(
         default=True, description="Whether to capture stdout/stderr"
     )
+
+    @field_validator("code")
+    @classmethod
+    def _reject_hidden_controls(cls, value: str) -> str:
+        _reject_raw_python_controls_in_code(value)
+        return value
 
 
 class PythonExecutorResult(BaseModel):

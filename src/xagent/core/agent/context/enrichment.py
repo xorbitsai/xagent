@@ -4,11 +4,11 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Thread
 from typing import Any, Literal, cast
 
 from ...agent.trace import (
@@ -224,13 +224,56 @@ def hydrate_top_level_user_request(context: Any, root_context: Any) -> None:
 
 # Match the host's best-effort shared-memory budget for a live channel turn.
 # A synchronous store may outlive a cancelled await. Keep these workers off
-# the default executor and refuse excess work instead of queuing it.
+# the default executor, admit at most _CHANNEL_RECALL_WORKERS at a time, and
+# never queue excess work.
 _CHANNEL_RECALL_SECONDS = 1.5
 _CHANNEL_RECALL_WORKERS = 4
-_recall_pool = ThreadPoolExecutor(
-    max_workers=_CHANNEL_RECALL_WORKERS, thread_name_prefix="channel-recall"
-)
 _recall_slots = BoundedSemaphore(_CHANNEL_RECALL_WORKERS)
+
+
+def _start_recall_worker(target: Callable[[], None]) -> None:
+    """Run one admitted lookup on its own thread.
+
+    ``ThreadPoolExecutor.submit`` can enqueue the callable and then fail to
+    start a worker (``can't start new thread``); the queued work would still
+    run, outside the admission bound, after the turn already reported the
+    recall unavailable, and repeated failures would keep accumulating it. A
+    one-off thread has no queue: either it starts and owns the lookup or the
+    launch fails before anything is runnable.
+    """
+    # Daemon: a lookup may outlive the turn that started it, and must never
+    # hold interpreter shutdown hostage.
+    Thread(target=target, name="channel-recall", daemon=True).start()
+
+
+def _launch_recall(
+    slots: BoundedSemaphore,
+    run: Callable[[], list[dict[str, Any]]],
+) -> Future[list[dict[str, Any]]] | None:
+    """Launch ``run`` for one acquired ``slots`` permit; ``None`` if not."""
+    work: Future[list[dict[str, Any]]] = Future()
+
+    def target() -> None:
+        try:
+            # Cancelled means the turn already gave up; never start the work.
+            if work.set_running_or_notify_cancel():
+                try:
+                    work.set_result(run())
+                except BaseException as error:
+                    work.set_exception(error)
+        finally:
+            # The permit follows the work, not the caller: a timed-out or
+            # cancelled turn gives it back when the lookup really exits.
+            slots.release()
+
+    try:
+        _start_recall_worker(target)
+    except RuntimeError:
+        # No worker exists, so there is nothing left to run: hand the permit
+        # back instead of leaving it behind the failed launch.
+        slots.release()
+        return None
+    return work
 
 
 def _is_channel_turn(metadata: dict[str, Any]) -> bool:
@@ -267,14 +310,10 @@ async def _channel_recall(
     slots = _recall_slots
     if not slots.acquire(blocking=False):
         return [], "busy"
-    try:
-        # Like to_thread, carry the caller's identity and execution scope.
-        work = _recall_pool.submit(copy_context().run, run)
-    except RuntimeError:
-        slots.release()
+    # Like to_thread, carry the caller's identity and execution scope.
+    work = _launch_recall(slots, partial(copy_context().run, run))
+    if work is None:
         return [], "unavailable"
-    # The concurrent future owns the slot, even if the caller times out.
-    work.add_done_callback(lambda _: slots.release())
     try:
         async with asyncio.timeout(remaining()):
             result = await asyncio.wrap_future(work)
@@ -610,7 +649,18 @@ def lookup_relevant_memories(
         filters=filters or None,
         similarity_threshold=similarity_threshold,
     )
-    if include_general and category != "general" and (remaining is None or remaining()):
+    # A full category page already fills ``memories[:limit]``, so the general
+    # lookup below could only contribute rows that get truncated away. Skip it:
+    # it can still expire or fail, and that failure would discard these
+    # complete notes and cache an empty recall for the turn.
+    if (
+        include_general
+        and category != "general"
+        and len(memories) < limit
+        and (remaining is None or remaining())
+    ):
+        # Keep ``k=limit`` while the page is partial: LanceDB post-filters ANN
+        # results, so asking only for the missing rows can return nothing.
         memories.extend(
             search(
                 query=query,

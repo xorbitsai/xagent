@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -102,27 +101,32 @@ class _Clock:
             self.now += self._window
 
 
-class _StartedPool:
-    """Expire the recall deadline once its lookup is inside the store.
+class _StartedWorkers:
+    """Run recall workers on real threads, expiring the deadline once the
+    lookup is inside the store.
 
-    A recall starts its budget before the worker is submitted, so a scheduling
+    A recall starts its budget before its worker starts, so a scheduling
     delay could otherwise leave the lookup unentered and the timeout outcome
     unobservable. Waiting for the store here, then moving the clock past the
-    deadline, makes both deterministic.
+    deadline, makes both deterministic. One dedicated thread per lookup is
+    also what the production launcher does, so nothing is ever queued.
     """
 
-    def __init__(
-        self, pool: ThreadPoolExecutor, started: threading.Event, clock: _Clock
-    ) -> None:
-        self._pool = pool
+    def __init__(self, started: threading.Event, clock: _Clock) -> None:
         self._started = started
         self._clock = clock
+        self.threads: list[threading.Thread] = []
 
-    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        work = self._pool.submit(fn, *args, **kwargs)
+    def __call__(self, target: Any) -> None:
+        thread = threading.Thread(target=target, name="test-recall", daemon=True)
+        thread.start()
+        self.threads.append(thread)
         assert self._started.wait(timeout=5), "recall never reached the store"
         self._clock.expire()
-        return work
+
+    def join(self) -> None:
+        for thread in self.threads:
+            thread.join(timeout=5)
 
 
 @pytest.mark.parametrize("blocked", ["react_memory", "general"])
@@ -138,41 +142,40 @@ async def test_timeout_keeps_the_slot_until_the_worker_exits(
     ctx.metadata[MEMORY_CONTEXT_METADATA_KEY] = "previous context"
     store = _Store(blocked)
     tracer = SimpleNamespace(trace_event=AsyncMock())
+    workers = _StartedWorkers(store.started, clock)
     usage = TokenUsage()
     token = token_context.set(usage)
     user = current_user_id.set(18)
+    monkeypatch.setattr(enrichment, "_start_recall_worker", workers)
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            monkeypatch.setattr(
-                enrichment, "_recall_pool", _StartedPool(pool, store.started, clock)
-            )
-            try:
-                assert await asyncio.wait_for(_recall(ctx, store, tracer), 2) == []
-                assert store.started.is_set()
-                start, end = tracer.trace_event.await_args_list
-                assert start.args == (MEMORY_RETRIEVE_START,)
-                assert end.args == (MEMORY_RETRIEVE_END,)
-                assert end.kwargs["data"]["outcome"] == "timeout"
-                assert end.kwargs["data"]["memories_count"] == 0
-                # Same turn is cached. A new turn sees a busy worker, and
-                # no additional lookup gets queued behind this one.
-                assert await _recall(ctx, store, tracer) == []
-                assert tracer.trace_event.await_count == 2
-                assert await _recall(_context(), store, tracer) == []
-                assert tracer.trace_event.await_args.kwargs["data"]["outcome"] == "busy"
-            finally:
-                store.release.set()
-            await asyncio.wrap_future(pool.submit(lambda: None))
-            expected = [("react_memory", 18)]
-            if blocked == "general":
-                expected.append(("general", 18))
-            assert store.calls == expected
-            assert ctx.metadata[MEMORY_CONTEXT_METADATA_KEY] == "previous context"
-            # An embedding finished before the deadline still counts exactly
-            # once; late work cannot mutate the caller's tracker.
-            assert usage.media_calls == len(expected) - 1
-            assert await _recall(_context(), _Store())
-            assert usage.media_calls == len(expected) + 1
+        try:
+            assert await asyncio.wait_for(_recall(ctx, store, tracer), 2) == []
+            assert store.started.is_set()
+            start, end = tracer.trace_event.await_args_list
+            assert start.args == (MEMORY_RETRIEVE_START,)
+            assert end.args == (MEMORY_RETRIEVE_END,)
+            assert end.kwargs["data"]["outcome"] == "timeout"
+            assert end.kwargs["data"]["memories_count"] == 0
+            # Same turn is cached. A new turn sees a busy worker, and no
+            # additional worker is started behind this one.
+            assert await _recall(ctx, store, tracer) == []
+            assert tracer.trace_event.await_count == 2
+            assert await _recall(_context(), store, tracer) == []
+            assert tracer.trace_event.await_args.kwargs["data"]["outcome"] == "busy"
+            assert len(workers.threads) == 1
+        finally:
+            store.release.set()
+            workers.join()
+        expected = [("react_memory", 18)]
+        if blocked == "general":
+            expected.append(("general", 18))
+        assert store.calls == expected
+        assert ctx.metadata[MEMORY_CONTEXT_METADATA_KEY] == "previous context"
+        # An embedding finished before the deadline still counts exactly
+        # once; late work cannot mutate the caller's tracker.
+        assert usage.media_calls == len(expected) - 1
+        assert await _recall(_context(), _Store())
+        assert usage.media_calls == len(expected) + 1
     finally:
         current_user_id.reset(user)
         token_context.reset(token)
@@ -182,19 +185,76 @@ async def test_cancel_does_not_start_general_or_update_the_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _Store("react_memory")
+    threads: list[threading.Thread] = []
+
+    def start(target: Any) -> None:
+        thread = threading.Thread(target=target, name="test-recall", daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    monkeypatch.setattr(enrichment, "_start_recall_worker", start)
     ctx = _context()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        monkeypatch.setattr(enrichment, "_recall_pool", pool)
-        task = asyncio.create_task(_recall(ctx, store))
-        try:
-            assert await asyncio.to_thread(store.started.wait, 1)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        finally:
-            store.release.set()
+    task = asyncio.create_task(_recall(ctx, store))
+    try:
+        assert await asyncio.to_thread(store.started.wait, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        store.release.set()
+        # A cancelled turn does not wait for its worker, so join it here:
+        # once the real thread has exited, no residual general lookup can
+        # still be recorded after the assertions below.
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
     assert [category for category, _ in store.calls] == ["react_memory"]
     assert MEMORY_CONTEXT_METADATA_KEY not in ctx.metadata
+
+
+async def test_launch_failure_keeps_no_work_and_returns_the_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPython can fail to start a worker after the work is prepared.
+
+    A launch that fails after the callable exists must leave nothing runnable
+    outside the admission bound, and must return the permit so repeated
+    failures neither starve nor overrun the recall.
+    """
+    monkeypatch.setattr(enrichment, "_recall_slots", threading.BoundedSemaphore(1))
+    launched: list[Any] = []
+
+    class _FailingThread:
+        """A thread whose ``start`` fails like CPython's does under load."""
+
+        def __init__(self, target: Any, **_: Any) -> None:
+            self.target = target
+            launched.append(self)
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(enrichment, "Thread", _FailingThread)
+    store = _Store()
+    tracer = SimpleNamespace(trace_event=AsyncMock())
+    for _ in range(5):
+        assert await _recall(_context(), store, tracer) == []
+        assert tracer.trace_event.await_args.kwargs["data"]["outcome"] == "unavailable"
+    # One rejected launch per turn, and none of them ever reached the store:
+    # a dedicated worker owns its work, so there is no queue to run it later.
+    assert len(launched) == 5
+    assert store.calls == []
+    # Every permit came back with its failed launch: the next turn is
+    # admitted instead of reporting busy or staying shut.
+    monkeypatch.setattr(enrichment, "Thread", threading.Thread)
+    memories = await _recall(_context(), store, tracer)
+    assert [memory["content"] for memory in memories] == [
+        "note from react_memory",
+        "note from general",
+    ]
+    assert tracer.trace_event.await_args.kwargs["data"]["outcome"] == "ok"
+    # Only the recovered turn reached the store, once per category.
+    assert [category for category, _ in store.calls] == ["react_memory", "general"]
 
 
 async def test_live_channel_context_reaches_react_and_the_model_can_answer(
@@ -217,10 +277,8 @@ async def test_live_channel_context_reaches_react_and_the_model_can_answer(
             workspace_enabled=False,
         )
     )
-    pool = ThreadPoolExecutor(max_workers=1)
-    monkeypatch.setattr(
-        enrichment, "_recall_pool", _StartedPool(pool, store.started, clock)
-    )
+    workers = _StartedWorkers(store.started, clock)
+    monkeypatch.setattr(enrichment, "_start_recall_worker", workers)
     try:
         result = await asyncio.wait_for(
             adapter.execute(task="Hello", task_id="channel-1", context=dict(CHANNEL)), 3
@@ -230,7 +288,7 @@ async def test_live_channel_context_reaches_react_and_the_model_can_answer(
         assert store.started.is_set()
     finally:
         store.release.set()
-        pool.shutdown(wait=True)
+        workers.join()
 
 
 async def test_same_user_scopes_keep_channel_recall_isolated() -> None:
@@ -287,6 +345,44 @@ async def test_request_timeout_only_applies_inside_the_channel_lookup(
         assert len(await _recall(ctx, store)) == 2
     assert timeouts == [None] * 6
     assert public_requests.model_request_budget.get() is None
+
+
+async def test_full_category_page_skips_the_general_lookup() -> None:
+    """A category page that already fills the limit is complete as it stands."""
+    searched: list[str] = []
+
+    def search(*, filters: dict[str, str], k: int, **_: Any) -> list[dict[str, str]]:
+        searched.append(filters["category"])
+        if filters["category"] == "general":
+            # The extra lookup is what expires; the complete page must survive.
+            raise TimeoutError("budget expired")
+        return [{"content": f"react {index}"} for index in range(k)]
+
+    ctx = _context()
+    memories = await _recall(ctx, SimpleNamespace(search=search))
+
+    assert searched == ["react_memory"]
+    assert [memory["content"] for memory in memories] == [
+        f"react {index}" for index in range(5)
+    ]
+    # The turn keeps the completed page instead of caching an empty recall.
+    assert "react 0" in str(ctx.metadata.get(MEMORY_CONTEXT_METADATA_KEY))
+
+
+async def test_partial_category_page_asks_general_for_the_full_limit() -> None:
+    """LanceDB post-filters ANN rows, so a partial page still asks for k=limit."""
+    calls: list[tuple[str, int]] = []
+
+    def search(*, filters: dict[str, str], k: int, **_: Any) -> list[dict[str, str]]:
+        calls.append((filters["category"], k))
+        if filters["category"] == "general":
+            return [{"content": f"general {index}"} for index in range(k - 2)]
+        return [{"content": f"react {index}"} for index in range(2)]
+
+    memories = await _recall(_context(), SimpleNamespace(search=search))
+
+    assert calls == [("react_memory", 5), ("general", 5)]
+    assert len(memories) == 5
 
 
 def test_redirect_hops_recompute_only_a_generated_timeout(

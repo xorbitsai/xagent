@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy import event, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from xagent.config import get_uploads_dir
 from xagent.core.execution_scope import (
@@ -39,13 +39,14 @@ from xagent.web.models.uploaded_file import UploadedFile
 from xagent.web.models.user import User
 from xagent.web.models.workforce import Workforce, WorkforceAgent, WorkforceRun
 from xagent.web.services import agent_prompt as _agent_prompt_services
-from xagent.web.services import agent_team_scope
+from xagent.web.services import agent_store, agent_team_scope
 from xagent.web.services.agent_management import (
     AgentManagementService,
     AgentWorkforceConflictError,
     AgentWorkforceReference,
     TemplateQuickAccessRaceError,
 )
+from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.task_runtime import (
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
@@ -3742,7 +3743,14 @@ def test_logo_reupload_gets_a_fresh_url_and_removes_the_old_file(
 
     assert second_logo_url and second_logo_url != first_logo_url
     assert not first_path.exists(), "old logo file should be cleaned up"
-    assert (logo_uploads_dir / second_logo_url.removeprefix("/uploads/")).is_file()
+    second_path = logo_uploads_dir / second_logo_url.removeprefix("/uploads/")
+    assert second_path.is_file()
+
+    unrelated = client.put(
+        f"/api/agents/{agent_id}", headers=headers, json={"description": "new"}
+    )
+    assert unrelated.status_code == 200, unrelated.text
+    assert second_path.is_file(), "an update without a logo must keep the file"
 
 
 def test_clearing_logo_with_empty_string_nulls_url_and_deletes_file(
@@ -3771,6 +3779,190 @@ def test_clearing_logo_with_empty_string_nulls_url_and_deletes_file(
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["logo_url"] is None
     assert not logo_path.exists()
+
+
+def _agent_with_logo() -> tuple[dict[str, str], int, str]:
+    """An agent at version 1 and the name of its stored logo file."""
+    headers = _admin_headers()
+    agent_id = _create_agent(headers)
+    saved = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": _logo_data_url(b"old")},
+    )
+    assert saved.status_code == 200, saved.text
+    return headers, agent_id, saved.json()["logo_url"].rsplit("/", 1)[1]
+
+
+def _stored_logo_and_files(uploads: Path, agent_id: int) -> tuple[str, set[str]]:
+    db = _direct_db_session()
+    try:
+        stored = db.query(Agent.logo_url).filter(Agent.id == agent_id).scalar()
+    finally:
+        db.close()
+    files = {path.name for path in (uploads / "agent_logos").iterdir()}
+    return str(stored).rsplit("/", 1)[1], files
+
+
+def _before_the_write(monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
+    """Run ``change(db)`` in another session after the update's early checks."""
+
+    async def other_writer(*_args: Any, **_kwargs: Any) -> None:
+        db = _direct_db_session()
+        try:
+            change(db)
+        finally:
+            db.close()
+
+    monkeypatch.setattr(agents_api, "_validate_knowledge_bases_exist", other_writer)
+
+
+@pytest.mark.parametrize(
+    ("refusal", "logo"),
+    [
+        ("version conflict", _logo_data_url(b"new")),
+        ("version conflict", ""),
+        ("agent gone", _logo_data_url(b"new")),
+        ("name taken", _logo_data_url(b"new")),
+    ],
+    ids=["conflict-replace", "conflict-remove", "gone-replace", "name-replace"],
+)
+def test_an_update_refused_at_the_write_keeps_the_stored_logo(
+    monkeypatch: pytest.MonkeyPatch, logo_uploads_dir: Path, refusal: str, logo: str
+) -> None:
+    headers, agent_id, old = _agent_with_logo()
+    _create_agent(headers, name="taken")
+    body: dict[str, Any] = {"logo_base64": logo}
+
+    if refusal == "version conflict":
+        status = 409
+        body.update(instructions="mine", base_version_no=1)
+
+        def change(db: Any) -> None:
+            owner_id = db.get(Agent, agent_id).user_id
+            AgentStore(db).update_agent_fields(
+                int(owner_id), agent_id, {"instructions": "other"}
+            )
+
+    elif refusal == "agent gone":
+        status = 404
+
+        def change(db: Any) -> None:
+            other = User(username="other", password_hash="x", is_admin=False)
+            db.add(other)
+            db.flush()
+            db.get(Agent, agent_id).user_id = other.id
+            db.commit()
+
+    else:
+        status = 400
+        body["name"] = "taken"
+        monkeypatch.setattr(AgentStore, "agent_name_exists", lambda *_a, **_k: False)
+
+        def change(db: Any) -> None:
+            return None
+
+    _before_the_write(monkeypatch, change)
+
+    refused = client.put(f"/api/agents/{agent_id}", headers=headers, json=body)
+
+    assert refused.status_code == status, refused.text
+    assert _stored_logo_and_files(logo_uploads_dir, agent_id) == (old, {old})
+
+
+@pytest.mark.parametrize("problem", ["not an image", "unwritable"])
+def test_an_update_whose_logo_cannot_be_saved_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, logo_uploads_dir: Path, problem: str
+) -> None:
+    headers, agent_id, old = _agent_with_logo()
+    logo = _logo_data_url(b"new")
+    if problem == "not an image":
+        logo = "data:text/plain;base64,bmV3"
+    else:
+
+        def unwritable(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(agents_api, "open", unwritable, raising=False)
+
+    refused = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": logo, "instructions": "mine"},
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["detail"] == "Failed to save logo"
+    assert _stored_logo_and_files(logo_uploads_dir, agent_id) == (old, {old})
+    current = client.get(f"/api/agents/{agent_id}", headers=headers).json()
+    assert current["instructions"] != "mine"
+
+
+@pytest.mark.parametrize("failure", ["refused", "answer lost", "answer lost, unread"])
+def test_a_failed_commit_never_leaves_the_agent_without_its_logo_file(
+    monkeypatch: pytest.MonkeyPatch, logo_uploads_dir: Path, failure: str
+) -> None:
+    headers, agent_id, old = _agent_with_logo()
+    original = agent_store.apply_agent_change
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OperationalError("x", {}, Exception("connection lost"))
+
+    def then_fail_the_commit(db: Any, *args: Any, **kwargs: Any) -> Any:
+        applied = original(db, *args, **kwargs)
+        commit = db.commit
+
+        def failing_commit() -> None:
+            if failure != "refused":
+                commit()
+            if failure == "answer lost, unread":
+                monkeypatch.setattr(db, "query", fail)
+            fail()
+
+        monkeypatch.setattr(db, "commit", failing_commit)
+        return applied
+
+    monkeypatch.setattr(agent_store, "apply_agent_change", then_fail_the_commit)
+
+    failed = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": _logo_data_url(b"new")},
+    )
+
+    assert failed.status_code == 500, failed.text
+    stored, files = _stored_logo_and_files(logo_uploads_dir, agent_id)
+    if failure == "refused":
+        assert (stored, files) == (old, {old})
+    else:
+        # The old file is left behind: nothing said it was replaced.
+        assert stored != old
+        assert files == {old, stored}
+
+
+def test_replacing_a_logo_replaced_meanwhile_deletes_the_one_replaced(
+    monkeypatch: pytest.MonkeyPatch, logo_uploads_dir: Path
+) -> None:
+    headers, agent_id, old = _agent_with_logo()
+    logos = logo_uploads_dir / "agent_logos"
+
+    def other_replaces(db: Any) -> None:
+        (logos / "other.png").write_bytes(b"other")
+        db.get(Agent, agent_id).logo_url = "/uploads/agent_logos/other.png"
+        db.commit()
+        (logos / old).unlink()
+
+    _before_the_write(monkeypatch, other_replaces)
+
+    saved = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": _logo_data_url(b"new")},
+    )
+
+    assert saved.status_code == 200, saved.text
+    stored, files = _stored_logo_and_files(logo_uploads_dir, agent_id)
+    assert files == {stored}
 
 
 def test_delete_logo_removes_a_file_inside_the_uploads_root(

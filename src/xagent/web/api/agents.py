@@ -91,6 +91,7 @@ from ..services.agent_management import (
 )
 from ..services.agent_store import (
     AgentStore,
+    SavedAgent,
     UnsharedConnectorsError,
     UnsharedKnowledgeBasesError,
     new_widget_key,
@@ -573,6 +574,31 @@ def _delete_logo(logo_url: str) -> None:
             filepath.unlink()
     except Exception as e:
         logger.error(f"Failed to delete logo {logo_url}: {e}")
+
+
+def _delete_logo_unless_stored(db: Session, agent_id: int, logo_url: str) -> None:
+    """Delete the new logo file of an update that failed, unless it was stored.
+
+    An update can fail after its commit, or lose the commit's answer, so the
+    row is read instead of inferring the outcome. The lock, the one the write
+    takes, waits for a commit still in progress but not for inserts of rows
+    that reference the agent. If the row cannot be read the file stays: an unused
+    file is harmless, a missing one is not. Rolls the session back.
+    """
+    try:
+        db.rollback()
+        stored = (
+            db.query(Agent.logo_url)
+            .filter(Agent.id == agent_id)
+            .with_for_update(key_share=True)
+            .scalar()
+        )
+        db.rollback()
+    except Exception as e:
+        logger.warning(f"Kept logo {logo_url} of agent {agent_id}, row unread: {e}")
+        return
+    if stored != logo_url:
+        _delete_logo(logo_url)
 
 
 def _get_owned_agent_or_404(agent_id: int, current_user: User, db: Session) -> Agent:
@@ -1554,7 +1580,7 @@ async def update_agent(
 
         checked_version_no: int | None = None
         if agent_data.base_version_no is not None:
-            # Early answer, before the checks and the logo files below; the
+            # Early answer, before the checks and the logo file below; the
             # write decides again under the row lock.
             checked_version_no = store.check_save_base(
                 agent_id,
@@ -1620,8 +1646,8 @@ async def update_agent(
             agent_data.tool_choice is not None
             or agent_data.reasoning_effort is not None
         ):
-            # The pair the agent would end with, checked before any logo is
-            # deleted or saved. The write re-checks it under the row lock.
+            # The pair the agent would end with, checked before a logo file is
+            # saved. The write re-checks it under the row lock.
             _check_llm_settings_pair(
                 reasoning_effort=(
                     agent_data.reasoning_effort
@@ -1652,15 +1678,14 @@ async def update_agent(
         if agent_data.host_settings:
             stage_agent_host_settings(db, agent, current_user, agent_data.host_settings)
 
-        # Handle logo
+        # The new logo file is saved before the write and the replaced one
+        # deleted after it, so a write that fails leaves the stored logo intact.
+        new_logo_url: str | None = None
         if agent_data.logo_base64 is not None:
-            # Delete old logo
-            if agent.logo_url:
-                _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-            # Save new logo
-            logo_url = _save_logo(agent_data.logo_base64, agent.id)  # type: ignore[arg-type]
-            updates["logo_url"] = logo_url
+            new_logo_url = _save_logo(agent_data.logo_base64, agent_id)
+            if agent_data.logo_base64 and new_logo_url is None:
+                raise HTTPException(status_code=400, detail="Failed to save logo")
+            updates["logo_url"] = new_logo_url
 
         written_version_no: int | None = None
         if updates or agent_data.host_settings:
@@ -1669,6 +1694,7 @@ async def update_agent(
             # prevents a concurrent-rename race, so the write itself can
             # still raise IntegrityError here (see the matching handling in
             # create_agent above).
+            saved: SavedAgent | None = None
             try:
                 saved = store.save_agent_fields(
                     user_id,
@@ -1689,10 +1715,15 @@ async def update_agent(
             except AgentLLMSettingsConflictError as exc:
                 db.rollback()
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                if saved is None and new_logo_url:
+                    _delete_logo_unless_stored(db, agent_id, new_logo_url)
             if saved is None:
                 # Deleted, or no longer manageable by this user, since the
                 # read above; nothing was written.
                 raise HTTPException(status_code=404, detail="Agent not found")
+            if saved.replaced_logo_url:
+                _delete_logo(saved.replaced_logo_url)
             agent = saved.agent
             written_version_no = saved.version_no
         elif checked_version_no is not None:

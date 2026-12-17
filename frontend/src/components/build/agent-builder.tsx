@@ -1838,8 +1838,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           host_settings: submittedHostSettings,
           // The newest version the page saw (loaded, saved or reloaded). The
           // server refuses the save when the agent has a newer one, unless this
-          // request restates the agent's current content. Omitted
-          // for a create and for an agent whose detail carried no number.
+          // request applied to that version gives the agent's current content.
+          // Omitted for a create and for an agent whose detail carried no number.
           ...(isEditMode && typeof originalData?.current_version_no === "number"
             ? { base_version_no: originalData.current_version_no }
             : {}),

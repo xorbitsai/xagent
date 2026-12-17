@@ -5,9 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from sqlalchemy import delete
 
-from xagent.web.services.agent_versions import VERSIONED_FIELDS
+from xagent.web.models.agent_version import AgentVersion
+from xagent.web.services.agent_store import AgentStore
+from xagent.web.services.agent_versions import VERSIONED_FIELDS, ConfigActor
 
+from .conftest import _direct_db_session
 from .test_agent_save_conflict_api import (  # noqa: F401  (autouse)
     CONFLICT_BODY,
     _detail,
@@ -77,21 +81,69 @@ def test_a_resend_that_arrives_after_someone_elses_save_is_409() -> None:
 
 
 @pytest.mark.parametrize("field", VERSIONED_FIELDS)
-@pytest.mark.parametrize("how", ["differs", "omitted"])
-def test_a_stale_save_must_restate_every_versioned_field(field: str, how: str) -> None:
+def test_a_stale_save_that_differs_in_one_versioned_field_is_409(field: str) -> None:
     bob, agent_id = _owner_with_agent(3)
     assert _put(bob, agent_id, **FULL, base_version_no=3).status_code == 200
-    body = dict(FULL)
-    if how == "differs":
-        body[field] = DIFFERENT[field]
-    else:
-        del body[field]
     before = _detail(bob, agent_id)
 
-    stale = _put(bob, agent_id, **body, base_version_no=3)
+    stale = _put(bob, agent_id, **{**FULL, field: DIFFERENT[field]}, base_version_no=3)
 
     assert stale.status_code == 409, stale.text
     assert _detail(bob, agent_id) == before
+
+
+@pytest.mark.parametrize("field", VERSIONED_FIELDS)
+@pytest.mark.parametrize("changed_by_someone_else", [False, True])
+def test_a_field_the_save_leaves_out_is_held_to_the_base_version(
+    field: str, changed_by_someone_else: bool
+) -> None:
+    bob, agent_id = _owner_with_agent(3)
+    body = {k: v for k, v in FULL.items() if k != field}
+    first = _put(bob, agent_id, **body, base_version_no=3)
+    assert first.status_code == 200, first.text
+    if changed_by_someone_else:
+        # Through the store: the API would also check that "docs" exists.
+        with _direct_db_session() as db:
+            assert AgentStore(db).update_agent_fields(
+                first.json()["user_id"],
+                agent_id,
+                {field: DIFFERENT[field]},
+                actor=ConfigActor.system("test"),
+            )
+    before = _detail(bob, agent_id)
+    versions = _versions(bob, agent_id)
+
+    again = _put(bob, agent_id, **body, base_version_no=3)
+
+    assert again.status_code == (409 if changed_by_someone_else else 200), again.text
+    assert _detail(bob, agent_id) == before
+    assert _versions(bob, agent_id) == versions
+
+
+@pytest.mark.parametrize("changed_by_someone_else", [False, True])
+def test_resending_the_first_save_of_an_agent_without_versions(
+    changed_by_someone_else: bool,
+) -> None:
+    bob, agent_id = _owner_with_agent(1)
+    with _direct_db_session() as db:
+        db.execute(delete(AgentVersion).where(AgentVersion.agent_id == agent_id))
+        db.commit()
+    body = {"instructions": "mine", "base_version_no": 0}
+    assert _put(bob, agent_id, **body).status_code == 200
+    assert _versions(bob, agent_id) == [(1, "initial"), (2, "save")]
+    if changed_by_someone_else:
+        assert _put(bob, agent_id, tool_choice="auto").status_code == 200
+
+    again = _put(bob, agent_id, **body)
+
+    assert again.status_code == (409 if changed_by_someone_else else 200), again.text
+    assert len(_versions(bob, agent_id)) == (3 if changed_by_someone_else else 2)
+
+
+def test_base_zero_is_409_when_the_agent_started_with_a_version() -> None:
+    bob, agent_id = _owner_with_agent(1)
+
+    assert _put(bob, agent_id, description="d", base_version_no=0).status_code == 409
 
 
 def test_a_base_above_the_newest_version_is_409_even_with_the_current_content() -> None:
@@ -104,8 +156,6 @@ def test_a_base_above_the_newest_version_is_409_even_with_the_current_content() 
 def test_the_locked_check_accepts_a_resend_that_overlapped_the_first_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from xagent.web.services.agent_store import AgentStore
-
     bob, agent_id = _owner_with_agent(3)
     assert _put(bob, agent_id, **FULL, base_version_no=3).status_code == 200
     # The early check ran before the first save committed.

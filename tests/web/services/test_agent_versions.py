@@ -2288,7 +2288,7 @@ def test_stale_base_refuses_the_change_and_writes_nothing(
         user_id = _user(db)
         agent_id = _agent(db, user_id)
         _version_row(db, agent_id, 1, "create")
-        _version_row(db, agent_id, 2, "save")
+        _save(db, user_id, agent_id, {"instructions": "v2"})
         before = _snapshot(db)
         with pytest.raises(agent_versions.VersionConflict) as caught:
             apply_agent_change(
@@ -2523,6 +2523,51 @@ def test_stale_base_that_restates_the_current_content_is_accepted(
             agent_versions.check_base_version(db, agent_id, 1)
 
         assert agent_versions.check_save_base_version(db, agent_id, 1, content) == 2
+
+
+def test_a_failed_read_of_the_base_version_propagates(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is not taken as "no such version", which would report a conflict."""
+
+    def fail(*_args: Any) -> None:
+        raise OperationalError("select", {}, Exception("read failed"))
+
+    with sessions() as db:
+        agent_id, _content = _stale_agent(db)
+        monkeypatch.setattr(agent_versions, "_base_content", fail)
+        with pytest.raises(OperationalError):
+            agent_versions.check_save_base_version(db, agent_id, 1, {})
+
+
+@pytest.mark.parametrize("changed_since", [False, True])
+def test_a_base_version_stored_before_a_field_existed_holds_its_empty_value(
+    sessions: sessionmaker[Session], changed_since: bool
+) -> None:
+    with sessions() as db:
+        agent_id, content = _stale_agent(db)
+        older = {k: v for k, v in content.items() if k != "tool_choice"}
+        db.execute(
+            AgentVersion.__table__.update()
+            .where(
+                AgentVersion.__table__.c.agent_id == agent_id,
+                AgentVersion.__table__.c.version_no == 1,
+            )
+            .values(content=older)
+        )
+        if changed_since:
+            db.execute(
+                Agent.__table__.update()
+                .where(Agent.__table__.c.id == agent_id)
+                .values(tool_choice="auto")
+            )
+        db.commit()
+
+        if changed_since:
+            with pytest.raises(agent_versions.VersionConflict):
+                agent_versions.check_save_base_version(db, agent_id, 1, older)
+        else:
+            assert agent_versions.check_save_base_version(db, agent_id, 1, older) == 2
 
 
 def test_stale_base_is_refused_when_the_agent_is_deleted_between_the_two_reads(

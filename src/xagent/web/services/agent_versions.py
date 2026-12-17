@@ -20,7 +20,7 @@ The first two also write the ``config_operations`` rows of the change
 stale (:class:`VersionConflict`); :func:`apply_agent_change` calls it under
 the row lock when given ``base_version_no``; for a change given as a mapping
 it calls :func:`check_save_base_version` instead, which also accepts a stale
-base when the change restates the current content.
+base when the save would leave the agent's content as it is.
 
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
@@ -404,32 +404,58 @@ def same_content(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
     )
 
 
+def _base_content(
+    db: Session, agent_id: int, base_version_no: int
+) -> dict[str, Any] | None:
+    """What someone whose newest seen version is ``base_version_no`` saw.
+
+    Base 0 means the agent had no version yet; its content then is the
+    ``initial`` version, which its first recorded write stores as version 1.
+    ``None`` when there is no such version. A failed read propagates.
+    """
+    query = select(_VERSIONS.c.content).where(_VERSIONS.c.agent_id == int(agent_id))
+    if int(base_version_no) == 0:
+        query = query.where(
+            _VERSIONS.c.version_no == 1, _VERSIONS.c.kind == _INITIAL_VERSION_KIND
+        )
+    else:
+        query = query.where(_VERSIONS.c.version_no == int(base_version_no))
+    row = db.execute(query).first()
+    return dict(row.content) if row is not None else None
+
+
 def check_save_base_version(
     db: Session, agent_id: int, base_version_no: int, requested: Mapping[str, Any]
 ) -> int:
     """:func:`check_base_version` for a save that writes ``requested``.
 
-    A stale base is accepted when ``requested`` holds every versioned field
-    and they are the agent's current content: such a save cannot overwrite
-    anyone's change. It is what a client sends again when the answer to a
-    save that did commit was lost. A request with only some of the fields is
-    refused like any other: what its sender holds for the rest is unknown.
+    A stale base is accepted when the base version's content with
+    ``requested`` applied to it is the agent's current content: such a save
+    cannot overwrite anyone's change. It is what a client sends again when the
+    answer to a save that did commit was lost. A versioned field the request
+    leaves out is thus held to the base version, so the save is refused when
+    someone else changed that field since. Without a base version to read,
+    only a request with every versioned field can be accepted.
     The number is read before the content, so a save committed between the
     two reads is never mistaken for a conflict with itself.
     """
     try:
         return check_base_version(db, agent_id, base_version_no)
     except VersionConflict as conflict:
-        if base_version_no > conflict.current_version_no or not all(
-            field in requested for field in VERSIONED_FIELDS
-        ):
+        if base_version_no > conflict.current_version_no:
             raise
+        expected = {f: requested[f] for f in VERSIONED_FIELDS if f in requested}
+        if len(expected) < len(VERSIONED_FIELDS):
+            base = _base_content(db, agent_id, base_version_no)
+            if base is None:
+                raise
+            expected = {**base, **expected}
         try:
             current = _read_versioned_fields(db, agent_id)
         except NoResultFound:
             # Deleted since the number was read: refused, as before.
             raise conflict from None
-        if same_content(requested, current):
+        if same_content(expected, current):
             return conflict.current_version_no
         raise
 

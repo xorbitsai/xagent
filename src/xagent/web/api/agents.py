@@ -247,7 +247,7 @@ class AgentUpdateRequest(BaseModel):
         description=(
             "The newest version number the editor saw; a newer version other "
             "than an initial one refuses the save with 409 version_conflict, "
-            "unless the request restates every versioned field with the "
+            "unless that version with this request applied to it is the "
             "agent's current content."
         ),
     )

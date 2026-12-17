@@ -1,9 +1,9 @@
 """Saving an agent over the API with ``base_version_no``: ``PUT /api/agents/{id}``.
 
 The rule is the rollback's (``check_base_version``): a version newer than the
-base, other than an ``initial`` one, refuses the save with 409. A save that
-restates every versioned field with the agent's current content is
-accepted anyway (see ``test_agent_save_resend_api.py``).
+base, other than an ``initial`` one, refuses the save with 409. A save that,
+applied to the base version, gives the agent's current content is accepted
+anyway (see ``test_agent_save_resend_api.py``).
 """
 
 from __future__ import annotations

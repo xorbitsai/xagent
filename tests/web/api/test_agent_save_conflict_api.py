@@ -334,22 +334,33 @@ def test_detail_never_pairs_old_content_with_a_newer_number(
     assert detail["current_version_no"] == 3
 
 
+@pytest.mark.parametrize("moment", ["commit", "invalidate"])
 def test_save_response_carries_the_written_version_not_a_later_read(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
+    """Someone else commits right after the save's commit, before anything else
+    reads the database, or after the saved row has been read back."""
+    from sqlalchemy.orm import Session
+
     from xagent.web.services import agent_store
     from xagent.web.services.agent_store import AgentStore
 
     bob, agent_id = _owner_with_agent(3)
     owner_id = int(_detail(bob, agent_id)["user_id"])
-    original = agent_store.invalidate_agent_cache
-    fired = {"done": False}
+    invalidate = agent_store.invalidate_agent_cache
+    commit = Session.commit
+    apply_change = agent_store.apply_agent_change
+    state = {"applied": False, "done": False}
 
-    def other_writer_then_invalidate(*args: Any, **kwargs: Any) -> Any:
-        # Runs right after the save committed, before its response is built.
-        if fired["done"]:
-            return original(*args, **kwargs)
-        fired["done"] = True
+    def apply(*args: Any, **kwargs: Any) -> Any:
+        result = apply_change(*args, **kwargs)
+        state["applied"] = True
+        return result
+
+    def other_writer_once() -> None:
+        if state["done"] or not state["applied"]:
+            return
+        state["done"] = True
         db = _direct_db_session()
         try:
             AgentStore(db).update_agent_fields(
@@ -357,11 +368,22 @@ def test_save_response_carries_the_written_version_not_a_later_read(
             )
         finally:
             db.close()
-        return original(*args, **kwargs)
 
-    monkeypatch.setattr(
-        agent_store, "invalidate_agent_cache", other_writer_then_invalidate
-    )
+    def commit_then_other_writer(self: Any) -> None:
+        commit(self)
+        other_writer_once()
+
+    def other_writer_then_invalidate(*args: Any, **kwargs: Any) -> None:
+        other_writer_once()
+        invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(agent_store, "apply_agent_change", apply)
+    if moment == "commit":
+        monkeypatch.setattr(Session, "commit", commit_then_other_writer)
+    else:
+        monkeypatch.setattr(
+            agent_store, "invalidate_agent_cache", other_writer_then_invalidate
+        )
 
     saved = _put(bob, agent_id, instructions="mine", base_version_no=3)
 

@@ -1,5 +1,6 @@
 """Agent Builder API endpoints for creating and managing custom AI agents."""
 
+import base64
 import logging
 import secrets
 import uuid
@@ -229,7 +230,14 @@ class AgentUpdateRequest(BaseModel):
             ),
         )
     )
-    logo_base64: Optional[str] = None
+    logo_base64: Optional[str] = Field(
+        None,
+        description=(
+            "Logo image as base64 data URL. Omitted or null keeps the current "
+            "logo; empty or unreadable input clears it; a readable image that "
+            "cannot be written fails the request with 500."
+        ),
+    )
     widget_enabled: Optional[bool] = None
     allowed_domains: Optional[List[WidgetAllowedDomain]] = None
     visibility: Optional[Literal["team", "admins"]] = Field(
@@ -478,51 +486,74 @@ def _serialize_agent_list_item(
     return item
 
 
-def _save_logo(base64_data: Optional[str], agent_id: int) -> Optional[str]:
-    """Save logo image and return URL."""
+def _decode_logo(base64_data: str, agent_id: int) -> Optional[tuple[bytes, str]]:
+    """Return the image bytes and file extension of a logo data URL.
+
+    ``None`` means the input is empty or not a readable image data URL.
+    """
     if not base64_data:
         return None
 
+    # Parse data URL
+    if not base64_data.startswith("data:image"):
+        logger.warning(f"Invalid image data URL for agent {agent_id}")
+        return None
+
+    # Extract the base64 part
     try:
-        import base64
-
-        # Parse data URL
-        if not base64_data.startswith("data:image"):
-            logger.warning(f"Invalid image data URL for agent {agent_id}")
-            return None
-
-        # Extract the base64 part
         header, encoded = base64_data.split(",", 1)
         image_data = base64.b64decode(encoded)
+    except ValueError as e:
+        logger.error(f"Failed to decode logo for agent {agent_id}: {e}")
+        return None
 
-        # Determine file extension from data URL
-        if "png" in header:
-            ext = "png"
-        elif "jpeg" in header or "jpg" in header:
-            ext = "jpg"
-        elif "webp" in header:
-            ext = "webp"
-        else:
-            ext = "png"
+    # Determine file extension from data URL
+    if "png" in header:
+        ext = "png"
+    elif "jpeg" in header or "jpg" in header:
+        ext = "jpg"
+    elif "webp" in header:
+        ext = "webp"
+    else:
+        ext = "png"
+    return image_data, ext
 
-        # Create uploads directory if needed
-        upload_dir = get_uploads_dir() / "agent_logos"
-        upload_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save file. The filename includes a unique suffix (rather than just
-        # the agent id) so replacing a logo yields a new URL - browsers cache
-        # images by URL, and a deterministic name kept serving the stale
-        # cached image after a re-upload even though the file on disk had
-        # changed.
-        filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
-        filepath = upload_dir / filename
-        with open(filepath, "wb") as f:
+def _write_logo(image_data: bytes, ext: str, agent_id: int) -> str:
+    """Write a logo to a new file and return its URL.
+
+    Raises ``OSError`` when the file cannot be written, including when the
+    chosen name is already taken; an existing file is never overwritten.
+    """
+    # Create uploads directory if needed
+    upload_dir = get_uploads_dir() / "agent_logos"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    # The filename includes a unique suffix (rather than just the agent id) so
+    # replacing a logo yields a new URL - browsers cache images by URL, and a
+    # deterministic name kept serving the stale cached image after a re-upload
+    # even though the file on disk had changed.
+    filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    filepath = upload_dir / filename
+    f = open(filepath, "xb")
+    try:
+        with f:
             f.write(image_data)
+    except OSError:
+        filepath.unlink(missing_ok=True)
+        raise
 
-        # Return URL
-        return f"/uploads/agent_logos/{filename}"
+    return f"/uploads/agent_logos/{filename}"
 
-    except Exception as e:
+
+def _save_logo(base64_data: str, agent_id: int) -> Optional[str]:
+    """Save a logo data URL and return its URL, or ``None`` if that failed."""
+    logo = _decode_logo(base64_data, agent_id)
+    if logo is None:
+        return None
+    try:
+        return _write_logo(*logo, agent_id)
+    except OSError as e:
         logger.error(f"Failed to save logo for agent {agent_id}: {e}")
         return None
 
@@ -1514,7 +1545,20 @@ async def bind_agent_preview_task(
     db.commit()
 
 
-@router.put("/{agent_id}", response_model=AgentResponse)
+@router.put(
+    "/{agent_id}",
+    response_model=AgentResponse,
+    responses={
+        500: {
+            "description": (
+                "With detail `Failed to save logo`: the new logo could not be "
+                "written, nothing in the request was applied and the current "
+                "logo is kept. Any other 500 is an unexpected error and does "
+                "not say whether the update was applied."
+            )
+        }
+    },
+)
 async def update_agent(
     agent_id: int,
     agent_data: AgentUpdateRequest,
@@ -1624,15 +1668,24 @@ async def update_agent(
         if agent_data.host_settings:
             stage_agent_host_settings(db, agent, current_user, agent_data.host_settings)
 
-        # Handle logo
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay: the change may have been committed.
+        old_logo_url = cast("str | None", agent.logo_url)
+        new_logo_url: str | None = None
         if agent_data.logo_base64 is not None:
-            # Delete old logo
-            if agent.logo_url:
-                _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-            # Save new logo
-            logo_url = _save_logo(agent_data.logo_base64, agent.id)  # type: ignore[arg-type]
-            updates["logo_url"] = logo_url
+            # Empty input or an invalid data URL clears the logo. A decoded
+            # image that cannot be written must not: the request fails instead.
+            logo = _decode_logo(agent_data.logo_base64, agent_id)
+            if logo is not None:
+                try:
+                    new_logo_url = _write_logo(*logo, agent_id)
+                except OSError as exc:
+                    logger.error(f"Failed to save logo for agent {agent_id}: {exc}")
+                    raise HTTPException(
+                        status_code=500, detail="Failed to save logo"
+                    ) from exc
+            updates["logo_url"] = new_logo_url
 
         if updates or agent_data.host_settings:
             # agent_name_exists above is a fast-path pre-check, not the source
@@ -1661,9 +1714,13 @@ async def update_agent(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             if updated is None:
                 # Deleted, or no longer manageable by this user, since the
-                # read above; nothing was written.
+                # read above; no row points at the new file.
+                if new_logo_url:
+                    _delete_logo(new_logo_url)
                 raise HTTPException(status_code=404, detail="Agent not found")
             agent = updated
+            if agent_data.logo_base64 is not None and old_logo_url:
+                _delete_logo(old_logo_url)
 
         logger.info(f"Updated agent {agent_id} for user {current_user.id}")
         return AgentResponse.model_validate(store.agent_to_response_dict(agent))
@@ -2176,12 +2233,11 @@ async def upload_agent_logo(
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
 
-        # Delete old logo
-        if agent.logo_url:
-            _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-        # Save new logo
-        logo_url = _save_logo(logo_base64, agent.id)  # type: ignore[arg-type]
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay: the change may have been committed.
+        old_logo_url = cast("str | None", agent.logo_url)
+        logo_url = _save_logo(logo_base64, agent_id)
         if not logo_url:
             raise HTTPException(status_code=400, detail="Failed to save logo")
 
@@ -2193,8 +2249,11 @@ async def upload_agent_logo(
         )
         if updated is None:
             # Deleted, or no longer manageable by this user, since the read
-            # above; nothing was written.
+            # above; no row points at the new file.
+            _delete_logo(logo_url)
             raise HTTPException(status_code=404, detail="Agent not found")
+        if old_logo_url:
+            _delete_logo(old_logo_url)
 
         logger.info(f"Updated logo for agent {agent_id}")
         return {"logo_url": logo_url}

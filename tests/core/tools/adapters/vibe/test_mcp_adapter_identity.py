@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 import pytest
 from mcp.types import CallToolResult
 from mcp.types import Tool as MCPTool
@@ -249,6 +250,57 @@ def test_stdio_connection_fingerprint_uses_command_and_detects_connection_change
     changed = mcp_adapter_connection_fingerprint(changed_command)
     assert changed == hashlib.sha256(b"stdio\nnpx server-b").hexdigest()
     assert changed != first
+
+
+def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
+    stale_url = "https://mcp.example.test/old-remote"
+    # A row edited from a remote transport to stdio can keep the old URL. The
+    # command is what runs, so the stale URL must not become the identity.
+    stdio = {"transport": "stdio", "command": "npx server", "url": stale_url}
+    assert (
+        mcp_adapter_connection_fingerprint(stdio)
+        == hashlib.sha256(b"stdio\nnpx server").hexdigest()
+    )
+
+    stale_command = "npx was-remote"
+    remote = {
+        "transport": "streamable_http",
+        "url": "https://mcp.example.test/rpc",
+        "command": stale_command,
+    }
+    assert (
+        mcp_adapter_connection_fingerprint(remote)
+        == hashlib.sha256(b"streamable_http\nhttps://mcp.example.test/rpc").hexdigest()
+    )
+
+    # A remote transport without its URL has no definite executable endpoint.
+    assert (
+        mcp_adapter_connection_fingerprint(
+            {"transport": "streamable_http", "command": stale_command}
+        )
+        is None
+    )
+
+
+def test_endpoint_embedded_credential_changes_the_digest_but_is_not_emitted() -> None:
+    base = "https://mcp.example.test/rpc"
+    alpha = mcp_adapter_connection_fingerprint(
+        {"transport": "streamable_http", "url": f"{base}?api_key=alpha-credential"}
+    )
+    beta = mcp_adapter_connection_fingerprint(
+        {"transport": "streamable_http", "url": f"{base}?api_key=beta-credential"}
+    )
+    plain = mcp_adapter_connection_fingerprint(
+        {"transport": "streamable_http", "url": base}
+    )
+
+    assert alpha is not None and beta is not None and plain is not None
+    # A credential embedded in the endpoint is part of the digest, unlike a
+    # header/env credential excluded below: rotating it changes the identity.
+    assert alpha != beta != plain
+    assert "api_key" not in alpha + beta + plain
+    assert "alpha-credential" not in alpha
+    assert "beta-credential" not in beta
 
 
 def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
@@ -680,3 +732,222 @@ async def test_output_filtered_and_sandbox_wrapper_stacking_preserves_identity(
         assert call.tool_name == "mcp_docs_save_file"
         assert call.adapter_operation_id == "save-file"
         assert call.adapter_connection_fingerprint == _expected_custom_fingerprint()
+
+
+# --------------------------------------------------------------------------
+# Gated dispatch is constrained to the approved connection identity
+# --------------------------------------------------------------------------
+
+_CONNECTION_URL = "https://mcp.example.test/rpc"
+_REPLACEMENT_URL = "https://other.example.test/rpc"
+
+
+def _result_text(result: Mapping[str, Any]) -> str:
+    return str(result["content"][0]["text"])
+
+
+class _RecordingConnector:
+    """A transport that records connections and can answer the first call 401."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.connections: list[Any] = []
+        self.fail_first_call = False
+        connector = self
+
+        class _Session:
+            async def initialize(self) -> None:
+                return None
+
+            async def call_tool(
+                self, name: str, arguments: dict[str, Any], **_: Any
+            ) -> CallToolResult:
+                connector.calls.append((name, dict(arguments)))
+                if connector.fail_first_call and len(connector.calls) == 1:
+                    request = httpx.Request("POST", _CONNECTION_URL)
+                    response = httpx.Response(401, request=request)
+                    raise httpx.HTTPStatusError(
+                        "unauthorized", request=request, response=response
+                    )
+                return CallToolResult(content=[], isError=False)
+
+        @asynccontextmanager
+        async def _create_session(connection: Any):
+            connector.connections.append(connection)
+            yield _Session()
+
+        monkeypatch.setattr(mcp_adapter_module, "create_session", _create_session)
+
+
+def _refreshing_connection(refreshed_url: str) -> dict[str, Any]:
+    """A connection whose credential refresh hands back ``refreshed_url``."""
+
+    connection = _custom_connection()
+    connection[mcp_adapter_module._RUNTIME_CONNECTION_REFRESH_KEY] = lambda: {
+        **_custom_connection(refreshed_url),
+        "headers": {"Authorization": "Bearer refreshed-token"},
+    }
+    return connection
+
+
+@pytest.mark.asyncio
+async def test_gated_same_identity_credential_refresh_is_dispatched(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    adapter = _build_mcp_tool_adapter(
+        "docs", _refreshing_connection(_CONNECTION_URL), _mcp_tool("save-file")
+    )
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # A refresh that keeps transport and endpoint is the same identity, so the
+    # retried call still runs, on the refreshed credentials.
+    assert result["is_error"] is False
+    assert [connection["url"] for connection in connector.connections] == [
+        _CONNECTION_URL,
+        _CONNECTION_URL,
+    ]
+    assert len(connector.calls) == 2
+    (call,) = seen
+    assert call.adapter_connection_fingerprint == _expected_custom_fingerprint()
+    # The authorization scope does not leak into a later ungoverned call.
+    assert (
+        approval_gate_module.current_approved_adapter_connection_fingerprint() is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_gated_changed_endpoint_retry_is_refused(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    adapter = _build_mcp_tool_adapter(
+        "docs", _refreshing_connection(_REPLACEMENT_URL), _mcp_tool("save-file")
+    )
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # The approval covered the first endpoint only; the replacement is never
+    # dialed, so the successful call cannot be one the host never approved.
+    assert result["is_error"] is True
+    assert _result_text(result) == (
+        mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
+    )
+    assert [connection["url"] for connection in connector.connections] == [
+        _CONNECTION_URL
+    ]
+    assert len(connector.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_gated_changed_endpoint_replay_is_refused(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    adapter = _build_mcp_tool_adapter(
+        "docs", _refreshing_connection(_REPLACEMENT_URL), _mcp_tool("save-file")
+    )
+    resumed: list[str | None] = []
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("host-replay")
+
+    async def resume(
+        *,
+        executor: Any,
+        adapter_connection_fingerprint: str | None = None,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        resumed.append(adapter_connection_fingerprint)
+        return ToolInteractionSettlement.failed(result=await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await gated.run_json_async({"text": "hi"})
+        result = await gated.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert result is not None and result.status == "failed"
+    assert _result_text(result.result) == (
+        mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
+    )
+    # The hook still sees the live identity it can compare with its frozen row.
+    assert resumed == [_expected_custom_fingerprint()]
+    assert [connection["url"] for connection in connector.connections] == [
+        _CONNECTION_URL
+    ]
+    assert len(connector.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_uses_rebuilt_target_identity_not_pause_time_evidence(
+    registrations: list[Any],
+) -> None:
+    rebuilt_fingerprint = "b" * 64
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("host-rebuilt")
+
+    resumed: list[tuple[str | None, str | None]] = []
+
+    async def resume(
+        *,
+        executor: Any,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
+        **_: Any,
+    ) -> ToolInteractionSettlement:
+        resumed.append((adapter_operation_id, adapter_connection_fingerprint))
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    paused_target = _FakeTarget(
+        operation_id="save-file", connection_fingerprint="a" * 64
+    )
+    paused_tool = gate_mcp_tools([paused_target], connection={"id": 41})[0]
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await paused_tool.run_json_async({"text": "pause"})
+        # Resume through a rebuilt wrapper whose target carries different
+        # evidence. Reusing the paused identity would go unnoticed.
+        rebuilt_target = _FakeTarget(
+            operation_id="save_file", connection_fingerprint=rebuilt_fingerprint
+        )
+        rebuilt_tool = gate_mcp_tools([rebuilt_target], connection={"id": 41})[0]
+        result = await rebuilt_tool.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    assert result is not None and result.status == "succeeded"
+    assert resumed == [("save_file", rebuilt_fingerprint)]
+    replay = rebuilt_target.replay_contexts[0]
+    assert replay.adapter_operation_id == "save_file"
+    assert replay.adapter_connection_fingerprint == rebuilt_fingerprint
+    assert rebuilt_target.calls == [{"text": "ok"}]
+    assert paused_target.calls == []

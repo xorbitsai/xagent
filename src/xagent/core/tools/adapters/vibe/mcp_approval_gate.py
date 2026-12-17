@@ -72,6 +72,16 @@ incorrectness rather than an error.
    from the model-facing ``tool_name``. Hooks that accept neither keyword keep
    the previous call shape for backward compatibility.
 
+   The gate also binds the authorized ``adapter_connection_fingerprint`` across
+   the dispatch it covers, for the initial allow and for replay, and the MCP
+   adapter refuses a connection whose fingerprint differs before it dispatches.
+   A 401 retry that refreshes credentials for the *same* transport/endpoint
+   keeps the fingerprint and is allowed; a retry or resume that would dispatch
+   on a replacement endpoint is refused instead of succeeding on a connection
+   no decision covered. When the adapter cannot prove an identity, the value is
+   ``None`` and the host remains responsible for keeping that call on the
+   one-time approval path.
+
 Host integration: which ``task_source`` to register
 ---------------------------------------------------
 The ``"slack"`` example above is deliberately a *host-stamped* value, not one
@@ -506,6 +516,13 @@ _CURRENT_TOOL_CALL_CONTEXT: ContextVar[ToolCallExecutionContext | None] = Contex
 _CURRENT_REPLAY_CONTEXT: ContextVar[MCPApprovalReplayContext | None] = ContextVar(
     "xagent_mcp_gate_replay_context", default=None
 )
+# The connection identity one decision authorized, bound across the dispatch
+# it covers (initial allow and replay alike). The connector adapter refuses a
+# dispatch whose own connection fingerprint differs, so an auth retry or a
+# resumed call cannot silently run on an endpoint the approval never saw.
+_CURRENT_APPROVED_CONNECTION_FINGERPRINT: ContextVar[str | None] = ContextVar(
+    "xagent_mcp_gate_approved_connection_fingerprint", default=None
+)
 
 
 def register_mcp_approval_gate(
@@ -722,6 +739,29 @@ def current_tool_call_execution_context() -> ToolCallExecutionContext | None:
 
 def current_mcp_approval_replay_context() -> MCPApprovalReplayContext | None:
     return _CURRENT_REPLAY_CONTEXT.get()
+
+
+def current_approved_adapter_connection_fingerprint() -> str | None:
+    """Fingerprint of the connection the approval in flight authorized.
+
+    ``None`` means either no gate decision covers the current dispatch (the
+    unwrapped path, or a host-issued call outside a gated one) or the adapter
+    could not prove a definite identity. A connector adapter that dispatches a
+    gated call must refuse a connection whose fingerprint differs from the
+    value returned here; a same-identity credential refresh keeps the
+    fingerprint, so it stays allowed.
+    """
+
+    return _CURRENT_APPROVED_CONNECTION_FINGERPRINT.get()
+
+
+@contextmanager
+def _approved_connection_scope(fingerprint: str | None) -> Iterator[None]:
+    token = _CURRENT_APPROVED_CONNECTION_FINGERPRINT.set(fingerprint)
+    try:
+        yield
+    finally:
+        _CURRENT_APPROVED_CONNECTION_FINGERPRINT.reset(token)
 
 
 def _ensure_awaitable(returned: Any) -> Any:
@@ -1236,7 +1276,12 @@ class MCPApprovalGateTool(AbstractBaseTool):
             # the MCP path (arguments reach it as parsed JSON), and would not
             # help with NaN/Infinity: ``from_arguments`` rejects those at
             # snapshot time, before this branch is reached.
-            return await self._target.run_json_async(call.arguments)
+            #
+            # Bind the approved connection identity across the dispatch so the
+            # adapter can refuse an auth-retry or resumed connection whose
+            # endpoint the host never approved (see the host contract).
+            with _approved_connection_scope(call.adapter_connection_fingerprint):
+                return await self._target.run_json_async(call.arguments)
         if decision.decision == "deny":
             return {
                 "success": False,
@@ -1375,7 +1420,15 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 # immediately after their marker commits, closing the otherwise
                 # unobservable marker-to-executor window.
                 executor.acknowledge_dispatch()
-                return await self._target.run_json_async(canonical.arguments)
+                # Constrain the replayed dispatch to the identity just published
+                # on the replay context, exactly as the initial allow path is
+                # constrained. The host compares that identity with its frozen
+                # row; this stops the dispatch itself from drifting to another
+                # endpoint through an auth retry.
+                with _approved_connection_scope(
+                    canonical.adapter_connection_fingerprint
+                ):
+                    return await self._target.run_json_async(canonical.arguments)
             finally:
                 _CURRENT_REPLAY_CONTEXT.reset(token)
 

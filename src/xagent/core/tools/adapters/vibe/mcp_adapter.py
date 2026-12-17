@@ -89,7 +89,10 @@ from .connector_runtime import (
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
-from .mcp_approval_gate import gate_mcp_tools
+from .mcp_approval_gate import (
+    current_approved_adapter_connection_fingerprint,
+    gate_mcp_tools,
+)
 from .mcp_discovery_cache import cached_discovery, discovery_key, remember_discovery
 from .mcp_error_envelope import is_error_envelope, speaks_error_envelope
 from .mcp_result_integrity import MCPResultIntegrityGuard
@@ -834,6 +837,12 @@ _SIGNED_UPLOAD_CHUNK_BYTES = 64 * 1024
 # A signed URL this close to its expiry is treated as already expired.
 _SIGNED_UPLOAD_EXPIRY_MARGIN = timedelta(seconds=5)
 _SIGNED_UPLOAD_ERROR_TEXT_MAX_CHARS = 200
+# A gated call authorized one connection identity. A credential refresh that
+# keeps the transport and endpoint is the same identity and may proceed; a
+# replacement connection is a different connector and is not sent.
+_APPROVED_CONNECTION_CHANGED_MESSAGE = (
+    "The connector connection changed after this call was approved, so it was not sent."
+)
 _SIGNED_UPLOAD_FILE_UNAVAILABLE_MESSAGE = "The attached file is no longer available."
 _SIGNED_UPLOAD_UNTRUSTED_CONNECTOR_MESSAGE = "Upload refused: untrusted connector."
 _SIGNED_UPLOAD_UNSUPPORTED_TYPE_MESSAGE = (
@@ -2208,6 +2217,15 @@ def _delegated_retry_failed_result() -> dict[str, Any]:
     }
 
 
+def _approved_connection_changed_result() -> dict[str, Any]:
+    """The result for a dispatch whose connection identity approval never saw."""
+
+    return {
+        "content": [{"text": _APPROVED_CONNECTION_CHANGED_MESSAGE}],
+        "is_error": True,
+    }
+
+
 def _normalize_concurrent_tools(value: Any) -> list[str]:
     """Normalize raw MCP tool-name allowlists from server config."""
     if value is None:
@@ -2632,9 +2650,40 @@ class MCPToolAdapter(AbstractBaseTool):
         Computed live from the adapter's retained connection mapping, so a
         connection edit the adapter sees is reflected immediately and no fresh
         database lookup can substitute the configured row for the live adapter.
+        The endpoint is selected by the active transport (``command`` for
+        stdio, ``url`` for a remote transport), so a stale field on the mapping
+        cannot stand in for the connection that runs.
+
+        A gated dispatch is constrained to this value, including an auth retry
+        and a resumed replay: :meth:`_unapproved_connection_result` refuses a
+        replacement connection, while a credential refresh that keeps the
+        transport and endpoint keeps this fingerprint and is allowed.
         """
 
         return mcp_adapter_connection_fingerprint(self.connection)
+
+    def _unapproved_connection_result(
+        self, connection: object
+    ) -> dict[str, Any] | None:
+        """Result refusing a connection the approval in flight did not cover.
+
+        ``None`` means there is no gated decision covering this dispatch, or
+        ``connection`` is the approved identity. Only a definite mismatch is
+        refused: when the adapter cannot prove an identity, the gate already
+        withheld it and the host keeps the one-time approval path.
+        """
+
+        approved = current_approved_adapter_connection_fingerprint()
+        if approved is None:
+            return None
+        if mcp_adapter_connection_fingerprint(connection) == approved:
+            return None
+        logger.warning(
+            "MCP tool %s refused a connector connection that is not the "
+            "approved identity",
+            self.mcp_tool.name,
+        )
+        return _approved_connection_changed_result()
 
     @property
     def name(self) -> str:
@@ -3927,6 +3976,15 @@ class MCPToolAdapter(AbstractBaseTool):
                     ) = await self._invocation_connection()
                     if invocation_connection is None:
                         return _delegated_authorization_failed_result()
+                    # A Slack/runtime refresh happens before any external
+                    # effect. Refuse it here when it changed the endpoint the
+                    # approval covered, so a link or signed upload is not sent
+                    # over a connection no decision authorized.
+                    identity_refusal = self._unapproved_connection_result(
+                        invocation_connection
+                    )
+                    if identity_refusal is not None:
+                        return identity_refusal
                     # A link has no effect outside this host, so it is made
                     # first: a refused link then ends the call before any
                     # signed upload sends bytes out. Every entry is bound to
@@ -4117,6 +4175,13 @@ class MCPToolAdapter(AbstractBaseTool):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
+        # The single dispatch funnel for the call the model asked for, including
+        # every authorization retry. The gate binds the identity it authorized
+        # here, so a 401 retry on a replacement connection is refused instead
+        # of succeeding on an endpoint the host never approved.
+        identity_refusal = self._unapproved_connection_result(connection)
+        if identity_refusal is not None:
+            return identity_refusal
         if self._sandbox_transport is not None:
             from mcp.types import CallToolResult
 
@@ -4301,8 +4366,13 @@ class MCPToolAdapter(AbstractBaseTool):
 
         For calls the host makes itself, as opposed to calls the model asks
         for.  It is the counterpart of ``_execute_mcp_call`` without the
-        tool-specific post-processing, and does not replace it.
+        tool-specific post-processing, and does not replace it.  A gated call
+        that issues a signed upload travels through here too, so it applies the
+        same approved-connection constraint before the host call is sent.
         """
+        identity_refusal = self._unapproved_connection_result(connection)
+        if identity_refusal is not None:
+            return identity_refusal
         async with create_session(connection) as session:
             await session.initialize()
             result = await session.call_tool(
@@ -5118,6 +5188,13 @@ class SignedUploadIssuerAdapter(MCPToolAdapter):
                 ) = await self._invocation_connection()
                 if invocation_connection is None:
                     return _delegated_authorization_failed_result()
+                # This tool is gated like any other MCP tool, and it repeats
+                # the pre-call checks of ``MCPToolAdapter.run_json_async``.
+                identity_refusal = self._unapproved_connection_result(
+                    invocation_connection
+                )
+                if identity_refusal is not None:
+                    return identity_refusal
                 try:
                     _check_signed_upload_connection(
                         invocation_connection, self._issuer, self.mcp_tool.name
@@ -5187,6 +5264,9 @@ class ChromeExecutionMCPToolAdapter(MCPToolAdapter):
         tool_args: Mapping[str, Any],
         tool_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
+        identity_refusal = self._unapproved_connection_result(connection)
+        if identity_refusal is not None:
+            return identity_refusal
         if connection is not self.connection or tool_meta:
             raise ChromeSessionContractError(
                 "Chrome execution connection changed after identity binding"

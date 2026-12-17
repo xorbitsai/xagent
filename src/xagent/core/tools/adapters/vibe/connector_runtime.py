@@ -70,21 +70,53 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
+# Transports whose executable endpoint is a command. Everything else the
+# session layer accepts (``sse``, ``streamable_http``, ``websocket``) executes a
+# URL, so endpoint selection must follow the active transport rather than
+# whichever field happens to be present.
+_COMMAND_TRANSPORTS = frozenset({"stdio"})
+
+
 def mcp_adapter_connection_fingerprint(
     connection: object,
 ) -> str | None:
     """Lossless identity of the MCP connection an adapter will actually use.
 
     The fingerprint is derived only from the adapter's retained connection
-    mapping -- never from a fresh database read or model arguments -- and
-    never includes headers, env, auth, or token values.
+    mapping -- never from a fresh database read or model arguments -- and is
+    computed from the active transport and the endpoint that transport runs:
+
+    * ``stdio`` hashes the ``command``. A connector row edited from a remote
+      transport to stdio can keep a stale ``url``; the command is what runs,
+      so the command -- not the leftover URL -- is the identity.
+    * A remote transport (``sse``, ``streamable_http``, ``websocket``) hashes
+      the ``url``.
+
+    Header values, ``env`` values, auth configuration, refresh callbacks and
+    tool arguments are excluded entirely, so rotating a credential carried in
+    a header or an environment variable keeps the same identity and a host can
+    keep an allow rule across that refresh.
+
+    The endpoint string itself is hashed **verbatim**, so a credential
+    embedded in the endpoint (``user:password@host`` or a ``?token=`` query
+    parameter on a remote URL) participates in the digest: rotating it changes
+    the identity and falls back to one-time approval. This is intentionally
+    different from an excluded header/env credential. No raw value is ever
+    emitted; a caller sees only the digest, or ``builtin:<app_id>``.
 
     * A builtin OAuth connection carries ``BUILTIN_OAUTH_APP_ID_KEY`` set by the
       host config builder from the resolved catalog app; its fingerprint is
       ``builtin:<catalog app_id>``, matching the standing allow-rule contract.
-    * Every other connection hashes ``transport + "\n" + (url or command)``
-      exactly as the host policy expects. Missing or malformed transport/endpoint
-      evidence returns ``None`` so callers fail closed to one-time approval.
+    * Every other connection hashes ``transport + "\n" + endpoint`` exactly as
+      the host policy expects. Missing or malformed transport/endpoint evidence
+      returns ``None`` so callers fail closed to one-time approval.
+
+    A consumer that computes this identity from a stored connector row instead
+    of the connection the adapter actually dispatches on must select the
+    endpoint by the same active transport. The staged ``xagent-saas`` approval
+    ledger (``xorbitsai/xagent-saas#4218``) hashes the stored ``url`` and needs
+    that follow-up: after a remote-to-stdio edit the row can retain the old URL,
+    so its digest would not match a freshly built adapter.
     """
 
     if not isinstance(connection, Mapping):
@@ -98,10 +130,11 @@ def mcp_adapter_connection_fingerprint(
             return None
         return fingerprint
     transport = connection.get("transport")
-    raw_url = connection.get("url")
-    endpoint = raw_url if raw_url else connection.get("command")
     if not isinstance(transport, str) or not transport.strip():
         return None
+    endpoint = connection.get(
+        "command" if transport.strip() in _COMMAND_TRANSPORTS else "url"
+    )
     if not isinstance(endpoint, str) or not endpoint.strip():
         return None
     return hashlib.sha256(f"{transport}\n{endpoint}".encode()).hexdigest()

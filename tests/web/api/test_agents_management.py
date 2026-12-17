@@ -3773,6 +3773,149 @@ def test_clearing_logo_with_empty_string_nulls_url_and_deletes_file(
     assert not logo_path.exists()
 
 
+def _agent_with_logo(headers: dict[str, str]) -> tuple[int, str]:
+    agent_id = _create_agent(headers)
+    uploaded = client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json=_logo_data_url(b"old")
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    return agent_id, uploaded.json()["logo_url"]
+
+
+def _replace_logo(headers: dict[str, str], agent_id: int, endpoint: str) -> Any:
+    if endpoint == "update":
+        return client.put(
+            f"/api/agents/{agent_id}",
+            headers=headers,
+            json={"logo_base64": _logo_data_url(b"new")},
+        )
+    return client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json=_logo_data_url(b"new")
+    )
+
+
+def _stored_logo_url(agent_id: int) -> str | None:
+    with _direct_db_session() as db:
+        return db.query(Agent.logo_url).filter(Agent.id == agent_id).scalar()
+
+
+def _logo_files(uploads_dir: Path) -> list[str]:
+    return sorted(
+        f"/uploads/agent_logos/{path.name}"
+        for path in (uploads_dir / "agent_logos").iterdir()
+    )
+
+
+def test_rejected_update_keeps_the_stored_logo_file(logo_uploads_dir: Path) -> None:
+    _admin_headers()
+    headers = _register_second_user()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    rejected = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": _logo_data_url(b"new"), "visibility": "admins"},
+    )
+
+    assert rejected.status_code == 403, rejected.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
+    logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another request commits ``tool_choice="required"`` after this one read the
+    agent: the early check passes on the stale values, and the write is rejected
+    only under the row lock, after the new logo was saved."""
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+    allowed = client.put(
+        f"/api/agents/{agent_id}", headers=headers, json={"tool_choice": "auto"}
+    )
+    assert allowed.status_code == 200, allowed.text
+
+    async def commit_concurrently(*_args: Any) -> None:
+        with _direct_db_session() as db:
+            db.query(Agent).filter(Agent.id == agent_id).update(
+                {"tool_choice": "required"}
+            )
+            db.commit()
+
+    monkeypatch.setattr(
+        agents_api, "_validate_knowledge_bases_exist", commit_concurrently
+    )
+    saved: list[str | None] = []
+    save_logo = agents_api._save_logo
+
+    def record_save(*args: Any) -> str | None:
+        saved.append(save_logo(*args))
+        return saved[-1]
+
+    monkeypatch.setattr(agents_api, "_save_logo", record_save)
+
+    rejected = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"reasoning_effort": "high", "logo_base64": _logo_data_url(b"new")},
+    )
+
+    assert rejected.status_code == 422, rejected.text
+    assert len(saved) == 1 and saved[0] not in (None, old_url)
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_failed_write_keeps_the_stored_logo_file(
+    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(agents_api.AgentStore, "update_agent_fields", fail)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == 500, failed.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_error_after_the_commit_keeps_the_new_logo_file(
+    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("cache failed")
+
+    monkeypatch.setattr("xagent.web.services.agent_store.invalidate_agent_cache", fail)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == 500, failed.text
+    new_url = _stored_logo_url(agent_id)
+    assert new_url and new_url != old_url
+    assert _logo_files(logo_uploads_dir) == [new_url]
+
+
+def test_unreadable_upload_keeps_the_stored_logo_file(logo_uploads_dir: Path) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    rejected = client.post(
+        f"/api/agents/{agent_id}/logo", headers=headers, json="not an image"
+    )
+
+    assert rejected.status_code == 400, rejected.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
 def test_delete_logo_removes_a_file_inside_the_uploads_root(
     logo_uploads_dir: Path,
 ) -> None:

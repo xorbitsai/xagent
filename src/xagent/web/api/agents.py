@@ -550,6 +550,31 @@ def _delete_logo(logo_url: str) -> None:
         logger.error(f"Failed to delete logo {logo_url}: {e}")
 
 
+def _delete_unreferenced_logos(
+    db: Session, agent_id: int, *logo_urls: Optional[str]
+) -> None:
+    """Delete those of ``logo_urls`` that the stored agent does not point at.
+
+    Call once a logo change has committed or rolled back, with the URL read
+    before the change and the newly saved one. Which file is unused is decided
+    from the stored row, not from whether the caller saw an exception, because
+    an exception can also be raised after the commit. If the row cannot be
+    read, both files are kept.
+    """
+    try:
+        stored = db.query(Agent.logo_url).filter(Agent.id == agent_id).scalar()
+    except Exception:
+        logger.warning(
+            "Kept both logo files of agent %s: its row could not be read",
+            agent_id,
+            exc_info=True,
+        )
+        return
+    for logo_url in logo_urls:
+        if logo_url and logo_url != stored:
+            _delete_logo(logo_url)
+
+
 def _get_owned_agent_or_404(agent_id: int, current_user: User, db: Session) -> Agent:
     """Resolve an agent_id against the caller's ownership, raising 404 otherwise.
 
@@ -1624,15 +1649,13 @@ async def update_agent(
         if agent_data.host_settings:
             stage_agent_host_settings(db, agent, current_user, agent_data.host_settings)
 
-        # Handle logo
+        # Save the new logo under its own name; the old file stays until the
+        # write below has settled, since that write can still be rejected.
+        old_logo_url = cast("str | None", agent.logo_url)
+        new_logo_url: str | None = None
         if agent_data.logo_base64 is not None:
-            # Delete old logo
-            if agent.logo_url:
-                _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-            # Save new logo
-            logo_url = _save_logo(agent_data.logo_base64, agent.id)  # type: ignore[arg-type]
-            updates["logo_url"] = logo_url
+            new_logo_url = _save_logo(agent_data.logo_base64, agent_id)
+            updates["logo_url"] = new_logo_url
 
         if updates or agent_data.host_settings:
             # agent_name_exists above is a fast-path pre-check, not the source
@@ -1659,6 +1682,9 @@ async def update_agent(
             except AgentLLMSettingsConflictError as exc:
                 db.rollback()
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                if agent_data.logo_base64 is not None:
+                    _delete_unreferenced_logos(db, agent_id, old_logo_url, new_logo_url)
             if updated is None:
                 # Deleted, or no longer manageable by this user, since the
                 # read above; nothing was written.
@@ -2176,21 +2202,22 @@ async def upload_agent_logo(
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
 
-        # Delete old logo
-        if agent.logo_url:
-            _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-        # Save new logo
-        logo_url = _save_logo(logo_base64, agent.id)  # type: ignore[arg-type]
+        # Save the new logo under its own name; the old file stays until the
+        # write below has settled, since that write can still be rejected.
+        old_logo_url = cast("str | None", agent.logo_url)
+        logo_url = _save_logo(logo_base64, agent_id)
         if not logo_url:
             raise HTTPException(status_code=400, detail="Failed to save logo")
 
-        updated = store.update_agent_fields(
-            user_id,
-            agent_id,
-            {"logo_url": logo_url},
-            actor=ConfigActor.user(user_id, entry_point="web"),
-        )
+        try:
+            updated = store.update_agent_fields(
+                user_id,
+                agent_id,
+                {"logo_url": logo_url},
+                actor=ConfigActor.user(user_id, entry_point="web"),
+            )
+        finally:
+            _delete_unreferenced_logos(db, agent_id, old_logo_url, logo_url)
         if updated is None:
             # Deleted, or no longer manageable by this user, since the read
             # above; nothing was written.

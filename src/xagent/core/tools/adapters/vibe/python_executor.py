@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, Mapping, Optional, Type
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from .....config import get_python_executor_timeout_seconds, in_sandbox_tool_runner
 from ....workspace import TaskWorkspace
@@ -100,9 +100,6 @@ class PythonExecutorFunctionTool(FunctionTool):
 
 
 class PythonExecutorArgs(BaseModel):
-    # A validation error must never echo the Python source it rejected.
-    model_config = ConfigDict(hide_input_in_errors=True)
-
     code: str = Field(description="Python code to execute")
     capture_output: bool = Field(
         default=True, description="Whether to capture stdout/stderr"

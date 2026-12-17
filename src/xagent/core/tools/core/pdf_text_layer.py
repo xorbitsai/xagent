@@ -129,7 +129,9 @@ def _is_garbled_char(char: str) -> bool:
     return code < 0x20 and char not in "\t\n\r"
 
 
-def format_pdf_text_layer(layer: PdfTextLayer, *, reason: str) -> str:
+def format_pdf_text_layer(
+    layer: PdfTextLayer, *, reason: str, over_recognition_limit: bool = False
+) -> str:
     """Render a text layer as the text handed to the model.
 
     The note above the pages says that recognition was unavailable and why, so
@@ -140,6 +142,11 @@ def format_pdf_text_layer(layer: PdfTextLayer, *, reason: str) -> str:
         f"{TEXT_LAYER_NOTE_PREFIX}{reason}). "
         "This is the text embedded in the PDF only; tables and layout may be lost."
     ]
+    if over_recognition_limit:
+        note.append(
+            "If asked why processing was incomplete, include the recognition limit "
+            "and the PDF page count even when the requested text is available."
+        )
     unreadable = [page for page, text in layer.pages if text is None]
     if unreadable:
         note.append(

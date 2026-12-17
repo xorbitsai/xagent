@@ -2471,7 +2471,7 @@ class TestPDFRejectionReasons:
             pytest.param(
                 {"code": "pdf_too_many_pages", "message": "refused"},
                 "the PDF has more pages than the recognition service accepts in "
-                "one request (at most 200)",
+                "one request (its published limit is 200 pages)",
                 id="too-many-pages",
             ),
             pytest.param(

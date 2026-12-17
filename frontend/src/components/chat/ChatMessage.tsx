@@ -110,6 +110,8 @@ function publicToolEvents(events: TraceEvent[] | undefined): TraceEvent[] {
         tool_call_id: event.data?.tool_call_id,
         invocation_id: event.data?.invocation_id,
         success: event.data?.success,
+        interrupted: event.data?.interrupted,
+        outcome_unknown: event.data?.outcome_unknown,
       },
     }];
   });

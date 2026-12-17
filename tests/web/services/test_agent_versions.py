@@ -1165,14 +1165,23 @@ def test_workforce_manager_agents_are_not_found(
 
 @pytest.mark.asyncio
 async def test_logo_upload_of_an_agent_gone_meanwhile_is_404(
-    sqlite_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+    sqlite_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from fastapi import HTTPException
 
     from xagent.web.api import agents as agents_api
 
     user_id, other_id, agent_id = _owner_other_agent(sqlite_sessions)
-    monkeypatch.setattr(agents_api, "_save_logo", lambda *_args: "/uploads/new.png")
+    monkeypatch.setattr(agents_api, "get_uploads_dir", lambda: tmp_path)
+    new_file = tmp_path / "new.png"
+
+    def write_logo(*_args: Any) -> str:
+        new_file.write_bytes(b"new")
+        return "/uploads/new.png"
+
+    monkeypatch.setattr(agents_api, "_save_logo", write_logo)
     monkeypatch.setattr(
         agents_api, "AgentStore", _losing_store(sqlite_sessions, agent_id, other_id)
     )
@@ -1186,6 +1195,7 @@ async def test_logo_upload_of_an_agent_gone_meanwhile_is_404(
 
     assert raised.value.status_code == 404
     assert versions == []
+    assert not new_file.exists()
 
 
 @pytest.mark.asyncio

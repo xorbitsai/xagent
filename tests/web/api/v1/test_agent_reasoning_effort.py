@@ -229,16 +229,17 @@ def test_web_update_conflict_is_a_422_and_runs_before_any_logo_handling() -> Non
 
     with (
         patch("xagent.web.api.agents._delete_logo") as delete_logo,
-        patch("xagent.web.api.agents._save_logo") as save_logo,
+        patch("xagent.web.api.agents._write_logo") as write_logo,
     ):
         resp = _web(
-            agent_id, {"reasoning_effort": "high", "logo_base64": "data:image/png;x"}
+            agent_id,
+            {"reasoning_effort": "high", "logo_base64": "data:image/png;base64,eA=="},
         )
 
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"] == _CONFLICT
     delete_logo.assert_not_called()
-    save_logo.assert_not_called()
+    write_logo.assert_not_called()
     assert _column(agent_id) is None and _version_count(agent_id) == versions
 
 

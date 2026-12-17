@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
+from threading import BoundedSemaphore, Event, Thread
 from typing import Any, Literal, cast
 
 from ...agent.trace import (
     trace_memory_retrieve_end,
     trace_memory_retrieve_start,
 )
+from ...model.chat.token_context import TokenUsage, get_token_usage, set_token_usage
+from ...model.public_requests import model_request_budget
 from ...user_context import current_user_id
 from ..attachments import SERVER_METADATA_KEY
 from .memory_retrieval import (
@@ -214,6 +222,114 @@ def hydrate_top_level_user_request(context: Any, root_context: Any) -> None:
     _persist_top_level_user_request(context, root_request)
 
 
+# Match the host's best-effort shared-memory budget for a live channel turn.
+# A synchronous store may outlive a cancelled await. Keep these workers off
+# the default executor, admit at most _CHANNEL_RECALL_WORKERS at a time, and
+# never queue excess work.
+_CHANNEL_RECALL_SECONDS = 1.5
+_CHANNEL_RECALL_WORKERS = 4
+_recall_slots = BoundedSemaphore(_CHANNEL_RECALL_WORKERS)
+
+
+def _start_recall_worker(target: Callable[[], None]) -> None:
+    """Run one admitted lookup on its own thread.
+
+    ``ThreadPoolExecutor.submit`` can enqueue the callable and then fail to
+    start a worker (``can't start new thread``); the queued work would still
+    run, outside the admission bound, after the turn already reported the
+    recall unavailable, and repeated failures would keep accumulating it. A
+    one-off thread has no queue: either it starts and owns the lookup or the
+    launch fails before anything is runnable.
+    """
+    # Daemon: a lookup may outlive the turn that started it, and must never
+    # hold interpreter shutdown hostage.
+    Thread(target=target, name="channel-recall", daemon=True).start()
+
+
+def _launch_recall(
+    slots: BoundedSemaphore,
+    run: Callable[[], list[dict[str, Any]]],
+) -> Future[list[dict[str, Any]]] | None:
+    """Launch ``run`` for one acquired ``slots`` permit; ``None`` if not."""
+    work: Future[list[dict[str, Any]]] = Future()
+
+    def target() -> None:
+        try:
+            # Cancelled means the turn already gave up; never start the work.
+            if work.set_running_or_notify_cancel():
+                try:
+                    work.set_result(run())
+                except BaseException as error:
+                    work.set_exception(error)
+        finally:
+            # The permit follows the work, not the caller: a timed-out or
+            # cancelled turn gives it back when the lookup really exits.
+            slots.release()
+
+    try:
+        _start_recall_worker(target)
+    except RuntimeError:
+        # No worker exists, so there is nothing left to run: hand the permit
+        # back instead of leaving it behind the failed launch.
+        slots.release()
+        return None
+    return work
+
+
+def _is_channel_turn(metadata: dict[str, Any]) -> bool:
+    # execution imports enrichment. The host's changing turn context
+    # distinguishes channel turns from other external application calls.
+    from .execution import TURN_CONTEXT_METADATA_KEY
+
+    return (
+        metadata.get("task_source") == "external"
+        and bool(metadata.get("run_id"))
+        and bool(metadata.get(TURN_CONTEXT_METADATA_KEY))
+    )
+
+
+async def _channel_recall(
+    lookup: Callable[..., list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], str]:
+    deadline = time.monotonic() + _CHANNEL_RECALL_SECONDS
+    stopped = Event()
+    usage = TokenUsage()
+
+    def remaining() -> float:
+        return 0.0 if stopped.is_set() else max(0.0, deadline - time.monotonic())
+
+    def run() -> list[dict[str, Any]]:
+        if not remaining():
+            return []
+        # Bound provider calls as well as the wait for the store. Only this
+        # copy of the caller's context carries the deadline.
+        model_request_budget.set(remaining)
+        set_token_usage(usage)
+        return lookup(remaining=remaining)
+
+    slots = _recall_slots
+    if not slots.acquire(blocking=False):
+        return [], "busy"
+    # Like to_thread, carry the caller's identity and execution scope.
+    work = _launch_recall(slots, partial(copy_context().run, run))
+    if work is None:
+        return [], "unavailable"
+    try:
+        async with asyncio.timeout(remaining()):
+            result = await asyncio.wrap_future(work)
+        return (result, "ok") if remaining() else ([], "timeout")
+    except TimeoutError:
+        return [], "timeout"
+    except Exception:
+        return [], "error"
+    finally:
+        stopped.set()
+        # Embeddings only append media rows. Keep the ones already recorded
+        # even if a subsequent search blocked. Never share the mutable task
+        # tracker with a worker that may outlive the task's final accounting.
+        get_token_usage().details.extend(usage.details.copy())
+
+
 async def enrich_context_with_memory(
     *,
     context: Any,
@@ -254,7 +370,7 @@ async def enrich_context_with_memory(
             data={"query": query[:200], "category": category},
         )
 
-    memories = await asyncio.to_thread(
+    lookup = partial(
         _lookup_relevant_memories_with_context,
         memory_store,
         query,
@@ -264,6 +380,23 @@ async def enrich_context_with_memory(
         similarity_threshold,
         user_id,
     )
+    metrics: dict[str, Any] = {}
+    if _is_channel_turn(context.metadata):
+        started = time.monotonic()
+        memories, outcome = await _channel_recall(lookup)
+        duration_ms = round((time.monotonic() - started) * 1000)
+        metrics = {"outcome": outcome, "duration_ms": duration_ms}
+        if outcome != "ok":
+            logger.warning(
+                "Automatic channel recall skipped: execution=%s category=%s "
+                "outcome=%s duration_ms=%d",
+                task_id,
+                category,
+                outcome,
+                duration_ms,
+            )
+    else:
+        memories = await asyncio.to_thread(lookup)
     retrieved_by_category[category] = memories
     context.metadata[MEMORY_CONTEXT_METADATA_KEY] = _build_memory_context(
         context.metadata.get(MEMORY_CONTEXT_METADATA_KEY), query, memories
@@ -279,6 +412,7 @@ async def enrich_context_with_memory(
                 "category": category,
                 "memories_count": len(memories),
                 "found": bool(memories),
+                **metrics,
             },
         )
 
@@ -456,22 +590,11 @@ def _lookup_relevant_memories_with_context(
     limit: int,
     similarity_threshold: float | None,
     user_id: Any | None,
+    *,
+    remaining: Callable[[], float] | None = None,
 ) -> list[dict[str, Any]]:
+    token = current_user_id.set(user_id) if user_id is not None else None
     try:
-        if user_id is not None:
-            token = current_user_id.set(user_id)
-            try:
-                return lookup_relevant_memories(
-                    memory_store,
-                    query,
-                    category,
-                    include_general=include_general,
-                    limit=limit,
-                    similarity_threshold=similarity_threshold,
-                )
-            finally:
-                current_user_id.reset(token)
-
         return lookup_relevant_memories(
             memory_store,
             query,
@@ -479,13 +602,21 @@ def _lookup_relevant_memories_with_context(
             include_general=include_general,
             limit=limit,
             similarity_threshold=similarity_threshold,
+            remaining=remaining,
         )
     except Exception:
+        if remaining is not None:
+            # The channel path records a distinct failure outcome without
+            # logging provider errors that can contain the user's query.
+            raise
         logger.exception(
             "Failed to retrieve memories%s",
             " with user context" if user_id is not None else "",
         )
         return []
+    finally:
+        if token is not None:
+            current_user_id.reset(token)
 
 
 def _current_user_id() -> Any | None:
@@ -500,6 +631,7 @@ def lookup_relevant_memories(
     include_general: bool = True,
     limit: int = 5,
     similarity_threshold: float | None = None,
+    remaining: Callable[[], float] | None = None,
 ) -> list[dict[str, Any]]:
     if memory_store is None:
         return []
@@ -517,7 +649,18 @@ def lookup_relevant_memories(
         filters=filters or None,
         similarity_threshold=similarity_threshold,
     )
-    if include_general and category != "general":
+    # A full category page already fills ``memories[:limit]``, so the general
+    # lookup below could only contribute rows that get truncated away. Skip it:
+    # it can still expire or fail, and that failure would discard these
+    # complete notes and cache an empty recall for the turn.
+    if (
+        include_general
+        and category != "general"
+        and len(memories) < limit
+        and (remaining is None or remaining())
+    ):
+        # Keep ``k=limit`` while the page is partial: LanceDB post-filters ANN
+        # results, so asking only for the missing rows can return nothing.
         memories.extend(
             search(
                 query=query,

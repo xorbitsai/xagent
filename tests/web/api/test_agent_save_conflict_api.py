@@ -357,9 +357,9 @@ def test_a_stale_save_never_writes_the_avatar_file(
     bob, agent_id = _owner_with_agent(3)
     written: list[Any] = []
     monkeypatch.setattr(
-        agents_api, "_save_logo", lambda *a, **k: written.append(a) or "x.png"
+        agents_api, "_write_logo", lambda *a, **k: written.append(a) or "x.png"
     )
-    pixel = base64.b64encode(b"not really a png").decode()
+    pixel = "data:image/png;base64," + base64.b64encode(b"pixel").decode()
 
     stale = _put(bob, agent_id, logo_base64=pixel, base_version_no=1)
 

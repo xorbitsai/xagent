@@ -1,5 +1,6 @@
 """Agent Builder API endpoints for creating and managing custom AI agents."""
 
+import base64
 import logging
 import secrets
 import uuid
@@ -91,7 +92,6 @@ from ..services.agent_management import (
 )
 from ..services.agent_store import (
     AgentStore,
-    SavedAgent,
     UnsharedConnectorsError,
     UnsharedKnowledgeBasesError,
     new_widget_key,
@@ -232,7 +232,14 @@ class AgentUpdateRequest(BaseModel):
             ),
         )
     )
-    logo_base64: Optional[str] = None
+    logo_base64: Optional[str] = Field(
+        None,
+        description=(
+            "Logo image as base64 data URL. Omitted or null keeps the current "
+            "logo; empty or unreadable input clears it; a readable image that "
+            "cannot be written fails the request with 500."
+        ),
+    )
     widget_enabled: Optional[bool] = None
     allowed_domains: Optional[List[WidgetAllowedDomain]] = None
     visibility: Optional[Literal["team", "admins"]] = Field(
@@ -504,51 +511,74 @@ def _version_conflict_error(e: VersionConflict) -> HTTPException:
     )
 
 
-def _save_logo(base64_data: Optional[str], agent_id: int) -> Optional[str]:
-    """Save logo image and return URL."""
+def _decode_logo(base64_data: str, agent_id: int) -> Optional[tuple[bytes, str]]:
+    """Return the image bytes and file extension of a logo data URL.
+
+    ``None`` means the input is empty or not a readable image data URL.
+    """
     if not base64_data:
         return None
 
+    # Parse data URL
+    if not base64_data.startswith("data:image"):
+        logger.warning(f"Invalid image data URL for agent {agent_id}")
+        return None
+
+    # Extract the base64 part
     try:
-        import base64
-
-        # Parse data URL
-        if not base64_data.startswith("data:image"):
-            logger.warning(f"Invalid image data URL for agent {agent_id}")
-            return None
-
-        # Extract the base64 part
         header, encoded = base64_data.split(",", 1)
         image_data = base64.b64decode(encoded)
+    except ValueError as e:
+        logger.error(f"Failed to decode logo for agent {agent_id}: {e}")
+        return None
 
-        # Determine file extension from data URL
-        if "png" in header:
-            ext = "png"
-        elif "jpeg" in header or "jpg" in header:
-            ext = "jpg"
-        elif "webp" in header:
-            ext = "webp"
-        else:
-            ext = "png"
+    # Determine file extension from data URL
+    if "png" in header:
+        ext = "png"
+    elif "jpeg" in header or "jpg" in header:
+        ext = "jpg"
+    elif "webp" in header:
+        ext = "webp"
+    else:
+        ext = "png"
+    return image_data, ext
 
-        # Create uploads directory if needed
-        upload_dir = get_uploads_dir() / "agent_logos"
-        upload_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save file. The filename includes a unique suffix (rather than just
-        # the agent id) so replacing a logo yields a new URL - browsers cache
-        # images by URL, and a deterministic name kept serving the stale
-        # cached image after a re-upload even though the file on disk had
-        # changed.
-        filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
-        filepath = upload_dir / filename
-        with open(filepath, "wb") as f:
+def _write_logo(image_data: bytes, ext: str, agent_id: int) -> str:
+    """Write a logo to a new file and return its URL.
+
+    Raises ``OSError`` when the file cannot be written, including when the
+    chosen name is already taken; an existing file is never overwritten.
+    """
+    # Create uploads directory if needed
+    upload_dir = get_uploads_dir() / "agent_logos"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    # The filename includes a unique suffix (rather than just the agent id) so
+    # replacing a logo yields a new URL - browsers cache images by URL, and a
+    # deterministic name kept serving the stale cached image after a re-upload
+    # even though the file on disk had changed.
+    filename = f"agent_{agent_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    filepath = upload_dir / filename
+    f = open(filepath, "xb")
+    try:
+        with f:
             f.write(image_data)
+    except OSError:
+        filepath.unlink(missing_ok=True)
+        raise
 
-        # Return URL
-        return f"/uploads/agent_logos/{filename}"
+    return f"/uploads/agent_logos/{filename}"
 
-    except Exception as e:
+
+def _save_logo(base64_data: str, agent_id: int) -> Optional[str]:
+    """Save a logo data URL and return its URL, or ``None`` if that failed."""
+    logo = _decode_logo(base64_data, agent_id)
+    if logo is None:
+        return None
+    try:
+        return _write_logo(*logo, agent_id)
+    except OSError as e:
         logger.error(f"Failed to save logo for agent {agent_id}: {e}")
         return None
 
@@ -574,31 +604,6 @@ def _delete_logo(logo_url: str) -> None:
             filepath.unlink()
     except Exception as e:
         logger.error(f"Failed to delete logo {logo_url}: {e}")
-
-
-def _delete_logo_unless_stored(db: Session, agent_id: int, logo_url: str) -> None:
-    """Delete the new logo file of an update that failed, unless it was stored.
-
-    An update can fail after its commit, or lose the commit's answer, so the
-    row is read instead of inferring the outcome. The lock, the one the write
-    takes, waits for a commit still in progress but not for inserts of rows
-    that reference the agent. If the row cannot be read the file stays: an unused
-    file is harmless, a missing one is not. Rolls the session back.
-    """
-    try:
-        db.rollback()
-        stored = (
-            db.query(Agent.logo_url)
-            .filter(Agent.id == agent_id)
-            .with_for_update(key_share=True)
-            .scalar()
-        )
-        db.rollback()
-    except Exception as e:
-        logger.warning(f"Kept logo {logo_url} of agent {agent_id}, row unread: {e}")
-        return
-    if stored != logo_url:
-        _delete_logo(logo_url)
 
 
 def _get_owned_agent_or_404(agent_id: int, current_user: User, db: Session) -> Agent:
@@ -1558,7 +1563,20 @@ async def bind_agent_preview_task(
     db.commit()
 
 
-@router.put("/{agent_id}", response_model=AgentResponse)
+@router.put(
+    "/{agent_id}",
+    response_model=AgentResponse,
+    responses={
+        500: {
+            "description": (
+                "With detail `Failed to save logo`: the new logo could not be "
+                "written, nothing in the request was applied and the current "
+                "logo is kept. Any other 500 is an unexpected error and does "
+                "not say whether the update was applied."
+            )
+        }
+    },
+)
 async def update_agent(
     agent_id: int,
     agent_data: AgentUpdateRequest,
@@ -1646,8 +1664,8 @@ async def update_agent(
             agent_data.tool_choice is not None
             or agent_data.reasoning_effort is not None
         ):
-            # The pair the agent would end with, checked before a logo file is
-            # saved. The write re-checks it under the row lock.
+            # The pair the agent would end with, checked before any logo is
+            # deleted or saved. The write re-checks it under the row lock.
             _check_llm_settings_pair(
                 reasoning_effort=(
                     agent_data.reasoning_effort
@@ -1678,13 +1696,24 @@ async def update_agent(
         if agent_data.host_settings:
             stage_agent_host_settings(db, agent, current_user, agent_data.host_settings)
 
-        # The new logo file is saved before the write and the replaced one
-        # deleted after it, so a write that fails leaves the stored logo intact.
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay, since the change may have been
+        # committed; a version conflict is always raised before the commit.
+        old_logo_url = cast("str | None", agent.logo_url)
         new_logo_url: str | None = None
         if agent_data.logo_base64 is not None:
-            new_logo_url = _save_logo(agent_data.logo_base64, agent_id)
-            if agent_data.logo_base64 and new_logo_url is None:
-                raise HTTPException(status_code=400, detail="Failed to save logo")
+            # Empty input or an invalid data URL clears the logo. A decoded
+            # image that cannot be written must not: the request fails instead.
+            logo = _decode_logo(agent_data.logo_base64, agent_id)
+            if logo is not None:
+                try:
+                    new_logo_url = _write_logo(*logo, agent_id)
+                except OSError as exc:
+                    logger.error(f"Failed to save logo for agent {agent_id}: {exc}")
+                    raise HTTPException(
+                        status_code=500, detail="Failed to save logo"
+                    ) from exc
             updates["logo_url"] = new_logo_url
 
         written_version_no: int | None = None
@@ -1694,7 +1723,6 @@ async def update_agent(
             # prevents a concurrent-rename race, so the write itself can
             # still raise IntegrityError here (see the matching handling in
             # create_agent above).
-            saved: SavedAgent | None = None
             try:
                 saved = store.save_agent_fields(
                     user_id,
@@ -1715,17 +1743,22 @@ async def update_agent(
             except AgentLLMSettingsConflictError as exc:
                 db.rollback()
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            finally:
-                if saved is None and new_logo_url:
-                    _delete_logo_unless_stored(db, agent_id, new_logo_url)
+            except VersionConflict:
+                # Nothing was committed, so no row points at the new file.
+                db.rollback()
+                if new_logo_url:
+                    _delete_logo(new_logo_url)
+                raise
             if saved is None:
                 # Deleted, or no longer manageable by this user, since the
-                # read above; nothing was written.
+                # read above; no row points at the new file.
+                if new_logo_url:
+                    _delete_logo(new_logo_url)
                 raise HTTPException(status_code=404, detail="Agent not found")
-            if saved.replaced_logo_url:
-                _delete_logo(saved.replaced_logo_url)
             agent = saved.agent
             written_version_no = saved.version_no
+            if agent_data.logo_base64 is not None and old_logo_url:
+                _delete_logo(old_logo_url)
         elif checked_version_no is not None:
             # Nothing to write. The row was read before the number, so read it
             # again: an older row must not be answered with a newer number.
@@ -2256,12 +2289,11 @@ async def upload_agent_logo(
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
 
-        # Delete old logo
-        if agent.logo_url:
-            _delete_logo(agent.logo_url)  # type: ignore[arg-type]
-
-        # Save new logo
-        logo_url = _save_logo(logo_base64, agent.id)  # type: ignore[arg-type]
+        # Save the new logo under its own name; the old file stays until the
+        # agent update below returns, since that update can still be rejected.
+        # If it raises, both files stay: the change may have been committed.
+        old_logo_url = cast("str | None", agent.logo_url)
+        logo_url = _save_logo(logo_base64, agent_id)
         if not logo_url:
             raise HTTPException(status_code=400, detail="Failed to save logo")
 
@@ -2273,8 +2305,11 @@ async def upload_agent_logo(
         )
         if updated is None:
             # Deleted, or no longer manageable by this user, since the read
-            # above; nothing was written.
+            # above; no row points at the new file.
+            _delete_logo(logo_url)
             raise HTTPException(status_code=404, detail="Agent not found")
+        if old_logo_url:
+            _delete_logo(old_logo_url)
 
         logger.info(f"Updated logo for agent {agent_id}")
         return {"logo_url": logo_url}

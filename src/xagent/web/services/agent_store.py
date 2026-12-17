@@ -214,14 +214,11 @@ class SavedAgent:
     """An agent written by :meth:`AgentStore.save_agent_fields`.
 
     ``version_no`` is the agent's newest version number right after this
-    write's commit, as the write itself recorded it. ``replaced_logo_url`` is
-    the ``logo_url`` this write replaced, read under the row lock; ``None``
-    when it replaced none.
+    write's commit, as the write itself recorded it.
     """
 
     agent: Agent
     version_no: int
-    replaced_logo_url: str | None
 
 
 class AgentStore:
@@ -689,18 +686,12 @@ class AgentStore:
         raises ``VersionConflict`` after the session is rolled back, unless
         ``updates`` applied to the base version gives the agent's current
         content (see ``check_save_base_version``). Returns the agent with the
-        version number this write recorded and the logo it replaced, whose
-        file is the caller's to delete.
+        version number this write recorded.
         """
         if team_scope is _UNRESOLVED:
             team_scope = get_agent_team_scope(self.db, user_id)
 
-        replaced_logo_url: str | None = None
-
         def validate(row: dict[str, Any], pending: dict[str, Any]) -> None:
-            nonlocal replaced_logo_url
-            if "logo_url" in pending:
-                replaced_logo_url = row["logo_url"]
             if "tool_choice" in pending:
                 # Already normalized before the lock; this rejects any value that
                 # still is not a stored spelling.
@@ -794,7 +785,6 @@ class AgentStore:
         return SavedAgent(
             agent=agent,
             version_no=result.version_no if result.version_no is not None else 0,
-            replaced_logo_url=replaced_logo_url,
         )
 
     def promote_agent_to_team(

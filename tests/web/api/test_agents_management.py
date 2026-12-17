@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy import event, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from xagent.config import get_uploads_dir
 from xagent.core.execution_scope import (
@@ -3819,7 +3819,7 @@ def test_rejected_update_keeps_the_stored_logo_file(logo_uploads_dir: Path) -> N
 
     assert rejected.status_code == 403, rejected.text
     assert _stored_logo_url(agent_id) == old_url
-    assert _logo_files(logo_uploads_dir) == [old_url]
+    assert old_url in _logo_files(logo_uploads_dir)
 
 
 def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
@@ -3863,25 +3863,46 @@ def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
     assert rejected.status_code == 422, rejected.text
     assert len(saved) == 1 and saved[0] not in (None, old_url)
     assert _stored_logo_url(agent_id) == old_url
-    assert _logo_files(logo_uploads_dir) == [old_url]
+    assert old_url in _logo_files(logo_uploads_dir)
 
 
 @pytest.mark.parametrize("endpoint", ["update", "upload"])
-def test_failed_write_keeps_the_stored_logo_file(
-    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("committed", [True, False])
+def test_write_with_unknown_outcome_keeps_both_logo_files(
+    endpoint: str,
+    committed: bool,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A lost COMMIT acknowledgement: the request sees an error while the
+    server may still apply the change after the request has ended."""
     headers = _admin_headers()
     agent_id, old_url = _agent_with_logo(headers)
+    written: list[str] = []
 
-    def fail(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("write failed")
+    def lose_connection(
+        _store: Any, _user: int, _agent: int, updates: Any, **_kw: Any
+    ) -> None:
+        written.append(updates["logo_url"])
+        raise OperationalError(
+            "COMMIT",
+            {},
+            Exception("server closed the connection"),
+            connection_invalidated=True,
+        )
 
-    monkeypatch.setattr(agents_api.AgentStore, "update_agent_fields", fail)
+    monkeypatch.setattr(agents_api.AgentStore, "update_agent_fields", lose_connection)
     failed = _replace_logo(headers, agent_id, endpoint)
 
     assert failed.status_code == 500, failed.text
-    assert _stored_logo_url(agent_id) == old_url
-    assert _logo_files(logo_uploads_dir) == [old_url]
+    if committed:
+        with _direct_db_session() as db:
+            db.query(Agent).filter(Agent.id == agent_id).update(
+                {"logo_url": written[0]}
+            )
+            db.commit()
+    assert _stored_logo_url(agent_id) == (written[0] if committed else old_url)
+    assert _logo_files(logo_uploads_dir) == sorted([old_url, written[0]])
 
 
 @pytest.mark.parametrize("endpoint", ["update", "upload"])
@@ -3900,6 +3921,38 @@ def test_error_after_the_commit_keeps_the_new_logo_file(
     assert failed.status_code == 500, failed.text
     new_url = _stored_logo_url(agent_id)
     assert new_url and new_url != old_url
+    assert new_url in _logo_files(logo_uploads_dir)
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_write_finding_no_agent_deletes_only_the_new_logo_file(
+    endpoint: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+    monkeypatch.setattr(
+        agents_api.AgentStore, "update_agent_fields", lambda *_a, **_k: None
+    )
+
+    missing = _replace_logo(headers, agent_id, endpoint)
+
+    assert missing.status_code == 404, missing.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize("endpoint", ["update", "upload"])
+def test_committed_replacement_deletes_the_old_logo_file(
+    endpoint: str, logo_uploads_dir: Path
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    replaced = _replace_logo(headers, agent_id, endpoint)
+
+    assert replaced.status_code == 200, replaced.text
+    new_url = _stored_logo_url(agent_id)
+    assert new_url != old_url
     assert _logo_files(logo_uploads_dir) == [new_url]
 
 

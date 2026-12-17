@@ -12,7 +12,8 @@ from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
-_HINT_TIMEOUT = 0.5
+# Bound the callback while allowing Xinference's 2.5 s HTTP timeout to fire first.
+_HINT_TIMEOUT = 3.0
 _HINT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 60.0  # Refresh well before Xinference's 300-second expiry.
 _FINISH_RETRY_DELAY = 0.1

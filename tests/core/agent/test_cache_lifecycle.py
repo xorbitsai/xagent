@@ -409,6 +409,31 @@ async def test_failed_provider_cools_down_and_warns_once_without_secrets(
 
 
 @pytest.mark.asyncio
+async def test_finished_accepts_slow_ack_without_resending() -> None:
+    from xagent.core.model.chat.cache_lifecycle import AgentCacheSession
+
+    session = AgentCacheSession()
+    attempts = []
+    acknowledged = []
+
+    async def notify(payload):
+        attempts.append(payload)
+        await asyncio.sleep(0.6)  # A normal Cloud round trip can exceed 500 ms.
+        acknowledged.append(payload)
+
+    session.register(("cloud", "model"), notify)
+    await session.transition("finished")
+    assert session._publisher is not None
+    await session._publisher
+    assert (
+        attempts
+        == acknowledged
+        == [{"id": session.id, "revision": 1, "phase": "finished"}]
+    )
+    assert not session._finished_providers
+
+
+@pytest.mark.asyncio
 async def test_finished_retries_once_after_transient_failure(monkeypatch) -> None:
     from xagent.core.model.chat import cache_lifecycle as hints
 

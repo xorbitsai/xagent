@@ -43,7 +43,8 @@ cache retention or warmup.
 ### Delivery and retention
 
 Updates run in the background through the existing guarded HTTP session and
-credentials, with a 500 ms timeout per attempt. A single sender coalesces pending
+credentials. Each HTTP request has a 2.5-second timeout to allow for the Cloud
+round trip. The sender limits each callback to 3 seconds. It coalesces pending
 transitions, so slow cache control cannot delay or lose a completed tool result.
 Increasing revisions let Xinference ignore delayed updates. While tools wait,
 the sender refreshes `waiting` every 60 seconds using the same revision, before

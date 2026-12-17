@@ -2788,14 +2788,16 @@ def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates
     }[second_content]
 
     first_locked = threading.Event()
-    errors: list[BaseException] = []
+    outcomes: dict[str, AppliedChange | BaseException] = {}
 
-    def write(change: dict[str, Any], hold: bool) -> None:
+    def write(name: str, change: dict[str, Any], hold: bool) -> None:
         try:
             with pg_sessions() as db:
+                # Bounds the wait for the row lock below the join timeout.
+                db.execute(text("SET LOCAL lock_timeout = '10s'"))
                 if not hold:
                     assert first_locked.wait(timeout=10)
-                apply_agent_change(
+                applied = apply_agent_change(
                     db,
                     agent_id,
                     change,
@@ -2807,28 +2809,30 @@ def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates
                     first_locked.set()
                     time.sleep(0.5)
                 db.commit()
+            outcomes[name] = applied
         except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
+            outcomes[name] = exc
             first_locked.set()
 
     threads = [
-        threading.Thread(target=write, args=(first, True)),
-        threading.Thread(target=write, args=(second, False)),
+        threading.Thread(target=write, args=("first", first, True), daemon=True),
+        threading.Thread(target=write, args=("second", second, False), daemon=True),
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=30)
+    assert [thread.is_alive() for thread in threads] == [False, False]
 
     with pg_sessions() as db:
         versions = [(v.version_no, v.kind) for v in _versions(db, agent_id)]
         stored = _row_content(db, agent_id)["instructions"]
 
+    assert outcomes["first"] == AppliedChange("applied", agent_id, 3)
+    if second_content != "different":
+        assert outcomes["second"] == AppliedChange("no_change", agent_id, 3)
+    else:
+        assert isinstance(outcomes["second"], agent_versions.VersionConflict)
+        assert outcomes["second"].current_version_no == 3
     assert versions == [(1, "initial"), (2, "save"), (3, "save")]
     assert stored == "first"
-    if second_content != "different":
-        assert errors == []
-    else:
-        assert len(errors) == 1
-        assert isinstance(errors[0], agent_versions.VersionConflict)
-        assert errors[0].current_version_no == 3

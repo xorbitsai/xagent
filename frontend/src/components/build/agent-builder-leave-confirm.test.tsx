@@ -1807,7 +1807,7 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
       const input = () => page.container.querySelector('input[type="file"][accept="image/*"]')!
       const choose = (name: string) =>
-        fireEvent.change(input(), { target: { files: [new File(["bytes"], name, { type: "image/png" })] } })
+        fireEvent.change(input(), { target: { files: [new File([name], name, { type: "image/png" })] } })
       choose("first.png")
       fireEvent.click(updateButton())
       await waitFor(() => expect(held.answer).toBeDefined())
@@ -1820,7 +1820,7 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
       expect(updateButton()).not.toBeDisabled()
       await update()
-      expect(typeof bodies[0].logo_base64).toBe("string")
+      expect(bodies[0].logo_base64).toBe(`data:image/png;base64,${btoa("second.png")}`)
     })
 
     it.each([

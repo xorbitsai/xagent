@@ -54,6 +54,15 @@ _STDIO_CREDENTIAL_ENV_KEY_TOKENS = frozenset(
     {"auth", "apikey", "key", "keys", "passwd", "pwd"}
 )
 
+# Catalog env names that select a destination even though the name also
+# contains a credential token. ``JIRA_TICKET_PROJECT_KEY`` is the project the
+# Jira Ticket connector files into (``jira_ticket.py`` sends it in the create
+# body), not a secret, so it belongs in the identity: excluding it would keep
+# the proof equal across a project change. Add a name here only after checking
+# how its connector uses the value; a custom connector's ambiguous name follows
+# the credential default below.
+_STDIO_DESTINATION_ENV_KEYS = frozenset({"jira_ticket_project_key"})
+
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
 MISSING_RUNTIME_VALUE = object()
@@ -96,13 +105,24 @@ def _is_credential_env_key(key: str) -> bool:
     ``project_key`` argument is a destination, not a secret. Connector env
     names are configuration, so a bare ``*_KEY`` (the catalog's ``COSMOS_KEY``),
     ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is credential-shaped even though the
-    shared classifier keeps it. Treating an occasional non-secret key as a
-    credential (the Jira connector's ``JIRA_TICKET_PROJECT_KEY``) only asks for
-    one-time approval again after an edit; the reverse would bind a secret into
-    the reusable identity and make its rotation look like a new destination.
+    shared classifier keeps it.
+
+    A catalog destination whose name also contains a credential token is the
+    exception: ``JIRA_TICKET_PROJECT_KEY`` selects the project the Jira Ticket
+    connector files into, so :data:`_STDIO_DESTINATION_ENV_KEYS` keeps it in
+    the proof while ``JIRA_TICKET_API_TOKEN`` stays out.
+
+    Ambiguous names err toward inclusion. Binding a real credential only makes
+    its rotation look like a new destination, which falls back to one-time
+    approval; excluding a destination instead preserves equality across a
+    destination change and lets a host reuse an approval for a different
+    destination. Known credential names stay excluded so a token refresh keeps
+    its allow rule.
     """
 
     normalized = str(key).strip().lower().replace("-", "_")
+    if normalized in _STDIO_DESTINATION_ENV_KEYS:
+        return False
     if _is_sensitive_runtime_key(normalized):
         return True
     return any(
@@ -132,11 +152,14 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     ``*_PASSWORD``, ``*_AUTH`` suffixes. Names that select a destination stay
     included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``, ``*_PROJECT``,
     ``*_WORKSPACE``, ``*_REGION``, ``*_ORG``, ``*_TENANT``, ``*_ACCOUNT``,
-    ``*_DATABASE`` and ``*_SCHEMA``. A ``_KEY`` suffix is excluded even where a
-    catalog uses it for a non-secret identifier such as
-    ``JIRA_TICKET_PROJECT_KEY``: erring toward exclusion only widens one-time
-    approval, while including a real secret would put it in the digest and make
-    rotation change the identity.
+    ``*_DATABASE`` and ``*_SCHEMA``. Catalog destinations whose names also
+    contain a credential token are listed in
+    :data:`_STDIO_DESTINATION_ENV_KEYS` and stay included:
+    ``JIRA_TICKET_PROJECT_KEY`` is the Jira Ticket connector's fixed write
+    project, so editing it changes the identity. Ambiguous names err toward
+    inclusion: binding a non-secret value only costs a one-time approval after
+    an edit, while excluding a destination would keep the proof equal across a
+    destination change.
 
     Every other pair is included verbatim, ordered by key. Missing ``env``
     means the row configures no environment and yields an empty list. Evidence
@@ -232,12 +255,12 @@ def mcp_adapter_connection_fingerprint(
       or entry point the launcher starts, so two rows that differ only in
       ``args`` are different servers, not the same identity. ``env`` can select
       the *destination* the started server talks to -- an origin, store view,
-      tenant, workspace or region -- even when ``command``, ``args`` and ``cwd``
-      are unchanged, as the Magento connector's ``MAGENTO_BASE_URL`` and
-      ``MAGENTO_STORE_CODE`` do, so those values are part of the identity too. A
-      connector row edited from a remote transport to stdio can keep a stale
-      ``url``; the launch and destination identity, not the leftover URL, is
-      what runs.
+      tenant, workspace, region or Jira write project -- even when ``command``,
+      ``args`` and ``cwd`` are unchanged, as the Magento connector's
+      ``MAGENTO_BASE_URL`` and ``MAGENTO_STORE_CODE`` do, so those values are
+      part of the identity too. A connector row edited from a remote transport
+      to stdio can keep a stale ``url``; the launch and destination identity,
+      not the leftover URL, is what runs.
     * A remote transport (``sse``, ``streamable_http``, ``websocket``) hashes
       the ``url``.
 
@@ -251,14 +274,21 @@ def mcp_adapter_connection_fingerprint(
     ``*_SECRET``, ``*_PASSWORD`` and ``*_AUTH``, plus the patterns the runtime
     redactor already covers. That classifier is deliberately broader than the
     redactor's own because it sees only connector env names, never arbitrary
-    tool arguments. Rotating such a credential keeps the same identity and a
-    host can keep an allow rule across that refresh. The reserved ``XAGENT_``
-    platform namespace is excluded as well: its caller id, output budget and
-    allowlists are injected by the dispatcher after the row is read, not part
-    of the connector's destination, and invisible to a host recomputing the
-    proof from its stored row. A connector-owned non-secret destination value
-    is not excluded: editing it changes the identity and falls back to
-    one-time approval.
+    tool arguments. Catalog destination names in
+    :data:`_STDIO_DESTINATION_ENV_KEYS` override it even when they also contain
+    a credential token: ``JIRA_TICKET_PROJECT_KEY`` selects the Jira Ticket
+    connector's fixed write project, so a project edit changes the identity
+    while rotating ``JIRA_TICKET_API_TOKEN`` does not. Ambiguous names err
+    toward inclusion -- a bound credential only loses its allow rule on
+    rotation, while an excluded destination would preserve the proof across a
+    destination change. Rotating a credential that stays excluded keeps the
+    same identity and a host can keep an allow rule across that refresh. The
+    reserved ``XAGENT_`` platform namespace is excluded as well: its caller id,
+    output budget and allowlists are injected by the dispatcher after the row
+    is read, not part of the connector's destination, and invisible to a host
+    recomputing the proof from its stored row. A connector-owned non-secret
+    destination value is not excluded: editing it changes the identity and
+    falls back to one-time approval.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -277,7 +307,12 @@ def mcp_adapter_connection_fingerprint(
       strings -- returns ``None`` so callers fail closed to one-time approval.
 
     A consumer that computes this identity from a stored connector row instead
-    of the connection the adapter actually dispatches on must select the
+    of the connection the adapter actually dispatches on must use the same
+    *effective* connection: the runtime resolves and merges the configured
+    shared and per-user env values before the adapter sees them, so hashing the
+    bare server row misses a per-user destination such as a Magento store and
+    falls back to one-time approval on every call. Prefer calling this helper
+    on that effective connection; an independent encoder must select the
     endpoint by the same active transport and hash the same stdio fields
     (``command``, ordered ``args``, ``cwd`` and the same connector-owned
     non-secret ``env`` pairs). The staged ``xagent-saas`` approval ledger
@@ -303,9 +338,10 @@ def mcp_adapter_connection_fingerprint(
     to one-time approval instead of comparing it as equal. The staged SaaS
     ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
     exactly -- active transport selection, the same stdio fields, the same
-    credential and ``XAGENT_`` exclusions -- before it enables standing rules;
-    until then every call stays on the one-time approval path. A later v2
-    layout must ship its own cutover note and can reuse this fail-closed rule.
+    credential, catalog-destination and ``XAGENT_`` exclusions -- before it
+    enables standing rules; until then every call stays on the one-time
+    approval path. A later v2 layout must ship its own cutover note and can
+    reuse this fail-closed rule.
     """
 
     if not isinstance(connection, Mapping):

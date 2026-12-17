@@ -15,6 +15,10 @@ from mcp.types import CallToolResult
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel
 
+from xagent.config import MCP_TOOL_DISCOVERY_CACHE_SECONDS
+from xagent.core.tools.adapters.vibe import (
+    connector_runtime as connector_runtime_module,
+)
 from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_module
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
@@ -475,6 +479,8 @@ _DESTINATION_ENV = [
     ("SERVICE_ACCOUNT", "account-one"),
     ("SERVICE_DATABASE", "db-one"),
     ("SERVICE_SCHEMA", "schema-one"),
+    # A catalog destination whose name also carries a credential token.
+    ("JIRA_TICKET_PROJECT_KEY", "SUP"),
 ]
 
 
@@ -564,6 +570,64 @@ def test_stdio_fingerprint_covers_the_cosmos_destination_not_the_account_key() -
         "env": {**connection["env"], "COSMOS_ENDPOINT": "https://other.example.test"},
     }
     assert mcp_adapter_connection_fingerprint(edited) != expected
+
+
+def test_stdio_fingerprint_binds_the_jira_project_not_a_rotated_api_token() -> None:
+    """The catalog's Jira project is a write destination, not a credential."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.web.tools.mcp.jira_ticket"],
+        "env": {
+            "JIRA_TICKET_SITE": "acme",
+            "JIRA_TICKET_EMAIL": "ops@example.test",
+            "JIRA_TICKET_API_TOKEN": "token-one",
+            "JIRA_TICKET_PROJECT_KEY": "SUP",
+        },
+    }
+    expected = _expected_stdio_fingerprint(
+        "python",
+        ["-m", "xagent.web.tools.mcp.jira_ticket"],
+        None,
+        [
+            ("JIRA_TICKET_EMAIL", "ops@example.test"),
+            ("JIRA_TICKET_PROJECT_KEY", "SUP"),
+            ("JIRA_TICKET_SITE", "acme"),
+        ],
+    )
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+    assert "SUP" not in str(expected)
+
+    # Rotating the API token is a credential refresh for the same project, so
+    # the earlier approval and its allow rule still cover the connection.
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "JIRA_TICKET_API_TOKEN": "token-two"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
+
+    # The project key is where the only write tool files its ticket. Editing
+    # it must not reuse the earlier approval.
+    retargeted = {
+        **connection,
+        "env": {**connection["env"], "JIRA_TICKET_PROJECT_KEY": "OPS"},
+    }
+    changed = mcp_adapter_connection_fingerprint(retargeted)
+    assert changed is not None and changed != expected
+
+
+def test_only_catalog_destination_keys_override_the_credential_classifier() -> None:
+    """The Jira project is bound; credential-shaped names stay excluded."""
+
+    assert not connector_runtime_module._is_credential_env_key(
+        "JIRA_TICKET_PROJECT_KEY"
+    )
+    assert not connector_runtime_module._is_credential_env_key(
+        "jira-ticket-project-key"
+    )
+    assert connector_runtime_module._is_credential_env_key("COSMOS_KEY")
+    assert connector_runtime_module._is_credential_env_key("SERVICE_API_KEY")
 
 
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
@@ -693,17 +757,25 @@ def test_real_adapter_fingerprint_tracks_the_retained_live_connection() -> None:
     assert second != first
 
 
+@pytest.mark.parametrize(
+    ("cache_seconds", "warm_launches"),
+    [("600", 1), ("0", 2)],
+    ids=["cache-enabled", "cache-disabled"],
+)
 @pytest.mark.asyncio
 async def test_real_stdio_discovery_never_absorbs_the_launcher_path(
     monkeypatch: pytest.MonkeyPatch,
+    cache_seconds: str,
+    warm_launches: int,
 ) -> None:
     """The real loader and launcher must leave the retained connection alone.
 
     A replica's ``PATH`` is a launcher default, not a value the connector row
     stores. Session creation must add it to the child's environment only; the
     fingerprint taken before a real discovery must still equal the one taken
-    after it, whatever the discovery cache is doing and whichever replica's
-    ``PATH`` runs the launch.
+    after it, whichever replica's ``PATH`` runs the launch. The discovery TTL is
+    pinned because the supported zero disables the cache: a second load then
+    starts another session, and the PATH invariant must hold either way.
     """
 
     launched_envs: list[dict[str, str]] = []
@@ -732,6 +804,7 @@ async def test_real_stdio_discovery_never_absorbs_the_launcher_path(
     monkeypatch.setattr(sessions_module, "stdio_client", fake_stdio_client)
     monkeypatch.setattr(sessions_module, "ClientSession", _FakeClientSession)
     monkeypatch.setattr(mcp_adapter_module, "load_mcp_tools", fake_load_mcp_tools)
+    monkeypatch.setenv(MCP_TOOL_DISCOVERY_CACHE_SECONDS, cache_seconds)
     monkeypatch.setenv("PATH", "/replica-one/bin")
 
     connection: dict[str, Any] = {
@@ -770,14 +843,17 @@ async def test_real_stdio_discovery_never_absorbs_the_launcher_path(
         {"probe": connection}, discovery_cache=True
     )
     assert warm.loaded_servers == ("probe",)
-    assert len(launched_envs) == 1
+    assert len(launched_envs) == warm_launches
+    assert [launched["PATH"] for launched in launched_envs] == [
+        "/replica-one/bin"
+    ] * warm_launches
     assert "PATH" not in connection["env"]
     assert mcp_adapter_connection_fingerprint(connection) == before
 
     # Another replica's PATH is sent to the child but never retained either.
     monkeypatch.setenv("PATH", "/replica-two/bin")
     await mcp_adapter_module.load_mcp_tools_as_agent_tools({"probe": connection})
-    assert launched_envs[1]["PATH"] == "/replica-two/bin"
+    assert launched_envs[-1]["PATH"] == "/replica-two/bin"
     assert "PATH" not in connection["env"]
     assert mcp_adapter_connection_fingerprint(connection) == before
 

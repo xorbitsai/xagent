@@ -106,7 +106,7 @@ from ..services.agent_versions import VERSIONED_FIELDS, ConfigActor, VersionConf
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
-from ..services.hot_path_cache import invalidate_agent_cache
+from ..services.hot_path_cache import drop_cached_agent_detail
 from ..services.llm_utils import AutoModelUnavailableError, UserAwareModelStorage
 from ..services.message_metadata import displayed_message_clause
 from ..services.widget_appearance import (
@@ -1782,7 +1782,7 @@ async def update_agent(
         db.rollback()
         # Instances of an earlier release may still cache agent details; drop
         # the caller's entry so a reload they answer reads the database.
-        invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
+        drop_cached_agent_detail(user_id, agent_id, team_id_of(team_scope))
         raise _version_conflict_error(e) from None
     except (UnsharedConnectorsError, UnsharedKnowledgeBasesError) as e:
         db.rollback()

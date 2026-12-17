@@ -306,6 +306,19 @@ def invalidate_agent_cache(
         cache_delete(f"agent:detail:{user_id}:{agent_id}")
 
 
+def drop_cached_agent_detail(
+    user_id: int, agent_id: int, team_id: int | None = None
+) -> None:
+    """Drop the detail entry an instance of an earlier release may hold for one
+    caller. For a refused save: nothing was written, so no list is stale."""
+    if team_id is None:
+        cache_delete(f"agent:detail:{user_id}:{agent_id}")
+        return
+    cache_delete(
+        *(f"agent:detail:team:{team_id}:{user_id}:{r}:{agent_id}" for r in "am")
+    )
+
+
 def invalidate_model_cache(user_id: int | None = None) -> None:
     if user_id is None:
         cache_delete_prefix("model:")

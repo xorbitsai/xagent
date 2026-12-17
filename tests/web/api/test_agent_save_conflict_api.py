@@ -268,6 +268,46 @@ def test_a_cached_detail_is_never_what_the_editor_loads(cached_number: int) -> N
         set_cache_backend_for_testing(None)
 
 
+@pytest.mark.parametrize("team_id", [None, 42])
+def test_a_refused_save_drops_only_the_callers_own_cached_detail(
+    monkeypatch: pytest.MonkeyPatch, team_id: int | None
+) -> None:
+    bob, agent_id = _owner_with_agent(3)
+    user_id = int(_detail(bob, agent_id)["user_id"])
+    if team_id is None:
+        own = [f"agent:detail:{user_id}:{agent_id}"]
+        kept = [f"agent:list:{user_id}", f"agent:detail:{user_id}:{agent_id + 1}"]
+    else:
+        agent_team_scope.set_agent_team_scope_hook(
+            lambda _db, _user_id: agent_team_scope.AgentTeamScope(
+                team_id=team_id, is_team_admin=False
+            )
+        )
+        prefix = f"agent:detail:team:{team_id}"
+        own = [f"{prefix}:{user_id}:{role}:{agent_id}" for role in ("a", "m")]
+        kept = [
+            f"agent:list:team:{team_id}:{user_id}:m",
+            f"agent:list:team:{team_id}:{user_id + 1}:m",
+            f"{prefix}:{user_id}:m:{agent_id + 1}",
+            f"{prefix}:{user_id + 1}:m:{agent_id}",
+        ]
+    cache = InMemoryTTLCache()
+    scanned: list[str] = []
+    monkeypatch.setattr(cache, "delete_prefix", scanned.append)
+    set_cache_backend_for_testing(cache)
+    try:
+        for key in own + kept:
+            cache_set(key, {"hit": True})
+
+        stale = _put(bob, agent_id, instructions="mine", base_version_no=2)
+
+        assert stale.status_code == 409, stale.text
+        assert [key for key in own + kept if cache_get(key) is not None] == kept
+        assert scanned == []
+    finally:
+        set_cache_backend_for_testing(None)
+
+
 def test_detail_never_pairs_old_content_with_a_newer_number(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

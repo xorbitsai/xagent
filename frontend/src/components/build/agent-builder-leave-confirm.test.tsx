@@ -53,10 +53,11 @@ vi.mock("@/contexts/app-context-chat", () => {
 
 const authUser = vi.hoisted(() => ({
   current: { id: "1", is_admin: false } as { id: string; is_admin: boolean },
+  inTeam: false,
 }))
 
 vi.mock("@/contexts/auth-context", () => ({
-  useAuth: () => ({ token: "token", user: authUser.current }),
+  useAuth: () => ({ token: "token", user: authUser.current, inTeam: authUser.inTeam }),
 }))
 
 vi.mock("@/contexts/i18n-context", () => {
@@ -78,7 +79,7 @@ vi.mock("@/lib/branding", () => ({
 }))
 
 const toastMock = vi.hoisted(() =>
-  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() })
+  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), warning: vi.fn(), dismiss: vi.fn() })
 )
 vi.mock("@/components/ui/sonner", () => ({ toast: toastMock }))
 vi.mock("sonner", () => ({ toast: toastMock }))
@@ -260,6 +261,33 @@ vi.mock("@/components/ui/select", () => ({
       ))}
     </select>
   ),
+  // The ownership and visibility controls, shown only to a team member.
+  SelectRadix: ({
+    value,
+    onValueChange,
+    children,
+  }: {
+    value?: string
+    onValueChange: (value: string) => void
+    children?: React.ReactNode
+  }) => (
+    <select
+      data-testid="radix-select"
+      value={value ?? ""}
+      onChange={(e) => onValueChange(e.target.value)}
+    >
+      {children}
+    </select>
+  ),
+  SelectTrigger: () => null,
+  SelectValue: () => null,
+  SelectContent: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  SelectItem: ({ value, children }: { value: string; children?: React.ReactNode }) => (
+    <option value={value}>{children}</option>
+  ),
+}))
+vi.mock("@/components/build/agent-ssh-bindings", () => ({
+  AgentSshBindings: () => null,
 }))
 vi.mock("@/components/build/build-file-preview-sheet", () => ({
   BuildFilePreviewSheet: () => null,
@@ -401,6 +429,7 @@ beforeEach(() => {
   chatRenders.current = []
   historyProps.current = null
   authUser.current = { id: "1", is_admin: false }
+  authUser.inTeam = false
   ;(globalThis as any).WebSocket = vi.fn()
   confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true)
 })
@@ -1675,6 +1704,7 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       fireEvent.click(screen.getByText("builds.editor.conflict.reload"))
 
       expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith("builds.editor.loadFailed.discardConfirm")
       if (!accept) {
         expect(gets()).toBe(before)
         expect(screen.getByText("builds.editor.conflict.title")).toBeInTheDocument()
@@ -1687,6 +1717,236 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       fireEvent.click(updateButton())
       await waitFor(() => expect(bodies).toHaveLength(2))
       expect(bodies[1].base_version_no).toBe(9)
+    })
+  })
+
+  describe("when the page loads the agent again before an earlier request answers", () => {
+    // The held answer of the one request whose URL ends with ``suffix``.
+    const holdAnswer = (method: string, suffix: string) => {
+      const base = apiRequestMock.getMockImplementation()!
+      const held: { answer?: (r: Response) => void } = {}
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        o?.method === method && String(url).endsWith(suffix) && !held.answer
+          ? new Promise<Response>((resolve) => {
+              held.answer = resolve
+            })
+          : base(url, o)
+      )
+      return held
+    }
+    const reopen = async () => {
+      authUser.current = { id: "1", is_admin: !authUser.current.is_admin }
+      const before = apiRequestMock.mock.calls.length
+      page.rerender(<AgentBuilder agentId={AGENT_ID} />)
+      await waitFor(() => expect(apiRequestMock.mock.calls.length).toBeGreaterThan(before))
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+    }
+    let page: ReturnType<typeof render>
+    const open = async (versionNo: number, status: "draft" | "published" = "draft") => {
+      const patch = stored(versionNo)
+      installApi({ models: { general: 7 }, storedPatch: patch, status })
+      page = render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      return patch
+    }
+
+    it.each([
+      ["saved", saved(4), "warning", "builds.editor.conflict.savedButReloaded"],
+      ["refused", refused(9), "error", "builds.editor.conflict.title"],
+    ] as const)("a save answered as %s after the load leaves the loaded form and number and says so", async (_l, answer, kind, notice) => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+
+      await act(async () => held.answer!(answer()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+      expect(toastMock[kind]).toHaveBeenCalledTimes(1)
+      expect(toastMock[kind]).toHaveBeenCalledWith(notice)
+      expect(toastMock[kind === "warning" ? "error" : "warning"]).not.toHaveBeenCalled()
+      edit("next")
+      await update()
+      expect(bodies[0].base_version_no).toBe(7)
+    })
+
+    it("a logo stored by a save answered after the load is not sent again", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      fireEvent.change(page.container.querySelector('input[type="file"][accept="image/*"]')!, {
+        target: { files: [new File(["bytes"], "logo.png", { type: "image/png" })] },
+      })
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(bodies[0].logo_base64).toBeUndefined()
+    })
+
+    it("a logo chosen while the save waits is kept", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      const input = () => page.container.querySelector('input[type="file"][accept="image/*"]')!
+      const choose = (name: string) =>
+        fireEvent.change(input(), { target: { files: [new File(["bytes"], name, { type: "image/png" })] } })
+      choose("first.png")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      choose("second.png")
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(updateButton()).not.toBeDisabled()
+      await update()
+      expect(typeof bodies[0].logo_base64).toBe("string")
+    })
+
+    it.each([
+      ["promote", "personal", "team", null],
+      ["demote", "team", "personal", 3],
+    ] as const)(
+      "a save answered after the load says the ownership change (%s) was not made",
+      async (_l, from, to, teamId) => {
+        authUser.inTeam = true
+        const patch = stored(3)
+        patch.current = { current_version_no: 3, team_id: teamId }
+        installApi({ models: { general: 7 }, storedPatch: patch })
+        page = render(<AgentBuilder agentId={AGENT_ID} />)
+        await loaded()
+        scriptSaves([saved(4)])
+        const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+        fireEvent.change(
+          screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === from)!,
+          { target: { value: to } }
+        )
+        fireEvent.click(updateButton())
+        await waitFor(() => expect(held.answer).toBeDefined())
+        patch.current = { current_version_no: 7, team_id: teamId, description: "loaded" }
+        await reopen()
+
+        await act(async () => held.answer!(saved(4)()))
+
+        await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+        expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloadedOwnership")
+        expect(
+          apiRequestMock.mock.calls.filter(([url]) => /\/(promote-team|demote-personal)$/.test(String(url)))
+        ).toHaveLength(0)
+      }
+    )
+
+    it.each([
+      ["publish", "draft"],
+      ["unpublish", "published"],
+    ] as const)("a %s answered after the load keeps the loaded number", async (action, status) => {
+      const patch = await open(3, status)
+      const bodies = scriptSaves([saved(8)])
+      const held = holdAnswer("POST", `/${action}`)
+      fireEvent.click(screen.getByText(`builds.editor.header.${action}`))
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7 }
+      await reopen()
+
+      await act(async () => held.answer!(new Response("{}", { status: 200 })))
+      edit("next")
+      await update()
+
+      expect(bodies[0].base_version_no).toBe(7)
+    })
+
+    it("a load that lands while the notice is open closes it", async () => {
+      const patch = await open(3)
+      scriptSaves([refused(9)])
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.conflict.title")
+      patch.current = { current_version_no: 9, description: "loaded" }
+
+      await reopen()
+
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+    })
+
+    it("a failed ownership change after a replaced form still says the save was stored, and its logo is not sent again", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+      fireEvent.change(page.container.querySelector('input[type="file"][accept="image/*"]')!, {
+        target: { files: [new File(["bytes"], "logo.png", { type: "image/png" })] },
+      })
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(new Response(JSON.stringify({ detail: "no" }), { status: 500 })))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloaded")
+      expect(toastMock.error).toHaveBeenCalledTimes(1)
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(typeof bodies[0].logo_base64).toBe("string")
+      expect(bodies[1].logo_base64).toBeUndefined()
+    })
+
+    it("a load that lands during the ownership change keeps the loaded form and number", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+
+      await act(async () =>
+        held.answer!(new Response(JSON.stringify({ team_id: 3, visibility: "team" }), { status: 200 }))
+      )
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      expect(toastMock.warning).toHaveBeenCalledTimes(1)
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloaded")
+      edit("next")
+      await update()
+      expect(bodies.map((b) => b.base_version_no)).toEqual([3, 7])
     })
   })
 })

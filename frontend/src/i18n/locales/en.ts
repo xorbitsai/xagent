@@ -3313,6 +3313,10 @@ Build when you need.`,
           "This agent changed after you opened it, for example in another tab, by someone else, or by the system. Your edits are not saved yet and are still here.",
         keepEditing: "Keep editing",
         reload: "Reload latest",
+        savedButReloaded:
+          "Your changes were saved, but the page loaded this agent again while saving. Check what the page shows now; it may not be the latest content.",
+        savedButReloadedOwnership:
+          "Your changes were saved, but the page loaded this agent again while saving, so the ownership change was not made. Check what the page shows now; it may not be the latest content.",
       },
       loadFailed: {
         message: "This agent could not be loaded, so it cannot be saved from here yet.",

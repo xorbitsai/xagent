@@ -38,6 +38,12 @@ BUILTIN_OAUTH_APP_ID_KEY = "builtin_oauth_app_id"
 MAX_ADAPTER_OPERATION_ID_LENGTH = 255
 MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
 
+# Reserved platform env namespace. The runtime injects controls such as the
+# caller id and output budget under this prefix after reading the connector
+# row; they describe the dispatching runtime, not the connector's destination,
+# so they stay out of the reusable stdio identity.
+_STDIO_PLATFORM_ENV_PREFIX = "XAGENT_"
+
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
 MISSING_RUNTIME_VALUE = object()
@@ -73,7 +79,7 @@ RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
 def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
-    """Non-secret environment pairs that can select a stdio server's destination.
+    """Connector-owned non-secret env pairs that select a stdio destination.
 
     A stdio connector's destination is not always on its command line. The
     Magento connector, for example, keeps ``MAGENTO_BASE_URL`` and
@@ -83,9 +89,13 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     survives the refresh.
 
     Entries whose key :func:`_is_sensitive_runtime_key` already classifies as a
-    credential are excluded; every other pair is included verbatim, ordered by
-    key. Missing ``env`` means the row configures no environment and yields an
-    empty list. Evidence a launcher cannot receive -- a non-mapping ``env``, a
+    credential are excluded, and so is the platform's own ``XAGENT_`` control
+    namespace (the caller id, output budget and similar values the runtime
+    injects after the row is read): those describe the dispatcher, not the
+    connector's destination, and a host reproducing this proof from its stored
+    row cannot see them. Every other pair is included verbatim, ordered by key.
+    Missing ``env`` means the row configures no environment and yields an empty
+    list. Evidence a launcher cannot receive -- a non-mapping ``env``, a
     non-string key, or a non-string value -- returns ``None`` so the caller
     withholds a reusable proof instead of hashing an approximation.
     """
@@ -100,6 +110,8 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
             return None
         if not isinstance(value, str):
             return None
+        if key.startswith(_STDIO_PLATFORM_ENV_PREFIX):
+            continue
         if _is_sensitive_runtime_key(key):
             continue
         pairs.append([key, value])
@@ -113,11 +125,11 @@ def _stdio_connection_identity(
     """Canonical, non-secret identity of a stdio connection.
 
     ``command``, the ordered ``args`` and ``cwd`` decide which server process
-    the launcher starts; the non-secret ``env`` entries decide which destination
-    (origin, store view, tenant, workspace) that process talks to. The fields
-    are encoded as one JSON array so their boundaries are explicit:
-    ``["a b"]`` and ``["a", "b"]`` cannot collide, and a list and a tuple of the
-    same strings produce the same digest.
+    the launcher starts; the connector-owned non-secret ``env`` entries decide
+    which destination (origin, store view, tenant, workspace) that process talks
+    to. The fields are encoded as one JSON array so their boundaries are
+    explicit: ``["a b"]`` and ``["a", "b"]`` cannot collide, and a list and a
+    tuple of the same strings produce the same digest.
 
     ``None`` (or an absent key) means the default: no arguments, inherited
     working directory, no environment configuration. A raw string ``args`` is a
@@ -170,16 +182,17 @@ def mcp_adapter_connection_fingerprint(
     computed from the active transport and what that transport runs:
 
     * ``stdio`` hashes the launch and destination identity: ``command``, the
-      ordered ``args``, ``cwd`` and the non-secret ``env`` pairs. ``args`` are
-      editable on the connector row and select the package or entry point the
-      launcher starts, so two rows that differ only in ``args`` are different
-      servers, not the same identity. ``env`` can select the *destination* the
-      started server talks to -- an origin, store view, tenant, workspace or
-      region -- even when ``command``, ``args`` and ``cwd`` are unchanged, as
-      the Magento connector's ``MAGENTO_BASE_URL`` and ``MAGENTO_STORE_CODE``
-      do, so those values are part of the identity too. A connector row edited
-      from a remote transport to stdio can keep a stale ``url``; the launch and
-      destination identity, not the leftover URL, is what runs.
+      ordered ``args``, ``cwd`` and the connector-owned non-secret ``env``
+      pairs. ``args`` are editable on the connector row and select the package
+      or entry point the launcher starts, so two rows that differ only in
+      ``args`` are different servers, not the same identity. ``env`` can select
+      the *destination* the started server talks to -- an origin, store view,
+      tenant, workspace or region -- even when ``command``, ``args`` and ``cwd``
+      are unchanged, as the Magento connector's ``MAGENTO_BASE_URL`` and
+      ``MAGENTO_STORE_CODE`` do, so those values are part of the identity too. A
+      connector row edited from a remote transport to stdio can keep a stale
+      ``url``; the launch and destination identity, not the leftover URL, is
+      what runs.
     * A remote transport (``sse``, ``streamable_http``, ``websocket``) hashes
       the ``url``.
 
@@ -191,7 +204,11 @@ def mcp_adapter_connection_fingerprint(
     :func:`_is_sensitive_runtime_key` -- the classifier the runtime redactor
     uses -- recognizes it (``*_TOKEN``, ``*_SECRET``, ``*_API_KEY``,
     ``PASSWORD``, ...), so rotating such a credential keeps the same identity
-    and a host can keep an allow rule across that refresh. A non-secret
+    and a host can keep an allow rule across that refresh. The reserved
+    ``XAGENT_`` platform namespace is excluded as well: its caller id, output
+    budget and allowlists are injected by the dispatcher after the row is read,
+    not part of the connector's destination, and invisible to a host
+    recomputing the proof from its stored row. A connector-owned non-secret
     destination value is not excluded: editing it changes the identity and
     falls back to one-time approval.
 
@@ -214,8 +231,8 @@ def mcp_adapter_connection_fingerprint(
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must select the
     endpoint by the same active transport and hash the same stdio fields
-    (``command``, ordered ``args``, ``cwd`` and the same non-secret ``env``
-    pairs). The staged ``xagent-saas`` approval ledger
+    (``command``, ordered ``args``, ``cwd`` and the same connector-owned
+    non-secret ``env`` pairs). The staged ``xagent-saas`` approval ledger
     (``xorbitsai/xagent-saas#4218``) hashes the stored ``url`` first and needs
     that follow-up: after a remote-to-stdio edit the row can retain the old
     URL, and an ``args`` or destination-``env`` edit is invisible to a

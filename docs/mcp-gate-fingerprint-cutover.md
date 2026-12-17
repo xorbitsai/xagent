@@ -2,11 +2,15 @@
 
 The adapter-bound MCP connection fingerprint that a host freezes into an
 approval ledger changed with this release. For stdio connectors the digest now
-covers `command`, the ordered `args`, `cwd` and the non-secret destination
-environment (origin, store view, tenant, workspace). Credential-shaped `env`
-values and header values stay excluded, so rotating a token keeps the identity
-while editing a store or origin changes it. Remote transports still hash
-`url`, and builtin OAuth connections still report `builtin:<catalog app_id>`.
+covers `command`, the ordered `args`, `cwd` and the connector-owned non-secret
+destination environment (origin, store view, tenant, workspace).
+Credential-shaped `env` values and header values stay excluded, so rotating a
+token keeps the identity while editing a store or origin changes it. The
+reserved `XAGENT_` platform namespace (caller id, output budget, allowlists)
+also stays excluded: the dispatcher injects it after the row is read, it is not
+the connector's destination, and a host recomputing the proof from its stored
+row cannot see it. Remote transports still hash `url`, and builtin OAuth
+connections still report `builtin:<catalog app_id>`.
 
 Two consequences for an upgrade:
 
@@ -23,9 +27,10 @@ Two consequences for an upgrade:
 The staged `xorbitsai/xagent-saas#4218` ledger consumer must match this
 algorithm before it enables standing rules: select the endpoint by the active
 transport, hash the stored stdio `command`, ordered `args`, `cwd` and the
-non-secret `env` pairs with the same credential-key exclusion, and keep
-failing closed while it does not. After a remote-to-stdio edit the stored row
-can retain the old `url`; that field must not become the identity.
+connector-owned non-secret `env` pairs with the same credential-key exclusion
+and `XAGENT_` exclusion, and keep failing closed while it does not. After a
+remote-to-stdio edit the stored row can retain the old `url`; that field must
+not become the identity.
 
 Deploy all API replicas that compute or compare this value together. During a
 mixed-fleet rollout a value frozen by an older replica does not match the new

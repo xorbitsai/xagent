@@ -327,10 +327,7 @@ async def test_plain_stdio_connector_fingerprint_covers_the_launch_arguments(
 
     connection = await _assert_task_parity(db, user, server, monkeypatch)
 
-    destination_env = [
-        ["CUSTOM_SETTING", "on"],
-        ["XAGENT_MCP_CALLER_ID", str(user.id)],
-    ]
+    destination_env = [["CUSTOM_SETTING", "on"]]
     identity = json.dumps(
         [connection["command"], connection["args"], None, destination_env],
         ensure_ascii=False,
@@ -343,9 +340,8 @@ async def test_plain_stdio_connector_fingerprint_covers_the_launch_arguments(
     # different connection identity even on the same row.
     changed = {**connection, "args": [*connection["args"], "--different-target"]}
     assert mcp_adapter_connection_fingerprint(changed) != expected
-    # The non-secret env the runtime actually delivers is part of the proof:
-    # editing a destination value changes it, rotating a credential value does
-    # not.
+    # The non-secret env the connector row owns is part of the proof: editing
+    # a destination value changes it, rotating a credential value does not.
     edited = {
         **connection,
         "env": {**connection["env"], "CUSTOM_SETTING": "off"},
@@ -356,6 +352,14 @@ async def test_plain_stdio_connector_fingerprint_covers_the_launch_arguments(
         "env": {**connection["env"], "SERVICE_TOKEN": "rotated"},
     }
     assert mcp_adapter_connection_fingerprint(rotated) == expected
+    # The dispatcher-injected XAGENT_ controls are not the connector's
+    # destination and stay out of the proof.
+    assert "XAGENT_MCP_CALLER_ID" in connection["env"]
+    other_runtime = {
+        **connection,
+        "env": {**connection["env"], "XAGENT_MCP_CALLER_ID": str(user.id + 1)},
+    }
+    assert mcp_adapter_connection_fingerprint(other_runtime) == expected
 
 
 @pytest.mark.asyncio
@@ -370,7 +374,6 @@ async def test_magento_store_edit_changes_the_proof_but_a_token_rotation_does_no
     destination_env = [
         ["MAGENTO_BASE_URL", "https://store-one.example.test"],
         ["MAGENTO_STORE_CODE", "default"],
-        ["XAGENT_MCP_CALLER_ID", str(user.id)],
     ]
     identity = json.dumps(
         [connection["command"], connection["args"], None, destination_env],
@@ -379,6 +382,9 @@ async def test_magento_store_edit_changes_the_proof_but_a_token_rotation_does_no
     )
     expected = hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
     assert mcp_adapter_connection_fingerprint(connection) == expected
+    # The caller id the dispatcher injects is present in the connection but
+    # not in the connector-owned proof the equality above pins.
+    assert "XAGENT_MCP_CALLER_ID" in connection["env"]
 
     # Reconnecting the same user on the same row to rotate only the token
     # keeps the destination, so the proof (and its allow rule) survives.

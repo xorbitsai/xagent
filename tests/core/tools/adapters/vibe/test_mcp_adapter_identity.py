@@ -377,13 +377,15 @@ def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
             "MAGENTO_BASE_URL": "https://store-one.example.test",
             "MAGENTO_STORE_CODE": "default",
             "MAGENTO_ACCESS_TOKEN": "token-one",
+            # Injected by the dispatcher after the row is read, not by the
+            # connector: not part of the destination proof.
             "XAGENT_MCP_CALLER_ID": "41",
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "50000",
         },
     }
     destination_env = [
         ("MAGENTO_BASE_URL", "https://store-one.example.test"),
         ("MAGENTO_STORE_CODE", "default"),
-        ("XAGENT_MCP_CALLER_ID", "41"),
     ]
     first = mcp_adapter_connection_fingerprint(connection)
     assert first == _expected_stdio_fingerprint(
@@ -400,6 +402,19 @@ def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
         "env": {**connection["env"], "MAGENTO_ACCESS_TOKEN": "token-two"},
     }
     assert mcp_adapter_connection_fingerprint(rotated) == first
+
+    # The platform's own injected controls describe the dispatcher, not the
+    # connector row, so a different caller or output budget keeps the proof
+    # reproducible by a host that only has the stored row.
+    other_runtime = {
+        **connection,
+        "env": {
+            **connection["env"],
+            "XAGENT_MCP_CALLER_ID": "99",
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "1000",
+        },
+    }
+    assert mcp_adapter_connection_fingerprint(other_runtime) == first
 
     # The origin and the store view both select where the same launcher sends
     # the call. Editing either must not reuse the earlier approval.

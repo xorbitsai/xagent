@@ -85,9 +85,10 @@ incorrectness rather than an error.
    The gate also binds the authorized ``adapter_connection_fingerprint`` across
    the dispatch it covers, for the initial allow and for replay, and the MCP
    adapter refuses a connection whose fingerprint differs before it dispatches.
-   For stdio the proof covers the command, ordered args, cwd and the non-secret
-   destination environment (origin, store view, tenant, workspace), while
-   credential-shaped env values stay excluded. A 401 retry that refreshes
+   For stdio the proof covers the command, ordered args, cwd and the
+   connector-owned non-secret destination environment (origin, store view,
+   tenant, workspace), while credential-shaped env values and the reserved
+   ``XAGENT_`` platform controls stay excluded. A 401 retry that refreshes
    credentials for the *same* transport, launch and destination keeps the
    fingerprint and is allowed; a retry or resume that would dispatch on a
    replacement endpoint is refused instead of succeeding on a connection no

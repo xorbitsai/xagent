@@ -2655,9 +2655,10 @@ class MCPToolAdapter(AbstractBaseTool):
         connection edit the adapter sees is reflected immediately and no fresh
         database lookup can substitute the configured row for the live adapter.
         The endpoint is selected by the active transport. A stdio connection
-        hashes its command, ordered args, cwd and non-secret destination env
-        (origin, store view, tenant) while excluding credential-shaped env
-        values, so neither a stale field nor an edited launch or destination
+        hashes its command, ordered args, cwd and connector-owned non-secret
+        destination env (origin, store view, tenant) while excluding
+        credential-shaped env values and the reserved ``XAGENT_`` platform
+        controls, so neither a stale field nor an edited launch or destination
         value can stand in for the connection that runs.
 
         A gated dispatch is constrained to this value, including an auth retry

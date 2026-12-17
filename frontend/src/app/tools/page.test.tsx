@@ -1,5 +1,5 @@
 import React from "react"
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const apiRequestMock = vi.hoisted(() => vi.fn())
@@ -175,6 +175,86 @@ it("shows the migration reason for a retired SQL connection without hiding its r
   expect(dialog.getByRole("alert")).toHaveTextContent(reason)
   expect(dialog.getByText("legacy")).toBeInTheDocument()
   expect(dialog.getByText("sqlite:///old.db")).toBeInTheDocument()
+})
+
+describe("ToolsPage sharing status when the viewer's team is not known at first", () => {
+  // On a page opened directly, the auth context reports no team until the
+  // team has been read.
+  beforeEach(() => {
+    authValue.inTeam = false
+  })
+
+  afterEach(() => {
+    authValue.inTeam = true
+  })
+
+  const sharedStatus = { "mcp:9": { shared: true, is_owner: true, needs_config: false } }
+
+  function statusRequests() {
+    return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))
+  }
+
+  it("reads the status when the team becomes known after the connector list has loaded", async () => {
+    installApiMock(sharedStatus)
+    const { rerender } = render(<ToolsPage />)
+    expect(await screen.findByText("Records MCP")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(0)
+
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(1)
+  })
+
+  it("reads the status when the team becomes known while the connector list is loading", async () => {
+    installApiMock(sharedStatus)
+    const fallback = apiRequestMock.getMockImplementation()!
+    let finishList!: (response: Response) => void
+    const list = new Promise<Response>((resolve) => {
+      finishList = resolve
+    })
+    apiRequestMock.mockImplementation(async (url: string) =>
+      url.endsWith("/api/mcp/servers") ? list : fallback(url),
+    )
+    const { rerender } = render(<ToolsPage />)
+
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+    await act(async () => {
+      finishList(jsonResponse([officialMcpServer()]))
+    })
+
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    expect(statusRequests()).toHaveLength(1)
+  })
+
+  it("keeps the labels while the status is read again after an access token refresh", async () => {
+    // A refresh resets the team in the auth context until it has been read again.
+    authValue.inTeam = true
+    installApiMock(sharedStatus)
+    const { rerender } = render(<ToolsPage />)
+    expect(await screen.findByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    const fallback = apiRequestMock.getMockImplementation()!
+    apiRequestMock.mockImplementation((url: string) =>
+      url.endsWith("/api/connectors/status") ? new Promise<Response>(() => {}) : fallback(url),
+    )
+
+    authValue.inTeam = false
+    rerender(<ToolsPage />)
+    authValue.inTeam = true
+    rerender(<ToolsPage />)
+
+    await waitFor(() => expect(statusRequests()).toHaveLength(2))
+    expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+  })
+
+  it("never asks for the status when the viewer has no team", async () => {
+    installApiMock(sharedStatus)
+    await renderPage()
+
+    expect(statusRequests()).toHaveLength(0)
+  })
 })
 
 describe("ToolsPage official settings dialog ownership badge (#1623)", () => {

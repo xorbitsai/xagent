@@ -192,6 +192,10 @@ function ToolsPageContent() {
 
   const { t, tDynamic } = useI18n()
   const { user, inTeam } = useAuth()
+  // Mirrors the latest render: the list request below outlives the render that
+  // started it, and the viewer's team may become known before it answers.
+  const inTeamRef = useRef(inTeam)
+  inTeamRef.current = inTeam
   const { getAppIcon, apps: catalogApps } = useMcpApps()
   const isAdmin = Boolean(user?.is_admin)
 
@@ -245,6 +249,14 @@ function ToolsPageContent() {
     loadTools()
     loadMCPServers()
   }, [])
+
+  // On a page opened directly, the connector list can arrive before the
+  // viewer's team is known, and the status read that follows the list is then
+  // skipped. Read it once the team is known, or team connectors stay labelled
+  // as personal.
+  useEffect(() => {
+    if (inTeam) void loadConnectorStatus(mcpServers)
+  }, [inTeam])
 
   useEffect(() => {
     if (!user) {
@@ -307,7 +319,7 @@ function ToolsPageContent() {
   const loadConnectorStatus = async (servers: MCPServer[]) => {
     // Team ownership status is an overlay-only concept; standalone has no
     // /api/connectors/status route, so skip the call entirely when not in a team.
-    if (!inTeam) {
+    if (!inTeamRef.current) {
       setConnectorStatus({})
       setIsConnectorStatusLoaded(true)
       return

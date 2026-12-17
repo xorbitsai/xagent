@@ -16,6 +16,7 @@ from ...providers.vector_store.lancedb import (
 from ..model.embedding import BaseEmbedding, DashScopeEmbedding
 from ..model.embedding.adapter import create_embedding_adapter
 from ..model.model import EmbeddingModelConfig
+from ..model.public_requests import model_request_budget
 from ..tools.core.RAG_tools.LanceDB.schema_manager import _safe_close_table
 from ..utils.lancedb_sql import sql_and, sql_string_in, sql_string_literal
 from .base import MemoryStore, comparable_timestamp, validate_scope_delete
@@ -50,6 +51,12 @@ logger = logging.getLogger(__name__)
 # reading or committing against a pruned version; shorter retentions can
 # silently lose a concurrent delete, see ``compact()``.
 COMPACT_VERSION_RETENTION = timedelta(minutes=10)
+
+
+def _recall_expired() -> bool:
+    """A late embedding or failed ANN must not start another scan after timeout."""
+    remaining = model_request_budget.get()
+    return remaining is not None and remaining() <= 0
 
 
 def _is_pruned_version_error(error: Exception) -> bool:
@@ -349,7 +356,8 @@ class LanceDBMemoryStore(MemoryStore):
             logger.warning(f"Unexpected embedding result format: {type(result)}")
             return None
         except Exception as e:
-            logger.error(f"Failed to generate embedding for text '{text[:50]}...': {e}")
+            # A provider timeout must not put the user's query in the log.
+            logger.error("Memory embedding failed (%s)", type(e).__name__)
             return None
 
     def _current_embedding_dim(self) -> Optional[int]:
@@ -1222,7 +1230,11 @@ class LanceDBMemoryStore(MemoryStore):
             # Try vector search first
             try:
                 query_embedding = self._get_embedding(query)
-                if query_embedding and self._table_accepts_vectors(table):
+                if (
+                    query_embedding
+                    and not _recall_expired()
+                    and self._table_accepts_vectors(table)
+                ):
                     # Check if vector column exists and has the right dimension
                     sample_df = table.search().limit(1).to_pandas()
                     if not sample_df.empty and "vector" in sample_df.columns:
@@ -1357,7 +1369,7 @@ class LanceDBMemoryStore(MemoryStore):
             # bounded batches with the scope clause pushed into `where` and the
             # residual filters applied per batch, instead of materialising the
             # whole table.
-            if not results:
+            if not results and not _recall_expired():
                 results = stream_lexical_top_k(
                     self._dormant_memory_handle(),
                     query,

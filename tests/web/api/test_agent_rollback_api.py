@@ -15,6 +15,8 @@ from xagent.web.services import agent_management, agent_team_scope
 from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.hot_path_cache import (
     InMemoryTTLCache,
+    cache_get,
+    cache_set,
     set_cache_backend_for_testing,
 )
 from xagent.web.services.workforce_access import WorkforcePolicy, set_workforce_policy
@@ -618,7 +620,7 @@ def test_unclean_request_session_is_refused(
 def test_rollback_clears_the_cached_detail_of_owner_and_team(surface: str) -> None:
     _admin_headers()
     bob = _register_second_user("bob", "bobpass1")
-    carol = _register_second_user("carol", "carolpass1")
+    _register_second_user("carol", "carolpass1")
     scopes = {
         _user_id(name): AgentTeamScope(team_id=TEAM, is_team_admin=False)
         for name in ("bob", "carol")
@@ -633,17 +635,14 @@ def test_rollback_clears_the_cached_detail_of_owner_and_team(surface: str) -> No
     request_headers = bob if surface == "web" else _key(bob)
     set_cache_backend_for_testing(InMemoryTTLCache())
     try:
+        # What instances of an earlier release cached for each member.
+        keys = [f"agent:detail:team:{TEAM}:{user}:m:{agent_id}" for user in scopes]
+        for key in keys:
+            cache_set(key, {"id": agent_id})
 
-        def current(headers: dict[str, str]) -> tuple[int, str]:
-            response = client.get(f"/api/agents/{agent_id}", headers=headers)
-            assert response.status_code == 200, response.text
-            body = response.json()
-            return int(body["current_version_no"]), body["instructions"]
-
-        assert (current(bob), current(carol)) == ((2, "v2"), (2, "v2"))
         response = _rollback(surface, request_headers, agent_id, 1)
-        assert response.status_code == 200, response.text
 
-        assert (current(bob), current(carol)) == ((3, "v1"), (3, "v1"))
+        assert response.status_code == 200, response.text
+        assert [cache_get(key) for key in keys] == [None, None]
     finally:
         set_cache_backend_for_testing(None)

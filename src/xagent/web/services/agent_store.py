@@ -51,7 +51,6 @@ from .config_operations import record_agent_operation, record_ownership_change
 # working (the agent and workforce channels mint the same kind of key).
 from .deployments import new_widget_key
 from .hot_path_cache import (
-    agent_detail_key,
     agent_list_key,
     cache_get,
     cache_set,
@@ -334,25 +333,12 @@ class AgentStore:
         return response
 
     def get_agent_response(self, user_id: int, agent_id: int) -> dict[str, Any] | None:
-        team_scope = get_agent_team_scope(self.db, user_id)
-        cache_key = agent_detail_key(
-            user_id,
-            agent_id,
-            team_id_of(team_scope),
-            bool(team_scope and team_scope.is_team_admin),
-        )
-        cached = cache_get(cache_key)
-        # Entries written before prompt_context_fields, tool_choice,
-        # reasoning_effort or current_version_no shipped are stale.
-        if (
-            isinstance(cached, dict)
-            and "prompt_context_fields" in cached
-            and "tool_choice" in cached
-            and "reasoning_effort" in cached
-            and "current_version_no" in cached
-        ):
-            return cached
+        """The detail of an agent ``user_id`` may manage, else ``None``.
 
+        Never cached: an editor saves on the content and version number it
+        gets here, so both must come from the database.
+        """
+        team_scope = get_agent_team_scope(self.db, user_id)
         # The number is read before the row, so a response can pair a newer
         # row with an older number (the next save is then refused once),
         # never an older row with a newer number.
@@ -360,10 +346,7 @@ class AgentStore:
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
         if agent is None:
             return None
-
-        response = self.agent_to_response_dict(agent, version_no=version_no)
-        cache_set(cache_key, response)
-        return response
+        return self.agent_to_response_dict(agent, version_no=version_no)
 
     def get_owned_agent(
         self,
@@ -426,12 +409,7 @@ class AgentStore:
             )
 
     def get_agent_response_for_admin(self, agent_id: int) -> dict[str, Any] | None:
-        """Read any agent's detail regardless of owner (admin-only path).
-
-        Deliberately bypasses the hot-path cache: the detail cache is keyed by
-        (viewer_user_id, agent_id) and only invalidated for the owner on write,
-        so caching an admin's cross-user read would go stale on owner edits.
-        """
+        """Read any agent's detail regardless of owner; the caller decides access."""
         agent = (
             self.db.query(Agent)
             .filter(

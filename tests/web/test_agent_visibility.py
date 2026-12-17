@@ -135,9 +135,6 @@ def test_team_cache_keys_are_per_user():
     assert hpc.agent_list_key(1, team_id=9, is_team_admin=False) != hpc.agent_list_key(
         2, team_id=9, is_team_admin=False
     )
-    assert hpc.agent_detail_key(1, 5, team_id=9) != hpc.agent_detail_key(
-        2, 5, team_id=9
-    )
     assert ":1:" in hpc.agent_list_key(1, team_id=9)
 
 
@@ -273,73 +270,6 @@ def test_update_request_rejects_bad_visibility():
 
 
 # ===== Regression coverage for the review findings =====
-
-
-def test_detail_cache_does_not_leak_admins_only_to_member(db, team_of_admin_and_member):
-    """#1: admin reading an admins-only detail must not seed a cache entry a
-    member's read then hits (member and admin key different role variants)."""
-    from xagent.web.services.agent_store import AgentStore
-    from xagent.web.services.hot_path_cache import (
-        InMemoryTTLCache,
-        set_cache_backend_for_testing,
-    )
-
-    set_cache_backend_for_testing(InMemoryTTLCache())
-    try:
-        admin, member = team_of_admin_and_member
-        store = AgentStore(db)
-        agent = store.create_agent(
-            user_id=int(admin.id),
-            name="Secret",
-            description=None,
-            instructions=None,
-            visibility="admins",
-        )
-        # Admin reads (and caches) the detail first.
-        assert store.get_agent_response(int(admin.id), int(agent.id)) is not None
-        # Member must not hit the admin's cache entry -> no detail.
-        assert store.get_agent_response(int(member.id), int(agent.id)) is None
-    finally:
-        set_cache_backend_for_testing(None)
-
-
-def test_detail_cache_without_prompt_context_fields_reloads_from_db(db):
-    """A detail entry cached before prompt_context_fields shipped must not
-    500 the response model; it reloads the DB row (declarations included)."""
-    from xagent.web.models.user import User
-    from xagent.web.services.agent_store import AgentStore
-    from xagent.web.services.hot_path_cache import (
-        InMemoryTTLCache,
-        agent_detail_key,
-        cache_set,
-        set_cache_backend_for_testing,
-    )
-
-    set_cache_backend_for_testing(InMemoryTTLCache())
-    try:
-        u = User(username="stale-cache", password_hash="h", is_admin=False)
-        db.add(u)
-        db.flush()
-        store = AgentStore(db)
-        agent = store.create_agent(
-            user_id=int(u.id),
-            name="Stale",
-            description=None,
-            instructions=None,
-            prompt_context_fields=[{"name": "tier", "max_length": 8}],
-        )
-        stale = store.agent_to_response_dict(agent)
-        stale.pop("prompt_context_fields")
-        cache_set(agent_detail_key(int(u.id), int(agent.id)), stale)
-
-        fresh = store.get_agent_response(int(u.id), int(agent.id))
-
-        assert fresh is not None
-        assert fresh["prompt_context_fields"] == [
-            {"name": "tier", "max_length": 8, "description": None}
-        ]
-    finally:
-        set_cache_backend_for_testing(None)
 
 
 def test_list_accessible_agents_hides_published_admins_only_from_member(

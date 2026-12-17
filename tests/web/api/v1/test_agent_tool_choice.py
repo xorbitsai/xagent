@@ -290,25 +290,6 @@ def test_hand_edited_invalid_column_reads_as_null() -> None:
     assert resp.json()["tool_choice"] is None
 
 
-def test_detail_cache_entry_without_the_key_is_stale() -> None:
-    user_id, agent_id = _seed_stored()
-    from unittest.mock import patch
-
-    stale = {"prompt_context_fields": [], "current_version_no": 1, "id": agent_id}
-    db = _direct_db_session()
-    try:
-        with (
-            patch("xagent.web.services.agent_store.cache_get", return_value=stale),
-            patch("xagent.web.services.agent_store.cache_set"),
-        ):
-            response = AgentStore(db).get_agent_response(user_id, agent_id)
-    finally:
-        db.close()
-
-    assert response is not None
-    assert response["tool_choice"] == _STORED
-
-
 # ===== versions =====
 
 

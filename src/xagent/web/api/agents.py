@@ -1747,8 +1747,8 @@ async def update_agent(
         raise
     except VersionConflict as e:
         db.rollback()
-        # The editor reloads next; drop its cached detail so the reload reads
-        # the database.
+        # Instances of an earlier release may still cache agent details; drop
+        # the caller's entry so a reload they answer reads the database.
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
         raise _version_conflict_error(e) from None
     except (UnsharedConnectorsError, UnsharedKnowledgeBasesError) as e:

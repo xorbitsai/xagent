@@ -17,6 +17,8 @@ from sqlalchemy import text
 from xagent.web.services import agent_team_scope
 from xagent.web.services.hot_path_cache import (
     InMemoryTTLCache,
+    cache_get,
+    cache_set,
     set_cache_backend_for_testing,
 )
 from xagent.web.services.workforce_access import WorkforcePolicy, set_workforce_policy
@@ -231,30 +233,37 @@ def test_a_save_that_writes_nothing_answers_the_checked_number() -> None:
     assert len(_versions(bob, agent_id)) == 3
 
 
-def test_a_conflict_clears_the_callers_cached_detail() -> None:
-    from xagent.web.services.agent_store import AgentStore
-    from xagent.web.services.hot_path_cache import agent_detail_key, cache_set
-
+@pytest.mark.parametrize("cached_number", [3, 4])
+def test_a_cached_detail_is_never_what_the_editor_loads(cached_number: int) -> None:
+    """An instance of an earlier release, still running during an upgrade, can
+    cache content older than the number stored with it, or store an entry after
+    the conflict cleared it. The editor loads the database's content either
+    way, so its next save restores nothing."""
     bob, agent_id = _owner_with_agent(3)
+    old_detail = _detail(bob, agent_id)
+    assert _put(bob, agent_id, instructions="other").status_code == 200
+    entry = {**old_detail, "current_version_no": cached_number}
+    key = f"agent:detail:{old_detail['user_id']}:{agent_id}"
     set_cache_backend_for_testing(InMemoryTTLCache())
     try:
-        stale_detail = _detail(bob, agent_id)
-        db = _direct_db_session()
-        try:
-            AgentStore(db).update_agent_fields(
-                int(stale_detail["user_id"]), agent_id, {"instructions": "other"}
-            )
-        finally:
-            db.close()
-        # Another tab's page still holds the old cached detail.
-        key = agent_detail_key(int(stale_detail["user_id"]), agent_id, None, False)
-        cache_set(key, stale_detail)
-        assert _detail(bob, agent_id)["current_version_no"] == 3
-
-        stale = _put(bob, agent_id, instructions="x", base_version_no=3)
-
+        cache_set(key, entry)
+        stale = _put(bob, agent_id, instructions="mine", base_version_no=3)
         assert stale.status_code == 409, stale.text
-        assert _detail(bob, agent_id)["current_version_no"] == 4
+        assert cache_get(key) is None
+
+        cache_set(key, entry)
+        loaded = _detail(bob, agent_id)
+        assert cache_get(key) == entry  # reading stores nothing either
+        saved = _put(
+            bob,
+            agent_id,
+            instructions=loaded["instructions"],
+            suggested_prompts=["mine"],
+            base_version_no=loaded["current_version_no"],
+        )
+
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["instructions"] == "other"
     finally:
         set_cache_backend_for_testing(None)
 
@@ -275,13 +284,9 @@ def test_detail_never_pairs_old_content_with_a_newer_number(
             self.update_agent_fields(owner_id, agent_id, {"instructions": "injected"})
         return original(self, *args, **kwargs)
 
-    set_cache_backend_for_testing(InMemoryTTLCache())
-    try:
-        monkeypatch.setattr(AgentStore, "get_owned_agent", write_then_read)
+    monkeypatch.setattr(AgentStore, "get_owned_agent", write_then_read)
 
-        detail = _detail(bob, agent_id)
-    finally:
-        set_cache_backend_for_testing(None)
+    detail = _detail(bob, agent_id)
 
     # The number was read first, so the newer row comes with the older number:
     # the next save is refused once, never an old row with a newer number.

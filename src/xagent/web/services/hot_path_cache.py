@@ -245,23 +245,6 @@ def agent_list_key(
     return f"agent:list:{user_id}"
 
 
-def agent_detail_key(
-    user_id: int,
-    agent_id: int,
-    team_id: int | None = None,
-    is_team_admin: bool = False,
-) -> str:
-    if team_id is not None:
-        # user_id in the key: see agent_list_key -- a user's own legacy
-        # (team_id IS NULL) agents are visible only to them, so the detail
-        # cache must be per-user even within a team.
-        return (
-            f"agent:detail:team:{team_id}:{user_id}:"
-            f"{'a' if is_team_admin else 'm'}:{agent_id}"
-        )
-    return f"agent:detail:{user_id}:{agent_id}"
-
-
 def model_list_key(
     user_id: int,
     *,
@@ -302,6 +285,12 @@ def invalidate_task_cache(task_id: int) -> None:
 def invalidate_agent_cache(
     user_id: int, agent_id: int | None = None, team_id: int | None = None
 ) -> None:
+    """Drop the cached agent lists, and the details, a write makes stale.
+
+    Nothing caches agent details any more. The ``agent:detail:`` entries
+    dropped here are those of instances of an earlier release, which keep
+    reading and writing them while an upgrade rolls out.
+    """
     if team_id is not None:
         # Team keys are per-member (see agent_list_key): a write by one member
         # changes what every teammate may see (e.g. flipping visibility to
@@ -314,7 +303,7 @@ def invalidate_agent_cache(
         return
     cache_delete(agent_list_key(user_id))
     if agent_id is not None:
-        cache_delete(agent_detail_key(user_id, agent_id))
+        cache_delete(f"agent:detail:{user_id}:{agent_id}")
 
 
 def invalidate_model_cache(user_id: int | None = None) -> None:

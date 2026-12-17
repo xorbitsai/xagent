@@ -2259,7 +2259,10 @@ def test_check_base_version_rule(
     expected: int | str,
 ) -> None:
     with sessions() as db:
-        agent_id = _agent(db, _user(db))
+        user_id = _user(db)
+        agent_id = _agent(db, user_id)
+        # Another agent's versions never count.
+        _version_row(db, _agent(db, user_id, name="other"), 9, "save")
         for number, kind in enumerate(kinds, start=1):
             _version_row(db, agent_id, number, kind)
         if expected == "conflict":
@@ -2424,53 +2427,38 @@ def test_base_version_no_argument_is_checked_before_reading(
         assert _snapshot(db) == before
 
 
-@pytest.mark.parametrize("base", [0, 1])
-def test_version_read_failure_is_not_taken_as_zero(
+def _on_version_read(engine: Any, when: str, action: Any) -> Any:
+    """Call ``action`` once, ``when`` (before/after) a statement reads versions.
+
+    Returns a callable that removes the listener.
+    """
+    fired = []
+
+    def listener(_conn, _cursor, statement, _params, _context, _many):  # type: ignore[no-untyped-def]
+        if not fired and "FROM agent_versions" in statement:
+            fired.append(statement)
+            action()
+
+    event.listen(engine, f"{when}_cursor_execute", listener)
+
+    def remove() -> None:
+        event.remove(engine, f"{when}_cursor_execute", listener)
+        assert fired
+
+    return remove
+
+
+def test_version_read_failure_is_not_taken_as_no_versions(
     sessions: sessionmaker[Session],
-    monkeypatch: pytest.MonkeyPatch,
-    base: int,
 ) -> None:
-    def broken(db: Session, agent_id: int) -> int:
-        raise OperationalError("x", {}, Exception())
+    def fail() -> None:
+        raise OperationalError("x", {}, Exception("read failed"))
 
     with sessions() as db:
         user_id = _user(db)
         agent_id = _agent(db, user_id)
         before = _snapshot(db)
-        monkeypatch.setattr(agent_versions, "current_version_no", broken)
-        with pytest.raises(OperationalError):
-            apply_agent_change(
-                db,
-                agent_id,
-                {"instructions": "next"},
-                actor=WEB,
-                authority=OwnedBy(user_id, None),
-                base_version_no=base,
-            )
-        db.rollback()
-        monkeypatch.undo()
-        assert _snapshot(db) == before
-
-
-def test_newer_version_read_failure_propagates(
-    sessions: sessionmaker[Session],
-) -> None:
-    """The second read of ``check_base_version`` (is there a newer version
-    that is not ``initial``?) fails: the error propagates and nothing is
-    written; the base is not taken as current."""
-
-    def fail_newer_read(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
-        sql = " ".join(statement.split())
-        if "agent_versions.version_no >" in sql and "agent_versions.kind" in sql:
-            raise OperationalError(statement, parameters, Exception("read failed"))
-
-    with sessions() as db:
-        user_id = _user(db)
-        agent_id = _agent(db, user_id)
-        _version_row(db, agent_id, 1, "create")
-        before = _snapshot(db)
-        engine = db.get_bind()
-        event.listen(engine, "before_cursor_execute", fail_newer_read)
+        remove = _on_version_read(db.get_bind(), "before", fail)
         try:
             with pytest.raises(OperationalError):
                 apply_agent_change(
@@ -2479,11 +2467,36 @@ def test_newer_version_read_failure_propagates(
                     {"instructions": "next"},
                     actor=WEB,
                     authority=OwnedBy(user_id, None),
-                    base_version_no=1,
+                    base_version_no=0,
                 )
         finally:
-            event.remove(engine, "before_cursor_execute", fail_newer_read)
+            remove()
+        db.rollback()
         assert _snapshot(db) == before
+
+
+def test_a_conflict_never_reports_the_base_as_the_newest_version(
+    sessions: sessionmaker[Session],
+) -> None:
+    """Another session commits version 2 while an unlocked check on base 1
+    runs. The check sees it or not, but does not refuse base 1 while reporting
+    version 1 as the newest."""
+    with sessions() as db:
+        agent_id = _agent(db, _user(db))
+        _version_row(db, agent_id, 1, "create")
+
+    def commit_version_two() -> None:
+        with sessions() as other:
+            _version_row(other, agent_id, 2, "save")
+
+    with sessions() as db:
+        remove = _on_version_read(db.get_bind(), "after", commit_version_two)
+        try:
+            assert agent_versions.check_base_version(db, agent_id, 1) == 1
+        except agent_versions.VersionConflict as conflict:
+            assert conflict.current_version_no == 2
+        finally:
+            remove()
 
 
 @pytest.mark.parametrize("kind", sorted(agent_versions.VERSION_KINDS))

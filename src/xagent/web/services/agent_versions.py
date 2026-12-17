@@ -325,27 +325,31 @@ def check_base_version(db: Session, agent_id: int, base_version_no: int) -> int:
     the newest version number, or when a version newer than it exists whose
     kind is not ``initial``. An ``initial`` version records content the agent
     already had before its first recorded write, which whoever read the agent
-    before that write already saw, so it does not make a base stale. Only
-    meaningful while the caller holds the agent's row lock
-    (``_lock_and_read``): no version can be inserted for the agent until that
-    transaction ends. A failed read propagates; it is never taken as "no
-    versions".
+    before that write already saw, so it does not make a base stale.
+
+    One statement reads both facts, so the number a conflict carries is never
+    older than the version that made the base stale. Without the agent's row
+    lock (``_lock_and_read``) the answer holds only for the moment of the
+    read; a write checks again under the lock. A failed read propagates; it
+    is never taken as "no versions".
     """
     agent_id = int(agent_id)
     base = int(base_version_no)
-    latest = current_version_no(db, agent_id)
-    if base > latest:
-        raise VersionConflict(agent_id, base, latest)
-    newer = db.execute(
-        select(_VERSIONS.c.version_no)
-        .where(
-            _VERSIONS.c.agent_id == agent_id,
-            _VERSIONS.c.version_no > base,
-            _VERSIONS.c.kind != _INITIAL_VERSION_KIND,
+    of_agent = _VERSIONS.c.agent_id == agent_id
+    newest, superseded = db.execute(
+        select(
+            select(func.max(_VERSIONS.c.version_no)).where(of_agent).scalar_subquery(),
+            select(_VERSIONS.c.id)
+            .where(
+                of_agent,
+                _VERSIONS.c.version_no > base,
+                _VERSIONS.c.kind != _INITIAL_VERSION_KIND,
+            )
+            .exists(),
         )
-        .limit(1)
-    ).first()
-    if newer is not None:
+    ).one()
+    latest = int(newest) if newest is not None else 0
+    if base > latest or superseded:
         raise VersionConflict(agent_id, base, latest)
     return latest
 

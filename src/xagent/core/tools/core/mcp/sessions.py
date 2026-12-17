@@ -207,16 +207,19 @@ async def _create_stdio_session(  # noqa: PLR0913
         An initialized ClientSession.
     """
     # NOTE: execution commands (e.g., `uvx` / `npx`) require PATH envvar to be set.
-    # To address this, we automatically inject existing PATH envvar into the `env`,
-    # if it's not already set.
-    env = env or {}
-    if "PATH" not in env:
-        env["PATH"] = os.environ.get("PATH", "")
+    # To address this, we automatically inject existing PATH envvar into the
+    # launch environment, if it's not already set. Always work on a copy: the
+    # caller can retain this mapping as the live connection it later derives a
+    # reusable identity from, and this process's PATH is a launcher default,
+    # not a value the connector row configured or a host can reproduce.
+    launch_env = dict(env or {})
+    if "PATH" not in launch_env:
+        launch_env["PATH"] = os.environ.get("PATH", "")
 
     server_params = StdioServerParameters(
         command=command,
         args=args or [],
-        env=env,
+        env=launch_env,
         cwd=cwd,
         encoding=encoding,
         encoding_error_handler=encoding_error_handler,

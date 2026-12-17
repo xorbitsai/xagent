@@ -539,7 +539,7 @@ async def test_the_key_is_that_of_the_env_the_launcher_sends(
     monkeypatch.setenv("PATH", "/fixed/bin")
     key = _key(_stdio(env=env))
 
-    # A copy: the launcher may write into the mapping it is given.
+    # The launcher works on a copy and never mutates the mapping it is given.
     async with sessions_module.create_session(
         _stdio(env=dict(env) if env is not None else None)
     ):
@@ -549,17 +549,19 @@ async def test_the_key_is_that_of_the_env_the_launcher_sends(
 
 
 @pytest.mark.asyncio
-async def test_the_launchers_path_write_does_not_change_the_key(
+async def test_the_launcher_never_writes_path_into_the_callers_env(
     launched: list[dict[str, str]],
 ) -> None:
-    # The real launcher writes PATH into the caller's env after the key was
-    # computed; a second build with the same mapping must still hit the cache.
+    # PATH is a launcher default from this replica, not a connector value.
+    # Writing it into the caller's mapping would make the retained connection,
+    # and a fingerprint derived from it, depend on which process discovered it.
     connection = _stdio()
     assert "PATH" not in connection["env"]
 
     await load_mcp_tools_as_agent_tools({"example": connection}, discovery_cache=True)
-    # The launcher's write into the caller's mapping: the case under test.
-    assert "PATH" in connection["env"]
+    assert "PATH" not in connection["env"]
+    # The child still receives the launcher's PATH, on the launcher's own copy.
+    assert "PATH" in launched[0]
     await load_mcp_tools_as_agent_tools({"example": connection}, discovery_cache=True)
 
     assert len(launched) == 1

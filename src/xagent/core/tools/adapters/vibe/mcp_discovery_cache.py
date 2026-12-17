@@ -15,9 +15,9 @@ live connection.
 
 The key is a digest of what the child is launched with: ``command``,
 ``args``, ``cwd``, the encoding settings and ``env``, including the process
-``PATH`` the launcher adds when the env names none. Credentials stay in the
-key, so a listing is never shared across tokens or accounts. Only the task
-file directories the host writes into the env for every task (the
+``PATH`` the launcher adds to its own copy when the env names none. Credentials
+stay in the key, so a listing is never shared across tokens or accounts. Only
+the task file directories the host writes into the env for every task (the
 ``XAGENT_*_ALLOWED_DIRS`` and ``XAGENT_*_OUTPUT_DIR`` names it sets) enter it
 by name: their values change on every task and do not change what a server
 lists. Any other per-task value simply misses, which is today's behaviour.
@@ -120,9 +120,9 @@ def _launch_digest(connection: Mapping[str, Any]) -> str | None:
     env = connection.get("env") or {}
     if not isinstance(env, Mapping):
         return None
-    # Key on the env as the launcher sends it: it adds the process PATH when
-    # the env has none, writing it into the caller's mapping when that is
-    # non-empty, so the key must not change once that has happened.
+    # Key on the env as the launcher sends it: the launcher adds the process
+    # PATH to its own copy when the env has none, so repeat the default on a
+    # copy here. The caller's mapping is never modified.
     env = dict(env)
     if "PATH" not in env:
         env["PATH"] = os.environ.get("PATH", "")

@@ -92,9 +92,11 @@ incorrectness rather than an error.
    credentials for the *same* transport, launch and destination keeps the
    fingerprint and is allowed; a retry or resume that would dispatch on a
    replacement endpoint is refused instead of succeeding on a connection no
-   decision covered. A fingerprint frozen by a release that predates the
-   current stdio layout also differs and must fall back to one-time approval;
-   see ``connector_runtime.mcp_adapter_connection_fingerprint``.
+   decision covered. This is the v1 fingerprint introduced with this contract;
+   a host that persists it must record the version and treat a value from any
+   other layout as unknown, falling back to one-time approval rather than
+   comparing it as equal. See
+   ``connector_runtime.mcp_adapter_connection_fingerprint``.
    That refusal only stops the dispatch; it never grants or renews approval.
    When the adapter cannot prove an identity, the value is ``None`` and the
    host remains responsible for keeping that call on the one-time approval

@@ -48,6 +48,7 @@ from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper impor
     SandboxedToolWrapper,
 )
 from xagent.core.tools.adapters.vibe.signed_upload import SignedUploadIssuer
+from xagent.core.tools.core.mcp import sessions as sessions_module
 
 
 class _Args(BaseModel):
@@ -462,6 +463,109 @@ def test_stdio_destination_env_is_ordered_and_stable() -> None:
     assert mcp_adapter_connection_fingerprint(changed) != expected
 
 
+_DESTINATION_ENV = [
+    ("SERVICE_URL", "https://service.example.test"),
+    ("SERVICE_HOST", "service.example.test"),
+    ("SERVICE_ENDPOINT", "https://service.example.test/rpc"),
+    ("SERVICE_PROJECT", "project-one"),
+    ("SERVICE_WORKSPACE", "workspace-one"),
+    ("SERVICE_REGION", "eu"),
+    ("SERVICE_ORG", "org-one"),
+    ("SERVICE_TENANT", "tenant-one"),
+    ("SERVICE_ACCOUNT", "account-one"),
+    ("SERVICE_DATABASE", "db-one"),
+    ("SERVICE_SCHEMA", "schema-one"),
+]
+
+
+@pytest.mark.parametrize(
+    "credential_key",
+    [
+        "COSMOS_KEY",
+        "SERVICE_KEY",
+        "SERVICE_API_KEY",
+        "SERVICE_SECRET",
+        "SERVICE_ACCESS_TOKEN",
+        "SERVICE_PASSWORD",
+        "SERVICE_PASSWD",
+        "SERVICE_AUTH",
+        "SERVICE_CREDENTIAL",
+    ],
+)
+def test_stdio_fingerprint_excludes_credential_shaped_env_but_keeps_destinations(
+    credential_key: str,
+) -> None:
+    """A catalog credential such as ``COSMOS_KEY`` must never bind the proof."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "server"],
+        "env": {**dict(_DESTINATION_ENV), credential_key: "credential-one"},
+    }
+    expected = _expected_stdio_fingerprint(
+        "python", ["-m", "server"], None, _DESTINATION_ENV
+    )
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+
+    # Rotating the credential is a refresh of the same destination, so the
+    # earlier approval and its allow rule still cover the connection.
+    rotated = {
+        **connection,
+        "env": {**connection["env"], credential_key: "credential-two"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
+
+    # Every non-secret destination name stays part of the proof: changing one
+    # must not reuse the earlier approval.
+    for key, _ in _DESTINATION_ENV:
+        edited = {
+            **connection,
+            "env": {**connection["env"], key: f"{connection['env'][key]}-edited"},
+        }
+        changed = mcp_adapter_connection_fingerprint(edited)
+        assert changed is not None and changed != expected
+
+
+def test_stdio_fingerprint_covers_the_cosmos_destination_not_the_account_key() -> None:
+    """The real Cosmos catalog credential is ``COSMOS_KEY``, not ``*_API_KEY``."""
+
+    endpoint = "https://account.documents.azure.com:443/"
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.web.tools.mcp.cosmos"],
+        "env": {
+            "COSMOS_ENDPOINT": endpoint,
+            "COSMOS_KEY": "account-key-one",
+            "COSMOS_DATABASE": "readonly",
+        },
+    }
+    expected = _expected_stdio_fingerprint(
+        "python",
+        ["-m", "xagent.web.tools.mcp.cosmos"],
+        None,
+        [("COSMOS_DATABASE", "readonly"), ("COSMOS_ENDPOINT", endpoint)],
+    )
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+    # The account key is credential-shaped and invisible to the digest, even
+    # though the shared runtime-redactor classifier does not name a bare
+    # ``*_KEY`` suffix (it also sees tool arguments such as ``project_key``).
+    assert connection["env"]["COSMOS_KEY"] not in str(expected)
+
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "COSMOS_KEY": "account-key-two"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
+
+    edited = {
+        **connection,
+        "env": {**connection["env"], "COSMOS_ENDPOINT": "https://other.example.test"},
+    }
+    assert mcp_adapter_connection_fingerprint(edited) != expected
+
+
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
     stale_url = "https://mcp.example.test/old-remote"
     # A row edited from a remote transport to stdio can keep the old URL. The
@@ -587,6 +691,100 @@ def test_real_adapter_fingerprint_tracks_the_retained_live_connection() -> None:
     second = adapter.adapter_connection_fingerprint
     assert second == _expected_custom_fingerprint(endpoint="https://mcp.example.test/b")
     assert second != first
+
+
+@pytest.mark.asyncio
+async def test_real_stdio_discovery_never_absorbs_the_launcher_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real loader and launcher must leave the retained connection alone.
+
+    A replica's ``PATH`` is a launcher default, not a value the connector row
+    stores. Session creation must add it to the child's environment only; the
+    fingerprint taken before a real discovery must still equal the one taken
+    after it, whatever the discovery cache is doing and whichever replica's
+    ``PATH`` runs the launch.
+    """
+
+    launched_envs: list[dict[str, str]] = []
+
+    @asynccontextmanager
+    async def fake_stdio_client(server_params: Any):
+        launched_envs.append(dict(server_params.env or {}))
+        yield None, None
+
+    class _FakeClientSession:
+        def __init__(self, read: Any, write: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *exc_info: Any) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            return None
+
+    async def fake_load_mcp_tools(session: Any) -> list[MCPTool]:
+        return [_mcp_tool("search")]
+
+    monkeypatch.setattr(sessions_module, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(sessions_module, "ClientSession", _FakeClientSession)
+    monkeypatch.setattr(mcp_adapter_module, "load_mcp_tools", fake_load_mcp_tools)
+    monkeypatch.setenv("PATH", "/replica-one/bin")
+
+    connection: dict[str, Any] = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "probe"],
+        "env": {
+            "PROBE_BASE_URL": "https://probe.example.test",
+            "COSMOS_KEY": "account-key-one",
+        },
+    }
+    before = mcp_adapter_connection_fingerprint(connection)
+    assert before == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "probe"],
+        None,
+        [("PROBE_BASE_URL", "https://probe.example.test")],
+    )
+
+    result = await mcp_adapter_module.load_mcp_tools_as_agent_tools(
+        {"probe": connection}, discovery_cache=True
+    )
+
+    assert result.failures == ()
+    assert result.loaded_servers == ("probe",)
+    # The child still receives the launcher's PATH, on the launcher's own copy.
+    assert launched_envs[0]["PATH"] == "/replica-one/bin"
+    # The retained connection is untouched: no launcher default became an env
+    # entry a consumer recomputing from the row cannot see.
+    assert "PATH" not in connection["env"]
+    assert mcp_adapter_connection_fingerprint(connection) == before
+    assert getattr(result.tools[0], "adapter_connection_fingerprint") == before
+
+    # A warm discovery cache changes neither the connection nor its proof.
+    warm = await mcp_adapter_module.load_mcp_tools_as_agent_tools(
+        {"probe": connection}, discovery_cache=True
+    )
+    assert warm.loaded_servers == ("probe",)
+    assert len(launched_envs) == 1
+    assert "PATH" not in connection["env"]
+    assert mcp_adapter_connection_fingerprint(connection) == before
+
+    # Another replica's PATH is sent to the child but never retained either.
+    monkeypatch.setenv("PATH", "/replica-two/bin")
+    await mcp_adapter_module.load_mcp_tools_as_agent_tools({"probe": connection})
+    assert launched_envs[1]["PATH"] == "/replica-two/bin"
+    assert "PATH" not in connection["env"]
+    assert mcp_adapter_connection_fingerprint(connection) == before
+
+    # An explicitly configured PATH belongs to the connector row, is
+    # reproducible from it, and therefore stays part of the proof.
+    explicit = {**connection, "env": {**connection["env"], "PATH": "/row/bin"}}
+    assert mcp_adapter_connection_fingerprint(explicit) != before
 
 
 def test_real_adapter_missing_or_overlong_operation_id_stays_none() -> None:

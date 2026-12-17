@@ -44,6 +44,16 @@ MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
 # so they stay out of the reusable stdio identity.
 _STDIO_PLATFORM_ENV_PREFIX = "XAGENT_"
 
+# Env-name tokens that make a connector setting credential-shaped rather than
+# a destination. ``_is_sensitive_runtime_key`` stays narrower on purpose: it is
+# also applied to arbitrary tool arguments, where a Jira ``project_key`` is not
+# a secret. Connector env names are configuration, so a bare ``*_KEY`` (the
+# catalog's ``COSMOS_KEY``), ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is treated as
+# a credential here.
+_STDIO_CREDENTIAL_ENV_KEY_TOKENS = frozenset(
+    {"auth", "apikey", "key", "keys", "passwd", "pwd"}
+)
+
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
 MISSING_RUNTIME_VALUE = object()
@@ -78,6 +88,30 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
+def _is_credential_env_key(key: str) -> bool:
+    """Whether a connector env *name* is credential-shaped.
+
+    Deliberately broader than :func:`_is_sensitive_runtime_key`, which the
+    runtime redactor also applies to arbitrary tool arguments: a Jira
+    ``project_key`` argument is a destination, not a secret. Connector env
+    names are configuration, so a bare ``*_KEY`` (the catalog's ``COSMOS_KEY``),
+    ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is credential-shaped even though the
+    shared classifier keeps it. Treating an occasional non-secret key as a
+    credential (the Jira connector's ``JIRA_TICKET_PROJECT_KEY``) only asks for
+    one-time approval again after an edit; the reverse would bind a secret into
+    the reusable identity and make its rotation look like a new destination.
+    """
+
+    normalized = str(key).strip().lower().replace("-", "_")
+    if _is_sensitive_runtime_key(normalized):
+        return True
+    return any(
+        part in _STDIO_CREDENTIAL_ENV_KEY_TOKENS
+        for part in normalized.split("_")
+        if part
+    )
+
+
 def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     """Connector-owned non-secret env pairs that select a stdio destination.
 
@@ -88,16 +122,27 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     connection identity, while rotating the token must keep it so an allow rule
     survives the refresh.
 
-    Entries whose key :func:`_is_sensitive_runtime_key` already classifies as a
-    credential are excluded, and so is the platform's own ``XAGENT_`` control
-    namespace (the caller id, output budget and similar values the runtime
-    injects after the row is read): those describe the dispatcher, not the
-    connector's destination, and a host reproducing this proof from its stored
-    row cannot see them. Every other pair is included verbatim, ordered by key.
-    Missing ``env`` means the row configures no environment and yields an empty
-    list. Evidence a launcher cannot receive -- a non-mapping ``env``, a
-    non-string key, or a non-string value -- returns ``None`` so the caller
-    withholds a reusable proof instead of hashing an approximation.
+    Entries whose key is credential-shaped (see :func:`_is_credential_env_key`)
+    are excluded, and so is the platform's own ``XAGENT_`` control namespace
+    (the caller id, output budget and similar values the runtime injects after
+    the row is read): those describe the dispatcher, not the connector's
+    destination, and a host reproducing this proof from its stored row cannot
+    see them. The filter covers every catalog credential name, including the
+    bare ``COSMOS_KEY``, and the ordinary ``*_KEY``, ``*_TOKEN``, ``*_SECRET``,
+    ``*_PASSWORD``, ``*_AUTH`` suffixes. Names that select a destination stay
+    included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``, ``*_PROJECT``,
+    ``*_WORKSPACE``, ``*_REGION``, ``*_ORG``, ``*_TENANT``, ``*_ACCOUNT``,
+    ``*_DATABASE`` and ``*_SCHEMA``. A ``_KEY`` suffix is excluded even where a
+    catalog uses it for a non-secret identifier such as
+    ``JIRA_TICKET_PROJECT_KEY``: erring toward exclusion only widens one-time
+    approval, while including a real secret would put it in the digest and make
+    rotation change the identity.
+
+    Every other pair is included verbatim, ordered by key. Missing ``env``
+    means the row configures no environment and yields an empty list. Evidence
+    a launcher cannot receive -- a non-mapping ``env``, a non-string key, or a
+    non-string value -- returns ``None`` so the caller withholds a reusable
+    proof instead of hashing an approximation.
     """
 
     if env is None:
@@ -112,7 +157,7 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
             return None
         if key.startswith(_STDIO_PLATFORM_ENV_PREFIX):
             continue
-        if _is_sensitive_runtime_key(key):
+        if _is_credential_env_key(key):
             continue
         pairs.append([key, value])
     pairs.sort(key=lambda pair: pair[0])
@@ -201,16 +246,19 @@ def mcp_adapter_connection_fingerprint(
     server process or its destination (``encoding``,
     ``encoding_error_handler``, ``session_kwargs``, ``sandbox_required``) are
     excluded entirely. An ``env`` key counts as a credential when
-    :func:`_is_sensitive_runtime_key` -- the classifier the runtime redactor
-    uses -- recognizes it (``*_TOKEN``, ``*_SECRET``, ``*_API_KEY``,
-    ``PASSWORD``, ...), so rotating such a credential keeps the same identity
-    and a host can keep an allow rule across that refresh. The reserved
-    ``XAGENT_`` platform namespace is excluded as well: its caller id, output
-    budget and allowlists are injected by the dispatcher after the row is read,
-    not part of the connector's destination, and invisible to a host
-    recomputing the proof from its stored row. A connector-owned non-secret
-    destination value is not excluded: editing it changes the identity and
-    falls back to one-time approval.
+    :func:`_is_credential_env_key` recognizes it: the ordinary suffixes
+    ``*_KEY`` (including the catalog's bare ``COSMOS_KEY``), ``*_TOKEN``,
+    ``*_SECRET``, ``*_PASSWORD`` and ``*_AUTH``, plus the patterns the runtime
+    redactor already covers. That classifier is deliberately broader than the
+    redactor's own because it sees only connector env names, never arbitrary
+    tool arguments. Rotating such a credential keeps the same identity and a
+    host can keep an allow rule across that refresh. The reserved ``XAGENT_``
+    platform namespace is excluded as well: its caller id, output budget and
+    allowlists are injected by the dispatcher after the row is read, not part
+    of the connector's destination, and invisible to a host recomputing the
+    proof from its stored row. A connector-owned non-secret destination value
+    is not excluded: editing it changes the identity and falls back to
+    one-time approval.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -239,19 +287,25 @@ def mcp_adapter_connection_fingerprint(
     command-only digest, so either case would not match a freshly built adapter
     until the host shares this algorithm.
 
-    Cutover
-    -------
-    This digest is not compatible with the one in the preceding release. That
-    version hashed ``transport`` plus ``[command, args, cwd]`` for stdio, so
-    every ordinary stdio fingerprint changes here even when the command, args
-    and cwd did not, and a destination-``env`` edit changes it as well. A host
-    that persists and compares fingerprints must recompute them with this
-    algorithm; comparing a stored value from the old layout must keep failing
-    closed to one-time approval. That failure is the intended upgrade behavior,
-    not a regression: the old value does not describe the connection this
-    release dispatches, and accepting it would reintroduce the destination
-    defect this contract exists to prevent. The staged SaaS ledger consumer
-    inherits the same cutover together with the parity change above.
+    Versioning
+    ----------
+    This is version 1 (v1) of the adapter connection fingerprint. It is
+    introduced by this change: no earlier release computed a stdio fingerprint
+    at all, so there are no production-frozen earlier values to migrate and no
+    released layout this one replaces. The v1 input is exactly
+    ``<transport>\\n<endpoint-or-identity>``: a remote transport hashes its
+    ``url``, a builtin OAuth connection reports ``builtin:<app_id>``, and stdio
+    hashes the canonical JSON array of ``command``, ordered ``args``, ``cwd``
+    and ordered non-secret env pairs documented above.
+
+    A consumer that persists these values must record that they are v1 and
+    must treat a value produced by any other layout as unknown, failing closed
+    to one-time approval instead of comparing it as equal. The staged SaaS
+    ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
+    exactly -- active transport selection, the same stdio fields, the same
+    credential and ``XAGENT_`` exclusions -- before it enables standing rules;
+    until then every call stays on the one-time approval path. A later v2
+    layout must ship its own cutover note and can reuse this fail-closed rule.
     """
 
     if not isinstance(connection, Mapping):

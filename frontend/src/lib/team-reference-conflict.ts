@@ -165,3 +165,20 @@ export function isLegacyConnectorReferenceRefusal(
     body.detail === LEGACY_CONNECTOR_REFERENCE_DETAIL
   )
 }
+
+/**
+ * Whether a connector unshare was refused because it would delete the
+ * connector: nothing else holds it, and the request did not confirm the
+ * deletion. Only a 409 whose `detail` object carries exactly this code counts.
+ */
+export function isConnectorWouldBeDeletedRefusal(
+  status: number,
+  body: unknown,
+): boolean {
+  return (
+    status === 409 &&
+    isRecord(body) &&
+    isRecord(body.detail) &&
+    body.detail.code === "connector_would_be_deleted"
+  )
+}

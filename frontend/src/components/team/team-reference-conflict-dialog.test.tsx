@@ -56,6 +56,7 @@ function renderDialog(
     isSubmitting?: boolean
     onOpenChange?: (open: boolean) => void
     onConfirmDetach?: (ids: number[]) => void
+    variant?: "personal" | "stop"
   } = {},
 ) {
   return render(
@@ -63,6 +64,7 @@ function renderDialog(
       conflict={value}
       resourceKind={resourceKind}
       resourceName="Slack"
+      variant={extra.variant}
       isSubmitting={extra.isSubmitting ?? false}
       onOpenChange={extra.onOpenChange ?? vi.fn()}
       onConfirmDetach={extra.onConfirmDetach ?? vi.fn()}
@@ -229,5 +231,49 @@ describe("TeamReferenceConflictDialog", () => {
     renderDialog(conflict(), "connector", { isSubmitting, onOpenChange })
     fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" })
     expect(onOpenChange).toHaveBeenCalledTimes(calls)
+  })
+
+  describe("stop variant", () => {
+    const P = "tools.mcp.sharing.stop."
+
+    it("uses the stop wording and the key notice when the agents can be removed", () => {
+      const onConfirmDetach = vi.fn()
+      renderDialog(
+        conflict({ references: [agent({ id: 12 }), agent({ id: 15, name: "B" })] }),
+        "connector",
+        { variant: "stop", onConfirmDetach },
+      )
+      expect(screen.getByText(`${P}detachBody|2|Slack`)).toBeInTheDocument()
+      expect(screen.getByText(`${P}keyNotice`)).toBeInTheDocument()
+      expect(screen.queryByText(/teamReferences\.detachDescription/)).toBeNull()
+      expect(screen.queryByRole("button", { name: "teamReferences.detachAndMakePersonal" })).toBeNull()
+
+      fireEvent.click(screen.getByRole("button", { name: `${P}detachAction` }))
+      expect(onConfirmDetach).toHaveBeenCalledExactlyOnceWith([12, 15])
+      // Titles, the workflow note and the close button are shared with the personal wording.
+      expect(screen.getByText("teamReferences.detachTitle")).toBeInTheDocument()
+      expect(screen.getByText("teamReferences.workforceNote")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "teamReferences.close" })).toBeInTheDocument()
+    })
+
+    it("explains a same-named connector without a confirm button or key notice", () => {
+      renderDialog(
+        conflict({ sameNameConnectors: [{ type: "mcp", id: 7, name: "records_mcp" }] }),
+        "connector",
+        { variant: "stop" },
+      )
+      expect(screen.getByText(`${P}sameNameBody|1|Slack`)).toBeInTheDocument()
+      expect(screen.getByText(`${P}sameNameNotice|records_mcp`)).toBeInTheDocument()
+      expect(screen.queryByText(`${P}keyNotice`)).toBeNull()
+      expect(screen.queryByRole("button", { name: `${P}detachAction` })).toBeNull()
+      expect(screen.getByText("teamReferences.title")).toBeInTheDocument()
+    })
+
+    it("defaults to the personal wording", () => {
+      renderDialog(conflict(), "connector")
+      expect(screen.getByText("teamReferences.detachDescription|1|Slack")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "teamReferences.detachAndMakePersonal" })).toBeInTheDocument()
+      expect(screen.queryByText(`${P}keyNotice`)).toBeNull()
+    })
   })
 })

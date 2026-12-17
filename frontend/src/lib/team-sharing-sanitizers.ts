@@ -57,6 +57,12 @@ export interface ConnectorStatusEntry {
   shared: boolean
   is_owner: boolean
   needs_config: boolean
+  /**
+   * Whether the viewer may stop sharing the connector, as the backend states
+   * it. Absent when the backend does not send it or sends a non-boolean, which
+   * callers read as "not stated" rather than "not allowed".
+   */
+  can_unshare?: boolean
 }
 
 export const sanitizeConnectorStatusEntry = (value: unknown): ConnectorStatusEntry | null => {
@@ -68,7 +74,13 @@ export const sanitizeConnectorStatusEntry = (value: unknown): ConnectorStatusEnt
   ) {
     return null
   }
-  return { shared: value.shared, is_owner: value.is_owner, needs_config: value.needs_config }
+  const entry: ConnectorStatusEntry = {
+    shared: value.shared,
+    is_owner: value.is_owner,
+    needs_config: value.needs_config,
+  }
+  if (typeof value.can_unshare === "boolean") entry.can_unshare = value.can_unshare
+  return entry
 }
 
 export const sanitizeConnectorStatus = (value: unknown): Record<string, ConnectorStatusEntry> => {

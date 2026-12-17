@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   classifyTeamReferenceResponse,
+  isConnectorWouldBeDeletedRefusal,
   isLegacyConnectorReferenceRefusal,
 } from "./team-reference-conflict"
 
@@ -126,5 +127,32 @@ describe("isLegacyConnectorReferenceRefusal", () => {
     [409, { detail: "connector still used by a team agent" }, false],
   ])("status %s body %j -> %s", (status, payload, expected) => {
     expect(isLegacyConnectorReferenceRefusal(status, payload)).toBe(expected)
+  })
+})
+
+describe("isConnectorWouldBeDeletedRefusal", () => {
+  it.each([
+    [409, { detail: { code: "connector_would_be_deleted", message: "x" } }, true],
+    [409, { detail: { code: "team_agents_still_reference" } }, false],
+    [409, { detail: "connector_would_be_deleted" }, false],
+    [409, { detail: { code: 7 } }, false],
+    [409, { detail: {} }, false],
+    [409, { detail: null }, false],
+    [409, {}, false],
+    [409, null, false],
+    [409, "connector_would_be_deleted", false],
+    [403, { detail: { code: "connector_would_be_deleted" } }, false],
+    [422, { detail: { code: "connector_would_be_deleted" } }, false],
+    [200, { detail: { code: "connector_would_be_deleted" } }, false],
+  ])("status %s body %j -> %s", (status, payload, expected) => {
+    expect(isConnectorWouldBeDeletedRefusal(status, payload)).toBe(expected)
+  })
+
+  it("is not read as a reference conflict", () => {
+    expect(
+      classifyTeamReferenceResponse(409, {
+        detail: { code: "connector_would_be_deleted", references: [reference] },
+      }),
+    ).toEqual({ kind: "other" })
   })
 })

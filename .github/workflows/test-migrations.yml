@@ -214,6 +214,7 @@ on:
       - 'tests/web/services/test_config_operations.py'
       - 'src/xagent/web/models/agent_version.py'
       - 'src/xagent/web/models/skill_version.py'
+      - 'src/xagent/web/models/tool_call_duration.py'
       - 'src/xagent/web/services/agent_rollback.py'
       - 'tests/web/services/test_agent_rollback.py'
       - 'src/xagent/web/services/skill_versions.py'
@@ -558,6 +559,7 @@ jobs:
             tests/web/services/test_config_operations.py
             src/xagent/web/models/agent_version.py
             src/xagent/web/models/skill_version.py
+            src/xagent/web/models/tool_call_duration.py
             src/xagent/web/services/agent_rollback.py
             tests/web/services/test_agent_rollback.py
             src/xagent/web/services/skill_versions.py
@@ -873,6 +875,19 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' pg-skill-versions-migration.log
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test tool call durations migration (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/alembic/test_20261217_add_tool_call_durations.py -m postgresql 2>&1 | tee pg-tool-call-durations-migration.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-tool-call-durations-migration.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-tool-call-durations-migration.log
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

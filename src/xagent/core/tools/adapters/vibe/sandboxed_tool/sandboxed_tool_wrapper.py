@@ -356,6 +356,24 @@ class SandboxedToolWrapper(AbstractBaseTool):
     def metadata(self) -> ToolMetadata:
         return self._target.metadata
 
+    def _adapter_identity_target(self) -> Any:
+        """The adapter copy that actually runs MCP calls, else the wrapped target."""
+
+        target = getattr(self, "_mcp_target", None)
+        return target if target is not None else self._target
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        value = getattr(self._adapter_identity_target(), "adapter_operation_id", None)
+        return value if isinstance(value, str) else None
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        value = getattr(
+            self._adapter_identity_target(), "adapter_connection_fingerprint", None
+        )
+        return value if isinstance(value, str) else None
+
     def args_type(self) -> Type[BaseModel]:
         return self._target.args_type()
 

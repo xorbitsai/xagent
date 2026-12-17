@@ -12,7 +12,10 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from xagent.core.agent.runtime import PatternRuntime
-from xagent.core.tools.adapters.vibe.connector_runtime import ConnectorRuntimeError
+from xagent.core.tools.adapters.vibe.connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
+    ConnectorRuntimeError,
+)
 from xagent.core.tools.adapters.vibe.mcp_adapter import (
     MCPToolAdapter,
     redact_urls_in_text,
@@ -359,6 +362,7 @@ async def test_builtin_oauth_server_uses_stable_app_id_and_canonical_runtime_con
     ]
     assert configs[0]["config"]["env"]["GOOGLE_ACCESS_TOKEN"] == "hook-token"
     assert "WRONG_TOKEN" not in configs[0]["config"]["env"]
+    assert configs[0]["config"][BUILTIN_OAUTH_APP_ID_KEY] == "gmail"
 
 
 _GMAIL_LAUNCH_CONFIG = {

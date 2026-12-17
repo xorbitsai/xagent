@@ -18,7 +18,10 @@ from sqlalchemy.orm import sessionmaker
 
 from tests.web.api.test_mcp_oauth_flow import _add_mcp_oauth_server, _add_oauth_client
 from xagent.builtin_identity import owned_catalog_marker
-from xagent.core.tools.adapters.vibe.connector_runtime import ConnectorRef
+from xagent.core.tools.adapters.vibe.connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
+    ConnectorRef,
+)
 from xagent.core.tools.adapters.vibe.mcp_adapter import (
     MCPFailurePhase,
     MCPLoadResult,
@@ -286,6 +289,7 @@ async def test_builtin_oauth_connector_starts_with_the_users_token(
     assert connection["command"] == "python"
     assert connection["args"] == ["-m", "xagent.web.tools.mcp.github"]
     assert connection["env"]["GITHUB_ACCESS_TOKEN"] == "gh-token"
+    assert connection[BUILTIN_OAUTH_APP_ID_KEY] == "github"
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ web runtime services can use the same connector identity and error shape.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Mapping
@@ -25,6 +26,15 @@ TARGET_TRANSPORT_HEADERS = "transport_headers"
 TARGET_TOOL_ARGUMENTS = "tool_arguments"
 TARGET_HEADERS = "headers"
 TARGET_BODY_FIELD = "body_field"
+
+# Host-only connection metadata key: the resolved catalog app id for a builtin
+# OAuth connection. ``create_session`` ignores it and ``sandbox_connection``
+# strips it before a guest sees the connection.
+BUILTIN_OAUTH_APP_ID_KEY = "builtin_oauth_app_id"
+
+# Bound the optional host identity fields to the durable ledger widths.
+MAX_ADAPTER_OPERATION_ID_LENGTH = 255
+MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
 
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
@@ -58,6 +68,43 @@ ERROR_DELEGATED_AUTHORIZATION_FAILED = "delegated_authorization_failed"
 
 RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
+
+
+def mcp_adapter_connection_fingerprint(
+    connection: object,
+) -> str | None:
+    """Lossless identity of the MCP connection an adapter will actually use.
+
+    The fingerprint is derived only from the adapter's retained connection
+    mapping -- never from a fresh database read or model arguments -- and
+    never includes headers, env, auth, or token values.
+
+    * A builtin OAuth connection carries ``BUILTIN_OAUTH_APP_ID_KEY`` set by the
+      host config builder from the resolved catalog app; its fingerprint is
+      ``builtin:<catalog app_id>``, matching the standing allow-rule contract.
+    * Every other connection hashes ``transport + "\n" + (url or command)``
+      exactly as the host policy expects. Missing or malformed transport/endpoint
+      evidence returns ``None`` so callers fail closed to one-time approval.
+    """
+
+    if not isinstance(connection, Mapping):
+        return None
+    if BUILTIN_OAUTH_APP_ID_KEY in connection:
+        app_id = connection.get(BUILTIN_OAUTH_APP_ID_KEY)
+        if not isinstance(app_id, str) or not app_id.strip():
+            return None
+        fingerprint = f"builtin:{app_id}"
+        if len(fingerprint) > MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH:
+            return None
+        return fingerprint
+    transport = connection.get("transport")
+    raw_url = connection.get("url")
+    endpoint = raw_url if raw_url else connection.get("command")
+    if not isinstance(transport, str) or not transport.strip():
+        return None
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return None
+    return hashlib.sha256(f"{transport}\n{endpoint}".encode()).hexdigest()
 
 
 @dataclass(frozen=True, order=True)

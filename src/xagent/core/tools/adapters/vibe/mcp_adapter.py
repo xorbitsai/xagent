@@ -76,6 +76,7 @@ from .config import is_http_status_code
 from .connector_runtime import (
     CONNECTOR_TYPE_MCP,
     ERROR_DELEGATED_AUTHORIZATION_FAILED,
+    MAX_ADAPTER_OPERATION_ID_LENGTH,
     MISSING_RUNTIME_VALUE,
     RUNTIME_INPUT_CONTEXT,
     TARGET_MCP_META,
@@ -84,6 +85,7 @@ from .connector_runtime import (
     binding_source_value,
     binding_target,
     connector_runtime_from_config,
+    mcp_adapter_connection_fingerprint,
     redact_runtime_sensitive_payload,
     runtime_bindings_from_config,
 )
@@ -2605,6 +2607,34 @@ class MCPToolAdapter(AbstractBaseTool):
             source_server=self.source_server,
             tool_name=self.mcp_tool.name,
         )
+
+    @property
+    def adapter_operation_id(self) -> str | None:
+        """The raw MCP operation this adapter dispatches, not the model-facing alias.
+
+        The model-facing ``name`` sanitizes characters and truncates it, so two
+        distinct protocol operations can share an alias. The adapter always calls
+        ``self.mcp_tool.name`` on the wire; that exact value is the lossless
+        operation identity, or ``None`` when it is missing or too long to freeze.
+        """
+
+        raw_name = getattr(self.mcp_tool, "name", None)
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return None
+        if len(raw_name) > MAX_ADAPTER_OPERATION_ID_LENGTH:
+            return None
+        return raw_name
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        """Fingerprint of the connection this adapter will actually dispatch on.
+
+        Computed live from the adapter's retained connection mapping, so a
+        connection edit the adapter sees is reflected immediately and no fresh
+        database lookup can substitute the configured row for the live adapter.
+        """
+
+        return mcp_adapter_connection_fingerprint(self.connection)
 
     @property
     def name(self) -> str:

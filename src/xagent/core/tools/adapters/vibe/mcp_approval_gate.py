@@ -132,7 +132,11 @@ from pydantic import BaseModel
 
 from ...user_interaction import WAITING_FOR_USER_STATUS, ToolInteractionSettlement
 from .base import AbstractBaseTool, ToolMetadata
-from .connector_runtime import ConnectorRef
+from .connector_runtime import (
+    MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
+    MAX_ADAPTER_OPERATION_ID_LENGTH,
+    ConnectorRef,
+)
 
 if TYPE_CHECKING:
     from .mcp_adapter import MCPWriteHint
@@ -223,6 +227,22 @@ def _undeclared_hint() -> MCPWriteHint:
     return MCPWriteHint.UNDECLARED
 
 
+def _optional_adapter_operation_id(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if len(value) > MAX_ADAPTER_OPERATION_ID_LENGTH:
+        return None
+    return value
+
+
+def _optional_adapter_connection_fingerprint(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if len(value) > MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH:
+        return None
+    return value
+
+
 @dataclass(frozen=True)
 class GatedCall:
     """Canonical, immutable snapshot presented to a host approval hook.
@@ -231,6 +251,14 @@ class GatedCall:
     freeze it alongside whatever it shows the approver, and to compare it again
     at resume. See "Host contract" in the module docstring - the gate publishes
     both digests but deliberately never compares them itself.
+
+    ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are optional,
+    backwards-compatible host identity evidence sourced from the wrapped
+    adapter: the lossless raw MCP operation it will dispatch and the fingerprint
+    of the connection it will actually use. They are ``None`` when that evidence
+    is unavailable (including every caller that does not supply them); a host
+    that cannot verify them should require one-time approval rather than infer
+    identity from the model-facing ``tool_name`` or a fresh database read.
     """
 
     connector_ref: ConnectorRef
@@ -240,6 +268,29 @@ class GatedCall:
     execution_context: ToolCallExecutionContext
     # Not covered by ``arguments_sha256``. Anything but READ_ONLY is a write.
     write_hint: MCPWriteHint = field(default_factory=_undeclared_hint)
+    adapter_operation_id: str | None = None
+    adapter_connection_fingerprint: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.adapter_operation_id is not None and (
+            not isinstance(self.adapter_operation_id, str)
+            or not self.adapter_operation_id.strip()
+            or len(self.adapter_operation_id) > MAX_ADAPTER_OPERATION_ID_LENGTH
+        ):
+            raise ValueError(
+                "adapter_operation_id must be a non-empty string of at most "
+                f"{MAX_ADAPTER_OPERATION_ID_LENGTH} characters"
+            )
+        if self.adapter_connection_fingerprint is not None and (
+            not isinstance(self.adapter_connection_fingerprint, str)
+            or not self.adapter_connection_fingerprint.strip()
+            or len(self.adapter_connection_fingerprint)
+            > MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH
+        ):
+            raise ValueError(
+                "adapter_connection_fingerprint must be a non-empty string of at most "
+                f"{MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH} characters"
+            )
 
     @classmethod
     def from_arguments(
@@ -250,6 +301,8 @@ class GatedCall:
         arguments: Mapping[str, Any],
         execution_context: ToolCallExecutionContext,
         write_hint: MCPWriteHint | None = None,
+        adapter_operation_id: str | None = None,
+        adapter_connection_fingerprint: str | None = None,
     ) -> GatedCall:
         from .mcp_adapter import MCPWriteHint
 
@@ -270,6 +323,8 @@ class GatedCall:
             arguments_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             execution_context=execution_context,
             write_hint=(MCPWriteHint.UNDECLARED if write_hint is None else write_hint),
+            adapter_operation_id=adapter_operation_id,
+            adapter_connection_fingerprint=adapter_connection_fingerprint,
         )
 
     @property
@@ -667,6 +722,19 @@ async def _call_async_hook(
     return await asyncio.wait_for(returned, timeout=timeout_seconds)
 
 
+def _target_adapter_operation_id(target: Any) -> str | None:
+    # An unexpected accessor failure must reach the gate's fail-closed handler,
+    # not silently downgrade to missing evidence; a missing attribute uses the
+    # default None.
+    return _optional_adapter_operation_id(getattr(target, "adapter_operation_id", None))
+
+
+def _target_adapter_connection_fingerprint(target: Any) -> str | None:
+    return _optional_adapter_connection_fingerprint(
+        getattr(target, "adapter_connection_fingerprint", None)
+    )
+
+
 def _target_write_hint(tool: Any) -> MCPWriteHint:
     # Lazy: mcp_adapter imports this module at load time.
     from .mcp_adapter import MCPWriteHint
@@ -919,6 +987,14 @@ class MCPApprovalGateTool(AbstractBaseTool):
         return self._target
 
     @property
+    def adapter_operation_id(self) -> str | None:
+        return _target_adapter_operation_id(self._target)
+
+    @property
+    def adapter_connection_fingerprint(self) -> str | None:
+        return _target_adapter_connection_fingerprint(self._target)
+
+    @property
     def name(self) -> str:
         return self._target.name
 
@@ -1072,6 +1148,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 arguments=args,
                 execution_context=context,
                 write_hint=_target_write_hint(self._target),
+                adapter_operation_id=self.adapter_operation_id,
+                adapter_connection_fingerprint=self.adapter_connection_fingerprint,
             )
             decision = await _call_async_hook(
                 registration.gate,
@@ -1210,6 +1288,8 @@ class MCPApprovalGateTool(AbstractBaseTool):
                 tool_name=self.name,
                 arguments=arguments,
                 execution_context=context,
+                adapter_operation_id=self.adapter_operation_id,
+                adapter_connection_fingerprint=self.adapter_connection_fingerprint,
             )
             replay = MCPApprovalReplayContext(
                 interaction_id=host_interaction_id,

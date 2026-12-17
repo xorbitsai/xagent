@@ -58,6 +58,7 @@ from ...core.tools.adapters.vibe.config import (
     normalize_tool_allowlist,
 )
 from ...core.tools.adapters.vibe.connector_runtime import (
+    BUILTIN_OAUTH_APP_ID_KEY,
     ERROR_CONNECTOR_RUNTIME_UNAVAILABLE,
     MISSING_RUNTIME_VALUE,
     RUNTIME_INPUT_AUTH_SELECTOR,
@@ -5709,6 +5710,18 @@ class WebToolConfig(BaseToolConfig):
         finally:
             oauth_db.close()
 
+    @staticmethod
+    def _stamp_builtin_oauth_app_id(
+        transport_config: Dict[str, Any],
+        resolved_catalog_app: Mapping[str, Any] | None,
+    ) -> None:
+        """Attach the trusted catalog app id to a builtin OAuth connection."""
+        builtin_app_id = (
+            resolved_catalog_app.get("id") if resolved_catalog_app is not None else None
+        )
+        if isinstance(builtin_app_id, str) and builtin_app_id.strip():
+            transport_config[BUILTIN_OAUTH_APP_ID_KEY] = builtin_app_id
+
     async def _build_mcp_server_config(
         self,
         *,
@@ -5898,6 +5911,7 @@ class WebToolConfig(BaseToolConfig):
                         message=UNAVAILABLE_MCP_CREDENTIAL_MESSAGE,
                         failure_code="oauth_token_required",
                     )
+                self._stamp_builtin_oauth_app_id(transport_config, resolved_catalog_app)
                 config["transport"] = "stdio"
                 logger.info(
                     "OAuth token resolver supplied token for MCP server '%s' via provider '%s'",
@@ -5987,6 +6001,9 @@ class WebToolConfig(BaseToolConfig):
                         grant_token_type=legacy_token.token_type,
                         composio_accounts=legacy_token.composio_accounts,
                         provider_user_id=legacy_token.provider_user_id,
+                    )
+                    self._stamp_builtin_oauth_app_id(
+                        transport_config, resolved_catalog_app
                     )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[

@@ -230,7 +230,14 @@ class AgentUpdateRequest(BaseModel):
             ),
         )
     )
-    logo_base64: Optional[str] = None
+    logo_base64: Optional[str] = Field(
+        None,
+        description=(
+            "Logo image as base64 data URL. Omitted or null keeps the current "
+            "logo; empty or unreadable input clears it; a readable image that "
+            "cannot be written fails the request with 500."
+        ),
+    )
     widget_enabled: Optional[bool] = None
     allowed_domains: Optional[List[WidgetAllowedDomain]] = None
     visibility: Optional[Literal["team", "admins"]] = Field(
@@ -1538,7 +1545,20 @@ async def bind_agent_preview_task(
     db.commit()
 
 
-@router.put("/{agent_id}", response_model=AgentResponse)
+@router.put(
+    "/{agent_id}",
+    response_model=AgentResponse,
+    responses={
+        500: {
+            "description": (
+                "With detail `Failed to save logo`: the new logo could not be "
+                "written, nothing in the request was applied and the current "
+                "logo is kept. Any other 500 is an unexpected error and does "
+                "not say whether the update was applied."
+            )
+        }
+    },
+)
 async def update_agent(
     agent_id: int,
     agent_data: AgentUpdateRequest,

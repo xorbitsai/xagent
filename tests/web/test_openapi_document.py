@@ -94,3 +94,16 @@ def test_task_info_openapi_keeps_properties(document):
     ]
     assert task_info["required"] == ["task_id", "agent_id", "status", "created_at"]
     assert not [name for name in schemas if name.startswith("TaskInfoResponse-")]
+
+
+def test_agent_update_documents_the_logo_write_failure(document):
+    operation = document["paths"]["/api/agents/{agent_id}"]["put"]
+    schemas = document["components"]["schemas"]
+
+    failure = operation["responses"]["500"]["description"]
+    assert "`Failed to save logo`" in failure
+    assert "does not say whether the update was applied" in failure
+    logo_field = schemas["AgentUpdateRequest"]["properties"]["logo_base64"]
+    assert "keeps the current logo" in logo_field["description"]
+    assert "empty or unreadable input clears it" in logo_field["description"]
+    assert "500" in logo_field["description"]

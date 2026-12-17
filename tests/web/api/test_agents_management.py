@@ -3955,15 +3955,24 @@ def test_committed_replacement_deletes_the_old_logo_file(
     assert replaced.status_code == 200, replaced.text
     new_url = _stored_logo_url(agent_id)
     assert new_url != old_url
+    assert replaced.json()["logo_url"] == new_url
     assert _logo_files(logo_uploads_dir) == [new_url]
 
 
-def test_unreadable_upload_keeps_the_stored_logo_file(logo_uploads_dir: Path) -> None:
+# "not an image" fails the data-URL prefix check; the second value has the
+# right prefix and then fails inside the base64 decode (binascii.Error).
+UNREADABLE_LOGOS = ["not an image", "data:image/png;base64,abc"]
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_LOGOS)
+def test_unreadable_upload_keeps_the_stored_logo_file(
+    unreadable: str, logo_uploads_dir: Path
+) -> None:
     headers = _admin_headers()
     agent_id, old_url = _agent_with_logo(headers)
 
     rejected = client.post(
-        f"/api/agents/{agent_id}/logo", headers=headers, json="not an image"
+        f"/api/agents/{agent_id}/logo", headers=headers, json=unreadable
     )
 
     assert rejected.status_code == 400, rejected.text
@@ -4015,14 +4024,15 @@ def test_new_logo_never_overwrites_an_existing_file(
     assert old_path.read_bytes() == b"old"
 
 
+@pytest.mark.parametrize("unreadable", UNREADABLE_LOGOS)
 def test_update_with_an_unreadable_logo_still_clears_it(
-    logo_uploads_dir: Path,
+    unreadable: str, logo_uploads_dir: Path
 ) -> None:
     headers = _admin_headers()
     agent_id, _ = _agent_with_logo(headers)
 
     cleared = client.put(
-        f"/api/agents/{agent_id}", headers=headers, json={"logo_base64": "not an image"}
+        f"/api/agents/{agent_id}", headers=headers, json={"logo_base64": unreadable}
     )
 
     assert cleared.status_code == 200, cleared.text

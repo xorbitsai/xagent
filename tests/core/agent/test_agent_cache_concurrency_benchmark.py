@@ -106,6 +106,7 @@ async def test_admission_orders_waiters_without_interrupting_active_work(policy,
 async def test_cancelled_terminal_update_keeps_retry_acknowledgement_reportable(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("xagent.core.model.chat.cache_lifecycle._HINT_TIMEOUT", 0.1)
     attempts = []
     cancelled = asyncio.Event()
     never = asyncio.Event()
@@ -219,10 +220,15 @@ async def test_simultaneous_audits_keep_receipts_and_sessions_isolated(
             instances.append(self)
 
         async def _update_cache_session(self, payload):
+            if payload["phase"] == "finished" and self.output.name == "agent-00":
+                # Longer than the old 2 s drain, within the 2.5 s HTTP timeout.
+                await asyncio.sleep(2.2)
             self.control.append({**payload, "success": True})
 
         async def close(self):
-            pass
+            self.finished_at_close = any(
+                row["phase"] == "finished" and row["success"] for row in self.control
+            )
 
         async def chat(self, **kwargs):
             nonlocal active, peak
@@ -321,6 +327,9 @@ async def test_simultaneous_audits_keep_receipts_and_sessions_isolated(
         *(bench.run_agent(args, i, ledger, 2, gate, "scope") for i in [0, 1])
     )
     assert all(r["passed"] for r in results), results
+    assert all(instance.finished_at_close for instance in instances)
+    report = json.loads((tmp_path / "agent-00" / "report.json").read_text())
+    assert report["finished_acknowledged"] is True
     assert peak == 2
     assert len({instance.session for instance in instances}) == 2
     assert len({instance.routing_key for instance in instances}) == 2

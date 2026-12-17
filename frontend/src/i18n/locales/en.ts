@@ -3430,8 +3430,8 @@ Build when you need.`,
           models: "Models",
           knowledgeBases: "Knowledge bases",
           toolCategories: "Tools",
-          toolChoice: "Tool calling",
-          reasoningEffort: "Reasoning",
+          toolChoice: "Tool use",
+          reasoningEffort: "Reasoning effort",
         },
       },
       activity: {
@@ -3572,6 +3572,31 @@ Build when you need.`,
           description: "Model chooses whether to call a tool",
         },
         autoHelp: "The model may answer in plain text instead of calling the answer tool. A plain-text answer appears all at once at the end instead of streaming.",
+      },
+      reasoningEffort: {
+        label: "Reasoning effort",
+        default: {
+          title: "Default",
+          description: "Platform decides",
+        },
+        off: {
+          title: "Off",
+          description: "No extra reasoning",
+        },
+        low: {
+          title: "Low",
+          description: "Light reasoning",
+        },
+        medium: {
+          title: "Medium",
+          description: "Balanced reasoning",
+        },
+        high: {
+          title: "High",
+          description: "Deepest reasoning",
+        },
+        note: "Only some models support reasoning effort; other models answer as usual.",
+        conflict: "Low, medium or high reasoning needs Tool use set to \"Let the model decide\".",
       },
       executionMode: {
         label: "Execution Mode",

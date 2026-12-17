@@ -132,12 +132,6 @@ interface TemplateRequirements {
 // instead (issue #802), and `other` is an internal fallback bucket.
 const isAssignableToolCategory = (c: string) => c !== 'agent' && c !== 'other'
 
-// The single extraction every tool_categories -> selectedMcpServers site
-// must share: isDirty compares selectedMcpServers against this same
-// extraction applied to originalData.tool_categories with a plain string
-// compare, no name/id normalization -- so a caller that inlines its own
-// copy and drifts from this one silently reintroduces a permanently-dirty
-// isDirty state.
 type ToolChoiceSetting = "default" | "required" | "auto"
 
 const TOOL_CHOICE_OPTIONS: { value: ToolChoiceSetting; icon: typeof Zap }[] = [
@@ -151,6 +145,27 @@ function toolChoiceFromAgent(value: unknown): ToolChoiceSetting {
   return value === "required" || value === "auto" ? value : "default"
 }
 
+type ReasoningEffortSetting = "default" | "off" | "low" | "medium" | "high"
+
+const REASONING_EFFORT_OPTIONS: { value: ReasoningEffortSetting; icon: typeof Zap }[] = [
+  { value: "default", icon: Settings2 },
+  { value: "off", icon: X },
+  { value: "low", icon: Gauge },
+  { value: "medium", icon: Gauge },
+  { value: "high", icon: Gauge },
+]
+
+// The agent API reports null for "platform default"; the write API spells it "default".
+function reasoningEffortFromAgent(value: unknown): ReasoningEffortSetting {
+  return value === "off" || value === "low" || value === "medium" || value === "high" ? value : "default"
+}
+
+// The single extraction every tool_categories -> selectedMcpServers site
+// must share: isDirty compares selectedMcpServers against this same
+// extraction applied to originalData.tool_categories with a plain string
+// compare, no name/id normalization -- so a caller that inlines its own
+// copy and drifts from this one silently reintroduces a permanently-dirty
+// isDirty state.
 function mcpServerNamesFromToolCategories(categories: string[]): string[] {
   return categories
     .filter((c) => c.startsWith('mcp:'))
@@ -279,6 +294,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [executionMode, setExecutionMode] = useState("balanced") // "flash", "balanced", "think"
   // "default" = platform decides (stored as null on the agent).
   const [toolChoice, setToolChoice] = useState<ToolChoiceSetting>("default")
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortSetting>("default")
+  // The server rejects low/medium/high unless tool use is "Let the model decide" (auto).
+  const reasoningEffortConflict =
+    (reasoningEffort === "low" || reasoningEffort === "medium" || reasoningEffort === "high") &&
+    toolChoice !== "auto"
   const [suggestedPrompts, setSuggestedPrompts] = useState<string[]>([])
   const [promptContextFields, setPromptContextFields] = useState<PromptContextFieldDraft[]>([])
   const [promptContextSaveAttempted, setPromptContextSaveAttempted] = useState(false)
@@ -363,7 +383,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setConfigSynced(true)
     const timer = setTimeout(() => setConfigSynced(false), 2000)
     return () => clearTimeout(timer)
-  }, [name, description, instructions, executionMode, toolChoice, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
+  }, [name, description, instructions, executionMode, toolChoice, reasoningEffort, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
 
   // Create Success Dialog State
   const [showSuccessDialog, setShowSuccessDialog] = useState(false)
@@ -767,6 +787,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     executionMode,
     // Omitted at Default so previews saved before this setting existed stay current.
     ...(toolChoice === "default" ? {} : { toolChoice }),
+    ...(reasoningEffort === "default" ? {} : { reasoningEffort }),
     models: [modelConfig.general, modelConfig.small_fast, modelConfig.visual, modelConfig.compact]
       .map(id => id ? String(id) : null),
     knowledgeBases: [...selectedKbs].sort(),
@@ -1038,6 +1059,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setInstructions(agent.instructions || "")
           setExecutionMode(agent.execution_mode || "balanced")
           setToolChoice(toolChoiceFromAgent(agent.tool_choice))
+          setReasoningEffort(reasoningEffortFromAgent(agent.reasoning_effort))
           setSuggestedPrompts(agent.suggested_prompts || [])
           const keepRows = keepPromptContextForAgentRef.current === localAgentId
           if (keepRows) keepPromptContextForAgentRef.current = null
@@ -1364,8 +1386,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               skills: selectedSkills,
               tool_categories: finalToolCategories,
               is_preview: true,
-              // The task runtime reads this raw (no "default" spelling): null = platform default.
+              // null = platform default, as the agent API reports it.
               tool_choice: toolChoice === "default" ? null : toolChoice,
+              reasoning_effort: reasoningEffort === "default" ? null : reasoningEffort,
               preview_agent_id: localAgentId && typeof localAgentId === 'string' ? parseInt(localAgentId) : null,
               // Compare the selected configuration, not resolved default model
               // ids. This is history metadata, never an execution instruction.
@@ -1531,6 +1554,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((instructions || "") !== (originalData.instructions || "")) return true
     if (executionMode !== (originalData.execution_mode || "graph")) return true
     if (toolChoice !== toolChoiceFromAgent(originalData.tool_choice)) return true
+    if (reasoningEffort !== reasoningEffortFromAgent(originalData.reasoning_effort)) return true
 
     // Compare ownership / visibility
     const originalOwnership = originalData.team_id == null ? "personal" : "team"
@@ -1567,7 +1591,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((modelConfig.compact || null) !== (origModels.compact || null)) return true
 
     return false
-  }, [name, description, instructions, executionMode, toolChoice, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+  }, [name, description, instructions, executionMode, toolChoice, reasoningEffort, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
 
   // A chosen logo file is uploaded by the next save.
   const isDirtyBeyondGeneralModel = reloadedFieldsDirty || Boolean(logoFile)
@@ -1774,6 +1798,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const handleCreate = async () => {
     if (loadFailed) return
     // Validation
+    if (reasoningEffortConflict) return
     if (!name.trim()) {
       toast.error(t("builds.editor.validation.nameRequired"))
       return
@@ -1829,6 +1854,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           instructions: instructions.trim() || undefined,
           execution_mode: executionMode,
           tool_choice: toolChoice,
+          reasoning_effort: reasoningEffort,
           suggested_prompts: suggestedPrompts.filter(p => p.trim()),
           prompt_context_fields: promptContextPayload,
           models: modelConfig,
@@ -1877,6 +1903,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             instructions: trimmedInstr || undefined,
             execution_mode: executionMode,
             tool_choice: toolChoice === "default" ? null : toolChoice,
+            reasoning_effort: reasoningEffort === "default" ? null : reasoningEffort,
             suggested_prompts: trimmedPrompts,
             prompt_context_fields: promptContextPayload,
             models: modelConfig,
@@ -2365,7 +2392,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
               <Button
                 onClick={handleCreate}
-                disabled={isCreating || loadingAgent || loadFailed || (isEditMode ? !isDirty : assistantReplying)}
+                disabled={isCreating || loadingAgent || loadFailed || reasoningEffortConflict || (isEditMode ? !isDirty : assistantReplying)}
               >
                 {isCreating
                   ? isEditMode
@@ -2667,6 +2694,38 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
           {toolChoice === "auto" && (
             <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.autoHelp")}</p>
+          )}
+        </div>
+
+        {/* Reasoning Effort */}
+        <div className="space-y-2">
+          <Label>{t("builds.configForm.reasoningEffort.label")}</Label>
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-2" data-testid="reasoning-effort-options">
+            {REASONING_EFFORT_OPTIONS.map(({ value, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={reasoningEffort === value}
+                data-testid={`reasoning-effort-${value}`}
+                className={`px-3 py-2 text-sm border rounded-md transition-colors ${reasoningEffort === value
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-background hover:bg-accent"
+                  }`}
+                onClick={() => setReasoningEffort(value)}
+              >
+                <div className="flex items-center justify-center gap-1 mb-1">
+                  <Icon className="h-3.5 w-3.5" />
+                  <div className="font-medium">{t(`builds.configForm.reasoningEffort.${value}.title`)}</div>
+                </div>
+                <div className="text-xs opacity-80">{t(`builds.configForm.reasoningEffort.${value}.description`)}</div>
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">{t("builds.configForm.reasoningEffort.note")}</p>
+          {reasoningEffortConflict && (
+            <p className="text-xs text-destructive" role="alert" data-testid="reasoning-effort-conflict">
+              {t("builds.configForm.reasoningEffort.conflict")}
+            </p>
           )}
         </div>
 

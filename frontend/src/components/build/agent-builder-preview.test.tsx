@@ -177,8 +177,9 @@ vi.mock("@/components/build/build-file-preview-sheet", () => ({
 import { AgentBuilder } from "./agent-builder"
 
 let storedToolCategories: string[] = ["ssh"]
-let putBody: { tool_categories?: string[]; tool_choice?: string } | undefined
+let putBody: { tool_categories?: string[]; tool_choice?: string; reasoning_effort?: string } | undefined
 let storedToolChoice: string | null = null
+let storedReasoningEffort: string | null = null
 let availableTools: unknown[] = []
 let selectedTemplateId: string | null = null
 let savedPreview: Record<string, unknown> | null = null
@@ -203,6 +204,7 @@ describe("AgentBuilder preview", () => {
     storedToolCategories = ["ssh"]
     putBody = undefined
     storedToolChoice = null
+    storedReasoningEffort = null
     availableTools = []
     selectedTemplateId = null
     savedPreview = null
@@ -261,6 +263,7 @@ describe("AgentBuilder preview", () => {
               instructions: "Saved instructions",
               execution_mode: "balanced",
               tool_choice: storedToolChoice,
+              reasoning_effort: storedReasoningEffort,
               suggested_prompts: [],
               visibility: "team",
               team_id: null,
@@ -461,6 +464,91 @@ describe("AgentBuilder preview", () => {
       fireEvent.click(updateButton)
       await waitFor(() => expect(putBody).toBeDefined())
       expect(putBody?.tool_choice).toBe("default")
+    })
+  })
+
+  describe("reasoning effort setting", () => {
+    const createBody = () => {
+      const call = apiRequestMock.mock.calls.find(([url]) => String(url).endsWith("/api/chat/task/create"))
+      return JSON.parse(call?.[1]?.body as string).agent_config
+    }
+    const sendPreview = async () => {
+      fireEvent.click(screen.getByText("send-preview-message"))
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/chat/task/create"))).toBe(true)
+      })
+    }
+
+    it("sends the selected effort in the preview body", async () => {
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+      await sendPreview()
+      expect(createBody().reasoning_effort).toBe("off")
+    })
+
+    it("sends null in the preview body when left at Default", async () => {
+      storedReasoningEffort = "off"
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      expect(screen.getByTestId("reasoning-effort-off").getAttribute("aria-pressed")).toBe("true")
+      fireEvent.click(screen.getByTestId("reasoning-effort-default"))
+      await sendPreview()
+      expect(createBody().reasoning_effort).toBeNull()
+    })
+
+    it("blocks save while a reasoning level conflicts with tool use, and clears when set to auto", async () => {
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+      expect(screen.getByTestId("reasoning-effort-conflict")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "builds.editor.header.update" })).toBeDisabled()
+
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+      expect(screen.queryByTestId("reasoning-effort-conflict")).not.toBeInTheDocument()
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "builds.editor.header.update" })).not.toBeDisabled()
+      )
+    })
+
+    it("sends the literal \"default\" (not null) on save so the backend clears a stored effort", async () => {
+      storedToolChoice = "auto"
+      storedReasoningEffort = "high"
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("reasoning-effort-default"))
+      const updateButton = screen.getByRole("button", { name: "builds.editor.header.update" })
+      await waitFor(() => expect(updateButton).not.toBeDisabled())
+      fireEvent.click(updateButton)
+      await waitFor(() => expect(putBody).toBeDefined())
+      expect(putBody?.reasoning_effort).toBe("default")
+    })
+
+    it("flags required tool use with low effort and clears when effort is set to off", async () => {
+      storedToolChoice = "required"
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("reasoning-effort-low"))
+      expect(screen.getByTestId("reasoning-effort-conflict")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "builds.editor.header.update" })).toBeDisabled()
+
+      fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+      expect(screen.queryByTestId("reasoning-effort-conflict")).not.toBeInTheDocument()
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "builds.editor.header.update" })).not.toBeDisabled()
+      )
+    })
+
+    it("sends reasoning_effort in the update body", async () => {
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+      fireEvent.click(screen.getByTestId("reasoning-effort-medium"))
+      const updateButton = screen.getByRole("button", { name: "builds.editor.header.update" })
+      await waitFor(() => expect(updateButton).not.toBeDisabled())
+      fireEvent.click(updateButton)
+      await waitFor(() => expect(putBody).toBeDefined())
+      expect(putBody?.reasoning_effort).toBe("medium")
     })
   })
 

@@ -3423,7 +3423,7 @@ const zh = {
           models: "模型",
           knowledgeBases: "知识库",
           toolCategories: "工具",
-          toolChoice: "调工具方式",
+          toolChoice: "工具使用",
           reasoningEffort: "推理强度",
         },
       },
@@ -3565,6 +3565,31 @@ const zh = {
           description: "模型自行决定是否调用工具",
         },
         autoHelp: "模型可能直接用纯文本回答，而不调用答复工具。纯文本回答会在结束时一次性显示，而不是逐字流式输出。",
+      },
+      reasoningEffort: {
+        label: "推理强度",
+        default: {
+          title: "默认",
+          description: "由平台决定",
+        },
+        off: {
+          title: "关闭",
+          description: "不做额外推理",
+        },
+        low: {
+          title: "低",
+          description: "轻度推理",
+        },
+        medium: {
+          title: "中",
+          description: "均衡推理",
+        },
+        high: {
+          title: "高",
+          description: "最深入的推理",
+        },
+        note: "只有部分模型支持推理强度，不支持的模型会照常回答。",
+        conflict: "推理强度为低、中或高时，工具使用必须设为“由模型决定”。",
       },
       executionMode: {
         label: "执行模式",

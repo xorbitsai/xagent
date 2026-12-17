@@ -3554,17 +3554,18 @@ const zh = {
         label: "工具使用",
         default: {
           title: "默认",
-          description: "由平台决定（目前总是调用工具）",
+          description: "由平台决定（目前在模型支持时，每一轮都调用工具）",
         },
         required: {
           title: "总是调用工具",
-          description: "每一轮都强制调用工具",
+          description: "模型支持时，每一轮都强制调用工具",
         },
         auto: {
           title: "由模型决定",
           description: "模型自行决定是否调用工具",
         },
         autoHelp: "模型可能直接用纯文本回答，而不调用答复工具。纯文本回答会在结束时一次性显示，而不是逐字流式输出。",
+        requiredHelp: "不支持强制调用的模型，可能直接用文字回答。",
       },
       reasoningEffort: {
         label: "推理强度",
@@ -3574,7 +3575,7 @@ const zh = {
         },
         off: {
           title: "关闭",
-          description: "不做额外推理",
+          description: "不推理，或用模型的最低强度",
         },
         low: {
           title: "低",

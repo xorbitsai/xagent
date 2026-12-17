@@ -105,6 +105,13 @@ vi.mock("@/components/build/agent-builder-chat", () => ({
     return null
   },
 }))
+const rollBack = vi.hoisted(() => ({ current: null as (() => void) | null }))
+vi.mock("@/components/build/agent-history-panel", () => ({
+  AgentHistoryPanel: ({ onRolledBack }: { onRolledBack: () => void }) => {
+    rollBack.current = onRolledBack
+    return null
+  },
+}))
 vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
@@ -515,6 +522,37 @@ describe("AgentBuilder prompt context fields", () => {
     await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
     expect(nameInputs().map((input) => input.value)).toEqual(["order_id"])
     expect(updateButton()).not.toBeDisabled()
+  })
+
+  it("keeps unsaved tool use and reasoning effort when the assistant creates the agent", async () => {
+    installApi([])
+    await renderNewAgent()
+    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
+    const pressed = (id: string) => screen.getByTestId(id).getAttribute("aria-pressed")
+
+    fireEvent.click(screen.getByTestId("tool-choice-required"))
+    fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+    act(() => staleOnUpdateConfig({ id: Number(AGENT_ID), created: true }))
+    // Edited while the created agent loads: the latest choices are the ones kept.
+    fireEvent.click(screen.getByTestId("tool-choice-auto"))
+    fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+
+    await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
+    expect(pressed("tool-choice-auto")).toBe("true")
+    expect(pressed("reasoning-effort-high")).toBe("true")
+    expect(updateButton()).not.toBeDisabled()
+
+    fireEvent.click(updateButton())
+
+    await waitFor(() => expect(putCalls()).toHaveLength(1))
+    expect(lastPutBody()).toMatchObject({ tool_choice: "auto", reasoning_effort: "high" })
+
+    // Only that load keeps them: the one after a rollback takes the server's values.
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    act(() => rollBack.current!())
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+    await waitFor(() => expect(pressed("tool-choice-default")).toBe("true"))
+    expect(pressed("reasoning-effort-default")).toBe("true")
   })
 
   it("shows declarations read-only to a viewer who cannot edit", async () => {

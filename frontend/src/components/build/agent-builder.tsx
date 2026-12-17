@@ -302,9 +302,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [suggestedPrompts, setSuggestedPrompts] = useState<string[]>([])
   const [promptContextFields, setPromptContextFields] = useState<PromptContextFieldDraft[]>([])
   const [promptContextSaveAttempted, setPromptContextSaveAttempted] = useState(false)
-  // The assistant's create_agent stores no declarations, so rows typed on the new-agent page survive
-  // the created agent's first load. Refs: the chat socket keeps the onUpdateConfig closure it opened with.
-  const keepPromptContextForAgentRef = useRef<string | null>(null)
+  // The assistant's create_agent stores no declarations, tool use or reasoning effort, so what was
+  // set for them on the new-agent page survives the created agent's first successful load, unsaved.
+  // Refs: the chat socket keeps the onUpdateConfig closure it opened with.
+  const keepUnsentFieldsForAgentRef = useRef<string | null>(null)
   const localAgentIdRef = useRef(localAgentId)
   useEffect(() => {
     localAgentIdRef.current = localAgentId
@@ -1058,13 +1059,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setDescription(agent.description || "")
           setInstructions(agent.instructions || "")
           setExecutionMode(agent.execution_mode || "balanced")
-          setToolChoice(toolChoiceFromAgent(agent.tool_choice))
-          setReasoningEffort(reasoningEffortFromAgent(agent.reasoning_effort))
+          const keepUnsent = keepUnsentFieldsForAgentRef.current === localAgentId
+          if (keepUnsent) keepUnsentFieldsForAgentRef.current = null
+          setToolChoice(prev => (keepUnsent ? prev : toolChoiceFromAgent(agent.tool_choice)))
+          setReasoningEffort(prev => (keepUnsent ? prev : reasoningEffortFromAgent(agent.reasoning_effort)))
           setSuggestedPrompts(agent.suggested_prompts || [])
-          const keepRows = keepPromptContextForAgentRef.current === localAgentId
-          if (keepRows) keepPromptContextForAgentRef.current = null
           const loadedPromptContext = draftsFromDeclarations(agent.prompt_context_fields)
-          setPromptContextFields(prev => (keepRows ? prev : loadedPromptContext))
+          setPromptContextFields(prev => (keepUnsent ? prev : loadedPromptContext))
           setPromptContextSaveAttempted(false)
           setVisibility(agent.visibility === "admins" ? "admins" : "team")
           setOwnership(agent.team_id == null ? "personal" : "team")
@@ -2695,6 +2696,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           {toolChoice === "auto" && (
             <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.autoHelp")}</p>
           )}
+          {toolChoice === "required" && (
+            <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.requiredHelp")}</p>
+          )}
         </div>
 
         {/* Reasoning Effort */}
@@ -3553,7 +3557,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 // The create page entering the agent the assistant created.
                 void bindPreviewTask(updates.id)
                 const id = String(updates.id)
-                keepPromptContextForAgentRef.current = id
+                keepUnsentFieldsForAgentRef.current = id
                 localAgentIdRef.current = id
                 // The page now loads that agent; later pushes wait for it.
                 pendingPushesRef.current = []

@@ -3561,17 +3561,18 @@ Build when you need.`,
         label: "Tool use",
         default: {
           title: "Default",
-          description: "Platform decides (currently always calls a tool)",
+          description: "Platform decides (currently calls a tool on every turn if the model supports it)",
         },
         required: {
           title: "Always call a tool",
-          description: "Force a tool call on every turn",
+          description: "Force a tool call on every turn, if the model supports it",
         },
         auto: {
           title: "Let the model decide",
           description: "Model chooses whether to call a tool",
         },
         autoHelp: "The model may answer in plain text instead of calling the answer tool. A plain-text answer appears all at once at the end instead of streaming.",
+        requiredHelp: "Models that cannot be forced to call a tool may answer in plain text.",
       },
       reasoningEffort: {
         label: "Reasoning effort",
@@ -3581,7 +3582,7 @@ Build when you need.`,
         },
         off: {
           title: "Off",
-          description: "No extra reasoning",
+          description: "None, or the model's minimum",
         },
         low: {
           title: "Low",

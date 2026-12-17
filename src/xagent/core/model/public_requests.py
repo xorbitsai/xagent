@@ -19,6 +19,16 @@ model_request_budget: ContextVar[Callable[[], float] | None] = ContextVar(
 )
 
 
+class _GeneratedTimeout(float):
+    """A timeout this facade derived from the recall budget.
+
+    Requests reuses the ``send`` kwargs for every redirect hop. Marking the
+    generated value keeps the next hop from mistaking the previous hop's
+    remaining budget for a caller-supplied timeout, so only generated values
+    are recomputed from the budget that is actually left.
+    """
+
+
 class Session(_requests.Session):
     def __init__(self) -> None:
         super().__init__(_policy=ModelNetworkPolicy())
@@ -29,9 +39,13 @@ class Session(_requests.Session):
             remaining = budget()
             if remaining <= 0:
                 raise TimeoutError("Model request budget exhausted")
-            # Embedding clients otherwise leave the socket timeout unset.
-            if kwargs.get("timeout") is None:
-                kwargs["timeout"] = remaining
+            timeout = kwargs.get("timeout")
+            if timeout is None or isinstance(timeout, _GeneratedTimeout):
+                # Embedding clients otherwise leave the socket timeout unset,
+                # and a redirect hop must not reuse the first hop's larger
+                # value once most of the budget has elapsed. An explicit
+                # caller timeout always wins.
+                kwargs["timeout"] = _GeneratedTimeout(remaining)
         return super().send(request, **kwargs)
 
 

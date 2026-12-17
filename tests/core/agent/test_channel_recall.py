@@ -20,6 +20,9 @@ from xagent.core.agent.context import enrichment
 from xagent.core.agent.context.execution import TURN_CONTEXT_METADATA_KEY
 from xagent.core.agent.context.memory_retrieval import MEMORY_CONTEXT_METADATA_KEY
 from xagent.core.agent.trace import MEMORY_RETRIEVE_END, MEMORY_RETRIEVE_START
+from xagent.core.execution_scope import ExecutionScope, ExecutionScopeContext
+from xagent.core.memory.core import MemoryNote
+from xagent.core.memory.in_memory import InMemoryMemoryStore
 from xagent.core.memory.lancedb import LanceDBMemoryStore
 from xagent.core.model import public_requests
 from xagent.core.model.chat.token_context import (
@@ -29,6 +32,7 @@ from xagent.core.model.chat.token_context import (
 )
 from xagent.core.user_context import current_user_id
 from xagent.core.utils import public_requests as transport
+from xagent.web.user_isolated_memory import UserContext, UserIsolatedMemoryStore
 
 CHANNEL = {
     "task_source": "external",
@@ -77,12 +81,59 @@ async def _recall(
     )
 
 
+class _Clock:
+    """A monotonic clock the test moves past a recall's deadline."""
+
+    def __init__(self, window: float) -> None:
+        self.now = 0.0
+        self._window = window
+        self._expired = False
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def expire(self) -> None:
+        # Only the first expiry counts: a later recall in the same test starts
+        # its own deadline from the frozen value and keeps its full budget.
+        if not self._expired:
+            self._expired = True
+            # A recall that starts at ``now`` sets its deadline at
+            # ``now + window``.
+            self.now += self._window
+
+
+class _StartedPool:
+    """Expire the recall deadline once its lookup is inside the store.
+
+    A recall starts its budget before the worker is submitted, so a scheduling
+    delay could otherwise leave the lookup unentered and the timeout outcome
+    unobservable. Waiting for the store here, then moving the clock past the
+    deadline, makes both deterministic.
+    """
+
+    def __init__(
+        self, pool: ThreadPoolExecutor, started: threading.Event, clock: _Clock
+    ) -> None:
+        self._pool = pool
+        self._started = started
+        self._clock = clock
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        work = self._pool.submit(fn, *args, **kwargs)
+        assert self._started.wait(timeout=5), "recall never reached the store"
+        self._clock.expire()
+        return work
+
+
 @pytest.mark.parametrize("blocked", ["react_memory", "general"])
 async def test_timeout_keeps_the_slot_until_the_worker_exits(
     blocked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(enrichment, "_CHANNEL_RECALL_SECONDS", 0.1)
     monkeypatch.setattr(enrichment, "_recall_slots", threading.BoundedSemaphore(1))
+    clock = _Clock(enrichment._CHANNEL_RECALL_SECONDS)
+    # Freezing the budget clock keeps a late worker from skipping the lookup
+    # before the test can expire the deadline.
+    monkeypatch.setattr(enrichment, "time", SimpleNamespace(monotonic=clock.monotonic))
     ctx = _context()
     ctx.metadata[MEMORY_CONTEXT_METADATA_KEY] = "previous context"
     store = _Store(blocked)
@@ -92,7 +143,9 @@ async def test_timeout_keeps_the_slot_until_the_worker_exits(
     user = current_user_id.set(18)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            monkeypatch.setattr(enrichment, "_recall_pool", pool)
+            monkeypatch.setattr(
+                enrichment, "_recall_pool", _StartedPool(pool, store.started, clock)
+            )
             try:
                 assert await asyncio.wait_for(_recall(ctx, store, tracer), 2) == []
                 assert store.started.is_set()
@@ -147,7 +200,10 @@ async def test_cancel_does_not_start_general_or_update_the_context(
 async def test_live_channel_context_reaches_react_and_the_model_can_answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(enrichment, "_CHANNEL_RECALL_SECONDS", 0.1)
+    clock = _Clock(enrichment._CHANNEL_RECALL_SECONDS)
+    # Freezing the budget clock keeps a late worker from skipping the lookup
+    # before the test can expire the deadline.
+    monkeypatch.setattr(enrichment, "time", SimpleNamespace(monotonic=clock.monotonic))
     store = _Store("react_memory")
     llm = SimpleNamespace(model_name="test-model", chat=AsyncMock(return_value="ok"))
     adapter = AgentExecutionAdapter(
@@ -161,6 +217,10 @@ async def test_live_channel_context_reaches_react_and_the_model_can_answer(
             workspace_enabled=False,
         )
     )
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(
+        enrichment, "_recall_pool", _StartedPool(pool, store.started, clock)
+    )
     try:
         result = await asyncio.wait_for(
             adapter.execute(task="Hello", task_id="channel-1", context=dict(CHANNEL)), 3
@@ -170,6 +230,31 @@ async def test_live_channel_context_reaches_react_and_the_model_can_answer(
         assert store.started.is_set()
     finally:
         store.release.set()
+        pool.shutdown(wait=True)
+
+
+async def test_same_user_scopes_keep_channel_recall_isolated() -> None:
+    """An unbound wrapper filters by the caller's copied execution scope."""
+    base = InMemoryMemoryStore()
+    store = UserIsolatedMemoryStore(base)
+    scopes = {
+        "scope a": ExecutionScope(memory_dimensions={"end_user_id": "7"}),
+        "scope b": ExecutionScope(memory_dimensions={"end_user_id": "8"}),
+    }
+    for name, scope in scopes.items():
+        with UserContext(18), ExecutionScopeContext(scope):
+            note = MemoryNote(
+                content=f"question answered by {name}", category="react_memory"
+            )
+            assert store.add(note).success
+
+    with UserContext(18):
+        for name, scope in scopes.items():
+            with ExecutionScopeContext(scope):
+                memories = await _recall(_context(), store)
+            assert [memory["content"] for memory in memories] == [
+                f"question answered by {name}"
+            ]
 
 
 async def test_request_timeout_only_applies_inside_the_channel_lookup(
@@ -202,6 +287,51 @@ async def test_request_timeout_only_applies_inside_the_channel_lookup(
         assert len(await _recall(ctx, store)) == 2
     assert timeouts == [None] * 6
     assert public_requests.model_request_budget.get() is None
+
+
+def test_redirect_hops_recompute_only_a_generated_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[float | None] = []
+    urls: list[str | None] = []
+    remaining = [2.0]
+
+    def send(self: Any, request: Any, **kwargs: Any) -> Any:
+        timeouts.append(kwargs.get("timeout"))
+        urls.append(request.url)
+        response = transport.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 307 if len(timeouts) == 1 else 200
+        if response.status_code == 307:
+            response.headers["location"] = "https://example.com/embeddings?hop=2"
+        # Most of the budget elapses while the first hop is in flight.
+        remaining[0] = 0.5
+        return response
+
+    monkeypatch.setattr(transport._PublicAdapter, "send", send)
+    token = public_requests.model_request_budget.set(lambda: remaining[0])
+    try:
+        session = public_requests.Session()
+        response = session.post("https://example.com/embeddings")
+        assert response.status_code == 200
+        assert urls == [
+            "https://example.com/embeddings",
+            "https://example.com/embeddings?hop=2",
+        ]
+        # The redirected hop recomputes the generated timeout from what is
+        # left of the budget instead of reusing the first hop's value.
+        assert timeouts == [2.0, 0.5]
+
+        timeouts.clear()
+        urls.clear()
+        remaining[0] = 2.0
+        response = session.post("https://example.com/embeddings", timeout=1.0)
+        assert response.status_code == 200
+        # A caller-supplied timeout is forwarded unchanged to every hop.
+        assert timeouts == [1.0, 1.0]
+    finally:
+        public_requests.model_request_budget.reset(token)
 
 
 async def test_store_failure_is_distinct_from_an_empty_result(
@@ -248,3 +378,91 @@ def test_expired_embedding_does_not_start_a_new_scan(
     if not late_vector:
         assert "TimeoutError" in caplog.text
     assert "sensitive query" not in caplog.text
+
+
+def test_budget_expired_during_the_sample_probe_skips_the_ann_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe is allowed to finish; the next ANN query must not start."""
+    probed: list[bool] = []
+
+    class _Sample:
+        def limit(self, _count: int) -> "_Sample":
+            return self
+
+        def to_pandas(self) -> Any:
+            probed.append(True)
+            return SimpleNamespace(empty=False, columns=["vector"])
+
+    table = Mock()
+    table.search.return_value = _Sample()
+    store = object.__new__(LanceDBMemoryStore)
+    store._embedding_model = Mock(encode=lambda text: [0.1])
+    store._vector_store = Mock()
+    store._vector_store.get_raw_connection.return_value.open_table.return_value = table
+    store._collection_name = "test"
+    monkeypatch.setattr(store, "_table_accepts_vectors", Mock(return_value=True))
+    scan = Mock(return_value=[])
+    monkeypatch.setattr("xagent.core.memory.lancedb.stream_lexical_top_k", scan)
+    token = public_requests.model_request_budget.set(lambda: 0.0 if probed else 1.0)
+    try:
+        assert store.search("sensitive query") == []
+    finally:
+        public_requests.model_request_budget.reset(token)
+    # Only the sample probe ran; the ANN query and the text fallback skip.
+    table.search.assert_called_once_with()
+    scan.assert_not_called()
+
+
+def _provider_failure(kind: str) -> BaseException:
+    response = transport.Response()
+    response.status_code = 401
+    if kind == "http":
+        return transport.HTTPError(
+            "bad key for https://private.example/v1", response=response
+        )
+    if kind == "timeout":
+        return transport.exceptions.Timeout("slow https://private.example/v1")
+    if kind == "connection":
+        return transport.exceptions.ConnectionError(
+            "refused https://private.example/v1"
+        )
+    failure = ValueError("unexpected https://private.example/v1")
+    setattr(failure, "status_code", 42)
+    return failure
+
+
+@pytest.mark.parametrize(
+    ("kind", "category"),
+    [
+        ("http", "http_status=401"),
+        ("timeout", "timeout"),
+        ("connection", "connection_error"),
+        ("invalid_status", "provider_error"),
+    ],
+)
+def test_embedding_failure_logs_only_a_safe_category(
+    kind: str,
+    category: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cause = _provider_failure(kind)
+
+    def encode(_text: str) -> list[float]:
+        raise RuntimeError(
+            "OpenAI embedding failed: bad key for https://private.example/v1"
+        ) from cause
+
+    store = object.__new__(LanceDBMemoryStore)
+    store._embedding_model = Mock(encode=encode)
+    assert store._get_embedding("sensitive query") is None
+    # The wrapper type stays, plus one controlled category (with a valid HTTP
+    # status where the cause carries one) and nothing from the message.
+    assert f"RuntimeError; {category}" in caplog.text
+    for secret in (
+        "sensitive query",
+        "private.example",
+        "OpenAI embedding failed",
+        "Traceback",
+    ):
+        assert secret not in caplog.text

@@ -3423,7 +3423,7 @@ const zh = {
           models: "模型",
           knowledgeBases: "知识库",
           toolCategories: "工具",
-          toolChoice: "调工具方式",
+          toolChoice: "工具使用",
           reasoningEffort: "推理强度",
         },
       },
@@ -3549,6 +3549,49 @@ const zh = {
         optimizeError: "优化指令失败",
         optimizeSuccess: "优化指令成功",
         charCount: "字符数：{count}",
+      },
+      modelCallSettingsScope: "“工具使用”和“推理强度”只作用于智能体逐步执行任务并作答（ReAct）的模型调用，包括计划中的各个步骤；不影响选择处理方式、此时直接给出的回答、制定计划、计划完成后写出的最终回答，以及平台自身的检查和纠正。",
+      toolChoice: {
+        label: "工具使用",
+        default: {
+          title: "默认",
+          description: "由平台决定（目前在模型支持时，每一轮都调用工具）",
+        },
+        required: {
+          title: "总是调用工具",
+          description: "模型支持时，每一轮都强制调用工具",
+        },
+        auto: {
+          title: "由模型决定",
+          description: "模型自行决定是否调用工具",
+        },
+        autoHelp: "模型可能直接用纯文本回答，而不调用答复工具。纯文本回答会在结束时一次性显示，而不是逐字流式输出。",
+        requiredHelp: "不支持强制调用的模型，可能直接用文字回答。",
+      },
+      reasoningEffort: {
+        label: "推理强度",
+        default: {
+          title: "默认",
+          description: "由平台决定",
+        },
+        off: {
+          title: "关闭",
+          description: "不推理，或用模型的最低强度",
+        },
+        low: {
+          title: "低",
+          description: "轻度推理",
+        },
+        medium: {
+          title: "中",
+          description: "均衡推理",
+        },
+        high: {
+          title: "高",
+          description: "最深入的推理",
+        },
+        note: "只有部分模型支持推理强度，不支持的模型会照常回答。",
+        conflict: "推理强度为低、中或高时，工具使用必须设为“由模型决定”。",
       },
       executionMode: {
         label: "执行模式",
@@ -3742,6 +3785,7 @@ const zh = {
       historyLoading: "正在加载你上次的试跑…",
       currentConfig: "此次试跑使用当前配置，请查看下方结果。",
       configChanged: "配置已变更。下方结果来自旧配置，请重新运行样例以验证改动。",
+      currentConfigWithoutEffort: "此次试跑使用当前配置，但没有使用所选的推理强度：它需要把“工具使用”设为“由模型决定”。",
       configUnknown: "此历史试跑没有配置快照，请重新运行样例以验证当前配置。",
       viewLast: "查看上次试跑",
       rerunSample: "重新运行原样例",

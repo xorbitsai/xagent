@@ -2,7 +2,7 @@
 
 import { formatToolCategory, describeToolCategory } from "@/lib/tool-category-labels"
 
-import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
+import React, { useState, useEffect, useId, useRef, useMemo, useCallback } from "react"
 import { ResizableThreeColumnLayout } from "@/components/layout/resizable-three-column-layout"
 import { AgentBuilderChat, type AgentConfig } from "./agent-builder-chat"
 import { Input } from "@/components/ui/input"
@@ -18,7 +18,7 @@ import {
 } from "@/lib/background-jobs"
 import { getApiUrl } from "@/lib/utils"
 import { isBuiltinModel, getModelSourceLabel } from "@/lib/models"
-import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy, History, ListChecks } from "lucide-react"
+import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, Wrench, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy, History, ListChecks } from "lucide-react"
 import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import { OfficialMcpSettingsDialog, type AppIntegration } from "@/components/mcp/official-mcp-settings-dialog"
 import { NeedsReconnectBadge } from "@/components/mcp/needs-reconnect-badge"
@@ -131,6 +131,34 @@ interface TemplateRequirements {
 // write): `agent` (multi-agent delegation) is configured through Workforce
 // instead (issue #802), and `other` is an internal fallback bucket.
 const isAssignableToolCategory = (c: string) => c !== 'agent' && c !== 'other'
+
+type ToolChoiceSetting = "default" | "required" | "auto"
+
+const TOOL_CHOICE_OPTIONS: { value: ToolChoiceSetting; icon: typeof Zap }[] = [
+  { value: "default", icon: Settings2 },
+  { value: "required", icon: Wrench },
+  { value: "auto", icon: Sparkles },
+]
+
+// The agent API reports null for "platform default"; the write API spells it "default".
+function toolChoiceFromAgent(value: unknown): ToolChoiceSetting {
+  return value === "required" || value === "auto" ? value : "default"
+}
+
+type ReasoningEffortSetting = "default" | "off" | "low" | "medium" | "high"
+
+const REASONING_EFFORT_OPTIONS: { value: ReasoningEffortSetting; icon: typeof Zap }[] = [
+  { value: "default", icon: Settings2 },
+  { value: "off", icon: X },
+  { value: "low", icon: Gauge },
+  { value: "medium", icon: Gauge },
+  { value: "high", icon: Gauge },
+]
+
+// The agent API reports null for "platform default"; the write API spells it "default".
+function reasoningEffortFromAgent(value: unknown): ReasoningEffortSetting {
+  return value === "off" || value === "low" || value === "medium" || value === "high" ? value : "default"
+}
 
 // The single extraction every tool_categories -> selectedMcpServers site
 // must share: isDirty compares selectedMcpServers against this same
@@ -264,12 +292,22 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [description, setDescription] = useState("")
   const [instructions, setInstructions] = useState("")
   const [executionMode, setExecutionMode] = useState("balanced") // "flash", "balanced", "think"
+  const settingLabelId = useId()
+  // "default" = platform decides (stored as null on the agent).
+  const [toolChoice, setToolChoice] = useState<ToolChoiceSetting>("default")
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortSetting>("default")
+  // The server rejects low/medium/high unless tool use is "Let the model decide" (auto).
+  const reasoningEffortConflict =
+    (reasoningEffort === "low" || reasoningEffort === "medium" || reasoningEffort === "high") &&
+    toolChoice !== "auto"
   const [suggestedPrompts, setSuggestedPrompts] = useState<string[]>([])
   const [promptContextFields, setPromptContextFields] = useState<PromptContextFieldDraft[]>([])
   const [promptContextSaveAttempted, setPromptContextSaveAttempted] = useState(false)
-  // The assistant's create_agent stores no declarations, so rows typed on the new-agent page survive
-  // the created agent's first load. Refs: the chat socket keeps the onUpdateConfig closure it opened with.
-  const keepPromptContextForAgentRef = useRef<string | null>(null)
+  // The assistant's create_agent stores no declarations, tool use or reasoning effort, so what was
+  // set for them on the new-agent page survives the created agent's first successful load, unsaved.
+  // A rollback clears it: that reload takes the rolled-back values.
+  // Refs: the chat socket keeps the onUpdateConfig closure it opened with.
+  const keepUnsentFieldsForAgentRef = useRef<string | null>(null)
   const localAgentIdRef = useRef(localAgentId)
   useEffect(() => {
     localAgentIdRef.current = localAgentId
@@ -301,8 +339,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [logoUrl, setLogoUrl] = useState<string | null>(null)  // Existing logo URL
   const [logoRemoved, setLogoRemoved] = useState(false)  // User explicitly cleared the logo
   const [isCreating, setIsCreating] = useState(false)
+  // From the click on Create (create page only) until the created agent's first
+  // load ends, the form cannot be edited: the request already holds the values
+  // from the click, and the load replaces the form with the saved agent.
+  const [manualCreatePending, setManualCreatePending] = useState(false)
   // Whether the assistant is replying: the chat reports it to the page. On the
-  // create page the Create button waits for the reply to end.
+  // create page the Create button waits for the reply to end, and for a running
+  // instruction optimization to end.
   const [assistantReplying, setAssistantReplying] = useState(false)
   const [isOptimizing, setIsOptimizing] = useState(false)
   const [loadingAgent, setLoadingAgent] = useState(false)
@@ -334,6 +377,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Admin viewing another user's agent: writes are owner-only, so the whole
   // builder is locked and Save/Publish/AI-assistant are hidden (#783 follow-up).
   const [readOnly, setReadOnly] = useState(false)
+  // The form's own controls (the fieldset, the instructions editor and paste,
+  // the logo, the pickers and the flow view) are disabled while this is set: a
+  // read-only view, or a create whose saved agent is still being loaded. The
+  // dialogs outside the fieldset stay usable.
+  const formLocked = readOnly || manualCreatePending
   // Bumped by requestReload() (after a rollback, and by Retry) so the edit-mode
   // load reads the agent again.
   const [agentReloadKey, setAgentReloadKey] = useState(0)
@@ -348,7 +396,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setConfigSynced(true)
     const timer = setTimeout(() => setConfigSynced(false), 2000)
     return () => clearTimeout(timer)
-  }, [name, description, instructions, executionMode, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
+  }, [name, description, instructions, executionMode, toolChoice, reasoningEffort, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
 
   // Create Success Dialog State
   const [showSuccessDialog, setShowSuccessDialog] = useState(false)
@@ -592,6 +640,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Inserts the clipboard text as plain text with <br> line breaks, in place
   // of the current selection, and leaves the caret after the inserted text.
   const handleInstructionsPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    // Same condition as the editor's contentEditable: a locked editor takes no paste.
+    if (formLocked || isOptimizing) return;
     e.preventDefault();
     const pastedText = normalizeLineBreaks(e.clipboardData.getData("text/plain"));
 
@@ -636,7 +686,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if (!editor) return;
 
     const handleClick = (e: MouseEvent) => {
-      if (readOnly) return;
+      if (formLocked) return;
       const target = e.target as HTMLElement;
       const deleteBtn = target.closest('.file-chip-delete');
       if (deleteBtn) {
@@ -654,7 +704,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
     editor.addEventListener('click', handleClick);
     return () => editor.removeEventListener('click', handleClick);
-  }, [readOnly]);
+  }, [formLocked]);
 
   // Sync state -> DOM
   useEffect(() => {
@@ -750,6 +800,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const previewConfigKey = JSON.stringify({
     instructions,
     executionMode,
+    // Omitted at Default so previews saved before this setting existed stay current.
+    ...(toolChoice === "default" ? {} : { toolChoice }),
+    ...(reasoningEffort === "default" ? {} : { reasoningEffort }),
     models: [modelConfig.general, modelConfig.small_fast, modelConfig.visual, modelConfig.compact]
       .map(id => id ? String(id) : null),
     knowledgeBases: [...selectedKbs].sort(),
@@ -1020,11 +1073,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setDescription(agent.description || "")
           setInstructions(agent.instructions || "")
           setExecutionMode(agent.execution_mode || "balanced")
+          const keepUnsent = keepUnsentFieldsForAgentRef.current === localAgentId
+          if (keepUnsent) keepUnsentFieldsForAgentRef.current = null
+          setToolChoice(prev => (keepUnsent ? prev : toolChoiceFromAgent(agent.tool_choice)))
+          setReasoningEffort(prev => (keepUnsent ? prev : reasoningEffortFromAgent(agent.reasoning_effort)))
           setSuggestedPrompts(agent.suggested_prompts || [])
-          const keepRows = keepPromptContextForAgentRef.current === localAgentId
-          if (keepRows) keepPromptContextForAgentRef.current = null
           const loadedPromptContext = draftsFromDeclarations(agent.prompt_context_fields)
-          setPromptContextFields(prev => (keepRows ? prev : loadedPromptContext))
+          setPromptContextFields(prev => (keepUnsent ? prev : loadedPromptContext))
           setPromptContextSaveAttempted(false)
           setVisibility(agent.visibility === "admins" ? "admins" : "team")
           setOwnership(agent.team_id == null ? "personal" : "team")
@@ -1076,6 +1131,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setLogoRemoved(false)
         } else if (response.status === 404) {
           pendingPushesRef.current = []
+          keepUnsentFieldsForAgentRef.current = null
           loadInFlightRef.current = false
           setNotFound(true)
         } else {
@@ -1085,7 +1141,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         console.error("Failed to load agent:", error)
         if (active) settleFailedLoad()
       } finally {
-        if (active) setLoadingAgent(false)
+        if (active) {
+          setLoadingAgent(false)
+          setManualCreatePending(false)
+        }
       }
     }
 
@@ -1346,6 +1405,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               skills: selectedSkills,
               tool_categories: finalToolCategories,
               is_preview: true,
+              // null = platform default, as the agent API reports it.
+              tool_choice: toolChoice === "default" ? null : toolChoice,
+              reasoning_effort: reasoningEffort === "default" ? null : reasoningEffort,
               preview_agent_id: localAgentId && typeof localAgentId === 'string' ? parseInt(localAgentId) : null,
               // Compare the selected configuration, not resolved default model
               // ids. This is history metadata, never an execution instruction.
@@ -1510,6 +1572,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((description || "") !== (originalData.description || "")) return true
     if ((instructions || "") !== (originalData.instructions || "")) return true
     if (executionMode !== (originalData.execution_mode || "graph")) return true
+    if (toolChoice !== toolChoiceFromAgent(originalData.tool_choice)) return true
+    if (reasoningEffort !== reasoningEffortFromAgent(originalData.reasoning_effort)) return true
 
     // Compare ownership / visibility
     const originalOwnership = originalData.team_id == null ? "personal" : "team"
@@ -1546,7 +1610,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((modelConfig.compact || null) !== (origModels.compact || null)) return true
 
     return false
-  }, [name, description, instructions, executionMode, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+  }, [name, description, instructions, executionMode, toolChoice, reasoningEffort, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
 
   // A chosen logo file is uploaded by the next save.
   const isDirtyBeyondGeneralModel = reloadedFieldsDirty || Boolean(logoFile)
@@ -1568,11 +1632,18 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const generalModelEdited =
     generalModelDiffers &&
     !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current)
+  // Until the created agent's first successful load there is no baseline to compare with, so anything
+  // set in the fields that load keeps is an unsaved edit.
+  const keptFieldsSet =
+    keepUnsentFieldsForAgentRef.current !== null &&
+    (toolChoice !== "default" || reasoningEffort !== "default" || promptContextFields.length > 0)
   const publishBlockedByEdits =
-    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited
-  // What the rollback confirmation and Retry warn about: edits a reload discards.
-  // A chosen logo file and the host's settings draft survive the reload, and
-  // the seeded general model is not an edit, as for Publish.
+    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited || keptFieldsSet
+  // What Retry warns about: edits its reload discards. A chosen logo file, the
+  // host's settings draft and the fields kept for the created agent survive
+  // that reload, and the seeded general model is not an edit, as for Publish.
+  // The rollback confirmation also counts the kept fields (keptFieldsSet),
+  // because its reload replaces them with the rolled-back values.
   const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
 
   // Same judgement as the publish button: the model seeded into agents stored
@@ -1753,6 +1824,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const handleCreate = async () => {
     if (loadFailed) return
     // Validation
+    if (reasoningEffortConflict) return
     if (!name.trim()) {
       toast.error(t("builds.editor.validation.nameRequired"))
       return
@@ -1779,7 +1851,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     const submittedHostSettings = hasHostSettingsChanges ? hostSettings : undefined
 
     setIsCreating(true)
+    if (!isEditMode) setManualCreatePending(true)
     saveInFlightRef.current = isEditMode
+    // Set once the created agent's id is handed to the load effect, which then
+    // owns clearing manualCreatePending.
+    let enteredCreatedAgent = false
 
     try {
       // Convert logo to base64 if provided; an empty string tells the
@@ -1807,6 +1883,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           description: description.trim() || undefined,
           instructions: instructions.trim() || undefined,
           execution_mode: executionMode,
+          tool_choice: toolChoice,
+          reasoning_effort: reasoningEffort,
           suggested_prompts: suggestedPrompts.filter(p => p.trim()),
           prompt_context_fields: promptContextPayload,
           models: modelConfig,
@@ -1854,6 +1932,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             description: trimmedDesc || undefined,
             instructions: trimmedInstr || undefined,
             execution_mode: executionMode,
+            tool_choice: toolChoice === "default" ? null : toolChoice,
+            reasoning_effort: reasoningEffort === "default" ? null : reasoningEffort,
             suggested_prompts: trimmedPrompts,
             prompt_context_fields: promptContextPayload,
             models: modelConfig,
@@ -1925,6 +2005,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           } else {
             pendingCreationDialogRef.current = true
           }
+          enteredCreatedAgent = true
           setLocalAgentId(savedAgent.id.toString())
 
           // Silently update URL to include ID so refreshing works
@@ -1956,6 +2037,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         flushPendingPushesIfIdle()
       }
       setIsCreating(false)
+      if (!enteredCreatedAgent) setManualCreatePending(false)
     }
   }
 
@@ -2135,7 +2217,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const describeStepCompleted = Boolean(name.trim() && description.trim() && instructions.trim())
   // Plain agents need a model, not an arbitrary optional tool or connector.
   // Templates still require their declared capabilities before this step completes.
+  // A tool-use and reasoning-effort pair the server rejects blocks Create, so the
+  // step is not complete while it is selected (Preview stays available).
   const configStepCompleted = Boolean(modelConfig.general)
+    && !reasoningEffortConflict
     && !isTemplateRequirementsPending
     && (!isTemplateBuildFlow || (
       !templateMissingKb && !templateMissingSkills && !templateMissingTools && !templateMissingMcp
@@ -2342,7 +2427,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
               <Button
                 onClick={handleCreate}
-                disabled={isCreating || loadingAgent || loadFailed || (isEditMode ? !isDirty : assistantReplying)}
+                disabled={isCreating || loadingAgent || loadFailed || reasoningEffortConflict || (isEditMode ? !isDirty : assistantReplying || isOptimizing)}
               >
                 {isCreating
                   ? isEditMode
@@ -2440,7 +2525,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         </div>
       )}
 
-      <fieldset disabled={readOnly} className={viewMode === "config" ? "contents" : "hidden"}>
+      <fieldset disabled={formLocked} className={viewMode === "config" ? "contents" : "hidden"}>
       <div className="space-y-6">
         {/* Logo Upload: a distribution's avatar panel stands in for it. */}
         {builderSettings.avatarPanel ?? (
@@ -2449,8 +2534,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           <div className="flex items-center gap-4">
             <div className="relative h-16 w-16">
               <div
-                className={`h-16 w-16 rounded-lg border border-dashed border-muted-foreground/50 flex items-center justify-center bg-background overflow-hidden transition-colors ${readOnly ? "cursor-default" : "cursor-pointer hover:bg-muted/50"}`}
-                onClick={readOnly ? undefined : () => fileInputRef.current?.click()}
+                className={`h-16 w-16 rounded-lg border border-dashed border-muted-foreground/50 flex items-center justify-center bg-background overflow-hidden transition-colors ${formLocked ? "cursor-default" : "cursor-pointer hover:bg-muted/50"}`}
+                onClick={formLocked ? undefined : () => fileInputRef.current?.click()}
               >
                 {logoSrc ? (
                   <img src={logoSrc} alt="Logo" className="h-full w-full object-cover" />
@@ -2458,7 +2543,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   <Upload className="h-6 w-6 text-muted-foreground" />
                 )}
               </div>
-              {!readOnly && (logoFile || logoUrl) && (
+              {!formLocked && (logoFile || logoUrl) && (
                 <button
                   type="button"
                   onClick={handleRemoveLogo}
@@ -2527,7 +2612,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
           <div className="relative" ref={containerRef}>
             <FileMentionDropdown
-              show={fileMention.showFilePicker}
+              show={fileMention.showFilePicker && !formLocked}
               isLoading={fileMention.isLoadingFiles}
               filteredFiles={fileMention.filteredFiles}
               selectedFileIndex={fileMention.selectedFileIndex}
@@ -2545,7 +2630,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             >
               <div
                 ref={instructionsRef}
-                contentEditable={!isOptimizing && !readOnly}
+                contentEditable={!isOptimizing && !formLocked}
                 className="h-[220px] min-h-[150px] max-h-[520px] w-full rounded-md bg-transparent px-3 py-2 font-mono text-sm outline-none overflow-y-auto resize-y break-words whitespace-pre-wrap text-left"
                 onInput={handleInstructionsInput}
                 onKeyDown={fileMention.handleKeyDown}
@@ -2618,6 +2703,73 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
         </div>
 
+        {/* Tool Use */}
+        <div className="space-y-2">
+          <Label id={`${settingLabelId}-tool-choice`}>{t("builds.configForm.toolChoice.label")}</Label>
+          <div role="group" aria-labelledby={`${settingLabelId}-tool-choice`} className="grid grid-cols-1 lg:grid-cols-3 gap-2" data-testid="tool-choice-options">
+            {TOOL_CHOICE_OPTIONS.map(({ value, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={toolChoice === value}
+                data-testid={`tool-choice-${value}`}
+                className={`px-3 py-2 text-sm border rounded-md transition-colors ${toolChoice === value
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-background hover:bg-accent"
+                  }`}
+                onClick={() => setToolChoice(value)}
+              >
+                <div className="flex items-center justify-center gap-1 mb-1">
+                  <Icon className="h-3.5 w-3.5" />
+                  <div className="font-medium">{t(`builds.configForm.toolChoice.${value}.title`)}</div>
+                </div>
+                <div className="text-xs opacity-80">{t(`builds.configForm.toolChoice.${value}.description`)}</div>
+              </button>
+            ))}
+          </div>
+          {toolChoice === "auto" && (
+            <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.autoHelp")}</p>
+          )}
+          {toolChoice === "required" && (
+            <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.requiredHelp")}</p>
+          )}
+        </div>
+
+        {/* Reasoning Effort */}
+        <div className="space-y-2">
+          <Label id={`${settingLabelId}-reasoning-effort`}>{t("builds.configForm.reasoningEffort.label")}</Label>
+          <div role="group" aria-labelledby={`${settingLabelId}-reasoning-effort`} className="grid grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))] gap-2" data-testid="reasoning-effort-options">
+            {REASONING_EFFORT_OPTIONS.map(({ value, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={reasoningEffort === value}
+                data-testid={`reasoning-effort-${value}`}
+                className={`px-3 py-2 text-sm border rounded-md transition-colors ${reasoningEffort === value
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-background hover:bg-accent"
+                  }`}
+                onClick={() => setReasoningEffort(value)}
+              >
+                <div className="flex items-center justify-center gap-1 mb-1">
+                  <Icon className="h-3.5 w-3.5" />
+                  <div className="font-medium">{t(`builds.configForm.reasoningEffort.${value}.title`)}</div>
+                </div>
+                <div className="text-xs opacity-80">{t(`builds.configForm.reasoningEffort.${value}.description`)}</div>
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">{t("builds.configForm.reasoningEffort.note")}</p>
+          <p className="text-xs text-muted-foreground" data-testid="model-call-settings-scope">
+            {t("builds.configForm.modelCallSettingsScope")}
+          </p>
+          {reasoningEffortConflict && (
+            <p className="text-xs text-destructive" role="alert" data-testid="reasoning-effort-conflict">
+              {t("builds.configForm.reasoningEffort.conflict")}
+            </p>
+          )}
+        </div>
+
         {/* Model Selection */}
         <div ref={modelSectionRef} className={cn(getConfigSectionClasses(!modelConfig.general), "space-y-4")}>
           <div className="flex items-center justify-between">
@@ -2643,7 +2795,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               </div>
               <Select
                 value={modelConfig.general?.toString() || ""}
-                disabled={readOnly}
+                disabled={formLocked}
                 onValueChange={(value) => setModelConfig(prev => ({
                   ...prev,
                   general: value ? Number(value) : null
@@ -2688,7 +2840,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.small_fast?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       small_fast: value ? Number(value) : null
@@ -2708,7 +2860,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.visual?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       visual: value ? Number(value) : null
@@ -2728,7 +2880,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                   </div>
                   <Select
                     value={modelConfig.compact?.toString() || ""}
-                    disabled={readOnly}
+                    disabled={formLocked}
                     onValueChange={(value) => setModelConfig(prev => ({
                       ...prev,
                       compact: value ? Number(value) : null
@@ -2798,7 +2950,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             }}
             options={kbOptions}
             placeholder={t("builds.configForm.knowledgeBase.placeholder")}
-            disabled={readOnly}
+            disabled={formLocked}
           />
           {/* The picker stays mounted so saved KBs remain visible; a reload
               after creating a KB keeps the loaded list without a status line. */}
@@ -2839,7 +2991,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               onValuesChange={setSelectedSkills}
               options={skillOptions}
               placeholder={t("builds.configForm.skills.placeholder")}
-              disabled={readOnly}
+              disabled={formLocked}
             />
           ) : (
             <BuilderListStatus status={skillsStatus} onRetry={retrySkills}>
@@ -2882,7 +3034,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               onValuesChange={setSelectedToolCategories}
               options={toolCategoryOptions}
               placeholder={t("builds.configForm.tools.placeholder")}
-              disabled={readOnly}
+              disabled={formLocked}
             />
           ) : (
             <BuilderListStatus status={toolsStatus} onRetry={retryTools}>
@@ -3161,7 +3313,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         <div className={getConfigSectionClasses(false)}>
           <AgentSshBindings
             agentId={localAgentId}
-            readOnly={readOnly}
+            readOnly={formLocked}
             onCount={handleSshBindingCount}
           />
         </div>
@@ -3222,7 +3374,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             <div className="text-xs text-muted-foreground mb-2">
               {t("builds.configForm.ownership.hint")}
             </div>
-            <SelectRadix value={ownership} onValueChange={(v) => setOwnership(v as "personal" | "team")}>
+            <SelectRadix disabled={formLocked} value={ownership} onValueChange={(v) => setOwnership(v as "personal" | "team")}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
@@ -3238,7 +3390,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 <div className="text-xs text-muted-foreground mb-2">
                   {t("builds.configForm.visibility.desc")}
                 </div>
-                <SelectRadix value={visibility} onValueChange={(v) => setVisibility(v as "team" | "admins")}>
+                <SelectRadix disabled={formLocked} value={visibility} onValueChange={(v) => setVisibility(v as "team" | "admins")}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
@@ -3266,9 +3418,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           agentId={localAgentId}
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
-          hasUnsavedChanges={reloadDiscardsEdits}
+          hasUnsavedChanges={reloadDiscardsEdits || keptFieldsSet}
           // The reload that starts here lets the waiting pushes in when it ends.
-          onRolledBack={requestReload}
+          onRolledBack={() => {
+            keepUnsentFieldsForAgentRef.current = null
+            requestReload()
+          }}
           // Pushes made while the request is in flight wait for its answer,
           // whatever else is loading at the same time.
           onRollbackPendingChange={setRollbackPending}
@@ -3287,7 +3442,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             executionMode={executionMode as "flash" | "balanced" | "think"}
             instructions={instructions}
             onInstructionsChange={setInstructions}
-            readOnly={readOnly}
+            readOnly={formLocked}
             kbSelected={selectedKbs}
             kbOptions={kbOptions}
             onKbChange={(values) => {
@@ -3354,8 +3509,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       )}
       {lastPreview && (
         <div className="space-y-2 border-b px-4 py-3 text-xs">
-          <p role="status" className={lastPreview.configKey !== previewConfigKey ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
-            {t(lastPreview.configKey === null ? "builds.preview.configUnknown" : lastPreview.configKey !== previewConfigKey ? "builds.preview.configChanged" : "builds.preview.currentConfig")}
+          {/* The server drops a reasoning effort that conflicts with the tool use setting, so a preview of the current configuration then ran without it. */}
+          <p role="status" className={lastPreview.configKey !== previewConfigKey || reasoningEffortConflict ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
+            {t(lastPreview.configKey === null
+              ? "builds.preview.configUnknown"
+              : lastPreview.configKey !== previewConfigKey
+                ? "builds.preview.configChanged"
+                : reasoningEffortConflict
+                  ? "builds.preview.currentConfigWithoutEffort"
+                  : "builds.preview.currentConfig")}
           </p>
           <div className="flex flex-wrap gap-2">
             {state.taskId !== lastPreview.taskId && (
@@ -3442,7 +3604,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
                 // The create page entering the agent the assistant created.
                 void bindPreviewTask(updates.id)
                 const id = String(updates.id)
-                keepPromptContextForAgentRef.current = id
+                keepUnsentFieldsForAgentRef.current = id
                 localAgentIdRef.current = id
                 // The page now loads that agent; later pushes wait for it.
                 pendingPushesRef.current = []

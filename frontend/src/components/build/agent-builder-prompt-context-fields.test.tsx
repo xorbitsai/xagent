@@ -105,6 +105,23 @@ vi.mock("@/components/build/agent-builder-chat", () => ({
     return null
   },
 }))
+const rollBack = vi.hoisted(() => ({
+  current: null as (() => void) | null,
+  hasUnsavedChanges: undefined as boolean | undefined,
+}))
+vi.mock("@/components/build/agent-history-panel", () => ({
+  AgentHistoryPanel: ({
+    onRolledBack,
+    hasUnsavedChanges,
+  }: {
+    onRolledBack: () => void
+    hasUnsavedChanges?: boolean
+  }) => {
+    rollBack.current = onRolledBack
+    rollBack.hasUnsavedChanges = hasUnsavedChanges
+    return null
+  },
+}))
 vi.mock("@/components/kb/knowledge-base-creation-dialog", () => ({
   KnowledgeBaseCreationDialog: () => null,
 }))
@@ -515,6 +532,136 @@ describe("AgentBuilder prompt context fields", () => {
     await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
     expect(nameInputs().map((input) => input.value)).toEqual(["order_id"])
     expect(updateButton()).not.toBeDisabled()
+  })
+
+  it("keeps unsaved tool use and reasoning effort when the assistant creates the agent", async () => {
+    installApi([])
+    await renderNewAgent()
+    const staleOnUpdateConfig = chatProps[0].onUpdateConfig
+    const pressed = (id: string) => screen.getByTestId(id).getAttribute("aria-pressed")
+
+    fireEvent.click(screen.getByTestId("tool-choice-required"))
+    fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+    act(() => staleOnUpdateConfig({ id: Number(AGENT_ID), created: true }))
+    // Edited while the created agent loads: the latest choices are the ones kept.
+    fireEvent.click(screen.getByTestId("tool-choice-auto"))
+    fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+
+    await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
+    expect(pressed("tool-choice-auto")).toBe("true")
+    expect(pressed("reasoning-effort-high")).toBe("true")
+    expect(updateButton()).not.toBeDisabled()
+
+    fireEvent.click(updateButton())
+
+    await waitFor(() => expect(putCalls()).toHaveLength(1))
+    expect(lastPutBody()).toMatchObject({ tool_choice: "auto", reasoning_effort: "high" })
+
+    // Only that load keeps them: the one after a rollback takes the server's values.
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    act(() => rollBack.current!())
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+    await waitFor(() => expect(pressed("tool-choice-default")).toBe("true"))
+    expect(pressed("reasoning-effort-default")).toBe("true")
+  })
+
+  describe("leaving before the assistant-created agent has loaded", () => {
+    const leavePrevented = () => {
+      const event = new Event("beforeunload", { cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    // No model to choose, so the main model stays unset and is not an edit itself.
+    const enterCreatedAgent = async (firstLoad: () => Promise<Response>, set: () => void) => {
+      installApi([])
+      const base = apiRequestMock.getMockImplementation()!
+      let load: (() => Promise<Response>) | null = firstLoad
+      apiRequestMock.mockImplementation((url: string, opts?: { method?: string }) => {
+        if (url.includes("/api/models/")) return Promise.resolve(new Response("[]", { status: 200 }))
+        if (load && !opts?.method && url.endsWith(`/api/agents/${AGENT_ID}`)) return load()
+        return base(url, opts)
+      })
+      render(<AgentBuilder />)
+      await screen.findByPlaceholderText("builds.configForm.name.placeholder")
+      set()
+      await act(async () => chatProps[0].onUpdateConfig({ id: Number(AGENT_ID), created: true }))
+      return { letLoadsThrough: () => { load = null } }
+    }
+    const chooseToolUse = () => fireEvent.click(screen.getByTestId("tool-choice-auto"))
+    const chooseEffort = () => fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+    const addField = () => {
+      fireEvent.click(addButton())
+      fireEvent.change(nameInputs()[0], { target: { value: "order_id" } })
+    }
+    const pending = () => new Promise<Response>(() => {})
+    const status = (code: number) => () => Promise.resolve(new Response("{}", { status: code }))
+
+    it.each([
+      ["tool use", chooseToolUse],
+      ["reasoning effort", chooseEffort],
+      ["a prompt context field", addField],
+    ])("asks while the load is pending with %s set", async (_label, set) => {
+      await enterCreatedAgent(pending, set)
+      expect(leavePrevented()).toBe(true)
+    })
+
+    it("asks after the load failed, and Retry keeps the choice", async () => {
+      const { letLoadsThrough } = await enterCreatedAgent(status(500), chooseToolUse)
+      expect(leavePrevented()).toBe(true)
+
+      letLoadsThrough()
+      fireEvent.click(await screen.findByText("builds.editor.loadFailed.retry"))
+      await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
+      expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true")
+      expect(leavePrevented()).toBe(true)
+    })
+
+    describe("rolling the agent back after the first load failed", () => {
+      const setAll = () => {
+        fireEvent.click(screen.getByTestId("tool-choice-required"))
+        chooseEffort()
+        addField()
+      }
+      const serverAgent = () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...agentResponse([{ name: "server_field", max_length: 32 }]),
+              tool_choice: "auto",
+              reasoning_effort: "high",
+            }),
+            { status: 200 },
+          ),
+        )
+      const openHistory = () => fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+
+      it("warns about the kept fields and loads the server's values without making them edits", async () => {
+        const { letLoadsThrough } = await enterCreatedAgent(status(500), setAll)
+        await screen.findByText("builds.editor.loadFailed.retry")
+        openHistory()
+        expect(rollBack.hasUnsavedChanges).toBe(true)
+
+        const base = apiRequestMock.getMockImplementation()!
+        apiRequestMock.mockImplementation((url: string, opts?: { method?: string }) =>
+          !opts?.method && url.endsWith(`/api/agents/${AGENT_ID}`) ? serverAgent() : base(url, opts),
+        )
+        letLoadsThrough()
+        act(() => rollBack.current!())
+
+        await waitFor(() => expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true"))
+        expect(screen.getByTestId("reasoning-effort-high").getAttribute("aria-pressed")).toBe("true")
+        expect(nameInputs().map((input) => input.value)).toEqual(["server_field"])
+        expect(updateButton().closest("button")).toBeDisabled()
+      })
+    })
+
+    it.each([
+      ["nothing was set", pending, () => {}],
+      ["the agent is gone", status(404), chooseToolUse],
+    ])("does not ask when %s", async (_label, firstLoad, set) => {
+      await enterCreatedAgent(firstLoad, set)
+      expect(leavePrevented()).toBe(false)
+    })
   })
 
   it("shows declarations read-only to a viewer who cannot edit", async () => {

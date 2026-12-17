@@ -825,8 +825,14 @@ describe("AgentBuilder preview", () => {
       })
     }
 
+    // Restored after every test, so a failing one cannot leave console.error silenced.
+    let consoleErrorSpy: { mockRestore: () => void } | undefined
     beforeEach(() => {
       createdAgent = undefined
+    })
+    afterEach(() => {
+      consoleErrorSpy?.mockRestore()
+      consoleErrorSpy = undefined
     })
 
     it("locks the form from the click on Create until the created agent has loaded", async () => {
@@ -870,7 +876,7 @@ describe("AgentBuilder preview", () => {
                 : Promise.resolve(new Response(JSON.stringify(createdAgent))),
           get: () => Promise.resolve(new Response(JSON.stringify({ detail: "gone" }), { status: 500 })),
         })
-        vi.spyOn(console, "error").mockImplementation(() => {})
+        consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
         render(<AgentBuilder />)
         await fillCreateForm()
 
@@ -1069,6 +1075,10 @@ describe("AgentBuilder preview", () => {
       rerender(<AgentBuilder />)
       const previewStep = screen.getByRole("button", { name: /builds.editor.stepGuide.preview/ })
       expect(previewStep.querySelector("svg")).not.toBeNull()
+      const createCall = apiRequestMock.mock.calls.find(([url]) => String(url).endsWith("/api/chat/task/create"))
+      const agentConfig = JSON.parse(createCall?.[1]?.body as string).agent_config
+      expect(agentConfig.reasoning_effort).toBe("high")
+      expect(agentConfig.tool_choice).toBe(toolChoice === "default" ? null : toolChoice)
       expect(screen.getByRole("button", { name: /builds.editor.stepGuide.configure/ }).querySelector("svg") !== null).toBe(completedBanner)
       expect(screen.queryByText("builds.editor.stepGuide.completed") !== null).toBe(completedBanner)
     })
@@ -1284,6 +1294,46 @@ describe("AgentBuilder preview", () => {
       rerender(<AgentBuilder agentId="42" />)
       expect(screen.getByRole("button", { name: /builds.editor.stepGuide.preview/ }).querySelector("svg")).toBeNull()
       expect(screen.getByText(key === null ? "builds.preview.configUnknown" : "builds.preview.configChanged")).toBeInTheDocument()
+    })
+
+    describe("when the effort and tool use conflict", () => {
+      const keyFor = (toolChoice: string, reasoningEffort: string) => JSON.stringify({
+        instructions: "Saved instructions", executionMode: "balanced", toolChoice, reasoningEffort,
+        models: ["7", null, null, null], knowledgeBases: [], skills: [], toolCategories: ["ssh"],
+      })
+      const storedPair = (toolChoice: string) => {
+        storedToolChoice = toolChoice
+        storedReasoningEffort = "high"
+      }
+      const status = () => screen.getByRole("status")
+
+      it("says the current-configuration preview ran without the effort", async () => {
+        storedPair("required")
+        savedPreview!.config_key = keyFor("required", "high")
+        render(<AgentBuilder agentId="42" />)
+        await screen.findByText("builds.preview.currentConfigWithoutEffort")
+        expect(status().className).toContain("text-amber-700")
+      })
+
+      it("keeps the current-configuration text for a pair the server accepts", async () => {
+        storedPair("auto")
+        savedPreview!.config_key = keyFor("auto", "high")
+        render(<AgentBuilder agentId="42" />)
+        await screen.findByText("builds.preview.currentConfig")
+        expect(screen.queryByText("builds.preview.currentConfigWithoutEffort")).not.toBeInTheDocument()
+        expect(status().className).not.toContain("text-amber-700")
+      })
+
+      it.each([
+        ["old-config", "builds.preview.configChanged"],
+        [null, "builds.preview.configUnknown"],
+      ])("shows the changed or unknown text for the snapshot %s", async (key, text) => {
+        storedPair("required")
+        savedPreview!.config_key = key
+        render(<AgentBuilder agentId="42" />)
+        await screen.findByText(text)
+        expect(screen.queryByText("builds.preview.currentConfigWithoutEffort")).not.toBeInTheDocument()
+      })
     })
 
     it("marks execution edits stale but ignores renaming, and reruns the original sample in a fresh task", async () => {

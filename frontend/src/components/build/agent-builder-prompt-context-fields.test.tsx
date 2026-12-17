@@ -105,10 +105,20 @@ vi.mock("@/components/build/agent-builder-chat", () => ({
     return null
   },
 }))
-const rollBack = vi.hoisted(() => ({ current: null as (() => void) | null }))
+const rollBack = vi.hoisted(() => ({
+  current: null as (() => void) | null,
+  hasUnsavedChanges: undefined as boolean | undefined,
+}))
 vi.mock("@/components/build/agent-history-panel", () => ({
-  AgentHistoryPanel: ({ onRolledBack }: { onRolledBack: () => void }) => {
+  AgentHistoryPanel: ({
+    onRolledBack,
+    hasUnsavedChanges,
+  }: {
+    onRolledBack: () => void
+    hasUnsavedChanges?: boolean
+  }) => {
     rollBack.current = onRolledBack
+    rollBack.hasUnsavedChanges = hasUnsavedChanges
     return null
   },
 }))
@@ -604,6 +614,45 @@ describe("AgentBuilder prompt context fields", () => {
       await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
       expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true")
       expect(leavePrevented()).toBe(true)
+    })
+
+    describe("rolling the agent back after the first load failed", () => {
+      const setAll = () => {
+        fireEvent.click(screen.getByTestId("tool-choice-required"))
+        chooseEffort()
+        addField()
+      }
+      const serverAgent = () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...agentResponse([{ name: "server_field", max_length: 32 }]),
+              tool_choice: "auto",
+              reasoning_effort: "high",
+            }),
+            { status: 200 },
+          ),
+        )
+      const openHistory = () => fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+
+      it("warns about the kept fields and loads the server's values without making them edits", async () => {
+        const { letLoadsThrough } = await enterCreatedAgent(status(500), setAll)
+        await screen.findByText("builds.editor.loadFailed.retry")
+        openHistory()
+        expect(rollBack.hasUnsavedChanges).toBe(true)
+
+        const base = apiRequestMock.getMockImplementation()!
+        apiRequestMock.mockImplementation((url: string, opts?: { method?: string }) =>
+          !opts?.method && url.endsWith(`/api/agents/${AGENT_ID}`) ? serverAgent() : base(url, opts),
+        )
+        letLoadsThrough()
+        act(() => rollBack.current!())
+
+        await waitFor(() => expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true"))
+        expect(screen.getByTestId("reasoning-effort-high").getAttribute("aria-pressed")).toBe("true")
+        expect(nameInputs().map((input) => input.value)).toEqual(["server_field"])
+        expect(updateButton().closest("button")).toBeDisabled()
+      })
     })
 
     it.each([

@@ -305,6 +305,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [promptContextSaveAttempted, setPromptContextSaveAttempted] = useState(false)
   // The assistant's create_agent stores no declarations, tool use or reasoning effort, so what was
   // set for them on the new-agent page survives the created agent's first successful load, unsaved.
+  // A rollback clears it: that reload takes the rolled-back values.
   // Refs: the chat socket keeps the onUpdateConfig closure it opened with.
   const keepUnsentFieldsForAgentRef = useRef<string | null>(null)
   const localAgentIdRef = useRef(localAgentId)
@@ -1638,9 +1639,11 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     (toolChoice !== "default" || reasoningEffort !== "default" || promptContextFields.length > 0)
   const publishBlockedByEdits =
     isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited || keptFieldsSet
-  // What the rollback confirmation and Retry warn about: edits a reload discards.
-  // A chosen logo file and the host's settings draft survive the reload, and
-  // the seeded general model is not an edit, as for Publish.
+  // What Retry warns about: edits its reload discards. A chosen logo file, the
+  // host's settings draft and the fields kept for the created agent survive
+  // that reload, and the seeded general model is not an edit, as for Publish.
+  // The rollback confirmation also counts the kept fields (keptFieldsSet),
+  // because its reload replaces them with the rolled-back values.
   const reloadDiscardsEdits = reloadedFieldsDirty || generalModelEdited
 
   // Same judgement as the publish button: the model seeded into agents stored
@@ -2735,7 +2738,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         {/* Reasoning Effort */}
         <div className="space-y-2">
           <Label id={`${settingLabelId}-reasoning-effort`}>{t("builds.configForm.reasoningEffort.label")}</Label>
-          <div role="group" aria-labelledby={`${settingLabelId}-reasoning-effort`} className="grid grid-cols-1 lg:grid-cols-5 gap-2" data-testid="reasoning-effort-options">
+          <div role="group" aria-labelledby={`${settingLabelId}-reasoning-effort`} className="grid grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))] gap-2" data-testid="reasoning-effort-options">
             {REASONING_EFFORT_OPTIONS.map(({ value, icon: Icon }) => (
               <button
                 key={value}
@@ -3415,9 +3418,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           agentId={localAgentId}
           refreshKey={`${originalData?.current_version_no ?? ""}:${assistantWriteCount}`}
           canEdit={!readOnly}
-          hasUnsavedChanges={reloadDiscardsEdits}
+          hasUnsavedChanges={reloadDiscardsEdits || keptFieldsSet}
           // The reload that starts here lets the waiting pushes in when it ends.
-          onRolledBack={requestReload}
+          onRolledBack={() => {
+            keepUnsentFieldsForAgentRef.current = null
+            requestReload()
+          }}
           // Pushes made while the request is in flight wait for its answer,
           // whatever else is loading at the same time.
           onRollbackPendingChange={setRollbackPending}
@@ -3503,8 +3509,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       )}
       {lastPreview && (
         <div className="space-y-2 border-b px-4 py-3 text-xs">
-          <p role="status" className={lastPreview.configKey !== previewConfigKey ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
-            {t(lastPreview.configKey === null ? "builds.preview.configUnknown" : lastPreview.configKey !== previewConfigKey ? "builds.preview.configChanged" : "builds.preview.currentConfig")}
+          {/* The server drops a reasoning effort that conflicts with the tool use setting, so a preview of the current configuration then ran without it. */}
+          <p role="status" className={lastPreview.configKey !== previewConfigKey || reasoningEffortConflict ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
+            {t(lastPreview.configKey === null
+              ? "builds.preview.configUnknown"
+              : lastPreview.configKey !== previewConfigKey
+                ? "builds.preview.configChanged"
+                : reasoningEffortConflict
+                  ? "builds.preview.currentConfigWithoutEffort"
+                  : "builds.preview.currentConfig")}
           </p>
           <div className="flex flex-wrap gap-2">
             {state.taskId !== lastPreview.taskId && (

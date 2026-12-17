@@ -3785,6 +3785,7 @@ const zh = {
       historyLoading: "正在加载你上次的试跑…",
       currentConfig: "此次试跑使用当前配置，请查看下方结果。",
       configChanged: "配置已变更。下方结果来自旧配置，请重新运行样例以验证改动。",
+      currentConfigWithoutEffort: "此次试跑使用当前配置，但没有使用所选的推理强度：它需要把“工具使用”设为“由模型决定”。",
       configUnknown: "此历史试跑没有配置快照，请重新运行样例以验证当前配置。",
       viewLast: "查看上次试跑",
       rerunSample: "重新运行原样例",

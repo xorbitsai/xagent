@@ -3305,6 +3305,15 @@ Build when you need.`,
     },
     editor: {
       aiAssistant: "{appName} Assistant",
+      conflict: {
+        title: "This agent was changed elsewhere",
+        description:
+          "This agent changed after you opened it (it is now at version {n}), for example in another tab, by someone else, or by the system. Your edits are not saved yet and are still here.",
+        descriptionNoNumber:
+          "This agent changed after you opened it, for example in another tab, by someone else, or by the system. Your edits are not saved yet and are still here.",
+        keepEditing: "Keep editing",
+        reload: "Reload latest",
+      },
       loadFailed: {
         message: "This agent could not be loaded, so it cannot be saved from here yet.",
         retry: "Retry",

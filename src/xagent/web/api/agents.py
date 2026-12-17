@@ -18,7 +18,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -99,11 +99,13 @@ from ..services.agent_team_scope import (
     get_agent_team_scope,
     owned_agent_clause,
     owns_agent,
+    team_id_of,
 )
-from ..services.agent_versions import ConfigActor, VersionConflict
+from ..services.agent_versions import ConfigActor, VersionConflict, check_base_version
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
+from ..services.hot_path_cache import invalidate_agent_cache
 from ..services.llm_utils import AutoModelUnavailableError, UserAwareModelStorage
 from ..services.message_metadata import displayed_message_clause
 from ..services.widget_appearance import (
@@ -237,6 +239,15 @@ class AgentUpdateRequest(BaseModel):
     )
     host_settings: dict[str, Any] | None = Field(
         None, description="Non-empty settings require a registered host writer."
+    )
+    base_version_no: Optional[StrictInt] = Field(
+        None,
+        ge=0,
+        le=AGENT_VERSION_NO_MAX,
+        description=(
+            "The newest version number the editor saw; a newer version other "
+            "than an initial one refuses the save with 409 version_conflict."
+        ),
     )
 
 
@@ -1534,6 +1545,14 @@ async def update_agent(
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
 
+        checked_version_no: int | None = None
+        if agent_data.base_version_no is not None:
+            # Early answer, before the checks and the logo files below; the
+            # write decides again under the row lock.
+            checked_version_no = check_base_version(
+                db, agent_id, agent_data.base_version_no
+            )
+
         # Validate knowledge base + tool category consistency
         effective_kb = (
             agent_data.knowledge_bases
@@ -1634,6 +1653,7 @@ async def update_agent(
             logo_url = _save_logo(agent_data.logo_base64, agent.id)  # type: ignore[arg-type]
             updates["logo_url"] = logo_url
 
+        written_version_no: int | None = None
         if updates or agent_data.host_settings:
             # agent_name_exists above is a fast-path pre-check, not the source
             # of truth: uq_agents_user_id_name_active is what actually
@@ -1641,13 +1661,14 @@ async def update_agent(
             # still raise IntegrityError here (see the matching handling in
             # create_agent above).
             try:
-                updated = store.update_agent_fields(
+                saved = store.save_agent_fields(
                     user_id,
                     agent_id,
                     updates,
                     team_scope=team_scope,
                     agent=agent,
                     actor=ConfigActor.user(user_id, entry_point="web"),
+                    base_version_no=agent_data.base_version_no,
                 )
             except IntegrityError as exc:
                 db.rollback()
@@ -1659,18 +1680,37 @@ async def update_agent(
             except AgentLLMSettingsConflictError as exc:
                 db.rollback()
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            if updated is None:
+            if saved is None:
                 # Deleted, or no longer manageable by this user, since the
                 # read above; nothing was written.
                 raise HTTPException(status_code=404, detail="Agent not found")
-            agent = updated
+            agent = saved.agent
+            written_version_no = saved.version_no
 
         logger.info(f"Updated agent {agent_id} for user {current_user.id}")
-        return AgentResponse.model_validate(store.agent_to_response_dict(agent))
+        response_version_no = (
+            written_version_no if written_version_no is not None else checked_version_no
+        )
+        return AgentResponse.model_validate(
+            store.agent_to_response_dict(agent, version_no=response_version_no)
+        )
 
     except HTTPException:
         db.rollback()
         raise
+    except VersionConflict as e:
+        db.rollback()
+        # The editor reloads next; drop its cached detail so the reload reads
+        # the database.
+        invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "version_conflict",
+                "message": "The agent's latest version is not base_version_no.",
+                "current_version_no": e.current_version_no,
+            },
+        ) from None
     except (UnsharedConnectorsError, UnsharedKnowledgeBasesError) as e:
         db.rollback()
         raise _unshared_error_response(e) from e

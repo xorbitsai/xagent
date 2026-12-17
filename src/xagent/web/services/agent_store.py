@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -194,13 +195,27 @@ def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
     return actor if actor is not None else ConfigActor.unspecified()
 
 
+@dataclass(frozen=True)
+class SavedAgent:
+    """An agent written by :meth:`AgentStore.save_agent_fields`.
+
+    ``version_no`` is the agent's newest version number right after this
+    write's commit, as the write itself recorded it.
+    """
+
+    agent: Agent
+    version_no: int
+
+
 class AgentStore:
     """Owns Agent reads/writes that participate in hot-path cache policy."""
 
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def agent_to_response_dict(self, agent: Agent) -> dict[str, Any]:
+    def agent_to_response_dict(
+        self, agent: Agent, *, version_no: int | None = None
+    ) -> dict[str, Any]:
         return {
             "id": agent.id,
             "user_id": agent.user_id,
@@ -238,7 +253,11 @@ class AgentStore:
             "share_updated_at": agent.share_updated_at.isoformat()
             if agent.share_updated_at
             else None,
-            "current_version_no": current_version_no(self.db, int(agent.id)),
+            "current_version_no": (
+                version_no
+                if version_no is not None
+                else current_version_no(self.db, int(agent.id))
+            ),
         }
 
     def agent_to_list_item_dict(self, agent: Agent) -> dict[str, Any]:
@@ -316,11 +335,15 @@ class AgentStore:
         ):
             return cached
 
+        # The number is read before the row, so a response can pair a newer
+        # row with an older number (the next save is then refused once),
+        # never an older row with a newer number.
+        version_no = current_version_no(self.db, agent_id)
         agent = self.get_owned_agent(user_id, agent_id, team_scope)
         if agent is None:
             return None
 
-        response = self.agent_to_response_dict(agent)
+        response = self.agent_to_response_dict(agent, version_no=version_no)
         cache_set(cache_key, response)
         return response
 
@@ -612,6 +635,51 @@ class AgentStore:
         object returned. Returns ``None`` only when the agent does not exist
         or ``user_id`` cannot manage it; the session is rolled back first. On
         any exception the session is rolled back before it propagates.
+
+        It is :meth:`save_agent_fields` without a base version, returning only
+        the agent.
+        """
+        saved = self.save_agent_fields(
+            user_id,
+            agent_id,
+            updates,
+            team_scope=team_scope,
+            agent=agent,
+            actor=actor,
+        )
+        return saved.agent if saved is not None else None
+
+    def save_agent_fields(
+        self,
+        user_id: int,
+        agent_id: int,
+        updates: dict[str, Any],
+        *,
+        team_scope: Any = _UNRESOLVED,
+        agent: Agent | None = None,
+        actor: ConfigActor | None = None,
+        base_version_no: int | None = None,
+    ) -> SavedAgent | None:
+        """Apply ``updates`` to an agent ``user_id`` may manage, and commit.
+
+        The change goes through ``apply_agent_change`` under ``OwnedBy``: the
+        row is locked and re-read with the ownership predicate, and the checks
+        below run against that locked row. Versioned values equal to the
+        stored ones in canonical form, and other values equal to the stored
+        ones, are not written; a change to a
+        versioned field records a new version attributed to ``actor``
+        (``unspecified`` when omitted). A field callers may not write raises
+        ``ValueError`` whatever its value; the visibility and team-sharing
+        checks run only on values that change.
+
+        ``agent`` is the caller's already loaded object for this id; it is the
+        object returned. Returns ``None`` only when the agent does not exist
+        or ``user_id`` cannot manage it; the session is rolled back first. On
+        any exception the session is rolled back before it propagates.
+
+        ``base_version_no`` is passed to ``apply_agent_change``; a stale one
+        raises ``VersionConflict`` after the session is rolled back. Returns
+        the agent with the version number this write recorded.
         """
         if team_scope is _UNRESOLVED:
             team_scope = get_agent_team_scope(self.db, user_id)
@@ -700,6 +768,7 @@ class AgentStore:
                 actor=_actor_or_unspecified(actor),
                 authority=OwnedBy(user_id, team_scope),
                 validate=validate,
+                base_version_no=base_version_no,
             )
             if result.status == "not_found":
                 # Ends the transaction the row lock opened (on SQLite it holds
@@ -718,7 +787,10 @@ class AgentStore:
                 return None
         self.db.refresh(agent)
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
-        return agent
+        return SavedAgent(
+            agent=agent,
+            version_no=result.version_no if result.version_no is not None else 0,
+        )
 
     def promote_agent_to_team(
         self,

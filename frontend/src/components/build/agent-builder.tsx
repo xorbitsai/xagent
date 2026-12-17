@@ -5,6 +5,7 @@ import { formatToolCategory, describeToolCategory } from "@/lib/tool-category-la
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
 import { ResizableThreeColumnLayout } from "@/components/layout/resizable-three-column-layout"
 import { AgentBuilderChat, type AgentConfig } from "./agent-builder-chat"
+import { AgentSaveConflictDialog } from "./agent-save-conflict-dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
@@ -923,6 +924,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // a failed load must not let anything into it or let it be saved.
   const reloadRequestedRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
+  const [saveConflict, setSaveConflict] = useState<{ versionNo: number | null } | null>(null)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
   const flushPendingPushes = () => {
@@ -1819,6 +1821,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           ...(ownership === "team" ? { visibility } : {}),
           logo_base64,
           host_settings: submittedHostSettings,
+          // The newest version the page saw (loaded, saved or reloaded). The
+          // server refuses the save when the agent has a newer one. Omitted
+          // for a create and for an agent whose detail carried no number.
+          ...(isEditMode && typeof originalData?.current_version_no === "number"
+            ? { base_version_no: originalData.current_version_no }
+            : {}),
         }),
       })
 
@@ -1939,6 +1947,22 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         }
       } else {
         const error: unknown = await response.json().catch(() => null)
+        if (
+          response.status === 409 &&
+          isJsonRecord(error) &&
+          isJsonRecord(error.detail) &&
+          error.detail.code === "version_conflict"
+        ) {
+          // The form, the queued assistant edits and the base stay as they
+          // are: the user keeps editing or reloads on purpose.
+          setSaveConflict({
+            versionNo:
+              typeof error.detail.current_version_no === "number"
+                ? error.detail.current_version_no
+                : null,
+          })
+          return
+        }
         toast.error(
           getBuilderErrorMessage(error, t("builds.editor.error.unknown"))
         )
@@ -3595,6 +3619,17 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
         </div>
       )}
+      <AgentSaveConflictDialog
+        open={saveConflict !== null}
+        versionNo={saveConflict?.versionNo ?? null}
+        onKeepEditing={() => setSaveConflict(null)}
+        onReload={() => {
+          // Reloading discards the form: ask like any other way of leaving it.
+          if (!confirmLeave()) return
+          setSaveConflict(null)
+          requestReload()
+        }}
+      />
       {!readOnly && !loadingAgent && (
         <ConnectMcpDialog
           open={isConnectMcpOpen}

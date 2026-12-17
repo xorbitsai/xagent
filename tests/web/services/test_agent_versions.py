@@ -802,11 +802,12 @@ def _method_calls(*methods: str) -> list[ast.Call]:
 
 
 def test_every_wrapper_call_names_its_actor() -> None:
-    calls = _method_calls("update_agent_fields")
-    # web agents API 8, builder tool 1, personal-key skills, connectors and
-    # update 3, import tool 1. A new call site updates this count and passes
-    # ``actor``.
-    assert len(calls) == 13
+    calls = _method_calls("update_agent_fields", "save_agent_fields")
+    # update_agent_fields: web agents API 7, builder tool 1, personal-key
+    # skills, connectors and update 3, import tool 1. save_agent_fields: the
+    # web save and the body of update_agent_fields. A new call site updates
+    # this count and passes ``actor``.
+    assert len(calls) == 14
     assert all(any(k.arg == "actor" for k in call.keywords) for call in calls)
 
 

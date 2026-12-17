@@ -1513,3 +1513,180 @@ describe("on an open agent, a reply and Update", () => {
     expect(chatProps.current!.sendBlocked).toBe(false)
   })
 })
+
+describe("Update sends the version the page saw and handles a refusal", () => {
+  const stored = (versionNo: number | null) => ({ current: { current_version_no: versionNo } as Record<string, unknown> })
+
+  // Records every PUT body and answers it with the next scripted response.
+  const scriptSaves = (answers: Array<() => Response>) => {
+    const base = apiRequestMock.getMockImplementation()!
+    const bodies: Array<Record<string, unknown>> = []
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string; body?: string }) => {
+      if (o?.method === "PUT") {
+        bodies.push(JSON.parse(o.body || "{}"))
+        const next = answers[Math.min(bodies.length - 1, answers.length - 1)]
+        return Promise.resolve(next())
+      }
+      return base(url, o)
+    })
+    return bodies
+  }
+  const saved = (versionNo: number) => () =>
+    new Response(JSON.stringify({ ...agentResponse({ general: 7 }), current_version_no: versionNo }), { status: 200 })
+  const refused = (current: number | null) => () =>
+    new Response(
+      JSON.stringify({
+        detail: { code: "version_conflict", message: "newer", ...(current === null ? {} : { current_version_no: current }) },
+      }),
+      { status: 409 }
+    )
+  const edit = (value: string) =>
+    fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), { target: { value } })
+  const update = async () => {
+    fireEvent.click(updateButton())
+    await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+  }
+  const openAt = async (versionNo: number | null) => {
+    const patch = stored(versionNo)
+    installApi({ models: { general: 7 }, storedPatch: patch })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    return patch
+  }
+
+  it("sends the loaded version, then the version each save returned", async () => {
+    await openAt(3)
+    const bodies = scriptSaves([saved(4), saved(5)])
+
+    edit("one")
+    await update()
+    edit("two")
+    await update()
+
+    expect(bodies.map((b) => b.base_version_no)).toEqual([3, 4])
+  })
+
+  it("sends nothing when the agent's detail carried no version number", async () => {
+    await openAt(null)
+    const bodies = scriptSaves([saved(1)])
+
+    edit("one")
+    await update()
+
+    expect("base_version_no" in bodies[0]).toBe(false)
+  })
+
+  it("keeps the base through publishing and through the assistant editing another agent", async () => {
+    await openAt(3)
+    const bodies = scriptSaves([saved(4)])
+    fireEvent.click(screen.getByText("builds.editor.header.publish"))
+    await waitFor(() => expect(apiRequestMock.mock.calls.some(([u]) => String(u).endsWith("/publish"))).toBe(true))
+    act(() => chatProps.first!({ id: 9, reportedAgentName: "Other" }))
+
+    edit("one")
+    await update()
+
+    expect(bodies[0].base_version_no).toBe(3)
+  })
+
+  it("takes the base from the reload that follows a rollback", async () => {
+    const patch = await openAt(3)
+    const bodies = scriptSaves([saved(8)])
+    patch.current = { current_version_no: 7 }
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    await waitFor(() => expect(historyProps.current).not.toBeNull())
+    act(() => historyProps.current!.onRolledBack())
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+    await waitFor(() => expect(screen.getByDisplayValue("Seed Test Agent")).toBeInTheDocument())
+
+    edit("one")
+    await update()
+
+    expect(bodies[0].base_version_no).toBe(7)
+  })
+
+  describe("when the server refuses the save as stale", () => {
+    const startStale = async (current: number | null) => {
+      const patch = await openAt(3)
+      const bodies = scriptSaves([refused(current), saved(10)])
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.conflict.title")
+      return { patch, bodies }
+    }
+
+    it("keeps the form and the base, shows the notice and no error toast", async () => {
+      const { bodies } = await startStale(9)
+
+      expect(screen.getByText("builds.editor.conflict.description")).toBeInTheDocument()
+      expect(toastMock.error).not.toHaveBeenCalled()
+      expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+      expect(updateButton()).toBeEnabled()
+
+      fireEvent.click(screen.getByText("builds.editor.conflict.keepEditing"))
+      await waitFor(() => expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument())
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(bodies).toHaveLength(2))
+      expect(bodies[1].base_version_no).toBe(3)
+    })
+
+    it("words the notice without a number when the server gave none", async () => {
+      await startStale(null)
+
+      expect(screen.getByText("builds.editor.conflict.descriptionNoNumber")).toBeInTheDocument()
+    })
+
+    it("keeps an assistant edit that arrived during the save", async () => {
+      await openAt(3)
+      const base = apiRequestMock.getMockImplementation()!
+      let answer!: () => void
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        o?.method === "PUT"
+          ? new Promise<Response>((resolve) => {
+              answer = () => resolve(refused(9)())
+            })
+          : base(url, o)
+      )
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.header.updating")
+      act(() => chatProps.first!({ id: Number(AGENT_ID), name: "from assistant" }))
+
+      await act(async () => answer())
+
+      await screen.findByText("builds.editor.conflict.title")
+      expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument()
+      expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+    })
+
+    it.each([
+      ["declined", false],
+      ["accepted", true],
+    ])("Reload latest asks first and %s", async (_l, accept) => {
+      const { patch, bodies } = await startStale(9)
+      patch.current = { current_version_no: 9, name: "Latest name" }
+      const gets = () =>
+        apiRequestMock.mock.calls.filter(
+          ([u, o]) => String(u).endsWith(`/api/agents/${AGENT_ID}`) && !(o as { method?: string })?.method
+        ).length
+      const before = gets()
+      confirmSpy.mockReturnValue(accept)
+
+      fireEvent.click(screen.getByText("builds.editor.conflict.reload"))
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      if (!accept) {
+        expect(gets()).toBe(before)
+        expect(screen.getByText("builds.editor.conflict.title")).toBeInTheDocument()
+        expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+        return
+      }
+      await waitFor(() => expect(screen.getByDisplayValue("Latest name")).toBeInTheDocument())
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+      edit("again")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(bodies).toHaveLength(2))
+      expect(bodies[1].base_version_no).toBe(9)
+    })
+  })
+})

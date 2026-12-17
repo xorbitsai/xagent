@@ -197,10 +197,16 @@ def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
 
 
 def _normalized_updates(updates: dict[str, Any]) -> dict[str, Any]:
-    """``updates`` as :meth:`AgentStore.save_agent_fields` writes them."""
+    """``updates`` as :meth:`AgentStore.save_agent_fields` writes them.
+
+    Raises ``AgentLLMSettingsError`` for an invalid LLM setting.
+    """
     change = dict(updates)
     if "tool_categories" in change:
         change["tool_categories"] = normalize_tool_categories(change["tool_categories"])
+    for name in ("tool_choice", "reasoning_effort"):
+        if name in change:
+            change[name] = normalize_agent_llm_field(name, change[name])
     return change
 
 
@@ -706,7 +712,6 @@ class AgentStore:
         """
         if team_scope is _UNRESOLVED:
             team_scope = get_agent_team_scope(self.db, user_id)
-        change = _normalized_updates(updates)
 
         def validate(row: dict[str, Any], pending: dict[str, Any]) -> None:
             if "tool_choice" in pending:
@@ -766,20 +771,13 @@ class AgentStore:
         try:
             # Every requested field, changed or not, must be one callers may
             # write.
-            unknown_fields = set(change) - _AGENT_UPDATE_FIELDS
+            unknown_fields = set(updates) - _AGENT_UPDATE_FIELDS
             if unknown_fields:
                 raise ValueError(
                     "Unsupported agent update fields: "
                     f"{', '.join(sorted(unknown_fields))}"
                 )
-            if "tool_choice" in change:
-                change["tool_choice"] = normalize_agent_llm_field(
-                    "tool_choice", change["tool_choice"]
-                )
-            if "reasoning_effort" in change:
-                change["reasoning_effort"] = normalize_agent_llm_field(
-                    "reasoning_effort", change["reasoning_effort"]
-                )
+            change = _normalized_updates(updates)
             result = apply_agent_change(
                 self.db,
                 agent_id,

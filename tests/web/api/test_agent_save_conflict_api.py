@@ -2,7 +2,7 @@
 
 The rule is the rollback's (``check_base_version``): a version newer than the
 base, other than an ``initial`` one, refuses the save with 409. A save that
-restates all eight versioned fields with the agent's current content is
+restates every versioned field with the agent's current content is
 accepted anyway (see ``test_agent_save_resend_api.py``).
 """
 

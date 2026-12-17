@@ -28,6 +28,8 @@ FULL: dict[str, Any] = {
     "models": {"general": None, "small_fast": None, "visual": None, "compact": None},
     "knowledge_bases": [],
     "tool_categories": ["basic", "agent"],
+    "tool_choice": "default",
+    "reasoning_effort": "default",
 }
 DIFFERENT: dict[str, Any] = {
     "instructions": "other",
@@ -38,6 +40,8 @@ DIFFERENT: dict[str, Any] = {
     "models": {"general": 7},
     "knowledge_bases": ["docs"],
     "tool_categories": ["basic", "agent", "knowledge"],
+    "tool_choice": "auto",
+    "reasoning_effort": "off",
 }
 
 

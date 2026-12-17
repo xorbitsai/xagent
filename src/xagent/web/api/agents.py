@@ -247,7 +247,7 @@ class AgentUpdateRequest(BaseModel):
         description=(
             "The newest version number the editor saw; a newer version other "
             "than an initial one refuses the save with 409 version_conflict, "
-            "unless that version with this request applied to it is the "
+            "unless the base version with this request applied to it is the "
             "agent's current content."
         ),
     )
@@ -1695,6 +1695,13 @@ async def update_agent(
                 raise HTTPException(status_code=404, detail="Agent not found")
             agent = saved.agent
             written_version_no = saved.version_no
+        elif checked_version_no is not None:
+            # Nothing to write. The row was read before the number, so read it
+            # again: an older row must not be answered with a newer number.
+            db.expire(agent)
+            agent = store.get_owned_agent(user_id, agent_id, team_scope)
+            if agent is None:
+                raise HTTPException(status_code=404, detail="Agent not found")
 
         logger.info(f"Updated agent {agent_id} for user {current_user.id}")
         response_version_no = (

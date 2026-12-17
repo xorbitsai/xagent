@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from sqlalchemy import delete
 
+from xagent.web.models.agent import Agent
 from xagent.web.models.agent_version import AgentVersion
 from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_versions import VERSIONED_FIELDS, ConfigActor
@@ -144,6 +145,47 @@ def test_base_zero_is_409_when_the_agent_started_with_a_version() -> None:
     bob, agent_id = _owner_with_agent(1)
 
     assert _put(bob, agent_id, description="d", base_version_no=0).status_code == 409
+
+
+@pytest.mark.parametrize("meanwhile", ["changed back", "deleted"])
+def test_an_accepted_save_with_nothing_to_write_answers_with_the_current_row(
+    monkeypatch: pytest.MonkeyPatch, meanwhile: str
+) -> None:
+    """The row and the number in the answer must not be from different times:
+    the client's next save would overwrite the newer content unnoticed."""
+    bob, agent_id = _owner_with_agent(3)
+    theirs = _put(bob, agent_id, instructions="theirs")
+    owner_id = theirs.json()["user_id"]
+    check = AgentStore.check_save_base
+
+    def change_back_then_check(store: AgentStore, *args: Any) -> int:
+        with _direct_db_session() as db:
+            AgentStore(db).update_agent_fields(
+                owner_id,
+                agent_id,
+                {"instructions": "v3"},
+                actor=ConfigActor.system("test"),
+            )
+        version_no = check(store, *args)
+        if meanwhile == "deleted":
+            with _direct_db_session() as db:
+                db.execute(
+                    delete(AgentVersion).where(AgentVersion.agent_id == agent_id)
+                )
+                db.execute(delete(Agent).where(Agent.id == agent_id))
+                db.commit()
+        return version_no
+
+    monkeypatch.setattr(AgentStore, "check_save_base", change_back_then_check)
+
+    answer = _put(bob, agent_id, base_version_no=3)
+
+    if meanwhile == "deleted":
+        assert answer.status_code == 404, answer.text
+        return
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["instructions"] == "v3"
+    assert answer.json()["current_version_no"] == 5
 
 
 def test_a_base_above_the_newest_version_is_409_even_with_the_current_content() -> None:

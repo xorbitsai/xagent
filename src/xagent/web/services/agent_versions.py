@@ -20,7 +20,8 @@ The first two also write the ``config_operations`` rows of the change
 stale (:class:`VersionConflict`); :func:`apply_agent_change` calls it under
 the row lock when given ``base_version_no``; for a change given as a mapping
 it calls :func:`check_save_base_version` instead, which also accepts a stale
-base when the save would leave the agent's content as it is.
+base when the base version with the change applied to it is the agent's
+current content.
 
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
@@ -413,15 +414,18 @@ def _base_content(
     ``initial`` version, which its first recorded write stores as version 1.
     ``None`` when there is no such version. A failed read propagates.
     """
-    query = select(_VERSIONS.c.content).where(_VERSIONS.c.agent_id == int(agent_id))
-    if int(base_version_no) == 0:
-        query = query.where(
-            _VERSIONS.c.version_no == 1, _VERSIONS.c.kind == _INITIAL_VERSION_KIND
-        )
-    else:
-        query = query.where(_VERSIONS.c.version_no == int(base_version_no))
-    row = db.execute(query).first()
-    return dict(row.content) if row is not None else None
+    version_no = int(base_version_no)
+    if version_no == 0:
+        version_no = 1
+        first_kind = db.execute(
+            select(_VERSIONS.c.kind).where(
+                _VERSIONS.c.agent_id == int(agent_id),
+                _VERSIONS.c.version_no == version_no,
+            )
+        ).scalar_one_or_none()
+        if first_kind != _INITIAL_VERSION_KIND:
+            return None
+    return version_content(db, agent_id, version_no)
 
 
 def check_save_base_version(

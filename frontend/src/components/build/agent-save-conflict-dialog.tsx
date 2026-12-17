@@ -27,8 +27,8 @@ interface AgentSaveConflictDialogProps {
 /**
  * Shown when Update was refused because the agent changed after the page
  * loaded it (another tab, another person, the system). The user's edits are
- * untouched; the two ways out are to keep editing (the next Update is refused
- * again) or to reload the latest content.
+ * untouched; the two ways out are to keep editing (the next Update is usually
+ * refused again) or to reload the latest content.
  */
 export function AgentSaveConflictDialog({
   open,

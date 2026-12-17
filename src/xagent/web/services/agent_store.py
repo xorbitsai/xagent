@@ -707,7 +707,8 @@ class AgentStore:
         ``base_version_no`` is passed to ``apply_agent_change``; a stale one
         raises ``VersionConflict`` after the session is rolled back, unless
         ``updates`` applied to the base version gives the agent's current
-        content (see ``check_save_base_version``). Returns the agent with the version number this write recorded.
+        content (see ``check_save_base_version``). Returns the agent with the
+        version number this write recorded.
         """
         if team_scope is _UNRESOLVED:
             team_scope = get_agent_team_scope(self.db, user_id)

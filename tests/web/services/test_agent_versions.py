@@ -2525,19 +2525,74 @@ def test_stale_base_that_restates_the_current_content_is_accepted(
         assert agent_versions.check_save_base_version(db, agent_id, 1, content) == 2
 
 
+@pytest.mark.parametrize("base", [0, 1])
 def test_a_failed_read_of_the_base_version_propagates(
-    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+    sessions: sessionmaker[Session], base: int
 ) -> None:
     """It is not taken as "no such version", which would report a conflict."""
 
-    def fail(*_args: Any) -> None:
-        raise OperationalError("select", {}, Exception("read failed"))
+    def fail_base_read(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+        sql = " ".join(statement.split())
+        if sql.startswith(
+            ("SELECT agent_versions.content", "SELECT agent_versions.kind")
+        ):
+            raise OperationalError(statement, parameters, Exception("read failed"))
 
     with sessions() as db:
         agent_id, _content = _stale_agent(db)
-        monkeypatch.setattr(agent_versions, "_base_content", fail)
-        with pytest.raises(OperationalError):
-            agent_versions.check_save_base_version(db, agent_id, 1, {})
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", fail_base_read)
+        try:
+            with pytest.raises(OperationalError):
+                agent_versions.check_save_base_version(db, agent_id, base, {})
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_base_read)
+
+
+@pytest.mark.parametrize(("base", "first_kind"), [(0, "initial"), (1, "create")])
+def test_the_base_version_is_read_from_the_agent_being_saved(
+    sessions: sessionmaker[Session], base: int, first_kind: str
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        other_kind = "create" if first_kind == "initial" else "initial"
+        other_id = _agent(db, user_id, "other", instructions="other")
+        _version_row(db, other_id, 1, other_kind)
+        agent_id = _agent(db, user_id)
+        _version_row(db, agent_id, 1, first_kind)
+        _version_row(db, agent_id, 2, "save")
+
+        assert agent_versions.check_save_base_version(db, agent_id, base, {}) == 2
+
+
+def test_base_zero_without_an_initial_version_is_not_taken_as_empty_content(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        agent_id = _agent(db, _user(db), instructions=None, tool_categories=[])
+        _version_row(db, agent_id, 1, "create")
+        content = _row_content(db, agent_id)
+        empty = {f for f in EMPTY_EQUIVALENT if not content[f]}
+        assert empty
+        sent = {f: v for f, v in content.items() if f not in empty}
+
+        with pytest.raises(agent_versions.VersionConflict):
+            agent_versions.check_save_base_version(db, agent_id, 0, sent)
+
+
+def test_an_invalid_llm_setting_rolls_the_session_back(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        user_id = _user(db)
+        agent_id = _agent(db, user_id)
+        db.execute(select(Agent.id)).first()
+        assert db.in_transaction()
+
+        with pytest.raises(ValueError):
+            _save(db, user_id, agent_id, {"tool_choice": "AUTO"})
+
+        assert not db.in_transaction()
 
 
 @pytest.mark.parametrize("changed_since", [False, True])
@@ -2699,7 +2754,9 @@ def test_concurrent_writes_with_the_same_base_refuse_the_second(
 
 
 @pytest.mark.postgresql
-@pytest.mark.parametrize("second_content", ["same as the first", "different"])
+@pytest.mark.parametrize(
+    "second_content", ["same as the first", "only the changed field", "different"]
+)
 def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates_the_first(
     pg_sessions: sessionmaker[Session], second_content: str
 ) -> None:
@@ -2711,11 +2768,11 @@ def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates
         agent_id = _agent(db, user_id)
         _save(db, user_id, agent_id, {"instructions": "earlier save"})
         first = {**_row_content(db, agent_id), "instructions": "first"}
-    second = (
-        first
-        if second_content == "same as the first"
-        else {**first, "instructions": "second"}
-    )
+    second = {
+        "same as the first": first,
+        "only the changed field": {"instructions": "first"},
+        "different": {**first, "instructions": "second"},
+    }[second_content]
 
     first_locked = threading.Event()
     errors: list[BaseException] = []
@@ -2756,7 +2813,7 @@ def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates
 
     assert versions == [(1, "initial"), (2, "save"), (3, "save")]
     assert stored == "first"
-    if second_content == "same as the first":
+    if second_content != "different":
         assert errors == []
     else:
         assert len(errors) == 1

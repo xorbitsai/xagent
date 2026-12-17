@@ -16,8 +16,8 @@ from ...providers.vector_store.lancedb import (
 from ..model.embedding import BaseEmbedding, DashScopeEmbedding
 from ..model.embedding.adapter import create_embedding_adapter
 from ..model.model import EmbeddingModelConfig
+from ..model.public_requests import exceptions as model_request_exceptions
 from ..model.public_requests import (
-    exceptions as model_request_exceptions,
     model_request_budget,
 )
 from ..tools.core.RAG_tools.LanceDB.schema_manager import _safe_close_table

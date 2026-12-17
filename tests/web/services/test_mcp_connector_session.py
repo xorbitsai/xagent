@@ -8,6 +8,7 @@ connection each hands to the MCP loader.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -296,7 +297,7 @@ async def test_builtin_oauth_connector_starts_with_the_users_token(
 
 
 @pytest.mark.asyncio
-async def test_plain_stdio_connector_fingerprint_matches_4218_endpoint_algorithm(
+async def test_plain_stdio_connector_fingerprint_covers_the_launch_arguments(
     db_users, monkeypatch
 ):
     db, user, _ = db_users
@@ -304,9 +305,18 @@ async def test_plain_stdio_connector_fingerprint_matches_4218_endpoint_algorithm
 
     connection = await _assert_task_parity(db, user, server, monkeypatch)
 
-    expected = hashlib.sha256(f"stdio\n{server.command}".encode()).hexdigest()
+    launch = json.dumps(
+        [connection["command"], connection["args"], None],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    expected = hashlib.sha256(f"stdio\n{launch}".encode()).hexdigest()
     assert connection["command"] == server.command
     assert mcp_adapter_connection_fingerprint(connection) == expected
+    # ``args`` select the server the launcher starts, so editing them is a
+    # different connection identity even on the same row.
+    changed = {**connection, "args": [*connection["args"], "--different-target"]}
+    assert mcp_adapter_connection_fingerprint(changed) != expected
 
 
 @pytest.mark.asyncio

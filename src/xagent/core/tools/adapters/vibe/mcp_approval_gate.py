@@ -67,10 +67,20 @@ incorrectness rather than an error.
    values under those keyword names, and :class:`MCPApprovalReplayContext`
    publishes them inside the replayed call. Both default to ``None`` and stay
    ``None`` when the wrapped adapter could not prove them (legacy or missing
-   evidence); a host must compare the values against its frozen row and keep the
-   one-time approval path on a mismatch or missing proof, never infer identity
-   from the model-facing ``tool_name``. Hooks that accept neither keyword keep
-   the previous call shape for backward compatibility.
+   evidence). The core binds these values from what the target reports at
+   resume time, not from anything captured when the call paused, so a rebuilt
+   target presents the identity it would actually dispatch on.
+
+   A host must compare the live values with its frozen row before it invokes
+   the replay executor. **A known mismatch is rejected there**: the host must
+   not invoke the executor, and must not treat the mismatch as the ordinary
+   one-time approval case. Return the interaction to approval for the current
+   connection instead of reusing the earlier decision. Missing proof
+   (``None``) is different: the adapter could not establish a definite
+   identity, so the host keeps that call on the one-time approval path and
+   must not infer identity from the model-facing ``tool_name``. Hooks that
+   accept neither keyword keep the previous call shape for backward
+   compatibility.
 
    The gate also binds the authorized ``adapter_connection_fingerprint`` across
    the dispatch it covers, for the initial allow and for replay, and the MCP
@@ -78,7 +88,8 @@ incorrectness rather than an error.
    A 401 retry that refreshes credentials for the *same* transport/endpoint
    keeps the fingerprint and is allowed; a retry or resume that would dispatch
    on a replacement endpoint is refused instead of succeeding on a connection
-   no decision covered. When the adapter cannot prove an identity, the value is
+   no decision covered. That refusal only stops the dispatch; it never grants
+   or renews approval. When the adapter cannot prove an identity, the value is
    ``None`` and the host remains responsible for keeping that call on the
    one-time approval path.
 

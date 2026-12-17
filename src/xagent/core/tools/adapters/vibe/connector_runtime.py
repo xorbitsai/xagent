@@ -7,6 +7,8 @@ web runtime services can use the same connector identity and error shape.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Mapping
@@ -70,11 +72,48 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
-# Transports whose executable endpoint is a command. Everything else the
-# session layer accepts (``sse``, ``streamable_http``, ``websocket``) executes a
-# URL, so endpoint selection must follow the active transport rather than
-# whichever field happens to be present.
-_COMMAND_TRANSPORTS = frozenset({"stdio"})
+def _stdio_launch_identity(command: str, args: object, cwd: object) -> str | None:
+    """Canonical, non-secret launch identity of a stdio connection.
+
+    ``command``, the ordered ``args`` and ``cwd`` decide which server process
+    the launcher starts. The fields are encoded as one JSON array so their
+    boundaries are explicit: ``["a b"]`` and ``["a", "b"]`` cannot collide, and
+    a list and a tuple of the same strings produce the same digest.
+
+    ``None`` (or an absent key) means the default: no arguments, inherited
+    working directory. A raw string ``args`` is a sequence of characters, not
+    an argv, and a non-string entry or a non-path ``cwd`` cannot be proven to
+    be what the launcher receives, so all of those return ``None`` and the
+    caller falls back to one-time approval.
+    """
+    if args is None:
+        normalized_args: list[str] = []
+    elif isinstance(args, (list, tuple)):
+        normalized_args = []
+        for argument in args:
+            if not isinstance(argument, str):
+                return None
+            normalized_args.append(argument)
+    else:
+        return None
+    if cwd is None:
+        normalized_cwd: str | None = None
+    elif isinstance(cwd, str):
+        normalized_cwd = cwd
+    elif isinstance(cwd, os.PathLike):
+        try:
+            normalized_cwd = os.fspath(cwd)
+        except TypeError:
+            return None
+        if not isinstance(normalized_cwd, str):
+            return None
+    else:
+        return None
+    return json.dumps(
+        [command, normalized_args, normalized_cwd],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def mcp_adapter_connection_fingerprint(
@@ -84,39 +123,49 @@ def mcp_adapter_connection_fingerprint(
 
     The fingerprint is derived only from the adapter's retained connection
     mapping -- never from a fresh database read or model arguments -- and is
-    computed from the active transport and the endpoint that transport runs:
+    computed from the active transport and what that transport runs:
 
-    * ``stdio`` hashes the ``command``. A connector row edited from a remote
-      transport to stdio can keep a stale ``url``; the command is what runs,
-      so the command -- not the leftover URL -- is the identity.
+    * ``stdio`` hashes the launch identity: ``command``, the ordered ``args``
+      and ``cwd``. ``args`` are editable on the connector row and select the
+      package or entry point the launcher starts, so two rows that differ only
+      in ``args`` are different servers, not the same identity. A connector
+      row edited from a remote transport to stdio can keep a stale ``url``;
+      the launch identity, not the leftover URL, is what runs.
     * A remote transport (``sse``, ``streamable_http``, ``websocket``) hashes
       the ``url``.
 
-    Header values, ``env`` values, auth configuration, refresh callbacks and
-    tool arguments are excluded entirely, so rotating a credential carried in
-    a header or an environment variable keeps the same identity and a host can
-    keep an allow rule across that refresh.
+    Header values, ``env`` values, auth configuration, refresh callbacks, tool
+    arguments and stdio fields that do not select the server process
+    (``encoding``, ``encoding_error_handler``, ``session_kwargs``,
+    ``sandbox_required``) are excluded entirely, so rotating a credential
+    carried in a header or an environment variable keeps the same identity and
+    a host can keep an allow rule across that refresh.
 
-    The endpoint string itself is hashed **verbatim**, so a credential
-    embedded in the endpoint (``user:password@host`` or a ``?token=`` query
-    parameter on a remote URL) participates in the digest: rotating it changes
-    the identity and falls back to one-time approval. This is intentionally
-    different from an excluded header/env credential. No raw value is ever
-    emitted; a caller sees only the digest, or ``builtin:<app_id>``.
+    The endpoint and launch strings themselves are hashed **verbatim**, so a
+    credential embedded in the endpoint (``user:password@host`` or a ``?token=``
+    query parameter on a remote URL) participates in the digest: rotating it
+    changes the identity and falls back to one-time approval. This is
+    intentionally different from an excluded header/env credential. No raw
+    value is ever emitted; a caller sees only the digest, or ``builtin:<app_id>``.
 
     * A builtin OAuth connection carries ``BUILTIN_OAUTH_APP_ID_KEY`` set by the
       host config builder from the resolved catalog app; its fingerprint is
       ``builtin:<catalog app_id>``, matching the standing allow-rule contract.
-    * Every other connection hashes ``transport + "\n" + endpoint`` exactly as
-      the host policy expects. Missing or malformed transport/endpoint evidence
-      returns ``None`` so callers fail closed to one-time approval.
+    * Every other connection hashes the active transport plus its endpoint (a
+      remote ``url``) or canonical launch array (stdio). Missing or malformed
+      transport/endpoint/launch evidence -- including stdio ``args`` that are
+      not a list/tuple of strings -- returns ``None`` so callers fail closed to
+      one-time approval.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must select the
-    endpoint by the same active transport. The staged ``xagent-saas`` approval
-    ledger (``xorbitsai/xagent-saas#4218``) hashes the stored ``url`` and needs
-    that follow-up: after a remote-to-stdio edit the row can retain the old URL,
-    so its digest would not match a freshly built adapter.
+    endpoint by the same active transport and hash the same stdio launch fields
+    (``command``, ordered ``args`` and ``cwd``). The staged ``xagent-saas``
+    approval ledger (``xorbitsai/xagent-saas#4218``) hashes the stored ``url``
+    first and needs that follow-up: after a remote-to-stdio edit the row can
+    retain the old URL, and an ``args`` edit is invisible to a command-only
+    digest, so either case would not match a freshly built adapter until the
+    host shares this algorithm.
     """
 
     if not isinstance(connection, Mapping):
@@ -132,12 +181,22 @@ def mcp_adapter_connection_fingerprint(
     transport = connection.get("transport")
     if not isinstance(transport, str) or not transport.strip():
         return None
-    endpoint = connection.get(
-        "command" if transport.strip() in _COMMAND_TRANSPORTS else "url"
-    )
-    if not isinstance(endpoint, str) or not endpoint.strip():
-        return None
-    return hashlib.sha256(f"{transport}\n{endpoint}".encode()).hexdigest()
+    if transport.strip() == "stdio":
+        command = connection.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        launch = _stdio_launch_identity(
+            command, connection.get("args"), connection.get("cwd")
+        )
+        if launch is None:
+            return None
+        digest_input = f"{transport}\n{launch}"
+    else:
+        url = connection.get("url")
+        if not isinstance(url, str) or not url.strip():
+            return None
+        digest_input = f"{transport}\n{url}"
+    return hashlib.sha256(digest_input.encode()).hexdigest()
 
 
 @dataclass(frozen=True, order=True)

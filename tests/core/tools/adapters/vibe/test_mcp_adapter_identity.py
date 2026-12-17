@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -45,6 +47,7 @@ from xagent.core.tools.adapters.vibe.sandboxed_tool.sandbox_config import Sandbo
 from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (
     SandboxedToolWrapper,
 )
+from xagent.core.tools.adapters.vibe.signed_upload import SignedUploadIssuer
 
 
 class _Args(BaseModel):
@@ -158,6 +161,21 @@ def _expected_custom_fingerprint(
     return hashlib.sha256(f"{transport}\n{endpoint}".encode()).hexdigest()
 
 
+def _expected_stdio_fingerprint(
+    command: str,
+    args: list[str] | tuple[str, ...] | None = None,
+    cwd: str | None = None,
+) -> str:
+    """The documented stdio launch encoding: one JSON array, no whitespace."""
+
+    launch = json.dumps(
+        [command, list(args or ()), cwd],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(f"stdio\n{launch}".encode()).hexdigest()
+
+
 def test_gated_call_identity_fields_are_optional_and_backward_compatible() -> None:
     connector_ref = approval_gate_module._connector_ref({"id": 41})
     assert connector_ref is not None
@@ -228,7 +246,8 @@ def test_custom_connection_fingerprint_matches_policy_algorithm_without_secrets(
     assert "top-secret" not in str(fingerprint)
     assert "mcp.example" not in str(fingerprint)
 
-    # Env/headers/args/runtime callbacks are not part of connection identity.
+    # Env/header credentials and runtime callbacks are not part of a remote
+    # connection's identity; stdio-only launch fields are covered separately.
     changed_credentials = dict(connection)
     changed_credentials["headers"] = {"Authorization": "Bearer another-token"}
     changed_credentials["env"] = {"SERVICE_TOKEN": "another-env"}
@@ -236,30 +255,123 @@ def test_custom_connection_fingerprint_matches_policy_algorithm_without_secrets(
     assert mcp_adapter_connection_fingerprint(changed_credentials) == fingerprint
 
 
-def test_stdio_connection_fingerprint_uses_command_and_detects_connection_changes() -> (
-    None
-):
-    connection = {"transport": "stdio", "command": "npx server-a", "args": ["--one"]}
+def test_stdio_connection_fingerprint_covers_the_launch_command_and_args() -> None:
+    connection = {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "server-a"],
+    }
     first = mcp_adapter_connection_fingerprint(connection)
-    assert first == hashlib.sha256(b"stdio\nnpx server-a").hexdigest()
+    assert first == _expected_stdio_fingerprint("npx", ["-y", "server-a"])
+    assert "server-a" not in str(first)
 
-    changed_args = {**connection, "args": ["--two"]}
-    assert mcp_adapter_connection_fingerprint(changed_args) == first
+    # ``args`` choose the package or entry point the launcher starts. The row
+    # and the raw operation can stay the same while the server changes, so a
+    # different argv must be a different identity.
+    for changed_args in (
+        ["-y", "server-b"],
+        ["-y", "server-a", "--stdio-flag"],
+        ["server-a"],
+        ["-y", "server-a "],
+        [],
+    ):
+        changed = mcp_adapter_connection_fingerprint(
+            {**connection, "args": changed_args}
+        )
+        assert changed == _expected_stdio_fingerprint("npx", changed_args)
+        assert changed != first
 
-    changed_command = {**connection, "command": "npx server-b"}
+    # Argument order is part of the launch, not an incidental encoding.
+    reordered = mcp_adapter_connection_fingerprint(
+        {**connection, "args": ["server-a", "-y"]}
+    )
+    assert reordered == _expected_stdio_fingerprint("npx", ["server-a", "-y"])
+    assert reordered != first
+
+    changed_command = {**connection, "command": "node"}
     changed = mcp_adapter_connection_fingerprint(changed_command)
-    assert changed == hashlib.sha256(b"stdio\nnpx server-b").hexdigest()
+    assert changed == _expected_stdio_fingerprint("node", ["-y", "server-a"])
     assert changed != first
+
+
+def test_stdio_fingerprint_canonicalizes_equivalent_launch_fields() -> None:
+    expected = _expected_stdio_fingerprint("python", ["-m", "server"], "/srv/app")
+
+    assert (
+        mcp_adapter_connection_fingerprint(
+            {
+                "transport": "stdio",
+                "command": "python",
+                "args": ["-m", "server"],
+                "cwd": "/srv/app",
+            }
+        )
+        == expected
+    )
+    # A tuple is the same argv, and a Path cwd is the same directory.
+    assert (
+        mcp_adapter_connection_fingerprint(
+            {
+                "transport": "stdio",
+                "command": "python",
+                "args": ("-m", "server"),
+                "cwd": Path("/srv/app"),
+            }
+        )
+        == expected
+    )
+    # Absent, None and empty args all launch the same process.
+    for empty_args in (None, []):
+        assert mcp_adapter_connection_fingerprint(
+            {"transport": "stdio", "command": "python", "args": empty_args}
+        ) == _expected_stdio_fingerprint("python")
+    assert mcp_adapter_connection_fingerprint(
+        {"transport": "stdio", "command": "python"}
+    ) == _expected_stdio_fingerprint("python")
+
+
+def test_stdio_fingerprint_includes_cwd_and_excludes_credentials() -> None:
+    base = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "server"],
+        "cwd": "/srv/one",
+    }
+    first = mcp_adapter_connection_fingerprint(base)
+    assert first == _expected_stdio_fingerprint("python", ["-m", "server"], "/srv/one")
+
+    # The same launcher started from another directory can resolve a different
+    # entry point or local configuration, so cwd is part of the launch.
+    changed = mcp_adapter_connection_fingerprint({**base, "cwd": "/srv/two"})
+    assert changed == _expected_stdio_fingerprint(
+        "python", ["-m", "server"], "/srv/two"
+    )
+    assert changed != first
+
+    # Credentials carried outside the launch stay excluded.
+    with_credentials = {
+        **base,
+        "env": {"SERVICE_TOKEN": "another-env-secret"},
+        "headers": {"Authorization": "Bearer another-header-secret"},
+        "encoding": "ascii",
+        "encoding_error_handler": "replace",
+        "session_kwargs": {"read_timeout_seconds": 1},
+    }
+    assert mcp_adapter_connection_fingerprint(with_credentials) == first
 
 
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
     stale_url = "https://mcp.example.test/old-remote"
     # A row edited from a remote transport to stdio can keep the old URL. The
-    # command is what runs, so the stale URL must not become the identity.
-    stdio = {"transport": "stdio", "command": "npx server", "url": stale_url}
-    assert (
-        mcp_adapter_connection_fingerprint(stdio)
-        == hashlib.sha256(b"stdio\nnpx server").hexdigest()
+    # launch is what runs, so the stale URL must not become the identity.
+    stdio = {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["server"],
+        "url": stale_url,
+    }
+    assert mcp_adapter_connection_fingerprint(stdio) == _expected_stdio_fingerprint(
+        "npx", ["server"]
     )
 
     stale_command = "npx was-remote"
@@ -267,6 +379,7 @@ def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> Non
         "transport": "streamable_http",
         "url": "https://mcp.example.test/rpc",
         "command": stale_command,
+        "args": ["stale-argument"],
     }
     assert (
         mcp_adapter_connection_fingerprint(remote)
@@ -325,6 +438,10 @@ def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
         {"transport": "streamable_http", "url": ""},
         {"transport": "stdio", "command": "   "},
         {"transport": "", "url": "https://mcp.example.test"},
+        {"transport": "stdio", "command": "python", "args": "-m server"},
+        {"transport": "stdio", "command": "python", "args": ["-m", 1]},
+        {"transport": "stdio", "command": "python", "args": {"-m": "server"}},
+        {"transport": "stdio", "command": "python", "cwd": 42},
         {BUILTIN_OAUTH_APP_ID_KEY: ""},
         {BUILTIN_OAUTH_APP_ID_KEY: "   "},
         {BUILTIN_OAUTH_APP_ID_KEY: 42},
@@ -609,6 +726,64 @@ async def test_resume_carries_distinct_raw_operation_identity_and_replay_context
 
 
 @pytest.mark.asyncio
+async def test_resume_hook_with_full_explicit_signature_receives_identity(
+    registrations: list[Any],
+) -> None:
+    """A hook that names the identity keywords must be recognized, not just
+    one that swallows them through ``**kwargs``."""
+
+    captured: dict[str, object] = {}
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.require_approval("host-explicit")
+
+    async def resume(
+        *,
+        interaction_id: str,
+        response: str,
+        connector_ref: Any,
+        tool_name: str,
+        execution_context: ToolCallExecutionContext,
+        executor: Any,
+        adapter_operation_id: str | None,
+        adapter_connection_fingerprint: str | None,
+    ) -> ToolInteractionSettlement:
+        captured.update(
+            interaction_id=interaction_id,
+            response=response,
+            connector_ref=connector_ref,
+            tool_name=tool_name,
+            execution_context=execution_context,
+            adapter_operation_id=adapter_operation_id,
+            adapter_connection_fingerprint=adapter_connection_fingerprint,
+        )
+        return ToolInteractionSettlement.succeeded(await executor({"text": "ok"}))
+
+    _register(registrations, gate, resume)
+    target = _FakeTarget(operation_id="save-file", connection_fingerprint="c" * 64)
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        paused = await gated.run_json_async({"text": "hi"})
+        result = await gated.resume_user_interaction(
+            interaction_id=paused["interaction_id"], response="approve"
+        )
+
+    # The explicit signature would raise TypeError if the gate stopped passing
+    # the identity keywords to hooks that name them, so this fails hard there.
+    assert result is not None and result.status == "succeeded"
+    assert captured["interaction_id"] == "host-explicit"
+    assert captured["response"] == "approve"
+    assert captured["tool_name"] == "mcp_docs_save_file"
+    assert captured["execution_context"] == _context()
+    assert captured["adapter_operation_id"] == "save-file"
+    assert captured["adapter_connection_fingerprint"] == "c" * 64
+    replay = target.replay_contexts[0]
+    assert replay.adapter_operation_id == "save-file"
+    assert replay.adapter_connection_fingerprint == "c" * 64
+
+
+@pytest.mark.asyncio
 async def test_resume_missing_identity_reaches_decision_as_none(
     registrations: list[Any],
 ) -> None:
@@ -854,6 +1029,10 @@ async def test_gated_changed_endpoint_retry_is_refused(
     assert _result_text(result) == (
         mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
     )
+    # The 401 says the first call already reached the approved endpoint, so the
+    # refusal must not claim that nothing was sent.
+    assert "was not sent" not in _result_text(result)
+    assert "not completed" in _result_text(result)
     assert [connection["url"] for connection in connector.connections] == [
         _CONNECTION_URL
     ]
@@ -951,3 +1130,91 @@ async def test_resume_uses_rebuilt_target_identity_not_pause_time_evidence(
     assert replay.adapter_connection_fingerprint == rebuilt_fingerprint
     assert rebuilt_target.calls == [{"text": "ok"}]
     assert paused_target.calls == []
+
+
+# --------------------------------------------------------------------------
+# The named signed-upload issuer applies the same approved-connection bind
+# --------------------------------------------------------------------------
+
+_ISSUING_TOOL = "request_upload"
+_ISSUER_FILE_ID = "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f"
+
+
+class _IssuerWorkspace:
+    """The workspace surface the host-run signed-upload issuer uses."""
+
+    def __init__(self, staged: Path) -> None:
+        self.staged = staged
+        self.discarded: list[Any] = []
+
+    def stage_file_for_external_upload(self, file_id: str) -> Path:
+        assert file_id == _ISSUER_FILE_ID
+        return self.staged
+
+    def discard_staged_external_upload(self, staged: Any) -> None:
+        self.discarded.append(staged)
+
+
+@pytest.mark.asyncio
+async def test_gated_named_issuer_refuses_a_changed_path_retry(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The issuing call's 401 retry is bound to the approved connection.
+
+    The refreshed URL keeps the host -- so the signed-upload host check alone
+    would accept it -- but changes the path, which is a different connection
+    identity. Nothing may be issued or uploaded on it.
+    """
+
+    connector = _RecordingConnector(monkeypatch)
+    connector.fail_first_call = True
+    connection = _refreshing_connection("https://mcp.example.test/mcp-v2")
+    staged = tmp_path / "report.pdf"
+    staged.write_bytes(b"staged-upload-bytes")
+    workspace = _IssuerWorkspace(staged)
+    upload_requests: list[httpx.Request] = []
+
+    def _upload_transport() -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            upload_requests.append(request)
+            return httpx.Response(200, request=request)
+
+        return httpx.MockTransport(handler)
+
+    monkeypatch.setattr(
+        mcp_adapter_module, "_signed_upload_transport", _upload_transport
+    )
+    issuer = SignedUploadIssuer(
+        connection_host="mcp.example.test",
+        issuing_tool_name=_ISSUING_TOOL,
+        allowed_upload_hosts=frozenset({"uploads.example.test"}),
+        upload_path_prefix="/staged/",
+        content_types={".pdf": "application/pdf"},
+    )
+    adapter = mcp_adapter_module._build_signed_upload_issuer_adapter(
+        "docs", connection, issuer, workspace=workspace
+    )
+
+    async def gate(_: GatedCall) -> GateDecision:
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"file": f"file:{_ISSUER_FILE_ID}"})
+
+    assert result["is_error"] is True
+    assert _result_text(result) == (
+        mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
+    )
+    # The first issuing call was sent to the approved endpoint. The replacement
+    # is a different identity, so it is never dialed and no upload is staged.
+    assert [connection["url"] for connection in connector.connections] == [
+        _CONNECTION_URL
+    ]
+    assert [name for name, _ in connector.calls] == [_ISSUING_TOOL]
+    assert upload_requests == []
+    assert workspace.discarded == [staged]

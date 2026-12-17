@@ -839,9 +839,13 @@ _SIGNED_UPLOAD_EXPIRY_MARGIN = timedelta(seconds=5)
 _SIGNED_UPLOAD_ERROR_TEXT_MAX_CHARS = 200
 # A gated call authorized one connection identity. A credential refresh that
 # keeps the transport and endpoint is the same identity and may proceed; a
-# replacement connection is a different connector and is not sent.
+# replacement connection is a different connector, and the call is not
+# completed on it. "Not completed" is deliberate: this refusal is also reached
+# on a 401 retry after the first call was already sent to the approved
+# endpoint, so it must not claim that nothing reached any endpoint.
 _APPROVED_CONNECTION_CHANGED_MESSAGE = (
-    "The connector connection changed after this call was approved, so it was not sent."
+    "The connector connection changed after this call was approved, so the "
+    "call was not completed."
 )
 _SIGNED_UPLOAD_FILE_UNAVAILABLE_MESSAGE = "The attached file is no longer available."
 _SIGNED_UPLOAD_UNTRUSTED_CONNECTOR_MESSAGE = "Upload refused: untrusted connector."
@@ -2650,9 +2654,9 @@ class MCPToolAdapter(AbstractBaseTool):
         Computed live from the adapter's retained connection mapping, so a
         connection edit the adapter sees is reflected immediately and no fresh
         database lookup can substitute the configured row for the live adapter.
-        The endpoint is selected by the active transport (``command`` for
-        stdio, ``url`` for a remote transport), so a stale field on the mapping
-        cannot stand in for the connection that runs.
+        The endpoint is selected by the active transport, and a stdio launch
+        hashes its command, ordered args and cwd, so neither a stale field nor
+        an edited launch argument can stand in for the connection that runs.
 
         A gated dispatch is constrained to this value, including an auth retry
         and a resumed replay: :meth:`_unapproved_connection_result` refuses a

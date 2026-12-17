@@ -3550,6 +3550,22 @@ const zh = {
         optimizeSuccess: "优化指令成功",
         charCount: "字符数：{count}",
       },
+      toolChoice: {
+        label: "工具使用",
+        default: {
+          title: "默认",
+          description: "由平台决定（目前总是调用工具）",
+        },
+        required: {
+          title: "总是调用工具",
+          description: "每一轮都强制调用工具",
+        },
+        auto: {
+          title: "由模型决定",
+          description: "模型自行决定是否调用工具",
+        },
+        autoHelp: "模型可能直接用纯文本回答，而不调用答复工具。纯文本回答会在结束时一次性显示，而不是逐字流式输出。",
+      },
       executionMode: {
         label: "执行模式",
         unset: "默认",

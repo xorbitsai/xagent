@@ -3557,6 +3557,22 @@ Build when you need.`,
         optimizeSuccess: "Instructions optimized successfully",
         charCount: "Characters: {count}",
       },
+      toolChoice: {
+        label: "Tool use",
+        default: {
+          title: "Default",
+          description: "Platform decides (currently always calls a tool)",
+        },
+        required: {
+          title: "Always call a tool",
+          description: "Force a tool call on every turn",
+        },
+        auto: {
+          title: "Let the model decide",
+          description: "Model chooses whether to call a tool",
+        },
+        autoHelp: "The model may answer in plain text instead of calling the answer tool. A plain-text answer appears all at once at the end instead of streaming.",
+      },
       executionMode: {
         label: "Execution Mode",
         unset: "Default",

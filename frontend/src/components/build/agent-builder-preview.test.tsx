@@ -177,7 +177,8 @@ vi.mock("@/components/build/build-file-preview-sheet", () => ({
 import { AgentBuilder } from "./agent-builder"
 
 let storedToolCategories: string[] = ["ssh"]
-let putBody: { tool_categories?: string[] } | undefined
+let putBody: { tool_categories?: string[]; tool_choice?: string } | undefined
+let storedToolChoice: string | null = null
 let availableTools: unknown[] = []
 let selectedTemplateId: string | null = null
 let savedPreview: Record<string, unknown> | null = null
@@ -201,6 +202,7 @@ describe("AgentBuilder preview", () => {
   beforeEach(() => {
     storedToolCategories = ["ssh"]
     putBody = undefined
+    storedToolChoice = null
     availableTools = []
     selectedTemplateId = null
     savedPreview = null
@@ -258,6 +260,7 @@ describe("AgentBuilder preview", () => {
               description: "Saved description",
               instructions: "Saved instructions",
               execution_mode: "balanced",
+              tool_choice: storedToolChoice,
               suggested_prompts: [],
               visibility: "team",
               team_id: null,
@@ -401,6 +404,64 @@ describe("AgentBuilder preview", () => {
     fireEvent.click(screen.getByText("send-preview-message"))
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2))
     expect(apiRequestMock.mock.calls.filter(([url]) => url.endsWith("/api/chat/task/create"))).toHaveLength(2)
+  })
+
+  describe("tool use setting", () => {
+    const pressed = (value: string) =>
+      screen.getByTestId(`tool-choice-${value}`).getAttribute("aria-pressed")
+
+    it("shows Default for a null agent value and keeps a stored value", async () => {
+      const first = render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      expect(pressed("default")).toBe("true")
+      expect(pressed("auto")).toBe("false")
+      first.unmount()
+
+      storedToolChoice = "auto"
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      expect(pressed("auto")).toBe("true")
+      expect(screen.getByText("builds.configForm.toolChoice.autoHelp")).toBeInTheDocument()
+    })
+
+    it("sends the selected value in the preview and save payloads, and Default as 'default'", async () => {
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+
+      fireEvent.click(screen.getByText("send-preview-message"))
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/chat/task/create"))).toBe(true)
+      })
+      const createCall = apiRequestMock.mock.calls.find(([url]) => String(url).endsWith("/api/chat/task/create"))
+      expect(JSON.parse(createCall?.[1]?.body as string).agent_config.tool_choice).toBe("auto")
+
+      const updateButton = screen.getByRole("button", { name: "builds.editor.header.update" })
+      await waitFor(() => expect(updateButton).not.toBeDisabled())
+      fireEvent.click(updateButton)
+      await waitFor(() => expect(putBody).toBeDefined())
+      expect(putBody?.tool_choice).toBe("auto")
+    })
+
+    it("sends 'default' on save and null in the preview when left at Default", async () => {
+      storedToolChoice = "required"
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByDisplayValue("Existing SSH agent")
+      fireEvent.click(screen.getByTestId("tool-choice-default"))
+
+      fireEvent.click(screen.getByText("send-preview-message"))
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls.some(([url]) => String(url).endsWith("/api/chat/task/create"))).toBe(true)
+      })
+      const createCall = apiRequestMock.mock.calls.find(([url]) => String(url).endsWith("/api/chat/task/create"))
+      expect(JSON.parse(createCall?.[1]?.body as string).agent_config.tool_choice).toBeNull()
+
+      const updateButton = screen.getByRole("button", { name: "builds.editor.header.update" })
+      await waitFor(() => expect(updateButton).not.toBeDisabled())
+      fireEvent.click(updateButton)
+      await waitFor(() => expect(putBody).toBeDefined())
+      expect(putBody?.tool_choice).toBe("default")
+    })
   })
 
   describe("preview completion", () => {

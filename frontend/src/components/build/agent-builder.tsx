@@ -18,7 +18,7 @@ import {
 } from "@/lib/background-jobs"
 import { getApiUrl } from "@/lib/utils"
 import { isBuiltinModel, getModelSourceLabel } from "@/lib/models"
-import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy, History, ListChecks } from "lucide-react"
+import { PlusCircle, MessageSquare, Upload, Settings2, Check, Zap, Wrench, BookOpen, Gauge, Sparkles, Loader2, X, Trash2, Bot, Brain, Webhook, CalendarClock, Mail, Eye, Workflow, AlertCircle, Copy, History, ListChecks } from "lucide-react"
 import { ConnectMcpDialog } from "@/components/mcp/connect-mcp-dialog"
 import { OfficialMcpSettingsDialog, type AppIntegration } from "@/components/mcp/official-mcp-settings-dialog"
 import { NeedsReconnectBadge } from "@/components/mcp/needs-reconnect-badge"
@@ -138,6 +138,19 @@ const isAssignableToolCategory = (c: string) => c !== 'agent' && c !== 'other'
 // compare, no name/id normalization -- so a caller that inlines its own
 // copy and drifts from this one silently reintroduces a permanently-dirty
 // isDirty state.
+type ToolChoiceSetting = "default" | "required" | "auto"
+
+const TOOL_CHOICE_OPTIONS: { value: ToolChoiceSetting; icon: typeof Zap }[] = [
+  { value: "default", icon: Settings2 },
+  { value: "required", icon: Wrench },
+  { value: "auto", icon: Sparkles },
+]
+
+// The agent API reports null for "platform default"; the write API spells it "default".
+function toolChoiceFromAgent(value: unknown): ToolChoiceSetting {
+  return value === "required" || value === "auto" ? value : "default"
+}
+
 function mcpServerNamesFromToolCategories(categories: string[]): string[] {
   return categories
     .filter((c) => c.startsWith('mcp:'))
@@ -264,6 +277,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [description, setDescription] = useState("")
   const [instructions, setInstructions] = useState("")
   const [executionMode, setExecutionMode] = useState("balanced") // "flash", "balanced", "think"
+  // "default" = platform decides (stored as null on the agent).
+  const [toolChoice, setToolChoice] = useState<ToolChoiceSetting>("default")
   const [suggestedPrompts, setSuggestedPrompts] = useState<string[]>([])
   const [promptContextFields, setPromptContextFields] = useState<PromptContextFieldDraft[]>([])
   const [promptContextSaveAttempted, setPromptContextSaveAttempted] = useState(false)
@@ -348,7 +363,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setConfigSynced(true)
     const timer = setTimeout(() => setConfigSynced(false), 2000)
     return () => clearTimeout(timer)
-  }, [name, description, instructions, executionMode, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
+  }, [name, description, instructions, executionMode, toolChoice, suggestedPrompts, selectedKbs, selectedSkills, selectedToolCategories, modelConfig])
 
   // Create Success Dialog State
   const [showSuccessDialog, setShowSuccessDialog] = useState(false)
@@ -750,6 +765,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const previewConfigKey = JSON.stringify({
     instructions,
     executionMode,
+    // Omitted at Default so previews saved before this setting existed stay current.
+    ...(toolChoice === "default" ? {} : { toolChoice }),
     models: [modelConfig.general, modelConfig.small_fast, modelConfig.visual, modelConfig.compact]
       .map(id => id ? String(id) : null),
     knowledgeBases: [...selectedKbs].sort(),
@@ -1020,6 +1037,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setDescription(agent.description || "")
           setInstructions(agent.instructions || "")
           setExecutionMode(agent.execution_mode || "balanced")
+          setToolChoice(toolChoiceFromAgent(agent.tool_choice))
           setSuggestedPrompts(agent.suggested_prompts || [])
           const keepRows = keepPromptContextForAgentRef.current === localAgentId
           if (keepRows) keepPromptContextForAgentRef.current = null
@@ -1346,6 +1364,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               skills: selectedSkills,
               tool_categories: finalToolCategories,
               is_preview: true,
+              // The task runtime reads this raw (no "default" spelling): null = platform default.
+              tool_choice: toolChoice === "default" ? null : toolChoice,
               preview_agent_id: localAgentId && typeof localAgentId === 'string' ? parseInt(localAgentId) : null,
               // Compare the selected configuration, not resolved default model
               // ids. This is history metadata, never an execution instruction.
@@ -1510,6 +1530,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((description || "") !== (originalData.description || "")) return true
     if ((instructions || "") !== (originalData.instructions || "")) return true
     if (executionMode !== (originalData.execution_mode || "graph")) return true
+    if (toolChoice !== toolChoiceFromAgent(originalData.tool_choice)) return true
 
     // Compare ownership / visibility
     const originalOwnership = originalData.team_id == null ? "personal" : "team"
@@ -1546,7 +1567,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     if ((modelConfig.compact || null) !== (origModels.compact || null)) return true
 
     return false
-  }, [name, description, instructions, executionMode, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
+  }, [name, description, instructions, executionMode, toolChoice, ownership, visibility, logoRemoved, suggestedPrompts, promptContextFields, selectedKbs, selectedSkills, selectedToolCategories, selectedMcpServers, modelConfig, originalData])
 
   // A chosen logo file is uploaded by the next save.
   const isDirtyBeyondGeneralModel = reloadedFieldsDirty || Boolean(logoFile)
@@ -1807,6 +1828,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           description: description.trim() || undefined,
           instructions: instructions.trim() || undefined,
           execution_mode: executionMode,
+          tool_choice: toolChoice,
           suggested_prompts: suggestedPrompts.filter(p => p.trim()),
           prompt_context_fields: promptContextPayload,
           models: modelConfig,
@@ -1854,6 +1876,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
             description: trimmedDesc || undefined,
             instructions: trimmedInstr || undefined,
             execution_mode: executionMode,
+            tool_choice: toolChoice === "default" ? null : toolChoice,
             suggested_prompts: trimmedPrompts,
             prompt_context_fields: promptContextPayload,
             models: modelConfig,
@@ -2616,6 +2639,35 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
               <div className="text-xs opacity-80">{t("builds.configForm.executionMode.think.description")}</div>
             </button>
           </div>
+        </div>
+
+        {/* Tool Use */}
+        <div className="space-y-2">
+          <Label>{t("builds.configForm.toolChoice.label")}</Label>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2" data-testid="tool-choice-options">
+            {TOOL_CHOICE_OPTIONS.map(({ value, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={toolChoice === value}
+                data-testid={`tool-choice-${value}`}
+                className={`px-3 py-2 text-sm border rounded-md transition-colors ${toolChoice === value
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-background hover:bg-accent"
+                  }`}
+                onClick={() => setToolChoice(value)}
+              >
+                <div className="flex items-center justify-center gap-1 mb-1">
+                  <Icon className="h-3.5 w-3.5" />
+                  <div className="font-medium">{t(`builds.configForm.toolChoice.${value}.title`)}</div>
+                </div>
+                <div className="text-xs opacity-80">{t(`builds.configForm.toolChoice.${value}.description`)}</div>
+              </button>
+            ))}
+          </div>
+          {toolChoice === "auto" && (
+            <p className="text-xs text-muted-foreground">{t("builds.configForm.toolChoice.autoHelp")}</p>
+          )}
         </div>
 
         {/* Model Selection */}

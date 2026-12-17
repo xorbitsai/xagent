@@ -7767,6 +7767,25 @@ async def delete_document_api(
     return response
 
 
+def _notify_rename_and_commit(
+    storage_user_id: int, old_name: str, new_name: str
+) -> None:
+    """Run the application's rename hook and commit what it wrote.
+
+    Blocking: the hook may wait for row locks, so the route runs this in a
+    worker thread. The session is opened and closed here; an exception leaves
+    the hook's writes uncommitted and propagates.
+    """
+    try:
+        with get_session_local()() as db:
+            notify_knowledge_base_renamed(db, storage_user_id, old_name, new_name)
+            db.commit()
+    except Exception:
+        # A cancelled request raises the cancellation, not this error.
+        logger.exception("Rename hook failed for %r -> %r", old_name, new_name)
+        raise
+
+
 @kb_router.put(
     "/collections/{collection_name}",
 )
@@ -8033,10 +8052,17 @@ async def rename_collection_api(
     if rename_info_message:
         final_message = f"{final_message}{rename_info_message}"
 
-    notify_knowledge_base_renamed(
-        db, access.storage_user_id, safe_old_collection, safe_new_collection
-    )
+    # Commits anything an earlier step left pending in the request session and
+    # gives its connection back before the worker takes one of its own.
     db.commit()
+    await run_db_io_cancellation_safe(
+        functools.partial(
+            _notify_rename_and_commit,
+            int(access.storage_user_id),
+            safe_old_collection,
+            safe_new_collection,
+        )
+    )
 
     if warnings:
         return {

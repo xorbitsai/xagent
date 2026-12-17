@@ -15,6 +15,7 @@ import shutil
 import threading
 import unicodedata
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import (
     Callable,
     Collection,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -2959,6 +2961,36 @@ class _EffectiveKnowledgeBaseUser:
         return getattr(self._actor, name)
 
 
+# Names used by the renames running in this process. Only the event loop reads
+# or changes it. Collection names are global, so the name alone is the key.
+_RENAMING_COLLECTIONS: set[str] = set()
+
+
+def _reject_if_renaming(*names: str) -> None:
+    """Raise 409 while a rename in this process is using one of ``names``.
+
+    A rename moves the stored data first and the application's references last.
+    Between the two, a request that names either side would act on references
+    that do not match the stored data.
+    """
+    if not _RENAMING_COLLECTIONS.isdisjoint(names):
+        raise HTTPException(
+            status_code=409,
+            detail="Another operation is in progress; please try again later.",
+        )
+
+
+@contextmanager
+def _renaming_collections(*names: str) -> Iterator[None]:
+    """Hold ``names`` for one rename, or raise 409 if another one uses them."""
+    _reject_if_renaming(*names)
+    _RENAMING_COLLECTIONS.update(names)
+    try:
+        yield
+    finally:
+        _RENAMING_COLLECTIONS.difference_update(names)
+
+
 def _effective_knowledge_base_user(
     db: Session,
     actor: User,
@@ -2977,6 +3009,8 @@ def _effective_knowledge_base_user(
             status_code=403,
             detail="You do not have permission to delete this knowledge base",
         )
+    if action != "read":
+        _reject_if_renaming(collection_name)
     if access.storage_user_id == int(actor.id):
         return actor, access
     return _EffectiveKnowledgeBaseUser(actor, access.storage_user_id), access
@@ -6874,6 +6908,8 @@ async def delete_collection_api(
     if require_writable:
         await ensure_collection_writable_async(safe_collection)
         await _drop_recrawl_schedule_if_idle(db, safe_collection, _user, access)
+    # A rename may have started during the awaits; nothing below awaits.
+    _reject_if_renaming(safe_collection)
     notify_knowledge_base_deleted(db, access.storage_user_id, safe_collection)
     result = _perform_kb_collection_delete(
         safe_collection,
@@ -6938,6 +6974,8 @@ async def batch_delete_collections_api(
                         await _drop_recrawl_schedule_if_idle(
                             db, safe_name, effective_user, access
                         )
+                    # As in the single delete: a rename may have started.
+                    _reject_if_renaming(safe_name)
                     notify_knowledge_base_deleted(db, access.storage_user_id, safe_name)
                     result = _perform_kb_collection_delete(
                         safe_name,
@@ -7773,8 +7811,9 @@ def _notify_rename_and_commit(
     """Run the application's rename hook and commit what it wrote.
 
     Blocking: the hook may wait for row locks, so the route runs this in a
-    worker thread. The session is opened and closed here; an exception leaves
-    the hook's writes uncommitted and propagates.
+    worker thread. The session is opened and closed here. A failure before the
+    commit discards the hook's writes. If the connection drops during the
+    commit, the writes may or may not have been saved.
     """
     try:
         with get_session_local()() as db:
@@ -7807,16 +7846,14 @@ async def rename_collection_api(
         Success message
 
     Raises:
-        HTTPException: 409 if the target name is taken or the collection has an
-            unfinished import.
+        HTTPException: 409 if the target name is taken, the collection has an
+            unfinished import, or another rename is using either name.
     """
     if not new_name or not new_name.strip():
         raise HTTPException(
             status_code=422,
             detail="New collection name cannot be empty",
         )
-
-    warnings: list[str] = []
 
     # SECURITY: Validate both old and new collection names to prevent path traversal
     try:
@@ -7834,6 +7871,23 @@ async def rename_collection_api(
     _user, access = _effective_knowledge_base_user(
         db, _user, safe_old_collection, action="edit"
     )
+    # Nothing awaits between the lookup above and holding the names, so the
+    # access it found cannot be from before another rename of this collection.
+    with _renaming_collections(safe_old_collection, safe_new_collection):
+        return await _rename_collection(
+            safe_old_collection, safe_new_collection, _user, access, db
+        )
+
+
+async def _rename_collection(
+    safe_old_collection: str,
+    safe_new_collection: str,
+    _user: Any,
+    access: KnowledgeBaseAccess,
+    db: Session,
+) -> dict:
+    """Do the rename while the caller holds both names."""
+    warnings: list[str] = []
 
     # Access control check
     await _ensure_collection_access(safe_old_collection, _user)

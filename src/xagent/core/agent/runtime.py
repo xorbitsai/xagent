@@ -1956,6 +1956,10 @@ class PatternRuntime:
         )
 
     async def on_tool_start(self, *, tool_call: dict[str, Any]) -> None:
+        # A call can still be on its way here when a stop arrives, for example
+        # behind a checkpoint write. It is neither metered nor announced then:
+        # it would never run, and nothing would end its step.
+        await self.park_if_stopping()
         # Count one billable action per tool invocation, at invocation time.
         # Deliberately NOT gated on tool success: success is derived from the
         # tool's own return value, and custom MCP tools are user-controlled, so
@@ -2777,8 +2781,9 @@ class PatternRuntime:
         step_id: str,
         data: dict[str, Any] | None = None,
     ) -> None:
-        # A sibling's model call can finish after a stop and make a step ready.
-        # Announced, that step would stay running for good.
+        # A step can still be on its way here when a stop arrives, for example
+        # behind its own checkpoint write. Announced, it would stay running for
+        # good.
         await self.park_if_stopping()
         await self._emit_trace_event(
             TraceEventType(TraceScope.STEP, TraceAction.START, TraceCategory.DAG),

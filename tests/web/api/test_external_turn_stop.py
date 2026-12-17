@@ -261,9 +261,16 @@ def test_immediate_stop_records_and_stays_fast(
 
     async def scenario() -> tuple[float, list[dict[str, Any]]]:
         loop = asyncio.get_running_loop()
+        tool_started = loop.create_future()
+
+        class StartingTool(FakeTool):
+            async def execute(self, **kwargs: Any) -> Any:
+                tool_started.set_result(None)
+                return await super().execute(**kwargs)
+
         registry = BackgroundTaskManager()
         signal, tracer = TurnStopSignal(), SlowWrites()
-        tool = FakeTool("book", gate=asyncio.Event())
+        tool = StartingTool("book", gate=asyncio.Event())
         hard_cancelled_at: list[float] = []
 
         async def run() -> None:
@@ -284,8 +291,13 @@ def test_immediate_stop_records_and_stays_fast(
             await asyncio.wait([task])
 
         registry.cancel_task = hard_cancel  # type: ignore[method-assign]
-        while not tool.calls:
-            await asyncio.sleep(0)
+        # Waiting on the run as well shows its error if it fails to get there.
+        await asyncio.wait(
+            {task, tool_started}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task.done():
+            await task
+        assert tool_started.done()
         requested_at = loop.time()
         await external_task_cancel._stop_and_cancel_running_turn(registry, 7)
         assert task.cancelled()

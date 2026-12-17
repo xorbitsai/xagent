@@ -942,6 +942,12 @@ class DAGPattern(AgentPattern):
                     if result is not None:
                         completed_results.append((task, result))
 
+                # A stopped turn acts on none of these results: failing the
+                # batch would cancel a sibling that is still recording the
+                # tool call the stop cut. A result that raised has already
+                # left this loop, so a storage fault still fails the run.
+                await runtime.park_if_stopping()
+
                 # A batch containing a failed step fails fast, before any
                 # winner is chosen: a DAG that is already doomed must not
                 # ask the user a question or report an interrupt instead of

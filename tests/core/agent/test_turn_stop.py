@@ -48,6 +48,7 @@ from xagent.core.agent.turn_stop import (
     TurnStopSignal,
     active_turn_stop_signal,
 )
+from xagent.core.model.chat.token_context import reset_token_usage
 from xagent.web.services.task_execution_context_service import summarize_tool_event
 
 STEP_START = "step_start_dag"
@@ -224,6 +225,7 @@ async def test_batch_parks_one_call_while_another_fails_to_persist(
         ("read", "model_call"),
         ("send_message", "model_call"),
         ("answers", "next_step_checkpoint"),
+        ("read", "tool_checkpoint"),
     ],
 )
 async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
@@ -231,8 +233,8 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
 ) -> None:
     """A model call left running may finish; nothing follows from it.
 
-    The stop arrives while that call runs, or while the step it made ready is
-    writing its own checkpoint.
+    The stop arrives while that call runs, or while the step it made ready or
+    the tool call it asked for is writing its checkpoint.
     """
     model_started, model_finish = asyncio.Event(), asyncio.Event()
 
@@ -255,16 +257,23 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
         # Keeps the turn between the stop and the cancel, as a slow write does.
         if event_type == TOOL_END:
             await asyncio.Event().wait()
+        if event_type != CHECKPOINT:
+            return
+        metadata = data["metadata"]
         if (
             stop_at == "next_step_checkpoint"
-            and event_type == CHECKPOINT
             and data["label"] == "dag_before_step"
-            and data["metadata"]["active_step_id"] == "c"
+            and metadata["active_step_id"] == "c"
+        ) or (
+            stop_at == "tool_checkpoint"
+            and data["label"].endswith("before_tool")
+            and metadata["tool_call"]["name"] == "read"
         ):
             signal.request()
             signal.expire()
 
     tracer = RecordingTracer(on_event)
+    usage = reset_token_usage()
     task, signal, runtime = start_turn(
         build_pattern(
             "dag",
@@ -287,13 +296,116 @@ async def test_stop_starts_no_dag_step_after_a_sibling_model_call_ends(
         kind: len(tracer.of(kind)) for kind in (STEP_START, LLM_START, TOOL_START)
     }
     assert before[STEP_START] == 2
+    assert usage.tool_calls == 1
     model_finish.set()
     await wait_for(lambda: signal.requested)
     await let_run()
 
     assert {kind: len(tracer.of(kind)) for kind in before} == before
     assert read.calls == []
+    assert usage.tool_calls == 1
     assert runtime.outbound_messages == []
+    assert not task.done()
+    await cancel(task)
+
+
+async def test_stop_announces_no_batch_call_that_has_not_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A parallel ReAct call still being prepared is neither announced nor metered."""
+    preparing, go_on = asyncio.Event(), asyncio.Event()
+
+    async def load(self: PatternRuntime, tool_call: dict[str, Any]) -> None:
+        if tool_call["name"] == "read":
+            preparing.set()
+            await go_on.wait()
+
+    monkeypatch.setattr(PatternRuntime, "load_committed_tool_outcome", load)
+    write = FakeTool("write", gate=asyncio.Event(), concurrency_safe=True)
+    read = FakeTool("read", concurrency_safe=True)
+    tracer = RecordingTracer()
+    usage = reset_token_usage()
+    task, signal, _ = start_turn(
+        make_react(parallel=True),
+        tools=[write, read],
+        llm=ToolCallingLLM(("write", "call-a"), ("read", "call-b")),
+        tracer=tracer,
+    )
+    await wait_for(lambda: preparing.is_set() and bool(write.calls))
+    signal.request()
+    signal.expire()
+    go_on.set()
+    await let_run()
+
+    assert [start["tool_name"] for start in tracer.of(TOOL_START)] == ["write"]
+    assert [end["tool_name"] for end in tracer.of(TOOL_END)] == ["write"]
+    assert usage.tool_calls == 1
+    assert read.calls == []
+    await cancel(task)
+
+
+@pytest.mark.parametrize("failure", ["model_error", "storage_fault"])
+async def test_sibling_failure_during_a_stop(failure: str) -> None:
+    """A failed sibling does not cost a cut call its record.
+
+    A storage fault is the exception: it fails the run at once, as without a
+    stop.
+    """
+    cleaning, finish_cleanup = asyncio.Event(), asyncio.Event()
+    model_started, model_fails = asyncio.Event(), asyncio.Event()
+    errors = {
+        "model_error": RuntimeError("model failed"),
+        "storage_fault": ExecutionEventPersistenceError("write refused"),
+    }
+
+    class SlowCleanupTool(FakeTool):
+        async def execute(self, **kwargs: Any) -> Any:
+            try:
+                return await super().execute(**kwargs)
+            finally:
+                cleaning.set()
+                await finish_cleanup.wait()
+
+    class SiblingLLM(ToolCallingLLM):
+        async def chat(self, **kwargs: Any) -> Any:
+            if "Write A" in str(kwargs["messages"][-3:]):
+                return await super().chat(**kwargs)
+            model_started.set()
+            await model_fails.wait()
+            raise errors[failure]
+
+    write = SlowCleanupTool("write", gate=asyncio.Event())
+    tracer = RecordingTracer()
+    task, signal, _ = start_turn(
+        build_pattern(
+            "dag",
+            [],
+            steps=[
+                PlanStep(id="a", task="Write A", tool_names=["write"]),
+                PlanStep(id="b", task="Think B"),
+            ],
+        ),
+        tools=[write],
+        llm=SiblingLLM(("write", "call-a")),
+        tracer=tracer,
+    )
+    await wait_for(lambda: model_started.is_set() and bool(write.calls))
+    signal.request()
+    signal.expire()
+    await asyncio.wait_for(cleaning.wait(), timeout=10)
+    model_fails.set()
+    await let_run()
+    finish_cleanup.set()
+    await asyncio.wait_for(signal.parked.wait(), timeout=10)
+    await let_run()
+
+    if failure == "storage_fault":
+        assert task.done()
+        with pytest.raises(ExecutionEventPersistenceError):
+            await task
+        return
+    [end] = tracer.of(TOOL_END)
+    assert end["outcome_unknown"] is True
     assert not task.done()
     await cancel(task)
 
@@ -363,14 +475,16 @@ async def test_one_cancel_ends_a_run_whose_cut_tool_is_still_cleaning_up(
                     raise
             return {"success": True}
 
-    tracer = RecordingTracer()
+    tracer, tool = RecordingTracer(), SlowCleanupTool("book")
     task, signal, _ = start_turn(
         build_pattern("react", ["book"]),
-        tools=[SlowCleanupTool("book")],
+        tools=[tool],
         llm=ToolCallingLLM(("book", "call-1")),
         tracer=tracer,
     )
-    await wait_for(lambda: signal.running_count == 1)
+    # A call is registered before its tool begins, and one cut that early never
+    # reaches the cleanup this test is about.
+    await wait_for(lambda: signal.running_count == 1 and bool(tool.calls))
     signal.request()
     signal.expire()
     await asyncio.wait_for(cleaning.wait(), timeout=10)

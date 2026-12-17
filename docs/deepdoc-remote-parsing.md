@@ -235,15 +235,28 @@ instantiated. What a read through `extract_document` does with that differs:
   `XAGENT_READ_FILE_PDF_TEXT_TIMEOUT_SECONDS` seconds (default 10). The text
   handed to the model says why full recognition was unavailable, which pages
   have no readable text (scanned pages, typically), and which pages were not
-  read at all.
+  read at all; when the PDF is over the published page limit it also reminds
+  the model to report that limit and the page count if asked why processing was
+  incomplete.
   The reason itself is the client's own wording: a cause the service names —
   with a reason code in the error's `code`, or with one of its own fixed
   sentences on `invalid_ocr_document` — becomes a sentence naming it (too many
   pages, pixel budget, unreadable, no pages, password, damaged page structure),
   and a 400 whose cause the client could not name — an unknown code, an unknown
   gateway sentence, or a body it cannot read — becomes that same generic refusal
-  plus the page count read from the text layer, with the service's page limit
-  added when the PDF is over it. The count is background, not a diagnosis.
+  plus the page count read from the text layer, with the published limit added
+  when the PDF is over it. The count outlives the reason that prompted it: any
+  failure on a PDF over the published 200-page limit — a generic 400, a 5xx such
+  as a 503, a textless success — carries the measured count and the 200-page
+  published reference beside the reason, each number stated once, while a refusal
+  whose wording already gives the limit carries the measured count alone. The
+  limit is the number the service publishes, not this endpoint's cap: a
+  self-hosted operator sets the real one and may raise or lower it, and the
+  client never asks for it. The count is therefore background, not a diagnosis —
+  a PDF inside the limit may have been refused for anything at all, and one over
+  it need not have been refused for that — and only an explicit page-count
+  refusal with no readable text adds the advice to shrink the file and not retry
+  (see below).
   The service's original message is never passed on.
   A 5xx is normally retryable, and the other 5xx stay that way. A 502 is the one
   exception: `pdf_parse_failed` is the service's own parser giving up on this
@@ -252,6 +265,16 @@ instantiated. What a read through `extract_document` does with that differs:
   with the status's own wording. Either way the read answers from the text
   layer, and only that wording changes: `read_file` never uploads a 5xx twice,
   because only a capacity 429 earns a second attempt.
+  When no page of the text layer carries readable text, the read fails with the
+  same reason and count instead of answering. That error adds the advice to ask
+  for a smaller PDF — and that retrying the same file will not bypass the page
+  limit — only when the service itself refused this document on its page count:
+  a `pdf_too_many_pages` code, or the gateway's own `too_many_ocr_pages`. That
+  is the one reason that says a smaller document is what the service wants, and
+  the advice stays there however the count compares with the published limit.
+  Any other failure gets no such advice: the count stays context beside the
+  reason that actually failed, so an outage on a long PDF does not read as a
+  refusal on its size.
 - Every other caller, knowledge base import included, **fails** with that
   reason: no local pass and no text-layer fallback. The parser logs the reason
   on the way out.

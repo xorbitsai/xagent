@@ -178,11 +178,14 @@ REASON_SOURCE_UNREADABLE = "the uploaded file could not be read"
 # carries it deserves a reason of its own rather than the generic rejection.
 TOO_MANY_PAGES_CODE = "too_many_ocr_pages"
 
-# The most pages the recognition service takes in one request, as its operators
-# publish it. It is used only to explain a refusal to the model -- both when the
-# service names ``pdf_too_many_pages`` and when this client adds the page count
-# to a generic 400 -- and never to predict one: the service decides its own
-# limits.
+# The page count Xinference publishes for one ``task="parse"`` request: a
+# reference, not the cap of the endpoint this client talks to. A self-hosted
+# operator sets the real one and may raise or lower it, and this client has no
+# way to ask for it, so the number is only ever reported to the model as the
+# published reference limit: when the service itself refuses the PDF on its page
+# count, and when a PDF over it fails for any other reason -- a generic 400, an
+# outage such as a 503 -- with the count the text layer measured beside that
+# reason. It never refuses a document here: the service decides its own limits.
 RECOGNITION_MAX_PAGES = 200
 
 # A 400 that names no more specific cause. The text is exactly the one the model
@@ -198,7 +201,7 @@ REASON_REJECTED = "the document recognition service rejected the document (HTTP 
 # codes of their own.
 REASON_PDF_TOO_MANY_PAGES = (
     "the PDF has more pages than the recognition service accepts in one "
-    f"request (at most {RECOGNITION_MAX_PAGES})"
+    f"request (its published limit is {RECOGNITION_MAX_PAGES} pages)"
 )
 REASON_PDF_PIXEL_BUDGET = (
     "the PDF's pages could render to more pixels than the recognition service "

@@ -504,7 +504,7 @@ def test_stdio_fingerprint_excludes_credential_shaped_env_but_keeps_destinations
         "env": {**dict(_DESTINATION_ENV), credential_key: "credential-one"},
     }
     expected = _expected_stdio_fingerprint(
-        "python", ["-m", "server"], None, _DESTINATION_ENV
+        "python", ["-m", "server"], None, sorted(_DESTINATION_ENV)
     )
     assert mcp_adapter_connection_fingerprint(connection) == expected
 

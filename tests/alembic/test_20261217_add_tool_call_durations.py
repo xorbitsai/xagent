@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,34 @@ def test_a_table_without_its_index_is_completed_and_can_be_removed(
         _commit(connection)
         command.downgrade(config, DOWN_REVISION)
         _commit(connection)
+        assert not sa.inspect(connection).has_table(TABLE)
+
+
+def test_offline_sql_builds_and_removes_the_same_table(engine: sa.Engine) -> None:
+    config = create_alembic_config(engine)
+
+    def run_script(connection: sa.Connection) -> None:
+        for statement in config.output_buffer.getvalue().split(";"):
+            if statement.strip():
+                connection.exec_driver_sql(statement)
+        config.output_buffer = StringIO()
+
+    with engine.connect() as connection:
+        Base.metadata.create_all(connection)
+        from_models = _shape(connection)
+        ToolCallDuration.__table__.drop(connection)
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+
+        config.output_buffer = StringIO()
+        command.upgrade(config, f"{DOWN_REVISION}:{REVISION}", sql=True)
+        run_script(connection)
+        assert _shape(connection) == from_models
+
+        command.downgrade(config, f"{REVISION}:{DOWN_REVISION}", sql=True)
+        run_script(connection)
         assert not sa.inspect(connection).has_table(TABLE)
 
 

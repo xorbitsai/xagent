@@ -31,7 +31,9 @@ INDEX = "ix_tool_call_durations_finished_at_tool_name"
 def upgrade() -> None:
     # The index is checked on its own: SQLite can commit the table before the
     # index is created, so a run that stopped in between left only the table.
-    if not sa.inspect(op.get_bind()).has_table(TABLE):
+    # Offline (--sql) has no database to inspect, so it emits both statements.
+    offline = op.get_context().as_sql
+    if offline or not sa.inspect(op.get_bind()).has_table(TABLE):
         op.create_table(
             TABLE,
             sa.Column(
@@ -44,12 +46,13 @@ def upgrade() -> None:
             sa.Column("success", sa.Boolean(), nullable=False),
             sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
         )
-    indexes = sa.inspect(op.get_bind()).get_indexes(TABLE)
-    if INDEX not in {index["name"] for index in indexes}:
+    if offline or INDEX not in {
+        index["name"] for index in sa.inspect(op.get_bind()).get_indexes(TABLE)
+    }:
         op.create_index(INDEX, TABLE, ["finished_at", "tool_name"])
 
 
 def downgrade() -> None:
     # Dropping the table drops its index too.
-    if sa.inspect(op.get_bind()).has_table(TABLE):
+    if op.get_context().as_sql or sa.inspect(op.get_bind()).has_table(TABLE):
         op.drop_table(TABLE)

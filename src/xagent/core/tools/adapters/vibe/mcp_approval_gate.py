@@ -74,21 +74,35 @@ incorrectness rather than an error.
    A host must compare the live values with its frozen row before it invokes
    the replay executor. **A known mismatch is rejected there**: the host must
    not invoke the executor, and must not treat the mismatch as the ordinary
-   one-time approval case. Return the interaction to approval for the current
-   connection instead of reusing the earlier decision. Missing proof
-   (``None``) is different: the adapter could not establish a definite
-   identity, so the host keeps that call on the one-time approval path and
-   must not infer identity from the model-facing ``tool_name``. Hooks that
-   accept neither keyword keep the previous call shape for backward
-   compatibility.
+   one-time approval case. The resume hook returns a terminal
+   :class:`ToolInteractionSettlement`, not a ``waiting_for_user`` transition,
+   and the execution pattern consumes the old response -- so the host cannot
+   re-pause the same Core interaction to re-decide it. It must instead refuse
+   the old replay before execution (a terminal settlement: ``dispatch_unknown``
+   when the earlier attempt may already have landed, or a non-execution
+   settlement such as ``failed`` only when it provably did not) and obtain a
+   **new approval for the current connection**, as its own fresh decision,
+   rather than reusing or substituting the earlier one. Missing proof
+   (``None``) is different: the
+   adapter could not establish a definite identity, so a live ``None`` cannot
+   validate an earlier definite proof either. The one-time approval path
+   applies to a *fresh* decision or an explicit legacy policy, not to reuse of
+   that earlier approval, and the host must not infer identity from the
+   model-facing ``tool_name``. Hooks that accept neither keyword keep the
+   previous call shape for backward compatibility.
 
    The gate also binds the authorized ``adapter_connection_fingerprint`` across
    the dispatch it covers, for the initial allow and for replay, and the MCP
    adapter refuses a connection whose fingerprint differs before it dispatches.
    For stdio the proof covers the command, ordered args, cwd and the
    connector-owned non-secret destination environment (origin, store view,
-   tenant, workspace), while explicit credential-shaped env values and the
-   reserved ``XAGENT_`` platform controls stay excluded. A bare ``*_KEY`` env
+   tenant, workspace), while explicit credential-shaped env values stay
+   excluded. The env values the dispatcher itself wrote for the connection are
+   excluded by provenance (``dispatcher_env_keys``), not by name: a
+   connector-owned value that happens to share one of those names -- a custom
+   row's ``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` kept below the parent budget, or its
+   own ``XAGENT_JIRA_FILE_ALLOWED_DIRS`` -- stays bound, so editing it changes
+   the identity. A bare ``*_KEY`` env
    name with no trusted role (``DESTINATION_KEY``, ``TARGET_KEY``, ``FOO_KEY``,
    ``SERVICE_KEY``) is ambiguous, so the adapter withholds the proof: the host
    keeps that connection on the one-time approval path instead of hashing an
@@ -96,7 +110,12 @@ incorrectness rather than an error.
    retry that refreshes credentials for the *same* transport, launch and
    destination keeps the fingerprint and is allowed; a retry or resume that
    would dispatch on a replacement endpoint is refused instead of succeeding
-   on a connection no decision covered. This is the v1 fingerprint introduced
+   on a connection no decision covered. A builtin OAuth connection reports
+   ``builtin:<catalog app_id>`` only while the catalog definition is
+   code-owned; an admin-defined catalog app can change its launcher under the
+   same id, so the fingerprint also binds the resolved launcher
+   (``builtin:<app_id>@<launcher digest>``) and editing it refuses the earlier
+   approval instead of reusing it. This is the v1 fingerprint introduced
    with this contract;
    a host that persists it must record the version and treat a value from any
    other layout as unknown, falling back to one-time approval rather than

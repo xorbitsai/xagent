@@ -5,7 +5,7 @@ import json
 import logging
 import os
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
@@ -2384,6 +2384,33 @@ def _persisted_builtin_provenance_matches(
 
 def is_builtin_public_mcp_app(app_id: str) -> bool:
     return get_builtin_public_mcp_app(app_id) is not None
+
+
+def is_code_owned_catalog_launcher(app_info: Any) -> bool:
+    """Whether ``app_info``'s launcher is the builtin registry's own definition.
+
+    The adapter's ``builtin:<app_id>`` connection fingerprint is a constant
+    shortcut: it is only sound while the app id determines the process that
+    runs. A catalog row whose execution fields are seeded from the builtin
+    registry (and whose persisted ``launch_config`` carries the provenance that
+    registry requires, when the registry row declares any) has that property;
+    code owns its ``command``/``args``. Any other row -- an app created through
+    ``POST /admin/mcp/apps`` or an operator's own row under a builtin's id
+    without its provenance marker -- can be edited freely while the app id
+    stays the same, so the caller must bind the resolved launcher instead.
+
+    Mirrors the code-owned test ``_app_to_dict`` and the admin write path use,
+    so this answer always matches the execution fields those callers overlay.
+    """
+
+    if not isinstance(app_info, Mapping):
+        return False
+    app_id = app_info.get("id")
+    if not isinstance(app_id, str) or not app_id or app_id != app_id.strip():
+        return False
+    if get_builtin_public_mcp_app(app_id) is None:
+        return False
+    return _persisted_builtin_provenance_matches(app_id, app_info.get("launch_config"))
 
 
 def is_reserved_builtin_public_mcp_app_id(app_id: str) -> bool:

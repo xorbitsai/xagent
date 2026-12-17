@@ -21,24 +21,36 @@ destination changes the identity. A bare `*_KEY` with no trusted role
 (`DESTINATION_KEY`, `TARGET_KEY`, `FOO_KEY`, `SERVICE_KEY`) is ambiguous: the
 proof is withheld (`None`, so the call stays on one-time approval), because
 binding it could hash an unknown vendor credential while excluding it would
-reuse an approval across a destination edit. Only the `XAGENT_` names the
-dispatcher itself writes into the child after reading the row (caller id,
-output budget, Jira Ticket file allowlist) stay excluded: they are not the
-connector's destination and a host recomputing the proof from its stored row
-cannot see them. Any other `XAGENT_`-prefixed row-owned value is bound like
-any other env entry. Launcher defaults are not part of the proof either:
-session creation adds the process `PATH` only to the copy it hands the child,
-never to the retained connection, so discovery or a replica's `PATH` cannot
-change the identity. An explicitly configured `PATH` belongs to the connector
-row and stays in the digest. Remote transports still hash `url`, and builtin
-OAuth connections still report `builtin:<catalog app_id>`.
+reuse an approval across a destination edit.
+
+Env values the dispatcher itself wrote for the connection stay excluded by
+**provenance**, recorded in the connection's `dispatcher_env_keys` metadata:
+the caller id, the Jira Ticket file allowlist on the verified Jira Ticket
+connector, and the output budget when the loader replaced a row's value. A
+connector-owned value of the same name is bound like any other destination --
+a custom row's `XAGENT_JIRA_FILE_ALLOWED_DIRS`, or a
+`XAGENT_TOOL_MAX_OUTPUT_LENGTH` the row set below the parent budget (which the
+loader preserves) -- so editing it changes the identity. A connection built
+without that metadata binds every env entry it carries; malformed metadata
+withholds the proof. Any other `XAGENT_`-prefixed row-owned value is bound in
+the same way. Launcher defaults are not part of the proof either: session
+creation adds the process `PATH` only to the copy it hands the child, never to
+the retained connection, so discovery or a replica's `PATH` cannot change the
+identity. An explicitly configured `PATH` belongs to the connector row and
+stays in the digest. Remote transports still hash `url`. A builtin OAuth
+connection reports `builtin:<catalog app_id>` while its catalog definition is
+code-owned (its launcher comes from the builtin registry and cannot change
+under the same id). An admin-defined catalog app can edit its `command` and
+`args` without changing its id, so its proof also binds the resolved launcher
+and reports `builtin:<app_id>@<launcher digest>`.
 
 ## v1 format
 
 ```
 stdio:          sha256(transport + "\n" + json([command, args, cwd, [[env_key, env_value], ...]]))
 remote:         sha256(transport + "\n" + url)
-builtin OAuth:  builtin:<catalog app_id>
+builtin OAuth:  builtin:<catalog app_id>                                  (code-owned definition)
+                builtin:<catalog app_id>@sha256(launcher identity json)   (admin-defined definition)
 ```
 
 The JSON is compact and UTF-8: `json.dumps(..., ensure_ascii=False,
@@ -49,7 +61,19 @@ independent encoder must produce these exact bytes: compact JSON, unescaped
 Unicode (`ensure_ascii=False`), UTF-8. Missing or malformed evidence returns
 `None`, which means no reusable proof: the host keeps that call on the
 one-time approval path. A value strict UTF-8 cannot encode (a filesystem
-surrogate from `os.fsdecode`) also returns `None` instead of raising.
+surrogate) also returns `None` instead of raising.
+
+The launcher identity of an admin-defined builtin OAuth app is the same
+canonical JSON array with the env slot empty:
+`sha256(json.dumps([command, args, cwd, []], ensure_ascii=False,
+separators=(",", ":")).encode("utf-8"))`, hex encoded. It covers the launcher
+only: the generated access token, the deployment's proxy and TLS variables and
+the task's file directories are not connector configuration, so a token
+rotation keeps the approval and a task directory change does not churn it. The
+`builtin:` value is opaque to a host: compare it by equality, never parse it. A
+stamped app id whose launcher value is `None` (missing/blank `command`,
+malformed `args`/`cwd`, or a value strict UTF-8 cannot encode) withholds the
+proof entirely.
 
 ## Upgrade and consumer alignment
 
@@ -63,9 +87,11 @@ surrogate from `os.fsdecode`) also returns `None` instead of raising.
   per-user Magento store or another per-user destination is included rather
   than only the server row -- then select the endpoint by the active transport,
   hash the stdio `command`, ordered `args`, `cwd` and the same connector-owned
-  non-secret `env` pairs with the same credential, catalog-destination and
-  `XAGENT_` rules, including returning `None` for an unclassified bare `*_KEY`,
-  and keep failing closed while it does not. Prefer the
+  non-secret `env` pairs with the same credential and catalog-destination
+  rules, skip exactly the names recorded in the connection's
+  `dispatcher_env_keys` (binding a row-owned value of the same name), return
+  `None` for an unclassified bare `*_KEY` or malformed provenance, honour both
+  `builtin:` forms, and keep failing closed while it does not. Prefer the
   shared helper
   `xagent.core.tools.adapters.vibe.connector_runtime.mcp_adapter_connection_fingerprint`
   over a second encoder: hashing the stored server row alone misses those

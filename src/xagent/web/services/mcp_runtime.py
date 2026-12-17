@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
 from ...core.tools.adapters.vibe.connector_runtime import (
     ERROR_CONNECTOR_RUNTIME_UNAVAILABLE,
     ConnectorRuntimeError,
+    record_dispatcher_env_keys,
 )
 from .mcp_oauth import (
     MCPOAuthDiscoveryError,
@@ -592,6 +593,11 @@ async def build_mcp_runtime_connection(
         caller_env = caller_id_env(user_id)
         if caller_env:
             connection["env"] = {**(connection.get("env") or {}), **caller_env}
+            # Record the writer, not the spelling: this name is out of the
+            # adapter connection proof only because this builder replaced the
+            # value. A connector row that owns the same name on a connection no
+            # caller id was written to keeps it bound.
+            record_dispatcher_env_keys(connection, tuple(caller_env))
 
     auth_config = server._decrypt_auth_config(getattr(server, "auth", None))
     if not _is_mcp_oauth_http_server(server, auth_config):

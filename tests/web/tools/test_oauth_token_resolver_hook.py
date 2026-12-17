@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
+    BUILTIN_OAUTH_LAUNCHER_KEY,
     ConnectorRuntimeError,
     mcp_adapter_connection_fingerprint,
 )
@@ -365,6 +366,73 @@ async def test_builtin_oauth_server_uses_stable_app_id_and_canonical_runtime_con
     assert "WRONG_TOKEN" not in configs[0]["config"]["env"]
     assert configs[0]["config"][BUILTIN_OAUTH_APP_ID_KEY] == "gmail"
     assert mcp_adapter_connection_fingerprint(configs[0]["config"]) == "builtin:gmail"
+
+
+@pytest.mark.asyncio
+async def test_admin_defined_oauth_app_binds_its_resolved_launcher(db_session):
+    """A custom catalog app can edit command/args without changing its app id.
+
+    ``builtin:<app_id>`` is only a constant while code owns the launcher. An
+    app created through the admin API keeps its id when its launch definition
+    changes, so the config must bind the resolved launcher: rotating the token
+    keeps the fingerprint, editing the launcher changes it.
+    """
+
+    db, user = db_session
+    _add_oauth_server(
+        db,
+        user,
+        name="Custom OAuth",
+        app_id="custom-oauth",
+        provider="custom",
+        launch_config={
+            "command": "python",
+            "args": ["-m", "custom_server"],
+            "env_mapping": {"CUSTOM_ACCESS_TOKEN": "access_token"},
+        },
+    )
+
+    async def resolver(request: TokenRequest) -> ResolvedToken | None:
+        return ResolvedToken(
+            access_token="hook-token",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+    set_oauth_token_resolver_hook(resolver)
+
+    first = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert first[BUILTIN_OAUTH_APP_ID_KEY] == "custom-oauth"
+    launcher = first[BUILTIN_OAUTH_LAUNCHER_KEY]
+    assert isinstance(launcher, str) and len(launcher) == 64
+    fingerprint = mcp_adapter_connection_fingerprint(first)
+    assert fingerprint == f"builtin:custom-oauth@{launcher}"
+
+    # Only the credential rotates: the launcher is unchanged.
+    async def rotated_resolver(request: TokenRequest) -> ResolvedToken | None:
+        return ResolvedToken(
+            access_token="rotated-hook-token",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+    set_oauth_token_resolver_hook(rotated_resolver)
+    rotated = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert rotated["env"]["CUSTOM_ACCESS_TOKEN"] == "rotated-hook-token"
+    assert mcp_adapter_connection_fingerprint(rotated) == fingerprint
+
+    # The admin edits the same app's launcher; its id is unchanged, but the
+    # approval it would otherwise inherit is for a different process.
+    app = db.query(PublicMCPApp).filter_by(app_id="custom-oauth").one()
+    app.launch_config = {
+        **app.launch_config,
+        "args": ["-m", "another_server"],
+    }
+    db.commit()
+
+    edited = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert edited[BUILTIN_OAUTH_APP_ID_KEY] == "custom-oauth"
+    assert edited[BUILTIN_OAUTH_LAUNCHER_KEY] != launcher
+    changed = mcp_adapter_connection_fingerprint(edited)
+    assert changed is not None and changed != fingerprint
 
 
 _GMAIL_LAUNCH_CONFIG = {

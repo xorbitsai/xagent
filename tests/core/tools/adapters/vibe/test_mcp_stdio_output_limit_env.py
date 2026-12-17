@@ -45,6 +45,10 @@ import pytest
 
 from xagent.config import TOOL_MAX_OUTPUT_LENGTH
 from xagent.core.tools.adapters.vibe.config import MCPFailurePolicy
+from xagent.core.tools.adapters.vibe.connector_runtime import (
+    DISPATCHER_ENV_KEYS_KEY,
+    mcp_adapter_connection_fingerprint,
+)
 from xagent.core.tools.adapters.vibe.factory import ToolFactory
 from xagent.core.tools.adapters.vibe.mcp_tools import (
     _apply_stdio_output_limit_env,
@@ -288,6 +292,69 @@ async def test_existing_override_already_matching_is_not_re_warned(monkeypatch, 
     (cfg,) = captured["mcp_configs"]
     assert cfg["config"]["env"][TOOL_MAX_OUTPUT_LENGTH] == "12345"
     assert not any("isn't a valid" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_replaced_budget_is_recorded_as_dispatcher_owned(monkeypatch):
+    """A replaced value is dispatcher-owned, so the adapter proof excludes it."""
+
+    captured: dict = {}
+    _capture_create(monkeypatch, captured)
+
+    config = _FakeConfig(
+        [
+            {
+                "name": "custom",
+                "transport": "stdio",
+                "config": {"command": "python", "args": []},
+            }
+        ]
+    )
+    await create_mcp_tools(config)
+
+    (cfg,) = captured["mcp_configs"]
+    assert cfg["config"]["env"][TOOL_MAX_OUTPUT_LENGTH] == "12345"
+    assert cfg["config"][DISPATCHER_ENV_KEYS_KEY] == [TOOL_MAX_OUTPUT_LENGTH]
+
+
+@pytest.mark.asyncio
+async def test_preserved_row_budget_stays_bound_in_the_connection_proof(
+    monkeypatch,
+):
+    """A row's own narrower budget is the effective value: editing it must change
+    the proof, because the dispatcher did not write it."""
+
+    captured: dict = {}
+    _capture_create(monkeypatch, captured)
+
+    config = _FakeConfig(
+        [
+            {
+                "name": "custom",
+                "transport": "stdio",
+                "config": {
+                    "command": "python",
+                    "args": [],
+                    "env": {TOOL_MAX_OUTPUT_LENGTH: "4096"},
+                },
+            }
+        ]
+    )
+    await create_mcp_tools(config)
+
+    (cfg,) = captured["mcp_configs"]
+    assert cfg["config"]["env"][TOOL_MAX_OUTPUT_LENGTH] == "4096"
+    assert TOOL_MAX_OUTPUT_LENGTH not in cfg["config"].get(DISPATCHER_ENV_KEYS_KEY, ())
+    connection = {"transport": "stdio", **cfg["config"]}
+    first = mcp_adapter_connection_fingerprint(connection)
+    assert first is not None
+
+    edited = {
+        **connection,
+        "env": {**connection["env"], TOOL_MAX_OUTPUT_LENGTH: "8192"},
+    }
+    changed = mcp_adapter_connection_fingerprint(edited)
+    assert changed is not None and changed != first
 
 
 @pytest.mark.asyncio

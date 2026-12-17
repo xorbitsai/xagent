@@ -59,6 +59,7 @@ from ...core.tools.adapters.vibe.config import (
 )
 from ...core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
+    BUILTIN_OAUTH_LAUNCHER_KEY,
     ERROR_CONNECTOR_RUNTIME_UNAVAILABLE,
     MISSING_RUNTIME_VALUE,
     RUNTIME_INPUT_AUTH_SELECTOR,
@@ -67,6 +68,8 @@ from ...core.tools.adapters.vibe.connector_runtime import (
     ConnectorRuntimeError,
     binding_source_value,
     binding_target,
+    builtin_oauth_launcher_identity,
+    record_dispatcher_env_keys,
     runtime_bindings_from_config,
 )
 from ...core.tools.adapters.vibe.db_session import tool_session_scope
@@ -5715,12 +5718,35 @@ class WebToolConfig(BaseToolConfig):
         transport_config: Dict[str, Any],
         resolved_catalog_app: Mapping[str, Any] | None,
     ) -> None:
-        """Attach the trusted catalog app id to a builtin OAuth connection."""
+        """Attach the catalog app identity to a builtin OAuth connection.
+
+        ``builtin:<app_id>`` is the standing allow-rule shorthand, and it is a
+        constant only because a **code-owned** catalog definition fixes the
+        launcher: its ``command``/``args`` come from the builtin registry and
+        cannot be edited under the same id. An admin-defined catalog app
+        (``POST /admin/mcp/apps``, ``PATCH /admin/mcp/apps/{id}``) can edit its
+        launcher while its id stays the same, so stamping the bare id would let
+        a host reuse an earlier approval for a different process. For those the
+        resolved launcher is bound too: ``builtin_oauth_launcher_identity``
+        digests the connection's ``command``/``args``/``cwd``, and an edit
+        changes the fingerprint so the host asks again. A launcher that cannot
+        be established is stamped as ``None``, which withholds the reusable
+        proof instead of guessing.
+        """
+
         builtin_app_id = (
             resolved_catalog_app.get("id") if resolved_catalog_app is not None else None
         )
-        if isinstance(builtin_app_id, str) and builtin_app_id.strip():
-            transport_config[BUILTIN_OAUTH_APP_ID_KEY] = builtin_app_id
+        if not isinstance(builtin_app_id, str) or not builtin_app_id.strip():
+            return
+        transport_config[BUILTIN_OAUTH_APP_ID_KEY] = builtin_app_id
+        from ..builtin_mcp_registry import is_code_owned_catalog_launcher
+
+        if is_code_owned_catalog_launcher(resolved_catalog_app):
+            return
+        transport_config[BUILTIN_OAUTH_LAUNCHER_KEY] = builtin_oauth_launcher_identity(
+            transport_config
+        )
 
     async def _build_mcp_server_config(
         self,
@@ -6098,7 +6124,12 @@ class WebToolConfig(BaseToolConfig):
                 shared_env_by_id.get(server.id),
                 user_env_by_id.get(server.id),
             )
-            combined_env = {**(merged_env or {}), **caller_id_env(self._user_id)}
+            caller_env = caller_id_env(self._user_id)
+            combined_env = {**(merged_env or {}), **caller_env}
+            # Only the values this builder writes are dispatcher-owned; every
+            # other entry -- including a row-owned setting that happens to
+            # share one of these names -- stays in the connection proof.
+            dispatcher_env_keys = list(caller_env)
             if _is_builtin_jira_ticket_server(server):
                 # Key-based servers get no file allowlist elsewhere, and the
                 # Jira attachment guard would fall back to its working
@@ -6106,6 +6137,9 @@ class WebToolConfig(BaseToolConfig):
                 combined_env["XAGENT_JIRA_FILE_ALLOWED_DIRS"] = json.dumps(
                     self._mcp_file_allowed_dir_paths()
                 )
+                dispatcher_env_keys.append("XAGENT_JIRA_FILE_ALLOWED_DIRS")
+            if dispatcher_env_keys:
+                record_dispatcher_env_keys(transport_config, dispatcher_env_keys)
             if combined_env:
                 transport_config["env"] = combined_env
             if server.cwd:

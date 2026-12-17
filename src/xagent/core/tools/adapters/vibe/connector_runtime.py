@@ -12,7 +12,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Mapping
+from typing import Any, ClassVar, Iterable, Literal, Mapping
 
 ConnectorType = Literal["mcp", "custom_api"]
 
@@ -35,25 +35,28 @@ TARGET_BODY_FIELD = "body_field"
 # strips it before a guest sees the connection.
 BUILTIN_OAUTH_APP_ID_KEY = "builtin_oauth_app_id"
 
+# Host-only connection metadata key: the launcher identity of a catalog OAuth
+# app whose definition is *not* code-owned. An administrator may edit such an
+# app's ``command``/``args`` without changing its id (see
+# ``web/api/admin_mcp.py``), so ``builtin:<app_id>`` alone would let a host
+# reuse an approval for a different effective launcher. The value is the digest
+# produced by :func:`builtin_oauth_launcher_identity`; ``None`` means the
+# builder could not establish it, and the fingerprint is withheld.
+BUILTIN_OAUTH_LAUNCHER_KEY = "builtin_oauth_launcher_identity"
+
+# Host-only connection metadata key: the env names whose *effective* value the
+# dispatcher wrote for this connection, as opposed to a value the connector row
+# (or its per-user/shared env layer) supplied. Only these names stay out of the
+# reusable stdio identity. Provenance is recorded by whoever writes the value
+# -- the web config builder, the runtime connection builder and the output
+# budget mirror -- so a row-owned value that merely shares a dispatcher-looking
+# name is bound like any other destination. A connection without this metadata
+# binds every env entry it carries; a malformed value withholds the proof.
+DISPATCHER_ENV_KEYS_KEY = "dispatcher_env_keys"
+
 # Bound the optional host identity fields to the durable ledger widths.
 MAX_ADAPTER_OPERATION_ID_LENGTH = 255
 MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
-
-# The only ``XAGENT_`` env names the host writes into a stdio child *after*
-# reading the connector row: the caller id, the effective output budget and
-# the task-file allowlist for the built-in Jira Ticket connector. They describe
-# the dispatching runtime, not the connector's destination, and a host
-# recomputing the proof from its stored row cannot see them, so they stay out
-# of the reusable stdio identity. Do not widen this to the whole prefix: custom
-# connector env is free-form, and a row-owned ``XAGENT_CUSTOM_BASE_URL`` must
-# be bound like any other destination.
-_STDIO_DISPATCHER_ENV_KEYS = frozenset(
-    {
-        "XAGENT_JIRA_FILE_ALLOWED_DIRS",
-        "XAGENT_MCP_CALLER_ID",
-        "XAGENT_TOOL_MAX_OUTPUT_LENGTH",
-    }
-)
 
 # Env-name tokens that make a connector setting credential-shaped rather than
 # a destination. ``_is_sensitive_runtime_key`` stays narrower on purpose: it is
@@ -248,8 +251,52 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
-def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
-    """Connector-owned non-secret env pairs that select a stdio destination.
+def _dispatcher_env_key_set(value: object) -> frozenset[str] | None:
+    """Read :data:`DISPATCHER_ENV_KEYS_KEY` provenance.
+
+    Absent (``None``) means no provenance was recorded, so no env entry is
+    known to have been written by the dispatcher. A malformed value is not
+    evidence either: ``None`` is returned so the caller withholds the proof
+    instead of binding or dropping an unknown entry.
+    """
+
+    if value is None:
+        return frozenset()
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple, set, frozenset)
+    ):
+        return None
+    keys: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item:
+            return None
+        keys.add(item)
+    return frozenset(keys)
+
+
+def record_dispatcher_env_keys(connection: dict[str, Any], keys: Iterable[str]) -> None:
+    """Record that the dispatcher wrote ``keys`` into ``connection['env']``.
+
+    Callers pass exactly the names whose effective value they are writing, so
+    a value the connector row supplied under the same name stays connector-owned
+    and bound by the proof. Recording is additive because a connection passes
+    through more than one writer (the config builder, then the output-budget
+    mirror).
+    """
+
+    names = {key for key in keys if isinstance(key, str) and key}
+    if not names:
+        return
+    recorded = _dispatcher_env_key_set(connection.get(DISPATCHER_ENV_KEYS_KEY))
+    merged = set(recorded or ())
+    merged.update(names)
+    connection[DISPATCHER_ENV_KEYS_KEY] = sorted(merged)
+
+
+def _stdio_non_secret_env_pairs(
+    env: object, dispatcher_env_keys: object = None
+) -> list[list[str]] | None:
+    """Non-secret env pairs that select a stdio destination.
 
     A stdio connector's destination is not always on its command line. The
     Magento connector, for example, keeps ``MAGENTO_BASE_URL`` and
@@ -265,14 +312,17 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     ``None``: the caller withholds the reusable proof and the call stays on
     one-time approval. Hashing such a value could put an unknown vendor
     credential in the digest, while excluding it would keep the proof equal
-    across a destination edit. Only the ``XAGENT_`` names the dispatcher itself
-    writes after the row is read (:data:`_STDIO_DISPATCHER_ENV_KEYS`) are
-    skipped unconditionally: the caller id, the effective output budget and the
-    Jira Ticket file allowlist. Those describe the dispatching runtime, not the
-    connector's destination, and a host reproducing this proof from its stored
-    row cannot see them. Every other ``XAGENT_`` entry is connector-owned: a
-    custom row's ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is a
-    destination and stays in the proof.
+    across a destination edit.
+
+    Only the env names in ``dispatcher_env_keys``
+    (:data:`DISPATCHER_ENV_KEYS_KEY`) are skipped, and they are skipped because
+    the dispatcher wrote their effective value for this connection -- not
+    because of how they are spelled. A row-owned value of a name the dispatcher
+    also uses (``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` kept below the parent budget,
+    a custom row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, ``XAGENT_MCP_CALLER_ID``
+    on a connection no caller id was written to) is connector configuration and
+    stays in the proof; editing it must change the identity. Without recorded
+    provenance every entry is bound.
 
     Explicit credentials stay out of the proof: the catalog's bare
     ``COSMOS_KEY``, ``*_API_KEY``, ``*_ACCESS_KEY``, ``*_AUTH_KEY``,
@@ -293,14 +343,17 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     Every other pair is included verbatim, ordered by key. Missing ``env``
     means the row configures no environment and yields an empty list. Evidence
     a launcher cannot receive -- a non-mapping ``env``, a non-string key, a
-    non-string value, or an env name the classifier cannot place -- returns
-    ``None`` so the caller withholds a reusable proof instead of hashing an
-    approximation.
+    non-string value, malformed provenance, or an env name the classifier
+    cannot place -- returns ``None`` so the caller withholds a reusable proof
+    instead of hashing an approximation.
     """
 
     if env is None:
         return []
     if not isinstance(env, Mapping):
+        return None
+    injected = _dispatcher_env_key_set(dispatcher_env_keys)
+    if injected is None:
         return None
     pairs: list[list[str]] = []
     for key, value in env.items():
@@ -308,7 +361,7 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
             return None
         if not isinstance(value, str):
             return None
-        if key in _STDIO_DISPATCHER_ENV_KEYS:
+        if key in injected:
             continue
         role = _classify_stdio_env_key(key)
         if role == "exclude_credential":
@@ -321,7 +374,11 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
 
 
 def _stdio_connection_identity(
-    command: str, args: object, cwd: object, env: object
+    command: str,
+    args: object,
+    cwd: object,
+    env: object,
+    dispatcher_env_keys: object = None,
 ) -> str | None:
     """Canonical, non-secret identity of a stdio connection.
 
@@ -335,9 +392,10 @@ def _stdio_connection_identity(
     ``None`` (or an absent key) means the default: no arguments, inherited
     working directory, no environment configuration. A raw string ``args`` is a
     sequence of characters, not an argv, and a non-string entry, a non-path
-    ``cwd``, malformed ``env``, or an env entry whose bare ``*_KEY`` name has
-    no trusted role cannot be proven to be what the launcher receives, so all
-    of those return ``None`` and the caller falls back to one-time approval.
+    ``cwd``, malformed ``env`` or provenance, or an env entry whose bare
+    ``*_KEY`` name has no trusted role cannot be proven to be what the launcher
+    receives, so all of those return ``None`` and the caller falls back to
+    one-time approval.
     """
 
     if args is None:
@@ -363,7 +421,7 @@ def _stdio_connection_identity(
             return None
     else:
         return None
-    non_secret_env = _stdio_non_secret_env_pairs(env)
+    non_secret_env = _stdio_non_secret_env_pairs(env, dispatcher_env_keys)
     if non_secret_env is None:
         return None
     return json.dumps(
@@ -371,6 +429,47 @@ def _stdio_connection_identity(
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+def builtin_oauth_launcher_identity(connection: object) -> str | None:
+    """Digest of the launcher a catalog OAuth app resolves to.
+
+    The standing allow-rule shortcut for a builtin OAuth connection is
+    ``builtin:<app_id>``, which is only sound while the app id determines the
+    launcher. A code-owned catalog definition guarantees that; an
+    admin-defined one does not, because ``POST /admin/mcp/apps`` and
+    ``PATCH /admin/mcp/apps/{id}`` can edit its ``command`` and ``args`` while
+    its id stays the same. For those, the config builder stamps this digest
+    next to the app id so an edited launcher is a different fingerprint and the
+    old approval is refused.
+
+    The digest covers exactly the launcher an OAuth connection runs --
+    ``command``, the ordered ``args`` and ``cwd`` -- not the generated
+    credential, proxy or task-directory environment. Those values are not
+    connector configuration: a token rotation must keep an approval, and a
+    deployment's proxy or a task's file allowlist must not make the identity
+    depend on which replica or task computed it.
+
+    ``None`` means the launcher cannot be established (missing/blank
+    ``command``, malformed ``args``/``cwd``, or a value strict UTF-8 cannot
+    encode), so the caller must withhold the reusable proof instead of guessing.
+    """
+
+    if not isinstance(connection, Mapping):
+        return None
+    command = connection.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    launch = _stdio_connection_identity(
+        command, connection.get("args"), connection.get("cwd"), None
+    )
+    if launch is None:
+        return None
+    try:
+        digest_bytes = launch.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return hashlib.sha256(digest_bytes).hexdigest()
 
 
 def mcp_adapter_connection_fingerprint(
@@ -418,13 +517,23 @@ def mcp_adapter_connection_fingerprint(
     connector's fixed write project, so a project edit changes the identity
     while rotating ``JIRA_TICKET_API_TOKEN`` does not. Rotating a credential
     that stays excluded keeps the same identity and a host can keep an allow
-    rule across that refresh. Only the ``XAGENT_`` names the dispatcher writes
-    into the child after reading the row -- the caller id, the output budget
-    and the Jira Ticket file allowlist -- are excluded
-    (:data:`_STDIO_DISPATCHER_ENV_KEYS`). Any other ``XAGENT_``-prefixed entry
-    is connector-owned: a custom row's ``XAGENT_CUSTOM_BASE_URL`` or
-    ``XAGENT_STORE_TENANT`` is bound like any other destination, so editing it
-    changes the identity and falls back to one-time approval.
+    rule across that refresh.
+
+    Dispatcher-written env values are excluded by **provenance**, not by
+    spelling. ``DISPATCHER_ENV_KEYS_KEY`` lists the names whose effective value
+    the host wrote for this connection (the caller id, the Jira Ticket file
+    allowlist on the verified Jira Ticket connector, the output budget when the
+    mirror replaced a row's value); exactly those names stay out of the proof,
+    because they describe the dispatching runtime rather than the connector's
+    destination and a host recomputing the proof from its stored row cannot see
+    them. A connector-owned value that merely shares one of those names -- a
+    custom row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, or
+    ``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` set below the parent budget and therefore
+    preserved -- is bound like any other destination, so editing it changes the
+    identity. A connection with no recorded provenance binds every env entry it
+    carries; malformed provenance withholds the proof. Any other
+    ``XAGENT_``-prefixed entry is connector-owned in the same way: a custom
+    row's ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is bound.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -434,16 +543,24 @@ def mcp_adapter_connection_fingerprint(
     value is ever emitted; a caller sees only the digest, or ``builtin:<app_id>``.
 
     * A builtin OAuth connection carries ``BUILTIN_OAUTH_APP_ID_KEY`` set by the
-      host config builder from the resolved catalog app; its fingerprint is
-      ``builtin:<catalog app_id>``, matching the standing allow-rule contract.
+      host config builder from the resolved catalog app. When that app is a
+      **code-owned** catalog definition, its launcher cannot change under the
+      same id, so the fingerprint is the standing ``builtin:<catalog app_id>``
+      constant. When it is admin-defined (``POST /admin/mcp/apps``), the
+      builder also stamps ``BUILTIN_OAUTH_LAUNCHER_KEY`` with
+      :func:`builtin_oauth_launcher_identity`; the fingerprint is then
+      ``builtin:<app_id>@<launcher digest>``, so editing the app's
+      ``command``/``args`` without changing its id produces a different value
+      and the earlier approval is refused rather than reused. A stamped app id
+      whose launcher value is ``None`` or malformed withholds the proof.
     * Every other connection hashes the active transport plus its endpoint (a
       remote ``url``) or canonical stdio identity. Missing or malformed
       transport/endpoint/launch evidence -- including stdio ``args`` that are
       not a list/tuple of strings, an ``env`` that is not a mapping of strings,
-      an ``env`` name that is an unclassified bare ``*_KEY``, and any stdio
-      value strict UTF-8 cannot encode (a filesystem surrogate from
-      ``os.fsdecode``) -- returns ``None`` so callers fail closed to one-time
-      approval instead of raising on the evidence.
+      malformed dispatcher-env provenance, an ``env`` name that is an
+      unclassified bare ``*_KEY``, and any stdio value strict UTF-8 cannot
+      encode (a filesystem surrogate) -- returns ``None`` so callers fail closed
+      to one-time approval instead of raising on the evidence.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must use the same
@@ -468,9 +585,11 @@ def mcp_adapter_connection_fingerprint(
     at all, so there are no production-frozen earlier values to migrate and no
     released layout this one replaces. The v1 input is exactly
     ``<transport>\\n<endpoint-or-identity>``: a remote transport hashes its
-    ``url``, a builtin OAuth connection reports ``builtin:<app_id>``, and stdio
-    hashes the canonical JSON array of ``command``, ordered ``args``, ``cwd``
-    and ordered non-secret env pairs documented above.
+    ``url``, a builtin OAuth connection reports the ``builtin:`` value above,
+    and stdio hashes the canonical JSON array of ``command``, ordered ``args``,
+    ``cwd`` and ordered non-secret env pairs documented above. The two
+    ``builtin:`` forms are distinct opaque values compared by equality; a host
+    must not parse them, and it must treat any other layout as unknown.
 
     A consumer that persists these values must record that they are v1 and
     must treat a value produced by any other layout as unknown, failing closed
@@ -478,8 +597,9 @@ def mcp_adapter_connection_fingerprint(
     ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
     exactly -- active transport selection, the same stdio fields, the same
     credential and catalog-destination roles, the same dispatcher-env
-    exclusions, and the same ``None`` withholding for an unclassified bare
-    ``*_KEY`` -- before it
+    provenance exclusions, the same ``builtin:`` forms with the mutable
+    launcher binding, and the same ``None`` withholding for an unclassified
+    bare ``*_KEY`` -- before it
     enables standing rules, and must carry the same proof in the durable rule
     subject it remembers and looks up (its ``gate_tool_key`` /
     ``stable_connector_key``), not only in the comparison value. This is a
@@ -500,6 +620,17 @@ def mcp_adapter_connection_fingerprint(
         if not isinstance(app_id, str) or not app_id.strip():
             return None
         fingerprint = f"builtin:{app_id}"
+        if BUILTIN_OAUTH_LAUNCHER_KEY in connection:
+            launcher = connection.get(BUILTIN_OAUTH_LAUNCHER_KEY)
+            if (
+                not isinstance(launcher, str)
+                or len(launcher) != 64
+                or any(character not in "0123456789abcdef" for character in launcher)
+            ):
+                # The builder could not establish the mutable launcher, or the
+                # stamp is malformed. Neither proves which process runs.
+                return None
+            fingerprint = f"{fingerprint}@{launcher}"
         if len(fingerprint) > MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH:
             return None
         return fingerprint
@@ -515,6 +646,7 @@ def mcp_adapter_connection_fingerprint(
             connection.get("args"),
             connection.get("cwd"),
             connection.get("env"),
+            connection.get(DISPATCHER_ENV_KEYS_KEY),
         )
         if connection_identity is None:
             return None

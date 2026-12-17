@@ -13,7 +13,7 @@ from .config import (
     MCPUnavailableSummary,
     enforce_mcp_failure_policy,
 )
-from .connector_runtime import ConnectorRuntimeError
+from .connector_runtime import ConnectorRuntimeError, record_dispatcher_env_keys
 from .factory import register_tool
 
 if TYPE_CHECKING:
@@ -80,6 +80,12 @@ def _apply_stdio_output_limit_env(
     fail-closes on any unexpected env key, so injecting into it would take
     down the connector instead of just fixing its output budget.
 
+    The connection proof needs the same distinction between "the dispatcher
+    wrote it" and "the row configured it": a replaced value is recorded in
+    ``connector_runtime.DISPATCHER_ENV_KEYS_KEY`` so the adapter's stdio
+    fingerprint excludes it, while a preserved override is left unrecorded and
+    stays bound, so editing it changes the identity.
+
     Returns a new list (stdio entries needing an env change are shallow
     copies); ``mcp_configs`` and its dicts are never mutated in place, since
     they may be the same objects a config's own request-scoped cache holds
@@ -130,6 +136,7 @@ def _apply_stdio_output_limit_env(
                 parsed = None
         if parsed is not None and 0 < parsed <= effective_value:
             env[TOOL_MAX_OUTPUT_LENGTH] = str(parsed)
+            replaced = False
         else:
             if existing is not None:
                 logger.warning(
@@ -143,7 +150,14 @@ def _apply_stdio_output_limit_env(
                     effective_value,
                 )
             env[TOOL_MAX_OUTPUT_LENGTH] = str(effective_value)
-        result.append({**cfg, "config": {**inner_config, "env": env}})
+            replaced = True
+        new_inner_config = {**inner_config, "env": env}
+        if replaced:
+            # Provenance for the adapter connection proof: this dispatcher
+            # wrote the effective value, so the name is not connector-owned.
+            # A preserved value stays the row's own and must remain bound.
+            record_dispatcher_env_keys(new_inner_config, (TOOL_MAX_OUTPUT_LENGTH,))
+        result.append({**cfg, "config": new_inner_config})
     return result
 
 

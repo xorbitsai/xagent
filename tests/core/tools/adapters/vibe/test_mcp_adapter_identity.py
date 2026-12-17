@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,8 +24,11 @@ from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_m
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
+    BUILTIN_OAUTH_LAUNCHER_KEY,
+    DISPATCHER_ENV_KEYS_KEY,
     MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
     MAX_ADAPTER_OPERATION_ID_LENGTH,
+    builtin_oauth_launcher_identity,
     mcp_adapter_connection_fingerprint,
 )
 from xagent.core.tools.adapters.vibe.mcp_adapter import _build_mcp_tool_adapter
@@ -188,9 +190,13 @@ def _expected_stdio_fingerprint(
     return hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
 
 
-# A real POSIX filesystem-surrogate byte, as ``os.fsdecode`` produces for a
-# non-UTF-8 file name. It can be passed to a child but not UTF-8 encoded.
-_FILESYSTEM_SURROGATE_PATH = os.fsdecode(b"/srv/\xff")
+# A lone surrogate: the shape ``os.fsdecode`` gives a POSIX file name that is
+# not valid UTF-8 (``\udcff`` for a raw ``0xff`` byte). A POSIX child can
+# receive it, but strict UTF-8 cannot encode it. It is written as a literal
+# instead of decoding raw bytes at module scope, because default Windows CPython
+# runs UTF-8 with ``surrogatepass`` and rejects a raw ``0xff``, which would fail
+# collection for every test in this module.
+_FILESYSTEM_SURROGATE_PATH = "/srv/\udcff"
 
 
 def test_gated_call_identity_fields_are_optional_and_backward_compatible() -> None:
@@ -416,11 +422,15 @@ def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
             "MAGENTO_BASE_URL": "https://store-one.example.test",
             "MAGENTO_STORE_CODE": "default",
             "MAGENTO_ACCESS_TOKEN": "token-one",
-            # Injected by the dispatcher after the row is read, not by the
-            # connector: not part of the destination proof.
+            # Written by the dispatcher for this connection, not configured by
+            # the connector row, so they are not part of the destination proof.
             "XAGENT_MCP_CALLER_ID": "41",
             "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "50000",
         },
+        DISPATCHER_ENV_KEYS_KEY: [
+            "XAGENT_MCP_CALLER_ID",
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH",
+        ],
     }
     destination_env = [
         ("MAGENTO_BASE_URL", "https://store-one.example.test"),
@@ -441,6 +451,34 @@ def test_stdio_fingerprint_binds_the_destination_env_not_credentials() -> None:
         "env": {**connection["env"], "MAGENTO_ACCESS_TOKEN": "token-two"},
     }
     assert mcp_adapter_connection_fingerprint(rotated) == first
+
+    # The recorded provenance is what excludes these names: a value the row
+    # supplied instead is connector-owned and must change the proof.
+    row_owned = {
+        key: value
+        for key, value in connection.items()
+        if key != DISPATCHER_ENV_KEYS_KEY
+    }
+    bound = mcp_adapter_connection_fingerprint(row_owned)
+    assert bound == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "xagent.web.tools.mcp.magento"],
+        None,
+        sorted(
+            [
+                *destination_env,
+                ("XAGENT_MCP_CALLER_ID", "41"),
+                ("XAGENT_TOOL_MAX_OUTPUT_LENGTH", "50000"),
+            ]
+        ),
+    )
+    assert bound != first
+    retuned = {
+        **row_owned,
+        "env": {**row_owned["env"], "XAGENT_MCP_CALLER_ID": "99"},
+    }
+    changed = mcp_adapter_connection_fingerprint(retuned)
+    assert changed is not None and changed != bound
 
     # The platform's own injected controls describe the dispatcher, not the
     # connector row, so a different caller or output budget keeps the proof
@@ -501,27 +539,30 @@ def test_stdio_destination_env_is_ordered_and_stable() -> None:
     assert mcp_adapter_connection_fingerprint(changed) != expected
 
 
-def test_stdio_fingerprint_binds_row_owned_xagent_env_only_when_unlisted() -> None:
-    """Only the dispatcher's own XAGENT_ names stay out of the proof."""
+def test_stdio_fingerprint_excludes_dispatcher_env_by_recorded_provenance() -> None:
+    """Provenance, not spelling, decides which XAGENT_ env values are excluded."""
 
+    dispatcher_written = {
+        "XAGENT_MCP_CALLER_ID": "41",
+        "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "50000",
+        "XAGENT_JIRA_FILE_ALLOWED_DIRS": "[]",
+    }
+    connector_owned = {
+        "XAGENT_CUSTOM_BASE_URL": "https://dest-one.example.test",
+        "XAGENT_CUSTOM_STORE_TENANT": "tenant-one",
+    }
     connection = {
         "transport": "stdio",
         "command": "python",
         "args": ["-m", "custom_server"],
-        "env": {
-            "XAGENT_MCP_CALLER_ID": "41",
-            "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "50000",
-            "XAGENT_JIRA_FILE_ALLOWED_DIRS": "[]",
-            "XAGENT_CUSTOM_BASE_URL": "https://dest-one.example.test",
-            "XAGENT_CUSTOM_STORE_TENANT": "tenant-one",
-        },
+        "env": {**dispatcher_written, **connector_owned},
+        DISPATCHER_ENV_KEYS_KEY: sorted(dispatcher_written),
     }
-    destination_env = [
-        ("XAGENT_CUSTOM_BASE_URL", "https://dest-one.example.test"),
-        ("XAGENT_CUSTOM_STORE_TENANT", "tenant-one"),
-    ]
     expected = _expected_stdio_fingerprint(
-        "python", ["-m", "custom_server"], None, destination_env
+        "python",
+        ["-m", "custom_server"],
+        None,
+        sorted(connector_owned.items()),
     )
     assert mcp_adapter_connection_fingerprint(connection) == expected
 
@@ -537,6 +578,31 @@ def test_stdio_fingerprint_binds_row_owned_xagent_env_only_when_unlisted() -> No
         },
     }
     assert mcp_adapter_connection_fingerprint(other_runtime) == expected
+
+    # Without recorded provenance the same names are connector-owned: a custom
+    # row may keep one of them as its own routing setting, so the proof must
+    # change when that value does.
+    unrecorded = {
+        key: value
+        for key, value in connection.items()
+        if key != DISPATCHER_ENV_KEYS_KEY
+    }
+    bound = mcp_adapter_connection_fingerprint(unrecorded)
+    assert bound == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "custom_server"],
+        None,
+        sorted({**dispatcher_written, **connector_owned}.items()),
+    )
+    assert bound != expected
+    for key, value in dispatcher_written.items():
+        edited = {**unrecorded, "env": {**unrecorded["env"], key: value + "-edited"}}
+        changed = mcp_adapter_connection_fingerprint(edited)
+        assert changed is not None and changed != bound
+
+    # Malformed provenance is not evidence either: withhold the proof.
+    malformed = {**connection, DISPATCHER_ENV_KEYS_KEY: "XAGENT_MCP_CALLER_ID"}
+    assert mcp_adapter_connection_fingerprint(malformed) is None
 
     # Any other XAGENT_-prefixed row-owned destination must change the proof.
     for key, value in (
@@ -798,8 +864,10 @@ def test_credential_classifier_is_tri_state_for_bare_key_names() -> None:
 
 
 _CATALOG_REQUIRED_ENV_ROLES = {
-    # All 31 names from every catalog ``required_env`` declaration in the
-    # migrations and ``builtin_mcp_registry``. A new credential must not
+    # The active ``required_env`` names declared by every row of
+    # ``get_builtin_public_mcp_app_rows()``. The test below re-reads that
+    # catalog, so a new or renamed active key fails here instead of silently
+    # escaping the fixture's coverage claim. A new credential must not
     # silently bind, and a new destination must not silently drop out.
     "AWS_ACCESS_KEY_ID": "exclude_credential",
     "AWS_REGION": "bind",
@@ -826,21 +894,50 @@ _CATALOG_REQUIRED_ENV_ROLES = {
     "MIXPANEL_SERVICE_ACCOUNT_USERNAME": "bind",
     "POSTHOG_API_KEY": "exclude_credential",
     "POSTHOG_HOST": "bind",
+    "STRIPE_API_KEY": "exclude_credential",
+}
+
+# ``required_env`` names that no longer appear in the live catalog: Shopify and
+# Zendesk moved to OAuth, but their historical API-key seed migrations still
+# declare these names, and persisted rows may still carry them. They keep a
+# pinned role, separately from the active set, so the catalog comparison above
+# stays exact without dropping the historical coverage.
+_MIGRATION_ONLY_REQUIRED_ENV_ROLES = {
     "SHOPIFY_ACCESS_TOKEN": "exclude_credential",
     "SHOPIFY_STORE_DOMAIN": "bind",
-    "STRIPE_API_KEY": "exclude_credential",
     "ZENDESK_API_TOKEN": "exclude_credential",
     "ZENDESK_EMAIL": "bind",
     "ZENDESK_SUBDOMAIN": "bind",
 }
 
 
+def _active_catalog_required_env_names() -> set[str]:
+    """Every ``required_env`` name the current builtin catalog declares."""
+
+    from xagent.web.builtin_mcp_registry import get_builtin_public_mcp_app_rows
+
+    names: set[str] = set()
+    for row in get_builtin_public_mcp_app_rows():
+        launch_config = row.get("launch_config")
+        if not isinstance(launch_config, Mapping):
+            continue
+        required_env = launch_config.get("required_env")
+        if not required_env:
+            continue
+        names.update(str(name) for name in required_env)
+    return names
+
+
 def test_every_catalog_required_env_name_keeps_its_trusted_role() -> None:
     """Every catalog credential stays excluded and every destination binds."""
 
     classifier = connector_runtime_module._classify_stdio_env_key
-    assert len(_CATALOG_REQUIRED_ENV_ROLES) == 31
+    # Compare against the live catalog, not only the fixture's own literal: a
+    # new or renamed active ``required_env`` key must fail this test.
+    assert set(_CATALOG_REQUIRED_ENV_ROLES) == _active_catalog_required_env_names()
     for key, role in _CATALOG_REQUIRED_ENV_ROLES.items():
+        assert classifier(key) == role, key
+    for key, role in _MIGRATION_ONLY_REQUIRED_ENV_ROLES.items():
         assert classifier(key) == role, key
 
 
@@ -973,6 +1070,66 @@ def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
 
     changed = {**connection, "env": {"GITHUB_ACCESS_TOKEN": "refreshed-secret"}}
     assert mcp_adapter_connection_fingerprint(changed) == "builtin:github"
+
+
+def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> None:
+    """An edit to a catalog app's launcher under the same id must change the proof."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "xagent.web.tools.mcp.custom_oauth"],
+        "env": {"CUSTOM_ACCESS_TOKEN": "token-one"},
+        BUILTIN_OAUTH_APP_ID_KEY: "custom-oauth",
+    }
+    launcher = builtin_oauth_launcher_identity(connection)
+    assert launcher is not None
+    stamped = {**connection, BUILTIN_OAUTH_LAUNCHER_KEY: launcher}
+    assert (
+        mcp_adapter_connection_fingerprint(stamped)
+        == f"builtin:custom-oauth@{launcher}"
+    )
+
+    # ``command`` and ``args`` select the process; editing either without
+    # changing the app id must not reuse the old approval.
+    for edit in (
+        {"command": "uv"},
+        {"args": ["-m", "another_server"]},
+        {"args": ["-m", "xagent.web.tools.mcp.custom_oauth", "--flag"]},
+    ):
+        edited = {**stamped, **edit}
+        edited[BUILTIN_OAUTH_LAUNCHER_KEY] = builtin_oauth_launcher_identity(edited)
+        fingerprint = mcp_adapter_connection_fingerprint(edited)
+        assert fingerprint is not None
+        assert fingerprint != f"builtin:custom-oauth@{launcher}"
+
+    # The generated credential, not the launcher, is out of this proof.
+    rotated = {
+        **stamped,
+        "env": {"CUSTOM_ACCESS_TOKEN": "token-two"},
+    }
+    assert (
+        mcp_adapter_connection_fingerprint(rotated)
+        == f"builtin:custom-oauth@{launcher}"
+    )
+
+    # An unprovable launcher withholds the reusable proof instead of falling
+    # back to the bare app-id constant.
+    for unprovable in (None, "", "not-a-digest", "A" * 64):
+        withheld = {
+            **connection,
+            BUILTIN_OAUTH_LAUNCHER_KEY: unprovable,
+        }
+        assert mcp_adapter_connection_fingerprint(withheld) is None
+
+    assert builtin_oauth_launcher_identity({"transport": "stdio"}) is None
+    assert builtin_oauth_launcher_identity({"command": "python", "args": "-m"}) is None
+    assert (
+        builtin_oauth_launcher_identity(
+            {"command": "python", "args": ["--root", _FILESYSTEM_SURROGATE_PATH]}
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -1920,7 +2077,13 @@ async def test_gated_changed_endpoint_replay_is_refused(
         **_: Any,
     ) -> ToolInteractionSettlement:
         resumed.append(adapter_connection_fingerprint)
-        return ToolInteractionSettlement.failed(result=await executor({"text": "ok"}))
+        # The first attempt already reached the approved connector and only then
+        # answered 401, so the host cannot claim nothing executed. Settle
+        # conservatively: ``failed`` is reserved for known non-execution and
+        # would drop the duplicate-write guard the retry contract relies on.
+        return ToolInteractionSettlement.dispatch_unknown(
+            result=await executor({"text": "ok"})
+        )
 
     _register(registrations, gate, resume)
     (gated,) = gate_mcp_tools([adapter], connection={"id": 41})
@@ -1931,11 +2094,12 @@ async def test_gated_changed_endpoint_replay_is_refused(
             interaction_id=paused["interaction_id"], response="approve"
         )
 
-    assert result is not None and result.status == "failed"
+    assert result is not None and result.status == "dispatch_unknown"
     assert _result_text(result.result) == (
         mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
     )
-    # The hook still sees the live identity it can compare with its frozen row.
+    # The refusal proves only that the replacement was never dialed; the first
+    # attempt is still the only call the connector saw.
     assert resumed == [_expected_custom_fingerprint()]
     assert [connection["url"] for connection in connector.connections] == [
         _CONNECTION_URL

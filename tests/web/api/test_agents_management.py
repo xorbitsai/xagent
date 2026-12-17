@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import errno
 import io
 import json
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -3845,14 +3847,14 @@ def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
     monkeypatch.setattr(
         agents_api, "_validate_knowledge_bases_exist", commit_concurrently
     )
-    saved: list[str | None] = []
-    save_logo = agents_api._save_logo
+    saved: list[str] = []
+    write_logo = agents_api._write_logo
 
-    def record_save(*args: Any) -> str | None:
-        saved.append(save_logo(*args))
+    def record_write(*args: Any) -> str:
+        saved.append(write_logo(*args))
         return saved[-1]
 
-    monkeypatch.setattr(agents_api, "_save_logo", record_save)
+    monkeypatch.setattr(agents_api, "_write_logo", record_write)
 
     rejected = client.put(
         f"/api/agents/{agent_id}",
@@ -3861,7 +3863,7 @@ def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
     )
 
     assert rejected.status_code == 422, rejected.text
-    assert len(saved) == 1 and saved[0] not in (None, old_url)
+    assert len(saved) == 1 and saved[0] != old_url
     assert _stored_logo_url(agent_id) == old_url
     assert old_url in _logo_files(logo_uploads_dir)
 
@@ -3967,6 +3969,65 @@ def test_unreadable_upload_keeps_the_stored_logo_file(logo_uploads_dir: Path) ->
     assert rejected.status_code == 400, rejected.text
     assert _stored_logo_url(agent_id) == old_url
     assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize(("endpoint", "status"), [("update", 500), ("upload", 400)])
+def test_full_disk_keeps_the_stored_logo_and_leaves_no_partial_file(
+    endpoint: str,
+    status: int,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    class _FullDisk(io.FileIO):
+        def write(self, data: Any) -> int:
+            super().write(bytes(data)[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(agents_api, "open", _FullDisk, raising=False)
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == status, failed.text
+    assert failed.json()["detail"] == "Failed to save logo"
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
+@pytest.mark.parametrize(("endpoint", "status"), [("update", 500), ("upload", 400)])
+def test_new_logo_never_overwrites_an_existing_file(
+    endpoint: str,
+    status: int,
+    logo_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _admin_headers()
+    monkeypatch.setattr(agents_api.uuid, "uuid4", lambda: uuid.UUID(int=0))
+    agent_id, old_url = _agent_with_logo(headers)
+
+    failed = _replace_logo(headers, agent_id, endpoint)
+
+    assert failed.status_code == status, failed.text
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+    old_path = logo_uploads_dir / old_url.removeprefix("/uploads/")
+    assert old_path.read_bytes() == b"old"
+
+
+def test_update_with_an_unreadable_logo_still_clears_it(
+    logo_uploads_dir: Path,
+) -> None:
+    headers = _admin_headers()
+    agent_id, _ = _agent_with_logo(headers)
+
+    cleared = client.put(
+        f"/api/agents/{agent_id}", headers=headers, json={"logo_base64": "not an image"}
+    )
+
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["logo_url"] is None
+    assert _logo_files(logo_uploads_dir) == []
 
 
 def test_delete_logo_removes_a_file_inside_the_uploads_root(

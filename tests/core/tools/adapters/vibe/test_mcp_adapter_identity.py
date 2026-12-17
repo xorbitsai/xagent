@@ -575,7 +575,7 @@ def test_stdio_fingerprint_covers_the_cosmos_destination_not_the_account_key() -
 def test_stdio_fingerprint_binds_the_jira_project_not_a_rotated_api_token() -> None:
     """The catalog's Jira project is a write destination, not a credential."""
 
-    connection = {
+    connection: dict[str, Any] = {
         "transport": "stdio",
         "command": "python",
         "args": ["-m", "xagent.web.tools.mcp.jira_ticket"],

@@ -14,9 +14,6 @@ from pydantic import BaseModel
 
 from xagent.core.tools.adapters.vibe import mcp_adapter as mcp_adapter_module
 from xagent.core.tools.adapters.vibe import mcp_approval_gate as approval_gate_module
-from xagent.core.tools.adapters.vibe.sandboxed_tool import (
-    sandboxed_tool_wrapper as wrapper_module,
-)
 from xagent.core.tools.adapters.vibe.base import AbstractBaseTool, ToolMetadata
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
@@ -39,6 +36,9 @@ from xagent.core.tools.adapters.vibe.mcp_approval_gate import (
 )
 from xagent.core.tools.adapters.vibe.output_filter_wrapper import (
     OutputFilteredToolWrapper,
+)
+from xagent.core.tools.adapters.vibe.sandboxed_tool import (
+    sandboxed_tool_wrapper as wrapper_module,
 )
 from xagent.core.tools.adapters.vibe.sandboxed_tool.sandbox_config import SandboxConfig
 from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper import (

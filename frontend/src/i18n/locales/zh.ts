@@ -4483,6 +4483,7 @@ const zh = {
     executeTool: "{tool}",
     sandboxedExecution: "沙盒安全运行",
     toolExecutionFinished: "已完成",
+    outcomeUnknown: "停止时仍在运行，可能已经生效，也可能没有。",
     unknownError: "未知错误",
     executionFailed: "遇到了问题",
     view: "查看",

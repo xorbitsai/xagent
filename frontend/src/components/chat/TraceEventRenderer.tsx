@@ -90,6 +90,8 @@ interface TraceEvent {
       };
     }>;
     success?: boolean;
+    interrupted?: boolean;
+    outcome_unknown?: boolean;
     [key: string]: unknown;
   };
   tool_name?: string;
@@ -165,6 +167,8 @@ interface StepAction {
     inline?: boolean;
     workforceSummary?: boolean;
     statusLine?: boolean;
+    // A stop cut the call off, and whether it took effect is not known.
+    outcomeUnknown?: boolean;
   };
 }
 
@@ -863,10 +867,15 @@ export function processTraceEvents(
           step.stepName = t('traceEventRenderer.taskExecution');
           step.isGenericName = true;
         }
+        // An interrupted run closes the call it cuts off with this same event.
+        const isCutOff = event.data?.interrupted === true;
+        const endStatus = isCutOff ? 'interrupted' : 'completed';
+        const outcomeUnknown = event.data?.outcome_unknown === true;
         if (action) {
-          action.status = 'completed';
+          action.status = endStatus;
           action.data.output = output;
           action.data.rawResult = result;
+          action.data.outcomeUnknown = outcomeUnknown;
           if (artifacts) {
             action.data.artifacts = artifacts;
           }
@@ -875,13 +884,16 @@ export function processTraceEvents(
           step.actions.push({
             id: eventId,
             type: 'tool',
-            title: t('traceEventRenderer.toolExecutionFinished'),
-            status: 'completed',
+            title: isCutOff
+              ? t('traceEventRenderer.executeTool', { tool: getFriendlyToolName(getRawToolName(event), tDynamic) })
+              : t('traceEventRenderer.toolExecutionFinished'),
+            status: endStatus,
             timestamp,
             data: {
               output,
               rawResult: result,
               artifacts,
+              outcomeUnknown,
               sandboxed: !!event.data?.sandboxed
             }
           });
@@ -1748,7 +1760,7 @@ function StepActionItem({
           </div>
         </div>
         <div className="flex items-center gap-2 flex-shrink-0">
-          {showToolStatus && displayAction.type === 'tool' && (
+          {(showToolStatus || displayAction.status === 'interrupted') && displayAction.type === 'tool' && (
             <span className={cn("whitespace-nowrap", isFailed ? "text-destructive" : "text-muted-foreground")}>
               {t(`agent.layout.status.${displayAction.status}`)}
             </span>
@@ -1765,6 +1777,12 @@ function StepActionItem({
           {isExpanded ? <ChevronDown className="w-3 h-3 opacity-50" /> : <ChevronRight className="w-3 h-3 opacity-50" />}
         </div>
       </button>
+
+      {displayAction.data.outcomeUnknown && (
+        <p className="px-3 pt-1 text-xs text-muted-foreground">
+          {t('traceEventRenderer.outcomeUnknown')}
+        </p>
+      )}
 
       <AnimatePresence>
         {isExpanded && (

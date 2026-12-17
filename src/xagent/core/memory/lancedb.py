@@ -16,6 +16,10 @@ from ...providers.vector_store.lancedb import (
 from ..model.embedding import BaseEmbedding, DashScopeEmbedding
 from ..model.embedding.adapter import create_embedding_adapter
 from ..model.model import EmbeddingModelConfig
+from ..model.public_requests import exceptions as model_request_exceptions
+from ..model.public_requests import (
+    model_request_budget,
+)
 from ..tools.core.RAG_tools.LanceDB.schema_manager import _safe_close_table
 from ..utils.lancedb_sql import sql_and, sql_string_in, sql_string_literal
 from .base import MemoryStore, comparable_timestamp, validate_scope_delete
@@ -50,6 +54,64 @@ logger = logging.getLogger(__name__)
 # reading or committing against a pruned version; shorter retentions can
 # silently lose a concurrent delete, see ``compact()``.
 COMPACT_VERSION_RETENTION = timedelta(minutes=10)
+
+
+def _recall_expired() -> bool:
+    """A late embedding or failed ANN must not start another scan after timeout."""
+    remaining = model_request_budget.get()
+    return remaining is not None and remaining() <= 0
+
+
+# Embedding providers wrap transport failures in their own error types. The
+# cause chain they already set is what carries the underlying timeout,
+# connection failure, or HTTP response.
+_EMBEDDING_TIMEOUT_ERRORS = (TimeoutError, model_request_exceptions.Timeout)
+_EMBEDDING_CONNECTION_ERRORS = (
+    ConnectionError,
+    model_request_exceptions.ConnectionError,
+)
+_HTTP_STATUS_ATTRIBUTES = ("status_code", "http_status", "status")
+
+
+def _valid_http_status(value: Any) -> Optional[int]:
+    """``value`` when it is a real HTTP status, else ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+        return value
+    return None
+
+
+def _http_status(error: BaseException) -> Optional[int]:
+    """The valid HTTP status ``error`` carries, however its SDK exposes it."""
+    for attribute in _HTTP_STATUS_ATTRIBUTES:
+        status = _valid_http_status(getattr(error, attribute, None))
+        if status is not None:
+            return status
+    response = getattr(error, "response", None)
+    return _valid_http_status(getattr(response, "status_code", None))
+
+
+def _embedding_failure_category(error: BaseException) -> str:
+    """A log-safe category for an embedding failure.
+
+    Provider messages and response bodies can carry the user's text, a URL, or
+    credentials, so only a controlled category and a valid HTTP status leave
+    this store. A 401 and a connectivity failure must stay distinguishable
+    even though both surface as ``RuntimeError``: the text fallback and
+    null-vector writes can otherwise succeed with no later diagnostic.
+    """
+    seen: set[int] = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status = _http_status(current)
+        if status is not None:
+            return f"http_status={status}"
+        if isinstance(current, _EMBEDDING_TIMEOUT_ERRORS):
+            return "timeout"
+        if isinstance(current, _EMBEDDING_CONNECTION_ERRORS):
+            return "connection_error"
+        current = current.__cause__ or current.__context__
+    return "provider_error"
 
 
 def _is_pruned_version_error(error: Exception) -> bool:
@@ -349,7 +411,14 @@ class LanceDBMemoryStore(MemoryStore):
             logger.warning(f"Unexpected embedding result format: {type(result)}")
             return None
         except Exception as e:
-            logger.error(f"Failed to generate embedding for text '{text[:50]}...': {e}")
+            # A provider timeout must not put the user's query in the log, but
+            # the failure keeps its safe category: a credentials failure and a
+            # connectivity one must stay distinguishable downstream.
+            logger.error(
+                "Memory embedding failed (%s; %s)",
+                type(e).__name__,
+                _embedding_failure_category(e),
+            )
             return None
 
     def _current_embedding_dim(self) -> Optional[int]:
@@ -1222,10 +1291,22 @@ class LanceDBMemoryStore(MemoryStore):
             # Try vector search first
             try:
                 query_embedding = self._get_embedding(query)
-                if query_embedding and self._table_accepts_vectors(table):
+                if (
+                    query_embedding
+                    and not _recall_expired()
+                    and self._table_accepts_vectors(table)
+                ):
                     # Check if vector column exists and has the right dimension
                     sample_df = table.search().limit(1).to_pandas()
-                    if not sample_df.empty and "vector" in sample_df.columns:
+                    if (
+                        not sample_df.empty
+                        and "vector" in sample_df.columns
+                        # The sample probe may itself cross the deadline. Its
+                        # worker is still allowed to finish, but a second
+                        # ANN query could not be used and would keep holding
+                        # a recall slot while the caller has already moved on.
+                        and not _recall_expired()
+                    ):
                         # Try vector search
                         try:
                             vector_query = table.search(
@@ -1357,7 +1438,7 @@ class LanceDBMemoryStore(MemoryStore):
             # bounded batches with the scope clause pushed into `where` and the
             # residual filters applied per batch, instead of materialising the
             # whole table.
-            if not results:
+            if not results and not _recall_expired():
                 results = stream_lexical_top_k(
                     self._dormant_memory_handle(),
                     query,

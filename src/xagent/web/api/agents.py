@@ -101,7 +101,7 @@ from ..services.agent_team_scope import (
     owns_agent,
     team_id_of,
 )
-from ..services.agent_versions import ConfigActor, VersionConflict, check_base_version
+from ..services.agent_versions import VERSIONED_FIELDS, ConfigActor, VersionConflict
 from ..services.api_keys import AgentApiKeyService, KeyRotationConflict
 from ..services.client_error_messages import CLIENT_SAFE_AUTO_MODEL_UNAVAILABLE
 from ..services.execution_budget import budget_policy_provider
@@ -246,7 +246,9 @@ class AgentUpdateRequest(BaseModel):
         le=AGENT_VERSION_NO_MAX,
         description=(
             "The newest version number the editor saw; a newer version other "
-            "than an initial one refuses the save with 409 version_conflict."
+            "than an initial one refuses the save with 409 version_conflict, "
+            "unless the request restates every versioned field with the "
+            "agent's current content."
         ),
     )
 
@@ -1554,8 +1556,10 @@ async def update_agent(
         if agent_data.base_version_no is not None:
             # Early answer, before the checks and the logo files below; the
             # write decides again under the row lock.
-            checked_version_no = check_base_version(
-                db, agent_id, agent_data.base_version_no
+            checked_version_no = store.check_save_base(
+                agent_id,
+                agent_data.base_version_no,
+                agent_data.model_dump(include=set(VERSIONED_FIELDS), exclude_none=True),
             )
 
         # Validate knowledge base + tool category consistency

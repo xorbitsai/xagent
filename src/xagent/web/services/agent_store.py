@@ -41,6 +41,7 @@ from .agent_versions import (
     _lock_and_read,
     _record_agent_created,
     apply_agent_change,
+    check_save_base_version,
     current_version_no,
 )
 from .config_operations import record_agent_operation, record_ownership_change
@@ -193,6 +194,14 @@ def clean_prompt_context_fields(value: Any) -> list[dict[str, Any]]:
 
 def _actor_or_unspecified(actor: ConfigActor | None) -> ConfigActor:
     return actor if actor is not None else ConfigActor.unspecified()
+
+
+def _normalized_updates(updates: dict[str, Any]) -> dict[str, Any]:
+    """``updates`` as :meth:`AgentStore.save_agent_fields` writes them."""
+    change = dict(updates)
+    if "tool_categories" in change:
+        change["tool_categories"] = normalize_tool_categories(change["tool_categories"])
+    return change
 
 
 @dataclass(frozen=True)
@@ -609,6 +618,18 @@ class AgentStore:
         )
         return agent
 
+    def check_save_base(
+        self, agent_id: int, base_version_no: int, updates: dict[str, Any]
+    ) -> int:
+        """Whether :meth:`save_agent_fields` would accept this base now.
+
+        Reads without a lock, so the save checks again. Returns the agent's
+        newest version number or raises ``VersionConflict``.
+        """
+        return check_save_base_version(
+            self.db, agent_id, base_version_no, _normalized_updates(updates)
+        )
+
     def update_agent_fields(
         self,
         user_id: int,
@@ -678,16 +699,14 @@ class AgentStore:
         any exception the session is rolled back before it propagates.
 
         ``base_version_no`` is passed to ``apply_agent_change``; a stale one
-        raises ``VersionConflict`` after the session is rolled back. Returns
+        raises ``VersionConflict`` after the session is rolled back, unless
+        ``updates`` restates every versioned field with the agent's current
+        content (see ``check_save_base_version``). Returns
         the agent with the version number this write recorded.
         """
         if team_scope is _UNRESOLVED:
             team_scope = get_agent_team_scope(self.db, user_id)
-        change = dict(updates)
-        if "tool_categories" in change:
-            change["tool_categories"] = normalize_tool_categories(
-                change["tool_categories"]
-            )
+        change = _normalized_updates(updates)
 
         def validate(row: dict[str, Any], pending: dict[str, Any]) -> None:
             if "tool_choice" in pending:

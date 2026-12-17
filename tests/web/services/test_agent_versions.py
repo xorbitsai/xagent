@@ -2506,6 +2506,71 @@ def test_conflict_counts_every_version_kind_except_initial(
                 agent_versions.check_base_version(db, agent_id, base)
 
 
+def _stale_agent(db: Session) -> tuple[int, dict[str, Any]]:
+    """An agent at version 2 and the content a save based on version 1 restates."""
+    agent_id = _agent(db, _user(db))
+    _version_row(db, agent_id, 1, "create")
+    _version_row(db, agent_id, 2, "save")
+    return agent_id, _row_content(db, agent_id)
+
+
+def test_stale_base_that_restates_the_current_content_is_accepted(
+    sessions: sessionmaker[Session],
+) -> None:
+    with sessions() as db:
+        agent_id, content = _stale_agent(db)
+        with pytest.raises(agent_versions.VersionConflict):
+            agent_versions.check_base_version(db, agent_id, 1)
+
+        assert agent_versions.check_save_base_version(db, agent_id, 1, content) == 2
+
+
+def test_stale_base_is_refused_when_the_agent_is_deleted_between_the_two_reads(
+    sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_content = agent_versions._read_versioned_fields
+
+    def delete_then_read(db: Session, agent_id: int) -> dict[str, Any]:
+        db.execute(
+            AgentVersion.__table__.delete().where(
+                AgentVersion.__table__.c.agent_id == agent_id
+            )
+        )
+        db.execute(Agent.__table__.delete().where(Agent.__table__.c.id == agent_id))
+        return read_content(db, agent_id)
+
+    with sessions() as db:
+        agent_id, content = _stale_agent(db)
+        monkeypatch.setattr(agent_versions, "_read_versioned_fields", delete_then_read)
+
+        with pytest.raises(agent_versions.VersionConflict) as caught:
+            agent_versions.check_save_base_version(db, agent_id, 1, content)
+
+        assert caught.value.current_version_no == 2
+        assert caught.value.base_version_no == 1
+
+
+def test_stale_base_content_read_failure_propagates(
+    sessions: sessionmaker[Session],
+) -> None:
+    """A failed read of the agent's content is not taken as a difference."""
+
+    def fail_content_read(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+        sql = " ".join(statement.split())
+        if "agents.instructions" in sql and "FROM agents" in sql:
+            raise OperationalError(statement, parameters, Exception("read failed"))
+
+    with sessions() as db:
+        agent_id, content = _stale_agent(db)
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", fail_content_read)
+        try:
+            with pytest.raises(OperationalError):
+                agent_versions.check_save_base_version(db, agent_id, 1, content)
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_content_read)
+
+
 def test_insert_version_refuses_a_kind_it_does_not_know(
     sessions: sessionmaker[Session],
 ) -> None:
@@ -2586,3 +2651,69 @@ def test_concurrent_writes_with_the_same_base_refuse_the_second(
     assert isinstance(errors[0], agent_versions.VersionConflict)
     assert errors[0].current_version_no == 3
     assert versions == [(1, "initial"), (2, "save"), (3, "save")]
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize("second_content", ["same as the first", "different"])
+def test_concurrent_saves_on_the_same_base_accept_the_second_only_if_it_restates_the_first(
+    pg_sessions: sessionmaker[Session], second_content: str
+) -> None:
+    """Two connections save on the same base. The second waits for the
+    first's row lock, then finds its base stale: it is accepted without a new
+    version when it restates the first's content, and refused otherwise."""
+    with pg_sessions() as db:
+        user_id = _user(db)
+        agent_id = _agent(db, user_id)
+        _save(db, user_id, agent_id, {"instructions": "earlier save"})
+        first = {**_row_content(db, agent_id), "instructions": "first"}
+    second = (
+        first
+        if second_content == "same as the first"
+        else {**first, "instructions": "second"}
+    )
+
+    first_locked = threading.Event()
+    errors: list[BaseException] = []
+
+    def write(change: dict[str, Any], hold: bool) -> None:
+        try:
+            with pg_sessions() as db:
+                if not hold:
+                    assert first_locked.wait(timeout=10)
+                apply_agent_change(
+                    db,
+                    agent_id,
+                    change,
+                    actor=WEB,
+                    authority=OwnedBy(user_id, None),
+                    base_version_no=2,
+                )
+                if hold:
+                    first_locked.set()
+                    time.sleep(0.5)
+                db.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            first_locked.set()
+
+    threads = [
+        threading.Thread(target=write, args=(first, True)),
+        threading.Thread(target=write, args=(second, False)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    with pg_sessions() as db:
+        versions = [(v.version_no, v.kind) for v in _versions(db, agent_id)]
+        stored = _row_content(db, agent_id)["instructions"]
+
+    assert versions == [(1, "initial"), (2, "save"), (3, "save")]
+    assert stored == "first"
+    if second_content == "same as the first":
+        assert errors == []
+    else:
+        assert len(errors) == 1
+        assert isinstance(errors[0], agent_versions.VersionConflict)
+        assert errors[0].current_version_no == 3

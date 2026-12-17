@@ -1,7 +1,9 @@
 """Saving an agent over the API with ``base_version_no``: ``PUT /api/agents/{id}``.
 
 The rule is the rollback's (``check_base_version``): a version newer than the
-base, other than an ``initial`` one, refuses the save with 409.
+base, other than an ``initial`` one, refuses the save with 409. A save that
+restates all eight versioned fields with the agent's current content is
+accepted anyway (see ``test_agent_save_resend_api.py``).
 """
 
 from __future__ import annotations
@@ -326,12 +328,12 @@ def test_save_response_carries_the_written_version_not_a_later_read(
 def test_the_write_decides_again_when_the_early_check_was_passed_by_a_race(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from xagent.web.api import agents as agents_api
+    from xagent.web.services.agent_store import AgentStore
 
     bob, agent_id = _owner_with_agent(3)
     before = _versions(bob, agent_id)
     # Someone saved after the early check passed and before the row lock.
-    monkeypatch.setattr(agents_api, "check_base_version", lambda *_a, **_k: 3)
+    monkeypatch.setattr(AgentStore, "check_save_base", lambda *_a, **_k: 3)
 
     stale = _put(bob, agent_id, instructions="mine", base_version_no=2)
 

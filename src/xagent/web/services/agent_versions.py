@@ -18,7 +18,9 @@ The first two also write the ``config_operations`` rows of the change
 
 :func:`check_base_version` refuses a change whose caller's base version is
 stale (:class:`VersionConflict`); :func:`apply_agent_change` calls it under
-the row lock when given ``base_version_no``.
+the row lock when given ``base_version_no``; for a change given as a mapping
+it calls :func:`check_save_base_version` instead, which also accepts a stale
+base when the change restates the current content.
 
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
@@ -59,6 +61,7 @@ from sqlalchemy import (
     values,
 )
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import InstanceState, Session
 from sqlalchemy.orm.util import identity_key
 
@@ -296,7 +299,8 @@ class VersionOneMismatch(RuntimeError):
 class VersionConflict(Exception):
     """The caller's base version is no longer the agent's latest.
 
-    Raised by :func:`check_base_version` before anything is written.
+    Raised by :func:`check_base_version` and :func:`check_save_base_version`
+    before anything is written.
     ``current_version_no`` is the agent's newest version number; it may be
     shown only to callers who passed the ownership check.
     """
@@ -398,6 +402,36 @@ def same_content(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
         same_value(field, first.get(field), second.get(field))
         for field in VERSIONED_FIELDS
     )
+
+
+def check_save_base_version(
+    db: Session, agent_id: int, base_version_no: int, requested: Mapping[str, Any]
+) -> int:
+    """:func:`check_base_version` for a save that writes ``requested``.
+
+    A stale base is accepted when ``requested`` holds every versioned field
+    and they are the agent's current content: such a save cannot overwrite
+    anyone's change. It is what a client sends again when the answer to a
+    save that did commit was lost. A request with only some of the fields is
+    refused like any other: what its sender holds for the rest is unknown.
+    The number is read before the content, so a save committed between the
+    two reads is never mistaken for a conflict with itself.
+    """
+    try:
+        return check_base_version(db, agent_id, base_version_no)
+    except VersionConflict as conflict:
+        if base_version_no > conflict.current_version_no or not all(
+            field in requested for field in VERSIONED_FIELDS
+        ):
+            raise
+        try:
+            current = _read_versioned_fields(db, agent_id)
+        except NoResultFound:
+            # Deleted since the number was read: refused, as before.
+            raise conflict from None
+        if same_content(requested, current):
+            return conflict.current_version_no
+        raise
 
 
 def _refuse_pending(db: Session, agent_id: int) -> None:
@@ -683,9 +717,10 @@ def apply_agent_change(
     2. Lock the row and read its columns (``_lock_and_read``); with
        ``OwnedBy`` the ownership predicate is part of that query. Not found:
        ``not_found``.
-    3. With ``base_version_no``: :func:`check_base_version` under the lock;
-       a stale base raises :class:`VersionConflict` before the change is
-       computed. Without it nothing is checked.
+    3. With ``base_version_no``: under the lock, :func:`check_base_version`
+       for a callable ``change`` and :func:`check_save_base_version` for a
+       mapping; a stale base raises :class:`VersionConflict` before the
+       change is computed. Without it nothing is checked.
     4. Compute the change from a deep copy of what was read. A callable
        ``change`` is held to ``validate``'s rule in step 6: it must not
        commit, roll back, open another session or await, and a transaction
@@ -737,7 +772,10 @@ def apply_agent_change(
 
     if base_version_no is not None:
         with db.no_autoflush:
-            check_base_version(db, agent_id, base_version_no)
+            if callable(change):
+                check_base_version(db, agent_id, base_version_no)
+            else:
+                check_save_base_version(db, agent_id, base_version_no, change)
 
     if callable(change):
         # Callers' code runs here under the row lock, as ``validate`` does in

@@ -1062,6 +1062,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           formLoadsRef.current += 1
           // The form is fresh again, so a refusal of the replaced one is settled.
           setSaveConflict(null)
+          // So is the share dialog of a save. The one a create opened stays:
+          // this load is the page entering the agent it created.
+          if (!pendingCreationDialogRef.current) {
+            setUnsharedConnectors([])
+            setUnsharedKnowledgeBases([])
+          }
           setOriginalData(agent)
           setReadOnly(agent.can_edit === false)
           // Every load replaces all four slots, an empty `models` included,
@@ -1712,6 +1718,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const reconcileOwnership = async (
     agentId: string,
     savedTeamId: unknown,
+    formWasReplaced: () => boolean = () => false,
   ): Promise<{ team_id: number | null; visibility: string } | null> => {
     if (ownership === "team" && wantsOwnershipChange(savedTeamId)) {
       const res = await apiRequest(`${getApiUrl()}/api/agents/${agentId}/promote-team`, {
@@ -1726,6 +1733,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           body?.detail?.unshared_knowledge_bases,
         )
         if (connectors.length > 0 || knowledgeBases.length > 0) {
+          // The dialog shares what the replaced form had selected, so it is not
+          // opened for the form that took its place.
+          if (formWasReplaced()) return null
           setUnsharedConnectors(connectors)
           setUnsharedKnowledgeBases(knowledgeBases)
           return null
@@ -1927,7 +1937,12 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       if (response.ok) {
         saveAccepted = true
         setWriteCount((n) => n + 1)
-        const savedAgent = await response.json()
+        // The status already says the save is stored, and a replaced form does
+        // not use the body, so failing to read it is no error then.
+        const savedAgent = await response.json().catch((error: unknown) => {
+          if (formWasReplaced()) return null
+          throw error
+        })
         if (submittedHostSettings) builderSettings.markSaved?.(submittedHostSettings)
         // The form, the saved baseline and the version number all come from the
         // load that replaced them. Mixing this answer in would pair that form
@@ -1956,10 +1971,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
           // Reconcile team/personal ownership (may open the share-connectors dialog).
           const ownershipResult = localAgentId
-            ? await reconcileOwnership(localAgentId, originalData?.team_id)
+            ? await reconcileOwnership(localAgentId, originalData?.team_id, formWasReplaced)
             : { team_id: originalData?.team_id ?? null, visibility }
           // The ownership request has been answered; its result is not applied to a replaced form.
-          if (formWasReplaced()) return
+          if (formWasReplaced()) {
+            ownershipSkipped = ownershipResult === null
+            return
+          }
 
           // Update original data to reflect saved state
           setOriginalData({

@@ -1948,5 +1948,120 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       await update()
       expect(bodies.map((b) => b.base_version_no)).toEqual([3, 7])
     })
+
+    const unshared = () =>
+      new Response(JSON.stringify({ detail: { unshared_knowledge_bases: [{ name: "demo" }] } }), { status: 422 })
+    const shareDialog = () => screen.queryByText("builds.configForm.connectorNotShared.title")
+    const chooseTeam = () =>
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+
+    it("a promote refused for unshared resources after the load opens no share dialog", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(unshared()))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloadedOwnership")
+      expect(toastMock.error).not.toHaveBeenCalled()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
+    it("a load that lands while the share dialog of a save is open closes it", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      await act(async () => held.answer!(unshared()))
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      patch.current = { current_version_no: 7, description: "loaded" }
+
+      await reopen()
+
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
+    it("the load that enters a created agent keeps the share dialog its create opened", async () => {
+      authUser.inTeam = true
+      installApi({ models: { general: 7 }, storedPatch: stored(1) })
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+        if (o?.method === "POST" && String(url).endsWith("/api/agents")) return Promise.resolve(saved(1)())
+        if (String(url).endsWith(`/api/agents/${AGENT_ID}/promote-team`)) return Promise.resolve(unshared())
+        return base(url, o)
+      })
+      render(<AgentBuilder />)
+      fireEvent.change(await screen.findByPlaceholderText("builds.configForm.name.placeholder"), { target: { value: "New" } })
+      act(() => chatProps.first!({ instructions: "Do it", models: { general: 7 } }))
+      chooseTeam()
+
+      fireEvent.click(screen.getAllByText("builds.editor.header.create")[0])
+
+      await loaded()
+      expect(shareDialog()).toBeInTheDocument()
+    })
+
+    it.each([
+      ["the form was replaced", true, false, "warning", "builds.editor.conflict.savedButReloaded"],
+      ["the form was replaced and its ownership change skipped", true, true, "warning", "builds.editor.conflict.savedButReloadedOwnership"],
+      ["the form is still the one saved", false, false, "error", "builds.editor.error.unknown"],
+    ] as const)("a stored save whose answer cannot be read gives one message when %s", async (_l, replaced, ownership, kind, notice) => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      if (ownership) chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      if (replaced) {
+        patch.current = { current_version_no: 7, description: "loaded" }
+        await reopen()
+      }
+
+      await act(async () => held.answer!(new Response('{"id": 5, trunc', { status: 200 })))
+
+      await waitFor(() => expect(toastMock[kind]).toHaveBeenCalledTimes(1))
+      expect(toastMock[kind]).toHaveBeenCalledWith(notice)
+      expect(toastMock[kind === "warning" ? "error" : "warning"]).not.toHaveBeenCalled()
+    })
+
+    it("a save answered after the load leaves the loaded tool use and reasoning effort", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      const pressed = (id: string) => expect(screen.getByTestId(id)).toHaveAttribute("aria-pressed", "true")
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+      fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, tool_choice: "required", reasoning_effort: "off" }
+      await reopen()
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      pressed("tool-choice-required")
+      pressed("reasoning-effort-off")
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(bodies[0]).toMatchObject({ tool_choice: "required", reasoning_effort: "off", base_version_no: 7 })
+    })
   })
 })

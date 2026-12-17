@@ -145,7 +145,7 @@ function ToolsPageContent() {
   const searchParams = useSearchParams()
   const [tools, setTools] = useState<Tool[]>([])
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([])
-  const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean }>>({})
+  const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean; can_unshare?: boolean }>>({})
   const [isConnectorStatusLoaded, setIsConnectorStatusLoaded] = useState(false)
   const [configurableTools, setConfigurableTools] = useState<ConfigurableTool[]>([])
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
@@ -649,6 +649,33 @@ function ToolsPageContent() {
     }
   }
 
+  // A team connector the viewer does not own has no row of their own to edit,
+  // and the detail route answers 404 for it. A team admin who may stop the
+  // sharing gets the settings dialog instead, built from the list entry and the
+  // sharing status alone. It carries no auth_type, so it never offers a
+  // reconnect for a sign-in this viewer does not have.
+  const openTeamConnectorSettings = (server: MCPServer) => {
+    // Supersedes an edit request still in flight for another connector, so its
+    // answer cannot open an editor over this dialog.
+    connectorEditRequestRef.current += 1
+    const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
+    const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
+    if (!sharingStatus || !sharingStatus.shared || sharingStatus.can_unshare !== true) return
+
+    setEditingOfficialApp({
+      ...sharingStatus,
+      id: server.app_id || server.name,
+      server_id: server.id,
+      name: server.name,
+      description: server.description || "",
+      icon: getAppIcon(server.name) || "",
+      transport: server.transport,
+      is_connected: true,
+      is_custom: server.transport !== 'oauth',
+    })
+    setIsOfficialAppDialogOpen(true)
+  }
+
   const handleSaveMcpServer = async () => {
     if (!mcpFormData.name.trim()) {
       toast.error(t('tools.mcp.alerts.nameRequired'))
@@ -1020,6 +1047,12 @@ function ToolsPageContent() {
     const isTeam = !!status?.shared
     const isOwner = status?.is_owner === true
     const isNonOwnedTeamTool = isTeam && !isOwner
+    // A team connector the viewer does not own opens only for a team admin the
+    // backend says may stop the sharing. The raw status is checked through the
+    // sanitizer so a malformed entry never opens the dialog.
+    const teamStatus = isNonOwnedTeamTool ? sanitizeConnectorStatusEntry(status) : null
+    const canOpenTeamConnector = teamStatus !== null && teamStatus.shared && teamStatus.can_unshare === true
+    const isClickable = !isNonOwnedTeamTool || canOpenTeamConnector
     const ownershipLabel = !isTeam
       ? t('tools.mcp.sharing.private')
       : isOwner
@@ -1027,8 +1060,14 @@ function ToolsPageContent() {
         : t('tools.mcp.sharing.teamTool')
     return (
       <div
-        className={`flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border bg-card p-5 transition-all hover:border-primary/40 hover:shadow-sm${isNonOwnedTeamTool ? '' : ' cursor-pointer'}`}
-        onClick={isNonOwnedTeamTool ? undefined : () => handleEditMcpServer(server)}
+        className={`flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border bg-card p-5 transition-all hover:border-primary/40 hover:shadow-sm${isClickable ? ' cursor-pointer' : ''}`}
+        onClick={
+          !isClickable
+            ? undefined
+            : isNonOwnedTeamTool
+              ? () => openTeamConnectorSettings(server)
+              : () => handleEditMcpServer(server)
+        }
       >
         <div className="mb-3 flex items-start justify-between">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-muted/50">

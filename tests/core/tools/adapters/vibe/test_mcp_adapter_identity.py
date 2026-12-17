@@ -734,9 +734,7 @@ def test_stdio_fingerprint_binds_the_jira_project_not_a_rotated_api_token() -> N
     assert changed is not None and changed != expected
 
 
-def test_credential_classifier_uses_trusted_roles_and_ambiguous_destinations() -> (
-    None
-):
+def test_credential_classifier_uses_trusted_roles_and_ambiguous_destinations() -> None:
     """Catalog roles win; an ambiguous custom destination name is bound."""
 
     assert not connector_runtime_module._is_credential_env_key(

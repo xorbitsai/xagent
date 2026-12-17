@@ -31,6 +31,7 @@ def _agent_row(tool_choice: Any) -> Any:
     return SimpleNamespace(
         id=7, models=None, execution_mode="balanced", instructions=None, skills=[],
         knowledge_bases=[], tool_categories=None, tool_choice=tool_choice,
+        reasoning_effort=None,
     )  # fmt: skip
 
 

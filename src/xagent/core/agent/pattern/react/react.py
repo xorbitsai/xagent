@@ -79,6 +79,7 @@ from ....file_ref import (
 )
 from ....guardrails.output import ProtectedInteractionError
 from ....model.chat.basic.base import compatible_tool_choice_for_llm
+from ....model.chat.basic.reasoning_effort import AGENT_REASONING_EFFORT_KWARG
 from ....model.chat.cache_lifecycle import tool_wait_hint
 from ....model.chat.exceptions import LLMToolProtocolError
 from ....model.chat.tool_protocol import get_tool_protocol_error
@@ -887,6 +888,7 @@ class ReActPattern(AgentPattern):
         max_iterations: int = 200,
         tool_choice: str | dict[str, Any] | None = "required",
         agent_tool_choice: str | None = None,
+        agent_reasoning_effort: str | None = None,
         reasoning_mode: ReActReasoningMode | str = ReActReasoningMode.TOOL_CALLING,
         finalize_after_tool_result: bool = False,
         repeated_tool_decision_after_consecutive_tool_calls: int | None = (
@@ -932,6 +934,12 @@ class ReActPattern(AgentPattern):
         # that need a specific tool (recovery, repeated-decision, structured
         # output, partial delivery) ignore it and stay forced.
         self.agent_tool_choice = agent_tool_choice
+        # The agent's reasoning preference (``agents.reasoning_effort``): "off",
+        # "low", "medium", "high", or None for none. Only the main loop's model
+        # call carries it, and a forced tool-call turn withholds low, medium
+        # and high (a model rejects reasoning together with a required tool
+        # call); "off" is always safe to send.
+        self.agent_reasoning_effort = agent_reasoning_effort
         self.reasoning_mode = ReActReasoningMode(reasoning_mode)
         self.finalize_after_tool_result = finalize_after_tool_result
         # In-turn tool concurrency (default off). When enabled, consecutive
@@ -1440,6 +1448,11 @@ class ReActPattern(AgentPattern):
             )
             llm_metadata["agent_tool_choice"] = self.agent_tool_choice
             llm_metadata["effective_tool_choice"] = effective_tool_choice
+            reasoning_effort_decision = self._reasoning_effort_decision(
+                call_llm, effective_tool_choice
+            )
+            llm_metadata["agent_reasoning_effort"] = self.agent_reasoning_effort
+            llm_metadata["reasoning_effort_decision"] = reasoning_effort_decision
             # A message that arrived while the request was being prepared is
             # taken in first: nothing is traced or sent for this attempt, and
             # the retry keeps the same iteration number. A path that goes back
@@ -1475,12 +1488,19 @@ class ReActPattern(AgentPattern):
             # the model's plain-text answer instead (see
             # _structured_final_answer_plain_text_fallback).
             plain_text_fallback_outcome: str | None = None
+            # Whether a router that served the main call kept the effort; None
+            # for a plain model and when the main call did not return.
+            main_call_forwarded: bool | None = None
             try:
                 llm_kwargs: dict[str, Any] = {
                     "messages": messages,
                     "tools": tool_schemas or None,
                     "tool_choice": effective_tool_choice,
                 }
+                if reasoning_effort_decision == "requested":
+                    llm_kwargs[AGENT_REASONING_EFFORT_KWARG] = (
+                        self.agent_reasoning_effort
+                    )
                 if may_preempt:
                     llm_kwargs["preemptible"] = True
                 if tool_schemas:
@@ -1492,6 +1512,10 @@ class ReActPattern(AgentPattern):
                     )
                 else:
                     response = await runtime.stream_final_answer(call_llm, **llm_kwargs)
+                # Read before anything else can call the model again.
+                main_call_forwarded = getattr(
+                    call_llm, "reasoning_effort_forwarded", None
+                )
             except LLMCallPreempted:
                 if answer_streamer is not None:
                     await answer_streamer.interrupt()
@@ -1602,6 +1626,12 @@ class ReActPattern(AgentPattern):
                 allowed_tool_names=frozenset(self._schema_tool_names(tool_schemas)),
             )
             end_metadata: dict[str, Any] = dict(llm_metadata)
+            if reasoning_effort_decision == "requested":
+                # Only the main call's own trace reaches this point; a protocol
+                # retry traces its response itself (response_already_traced).
+                end_metadata["reasoning_effort_applied"] = (
+                    True if main_call_forwarded is None else bool(main_call_forwarded)
+                )
             if requires_protocol_retry:
                 end_metadata.update(
                     success=False,
@@ -2867,6 +2897,25 @@ class ReActPattern(AgentPattern):
             and tool_call.get("name") not in control_tool_names
             for tool_call in tool_calls
         )
+
+    def _reasoning_effort_decision(
+        self, call_llm: Any, effective_tool_choice: Any
+    ) -> str:
+        """What the main loop's call does with the agent's reasoning effort.
+
+        ``not_requested``: the agent sets none. ``unsupported``: the model does
+        not act on it. ``forced_tool_choice``: low, medium or high on a turn
+        that forces a tool call, which is withheld. ``requested``: it goes into
+        the request (``off`` always does, being safe next to a forced call).
+        """
+        effort = self.agent_reasoning_effort
+        if effort is None:
+            return "not_requested"
+        if not getattr(call_llm, "supports_reasoning_effort", False):
+            return "unsupported"
+        if effort == "off" or effective_tool_choice in (None, "auto", "none"):
+            return "requested"
+        return "forced_tool_choice"
 
     def _answer_channel(self, normalized: dict[str, Any]) -> str | None:
         """How the model ended the run with this response, if it did.

@@ -1257,6 +1257,11 @@ class OpenRouterLLM(OpenAILLM):
         updated_extra_body.pop("enable_thinking", None)
         return updated_extra_body
 
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        """OpenRouter does not act on an ``agent_reasoning_effort``."""
+        return False
+
     def _apply_provider_reasoning_effort(
         self,
         completion_params: Dict[str, Any],

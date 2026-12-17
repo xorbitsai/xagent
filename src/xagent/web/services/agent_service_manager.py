@@ -3559,6 +3559,11 @@ class AgentServiceManager:
                         agent_tool_choice=(
                             agent_config.get("tool_choice") if agent_config else None
                         ),
+                        agent_reasoning_effort=(
+                            agent_config.get("reasoning_effort")
+                            if agent_config
+                            else None
+                        ),
                         workspace=(
                             tool_config.get_task_runtime_workspace()
                             if tool_config is not None
@@ -5228,6 +5233,9 @@ class AgentServiceManager:
                     task_id=str(task_id),
                     agent_tool_choice=(
                         agent_config.get("tool_choice") if agent_config else None
+                    ),
+                    agent_reasoning_effort=(
+                        agent_config.get("reasoning_effort") if agent_config else None
                     ),
                     memory_similarity_threshold=memory_similarity_threshold,
                     memory_enabled=memory_policy.memory_enabled,

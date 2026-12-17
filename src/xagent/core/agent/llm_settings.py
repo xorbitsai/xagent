@@ -8,6 +8,14 @@
 - ``None`` (SQL NULL): no agent-level preference, which behaves exactly as
   before the column existed.
 
+``reasoning_effort`` is how much the model reasons before it answers:
+
+- ``"off"``: no reasoning.
+- ``"low"`` / ``"medium"`` / ``"high"``: that much reasoning. These need
+  ``tool_choice="auto"``: a model rejects reasoning together with a required
+  tool call (see :func:`check_agent_llm_combination`).
+- ``None`` (SQL NULL): no agent-level preference.
+
 ``"default"`` is the API spelling for "clear the setting"; it is normalized to
 ``None`` before anything is stored, so it never reaches the database.
 """
@@ -17,11 +25,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ..model.chat.basic.reasoning_effort import REASONING_EFFORTS
+
 logger = logging.getLogger(__name__)
 
 TOOL_CHOICES: tuple[str, ...] = ("required", "auto")
 
-_FIELD_VALUES: dict[str, tuple[str, ...]] = {"tool_choice": TOOL_CHOICES}
+_FIELD_VALUES: dict[str, tuple[str, ...]] = {
+    "tool_choice": TOOL_CHOICES,
+    "reasoning_effort": REASONING_EFFORTS,
+}
+
+# The reasoning efforts that cannot be sent on a turn that forces a tool call.
+_REASONING_EFFORTS_NEEDING_AUTO: tuple[str, ...] = ("low", "medium", "high")
 
 # API spelling that restores the default (stored as NULL).
 _DEFAULT_SPELLING = "default"
@@ -29,6 +45,31 @@ _DEFAULT_SPELLING = "default"
 
 class AgentLLMSettingsError(ValueError):
     """A write supplied a value that is not a valid agent LLM setting."""
+
+
+class AgentLLMSettingsConflictError(ValueError):
+    """Two settings that are each valid cannot be used together.
+
+    Deliberately not an :class:`AgentLLMSettingsError`: callers map an invalid
+    value and a conflicting pair to different responses.
+    """
+
+
+def check_agent_llm_combination(
+    reasoning_effort: str | None, tool_choice: str | None
+) -> None:
+    """Raise :class:`AgentLLMSettingsConflictError` for a setting pair that
+    cannot run.
+
+    ``low`` / ``medium`` / ``high`` reasoning needs ``tool_choice`` ``auto``;
+    ``required`` and NULL (which forces tool calls) conflict with it. ``off``
+    and NULL reasoning never conflict. Both arguments are already normalized
+    values (see :func:`normalize_agent_llm_field`, :func:`read_agent_llm_field`).
+    """
+    if reasoning_effort in _REASONING_EFFORTS_NEEDING_AUTO and tool_choice != "auto":
+        raise AgentLLMSettingsConflictError(
+            f"reasoning_effort '{reasoning_effort}' requires tool_choice 'auto'"
+        )
 
 
 def normalize_agent_llm_field(name: str, value: object) -> str | None:

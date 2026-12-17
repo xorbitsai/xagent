@@ -3431,6 +3431,7 @@ Build when you need.`,
           knowledgeBases: "Knowledge bases",
           toolCategories: "Tools",
           toolChoice: "Tool calling",
+          reasoningEffort: "Reasoning",
         },
       },
       activity: {

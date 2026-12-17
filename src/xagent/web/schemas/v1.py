@@ -331,6 +331,18 @@ class V1AgentCreateRequest(BaseModel):
             "platform default."
         ),
     )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            default=None,
+            description=(
+                "How much the model reasons before it answers: `off` (none), "
+                "`low`, `medium` or `high`. `low`, `medium` and `high` need "
+                "`tool_choice` `auto` and are refused with 422 "
+                "`agent_llm_settings_conflict` otherwise. Omit or send "
+                "`default` to keep the model's own behavior."
+            ),
+        )
+    )
     generate_runtime_key: bool = True
 
 
@@ -364,6 +376,18 @@ class V1AgentTemplateCreateRequest(BaseModel):
             "once instead of streaming. Omit or send `default` to keep the "
             "platform default."
         ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            default=None,
+            description=(
+                "How much the model reasons before it answers: `off` (none), "
+                "`low`, `medium` or `high`. `low`, `medium` and `high` need "
+                "`tool_choice` `auto` and are refused with 422 "
+                "`agent_llm_settings_conflict` otherwise. Omit or send "
+                "`default` to keep the model's own behavior."
+            ),
+        )
     )
     generate_runtime_key: bool = True
 
@@ -406,6 +430,13 @@ class V1AgentResponse(BaseModel):
         description=(
             "`required`, `auto`, or null when the agent uses the platform "
             "default (a tool call on every turn)."
+        ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high"]] = Field(
+        default=None,
+        description=(
+            "`off`, `low`, `medium`, `high`, or null when the agent keeps the "
+            "model's own reasoning behavior."
         ),
     )
     logo_url: Optional[str] = None
@@ -518,7 +549,8 @@ class V1AgentUpdateRequest(BaseModel):
 
     Send only the fields to change (``name``, ``description``,
     ``instructions``, ``execution_mode``, ``models``, ``suggested_prompts``,
-    ``prompt_context_fields``, ``tool_choice``, ``widget_enabled``,
+    ``prompt_context_fields``, ``tool_choice``, ``reasoning_effort``,
+    ``widget_enabled``,
     ``allowed_domains`` and ``visibility``); a field that is left out keeps its stored value, and a
     field sent as null is refused. Any other field is refused.
     There is no conflict detection: of two concurrent changes to one field or
@@ -528,8 +560,8 @@ class V1AgentUpdateRequest(BaseModel):
     the previous configuration while its cached agent runtime is alive, which
     depends on the task's state.
 
-    Changing ``instructions``, ``execution_mode``, ``models`` or ``tool_choice``
-    also rejects, with ``workforce_config_changed``, the next turn of an
+    Changing ``instructions``, ``execution_mode``, ``models``, ``tool_choice``
+    or ``reasoning_effort`` also rejects, with ``workforce_config_changed``, the next turn of an
     ongoing workforce conversation in which this agent is the manager or an
     enabled worker. A
     preview conversation in the workforce builder is not checked, and neither
@@ -696,6 +728,22 @@ class V1AgentUpdateRequest(BaseModel):
             "which `GET /v1/agents/{agent_id}` shows as null. Omit the field "
             "to keep it; null returns 400; any other value returns 422."
         ),
+    )
+    reasoning_effort: Optional[Literal["off", "low", "medium", "high", "default"]] = (
+        Field(
+            default=None,
+            description=(
+                "How much the model reasons before it answers: `off` (none), "
+                "`low`, `medium` or `high`. `low`, `medium` and `high` need "
+                "`tool_choice` `auto`: a request that leaves the agent with "
+                "`tool_choice` not `auto` (the stored value counts when "
+                "`tool_choice` is not sent) returns 422 "
+                "`agent_llm_settings_conflict` and changes nothing. Send "
+                "`default` to return to the model's own behavior, which "
+                "`GET /v1/agents/{agent_id}` shows as null. Omit the field to "
+                "keep it; null returns 400; any other value returns 422."
+            ),
+        )
     )
     widget_enabled: Optional[StrictBool] = Field(
         default=None,

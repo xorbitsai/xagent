@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session, joinedload
 
 from ...config import get_auto_primary_max_attempts
 from ...core.agent.llm_settings import (
+    AgentLLMSettingsConflictError,
     AgentLLMSettingsError,
+    check_agent_llm_combination,
     normalize_agent_llm_field,
     read_agent_llm_field,
 )
@@ -1776,6 +1778,7 @@ def load_task_inline_agent_config(task: Any) -> Optional[dict]:
     ):
         return None
 
+    tool_choice = _inline_tool_choice(raw.get("tool_choice"))
     return {
         "llms": (None, None, None, None),
         "execution_mode": getattr(task, "execution_mode", None) or "balanced",
@@ -1786,7 +1789,10 @@ def load_task_inline_agent_config(task: Any) -> Optional[dict]:
         "memory_similarity_threshold": raw.get("memory_similarity_threshold"),
         "is_preview": raw.get("is_preview"),
         "preview_agent_id": raw.get("preview_agent_id"),
-        "tool_choice": _inline_tool_choice(raw.get("tool_choice")),
+        "tool_choice": tool_choice,
+        "reasoning_effort": _inline_reasoning_effort(
+            raw.get("reasoning_effort"), tool_choice
+        ),
     }
 
 
@@ -1802,6 +1808,32 @@ def _inline_tool_choice(raw: Any) -> Optional[str]:
     except AgentLLMSettingsError:
         logger.warning("Ignoring invalid tool_choice %r in an inline agent config", raw)
         return None
+
+
+def _inline_reasoning_effort(raw: Any, tool_choice: Optional[str]) -> Optional[str]:
+    """The ``reasoning_effort`` of an inline preview config, as a runtime value.
+
+    Like :func:`_inline_tool_choice`, a value outside the allowed set, or one
+    that cannot run with the config's ``tool_choice``, is ignored (logged)
+    instead of failing the preview.
+    """
+    try:
+        effort = normalize_agent_llm_field("reasoning_effort", raw)
+        check_agent_llm_combination(effort, tool_choice)
+    except AgentLLMSettingsError:
+        logger.warning(
+            "Ignoring invalid reasoning_effort %r in an inline agent config", raw
+        )
+        return None
+    except AgentLLMSettingsConflictError:
+        logger.warning(
+            "Ignoring reasoning_effort %r in an inline agent config: it needs "
+            "tool_choice 'auto', got %r",
+            raw,
+            tool_choice,
+        )
+        return None
+    return effort
 
 
 def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
@@ -1824,7 +1856,8 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         ``general`` / ``small_fast`` / ``visual`` / ``compact``),
         ``execution_mode``, ``instructions``, ``skills``,
         ``knowledge_bases``, ``tool_categories``, ``tool_choice``
-        (``"required"``, ``"auto"`` or ``None``).
+        (``"required"``, ``"auto"`` or ``None``), ``reasoning_effort``
+        (``"off"``, ``"low"``, ``"medium"``, ``"high"`` or ``None``).
     """
     storage = UserAwareModelStorage(db)
 
@@ -1880,5 +1913,8 @@ def load_agent_builder_config(agent: Any, db: Session, user_id: int) -> dict:
         else None,
         "tool_choice": read_agent_llm_field(
             "tool_choice", agent.tool_choice, agent_id=agent.id
+        ),
+        "reasoning_effort": read_agent_llm_field(
+            "reasoning_effort", agent.reasoning_effort, agent_id=agent.id
         ),
     }

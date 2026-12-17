@@ -78,6 +78,7 @@ UPDATE_FIELDS = (
     "suggested_prompts",
     "prompt_context_fields",
     "tool_choice",
+    "reasoning_effort",
     "widget_enabled",
     "allowed_domains",
     "visibility",

@@ -1,6 +1,6 @@
 """Version rows of an agent's versioned configuration.
 
-One row per recorded state of the nine versioned fields of an ``agents`` row
+One row per recorded state of the ten versioned fields of an ``agents`` row
 (``xagent.web.services.agent_versions.VERSIONED_FIELDS``). Rows are written
 only by ``AgentStore.add_agent`` (version 1 of a new agent, in the
 transaction that inserts it) and ``apply_agent_change``; afterwards their
@@ -65,7 +65,7 @@ class AgentVersion(Base):  # type: ignore
     # Entry point, e.g. ``web``, ``builder_tool``, ``v1``, ``import``,
     # ``baseline``.
     actor_source = Column(String(64), nullable=True)
-    # The nine versioned fields as stored on the agent row.
+    # The ten versioned fields as stored on the agent row.
     content = Column(JSON, nullable=False)
     # The number of the earlier version of the same agent that this version
     # restores; NULL when it restores none.

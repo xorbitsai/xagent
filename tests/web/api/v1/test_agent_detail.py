@@ -78,6 +78,7 @@ DETAIL_KEYS = {
     "suggested_prompts",
     "prompt_context_fields",
     "tool_choice",
+    "reasoning_effort",
     "logo_url",
     "status",
     "published_at",

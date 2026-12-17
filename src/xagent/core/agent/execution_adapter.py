@@ -90,6 +90,8 @@ class AgentExecutionConfig:
     # ``agents.tool_choice``: "auto" lets the model answer in plain text,
     # None or "required" keep the forced tool call.
     agent_tool_choice: str | None = None
+    # ``agents.reasoning_effort``: "off", "low", "medium", "high" or None.
+    agent_reasoning_effort: str | None = None
 
 
 class AgentExecutionAdapter:
@@ -375,6 +377,7 @@ class AgentExecutionAdapter:
                     max_concurrency=self.config.dag_max_concurrency,
                     user_interaction_enabled=self.config.user_interaction_enabled,
                     react_agent_tool_choice=self.config.agent_tool_choice,
+                    react_agent_reasoning_effort=self.config.agent_reasoning_effort,
                 ),
                 "agent_dag",
             )
@@ -394,12 +397,14 @@ class AgentExecutionAdapter:
                             self.config.defer_builtin_tool_categories
                         ),
                         agent_tool_choice=self.config.agent_tool_choice,
+                        agent_reasoning_effort=self.config.agent_reasoning_effort,
                     ),
                     dag_pattern=DAGPattern(
                         LLMPlanGenerator(),
                         max_concurrency=self.config.dag_max_concurrency,
                         user_interaction_enabled=self.config.user_interaction_enabled,
                         react_agent_tool_choice=self.config.agent_tool_choice,
+                        react_agent_reasoning_effort=self.config.agent_reasoning_effort,
                     ),
                 ),
                 "agent_auto",
@@ -419,6 +424,7 @@ class AgentExecutionAdapter:
                     tool_max_concurrency=self.config.tool_max_concurrency,
                     user_interaction_enabled=self.config.user_interaction_enabled,
                     agent_tool_choice=self.config.agent_tool_choice,
+                    agent_reasoning_effort=self.config.agent_reasoning_effort,
                 ),
                 "agent_single_call",
             )
@@ -436,6 +442,7 @@ class AgentExecutionAdapter:
                     self.config.defer_builtin_tool_categories
                 ),
                 agent_tool_choice=self.config.agent_tool_choice,
+                agent_reasoning_effort=self.config.agent_reasoning_effort,
             ),
             "agent_react",
         )

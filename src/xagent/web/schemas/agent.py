@@ -121,7 +121,7 @@ class AgentVersionList(BaseModel):
 
 
 class AgentVersionDetail(AgentVersionSummary):
-    """One version with the nine versioned fields as stored (``content``)
+    """One version with the ten versioned fields as stored (``content``)
     and, for each of them, the JSON text of its canonical form
     (``canonical``, ``agent_versions.canonical_text``). Two versions have
     the same value for a field exactly when their ``canonical`` texts are

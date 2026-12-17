@@ -863,12 +863,13 @@ export function processTraceEvents(
           ? resolveSettlementTarget(endToolCallId, endInvocationId, event.step_id ?? undefined)
           : findRunningToolByCallId(step, endToolCallId, endInvocationId) ||
             (!endInvocationId ? findLastRunningAction(step, 'tool') : null);
-        if (isSettlementEvent(event) && !action && !step.stepName) {
+        // An interrupted run closes the call it cuts off with this same event.
+        const isCutOff = event.data?.interrupted === true;
+        // A step without a name is not shown, and its start event can be missing.
+        if (!step.stepName && (isCutOff || (isSettlementEvent(event) && !action))) {
           step.stepName = t('traceEventRenderer.taskExecution');
           step.isGenericName = true;
         }
-        // An interrupted run closes the call it cuts off with this same event.
-        const isCutOff = event.data?.interrupted === true;
         const endStatus = isCutOff ? 'interrupted' : 'completed';
         const outcomeUnknown = event.data?.outcome_unknown === true;
         if (action) {

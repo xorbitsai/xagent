@@ -1,5 +1,5 @@
 import React from "react"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { toast } from "@/components/ui/sonner"
@@ -1100,6 +1100,546 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       renderDialog({ app: app({ shared: true, is_owner: true }) })
       expect(screen.queryByTestId("team-resource-usage")).toBeNull()
       expect(usageCalls()).toHaveLength(0)
+    })
+  })
+})
+
+describe("OfficialMcpSettingsDialog stop sharing", () => {
+  const UNSHARE_URL = "http://api.local/api/connectors/mcp/9/unshare"
+  const USAGE_URL = "http://api.local/api/connectors/mcp/9/usage"
+  const STOP = "tools.mcp.sharing.stop."
+  const UNSHARE = "tools.mcp.sharing.unshare"
+  const DETACH = `${STOP}detachAction`
+  const DETACH_PERSONAL = "teamReferences.detachAndMakePersonal"
+  const DELETE = `${STOP}deleteAction`
+
+  function teamConnector(overrides: Partial<AppIntegration> = {}) {
+    return app({
+      id: "slack",
+      name: "Slack",
+      server_id: 9,
+      transport: "streamable_http",
+      auth_type: "mcp_oauth",
+      is_custom: true,
+      shared: true,
+      is_owner: false,
+      can_unshare: true,
+      ...overrides,
+    })
+  }
+
+  function ref(id: number, name: string) {
+    return { id, name, status: "draft", visibility: "team", origin: null }
+  }
+
+  function refusal(code: string, references = [ref(12, "Agent A")]) {
+    return new Response(
+      JSON.stringify({
+        detail: { code, message: "refused", references, has_hidden_references: false },
+      }),
+      { status: 409 },
+    )
+  }
+
+  function wouldBeDeleted() {
+    return new Response(
+      JSON.stringify({ detail: { code: "connector_would_be_deleted", message: "refused" } }),
+      { status: 409 },
+    )
+  }
+
+  // Answers each POST to the unshare route from `posts` in order, the usage
+  // list with an empty answer, and rejects everything else.
+  function routeRequests(posts: Array<Response | Promise<Response> | Error>) {
+    const queue = [...posts]
+    apiRequestMock.mockImplementation((url: string, init?: { method?: string }) => {
+      if (url === UNSHARE_URL && init?.method === "POST") {
+        const next = queue.shift()
+        if (!next) throw new Error("Unexpected extra unshare request")
+        return next instanceof Error ? Promise.reject(next) : Promise.resolve(next)
+      }
+      if (url === USAGE_URL) return Promise.resolve(new Response("{}", { status: 200 }))
+      throw new Error(`Unhandled apiRequest: ${init?.method ?? "GET"} ${url}`)
+    })
+  }
+
+  function unshareCalls() {
+    return apiRequestMock.mock.calls.filter(
+      ([url, init]) => url === UNSHARE_URL && init?.method === "POST",
+    )
+  }
+
+  function usageCalls() {
+    return apiRequestMock.mock.calls.filter(([url]) => url === USAGE_URL)
+  }
+
+  function bodies() {
+    return unshareCalls().map(([, init]) => (init.body ? JSON.parse(init.body) : undefined))
+  }
+
+  function sub() {
+    return screen.getByRole("alertdialog")
+  }
+
+  beforeEach(() => {
+    apiRequestMock.mockReset()
+    vi.mocked(toast.error).mockReset()
+    vi.mocked(toast.success).mockReset()
+    authState.inTeam = true
+    authState.teamRole = "admin"
+  })
+
+  afterEach(() => {
+    cleanup()
+    authState.inTeam = false
+    authState.teamRole = null
+  })
+
+  describe("which button is offered", () => {
+    const roles = ["admin", "member", null] as const
+    const flags = [true, false, undefined, "yes"] as const
+    const owners = [true, false, undefined] as const
+
+    const cases = roles.flatMap((role) =>
+      flags.flatMap((flag) => owners.map((isOwner) => ({ role, flag, isOwner }))),
+    )
+
+    it.each(cases)(
+      "role $role, can_unshare $flag, is_owner $isOwner",
+      ({ role, flag, isOwner }) => {
+        authState.teamRole = role
+        routeRequests([])
+        renderDialog({
+          app: teamConnector({
+            is_owner: isOwner,
+            can_unshare: flag as boolean | undefined,
+          }),
+        })
+
+        const stated = typeof flag === "boolean" ? flag : undefined
+        const allowed = stated ?? (isOwner === true && role === "admin")
+        const name = isOwner === true ? UNSHARE : `${STOP}action`
+        const other = isOwner === true ? `${STOP}action` : UNSHARE
+        if (allowed) {
+          expect(screen.getByRole("button", { name })).toBeInTheDocument()
+        } else {
+          expect(screen.queryByRole("button", { name })).toBeNull()
+        }
+        expect(screen.queryByRole("button", { name: other })).toBeNull()
+      },
+    )
+
+    it("offers neither button for a connector that is not shared", () => {
+      routeRequests([])
+      renderDialog({ app: teamConnector({ shared: false, is_owner: true, can_unshare: true }) })
+      expect(screen.queryByRole("button", { name: UNSHARE })).toBeNull()
+      expect(screen.queryByRole("button", { name: `${STOP}action` })).toBeNull()
+    })
+
+    it("keeps the owner's button behind the connection gate but not the non-owner's", () => {
+      routeRequests([])
+      const { unmount } = renderDialog({
+        app: teamConnector({ is_owner: true }),
+        isGloballyConnected: false,
+      })
+      expect(screen.queryByRole("button", { name: UNSHARE })).toBeNull()
+      unmount()
+
+      renderDialog({ app: teamConnector(), isGloballyConnected: false })
+      expect(screen.getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+    })
+
+    it("offers a non-owner nothing else when the connector is open from the Tools page", () => {
+      routeRequests([])
+      renderDialog({
+        app: teamConnector({ id: "google-drive", picker_configured: true }),
+        canConfigure: true,
+      })
+      expect(screen.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
+        `${STOP}action`,
+      ])
+    })
+
+    it("offers sign-in and stop sharing together for an unconnected team connector", () => {
+      routeRequests([])
+      renderDialog({ app: teamConnector({ is_connected: false }), isGloballyConnected: false })
+      expect(screen.getByRole("button", { name: "tools.mcp.dialog.connect" })).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: `${STOP}action` })).toBeInTheDocument()
+    })
+  })
+
+  describe("confirming and cancelling", () => {
+    it("asks first and sends nothing when the confirmation is cancelled", async () => {
+      routeRequests([])
+      renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+
+      expect(within(sub()).getByText(`${STOP}title`)).toBeInTheDocument()
+      expect(within(sub()).getByText(`${STOP}body`)).toBeInTheDocument()
+      expect(within(sub()).getByText(`${STOP}keyNotice`)).toBeInTheDocument()
+      expect(within(sub()).getByText(`${STOP}signInNotice`)).toBeInTheDocument()
+      expect(unshareCalls()).toHaveLength(0)
+
+      fireEvent.click(within(sub()).getByRole("button", { name: "common.cancel" }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(unshareCalls()).toHaveLength(0)
+    })
+
+    it("sends the unshare with allow_delete false and reports the stop", async () => {
+      routeRequests([new Response(null, { status: 204 })])
+      const onSuccess = vi.fn()
+      const onOpenChange = vi.fn()
+      renderDialog({ app: teamConnector(), onSuccess, onOpenChange })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(bodies()).toEqual([{ allow_delete: false }])
+      expect(toast.success).toHaveBeenCalledWith(`${STOP}success`)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+
+    it("sends nothing when the delete confirmation is cancelled", async () => {
+      routeRequests([wouldBeDeleted()])
+      renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("button", { name: DELETE })
+      expect(within(sub()).getByText(`${STOP}deleteTitle`)).toBeInTheDocument()
+      expect(within(sub()).getByText(`${STOP}deleteBody`)).toBeInTheDocument()
+
+      fireEvent.click(within(sub()).getByRole("button", { name: "common.cancel" }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(unshareCalls()).toHaveLength(1)
+    })
+
+    it("closes the agent list without a request", async () => {
+      routeRequests([refusal("team_agents_still_reference")])
+      renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("link", { name: "Agent A" })
+      expect(within(sub()).getByText(`${STOP}keyNotice`)).toBeInTheDocument()
+
+      fireEvent.click(within(sub()).getByRole("button", { name: "teamReferences.close" }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(unshareCalls()).toHaveLength(1)
+    })
+  })
+
+  describe("the request body", () => {
+    it("never asks for deletion before the delete confirmation, and keeps the agent ids through it", async () => {
+      routeRequests([
+        refusal("team_agents_still_reference", [ref(12, "Agent A"), ref(15, "Agent B")]),
+        wouldBeDeleted(),
+        new Response(null, { status: 204 }),
+      ])
+      const onSuccess = vi.fn()
+      renderDialog({ app: teamConnector(), onSuccess })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("link", { name: "Agent A" })
+      fireEvent.click(within(sub()).getByRole("button", { name: DETACH }))
+      await screen.findByRole("button", { name: DELETE })
+      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(bodies()).toEqual([
+        { allow_delete: false },
+        { allow_delete: false, detach_agent_ids: [12, 15] },
+        { allow_delete: true, detach_agent_ids: [12, 15] },
+      ])
+    })
+
+    it("also states allow_delete false for an owner whose button rests on can_unshare", async () => {
+      routeRequests([new Response(null, { status: 204 })])
+      const onSuccess = vi.fn()
+      renderDialog({ app: teamConnector({ is_owner: true }), onSuccess })
+      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(bodies()).toEqual([{ allow_delete: false }])
+      expect(toast.success).toHaveBeenCalledWith("tools.mcp.sharing.private")
+    })
+
+    it("keeps today's request for a backend that does not state can_unshare, and deletes only after confirmation", async () => {
+      routeRequests([
+        refusal("team_agents_still_reference", [ref(12, "Agent A")]),
+        wouldBeDeleted(),
+        new Response(null, { status: 204 }),
+      ])
+      const onSuccess = vi.fn()
+      renderDialog({
+        app: teamConnector({ is_owner: true, can_unshare: undefined }),
+        onSuccess,
+      })
+      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
+      await screen.findByRole("link", { name: "Agent A" })
+      fireEvent.click(within(sub()).getByRole("button", { name: DETACH_PERSONAL }))
+      await screen.findByRole("button", { name: DELETE })
+      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(unshareCalls()[0][1]).toEqual({ method: "POST" })
+      expect(bodies()).toEqual([
+        undefined,
+        { detach_agent_ids: [12] },
+        { detach_agent_ids: [12], allow_delete: true },
+      ])
+    })
+
+    it("sends nothing more when the delete confirmation is declined after a bare unshare", async () => {
+      routeRequests([wouldBeDeleted()])
+      renderDialog({ app: teamConnector({ is_owner: true, can_unshare: undefined }) })
+      fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
+      await screen.findByRole("button", { name: DELETE })
+      fireEvent.click(within(sub()).getByRole("button", { name: "common.cancel" }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(bodies()).toEqual([undefined])
+    })
+  })
+
+  describe("every response, from every place the request can start", () => {
+    type Source = "stop" | "references" | "delete" | "owner"
+    const sources: Source[] = ["stop", "references", "delete", "owner"]
+
+    async function start(source: Source, final: Response | Error) {
+      const posts: Array<Response | Error> = []
+      if (source === "references") posts.push(refusal("team_agents_still_reference"))
+      if (source === "delete") posts.push(wouldBeDeleted())
+      posts.push(final)
+      routeRequests(posts)
+      const onSuccess = vi.fn()
+      const onOpenChange = vi.fn()
+      renderDialog({
+        app: teamConnector({ is_owner: source === "owner" }),
+        onSuccess,
+        onOpenChange,
+      })
+      if (source === "owner") {
+        fireEvent.click(screen.getByRole("button", { name: UNSHARE }))
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+        fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+        if (source === "references") {
+          await screen.findByRole("link", { name: "Agent A" })
+          fireEvent.click(within(sub()).getByRole("button", { name: DETACH }))
+        } else if (source === "delete") {
+          await screen.findByRole("button", { name: DELETE })
+          fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+        }
+      }
+      return { onSuccess, onOpenChange }
+    }
+
+    async function stays(source: Source) {
+      if (source === "owner") {
+        expect(screen.queryByRole("alertdialog")).toBeNull()
+        return
+      }
+      const title = {
+        stop: `${STOP}title`,
+        references: "teamReferences.detachTitle",
+        delete: `${STOP}deleteTitle`,
+      }[source]
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1)
+      expect(within(sub()).getByText(title)).toBeInTheDocument()
+      // The buttons come back once the request has settled.
+      await vi.waitFor(() => {
+        for (const button of within(sub()).getAllByRole("button")) expect(button).toBeEnabled()
+      })
+    }
+
+    const successToast = (source: Source) =>
+      source === "owner" ? "tools.mcp.sharing.private" : `${STOP}success`
+
+    it.each(sources)("204 from %s closes everything and reports success", async (source) => {
+      const { onSuccess, onOpenChange } = await start(source, new Response(null, { status: 204 }))
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(toast.success).toHaveBeenCalledWith(successToast(source))
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    })
+
+    it.each(sources)("404 from %s closes everything and says it is already stopped", async (source) => {
+      const { onSuccess, onOpenChange } = await start(source, new Response(null, { status: 404 }))
+      await vi.waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(toast.success).toHaveBeenCalledWith(`${STOP}alreadyStopped`)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    })
+
+    it.each(sources)("a changed reference list from %s replaces what is shown", async (source) => {
+      const { onSuccess } = await start(
+        source,
+        refusal("team_agent_references_changed", [ref(40, "Fresh Agent")]),
+      )
+      expect(await screen.findByRole("link", { name: "Fresh Agent" })).toBeInTheDocument()
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1)
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    it.each(sources)("would-be-deleted from %s opens only the delete confirmation", async (source) => {
+      const { onSuccess } = await start(source, wouldBeDeleted())
+      await vi.waitFor(() =>
+        expect(within(sub()).getByRole("button", { name: DELETE })).toBeInTheDocument(),
+      )
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1)
+      expect(screen.queryByRole("link", { name: "Agent A" })).toBeNull()
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    it.each(sources)("a legacy 403 from %s keeps the current dialog and explains", async (source) => {
+      const { onSuccess } = await start(
+        source,
+        new Response(JSON.stringify({ detail: "connector still used by a team agent" }), {
+          status: 403,
+        }),
+      )
+      await vi.waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("tools.mcp.sharing.stillUsedByAgent"),
+      )
+      await stays(source)
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    it.each(sources)("any other 403 from %s keeps the current dialog and explains who may do it", async (source) => {
+      const { onSuccess } = await start(
+        source,
+        new Response(JSON.stringify({ detail: "Team admin required" }), { status: 403 }),
+      )
+      const expected =
+        source === "owner" ? "tools.mcp.sharing.onlyAdminMakePersonal" : `${STOP}adminsOnly`
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(expected))
+      await stays(source)
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    const failures: Array<[Source, string, () => Response | Error]> = sources.flatMap((source) => [
+      [source, "409 with a string", () => new Response(JSON.stringify({ detail: "busy" }), { status: 409 })],
+      [source, "422", () => new Response(JSON.stringify({ detail: [] }), { status: 422 })],
+      [source, "500", () => new Response("boom", { status: 500 })],
+      [source, "a network error", () => new Error("offline")],
+    ] as Array<[Source, string, () => Response | Error]>)
+
+    it.each(failures)("%s: %s keeps the current dialog and shows the save failure", async (source, _name, reply) => {
+      const { onSuccess } = await start(source, reply())
+      await vi.waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("tools.mcp.alerts.saveFailed"),
+      )
+      await stays(source)
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("while a request from a confirmation is in flight", () => {
+    it("disables its buttons, ignores Escape and sends the request once", async () => {
+      routeRequests([new Promise<Response>(() => {})])
+      renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(1))
+
+      await vi.waitFor(() =>
+        expect(within(sub()).getByRole("button", { name: `${STOP}action` })).toBeDisabled(),
+      )
+      expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeDisabled()
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      fireEvent.keyDown(sub(), { key: "Escape" })
+      expect(unshareCalls()).toHaveLength(1)
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+    })
+
+    it("does the same for the delete confirmation", async () => {
+      routeRequests([wouldBeDeleted(), new Promise<Response>(() => {})])
+      renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("button", { name: DELETE })
+      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+
+      await vi.waitFor(() =>
+        expect(within(sub()).getByRole("button", { name: DELETE })).toBeDisabled(),
+      )
+      expect(within(sub()).getByRole("button", { name: "common.cancel" })).toBeDisabled()
+      fireEvent.keyDown(sub(), { key: "Escape" })
+      fireEvent.click(within(sub()).getByRole("button", { name: DELETE }))
+      expect(unshareCalls()).toHaveLength(2)
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+    })
+  })
+
+  describe("a would-be-deleted answer that arrives after the dialog moved on", () => {
+    async function holdThenMove(next: React.ReactElement) {
+      let answer!: (response: Response) => void
+      const pending = new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+      apiRequestMock.mockImplementation((url: string, init?: { method?: string }) => {
+        if (url === UNSHARE_URL && init?.method === "POST") return pending
+        if (url === USAGE_URL) return Promise.resolve(new Response("{}", { status: 200 }))
+        return Promise.reject(new Error(`Unexpected request: ${url}`))
+      })
+      const view = renderDialog({ app: teamConnector() })
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(1))
+      view.rerender(next)
+      await act(async () => {
+        answer(wouldBeDeleted())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    }
+
+    it("shows nothing after the dialog was closed", async () => {
+      await holdThenMove(
+        <OfficialMcpSettingsDialog
+          open={false}
+          onOpenChange={vi.fn()}
+          app={teamConnector()}
+          isGloballyConnected
+        />,
+      )
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+
+    it("shows nothing after the dialog moved to another connector", async () => {
+      await holdThenMove(
+        <OfficialMcpSettingsDialog
+          open
+          onOpenChange={vi.fn()}
+          app={teamConnector({ id: "other", name: "Other", server_id: 10 })}
+          isGloballyConnected
+        />,
+      )
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+  })
+
+  describe("the usage list", () => {
+    it("is requested again after a would-be-deleted answer to a request that carried agent ids", async () => {
+      routeRequests([refusal("team_agents_still_reference"), wouldBeDeleted()])
+      renderDialog({ app: teamConnector() })
+      await vi.waitFor(() => expect(usageCalls()).toHaveLength(1))
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("link", { name: "Agent A" })
+      await vi.waitFor(() => expect(usageCalls()).toHaveLength(2))
+      fireEvent.click(within(sub()).getByRole("button", { name: DETACH }))
+      await screen.findByRole("button", { name: DELETE })
+      await vi.waitFor(() => expect(usageCalls()).toHaveLength(3))
+    })
+
+    it("is not requested again after a would-be-deleted answer to a request without agent ids", async () => {
+      routeRequests([wouldBeDeleted()])
+      renderDialog({ app: teamConnector() })
+      await vi.waitFor(() => expect(usageCalls()).toHaveLength(1))
+      fireEvent.click(screen.getByRole("button", { name: `${STOP}action` }))
+      fireEvent.click(within(sub()).getByRole("button", { name: `${STOP}action` }))
+      await screen.findByRole("button", { name: DELETE })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(usageCalls()).toHaveLength(1)
     })
   })
 })

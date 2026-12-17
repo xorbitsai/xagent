@@ -373,7 +373,15 @@ export function ConnectMcpDialog({
         prev.map((app) => {
           const ref = connectorRef(app)
           const s = ref ? status[`${ref.type}:${ref.id}`] : undefined
-          return s ? { ...app, shared: s.shared, is_owner: s.is_owner, needs_config: s.needs_config } : app
+          return s
+            ? {
+                ...app,
+                shared: s.shared,
+                is_owner: s.is_owner,
+                needs_config: s.needs_config,
+                can_unshare: s.can_unshare,
+              }
+            : app
         }),
       )
     } catch (error) {

@@ -338,3 +338,23 @@ def test_the_write_decides_again_when_the_early_check_was_passed_by_a_race(
     assert stale.status_code == 409, stale.text
     assert stale.json()["detail"]["current_version_no"] == 3
     assert _versions(bob, agent_id) == before
+
+
+def test_a_stale_save_never_writes_the_avatar_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from xagent.web.api import agents as agents_api
+
+    bob, agent_id = _owner_with_agent(3)
+    written: list[Any] = []
+    monkeypatch.setattr(
+        agents_api, "_save_logo", lambda *a, **k: written.append(a) or "x.png"
+    )
+    pixel = base64.b64encode(b"not really a png").decode()
+
+    stale = _put(bob, agent_id, logo_base64=pixel, base_version_no=1)
+
+    assert stale.status_code == 409, stale.text
+    assert written == []

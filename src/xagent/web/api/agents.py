@@ -489,6 +489,18 @@ def _serialize_agent_list_item(
     return item
 
 
+def _version_conflict_error(e: VersionConflict) -> HTTPException:
+    """The 409 for a save or rollback whose base version is stale."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "version_conflict",
+            "message": "The agent's latest version is not base_version_no.",
+            "current_version_no": e.current_version_no,
+        },
+    )
+
+
 def _save_logo(base64_data: Optional[str], agent_id: int) -> Optional[str]:
     """Save logo image and return URL."""
     if not base64_data:
@@ -1363,14 +1375,7 @@ async def rollback_agent(
             },
         ) from None
     except VersionConflict as e:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "version_conflict",
-                "message": "The agent's latest version is not base_version_no.",
-                "current_version_no": e.current_version_no,
-            },
-        ) from None
+        raise _version_conflict_error(e) from None
     except Exception:
         logger.exception(
             "Failed to roll back agent %s to version %s",
@@ -1703,14 +1708,7 @@ async def update_agent(
         # The editor reloads next; drop its cached detail so the reload reads
         # the database.
         invalidate_agent_cache(user_id, agent_id, team_id_of(team_scope))
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "version_conflict",
-                "message": "The agent's latest version is not base_version_no.",
-                "current_version_no": e.current_version_no,
-            },
-        ) from None
+        raise _version_conflict_error(e) from None
     except (UnsharedConnectorsError, UnsharedKnowledgeBasesError) as e:
         db.rollback()
         raise _unshared_error_response(e) from e

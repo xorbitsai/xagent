@@ -419,6 +419,7 @@ async def _compute_embeddings_async(
 
     # Create semaphore to control concurrency
     semaphore = asyncio.Semaphore(max_concurrent)
+    invalid_response = asyncio.Event()
     processed_count = 0
 
     async def encode_single_with_retry(
@@ -434,6 +435,8 @@ async def _compute_embeddings_async(
         nonlocal processed_count
         async with semaphore:
             for retry_attempt in range(max_retries):
+                if invalid_response.is_set():
+                    return None
                 try:
                     # Use asyncio.to_thread to execute synchronous encode call in thread pool
                     # Since v4 doesn't support batch processing, must process individually
@@ -470,6 +473,7 @@ async def _compute_embeddings_async(
                         metadata=chunk.metadata,
                     )
                 except InvalidEmbeddingResponseError:
+                    invalid_response.set()
                     raise
                 except Exception as e:
                     if retry_attempt < max_retries - 1:

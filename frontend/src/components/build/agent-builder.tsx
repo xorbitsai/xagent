@@ -2,7 +2,7 @@
 
 import { formatToolCategory, describeToolCategory } from "@/lib/tool-category-labels"
 
-import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
+import React, { useState, useEffect, useId, useRef, useMemo, useCallback } from "react"
 import { ResizableThreeColumnLayout } from "@/components/layout/resizable-three-column-layout"
 import { AgentBuilderChat, type AgentConfig } from "./agent-builder-chat"
 import { Input } from "@/components/ui/input"
@@ -292,6 +292,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const [description, setDescription] = useState("")
   const [instructions, setInstructions] = useState("")
   const [executionMode, setExecutionMode] = useState("balanced") // "flash", "balanced", "think"
+  const settingLabelId = useId()
   // "default" = platform decides (stored as null on the agent).
   const [toolChoice, setToolChoice] = useState<ToolChoiceSetting>("default")
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortSetting>("default")
@@ -1117,6 +1118,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           setLogoRemoved(false)
         } else if (response.status === 404) {
           pendingPushesRef.current = []
+          keepUnsentFieldsForAgentRef.current = null
           loadInFlightRef.current = false
           setNotFound(true)
         } else {
@@ -1614,8 +1616,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const generalModelEdited =
     generalModelDiffers &&
     !(seedStillUnsaved && modelConfig.general === seededGeneralRef.current)
+  // Until the created agent's first successful load there is no baseline to compare with, so anything
+  // set in the fields that load keeps is an unsaved edit.
+  const keptFieldsSet =
+    keepUnsentFieldsForAgentRef.current !== null &&
+    (toolChoice !== "default" || reasoningEffort !== "default" || promptContextFields.length > 0)
   const publishBlockedByEdits =
-    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited
+    isDirtyBeyondGeneralModel || hasHostSettingsChanges || generalModelEdited || keptFieldsSet
   // What the rollback confirmation and Retry warn about: edits a reload discards.
   // A chosen logo file and the host's settings draft survive the reload, and
   // the seeded general model is not an edit, as for Publish.
@@ -2671,8 +2678,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
         {/* Tool Use */}
         <div className="space-y-2">
-          <Label>{t("builds.configForm.toolChoice.label")}</Label>
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2" data-testid="tool-choice-options">
+          <Label id={`${settingLabelId}-tool-choice`}>{t("builds.configForm.toolChoice.label")}</Label>
+          <div role="group" aria-labelledby={`${settingLabelId}-tool-choice`} className="grid grid-cols-1 lg:grid-cols-3 gap-2" data-testid="tool-choice-options">
             {TOOL_CHOICE_OPTIONS.map(({ value, icon: Icon }) => (
               <button
                 key={value}
@@ -2703,8 +2710,8 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
         {/* Reasoning Effort */}
         <div className="space-y-2">
-          <Label>{t("builds.configForm.reasoningEffort.label")}</Label>
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-2" data-testid="reasoning-effort-options">
+          <Label id={`${settingLabelId}-reasoning-effort`}>{t("builds.configForm.reasoningEffort.label")}</Label>
+          <div role="group" aria-labelledby={`${settingLabelId}-reasoning-effort`} className="grid grid-cols-1 lg:grid-cols-5 gap-2" data-testid="reasoning-effort-options">
             {REASONING_EFFORT_OPTIONS.map(({ value, icon: Icon }) => (
               <button
                 key={value}

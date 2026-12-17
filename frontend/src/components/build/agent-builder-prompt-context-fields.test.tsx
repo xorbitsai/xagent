@@ -555,6 +555,66 @@ describe("AgentBuilder prompt context fields", () => {
     expect(pressed("reasoning-effort-default")).toBe("true")
   })
 
+  describe("leaving before the assistant-created agent has loaded", () => {
+    const leavePrevented = () => {
+      const event = new Event("beforeunload", { cancelable: true })
+      window.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    // No model to choose, so the main model stays unset and is not an edit itself.
+    const enterCreatedAgent = async (firstLoad: () => Promise<Response>, set: () => void) => {
+      installApi([])
+      const base = apiRequestMock.getMockImplementation()!
+      let load: (() => Promise<Response>) | null = firstLoad
+      apiRequestMock.mockImplementation((url: string, opts?: { method?: string }) => {
+        if (url.includes("/api/models/")) return Promise.resolve(new Response("[]", { status: 200 }))
+        if (load && !opts?.method && url.endsWith(`/api/agents/${AGENT_ID}`)) return load()
+        return base(url, opts)
+      })
+      render(<AgentBuilder />)
+      await screen.findByPlaceholderText("builds.configForm.name.placeholder")
+      set()
+      await act(async () => chatProps[0].onUpdateConfig({ id: Number(AGENT_ID), created: true }))
+      return { letLoadsThrough: () => { load = null } }
+    }
+    const chooseToolUse = () => fireEvent.click(screen.getByTestId("tool-choice-auto"))
+    const chooseEffort = () => fireEvent.click(screen.getByTestId("reasoning-effort-off"))
+    const addField = () => {
+      fireEvent.click(addButton())
+      fireEvent.change(nameInputs()[0], { target: { value: "order_id" } })
+    }
+    const pending = () => new Promise<Response>(() => {})
+    const status = (code: number) => () => Promise.resolve(new Response("{}", { status: code }))
+
+    it.each([
+      ["tool use", chooseToolUse],
+      ["reasoning effort", chooseEffort],
+      ["a prompt context field", addField],
+    ])("asks while the load is pending with %s set", async (_label, set) => {
+      await enterCreatedAgent(pending, set)
+      expect(leavePrevented()).toBe(true)
+    })
+
+    it("asks after the load failed, and Retry keeps the choice", async () => {
+      const { letLoadsThrough } = await enterCreatedAgent(status(500), chooseToolUse)
+      expect(leavePrevented()).toBe(true)
+
+      letLoadsThrough()
+      fireEvent.click(await screen.findByText("builds.editor.loadFailed.retry"))
+      await waitFor(() => expect(screen.getByDisplayValue("Fields Agent")).toBeInTheDocument())
+      expect(screen.getByTestId("tool-choice-auto").getAttribute("aria-pressed")).toBe("true")
+      expect(leavePrevented()).toBe(true)
+    })
+
+    it.each([
+      ["nothing was set", pending, () => {}],
+      ["the agent is gone", status(404), chooseToolUse],
+    ])("does not ask when %s", async (_label, firstLoad, set) => {
+      await enterCreatedAgent(firstLoad, set)
+      expect(leavePrevented()).toBe(false)
+    })
+  })
+
   it("shows declarations read-only to a viewer who cannot edit", async () => {
     installApi([{ name: "customer.tier", max_length: 32 }], undefined, false)
     await renderLoaded()

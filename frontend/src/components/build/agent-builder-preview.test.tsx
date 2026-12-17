@@ -1,5 +1,5 @@
 import React from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Task } from "@/contexts/app-context-chat"
 import { toast } from "sonner"
@@ -407,6 +407,15 @@ describe("AgentBuilder preview", () => {
     fireEvent.click(screen.getByText("send-preview-message"))
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2))
     expect(apiRequestMock.mock.calls.filter(([url]) => url.endsWith("/api/chat/task/create"))).toHaveLength(2)
+  })
+
+  it("names the tool use and reasoning effort option groups", async () => {
+    render(<AgentBuilder agentId="42" />)
+    await screen.findByDisplayValue("Existing SSH agent")
+    for (const setting of ["toolChoice", "reasoningEffort"]) {
+      const group = screen.getByRole("group", { name: `builds.configForm.${setting}.label` })
+      expect(within(group).getByRole("button", { name: new RegExp(`${setting}.default.title`) })).toBeInTheDocument()
+    }
   })
 
   describe("tool use setting", () => {
@@ -962,6 +971,28 @@ describe("AgentBuilder preview", () => {
       expect(body.execution_mode).toBe("think")
       expect(JSON.parse(body.agent_config.preview_config_key).executionMode).toBe("think")
       expect(screen.getByText("builds.preview.currentConfig")).toBeInTheDocument()
+    })
+
+    it.each([
+      ["tool-choice-auto", "tool_choice", "auto"],
+      ["reasoning-effort-off", "reasoning_effort", "off"],
+    ])("continues the task on an ordinary send until %s is chosen, then starts one with it", async (option, field, value) => {
+      previewState = { taskId: 99, currentTask: { id: "99", status: "completed" }, messages: [{ role: "user" }], isProcessing: false }
+      render(<AgentBuilder agentId="42" />)
+      await screen.findByText("builds.preview.currentConfig")
+      const creates = () => apiRequestMock.mock.calls.filter(([url]) => url.endsWith("/api/chat/task/create"))
+      const send = (text: string) => act(async () => {
+        await taskConversationPanelMock.mock.lastCall![0].onSend(text, undefined, [])
+      })
+
+      await send("First")
+      expect(creates()).toHaveLength(0)
+
+      fireEvent.click(screen.getByTestId(option))
+      expect(screen.getByText("builds.preview.configChanged")).toBeInTheDocument()
+      await send("Second")
+      expect(creates()).toHaveLength(1)
+      expect(JSON.parse(creates()[0][1].body).agent_config[field]).toBe(value)
     })
 
     it("reruns in a fresh task even when the configuration is unchanged", async () => {

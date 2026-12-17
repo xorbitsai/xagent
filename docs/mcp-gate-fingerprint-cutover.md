@@ -5,16 +5,23 @@ approval ledger is introduced in this release as **v1**. Core computes it live
 from the connection the adapter dispatches on and never persists it. For stdio
 connectors the digest covers `command`, the ordered `args`, `cwd` and the
 connector-owned non-secret destination environment (origin, store view, tenant,
-workspace, region, Jira write project). Credential-shaped `env` keys
-(`COSMOS_KEY`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_AUTH`, ...)
-and header values stay excluded, so rotating a token keeps the identity while
-editing a store or origin changes it. A catalog destination whose name also
-carries a credential token stays included: `JIRA_TICKET_PROJECT_KEY` selects the
-project the Jira Ticket connector files into, so a project edit changes the
-identity while rotating `JIRA_TICKET_API_TOKEN` does not. A custom connector's
-free-form `env` can name a destination with a bare `*_KEY` (`PROJECT_KEY`,
-`TENANT_KEY`); without a trusted catalog role such an ambiguous name is bound,
-so editing the destination changes the identity. Only the `XAGENT_` names the
+workspace, region, Jira write project). Explicit credential-shaped `env` keys
+(`COSMOS_KEY`, `*_API_KEY`, `*_ACCESS_KEY`, `*_AUTH_KEY`, `*_CLIENT_KEY`,
+`*_ENCRYPTION_KEY`, `*_PRIVATE_KEY`, `*_SECRET_KEY`, `*_SIGNING_KEY`,
+`*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PASSWD`, `*_AUTH`, ...) and header
+values stay excluded, so rotating a token keeps the identity while editing a
+store or origin changes it. A catalog destination whose name also carries a
+credential token stays included: `JIRA_TICKET_PROJECT_KEY` selects the project
+the Jira Ticket connector files into, so a project edit changes the identity
+while rotating `JIRA_TICKET_API_TOKEN` does not. A custom connector's routing
+setting that ends in a destination word with a bare `*_KEY` (`PROJECT_KEY`,
+`TENANT_KEY`, `WORKSPACE_KEY`, `ORG_KEY`, `ACCOUNT_KEY`, `SPACE_KEY`,
+`SITE_KEY`, `BOARD_KEY`, `REPO_KEY`, `DATABASE_KEY`) is bound, so editing the
+destination changes the identity. A bare `*_KEY` with no trusted role
+(`DESTINATION_KEY`, `TARGET_KEY`, `FOO_KEY`, `SERVICE_KEY`) is ambiguous: the
+proof is withheld (`None`, so the call stays on one-time approval), because
+binding it could hash an unknown vendor credential while excluding it would
+reuse an approval across a destination edit. Only the `XAGENT_` names the
 dispatcher itself writes into the child after reading the row (caller id,
 output budget, Jira Ticket file allowlist) stay excluded: they are not the
 connector's destination and a host recomputing the proof from its stored row
@@ -56,8 +63,9 @@ surrogate from `os.fsdecode`) also returns `None` instead of raising.
   per-user Magento store or another per-user destination is included rather
   than only the server row -- then select the endpoint by the active transport,
   hash the stdio `command`, ordered `args`, `cwd` and the same connector-owned
-  non-secret `env` pairs with the same credential-key, catalog-destination and
-  `XAGENT_` exclusions, and keep failing closed while it does not. Prefer the
+  non-secret `env` pairs with the same credential, catalog-destination and
+  `XAGENT_` rules, including returning `None` for an unclassified bare `*_KEY`,
+  and keep failing closed while it does not. Prefer the
   shared helper
   `xagent.core.tools.adapters.vibe.connector_runtime.mcp_adapter_connection_fingerprint`
   over a second encoder: hashing the stored server row alone misses those

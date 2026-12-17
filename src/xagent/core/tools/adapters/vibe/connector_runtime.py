@@ -58,25 +58,60 @@ _STDIO_DISPATCHER_ENV_KEYS = frozenset(
 # Env-name tokens that make a connector setting credential-shaped rather than
 # a destination. ``_is_sensitive_runtime_key`` stays narrower on purpose: it is
 # also applied to arbitrary tool arguments, where a Jira ``project_key`` is not
-# a secret. Connector env names are configuration, so a bare ``*_KEY`` (the
-# catalog's ``COSMOS_KEY``), ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is treated as
-# a credential here when the name names no destination.
-_STDIO_CREDENTIAL_ENV_KEY_TOKENS = frozenset(
-    {"auth", "apikey", "key", "keys", "passwd", "pwd"}
+# a secret. Connector env names are configuration, so an explicit credential
+# marker -- ``*_AUTH``, ``*_PASSWD``, ``*_PWD`` plus the shared redactor's own
+# patterns -- is a credential here even when the same name also names a
+# destination.
+_STDIO_CREDENTIAL_ENV_KEY_TOKENS = frozenset({"auth", "apikey", "passwd", "pwd"})
+
+# The same markers when they appear as a trailing token: ``SERVICE_AUTH`` and
+# ``SERVICE-PASSWD`` normalize to a name ending in ``_auth`` / ``_passwd``.
+_STDIO_CREDENTIAL_ENV_KEY_SUFFIXES = frozenset({"apikey", "auth", "passwd", "pwd"})
+
+# Words that qualify a trailing ``*_KEY`` as an explicit credential:
+# ``*_API_KEY``, ``*_ACCESS_KEY``, ``*_AUTH_KEY``, ``*_CLIENT_KEY``,
+# ``*_ENCRYPTION_KEY``, ``*_PRIVATE_KEY``, ``*_SECRET_KEY`` and
+# ``*_SIGNING_KEY``. These stay excluded even when the name also contains a
+# destination word, because the name describes the credential.
+_STDIO_CREDENTIAL_KEY_QUALIFIERS = frozenset(
+    {
+        "access",
+        "api",
+        "auth",
+        "client",
+        "credential",
+        "credentials",
+        "encryption",
+        "passwd",
+        "private",
+        "pwd",
+        "secret",
+        "signing",
+        "token",
+    }
 )
 
+# Catalog credential env names whose bare ``*_KEY`` shape carries no credential
+# marker. ``COSMOS_KEY`` is the Cosmos connector's account key from the portal
+# (``xagent/web/tools/mcp/cosmos.py`` uses it to sign requests), so it must stay
+# excluded and a rotation must keep its allow rule. Add a name here only after
+# checking that its connector uses it as a credential; an unrecognized bare
+# ``*_KEY`` withholds the proof instead of guessing.
+_STDIO_CREDENTIAL_ENV_KEYS = frozenset({"cosmos_key"})
+
 # Env-name tokens that select a stdio destination (origin, store view, tenant,
-# project, ...). A name carrying one of these *and* a bare credential token is
-# ambiguous: a custom connector's ``PROJECT_KEY`` is a routing setting, while a
-# catalog credential that mentions a destination word is listed in
-# :data:`_STDIO_DESTINATION_ENV_KEYS` or caught by the explicit credential
-# markers in :func:`_is_credential_env_key`. Without a trusted role, ambiguous
-# names bind (see that function).
+# project, board, repository, ...). A trailing ``*_KEY`` carrying one of these
+# is a destination and stays bound: ``PROJECT_KEY``, ``TENANT_KEY``,
+# ``SPACE_KEY``, ``REPO_KEY`` and ``DATABASE_KEY``. A trailing ``*_KEY``
+# carrying neither a destination word nor an explicit credential qualifier has
+# no trusted role, so :func:`_classify_stdio_env_key` withholds the proof
+# instead of guessing either way.
 _STDIO_DESTINATION_ENV_KEY_TOKENS = frozenset(
     {
         "account",
         "address",
         "base",
+        "board",
         "bucket",
         "catalog",
         "cluster",
@@ -94,9 +129,12 @@ _STDIO_DESTINATION_ENV_KEY_TOKENS = frozenset(
         "port",
         "project",
         "region",
+        "repo",
+        "repository",
         "schema",
         "server",
         "site",
+        "space",
         "store",
         "subdomain",
         "tenant",
@@ -111,9 +149,70 @@ _STDIO_DESTINATION_ENV_KEY_TOKENS = frozenset(
 # Jira Ticket connector files into (``jira_ticket.py`` sends it in the create
 # body), not a secret, so it belongs in the identity: excluding it would keep
 # the proof equal across a project change. Add a name here only after checking
-# how its connector uses the value; a custom connector's ambiguous name follows
-# the credential default below.
+# how its connector uses the value.
 _STDIO_DESTINATION_ENV_KEYS = frozenset({"jira_ticket_project_key"})
+
+StdioEnvKeyRole = Literal["bind", "exclude_credential", "ambiguous_withhold"]
+
+
+def _classify_stdio_env_key(key: str) -> StdioEnvKeyRole:
+    """Classify a connector env *name* for the reusable stdio identity.
+
+    The three outcomes keep both directions fail closed:
+
+    ``bind``
+        A non-secret destination setting. Its value selects where the connector
+        sends data (origin, store view, tenant, project, workspace, ...), so an
+        edit must change the proof.
+    ``exclude_credential``
+        An explicit credential. Its value never enters the digest, so rotating
+        it keeps the standing approval and its allow rule. This covers the
+        runtime redactor's markers (``*_TOKEN``, ``*_SECRET``, ``API_KEY``,
+        ``ACCESS_KEY``, ``PRIVATE_KEY``, ``SECRET_KEY``, ``*_CREDENTIAL``), the
+        explicit key qualifiers (``*_AUTH_KEY``, ``*_CLIENT_KEY``,
+        ``*_ENCRYPTION_KEY``, ``*_SIGNING_KEY``), the bare credential suffixes
+        (``*_AUTH``, ``*_PASSWD``, ``*_PWD``) and the catalog's bare
+        ``COSMOS_KEY``.
+    ``ambiguous_withhold``
+        A bare ``*_KEY`` with no trusted role: ``DESTINATION_KEY``,
+        ``TARGET_KEY``, ``FOO_KEY``, ``SERVICE_KEY``. It may be a custom
+        destination or an unknown vendor credential. Binding it could hash an
+        unknown secret into the proof; excluding it would preserve equality
+        across a destination edit and let a host reuse an approval for a
+        different destination. Neither is safe, so the caller withholds the
+        reusable proof and the call falls back to one-time approval.
+
+    A *catalog* destination whose name also contains a credential token is the
+    exception: ``JIRA_TICKET_PROJECT_KEY`` selects the project the Jira Ticket
+    connector files into, so :data:`_STDIO_DESTINATION_ENV_KEYS` binds it while
+    ``JIRA_TICKET_API_TOKEN`` stays excluded. A custom connector's routing
+    setting that ends in a destination word -- ``PROJECT_KEY``, ``TENANT_KEY``
+    -- is bound for the same reason. A custom name that mixes a destination
+    word with an explicit credential marker (``PROJECT_API_KEY``) stays
+    excluded: it names a credential, not a destination.
+    """
+
+    normalized = str(key).strip().lower().replace("-", "_")
+    if normalized in _STDIO_DESTINATION_ENV_KEYS:
+        return "bind"
+    tokens = [token for token in normalized.split("_") if token]
+    if normalized in _STDIO_CREDENTIAL_ENV_KEYS:
+        return "exclude_credential"
+    if _is_sensitive_runtime_key(normalized):
+        return "exclude_credential"
+    if normalized in _STDIO_CREDENTIAL_ENV_KEY_TOKENS or any(
+        normalized.endswith(f"_{suffix}")
+        for suffix in _STDIO_CREDENTIAL_ENV_KEY_SUFFIXES
+    ):
+        return "exclude_credential"
+    if tokens and tokens[-1] in {"key", "keys"}:
+        if any(token in _STDIO_CREDENTIAL_KEY_QUALIFIERS for token in tokens[:-1]):
+            return "exclude_credential"
+        if any(token in _STDIO_DESTINATION_ENV_KEY_TOKENS for token in tokens[:-1]):
+            return "bind"
+        return "ambiguous_withhold"
+    return "bind"
+
 
 RUNTIME_SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 REDACTED_RUNTIME_SECRET = "[REDACTED_RUNTIME_SECRET]"
@@ -149,48 +248,6 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
-def _is_credential_env_key(key: str) -> bool:
-    """Whether a connector env *name* is credential-shaped.
-
-    Deliberately broader than :func:`_is_sensitive_runtime_key`, which the
-    runtime redactor also applies to arbitrary tool arguments: a Jira
-    ``project_key`` argument is a destination, not a secret. Connector env
-    names are configuration, so an explicit credential marker -- ``*_TOKEN``,
-    ``*_SECRET``, ``*_PASSWORD``, ``API_KEY``, ``ACCESS_KEY`` -- plus the
-    patterns the redactor covers, is a credential even though the shared
-    classifier keeps it.
-
-    A catalog destination whose name also contains a credential token is the
-    exception: ``JIRA_TICKET_PROJECT_KEY`` selects the project the Jira Ticket
-    connector files into, so :data:`_STDIO_DESTINATION_ENV_KEYS` keeps it in
-    the proof while ``JIRA_TICKET_API_TOKEN`` stays out.
-
-    A *custom* connector's env is free-form, so a bare credential token is not
-    proof of a secret by itself. A name that carries both a destination word
-    and a bare token -- ``PROJECT_KEY``, ``TENANT_KEY`` -- has no trusted
-    catalog role and is treated as a destination. Ambiguous names err toward
-    inclusion. Binding a real credential only makes its rotation look like a
-    new destination, which falls back to one-time approval; excluding a
-    destination instead preserves equality across a destination change and
-    lets a host reuse an approval for a different destination. Known credential
-    names stay excluded so a token refresh keeps its allow rule.
-    """
-
-    normalized = str(key).strip().lower().replace("-", "_")
-    if normalized in _STDIO_DESTINATION_ENV_KEYS:
-        return False
-    if _is_sensitive_runtime_key(normalized):
-        return True
-    tokens = [token for token in normalized.split("_") if token]
-    if not any(token in _STDIO_CREDENTIAL_ENV_KEY_TOKENS for token in tokens):
-        return False
-    if any(token in _STDIO_DESTINATION_ENV_KEY_TOKENS for token in tokens):
-        # ``PROJECT_KEY`` and similar custom routing names: bind, do not
-        # exclude, because a destination edit must invalidate the proof.
-        return False
-    return True
-
-
 def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     """Connector-owned non-secret env pairs that select a stdio destination.
 
@@ -201,36 +258,44 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     connection identity, while rotating the token must keep it so an allow rule
     survives the refresh.
 
-    Entries whose key is credential-shaped (see :func:`_is_credential_env_key`)
-    are excluded. So are only the ``XAGENT_`` names the dispatcher itself
-    writes after the row is read (:data:`_STDIO_DISPATCHER_ENV_KEYS`): the
-    caller id, the effective output budget and the Jira Ticket file allowlist.
-    Those describe the dispatching runtime, not the connector's destination,
-    and a host reproducing this proof from its stored row cannot see them.
-    Every other ``XAGENT_`` entry is connector-owned: a custom row's
-    ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is a destination and
-    stays in the proof. The filter covers every catalog credential name,
-    including the bare ``COSMOS_KEY``, and the ordinary ``*_KEY``, ``*_TOKEN``,
-    ``*_SECRET``, ``*_PASSWORD``, ``*_AUTH`` suffixes. Names that select a
-    destination stay included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``,
-    ``*_PROJECT``, ``*_WORKSPACE``, ``*_REGION``, ``*_ORG``, ``*_TENANT``,
-    ``*_ACCOUNT``, ``*_DATABASE`` and ``*_SCHEMA``. Catalog destinations whose
-    names also contain a credential token are listed in
+    Every entry is classified by :func:`_classify_stdio_env_key`. A
+    credential-shaped name is excluded; a destination name is included. A bare
+    ``*_KEY`` with no trusted role -- ``DESTINATION_KEY``, ``TARGET_KEY``,
+    ``FOO_KEY``, ``SERVICE_KEY`` -- is ambiguous, so this function returns
+    ``None``: the caller withholds the reusable proof and the call stays on
+    one-time approval. Hashing such a value could put an unknown vendor
+    credential in the digest, while excluding it would keep the proof equal
+    across a destination edit. Only the ``XAGENT_`` names the dispatcher itself
+    writes after the row is read (:data:`_STDIO_DISPATCHER_ENV_KEYS`) are
+    skipped unconditionally: the caller id, the effective output budget and the
+    Jira Ticket file allowlist. Those describe the dispatching runtime, not the
+    connector's destination, and a host reproducing this proof from its stored
+    row cannot see them. Every other ``XAGENT_`` entry is connector-owned: a
+    custom row's ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is a
+    destination and stays in the proof.
+
+    Explicit credentials stay out of the proof: the catalog's bare
+    ``COSMOS_KEY``, ``*_API_KEY``, ``*_ACCESS_KEY``, ``*_AUTH_KEY``,
+    ``*_CLIENT_KEY``, ``*_ENCRYPTION_KEY``, ``*_PRIVATE_KEY``,
+    ``*_SECRET_KEY``, ``*_SIGNING_KEY``, ``*_TOKEN``, ``*_SECRET``,
+    ``*_PASSWORD``, ``*_PASSWD``, ``*_AUTH`` and ``*_CREDENTIAL``. Names that
+    select a destination stay included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``,
+    ``*_PROJECT_KEY``, ``*_WORKSPACE_KEY``, ``*_REGION``, ``*_ORG_KEY``,
+    ``*_TENANT_KEY``, ``*_ACCOUNT_KEY``, ``*_SPACE_KEY``, ``*_BOARD_KEY``,
+    ``*_REPO_KEY``, ``*_DATABASE_KEY`` and ``*_SCHEMA``. Catalog destinations
+    whose names also contain a credential token are listed in
     :data:`_STDIO_DESTINATION_ENV_KEYS` and stay included:
     ``JIRA_TICKET_PROJECT_KEY`` is the Jira Ticket connector's fixed write
-    project, so editing it changes the identity. A custom connector can use a
-    bare token such as ``PROJECT_KEY`` for the same purpose; a name mixing a
-    destination word with a bare credential token is ambiguous and, without a
-    trusted catalog role, is bound. Ambiguous names err toward inclusion:
-    binding a non-secret value only costs a one-time approval after an edit,
-    while excluding a destination would keep the proof equal across a
-    destination change.
+    project, so editing it changes the identity. A custom connector's
+    ``PROJECT_KEY`` or ``TENANT_KEY`` is the same kind of destination and is
+    bound.
 
     Every other pair is included verbatim, ordered by key. Missing ``env``
     means the row configures no environment and yields an empty list. Evidence
-    a launcher cannot receive -- a non-mapping ``env``, a non-string key, or a
-    non-string value -- returns ``None`` so the caller withholds a reusable
-    proof instead of hashing an approximation.
+    a launcher cannot receive -- a non-mapping ``env``, a non-string key, a
+    non-string value, or an env name the classifier cannot place -- returns
+    ``None`` so the caller withholds a reusable proof instead of hashing an
+    approximation.
     """
 
     if env is None:
@@ -245,8 +310,11 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
             return None
         if key in _STDIO_DISPATCHER_ENV_KEYS:
             continue
-        if _is_credential_env_key(key):
+        role = _classify_stdio_env_key(key)
+        if role == "exclude_credential":
             continue
+        if role == "ambiguous_withhold":
+            return None
         pairs.append([key, value])
     pairs.sort(key=lambda pair: pair[0])
     return pairs
@@ -267,9 +335,9 @@ def _stdio_connection_identity(
     ``None`` (or an absent key) means the default: no arguments, inherited
     working directory, no environment configuration. A raw string ``args`` is a
     sequence of characters, not an argv, and a non-string entry, a non-path
-    ``cwd``, or malformed ``env`` cannot be proven to be what the launcher
-    receives, so all of those return ``None`` and the caller falls back to
-    one-time approval.
+    ``cwd``, malformed ``env``, or an env entry whose bare ``*_KEY`` name has
+    no trusted role cannot be proven to be what the launcher receives, so all
+    of those return ``None`` and the caller falls back to one-time approval.
     """
 
     if args is None:
@@ -333,32 +401,30 @@ def mcp_adapter_connection_fingerprint(
     refresh callbacks, tool arguments and stdio fields that do not select the
     server process or its destination (``encoding``,
     ``encoding_error_handler``, ``session_kwargs``, ``sandbox_required``) are
-    excluded entirely. An ``env`` key counts as a credential when
-    :func:`_is_credential_env_key` recognizes one: an explicit marker such as
-    ``*_TOKEN``, ``*_SECRET``, ``*_PASSWORD``, ``API_KEY`` or ``ACCESS_KEY``,
-    the patterns the runtime redactor already covers, or a bare credential
-    token (``*_KEY``, ``*_AUTH``, ``*_PASSWD``) in a name with no destination
-    word. That classifier is deliberately broader than the redactor's own
-    because it sees only connector env names, never arbitrary tool arguments.
-    Catalog destination names in :data:`_STDIO_DESTINATION_ENV_KEYS` override
-    it even when they contain a credential token:
-    ``JIRA_TICKET_PROJECT_KEY`` selects the Jira Ticket connector's fixed write
-    project, so a project edit changes the identity while rotating
-    ``JIRA_TICKET_API_TOKEN`` does not. A *custom* connector's env is
-    free-form, so a name carrying both a destination word and a bare credential
-    token -- ``PROJECT_KEY``, ``TENANT_KEY`` -- cannot be a known credential:
-    without a trusted catalog role it is bound as a destination. Ambiguous
-    names err toward inclusion: a bound credential only loses its allow rule
-    on rotation, while an excluded destination would preserve the proof across
-    a destination change. Rotating a credential that stays excluded keeps the
-    same identity and a host can keep an allow rule across that refresh. Only
-    the ``XAGENT_`` names the dispatcher writes into the child after reading
-    the row -- the caller id, the output budget and the Jira Ticket file
-    allowlist -- are excluded (:data:`_STDIO_DISPATCHER_ENV_KEYS`). Any other
-    ``XAGENT_``-prefixed entry is connector-owned: a custom row's
-    ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is bound like any
-    other destination, so editing it changes the identity and falls back to
-    one-time approval.
+    excluded entirely. An ``env`` name is classified by
+    :func:`_classify_stdio_env_key`. An explicit credential (``*_TOKEN``,
+    ``*_SECRET``, ``*_PASSWORD``, ``API_KEY``, ``ACCESS_KEY``, ...) is
+    excluded, a destination (``PROJECT_KEY``, ``TENANT_KEY``, ...) is bound,
+    and a bare ``*_KEY`` with no trusted role (``DESTINATION_KEY``,
+    ``TARGET_KEY``, ``FOO_KEY``, ``SERVICE_KEY``) withholds the whole proof by
+    returning ``None``. That last case is the fail-closed rule: binding an
+    unknown bare key could hash a vendor credential, while excluding it would
+    keep the proof equal across a destination edit, so neither a reusable
+    digest nor a silent exclusion is safe. The classifier is deliberately
+    broader than the runtime redactor's own because it sees only connector env
+    names, never arbitrary tool arguments. Catalog destination names in
+    :data:`_STDIO_DESTINATION_ENV_KEYS` override it even when they contain a
+    credential token: ``JIRA_TICKET_PROJECT_KEY`` selects the Jira Ticket
+    connector's fixed write project, so a project edit changes the identity
+    while rotating ``JIRA_TICKET_API_TOKEN`` does not. Rotating a credential
+    that stays excluded keeps the same identity and a host can keep an allow
+    rule across that refresh. Only the ``XAGENT_`` names the dispatcher writes
+    into the child after reading the row -- the caller id, the output budget
+    and the Jira Ticket file allowlist -- are excluded
+    (:data:`_STDIO_DISPATCHER_ENV_KEYS`). Any other ``XAGENT_``-prefixed entry
+    is connector-owned: a custom row's ``XAGENT_CUSTOM_BASE_URL`` or
+    ``XAGENT_STORE_TENANT`` is bound like any other destination, so editing it
+    changes the identity and falls back to one-time approval.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -374,9 +440,10 @@ def mcp_adapter_connection_fingerprint(
       remote ``url``) or canonical stdio identity. Missing or malformed
       transport/endpoint/launch evidence -- including stdio ``args`` that are
       not a list/tuple of strings, an ``env`` that is not a mapping of strings,
-      and any stdio value strict UTF-8 cannot encode (a filesystem surrogate
-      from ``os.fsdecode``) -- returns ``None`` so callers fail closed to
-      one-time approval instead of raising on the evidence.
+      an ``env`` name that is an unclassified bare ``*_KEY``, and any stdio
+      value strict UTF-8 cannot encode (a filesystem surrogate from
+      ``os.fsdecode``) -- returns ``None`` so callers fail closed to one-time
+      approval instead of raising on the evidence.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must use the same
@@ -410,7 +477,9 @@ def mcp_adapter_connection_fingerprint(
     to one-time approval instead of comparing it as equal. The staged SaaS
     ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
     exactly -- active transport selection, the same stdio fields, the same
-    credential, catalog-destination and dispatcher-env exclusions -- before it
+    credential and catalog-destination roles, the same dispatcher-env
+    exclusions, and the same ``None`` withholding for an unclassified bare
+    ``*_KEY`` -- before it
     enables standing rules, and must carry the same proof in the durable rule
     subject it remembers and looks up (its ``gate_tool_key`` /
     ``stable_connector_key``), not only in the comparison value. This is a

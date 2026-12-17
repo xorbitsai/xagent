@@ -2656,10 +2656,13 @@ class MCPToolAdapter(AbstractBaseTool):
         database lookup can substitute the configured row for the live adapter.
         The endpoint is selected by the active transport. A stdio connection
         hashes its command, ordered args, cwd and connector-owned non-secret
-        destination env (origin, store view, tenant) while excluding
+        destination env (origin, store view, tenant) while excluding explicit
         credential-shaped env values and the dispatcher-injected ``XAGENT_``
         controls, so neither a stale field nor an edited launch or destination
-        value can stand in for the connection that runs.
+        value can stand in for the connection that runs. A bare ``*_KEY`` env
+        name with no trusted role withholds the fingerprint (``None``), which
+        keeps that connection on the one-time approval path instead of hashing
+        an unknown credential or dropping a destination.
 
         A gated dispatch is constrained to this value, including an auth retry
         and a resumed replay: :meth:`_unapproved_connection_result` refuses a

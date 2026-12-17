@@ -562,6 +562,8 @@ _DESTINATION_ENV = [
     ("SERVICE_SCHEMA", "schema-one"),
     # A catalog destination whose name also carries a credential token.
     ("JIRA_TICKET_PROJECT_KEY", "SUP"),
+    # A custom connector destination named with a bare ``*_KEY``.
+    ("TENANT_KEY", "tenant-one"),
 ]
 
 
@@ -569,20 +571,27 @@ _DESTINATION_ENV = [
     "credential_key",
     [
         "COSMOS_KEY",
-        "SERVICE_KEY",
         "SERVICE_API_KEY",
+        "SERVICE_ACCESS_KEY",
+        "SERVICE_AUTH_KEY",
+        "SERVICE_CLIENT_KEY",
+        "SERVICE_ENCRYPTION_KEY",
+        "SERVICE_PRIVATE_KEY",
+        "SERVICE_SECRET_KEY",
+        "SERVICE_SIGNING_KEY",
         "SERVICE_SECRET",
         "SERVICE_ACCESS_TOKEN",
+        "SERVICE_TOKEN",
         "SERVICE_PASSWORD",
         "SERVICE_PASSWD",
         "SERVICE_AUTH",
         "SERVICE_CREDENTIAL",
     ],
 )
-def test_stdio_fingerprint_excludes_credential_shaped_env_but_keeps_destinations(
+def test_stdio_fingerprint_excludes_explicit_credentials_but_keeps_destinations(
     credential_key: str,
 ) -> None:
-    """A catalog credential such as ``COSMOS_KEY`` must never bind the proof."""
+    """An explicit credential such as ``COSMOS_KEY`` must never bind the proof."""
 
     connection = {
         "transport": "stdio",
@@ -734,24 +743,167 @@ def test_stdio_fingerprint_binds_the_jira_project_not_a_rotated_api_token() -> N
     assert changed is not None and changed != expected
 
 
-def test_credential_classifier_uses_trusted_roles_and_ambiguous_destinations() -> None:
-    """Catalog roles win; an ambiguous custom destination name is bound."""
+def test_credential_classifier_is_tri_state_for_bare_key_names() -> None:
+    """An explicit role binds or excludes; an unclassified ``*_KEY`` withholds."""
 
-    assert not connector_runtime_module._is_credential_env_key(
-        "JIRA_TICKET_PROJECT_KEY"
-    )
-    assert not connector_runtime_module._is_credential_env_key(
-        "jira-ticket-project-key"
-    )
+    classifier = connector_runtime_module._classify_stdio_env_key
+    # Catalog roles win even though the name also carries a credential token.
+    assert classifier("JIRA_TICKET_PROJECT_KEY") == "bind"
+    assert classifier("jira-ticket-project-key") == "bind"
     # A custom connector's routing setting, not a known catalog credential.
-    assert not connector_runtime_module._is_credential_env_key("PROJECT_KEY")
-    assert not connector_runtime_module._is_credential_env_key("TENANT_KEY")
-    assert connector_runtime_module._is_credential_env_key("COSMOS_KEY")
-    assert connector_runtime_module._is_credential_env_key("SERVICE_API_KEY")
-    assert connector_runtime_module._is_credential_env_key("SERVICE_KEY")
-    assert connector_runtime_module._is_credential_env_key(
-        "MIXPANEL_SERVICE_ACCOUNT_SECRET"
+    for key in (
+        "PROJECT_KEY",
+        "TENANT_KEY",
+        "WORKSPACE_KEY",
+        "ORG_KEY",
+        "ACCOUNT_KEY",
+        "SPACE_KEY",
+        "SITE_KEY",
+        "BOARD_KEY",
+        "REPO_KEY",
+        "DATABASE_KEY",
+    ):
+        assert classifier(key) == "bind", key
+    # Explicit credential markers stay excluded so a rotation keeps its rule.
+    for key in (
+        "COSMOS_KEY",
+        "SERVICE_API_KEY",
+        "SERVICE_ACCESS_KEY",
+        "SERVICE_AUTH_KEY",
+        "SERVICE_CLIENT_KEY",
+        "SERVICE_ENCRYPTION_KEY",
+        "SERVICE_PRIVATE_KEY",
+        "SERVICE_SECRET_KEY",
+        "SERVICE_SIGNING_KEY",
+        "SERVICE_SECRET",
+        "SERVICE_TOKEN",
+        "SERVICE_PASSWORD",
+        "SERVICE_PASSWD",
+        "SERVICE_AUTH",
+        "SERVICE_CREDENTIAL",
+        "MIXPANEL_SERVICE_ACCOUNT_SECRET",
+    ):
+        assert classifier(key) == "exclude_credential", key
+    # A bare ``*_KEY`` with no trusted role is neither bound nor excluded: the
+    # proof must be withheld instead of guessing.
+    for key in (
+        "KEY",
+        "DESTINATION_KEY",
+        "TARGET_KEY",
+        "FOO_KEY",
+        "SERVICE_KEY",
+        "MY_VENDOR_KEY",
+    ):
+        assert classifier(key) == "ambiguous_withhold", key
+
+
+_CATALOG_REQUIRED_ENV_ROLES = {
+    # All 31 names from every catalog ``required_env`` declaration in the
+    # migrations and ``builtin_mcp_registry``. A new credential must not
+    # silently bind, and a new destination must not silently drop out.
+    "AWS_ACCESS_KEY_ID": "exclude_credential",
+    "AWS_REGION": "bind",
+    "AWS_SECRET_ACCESS_KEY": "exclude_credential",
+    "CHARGEBEE_API_KEY": "exclude_credential",
+    "CHARGEBEE_SITE": "bind",
+    "CHARTMOGUL_API_KEY": "exclude_credential",
+    "COSMOS_DATABASE": "bind",
+    "COSMOS_ENDPOINT": "bind",
+    "COSMOS_KEY": "exclude_credential",
+    "FRESHDESK_API_KEY": "exclude_credential",
+    "FRESHDESK_SUBDOMAIN": "bind",
+    "GOOGLE_MAPS_API_KEY": "exclude_credential",
+    "JIRA_TICKET_API_TOKEN": "exclude_credential",
+    "JIRA_TICKET_EMAIL": "bind",
+    "JIRA_TICKET_PROJECT_KEY": "bind",
+    "JIRA_TICKET_SITE": "bind",
+    "MAGENTO_ACCESS_TOKEN": "exclude_credential",
+    "MAGENTO_BASE_URL": "bind",
+    "MAGENTO_STORE_CODE": "bind",
+    "MIXPANEL_PROJECT_ID": "bind",
+    "MIXPANEL_REGION": "bind",
+    "MIXPANEL_SERVICE_ACCOUNT_SECRET": "exclude_credential",
+    "MIXPANEL_SERVICE_ACCOUNT_USERNAME": "bind",
+    "POSTHOG_API_KEY": "exclude_credential",
+    "POSTHOG_HOST": "bind",
+    "SHOPIFY_ACCESS_TOKEN": "exclude_credential",
+    "SHOPIFY_STORE_DOMAIN": "bind",
+    "STRIPE_API_KEY": "exclude_credential",
+    "ZENDESK_API_TOKEN": "exclude_credential",
+    "ZENDESK_EMAIL": "bind",
+    "ZENDESK_SUBDOMAIN": "bind",
+}
+
+
+def test_every_catalog_required_env_name_keeps_its_trusted_role() -> None:
+    """Every catalog credential stays excluded and every destination binds."""
+
+    classifier = connector_runtime_module._classify_stdio_env_key
+    assert len(_CATALOG_REQUIRED_ENV_ROLES) == 31
+    for key, role in _CATALOG_REQUIRED_ENV_ROLES.items():
+        assert classifier(key) == role, key
+
+
+@pytest.mark.parametrize(
+    "ambiguous_key",
+    ["DESTINATION_KEY", "TARGET_KEY", "FOO_KEY", "SERVICE_KEY"],
+)
+def test_unclassified_bare_key_withholds_the_reusable_proof(
+    ambiguous_key: str,
+) -> None:
+    """An unclassified bare ``*_KEY`` must not produce a reusable proof."""
+
+    known_env = {
+        "SERVICE_URL": "https://service.example.test",
+        "SERVICE_TOKEN": "token-one",
+    }
+    known = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "custom_server"],
+        "env": dict(known_env),
+    }
+    assert mcp_adapter_connection_fingerprint(known) == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "custom_server"],
+        None,
+        [("SERVICE_URL", "https://service.example.test")],
     )
+
+    connection = {**known, "env": {**known_env, ambiguous_key: "site-a"}}
+    edited = {
+        **connection,
+        "env": {**connection["env"], ambiguous_key: "site-b"},
+    }
+    # The adapter neither hashes nor silently drops the unknown name. Both the
+    # original and the edited destination withhold the proof, so neither can
+    # reuse the other's approval.
+    assert mcp_adapter_connection_fingerprint(connection) is None
+    assert mcp_adapter_connection_fingerprint(edited) is None
+
+
+def test_unclassified_plain_env_name_is_still_bound() -> None:
+    """Only a bare ``*_KEY`` with no trusted role withholds the proof."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "custom_server"],
+        "env": {"SERVICE_DESTINATION_LABEL": "site-a"},
+    }
+    first = mcp_adapter_connection_fingerprint(connection)
+    assert first == _expected_stdio_fingerprint(
+        "python",
+        ["-m", "custom_server"],
+        None,
+        [("SERVICE_DESTINATION_LABEL", "site-a")],
+    )
+    edited = {
+        **connection,
+        "env": {"SERVICE_DESTINATION_LABEL": "site-b"},
+    }
+    changed = mcp_adapter_connection_fingerprint(edited)
+    assert changed is not None and changed != first
 
 
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:

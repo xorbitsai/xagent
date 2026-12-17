@@ -87,12 +87,17 @@ incorrectness rather than an error.
    adapter refuses a connection whose fingerprint differs before it dispatches.
    For stdio the proof covers the command, ordered args, cwd and the
    connector-owned non-secret destination environment (origin, store view,
-   tenant, workspace), while credential-shaped env values and the reserved
-   ``XAGENT_`` platform controls stay excluded. A 401 retry that refreshes
-   credentials for the *same* transport, launch and destination keeps the
-   fingerprint and is allowed; a retry or resume that would dispatch on a
-   replacement endpoint is refused instead of succeeding on a connection no
-   decision covered. This is the v1 fingerprint introduced with this contract;
+   tenant, workspace), while explicit credential-shaped env values and the
+   reserved ``XAGENT_`` platform controls stay excluded. A bare ``*_KEY`` env
+   name with no trusted role (``DESTINATION_KEY``, ``TARGET_KEY``, ``FOO_KEY``,
+   ``SERVICE_KEY``) is ambiguous, so the adapter withholds the proof: the host
+   keeps that connection on the one-time approval path instead of hashing an
+   unknown credential or reusing an approval across a destination edit. A 401
+   retry that refreshes credentials for the *same* transport, launch and
+   destination keeps the fingerprint and is allowed; a retry or resume that
+   would dispatch on a replacement endpoint is refused instead of succeeding
+   on a connection no decision covered. This is the v1 fingerprint introduced
+   with this contract;
    a host that persists it must record the version and treat a value from any
    other layout as unknown, falling back to one-time approval rather than
    comparing it as equal. See

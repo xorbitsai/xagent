@@ -3,7 +3,8 @@
 Cancelling a run's coroutine ends it at once, and the tool call it was waiting
 for then keeps a start event with no end. An external-scope cancel therefore
 asks the turn to stop first: every tool call still running is cut on its own
-and recorded with an unknown outcome, and nothing new is started. The run does
+and recorded with an unknown outcome, a parallel step with no such call is
+cancelled at once, and nothing new is started. The run does
 not finish itself. It parks where it is, and the cancel that follows ends it
 and settles the turn as it always has.
 
@@ -26,6 +27,19 @@ STOP_CUT_UNKNOWN_MESSAGE = (
 )
 
 
+@dataclass(eq=False)
+class _ParallelStep:
+    """One of several steps that run side by side, each as its own task."""
+
+    task: asyncio.Task[Any]
+    running_calls: set[str] = field(default_factory=set)
+
+
+_current_step: ContextVar[_ParallelStep | None] = ContextVar(
+    "turn_stop_current_step", default=None
+)
+
+
 @dataclass
 class TurnStopSignal:
     """The stop request of one turn, shared by every runtime that works on it.
@@ -38,9 +52,13 @@ class TurnStopSignal:
     requested: bool = False
     parked: asyncio.Event = field(default_factory=asyncio.Event)
     max_attached_runtimes: int = 0
+    # Steps that the stop itself cancelled. They are cleaning up, and a second
+    # cancel would cut that short.
+    cancelled_steps: set[asyncio.Task[Any]] = field(default_factory=set)
     # Never set: a parked coroutine leaves only by being cancelled.
     _never: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _calls: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
+    _steps: list[_ParallelStep] = field(default_factory=list, repr=False)
     # Patterns running per runtime; one runtime can run nested patterns.
     _runtimes: Counter[int] = field(default_factory=Counter, repr=False)
 
@@ -65,17 +83,28 @@ class TurnStopSignal:
 
     def register_call(self, key: str, future: asyncio.Future[Any]) -> None:
         self._calls[key] = future
+        step = _current_step.get()
+        if step is not None:
+            step.running_calls.add(key)
 
     def release_call(self, key: str) -> None:
         self._calls.pop(key, None)
+        step = _current_step.get()
+        if step is not None:
+            step.running_calls.discard(key)
         self._settle()
 
     def request(self) -> None:
         """Let nothing new start. Running calls go on until :meth:`expire`.
 
-        Running model calls are left alone: the cancel that follows ends them.
+        Only a step with a running tool call has something to record. Any other
+        parallel step is cancelled here, as the cancel that follows would do,
+        so it does not go on while the stop waits for the records.
         """
         self.requested = True
+        for step in self._steps:
+            if not step.running_calls and step.task.cancel():
+                self.cancelled_steps.add(step.task)
         self._settle()
 
     def expire(self) -> None:
@@ -101,6 +130,19 @@ class TurnStopSignal:
 active_turn_stop_signal: ContextVar[TurnStopSignal | None] = ContextVar(
     "active_turn_stop_signal", default=None
 )
+
+
+def register_parallel_step() -> None:
+    """Let a stop cancel the current task unless a tool call is running in it.
+
+    For a task that does nothing but run one of several parallel steps. Whoever
+    awaits it sees it cancelled while the turn itself is not.
+    """
+    signal, task = active_turn_stop_signal.get(), asyncio.current_task()
+    if signal is not None and task is not None:
+        step = _ParallelStep(task)
+        _current_step.set(step)
+        signal._steps.append(step)
 
 
 def tool_call_stop_key(tool_call: dict[str, Any] | None) -> str | None:

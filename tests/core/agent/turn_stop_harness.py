@@ -127,11 +127,16 @@ async def run_pattern(
 
 
 def start_turn(
-    pattern: Any, *, tools: list[FakeTool], llm: Any, tracer: RecordingTracer
+    pattern: Any,
+    *,
+    tools: list[FakeTool],
+    llm: Any,
+    tracer: RecordingTracer,
+    **runtime_options: Any,
 ) -> tuple[asyncio.Task[dict[str, Any]], TurnStopSignal, PatternRuntime]:
     """Run ``pattern`` as its own task with a fresh signal bound inside it."""
     signal = TurnStopSignal()
-    runtime = PatternRuntime(execution_id="turn-stop", tracer=tracer)
+    runtime = PatternRuntime(execution_id="turn-stop", tracer=tracer, **runtime_options)
 
     async def run() -> dict[str, Any]:
         active_turn_stop_signal.set(signal)

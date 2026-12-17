@@ -1738,6 +1738,9 @@ class PatternRuntime:
                 )
                 outbound_metadata = {}
                 message_type = "info"
+        # A stop can arrive while the message is being reviewed, or on the way
+        # here. A stopped turn sends nothing.
+        await self.park_if_stopping()
         step_id = (
             outbound_metadata.get("step_id")
             or outbound_metadata.get("dag_step_id")
@@ -2781,10 +2784,6 @@ class PatternRuntime:
         step_id: str,
         data: dict[str, Any] | None = None,
     ) -> None:
-        # A step can still be on its way here when a stop arrives, for example
-        # behind its own checkpoint write. Announced, it would stay running for
-        # good.
-        await self.park_if_stopping()
         await self._emit_trace_event(
             TraceEventType(TraceScope.STEP, TraceAction.START, TraceCategory.DAG),
             task_id=self._task_id(context),

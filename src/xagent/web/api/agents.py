@@ -256,7 +256,10 @@ class AgentUpdateRequest(BaseModel):
             "The newest version number the editor saw; a newer version other "
             "than an initial one refuses the save with 409 version_conflict, "
             "unless the base version with this request applied to it is the "
-            "agent's current content."
+            "agent's current content. A base above the newest version is always "
+            "refused. Only versioned fields are compared: an accepted save can "
+            "still replace someone else's change to a field outside versions, "
+            "such as the name, description or visibility."
         ),
     )
 

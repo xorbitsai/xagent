@@ -25,8 +25,9 @@ own Session, so both go through the same steps:
    ``rollback`` version restored from N, or nothing when it equals the
    current content. With a base version number, a stale one is refused under
    the row lock before version N is read again (``VersionConflict``); the
-   function commits, then clears the agent's cached detail. Any failure
-   rolls the transaction back before it propagates.
+   function commits, then clears the cached agent lists and details
+   (``invalidate_agent_cache``). Any failure rolls the transaction back
+   before it propagates.
 
 Who may roll back is who may save: ``OwnedBy`` with the caller's current
 team scope, the predicate of ``AgentStore.update_agent_fields``. Everyone

@@ -107,3 +107,12 @@ def test_agent_update_documents_the_logo_write_failure(document):
     assert "keeps the current logo" in logo_field["description"]
     assert "empty or unreadable input clears it" in logo_field["description"]
     assert "500" in logo_field["description"]
+
+
+def test_agent_update_documents_the_limits_of_the_base_version(document):
+    schema = document["components"]["schemas"]["AgentUpdateRequest"]
+    description = schema["properties"]["base_version_no"]["description"]
+
+    assert "A base above the newest version is always refused." in description
+    assert "Only versioned fields are compared" in description
+    assert "such as the name, description or visibility" in description

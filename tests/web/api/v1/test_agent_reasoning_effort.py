@@ -310,28 +310,6 @@ def test_hand_edited_invalid_column_reads_as_null() -> None:
     assert resp.json()["reasoning_effort"] is None
 
 
-def test_detail_cache_entry_without_the_key_is_stale() -> None:
-    user_id, agent_id = _seed_with(tool_choice="auto", reasoning_effort="low")
-    stale = {
-        "prompt_context_fields": [],
-        "tool_choice": "auto",
-        "current_version_no": 1,
-        "id": agent_id,
-    }
-    db = _direct_db_session()
-    try:
-        with (
-            patch("xagent.web.services.agent_store.cache_get", return_value=stale),
-            patch("xagent.web.services.agent_store.cache_set"),
-        ):
-            response = AgentStore(db).get_agent_response(user_id, agent_id)
-    finally:
-        db.close()
-
-    assert response is not None
-    assert response["reasoning_effort"] == "low"
-
-
 def test_a_version_without_the_key_equals_a_null_column() -> None:
     old_content = {"instructions": "", "execution_mode": "balanced"}
 

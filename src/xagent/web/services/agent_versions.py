@@ -18,7 +18,10 @@ The first two also write the ``config_operations`` rows of the change
 
 :func:`check_base_version` refuses a change whose caller's base version is
 stale (:class:`VersionConflict`); :func:`apply_agent_change` calls it under
-the row lock when given ``base_version_no``.
+the row lock when given ``base_version_no``; for a change given as a mapping
+it calls :func:`check_save_base_version` instead, which also accepts a stale
+base when the base version with the change applied to it is the agent's
+current content.
 
 :func:`current_version_no`, :func:`list_agent_versions`,
 :func:`version_page` and :func:`get_agent_version` read the version rows
@@ -59,6 +62,7 @@ from sqlalchemy import (
     values,
 )
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import InstanceState, Session
 from sqlalchemy.orm.util import identity_key
 
@@ -296,7 +300,8 @@ class VersionOneMismatch(RuntimeError):
 class VersionConflict(Exception):
     """The caller's base version is no longer the agent's latest.
 
-    Raised by :func:`check_base_version` before anything is written.
+    Raised by :func:`check_base_version` and :func:`check_save_base_version`
+    before anything is written.
     ``current_version_no`` is the agent's newest version number; it may be
     shown only to callers who passed the ownership check.
     """
@@ -320,27 +325,31 @@ def check_base_version(db: Session, agent_id: int, base_version_no: int) -> int:
     the newest version number, or when a version newer than it exists whose
     kind is not ``initial``. An ``initial`` version records content the agent
     already had before its first recorded write, which whoever read the agent
-    before that write already saw, so it does not make a base stale. Only
-    meaningful while the caller holds the agent's row lock
-    (``_lock_and_read``): no version can be inserted for the agent until that
-    transaction ends. A failed read propagates; it is never taken as "no
-    versions".
+    before that write already saw, so it does not make a base stale.
+
+    One statement reads both facts, so the number a conflict carries is never
+    older than the version that made the base stale. Without the agent's row
+    lock (``_lock_and_read``) the answer holds only for the moment of the
+    read; a write checks again under the lock. A failed read propagates; it
+    is never taken as "no versions".
     """
     agent_id = int(agent_id)
     base = int(base_version_no)
-    latest = current_version_no(db, agent_id)
-    if base > latest:
-        raise VersionConflict(agent_id, base, latest)
-    newer = db.execute(
-        select(_VERSIONS.c.version_no)
-        .where(
-            _VERSIONS.c.agent_id == agent_id,
-            _VERSIONS.c.version_no > base,
-            _VERSIONS.c.kind != _INITIAL_VERSION_KIND,
+    of_agent = _VERSIONS.c.agent_id == agent_id
+    newest, superseded = db.execute(
+        select(
+            select(func.max(_VERSIONS.c.version_no)).where(of_agent).scalar_subquery(),
+            select(_VERSIONS.c.id)
+            .where(
+                of_agent,
+                _VERSIONS.c.version_no > base,
+                _VERSIONS.c.kind != _INITIAL_VERSION_KIND,
+            )
+            .exists(),
         )
-        .limit(1)
-    ).first()
-    if newer is not None:
+    ).one()
+    latest = int(newest) if newest is not None else 0
+    if base > latest or superseded:
         raise VersionConflict(agent_id, base, latest)
     return latest
 
@@ -398,6 +407,65 @@ def same_content(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
         same_value(field, first.get(field), second.get(field))
         for field in VERSIONED_FIELDS
     )
+
+
+def _base_content(
+    db: Session, agent_id: int, base_version_no: int
+) -> dict[str, Any] | None:
+    """What someone whose newest seen version is ``base_version_no`` saw.
+
+    Base 0 means the agent had no version yet; its content then is the
+    ``initial`` version, which its first recorded write stores as version 1.
+    ``None`` when there is no such version. A failed read propagates.
+    """
+    version_no = int(base_version_no)
+    if version_no == 0:
+        version_no = 1
+        first_kind = db.execute(
+            select(_VERSIONS.c.kind).where(
+                _VERSIONS.c.agent_id == int(agent_id),
+                _VERSIONS.c.version_no == version_no,
+            )
+        ).scalar_one_or_none()
+        if first_kind != _INITIAL_VERSION_KIND:
+            return None
+    return version_content(db, agent_id, version_no)
+
+
+def check_save_base_version(
+    db: Session, agent_id: int, base_version_no: int, requested: Mapping[str, Any]
+) -> int:
+    """:func:`check_base_version` for a save that writes ``requested``.
+
+    A stale base is accepted when the base version's content with
+    ``requested`` applied to it is the agent's current content: such a save
+    cannot overwrite anyone's change. It is what a client sends again when the
+    answer to a save that did commit was lost. A versioned field the request
+    leaves out is thus held to the base version, so the save is refused when
+    someone else changed that field since. Without a base version to read,
+    only a request with every versioned field can be accepted.
+    The number is read before the content, so a save committed between the
+    two reads is never mistaken for a conflict with itself.
+    """
+    try:
+        return check_base_version(db, agent_id, base_version_no)
+    except VersionConflict as conflict:
+        if base_version_no > conflict.current_version_no:
+            raise
+        expected = {f: requested[f] for f in VERSIONED_FIELDS if f in requested}
+        if len(expected) < len(VERSIONED_FIELDS):
+            base = _base_content(db, agent_id, base_version_no)
+            if base is None:
+                raise
+            expected = {**base, **expected}
+        try:
+            current = _read_versioned_fields(db, agent_id)
+        except NoResultFound:
+            # Deleted since the number was read: refused, as before.
+            raise conflict from None
+        if same_content(expected, current):
+            return conflict.current_version_no
+        raise
 
 
 def _refuse_pending(db: Session, agent_id: int) -> None:
@@ -683,9 +751,10 @@ def apply_agent_change(
     2. Lock the row and read its columns (``_lock_and_read``); with
        ``OwnedBy`` the ownership predicate is part of that query. Not found:
        ``not_found``.
-    3. With ``base_version_no``: :func:`check_base_version` under the lock;
-       a stale base raises :class:`VersionConflict` before the change is
-       computed. Without it nothing is checked.
+    3. With ``base_version_no``: under the lock, :func:`check_base_version`
+       for a callable ``change`` and :func:`check_save_base_version` for a
+       mapping; a stale base raises :class:`VersionConflict` before the
+       change is computed. Without it nothing is checked.
     4. Compute the change from a deep copy of what was read. A callable
        ``change`` is held to ``validate``'s rule in step 6: it must not
        commit, roll back, open another session or await, and a transaction
@@ -737,7 +806,10 @@ def apply_agent_change(
 
     if base_version_no is not None:
         with db.no_autoflush:
-            check_base_version(db, agent_id, base_version_no)
+            if callable(change):
+                check_base_version(db, agent_id, base_version_no)
+            else:
+                check_save_base_version(db, agent_id, base_version_no, change)
 
     if callable(change):
         # Callers' code runs here under the row lock, as ``validate`` does in

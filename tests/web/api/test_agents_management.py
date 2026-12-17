@@ -48,6 +48,7 @@ from xagent.web.services.agent_management import (
     AgentWorkforceReference,
     TemplateQuickAccessRaceError,
 )
+from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.task_runtime import (
     SELECTED_FILE_IDS_AGENT_CONFIG_KEY,
@@ -3868,6 +3869,48 @@ def test_update_losing_to_a_concurrent_change_keeps_the_stored_logo_file(
     assert old_url in _logo_files(logo_uploads_dir)
 
 
+@pytest.mark.parametrize(
+    "logo", [_logo_data_url(b"new"), ""], ids=["replace", "remove"]
+)
+def test_version_conflict_at_the_write_keeps_only_the_stored_logo_file(
+    logo: str, logo_uploads_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another request records a version after this one's early base check, so
+    the write is refused under the row lock, after the new logo was saved."""
+    headers = _admin_headers()
+    agent_id, old_url = _agent_with_logo(headers)
+
+    async def commit_concurrently(*_args: Any) -> None:
+        with _direct_db_session() as db:
+            owner_id = db.query(Agent.user_id).filter(Agent.id == agent_id).scalar()
+            AgentStore(db).update_agent_fields(
+                owner_id, agent_id, {"instructions": "other"}
+            )
+
+    monkeypatch.setattr(
+        agents_api, "_validate_knowledge_bases_exist", commit_concurrently
+    )
+    written: list[str] = []
+    write_logo = agents_api._write_logo
+
+    def record_write(*args: Any) -> str:
+        written.append(write_logo(*args))
+        return written[-1]
+
+    monkeypatch.setattr(agents_api, "_write_logo", record_write)
+
+    refused = client.put(
+        f"/api/agents/{agent_id}",
+        headers=headers,
+        json={"logo_base64": logo, "instructions": "mine", "base_version_no": 1},
+    )
+
+    assert refused.status_code == 409, refused.text
+    assert len(written) == (1 if logo else 0)
+    assert _stored_logo_url(agent_id) == old_url
+    assert _logo_files(logo_uploads_dir) == [old_url]
+
+
 @pytest.mark.parametrize("endpoint", ["update", "upload"])
 @pytest.mark.parametrize("committed", [True, False])
 def test_write_with_unknown_outcome_keeps_both_logo_files(
@@ -3893,7 +3936,7 @@ def test_write_with_unknown_outcome_keeps_both_logo_files(
             connection_invalidated=True,
         )
 
-    monkeypatch.setattr(agents_api.AgentStore, "update_agent_fields", lose_connection)
+    monkeypatch.setattr(agents_api.AgentStore, "save_agent_fields", lose_connection)
     failed = _replace_logo(headers, agent_id, endpoint)
 
     assert failed.status_code == 500, failed.text
@@ -3933,7 +3976,7 @@ def test_write_finding_no_agent_deletes_only_the_new_logo_file(
     headers = _admin_headers()
     agent_id, old_url = _agent_with_logo(headers)
     monkeypatch.setattr(
-        agents_api.AgentStore, "update_agent_fields", lambda *_a, **_k: None
+        agents_api.AgentStore, "save_agent_fields", lambda *_a, **_k: None
     )
 
     missing = _replace_logo(headers, agent_id, endpoint)

@@ -15,11 +15,9 @@ from xagent.web.api import agents as agents_api
 from xagent.web.models.agent import Agent, AgentOrigin
 from xagent.web.models.user import User
 from xagent.web.services import agent_team_scope, agent_versions
-from xagent.web.services.agent_store import AgentStore
 from xagent.web.services.agent_team_scope import AgentTeamScope
 from xagent.web.services.hot_path_cache import (
     InMemoryTTLCache,
-    agent_detail_key,
     cache_get,
     cache_set,
     set_cache_backend_for_testing,
@@ -387,37 +385,10 @@ def test_detail_reports_the_current_version() -> None:
     assert detail["current_version_no"] == 2
 
 
-def test_detail_cache_entry_without_current_version_no_is_reloaded() -> None:
-    _admin_headers()
-    _register_second_user("bob", "bobpass1")
-    bob_id = _user_id("bob")
-    set_cache_backend_for_testing(InMemoryTTLCache())
-    db = _direct_db_session()
-    try:
-        store = AgentStore(db)
-        agent = store.create_agent(
-            user_id=bob_id, name="Cached", description=None, instructions="v1"
-        )
-        agent_id = int(agent.id)
-        stale = store.agent_to_response_dict(agent)
-        stale.pop("current_version_no")
-        key = agent_detail_key(bob_id, agent_id)
-        cache_set(key, stale)
-
-        fresh = store.get_agent_response(bob_id, agent_id)
-
-        assert fresh is not None
-        assert fresh["current_version_no"] == 1
-        assert cache_get(key)["current_version_no"] == 1
-    finally:
-        db.close()
-        set_cache_backend_for_testing(None)
-
-
 def test_saving_clears_the_cached_detail_of_owner_and_team() -> None:
     _admin_headers()
     bob = _register_second_user("bob", "bobpass1")
-    carol = _register_second_user("carol", "carolpass1")
+    _register_second_user("carol", "carolpass1")
     scopes = {
         _user_id(name): AgentTeamScope(team_id=TEAM, is_team_admin=False)
         for name in ("bob", "carol")
@@ -430,16 +401,14 @@ def test_saving_clears_the_cached_detail_of_owner_and_team() -> None:
     assert promoted.status_code == 200, promoted.text
     set_cache_backend_for_testing(InMemoryTTLCache())
     try:
+        # What instances of an earlier release cached for each member.
+        keys = [f"agent:detail:team:{TEAM}:{user}:m:{agent_id}" for user in scopes]
+        for key in keys:
+            cache_set(key, {"id": agent_id})
 
-        def current(headers: dict[str, str]) -> int:
-            response = client.get(f"/api/agents/{agent_id}", headers=headers)
-            assert response.status_code == 200, response.text
-            return int(response.json()["current_version_no"])
-
-        assert (current(bob), current(carol)) == (1, 1)
         _save(bob, agent_id, instructions="v2")
 
-        assert (current(bob), current(carol)) == (2, 2)
+        assert [cache_get(key) for key in keys] == [None, None]
     finally:
         set_cache_backend_for_testing(None)
 

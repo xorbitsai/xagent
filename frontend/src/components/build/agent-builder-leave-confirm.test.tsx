@@ -53,10 +53,11 @@ vi.mock("@/contexts/app-context-chat", () => {
 
 const authUser = vi.hoisted(() => ({
   current: { id: "1", is_admin: false } as { id: string; is_admin: boolean },
+  inTeam: false,
 }))
 
 vi.mock("@/contexts/auth-context", () => ({
-  useAuth: () => ({ token: "token", user: authUser.current }),
+  useAuth: () => ({ token: "token", user: authUser.current, inTeam: authUser.inTeam }),
 }))
 
 vi.mock("@/contexts/i18n-context", () => {
@@ -78,7 +79,7 @@ vi.mock("@/lib/branding", () => ({
 }))
 
 const toastMock = vi.hoisted(() =>
-  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() })
+  Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), warning: vi.fn(), dismiss: vi.fn() })
 )
 vi.mock("@/components/ui/sonner", () => ({ toast: toastMock }))
 vi.mock("sonner", () => ({ toast: toastMock }))
@@ -260,6 +261,33 @@ vi.mock("@/components/ui/select", () => ({
       ))}
     </select>
   ),
+  // The ownership and visibility controls, shown only to a team member.
+  SelectRadix: ({
+    value,
+    onValueChange,
+    children,
+  }: {
+    value?: string
+    onValueChange: (value: string) => void
+    children?: React.ReactNode
+  }) => (
+    <select
+      data-testid="radix-select"
+      value={value ?? ""}
+      onChange={(e) => onValueChange(e.target.value)}
+    >
+      {children}
+    </select>
+  ),
+  SelectTrigger: () => null,
+  SelectValue: () => null,
+  SelectContent: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  SelectItem: ({ value, children }: { value: string; children?: React.ReactNode }) => (
+    <option value={value}>{children}</option>
+  ),
+}))
+vi.mock("@/components/build/agent-ssh-bindings", () => ({
+  AgentSshBindings: () => null,
 }))
 vi.mock("@/components/build/build-file-preview-sheet", () => ({
   BuildFilePreviewSheet: () => null,
@@ -401,6 +429,7 @@ beforeEach(() => {
   chatRenders.current = []
   historyProps.current = null
   authUser.current = { id: "1", is_admin: false }
+  authUser.inTeam = false
   ;(globalThis as any).WebSocket = vi.fn()
   confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true)
 })
@@ -1511,5 +1540,592 @@ describe("on an open agent, a reply and Update", () => {
     await screen.findByText("builds.editor.header.updating")
 
     expect(chatProps.current!.sendBlocked).toBe(false)
+  })
+})
+
+describe("Update sends the version the page saw and handles a refusal", () => {
+  const stored = (versionNo: number | null) => ({ current: { current_version_no: versionNo } as Record<string, unknown> })
+
+  // Records every PUT body and answers it with the next scripted response.
+  const scriptSaves = (answers: Array<() => Response>) => {
+    const base = apiRequestMock.getMockImplementation()!
+    const bodies: Array<Record<string, unknown>> = []
+    apiRequestMock.mockImplementation((url: string, o?: { method?: string; body?: string }) => {
+      if (o?.method === "PUT") {
+        bodies.push(JSON.parse(o.body || "{}"))
+        const next = answers[Math.min(bodies.length - 1, answers.length - 1)]
+        return Promise.resolve(next())
+      }
+      return base(url, o)
+    })
+    return bodies
+  }
+  const saved = (versionNo: number) => () =>
+    new Response(JSON.stringify({ ...agentResponse({ general: 7 }), current_version_no: versionNo }), { status: 200 })
+  const refused = (current: number | null) => () =>
+    new Response(
+      JSON.stringify({
+        detail: { code: "version_conflict", message: "newer", ...(current === null ? {} : { current_version_no: current }) },
+      }),
+      { status: 409 }
+    )
+  const edit = (value: string) =>
+    fireEvent.change(screen.getByPlaceholderText("builds.configForm.description.placeholder"), { target: { value } })
+  const update = async () => {
+    fireEvent.click(updateButton())
+    await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+  }
+  const openAt = async (versionNo: number | null) => {
+    const patch = stored(versionNo)
+    installApi({ models: { general: 7 }, storedPatch: patch })
+    render(<AgentBuilder agentId={AGENT_ID} />)
+    await loaded()
+    return patch
+  }
+
+  it("sends the loaded version, then the version each save returned", async () => {
+    await openAt(3)
+    const bodies = scriptSaves([saved(4), saved(5)])
+
+    edit("one")
+    await update()
+    edit("two")
+    await update()
+
+    expect(bodies.map((b) => b.base_version_no)).toEqual([3, 4])
+  })
+
+  it("sends nothing when the agent's detail carried no version number", async () => {
+    await openAt(null)
+    const bodies = scriptSaves([saved(1)])
+
+    edit("one")
+    await update()
+
+    expect("base_version_no" in bodies[0]).toBe(false)
+  })
+
+  it("keeps the base through publishing and through the assistant editing another agent", async () => {
+    await openAt(3)
+    const bodies = scriptSaves([saved(4)])
+    fireEvent.click(screen.getByText("builds.editor.header.publish"))
+    await waitFor(() => expect(apiRequestMock.mock.calls.some(([u]) => String(u).endsWith("/publish"))).toBe(true))
+    act(() => chatProps.first!({ id: 9, reportedAgentName: "Other" }))
+
+    edit("one")
+    await update()
+
+    expect(bodies[0].base_version_no).toBe(3)
+  })
+
+  it("takes the base from the reload that follows a rollback", async () => {
+    const patch = await openAt(3)
+    const bodies = scriptSaves([saved(8)])
+    patch.current = { current_version_no: 7 }
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.history"))
+    await waitFor(() => expect(historyProps.current).not.toBeNull())
+    act(() => historyProps.current!.onRolledBack())
+    fireEvent.click(screen.getByText("builds.editor.viewTabs.configure"))
+    await waitFor(() => expect(screen.getByDisplayValue("Seed Test Agent")).toBeInTheDocument())
+
+    edit("one")
+    await update()
+
+    expect(bodies[0].base_version_no).toBe(7)
+  })
+
+  describe("when the server refuses the save as stale", () => {
+    const startStale = async (current: number | null) => {
+      const patch = await openAt(3)
+      const bodies = scriptSaves([refused(current), saved(10)])
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.conflict.title")
+      return { patch, bodies }
+    }
+
+    it("keeps the form and the base, shows the notice and no error toast", async () => {
+      const { bodies } = await startStale(9)
+
+      expect(screen.getByText("builds.editor.conflict.description")).toBeInTheDocument()
+      expect(toastMock.error).not.toHaveBeenCalled()
+      expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+      expect(updateButton()).toBeEnabled()
+
+      fireEvent.click(screen.getByText("builds.editor.conflict.keepEditing"))
+      await waitFor(() => expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument())
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(bodies).toHaveLength(2))
+      expect(bodies[1].base_version_no).toBe(3)
+    })
+
+    it("words the notice without a number when the server gave none", async () => {
+      await startStale(null)
+
+      expect(screen.getByText("builds.editor.conflict.descriptionNoNumber")).toBeInTheDocument()
+    })
+
+    it("keeps an assistant edit that arrived during the save", async () => {
+      await openAt(3)
+      const base = apiRequestMock.getMockImplementation()!
+      let answer!: () => void
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        o?.method === "PUT"
+          ? new Promise<Response>((resolve) => {
+              answer = () => resolve(refused(9)())
+            })
+          : base(url, o)
+      )
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.header.updating")
+      act(() => chatProps.first!({ id: Number(AGENT_ID), name: "from assistant" }))
+
+      await act(async () => answer())
+
+      await screen.findByText("builds.editor.conflict.title")
+      expect(screen.getByDisplayValue("from assistant")).toBeInTheDocument()
+      expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+    })
+
+    it.each([
+      ["declined", false],
+      ["accepted", true],
+    ])("Reload latest asks first and %s", async (_l, accept) => {
+      const { patch, bodies } = await startStale(9)
+      patch.current = { current_version_no: 9, name: "Latest name" }
+      const gets = () =>
+        apiRequestMock.mock.calls.filter(
+          ([u, o]) => String(u).endsWith(`/api/agents/${AGENT_ID}`) && !(o as { method?: string })?.method
+        ).length
+      const before = gets()
+      confirmSpy.mockReturnValue(accept)
+
+      fireEvent.click(screen.getByText("builds.editor.conflict.reload"))
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith("builds.editor.loadFailed.discardConfirm")
+      if (!accept) {
+        expect(gets()).toBe(before)
+        expect(screen.getByText("builds.editor.conflict.title")).toBeInTheDocument()
+        expect(screen.getByDisplayValue("mine")).toBeInTheDocument()
+        return
+      }
+      await waitFor(() => expect(screen.getByDisplayValue("Latest name")).toBeInTheDocument())
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+      edit("again")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(bodies).toHaveLength(2))
+      expect(bodies[1].base_version_no).toBe(9)
+    })
+  })
+
+  describe("when the page loads the agent again before an earlier request answers", () => {
+    // The held answer of the one request whose URL ends with ``suffix``.
+    const holdAnswer = (method: string, suffix: string) => {
+      const base = apiRequestMock.getMockImplementation()!
+      const held: { answer?: (r: Response) => void } = {}
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        o?.method === method && String(url).endsWith(suffix) && !held.answer
+          ? new Promise<Response>((resolve) => {
+              held.answer = resolve
+            })
+          : base(url, o)
+      )
+      return held
+    }
+    const reopen = async () => {
+      authUser.current = { id: "1", is_admin: !authUser.current.is_admin }
+      const before = apiRequestMock.mock.calls.length
+      page.rerender(<AgentBuilder agentId={AGENT_ID} />)
+      await waitFor(() => expect(apiRequestMock.mock.calls.length).toBeGreaterThan(before))
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+    }
+    let page: ReturnType<typeof render>
+    const open = async (versionNo: number, status: "draft" | "published" = "draft") => {
+      const patch = stored(versionNo)
+      installApi({ models: { general: 7 }, storedPatch: patch, status })
+      page = render(<AgentBuilder agentId={AGENT_ID} />)
+      await loaded()
+      return patch
+    }
+
+    it.each([
+      ["saved", saved(4), "warning", "builds.editor.conflict.savedButReloaded"],
+      ["refused", refused(9), "error", "builds.editor.conflict.title"],
+    ] as const)("a save answered as %s after the load leaves the loaded form and number and says so", async (_l, answer, kind, notice) => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+
+      await act(async () => held.answer!(answer()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+      expect(toastMock[kind]).toHaveBeenCalledTimes(1)
+      expect(toastMock[kind]).toHaveBeenCalledWith(notice)
+      expect(toastMock[kind === "warning" ? "error" : "warning"]).not.toHaveBeenCalled()
+      edit("next")
+      await update()
+      expect(bodies[0].base_version_no).toBe(7)
+    })
+
+    it("a logo stored by a save answered after the load is not sent again", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      fireEvent.change(page.container.querySelector('input[type="file"][accept="image/*"]')!, {
+        target: { files: [new File(["bytes"], "logo.png", { type: "image/png" })] },
+      })
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(bodies[0].logo_base64).toBeUndefined()
+    })
+
+    it("a logo chosen while the save waits is kept", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      const input = () => page.container.querySelector('input[type="file"][accept="image/*"]')!
+      const choose = (name: string) =>
+        fireEvent.change(input(), { target: { files: [new File([name], name, { type: "image/png" })] } })
+      choose("first.png")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      choose("second.png")
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(updateButton()).not.toBeDisabled()
+      await update()
+      expect(bodies[0].logo_base64).toBe(`data:image/png;base64,${btoa("second.png")}`)
+    })
+
+    it.each([
+      ["promote", "personal", "team", null],
+      ["demote", "team", "personal", 3],
+    ] as const)(
+      "a save answered after the load says the ownership change (%s) was not made",
+      async (_l, from, to, teamId) => {
+        authUser.inTeam = true
+        const patch = stored(3)
+        patch.current = { current_version_no: 3, team_id: teamId }
+        installApi({ models: { general: 7 }, storedPatch: patch })
+        page = render(<AgentBuilder agentId={AGENT_ID} />)
+        await loaded()
+        scriptSaves([saved(4)])
+        const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+        fireEvent.change(
+          screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === from)!,
+          { target: { value: to } }
+        )
+        fireEvent.click(updateButton())
+        await waitFor(() => expect(held.answer).toBeDefined())
+        patch.current = { current_version_no: 7, team_id: teamId, description: "loaded" }
+        await reopen()
+
+        await act(async () => held.answer!(saved(4)()))
+
+        await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+        expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloadedOwnership")
+        expect(
+          apiRequestMock.mock.calls.filter(([url]) => /\/(promote-team|demote-personal)$/.test(String(url)))
+        ).toHaveLength(0)
+      }
+    )
+
+    it.each([
+      ["publish", "draft"],
+      ["unpublish", "published"],
+    ] as const)("a %s answered after the load keeps the loaded number", async (action, status) => {
+      const patch = await open(3, status)
+      const bodies = scriptSaves([saved(8)])
+      const held = holdAnswer("POST", `/${action}`)
+      fireEvent.click(screen.getByText(`builds.editor.header.${action}`))
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7 }
+      await reopen()
+
+      await act(async () => held.answer!(new Response("{}", { status: 200 })))
+      edit("next")
+      await update()
+
+      expect(bodies[0].base_version_no).toBe(7)
+    })
+
+    it("a load that lands while the notice is open closes it", async () => {
+      const patch = await open(3)
+      scriptSaves([refused(9)])
+      edit("mine")
+      fireEvent.click(updateButton())
+      await screen.findByText("builds.editor.conflict.title")
+      patch.current = { current_version_no: 9, description: "loaded" }
+
+      await reopen()
+
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(screen.queryByText("builds.editor.conflict.title")).not.toBeInTheDocument()
+    })
+
+    it("a failed ownership change after a replaced form still says the save was stored, and its logo is not sent again", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+      fireEvent.change(page.container.querySelector('input[type="file"][accept="image/*"]')!, {
+        target: { files: [new File(["bytes"], "logo.png", { type: "image/png" })] },
+      })
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(new Response(JSON.stringify({ detail: "no" }), { status: 500 })))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloaded")
+      expect(toastMock.error).toHaveBeenCalledTimes(1)
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(typeof bodies[0].logo_base64).toBe("string")
+      expect(bodies[1].logo_base64).toBeUndefined()
+    })
+
+    it("a load that lands during the ownership change keeps the loaded form and number", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+
+      await act(async () =>
+        held.answer!(new Response(JSON.stringify({ team_id: 3, visibility: "team" }), { status: 200 }))
+      )
+
+      await waitFor(() => expect(screen.getByText("builds.editor.header.update")).toBeInTheDocument())
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(updateButton()).toBeDisabled()
+      expect(toastMock.warning).toHaveBeenCalledTimes(1)
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloaded")
+      edit("next")
+      await update()
+      expect(bodies.map((b) => b.base_version_no)).toEqual([3, 7])
+    })
+
+    const unshared = () =>
+      new Response(JSON.stringify({ detail: { unshared_knowledge_bases: [{ name: "demo" }] } }), { status: 422 })
+    const shareDialog = () => screen.queryByText("builds.configForm.connectorNotShared.title")
+    const chooseTeam = () =>
+      fireEvent.change(
+        screen.getAllByTestId("radix-select").find((el) => (el as HTMLSelectElement).value === "personal")!,
+        { target: { value: "team" } }
+      )
+
+    it("a promote refused for unshared resources after the load opens no share dialog", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () => held.answer!(unshared()))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith("builds.editor.conflict.savedButReloadedOwnership")
+      expect(toastMock.error).not.toHaveBeenCalled()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
+    it("a load that lands while the share dialog of a save is open closes it", async () => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      await act(async () => held.answer!(unshared()))
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      patch.current = { current_version_no: 7, description: "loaded" }
+
+      await reopen()
+
+      expect(screen.getByDisplayValue("loaded")).toBeInTheDocument()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
+    it("a failed load leaves the share dialog to the form that is still there", async () => {
+      authUser.inTeam = true
+      await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        (!o?.method || o.method === "GET") && String(url).endsWith(`/api/agents/${AGENT_ID}`)
+          ? Promise.resolve(new Response("{}", { status: 500 }))
+          : base(url, o)
+      )
+      await reopen()
+
+      await act(async () => held.answer!(unshared()))
+
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      expect(toastMock.warning).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ["a resource is being shared", "/api/knowledge-bases/demo/promote-team", [], "builds.editor.conflict.savedButReloadedOwnership"],
+      ["the agent is being made a team agent", `/api/agents/${AGENT_ID}/promote-team`, ["demo", "other"], "builds.editor.conflict.savedButReloaded"],
+    ] as const)("a load that lands while %s ends the share flow", async (_l, heldUrl, shared, notice) => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const posts: string[] = []
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+        const path = String(url).replace(/^.*(?=\/api\/)/, "")
+        if (o?.method !== "POST" || !path.endsWith("/promote-team")) return base(url, o)
+        posts.push(path)
+        if (path.startsWith("/api/knowledge-bases/")) return Promise.resolve(new Response(null, { status: 204 }))
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: { unshared_knowledge_bases: [{ name: "demo" }, { name: "other" }] } }), { status: 422 })
+        )
+      })
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      posts.length = 0
+      const held = holdAnswer("POST", heldUrl)
+      fireEvent.click(screen.getByText("builds.configForm.connectorNotShared.shareAndContinue"))
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () =>
+        held.answer!(new Response(JSON.stringify({ team_id: 9, visibility: "team" }), { status: 200 }))
+      )
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith(notice)
+      // Nothing is sent after the held request, which is not in ``posts``.
+      expect(posts).toEqual(shared.map((name) => `/api/knowledge-bases/${name}/promote-team`))
+      expect(screen.queryByText("builds.editor.success.created")).not.toBeInTheDocument()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
+    it("the load that enters a created agent keeps the share dialog its create opened", async () => {
+      authUser.inTeam = true
+      installApi({ models: { general: 7 }, storedPatch: stored(1) })
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+        if (o?.method === "POST" && String(url).endsWith("/api/agents")) return Promise.resolve(saved(1)())
+        if (String(url).endsWith(`/api/agents/${AGENT_ID}/promote-team`)) return Promise.resolve(unshared())
+        return base(url, o)
+      })
+      render(<AgentBuilder />)
+      fireEvent.change(await screen.findByPlaceholderText("builds.configForm.name.placeholder"), { target: { value: "New" } })
+      act(() => chatProps.first!({ instructions: "Do it", models: { general: 7 } }))
+      chooseTeam()
+
+      fireEvent.click(screen.getAllByText("builds.editor.header.create")[0])
+
+      await loaded()
+      expect(shareDialog()).toBeInTheDocument()
+    })
+
+    it.each([
+      ["the form was replaced", true, false, "warning", "builds.editor.conflict.savedButReloaded"],
+      ["the form was replaced and its ownership change skipped", true, true, "warning", "builds.editor.conflict.savedButReloadedOwnership"],
+      ["the form is still the one saved", false, false, "error", "builds.editor.error.unknown"],
+    ] as const)("a stored save whose answer cannot be read gives one message when %s", async (_l, replaced, ownership, kind, notice) => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      if (ownership) chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      if (replaced) {
+        patch.current = { current_version_no: 7, description: "loaded" }
+        await reopen()
+      }
+
+      await act(async () => held.answer!(new Response('{"id": 5, trunc', { status: 200 })))
+
+      await waitFor(() => expect(toastMock[kind]).toHaveBeenCalledTimes(1))
+      expect(toastMock[kind]).toHaveBeenCalledWith(notice)
+      expect(toastMock[kind === "warning" ? "error" : "warning"]).not.toHaveBeenCalled()
+    })
+
+    it("a save answered after the load leaves the loaded tool use and reasoning effort", async () => {
+      const patch = await open(3)
+      const bodies = scriptSaves([saved(4), saved(8)])
+      const held = holdAnswer("PUT", `/api/agents/${AGENT_ID}`)
+      const pressed = (id: string) => expect(screen.getByTestId(id)).toHaveAttribute("aria-pressed", "true")
+      fireEvent.click(screen.getByTestId("tool-choice-auto"))
+      fireEvent.click(screen.getByTestId("reasoning-effort-high"))
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, tool_choice: "required", reasoning_effort: "off" }
+      await reopen()
+
+      await act(async () => held.answer!(saved(4)()))
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      pressed("tool-choice-required")
+      pressed("reasoning-effort-off")
+      expect(updateButton()).toBeDisabled()
+      edit("next")
+      await update()
+      expect(bodies[0]).toMatchObject({ tool_choice: "required", reasoning_effort: "off", base_version_no: 7 })
+    })
   })
 })

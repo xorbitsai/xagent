@@ -5,6 +5,7 @@ import { formatToolCategory, describeToolCategory } from "@/lib/tool-category-la
 import React, { useState, useEffect, useId, useRef, useMemo, useCallback } from "react"
 import { ResizableThreeColumnLayout } from "@/components/layout/resizable-three-column-layout"
 import { AgentBuilderChat, type AgentConfig } from "./agent-builder-chat"
+import { AgentSaveConflictDialog } from "./agent-save-conflict-dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
@@ -976,6 +977,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // a failed load must not let anything into it or let it be saved.
   const reloadRequestedRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
+  const [saveConflict, setSaveConflict] = useState<{ versionNo: number | null } | null>(null)
+  // Counts the loads that replaced the form. A save answer that arrives after
+  // one of them belongs to a form that is gone.
+  const formLoadsRef = useRef(0)
   const originalDataRef = useRef<{ id?: unknown } | null>(null)
   originalDataRef.current = originalData
   const flushPendingPushes = () => {
@@ -1054,6 +1059,15 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           const agent = await response.json()
           if (!active) return
           reloadRequestedRef.current = false
+          formLoadsRef.current += 1
+          // The form is fresh again, so a refusal of the replaced one is settled.
+          setSaveConflict(null)
+          // So is the share dialog of a save. The one a create opened stays:
+          // this load is the page entering the agent it created.
+          if (!pendingCreationDialogRef.current) {
+            setUnsharedConnectors([])
+            setUnsharedKnowledgeBases([])
+          }
           setOriginalData(agent)
           setReadOnly(agent.can_edit === false)
           // Every load replaces all four slots, an empty `models` included,
@@ -1693,6 +1707,10 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     })
   }
 
+  // Whether the chosen ownership differs from the saved one (``savedTeamId``).
+  const wantsOwnershipChange = (savedTeamId: unknown) =>
+    ownership === "team" ? savedTeamId == null : savedTeamId != null
+
   // After a successful save, align server-side ownership with the chosen control:
   // promote a personal agent to team (with visibility) or demote a team agent back
   // to personal. Returns the ownership fields to fold into originalData, or null if
@@ -1700,10 +1718,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   const reconcileOwnership = async (
     agentId: string,
     savedTeamId: unknown,
+    formWasReplaced: () => boolean = () => false,
   ): Promise<{ team_id: number | null; visibility: string } | null> => {
-    const wasTeam = savedTeamId != null
-
-    if (ownership === "team" && !wasTeam) {
+    if (ownership === "team" && wantsOwnershipChange(savedTeamId)) {
       const res = await apiRequest(`${getApiUrl()}/api/agents/${agentId}/promote-team`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1716,6 +1733,9 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           body?.detail?.unshared_knowledge_bases,
         )
         if (connectors.length > 0 || knowledgeBases.length > 0) {
+          // The dialog shares what the replaced form had selected, so it is not
+          // opened for the form that took its place.
+          if (formWasReplaced()) return null
           setUnsharedConnectors(connectors)
           setUnsharedKnowledgeBases(knowledgeBases)
           return null
@@ -1732,7 +1752,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       return { team_id: agent?.team_id ?? null, visibility: agent?.visibility ?? visibility }
     }
 
-    if (ownership === "personal" && wasTeam) {
+    if (ownership === "personal" && wantsOwnershipChange(savedTeamId)) {
       const res = await apiRequest(`${getApiUrl()}/api/agents/${agentId}/demote-personal`, {
         method: "POST",
       })
@@ -1751,9 +1771,16 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Share every listed connector, then retry the promote-team flow.
   const handleShareConnectorsAndContinue = async () => {
     if (!localAgentId) return
+    // A load that replaces the form ends this flow: the listed resources and the
+    // ownership change belong to the form that was saved. The load that enters a
+    // created agent does not.
+    const creating = pendingCreationDialogRef.current
+    const formLoads = formLoadsRef.current
+    const formWasReplaced = () => !creating && formLoadsRef.current !== formLoads
     setIsSharingConnectors(true)
     try {
       for (const c of unsharedConnectors) {
+        if (formWasReplaced()) break
         if (c.reason === "unresolved" || c.id == null) continue
         const res = await apiRequest(
           `${getApiUrl()}/api/connectors/${c.type}/${c.id}/share`,
@@ -1765,6 +1792,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         }
       }
       for (const kb of unsharedKnowledgeBases) {
+        if (formWasReplaced()) break
         const res = await apiRequest(
           `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(kb.name)}/promote-team`,
           { method: "POST" },
@@ -1792,9 +1820,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           }
         }
       }
+      if (formWasReplaced()) {
+        toast.warning(t("builds.editor.conflict.savedButReloadedOwnership"))
+        return
+      }
       setUnsharedConnectors([])
       setUnsharedKnowledgeBases([])
-      const result = await reconcileOwnership(localAgentId, null)
+      const result = await reconcileOwnership(localAgentId, null, formWasReplaced)
+      if (formWasReplaced()) {
+        toast.warning(
+          t(result ? "builds.editor.conflict.savedButReloaded" : "builds.editor.conflict.savedButReloadedOwnership")
+        )
+        return
+      }
       if (result) {
         setOriginalData((current: any) => ({ ...current, ...result }))
         pendingCreationDialogRef.current = false
@@ -1853,6 +1891,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
     setIsCreating(true)
     if (!isEditMode) setManualCreatePending(true)
     saveInFlightRef.current = isEditMode
+    const loadsBeforeSave = formLoadsRef.current
+    const formWasReplaced = () => isEditMode && formLoadsRef.current !== loadsBeforeSave
+    // Set when the server accepted the save, and when the ownership request
+    // that follows it was skipped because the form had been replaced. The
+    // ``finally`` below reports a save whose form was replaced from these.
+    let saveAccepted = false
+    let ownershipSkipped = false
     // Set once the created agent's id is handed to the load effect, which then
     // owns clearing manualCreatePending.
     let enteredCreatedAgent = false
@@ -1897,13 +1942,35 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           ...(ownership === "team" ? { visibility } : {}),
           logo_base64,
           host_settings: submittedHostSettings,
+          // The newest version the page saw (loaded, saved or reloaded). The
+          // server refuses the save when the agent has a newer one, unless this
+          // request applied to that version gives the agent's current content.
+          // Omitted for a create and for an agent whose detail carried no number.
+          ...(isEditMode && typeof originalData?.current_version_no === "number"
+            ? { base_version_no: originalData.current_version_no }
+            : {}),
         }),
       })
 
       if (response.ok) {
+        saveAccepted = true
         setWriteCount((n) => n + 1)
-        const savedAgent = await response.json()
+        // The status already says the save is stored, and a replaced form does
+        // not use the body, so failing to read it is no error then.
+        const savedAgent = await response.json().catch((error: unknown) => {
+          if (formWasReplaced()) return null
+          throw error
+        })
         if (submittedHostSettings) builderSettings.markSaved?.(submittedHostSettings)
+        // The form, the saved baseline and the version number all come from the
+        // load that replaced them. Mixing this answer in would pair that form
+        // with this save's number, and the next Update would pass the check
+        // while writing the loaded content over this save.
+        if (formWasReplaced()) {
+          // The ownership change below is not made for a replaced form.
+          ownershipSkipped = Boolean(localAgentId) && wantsOwnershipChange(originalData?.team_id)
+          return
+        }
         setPromptContextFields(draftsFromDeclarations(promptContextPayload))
         setPromptContextSaveAttempted(false)
         if (isEditMode) {
@@ -1922,8 +1989,13 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
           // Reconcile team/personal ownership (may open the share-connectors dialog).
           const ownershipResult = localAgentId
-            ? await reconcileOwnership(localAgentId, originalData?.team_id)
+            ? await reconcileOwnership(localAgentId, originalData?.team_id, formWasReplaced)
             : { team_id: originalData?.team_id ?? null, visibility }
+          // The ownership request has been answered; its result is not applied to a replaced form.
+          if (formWasReplaced()) {
+            ownershipSkipped = ownershipResult === null
+            return
+          }
 
           // Update original data to reflect saved state
           setOriginalData({
@@ -2020,6 +2092,27 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         }
       } else {
         const error: unknown = await response.json().catch(() => null)
+        if (
+          response.status === 409 &&
+          isJsonRecord(error) &&
+          isJsonRecord(error.detail) &&
+          error.detail.code === "version_conflict"
+        ) {
+          if (formWasReplaced()) {
+            // The form already holds a later load; there is nothing to reload.
+            toast.error(t("builds.editor.conflict.title"))
+            return
+          }
+          // The form, the queued assistant edits and the base stay as they
+          // are: the user keeps editing or reloads on purpose.
+          setSaveConflict({
+            versionNo:
+              typeof error.detail.current_version_no === "number"
+                ? error.detail.current_version_no
+                : null,
+          })
+          return
+        }
         toast.error(
           getBuilderErrorMessage(error, t("builds.editor.error.unknown"))
         )
@@ -2028,6 +2121,18 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
       console.error("Failed to save agent:", error)
       toast.error(t("builds.editor.error.unknown"))
     } finally {
+      // The save is stored but the form now belongs to a later load, so none of
+      // it was applied. The logo it uploaded is stored and no longer pending,
+      // and the user is told once, since the page shows no sign of the save.
+      // First, so that a failed ownership request (the catch above) is covered
+      // too; it only sets state and shows a toast, so it does not depend on the
+      // pushes and the busy flag handled next.
+      if (saveAccepted && formWasReplaced()) {
+        setLogoFile((current) => (current === logoFile ? null : current))
+        toast.warning(
+          t(ownershipSkipped ? "builds.editor.conflict.savedButReloadedOwnership" : "builds.editor.conflict.savedButReloaded")
+        )
+      }
       // Whatever the assistant pushed during the save goes in after the
       // response was applied (or into the current form if the save failed),
       // so it stays unsaved. If a load or a rollback request is still pending
@@ -2053,10 +2158,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
       if (response.ok) {
         setWriteCount((n) => n + 1)
-        setOriginalData({
-          ...originalData,
-          status: "published",
-        })
+        setOriginalData((current: Record<string, unknown> | null) => ({ ...current, status: "published" }))
         toast.success(t("builds.editor.success.published"))
       } else {
         const error: unknown = await response.json().catch(() => null)
@@ -2084,10 +2186,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
 
       if (response.ok) {
         setWriteCount((n) => n + 1)
-        setOriginalData({
-          ...originalData,
-          status: "draft",
-        })
+        setOriginalData((current: Record<string, unknown> | null) => ({ ...current, status: "draft" }))
         toast.success(t("builds.editor.success.unpublished"))
       } else {
         const error: unknown = await response.json().catch(() => null)
@@ -3757,6 +3856,17 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           </div>
         </div>
       )}
+      <AgentSaveConflictDialog
+        open={saveConflict !== null}
+        versionNo={saveConflict?.versionNo ?? null}
+        onKeepEditing={() => setSaveConflict(null)}
+        onReload={() => {
+          // Reading the agent again replaces the form: ask what Retry asks.
+          if (reloadDiscardsEdits && !window.confirm(t("builds.editor.loadFailed.discardConfirm"))) return
+          setSaveConflict(null)
+          requestReload()
+        }}
+      />
       {!readOnly && !loadingAgent && (
         <ConnectMcpDialog
           open={isConnectMcpOpen}

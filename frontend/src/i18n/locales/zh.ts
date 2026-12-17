@@ -3298,6 +3298,19 @@ const zh = {
     },
     editor: {
       aiAssistant: "{appName} 助手",
+      conflict: {
+        title: "这个 agent 在别处被修改了",
+        description:
+          "你打开之后，这个 agent 又被改过（现在是第 {n} 版），例如在另一个标签页、被其他人或被系统修改。你的修改还没有保存，仍然保留在页面上。",
+        descriptionNoNumber:
+          "你打开之后，这个 agent 又被改过，例如在另一个标签页、被其他人或被系统修改。你的修改还没有保存，仍然保留在页面上。",
+        keepEditing: "继续编辑",
+        reload: "重新加载最新内容",
+        savedButReloaded:
+          "你的修改已保存，但保存期间页面重新读取过这个 agent。请看一下页面现在显示的内容，它不一定是最新的。",
+        savedButReloadedOwnership:
+          "你的修改已保存，但保存期间页面重新读取过这个 agent，所以归属变更没有执行。请看一下页面现在显示的内容，它不一定是最新的。",
+      },
       loadFailed: {
         message: "这个 agent 没有加载成功，暂时不能在这里保存。",
         retry: "重试",

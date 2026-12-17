@@ -27,14 +27,10 @@ from xagent.web.models.agent import Agent, AgentOrigin
 from xagent.web.models.database import Base
 from xagent.web.models.model import Model
 from xagent.web.models.user import User, UserModel
-from xagent.web.services import agent_management, agent_store
+from xagent.web.services import agent_management
 from xagent.web.services.agent_team_scope import (
     AgentTeamScope,
     set_agent_team_scope_hook,
-)
-from xagent.web.services.hot_path_cache import (
-    InMemoryTTLCache,
-    set_cache_backend_for_testing,
 )
 from xagent.web.services.llm_utils import (
     AutoModelUnavailableError,
@@ -660,44 +656,6 @@ def test_slot_assignable_models_are_the_usable_llm_models():
     assert slotted == {m["m1"], m["m3"], m["m4"]}
     assert among == {m["m1"]}
     assert none == []
-
-
-# ===== reads go to the database =====
-
-
-@pytest.fixture
-def real_cache():
-    """A working cache backend: the default one stores nothing."""
-    backend = InMemoryTTLCache()
-    set_cache_backend_for_testing(backend)
-    try:
-        yield backend
-    finally:
-        set_cache_backend_for_testing(None)
-
-
-def test_detail_reads_the_database_not_the_cache(real_cache):
-    key = _personal_key()
-    admin_headers = _admin_headers()
-    agent_id = _seed_agent(_user_id("admin"), instructions="before")
-    web = f"/api/agents/{agent_id}"
-    # The web detail read fills the cache for this viewer and agent.
-    assert client.get(web, headers=admin_headers).json()["instructions"] == "before"
-
-    db = _direct_db_session()
-    try:
-        db.get(Agent, agent_id).instructions = "after"
-        db.commit()
-    finally:
-        db.close()
-    # The cache really holds the old value, so reading it would be visible.
-    assert client.get(web, headers=admin_headers).json()["instructions"] == "before"
-
-    with patch.object(agent_store, "cache_get") as cache_reads:
-        resp = _get(key, agent_id)
-
-    assert resp.json()["instructions"] == "after"
-    assert cache_reads.call_count == 0
 
 
 # ===== read failures are errors, not empty answers =====

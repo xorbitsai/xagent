@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 
+from xagent.core.tools.adapters.vibe.workspace_file_tool import WorkspaceFileTools
 from xagent.core.tools.core import pdf_text_layer, workspace_file_tool
 from xagent.core.tools.core.document_cache import cache_dir_for_workspace
 from xagent.core.tools.core.document_parser import (
@@ -1368,13 +1369,7 @@ class TestCapacityRetry:
 
 
 class TestRefusalPageCount:
-    """A refusal that says nothing gets the page count read from the text layer.
-
-    The cause of a generic 400 stays unknown: the count, and the service's page
-    limit when the count is over it, are background for the model rather than a
-    diagnosis of what the service objected to. A refusal that already named its
-    cause keeps its wording untouched.
-    """
+    """Keep the service's diagnosis separate from the PDF's measured size."""
 
     @pytest.fixture(autouse=True)
     def local_deepdoc_disabled(self, monkeypatch):
@@ -1483,6 +1478,57 @@ class TestRefusalPageCount:
 
         assert document.text.startswith(f"{TEXT_LAYER_NOTE_PREFIX}{reason}).")
         assert "without saying why" not in document.text
+
+    @pytest.mark.parametrize("total_pages", [200, 201, 220])
+    def test_service_outage_keeps_its_cause_and_reports_an_independent_limit(
+        self, monkeypatch, tmp_path, total_pages
+    ):
+        pdf = write_pdf(tmp_path / "scan.pdf", [None] * total_pages)
+        outage = "the document recognition service failed (HTTP 503)"
+        monkeypatch.setattr(
+            workspace_file_tool, "_run_parse", failing_run_parse(outage)
+        )
+        with pytest.raises(ValueError) as excinfo:
+            extract_document(str(pdf))
+
+        message = str(excinfo.value)
+        assert outage in message
+        assert "no readable embedded text" in message
+        assert "without saying why" not in message
+        assert REASON_PDF_TOO_MANY_PAGES not in message
+        if total_pages > 200:
+            assert f"the PDF has {total_pages} pages" in message
+            assert "at most 200 pages in one request" in message
+            assert "Ask for a smaller PDF" in message
+        else:
+            assert "at most 200" not in message
+            assert "Ask for a smaller PDF" not in message
+
+    def test_long_text_pdf_keeps_the_limit_beside_the_answerable_text(
+        self, monkeypatch, tmp_path, document_cache_root
+    ):
+        workspace = TaskWorkspace("manual", str(tmp_path))
+        heading = "Section 3: Warehouse Safety Checks"
+        write_pdf(
+            workspace.input_dir / "manual.pdf",
+            ["One", "Two", heading]
+            + ["Safety procedure for warehouse machinery."] * 247,
+        )
+        monkeypatch.setenv("XAGENT_READ_FILE_PDF_TEXT_MAX_PAGES", "500")
+        monkeypatch.setattr(
+            workspace_file_tool,
+            "_run_parse",
+            failing_run_parse(REASON_PDF_TOO_MANY_PAGES),
+        )
+        tools = WorkspaceFileTools(workspace, page_chars=12_000)
+        first = tools.read_file("manual.pdf")
+        assert "[continues: next_offset=" in first
+        note, pages = first.split("\n\n", 1)
+        assert REASON_PDF_TOO_MANY_PAGES in note
+        assert note.count("200") == 1
+        assert "250 pages" in note
+        assert "include the recognition limit" in note
+        assert f"--- Page 3 ---\n{heading}" in pages
 
     def test_a_scanned_pdf_reports_the_count_too(self, monkeypatch, pdf):
         """The error a purely scanned PDF raises carries the same counted reason."""

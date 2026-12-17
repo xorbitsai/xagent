@@ -31,6 +31,7 @@ from ....providers.pdf_parser.base import (
 from ....providers.pdf_parser.deepdoc_remote import (
     REASON_NO_TEXT,
     REASON_PDF_NO_PAGES,
+    REASON_PDF_TOO_MANY_PAGES,
     REASON_REJECTED,
     RECOGNITION_MAX_PAGES,
     DeepDocRemoteUnavailableError,
@@ -297,7 +298,12 @@ def _extract_pdf_without_local_deepdoc(file_path: str) -> ExtractedDocument:
     if not any(text is not None for _, text in layer.pages):
         raise _no_readable_text_error(name, reason, layer)
     return ExtractedDocument(
-        text=format_pdf_text_layer(layer, reason=reason), complete=False
+        text=format_pdf_text_layer(
+            layer,
+            reason=reason,
+            over_recognition_limit=layer.total_pages > RECOGNITION_MAX_PAGES,
+        ),
+        complete=False,
     )
 
 
@@ -403,20 +409,21 @@ def _capacity_wait_seconds(
 
 
 def _with_page_count(reason: str, total_pages: int) -> str:
-    """Add the PDF's page count to a refusal that did not say why.
+    """Report a measured limit separately even when recognition failed earlier.
 
-    A generic 400 says the service refused the document and nothing more. The
-    text layer has just counted the pages, so this side can pass the count on as
-    background -- and, when the count is over the service's published limit,
-    name that limit beside it. The count is background only: it cannot say what
-    the service actually objected to. A PDF inside the limit may have been
-    refused for anything at all, and one over it need not have been refused for
-    that.
+    A 503 can arrive before page validation. Preserve the service's reason so
+    the count never turns an outage into a diagnosis by the service.
     """
-    if reason != REASON_REJECTED:
+    if reason == REASON_REJECTED:
+        pages = "1 page" if total_pages == 1 else f"{total_pages} pages"
+        counted = f"{reason} without saying why; the PDF has {pages}"
+    elif total_pages <= RECOGNITION_MAX_PAGES:
         return reason
-    pages = "1 page" if total_pages == 1 else f"{total_pages} pages"
-    counted = f"{reason} without saying why; the PDF has {pages}"
+    elif reason == REASON_PDF_TOO_MANY_PAGES:
+        # This reason already names the limit.
+        return f"{reason}. The PDF has {total_pages} pages"
+    else:
+        counted = f"{reason}. Separately, the PDF has {total_pages} pages"
     if total_pages > RECOGNITION_MAX_PAGES:
         counted += (
             f", and the service accepts at most {RECOGNITION_MAX_PAGES} pages "
@@ -464,19 +471,21 @@ def _no_readable_text_error(name: str, reason: str, layer: PdfTextLayer) -> Valu
     scanned would be a conclusion the text layer cannot support.
     """
     if layer.stopped_by is None:
-        return ValueError(
-            f"Could not read {name}: {reason}, and the PDF has no readable "
-            "embedded text (it is probably scanned)."
+        detail = "the PDF has no readable embedded text (it is probably scanned)."
+    else:
+        read = len(layer.pages)
+        read_pages = (
+            "the only page read has no readable embedded text"
+            if read == 1
+            else f"the first {read} pages have no readable embedded text"
         )
-    read = len(layer.pages)
-    read_pages = (
-        "the only page read has no readable embedded text"
-        if read == 1
-        else f"the first {read} pages have no readable embedded text"
-    )
-    return ValueError(
-        f"Could not read {name}: {reason}, and {read_pages}. {unread_pages_note(layer)}"
-    )
+        detail = f"{read_pages}. {unread_pages_note(layer)}"
+    if layer.total_pages > RECOGNITION_MAX_PAGES:
+        detail += (
+            " Retrying the same PDF will not bypass the page limit."
+            " Ask for a smaller PDF containing the requested pages."
+        )
+    return ValueError(f"Could not read {name}: {reason}, and {detail}")
 
 
 def _remote_unavailable_error(

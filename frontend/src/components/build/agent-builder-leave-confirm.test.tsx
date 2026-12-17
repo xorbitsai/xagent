@@ -1997,6 +1997,70 @@ describe("Update sends the version the page saw and handles a refusal", () => {
       expect(shareDialog()).not.toBeInTheDocument()
     })
 
+    it("a failed load leaves the share dialog to the form that is still there", async () => {
+      authUser.inTeam = true
+      await open(3)
+      scriptSaves([saved(4)])
+      const held = holdAnswer("POST", `/api/agents/${AGENT_ID}/promote-team`)
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(held.answer).toBeDefined())
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) =>
+        (!o?.method || o.method === "GET") && String(url).endsWith(`/api/agents/${AGENT_ID}`)
+          ? Promise.resolve(new Response("{}", { status: 500 }))
+          : base(url, o)
+      )
+      await reopen()
+
+      await act(async () => held.answer!(unshared()))
+
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      expect(toastMock.warning).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ["a resource is being shared", "/api/knowledge-bases/demo/promote-team", [], "builds.editor.conflict.savedButReloadedOwnership"],
+      ["the agent is being made a team agent", `/api/agents/${AGENT_ID}/promote-team`, ["demo", "other"], "builds.editor.conflict.savedButReloaded"],
+    ] as const)("a load that lands while %s ends the share flow", async (_l, heldUrl, shared, notice) => {
+      authUser.inTeam = true
+      const patch = await open(3)
+      scriptSaves([saved(4)])
+      const posts: string[] = []
+      const base = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation((url: string, o?: { method?: string }) => {
+        const path = String(url).replace(/^.*(?=\/api\/)/, "")
+        if (o?.method !== "POST" || !path.endsWith("/promote-team")) return base(url, o)
+        posts.push(path)
+        if (path.startsWith("/api/knowledge-bases/")) return Promise.resolve(new Response(null, { status: 204 }))
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: { unshared_knowledge_bases: [{ name: "demo" }, { name: "other" }] } }), { status: 422 })
+        )
+      })
+      chooseTeam()
+      edit("mine")
+      fireEvent.click(updateButton())
+      await waitFor(() => expect(shareDialog()).toBeInTheDocument())
+      posts.length = 0
+      const held = holdAnswer("POST", heldUrl)
+      fireEvent.click(screen.getByText("builds.configForm.connectorNotShared.shareAndContinue"))
+      await waitFor(() => expect(held.answer).toBeDefined())
+      patch.current = { current_version_no: 7, description: "loaded" }
+      await reopen()
+
+      await act(async () =>
+        held.answer!(new Response(JSON.stringify({ team_id: 9, visibility: "team" }), { status: 200 }))
+      )
+
+      await waitFor(() => expect(toastMock.warning).toHaveBeenCalledTimes(1))
+      expect(toastMock.warning).toHaveBeenCalledWith(notice)
+      // Nothing is sent after the held request, which is not in ``posts``.
+      expect(posts).toEqual(shared.map((name) => `/api/knowledge-bases/${name}/promote-team`))
+      expect(screen.queryByText("builds.editor.success.created")).not.toBeInTheDocument()
+      expect(shareDialog()).not.toBeInTheDocument()
+    })
+
     it("the load that enters a created agent keeps the share dialog its create opened", async () => {
       authUser.inTeam = true
       installApi({ models: { general: 7 }, storedPatch: stored(1) })

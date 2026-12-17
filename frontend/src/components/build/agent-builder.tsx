@@ -1771,9 +1771,16 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
   // Share every listed connector, then retry the promote-team flow.
   const handleShareConnectorsAndContinue = async () => {
     if (!localAgentId) return
+    // A load that replaces the form ends this flow: the listed resources and the
+    // ownership change belong to the form that was saved. The load that enters a
+    // created agent does not.
+    const creating = pendingCreationDialogRef.current
+    const formLoads = formLoadsRef.current
+    const formWasReplaced = () => !creating && formLoadsRef.current !== formLoads
     setIsSharingConnectors(true)
     try {
       for (const c of unsharedConnectors) {
+        if (formWasReplaced()) break
         if (c.reason === "unresolved" || c.id == null) continue
         const res = await apiRequest(
           `${getApiUrl()}/api/connectors/${c.type}/${c.id}/share`,
@@ -1785,6 +1792,7 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
         }
       }
       for (const kb of unsharedKnowledgeBases) {
+        if (formWasReplaced()) break
         const res = await apiRequest(
           `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(kb.name)}/promote-team`,
           { method: "POST" },
@@ -1812,9 +1820,19 @@ export function AgentBuilder({ agentId }: AgentBuilderProps) {
           }
         }
       }
+      if (formWasReplaced()) {
+        toast.warning(t("builds.editor.conflict.savedButReloadedOwnership"))
+        return
+      }
       setUnsharedConnectors([])
       setUnsharedKnowledgeBases([])
-      const result = await reconcileOwnership(localAgentId, null)
+      const result = await reconcileOwnership(localAgentId, null, formWasReplaced)
+      if (formWasReplaced()) {
+        toast.warning(
+          t(result ? "builds.editor.conflict.savedButReloaded" : "builds.editor.conflict.savedButReloadedOwnership")
+        )
+        return
+      }
       if (result) {
         setOriginalData((current: any) => ({ ...current, ...result }))
         pendingCreationDialogRef.current = false

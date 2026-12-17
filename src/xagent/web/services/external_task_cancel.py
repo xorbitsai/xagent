@@ -16,6 +16,10 @@ surface needs.
   - The wait for the running coroutine is longer than the A2A one, because
     the external turn's finalize races the settlement that the cancelled
     coroutine is about to perform. See ``EXTERNAL_CANCEL_WAIT_SECONDS``.
+  - A caller can have the tool calls it cuts recorded (``record_cut_calls``).
+    The run is then stopped in place before the hard cancel, so each call
+    still running gets an end event that says its outcome is unknown. See
+    ``EXTERNAL_STOP_RECORD_GRACE_SECONDS``.
   - Every expected failure leaves as ``TaskCommandRejected``. Whether the
     visitor hears about it is the dispatcher's per-reason policy
     (``EXTERNAL_CANCEL_BROADCAST_REJECTION_REASONS``): a stale target
@@ -30,8 +34,10 @@ surface needs.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
@@ -51,6 +57,9 @@ from .task_command_transport import TaskCommandRejected
 from .task_execution_controller import TaskControlState, task_control_snapshot
 from .task_lease_service import task_settlement_ownership_values
 
+if TYPE_CHECKING:
+    from .task_execution import BackgroundTaskManager
+
 logger = logging.getLogger(__name__)
 
 EXTERNAL_TASK_SOURCE = "external"
@@ -63,7 +72,8 @@ _TERMINAL_STATUSES = {TaskStatus.COMPLETED, TaskStatus.FAILED}
 
 # Cancellation waits for the run coroutine to unwind, once per handle - the
 # running handle and the resume coordinator - so the nominal cost of one
-# external cancel is twice this value. Nominal, not bounded:
+# external cancel is twice this value, plus the recording grace below when
+# the caller asks for cut calls to be recorded. Nominal, not bounded:
 # ``BackgroundTaskManager.cancel_task`` waits with ``asyncio.wait_for``,
 # which on timeout cancels the coroutine and then waits for that
 # cancellation to finish, and the coroutine's cleanup drains uninterruptible
@@ -78,6 +88,14 @@ _TERMINAL_STATUSES = {TaskStatus.COMPLETED, TaskStatus.FAILED}
 # delay for every other command on this process; lowering it makes the
 # overlap window more likely.
 EXTERNAL_CANCEL_WAIT_SECONDS = 5.0
+
+# How long the hard cancel waits for the cut tool calls to be recorded. That
+# takes one trace write per call, plus whatever time the tool needs to clean up
+# and respond to being cancelled. It bounds only the start of the hard cancel: a
+# call still cleaning up then loses its record, while a record whose write is
+# already under way is finished first, like every other trace write, so a stuck
+# database holds the stop up for as long as that write takes.
+EXTERNAL_STOP_RECORD_GRACE_SECONDS = 2.0
 
 # A cancelled turn and a worker shutting down both cut the response short,
 # so the text every consumer of the interruption sees states the outcome
@@ -517,6 +535,55 @@ async def _broadcast_external_cancel_terminal_event(
         )
 
 
+async def _stop_and_cancel_running_turn(
+    manager: BackgroundTaskManager, task_id: int
+) -> None:
+    """Stop the running turn in place, then hard-cancel it.
+
+    Without a signal (a resumed run, or none in this process) there is nothing
+    to stop in place, and this is the hard cancel alone.
+    """
+    started = time.monotonic()
+    signal = manager.stop_signal(task_id)
+    running_at_request = signal.running_count if signal is not None else 0
+    attached_runtimes = signal.attached_runtimes if signal is not None else 0
+    grace_timed_out = False
+    try:
+        if signal is not None:
+            signal.request()
+            signal.expire()
+            try:
+                await asyncio.wait_for(
+                    signal.parked.wait(), EXTERNAL_STOP_RECORD_GRACE_SECONDS
+                )
+            except asyncio.TimeoutError:
+                grace_timed_out = True
+    finally:
+        # A stopped run only ends by being cancelled, so this happens even
+        # when the wait above is itself cancelled.
+        hard_cancel_started = time.monotonic()
+        try:
+            await manager.cancel_task(
+                task_id,
+                timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
+            )
+        finally:
+            finished = time.monotonic()
+            logger.info(
+                "external stop task_id=%s mode=%s attached_runtimes=%s "
+                "max_attached_runtimes=%s running_at_request=%s "
+                "grace_timed_out=%s hard_cancel_ms=%.0f elapsed_s=%.3f",
+                task_id,
+                "immediate" if signal is not None else "skipped",
+                attached_runtimes,
+                signal.max_attached_runtimes if signal is not None else 0,
+                running_at_request,
+                grace_timed_out,
+                (finished - hard_cancel_started) * 1000,
+                finished - started,
+            )
+
+
 async def cancel_external_task_unserialized(
     *,
     task_id: int,
@@ -524,8 +591,14 @@ async def cancel_external_task_unserialized(
     expected_run_id: str | None,
     expected_state_version: int,
     turn_id: str | None = None,
+    record_cut_calls: bool = False,
 ) -> None:
-    """Cancel one exact durable-command target while the caller owns its gate."""
+    """Cancel one exact durable-command target while the caller owns its gate.
+
+    With ``record_cut_calls`` every tool call the cancel cuts is first recorded
+    as ended with an unknown outcome. Off by default, so a caller has to choose
+    the extra events and the extra wait.
+    """
 
     terminal_event_state: dict[str, Any] = {}
     already_settled = await run_db_io_cancellation_safe(
@@ -540,10 +613,13 @@ async def cancel_external_task_unserialized(
     if not already_settled:
         from .task_execution import background_task_manager
 
-        await background_task_manager.cancel_task(
-            task_id,
-            timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
-        )
+        if record_cut_calls:
+            await _stop_and_cancel_running_turn(background_task_manager, task_id)
+        else:
+            await background_task_manager.cancel_task(
+                task_id,
+                timeout_seconds=EXTERNAL_CANCEL_WAIT_SECONDS,
+            )
         await run_db_io_cancellation_safe(
             lambda: _finalize_external_cancel_sync(
                 task_id=task_id,

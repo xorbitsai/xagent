@@ -164,8 +164,23 @@ class _DAGStepRuntime:
     ) -> dict[str, Any] | None:
         return await self.parent.load_committed_tool_outcome(tool_call)
 
-    async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
-        return await self.parent.run_tool_call(invoke, **kwargs)
+    async def run_tool_call(
+        self,
+        invoke: Any,
+        *,
+        tool_call: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # The parent records a call that a stop cuts, so it needs the step.
+        if tool_call is not None:
+            tool_call = self._with_step(tool_call)
+        return await self.parent.run_tool_call(invoke, tool_call=tool_call, **kwargs)
+
+    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
+        self.parent.release_tool_call(tool_call)
+
+    async def park_if_stopping(self) -> None:
+        await self.parent.park_if_stopping()
 
     async def run_streaming_llm_call(
         self,
@@ -303,9 +318,12 @@ class _DAGStepRuntime:
         *,
         tool_call: dict[str, Any],
         reason: str | None = None,
+        outcome_unknown: bool | None = None,
     ) -> None:
         await self.parent.on_tool_cancelled(
-            tool_call=self._with_step(tool_call), reason=reason
+            tool_call=self._with_step(tool_call),
+            reason=reason,
+            outcome_unknown=outcome_unknown,
         )
 
     async def on_llm_start(

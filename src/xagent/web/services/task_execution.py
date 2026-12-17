@@ -89,6 +89,7 @@ from ...core.agent.structured_output import (
     StructuredOutputFormat,
     output_requirement_block,
 )
+from ...core.agent.turn_stop import TurnStopSignal
 from ...core.execution_scope import (
     EXECUTION_SCOPE_NOT_PROVIDED,
     ExecutionScope,
@@ -6025,6 +6026,9 @@ class BackgroundTaskManager:
         # as opposed to shutdown or lease-loss cancellation. Recorded before
         # ``Task.cancel()`` so the cancelled task's own cleanup can read it.
         self._explicitly_cancelled: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+        # The stop signal of each run that can be stopped in place. The run
+        # attaches its own and detaches it when it ends.
+        self._stop_signals: dict[int, TurnStopSignal] = {}
         self._shutting_down = False
         self._shutdown_lock = asyncio.Lock()
         # Every execution task this process started, by identity: one object
@@ -6587,6 +6591,21 @@ class BackgroundTaskManager:
         from .task_command_transport import notify_dispatcher_slot_freed
 
         notify_dispatcher_slot_freed()
+
+    def attach_stop_signal(self, task_id: int, signal: TurnStopSignal) -> None:
+        self._stop_signals[task_id] = signal
+
+    def detach_stop_signal(self, task_id: int, signal: TurnStopSignal) -> None:
+        """Drop ``signal``, unless a newer run already attached its own."""
+        if self._stop_signals.get(task_id) is signal:
+            del self._stop_signals[task_id]
+
+    def stop_signal(self, task_id: int) -> TurnStopSignal | None:
+        """The signal of the run this process executes for ``task_id``, if any.
+
+        A run resumed after a question or a pause has none.
+        """
+        return self._stop_signals.get(task_id)
 
     async def cancel_task(
         self,

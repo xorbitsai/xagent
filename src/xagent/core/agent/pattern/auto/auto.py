@@ -240,6 +240,12 @@ class _AutoChildRuntime:
     async def run_tool_call(self, invoke: Any, **kwargs: Any) -> Any:
         return await self.parent.run_tool_call(invoke, **kwargs)
 
+    def release_tool_call(self, tool_call: dict[str, Any]) -> None:
+        self.parent.release_tool_call(tool_call)
+
+    async def park_if_stopping(self) -> None:
+        await self.parent.park_if_stopping()
+
     async def stream_final_answer(self, llm: Any, **kwargs: Any) -> Any:
         return await self.parent.stream_final_answer(llm, **kwargs)
 
@@ -349,8 +355,11 @@ class _AutoChildRuntime:
         *,
         tool_call: dict[str, Any],
         reason: str | None = None,
+        outcome_unknown: bool | None = None,
     ) -> None:
-        await self.parent.on_tool_cancelled(tool_call=tool_call, reason=reason)
+        await self.parent.on_tool_cancelled(
+            tool_call=tool_call, reason=reason, outcome_unknown=outcome_unknown
+        )
 
     async def on_llm_start(
         self,

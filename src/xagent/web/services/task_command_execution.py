@@ -5329,6 +5329,7 @@ async def _execute_durable_task_command(
                             expected_run_id=command.target_run_id,
                             expected_state_version=target_state_version,
                             turn_id=_command_turn_id(command.task_id, message_data),
+                            record_cut_calls=True,
                         )
                     else:
                         from .a2a_task_cancel import cancel_a2a_task

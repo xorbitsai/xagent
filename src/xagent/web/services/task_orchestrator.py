@@ -65,6 +65,7 @@ from ...config import (
 )
 from ...core.agent.context.execution import CLOCK_TIMEZONE_METADATA_KEY
 from ...core.agent.interruption import InterruptionReason
+from ...core.agent.turn_stop import TurnStopSignal, active_turn_stop_signal
 from ...core.execution_scope import resolve_execution_scope
 from ...core.runtime_performance import increment_counter
 from ...core.tools.adapters.vibe.config import RequiredMCPUnavailableError
@@ -2921,8 +2922,20 @@ def _schedule_bg(
                                 turn_facts=facts,
                             )
 
+                async def execute_stoppable_run() -> None:
+                    # Set inside the run's own coroutine: the run and all it
+                    # starts see the signal, and nothing else does.
+                    signal = TurnStopSignal()
+                    token = active_turn_stop_signal.set(signal)
+                    background_task_manager.attach_stop_signal(task_id, signal)
+                    try:
+                        await execute_owned_run()
+                    finally:
+                        background_task_manager.detach_stop_signal(task_id, signal)
+                        active_turn_stop_signal.reset(token)
+
                 await run_while_task_lease_owned(
-                    execute_owned_run(),
+                    execute_stoppable_run(),
                     hb_task,
                 )
             except TaskLeaseLostError:

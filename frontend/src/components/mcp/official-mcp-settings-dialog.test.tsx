@@ -10,7 +10,19 @@ import type { AppIntegration } from "./types"
 const apiRequestMock = vi.hoisted(() => vi.fn())
 const translateMock = vi.hoisted(() => (key: string) => key)
 
-vi.mock("@/lib/api-wrapper", () => ({ apiRequest: apiRequestMock }))
+// `api.post` is the JSON-body wrapper over `apiRequest`; the mock routes it
+// through the same spy so every request is observed in one place.
+vi.mock("@/lib/api-wrapper", () => ({
+  apiRequest: apiRequestMock,
+  api: {
+    post: (url: string, data?: unknown) =>
+      apiRequestMock(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: data ? JSON.stringify(data) : undefined,
+      }),
+  },
+}))
 
 vi.mock("@/lib/utils", async () => {
   const actual = await vi.importActual<typeof import("@/lib/utils")>("@/lib/utils")
@@ -768,6 +780,258 @@ describe("OfficialMcpSettingsDialog team sharing toggle", () => {
       // No frame of the list was titled after anything but the connector
       // that sent the request.
       expect(referenceListRenders.every((render) => render.resourceName === "ConnA")).toBe(true)
+    })
+
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+
+    async function clickDetach(expectedCalls: number) {
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(expectedCalls))
+    }
+
+    it("sends the confirmation for the connector the list was refused for", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      // The page passes a new object for the same connector while the list is
+      // open; the confirmation still goes to the connector that was refused.
+      rerender(show({ ...connectorA, transport: "custom_api" }))
+      expect(screen.getByRole("link", { name: "Agent X" })).toBeInTheDocument()
+
+      await clickDetach(2)
+      expect(unshareCalls()[1][0]).toBe("http://api.local/api/connectors/mcp/9/unshare")
+      expect(JSON.parse(unshareCalls()[1][1].body)).toEqual({ detach_agent_ids: [31] })
+    })
+
+    it("does not keep the button disabled after A was closed during a removal", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled()
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      await answer(2, refusalNaming("Agent X"))
+
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+    })
+
+    it("keeps the button disabled when an older removal answers during a newer one", async () => {
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+
+      rerender(show(null))
+      rerender(show(connectorA))
+      await clickUnshare()
+      await answer(2, refusalNaming("Agent X"))
+      await clickDetach(4)
+
+      await answer(1, refusalNaming("Agent X", "Agent Y"))
+
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled()
+      expect(screen.queryByText("Agent Y")).toBeNull()
+    })
+
+    it("does not request the usage list again for a superseded answer", async () => {
+      const usageCalls = () =>
+        apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))
+      const answer = holdEachUnshare()
+      const { rerender } = render(show(connectorA))
+      await clickUnshare()
+      await answer(0, refusalNaming("Agent X"))
+      await clickDetach(2)
+      rerender(show(null))
+      rerender(show(teamConnector("conn-b", "ConnB", 10)))
+      const before = usageCalls().length
+
+      await answer(1, refusalNaming("Agent X"))
+
+      expect(usageCalls()).toHaveLength(before)
+      expect(usageCalls().at(-1)![0]).toBe("http://api.local/api/connectors/mcp/10/usage")
+    })
+  })
+
+  describe("remove from agents and make personal", () => {
+    const UNSHARE_URL = "http://api.local/api/connectors/mcp/9/unshare"
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+
+    function ref(id: number, name: string) {
+      return { id, name, status: "draft", visibility: "team", origin: null }
+    }
+
+    function conflictResponse(
+      references: ReturnType<typeof ref>[],
+      extra: Record<string, unknown> = {},
+    ) {
+      return new Response(
+        JSON.stringify({
+          detail: {
+            code: "team_agents_still_reference",
+            message: "connector still used by a team agent",
+            references,
+            has_hidden_references: false,
+            ...extra,
+          },
+        }),
+        { status: 409 },
+      )
+    }
+
+    // Answers each POST to the unshare route from `posts`, in order, and every
+    // other request with an unrelated empty answer, so the replies do not depend
+    // on what else the dialog requests.
+    function routeRequests(posts: Array<Response | Promise<Response>>) {
+      const queue = [...posts]
+      apiRequestMock.mockImplementation((url: string, init?: { method?: string }) => {
+        if (url === UNSHARE_URL && init?.method === "POST") {
+          const next = queue.shift()
+          if (!next) throw new Error("Unexpected extra unshare request")
+          return Promise.resolve(next)
+        }
+        const method = init?.method ?? "GET"
+        if (method === "GET" && url.endsWith("/usage")) {
+          return Promise.resolve(new Response("{}", { status: 200 }))
+        }
+        throw new Error("Unhandled apiRequest: " + method + " " + url)
+      })
+    }
+
+    function unshareCalls() {
+      return apiRequestMock.mock.calls.filter(
+        ([url, init]) => url === UNSHARE_URL && init?.method === "POST",
+      )
+    }
+
+    async function openList(next: Array<Response | Promise<Response>> = []) {
+      authState.teamRole = "admin"
+      const onSuccess = vi.fn()
+      const onOpenChange = vi.fn()
+      routeRequests([conflictResponse([ref(12, "A"), ref(15, "B")]), ...next])
+      renderDialog({ app: ownedConnector(true), onSuccess, onOpenChange })
+      fireEvent.click(screen.getByRole("button", { name: "tools.mcp.sharing.unshare" }))
+      await screen.findByRole("link", { name: "A" })
+      return { onSuccess, onOpenChange }
+    }
+
+    it("sends the listed agent ids as the request body", async () => {
+      await openList([new Response(null, { status: 204 })])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+      const [first, second] = unshareCalls()
+      expect(first[1]).toEqual({ method: "POST" })
+      expect(second[1].method).toBe("POST")
+      expect(JSON.parse(second[1].body)).toEqual({ detach_agent_ids: [12, 15] })
+    })
+
+    it("closes the list and reports success when the server answers 204", async () => {
+      const { onSuccess, onOpenChange } = await openList([new Response(null, { status: 204 })])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+      expect(toast.success).toHaveBeenCalledWith("tools.mcp.sharing.private")
+      expect(onSuccess).toHaveBeenCalledTimes(1)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    })
+
+    it("swaps in the new list on a changed conflict without re-sending, then sends the new ids", async () => {
+      await openList([
+        new Response(
+          JSON.stringify({
+            detail: {
+              code: "team_agent_references_changed",
+              message: "changed",
+              references: [ref(12, "A"), ref(15, "B"), ref(40, "C")],
+              has_hidden_references: false,
+            },
+          }),
+          { status: 409 },
+        ),
+        new Response(null, { status: 204 }),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(await screen.findByRole("link", { name: "C" })).toBeInTheDocument()
+      expect(screen.getByText("teamReferences.changedNotice")).toBeInTheDocument()
+      expect(unshareCalls()).toHaveLength(2)
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(3))
+      expect(JSON.parse(unshareCalls()[2][1].body)).toEqual({
+        detach_agent_ids: [12, 15, 40],
+      })
+    })
+
+    it("removes the button when a same-named connector appears", async () => {
+      await openList([
+        conflictResponse([ref(12, "A")], {
+          same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }],
+        }),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
+      expect(unshareCalls()).toHaveLength(2)
+    })
+
+    it("disables the button while the request is in flight and sends it only once", async () => {
+      await openList([new Promise<Response>(() => {})])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+      await vi.waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(unshareCalls()).toHaveLength(2)
+    })
+
+    it.each([
+      ["legacy 403 string", 403, { detail: "connector still used by a team agent" }, "tools.mcp.sharing.stillUsedByAgent"],
+      ["other 403", 403, { detail: "Team admin required" }, "tools.mcp.sharing.onlyAdminMakePersonal"],
+      ["500", 500, { detail: "boom" }, "tools.mcp.alerts.saveFailed"],
+      ["409 with a string detail", 409, { detail: "busy" }, "tools.mcp.alerts.saveFailed"],
+    ])("keeps the list open and shows the page error for a %s", async (_name, status, body, toastKey) => {
+      const { onSuccess } = await openList([new Response(JSON.stringify(body), { status })])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(toastKey))
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled()
+      expect(onSuccess).not.toHaveBeenCalled()
+    })
+
+    // One usage request when the dialog opens and one for the refusal that
+    // opens the list; `added` is what the removal's own answer adds.
+    it.each([
+      ["a changed list", () => conflictResponse([ref(12, "A")], { code: "team_agent_references_changed" }), 1],
+      ["a failed removal", () => new Response(JSON.stringify({ detail: "boom" }), { status: 500 }), 1],
+      ["a request that never reached the server", () => Promise.reject(new Error("offline")), 1],
+      ["a success", () => new Response(null, { status: 204 }), 0],
+    ])("requests the usage list again as needed after %s", async (_name, reply, added) => {
+      const usageUrls = () =>
+        apiRequestMock.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith("/usage"))
+      let answer!: (response: Response | Promise<Response>) => void
+      const { onSuccess } = await openList([
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+      ])
+      await vi.waitFor(() => expect(usageUrls()).toHaveLength(2))
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await vi.waitFor(() => expect(unshareCalls()).toHaveLength(2))
+
+      await act(async () => {
+        answer(reply())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+
+      expect(usageUrls()).toEqual(
+        Array(2 + added).fill("http://api.local/api/connectors/mcp/9/usage"),
+      )
+      expect(onSuccess).toHaveBeenCalledTimes(added === 0 ? 1 : 0)
     })
   })
 

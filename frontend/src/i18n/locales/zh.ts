@@ -2682,9 +2682,12 @@ const zh = {
     },
   },
   teamReferences: {
-    shareHint: "设为团队后，要转回个人需要先把它从团队 agent 中移除。",
+    shareHint: "设为团队后，要转回个人需要先把它从团队 agent 中移除（转回个人时可以一键完成）。",
     title: "请先从这些团队 agent 中移除",
     description: "以下 {count} 个团队 agent 正在使用 {name}，转回个人前需要先把它从这些 agent 中移除。",
+    detachTitle: "仍有团队 agent 在使用",
+    detachDescription: "以下 {count} 个团队 agent 正在使用 {name}。转回个人会把 {name} 从这些 agent 中移除。",
+    stillUsed: "{name} 未转回个人，因为仍有团队 agent 在使用它。",
     listLabel: "正在使用此资源的团队 agent",
     labels: {
       published: "已发布",
@@ -2697,6 +2700,7 @@ const zh = {
     knowledgeBaseNote: "转回个人的过程中，这些 agent 会暂时读不到这个知识库。",
     sameNameNotice: "团队里有同名连接器 {names}，请先给其中一个改名，再转回个人。",
     changedNotice: "名单在你确认期间变了，请重新确认。",
+    detachAndMakePersonal: "从这些 agent 移除并转回个人",
     close: "关闭",
     usage: {
       loading: "正在查看哪些团队 agent 在用……",
@@ -3710,7 +3714,7 @@ const zh = {
       },
       connectorNotShared: {
         title: "请先共享资源",
-        desc: "此 Agent 使用了尚未共享给团队的连接器或知识库，请先共享它们再继续。共享后，要转回个人需要先把它从团队 agent 中移除。",
+        desc: "此 Agent 使用了尚未共享给团队的连接器或知识库，请先共享它们再继续。共享后，要转回个人需要先把它从团队 agent 中移除（转回个人时可以一键完成）。",
         unresolvedDesc: "此 Agent 引用了当前无法解析的连接器。请先将连接器共享给团队，或移除该引用后再继续。",
         unresolved: "无法解析",
         shareAndContinue: "共享并继续",

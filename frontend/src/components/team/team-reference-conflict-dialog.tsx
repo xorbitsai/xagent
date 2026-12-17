@@ -1,10 +1,11 @@
 "use client"
 
 import React from "react"
-import { AlertTriangle, Info } from "lucide-react"
+import { AlertTriangle, Info, Loader2 } from "lucide-react"
 
 import {
   AlertDialog,
+  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -22,36 +23,62 @@ interface TeamReferenceConflictDialogProps {
   conflict: TeamReferenceConflict | null
   resourceKind: TeamReferenceResourceKind
   resourceName: string
+  /** True while the remove-and-make-personal request is in flight. */
+  isSubmitting: boolean
   onOpenChange: (open: boolean) => void
+  /** Receives the ids of the agents listed in the dialog at the time of the click. */
+  onConfirmDetach: (agentIds: number[]) => void
 }
 
 export function TeamReferenceConflictDialog({
   conflict,
   resourceKind,
   resourceName,
+  isSubmitting,
   onOpenChange,
+  onConfirmDetach,
 }: TeamReferenceConflictDialogProps) {
   const { t } = useI18n()
+  // A same-named team connector makes a bulk removal ambiguous, so the server
+  // refuses it and the administrator has to rename one of them first.
+  const hasSameName = (conflict?.sameNameConnectors.length ?? 0) > 0
+  const canDetach = conflict !== null && !hasSameName
+
+  const handleOpenChange = (open: boolean) => {
+    if (!isSubmitting) onOpenChange(open)
+  }
+
+  const handleDetach = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    if (!conflict || isSubmitting) return
+    onConfirmDetach(conflict.references.map((reference) => reference.id))
+  }
 
   return (
-    <AlertDialog open={conflict !== null} onOpenChange={onOpenChange}>
+    <AlertDialog open={conflict !== null} onOpenChange={handleOpenChange}>
       <AlertDialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <AlertDialogHeader className="space-y-3">
           <div className="flex flex-col items-center gap-3 sm:flex-row">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
               <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             </div>
-            <AlertDialogTitle>{t("teamReferences.title")}</AlertDialogTitle>
+            {/* Not keyed on canDetach: the title stays on screen while the dialog
+                closes, after the conflict is already cleared. */}
+            <AlertDialogTitle>
+              {t(hasSameName ? "teamReferences.title" : "teamReferences.detachTitle")}
+            </AlertDialogTitle>
           </div>
           <AlertDialogDescription asChild>
             <div className="space-y-4 text-left">
               {conflict ? (
                 <>
                   <p>
-                    {t("teamReferences.description", {
-                      count: conflict.references.length,
-                      name: resourceName,
-                    })}
+                    {t(
+                      canDetach
+                        ? "teamReferences.detachDescription"
+                        : "teamReferences.description",
+                      { count: conflict.references.length, name: resourceName },
+                    )}
                   </p>
 
                   {conflict.code === "team_agent_references_changed" ? (
@@ -106,7 +133,21 @@ export function TeamReferenceConflictDialog({
         </AlertDialogHeader>
 
         <AlertDialogFooter>
-          <AlertDialogCancel>{t("teamReferences.close")}</AlertDialogCancel>
+          <AlertDialogCancel disabled={isSubmitting}>
+            {t("teamReferences.close")}
+          </AlertDialogCancel>
+          {canDetach ? (
+            <AlertDialogAction
+              onClick={handleDetach}
+              disabled={isSubmitting}
+              className="bg-destructive text-white hover:bg-destructive/90"
+            >
+              {isSubmitting ? (
+                <Loader2 className="animate-spin" aria-hidden="true" />
+              ) : null}
+              {t("teamReferences.detachAndMakePersonal")}
+            </AlertDialogAction>
+          ) : null}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

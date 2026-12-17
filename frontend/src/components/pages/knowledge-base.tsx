@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect } from "react"
+import React, { useRef, useState, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { SearchInput } from "@/components/ui/search-input"
 import { PageHeader } from "@/components/ui/page-header"
@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { getApiUrl } from "@/lib/utils"
 import { useI18n } from "@/contexts/i18n-context"
 import { useAuth } from "@/contexts/auth-context"
-import { apiRequest } from "@/lib/api-wrapper"
+import { api, apiRequest } from "@/lib/api-wrapper"
 import {
   getBackgroundJobFailureMessage,
   isBackgroundJobResponse,
@@ -86,15 +86,24 @@ export function KnowledgeBasePage() {
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [ownershipChanging, setOwnershipChanging] = useState<Set<string>>(new Set())
   // Names of team knowledge bases whose usage list is open. The list requests
-  // when it opens and is requested again each time it is reopened. A name is
-  // dropped when the knowledge base stops being a team one or disappears.
+  // when it opens and again each time it is reopened or its version below is
+  // raised. A name is dropped when the knowledge base stops being a team one or
+  // disappears.
   const [usageExpanded, setUsageExpanded] = useState<Set<string>>(new Set())
+  // Per knowledge base name, part of its usage list's key: raising the number
+  // makes an open list request again.
+  const [usageVersions, setUsageVersions] = useState<Record<string, number>>({})
   // Set when demote-personal is refused because team agents still use the
-  // knowledge base; the name is kept because the list outlives the selection.
+  // knowledge base; the collection is kept because the list outlives the
+  // selection and the confirmation re-sends the request for it.
   const [referenceConflict, setReferenceConflict] = useState<{
     conflict: TeamReferenceConflict
-    collectionName: string
+    collection: Collection
   } | null>(null)
+  // Mirrors the latest render for handleOwnershipChange, whose closure outlives
+  // the render that started it.
+  const listedNameRef = useRef<string | null>(null)
+  listedNameRef.current = referenceConflict?.collection.name ?? null
 
   useEffect(() => {
     fetchCollections()
@@ -212,14 +221,25 @@ export function KnowledgeBasePage() {
     })
   }
 
-  const handleOwnershipChange = async (collection: Collection) => {
+  // `detachAgentIds` is only passed from the reference list: it asks the server
+  // to remove the knowledge base from exactly those agents as part of the
+  // demotion. A reference list, or a removal that did not succeed, means an open
+  // usage list may be out of date, so it is requested again. After a success the
+  // refetch below drops the list together with the team ownership.
+  // Changes to different knowledge bases can overlap, so an answer for one
+  // never closes or replaces the reference list shown for another.
+  const handleOwnershipChange = async (
+    collection: Collection,
+    detachAgentIds?: number[],
+  ) => {
     const action = collection.ownership === "team" ? "demote-personal" : "promote-team"
+    let usageMayBeStale = detachAgentIds !== undefined
     setOwnershipChanging((prev) => new Set(prev).add(collection.name))
     try {
-      const response = await apiRequest(
-        `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`,
-        { method: "POST" },
-      )
+      const url = `${getApiUrl()}/api/knowledge-bases/${encodeURIComponent(collection.name)}/${action}`
+      const response = detachAgentIds
+        ? await api.post(url, { detach_agent_ids: detachAgentIds })
+        : await apiRequest(url, { method: "POST" })
       if (!response.ok) {
         const body = await response.json().catch(() => ({}))
         // A 409 listing the team agents that still use the knowledge base opens
@@ -227,7 +247,13 @@ export function KnowledgeBasePage() {
         // detail is a plain string, keeps the message-toast handling.
         const classified = classifyTeamReferenceResponse(response.status, body)
         if (classified.kind === "references") {
-          setReferenceConflict({ conflict: classified, collectionName: collection.name })
+          usageMayBeStale = true
+          const listedName = listedNameRef.current
+          if (listedName !== null && listedName !== collection.name) {
+            toast.error(t("teamReferences.stillUsed", { name: collection.name }))
+          } else {
+            setReferenceConflict({ conflict: classified, collection })
+          }
           return
         }
         throw new Error(typeof body.detail === "string" ? body.detail : t("kb.ownership.failed"))
@@ -248,6 +274,10 @@ export function KnowledgeBasePage() {
           throw new Error(getBackgroundJobFailureMessage(finished, t("kb.ownership.failed")))
         }
       }
+      usageMayBeStale = false
+      setReferenceConflict((prev) =>
+        prev?.collection.name === collection.name ? null : prev,
+      )
       toast.success(
         collection.ownership === "team"
           ? t("kb.ownership.personalSuccess")
@@ -262,6 +292,12 @@ export function KnowledgeBasePage() {
         next.delete(collection.name)
         return next
       })
+      if (usageMayBeStale) {
+        setUsageVersions((prev) => ({
+          ...prev,
+          [collection.name]: (prev[collection.name] ?? 0) + 1,
+        }))
+      }
     }
   }
 
@@ -633,7 +669,7 @@ export function KnowledgeBasePage() {
                         </Button>
                         {usageExpanded.has(collection.name) && (
                           <TeamResourceUsage
-                            key={collection.name}
+                            key={`${collection.name}:${usageVersions[collection.name] ?? 0}`}
                             source={{
                               kind: "knowledge_base",
                               collectionName: collection.name,
@@ -730,9 +766,18 @@ export function KnowledgeBasePage() {
       <TeamReferenceConflictDialog
         conflict={referenceConflict?.conflict ?? null}
         resourceKind="knowledge_base"
-        resourceName={referenceConflict?.collectionName ?? ""}
+        resourceName={referenceConflict?.collection.name ?? ""}
+        isSubmitting={
+          referenceConflict !== null &&
+          ownershipChanging.has(referenceConflict.collection.name)
+        }
         onOpenChange={(open) => {
           if (!open) setReferenceConflict(null)
+        }}
+        onConfirmDetach={(agentIds) => {
+          if (referenceConflict) {
+            void handleOwnershipChange(referenceConflict.collection, agentIds)
+          }
         }}
       />
     </div>

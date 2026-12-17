@@ -11,8 +11,18 @@ const authMock = vi.hoisted(() => ({
   inTeam: true,
 }))
 
+// `api.post` is the JSON-body wrapper over `apiRequest`; the mock routes it
+// through the same spy so every request is observed in one place.
 vi.mock("@/lib/api-wrapper", () => ({
   apiRequest: apiRequestMock,
+  api: {
+    post: (url: string, data?: unknown) =>
+      apiRequestMock(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: data ? JSON.stringify(data) : undefined,
+      }),
+  },
 }))
 
 // Partial mock: only the API base URL is stubbed. Replacing the whole module
@@ -56,6 +66,7 @@ vi.mock("lucide-react", () => {
     AlertTriangle: Icon,
     ExternalLink: Icon,
     Info: Icon,
+    Loader2: Icon,
     Plus: Icon,
     FileText: Icon,
     FolderOpen: Icon,
@@ -592,6 +603,264 @@ describe("KnowledgeBasePage", () => {
         expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("Team admin required")
       })
       expect(screen.queryByRole("alertdialog")).toBeNull()
+    })
+  })
+
+  describe("remove from agents and make personal", () => {
+    const DEMOTE_URL = "http://api.local/api/knowledge-bases/demo/demote-personal"
+    const DETACH_BUTTON = "teamReferences.detachAndMakePersonal"
+    const TEAM_COLLECTION = {
+      collections: [{ ...ONE_COLLECTION.collections[0], ownership: "team", can_delete: true }],
+    }
+
+    function ref(id: number, name: string) {
+      return { id, name, status: "draft", visibility: "team", origin: null }
+    }
+
+    function conflictBody(
+      references: ReturnType<typeof ref>[],
+      extra: Record<string, unknown> = {},
+    ) {
+      return {
+        detail: {
+          code: "team_agents_still_reference",
+          message: "knowledge base still used by a team agent",
+          references,
+          has_hidden_references: false,
+          ...extra,
+        },
+      }
+    }
+
+    // Answers the list fetch with a team collection, each demote POST from the
+    // queue in order (the first entry is the refusal that opens the list), and
+    // job polls from the supplied job map; a usage GET is answered empty and any
+    // other request fails loudly so a wrong URL cannot pass as success.
+    function queueDemote(
+      responses: Array<ReturnType<typeof createStatusResponse> | Promise<unknown>>,
+      jobs: Record<string, unknown> = {},
+    ) {
+      const queue = [...responses]
+      apiRequestMock.mockImplementation((url: string, options?: { method?: string }) => {
+        if (url === "http://api.local/api/kb/collections" && !options) {
+          return Promise.resolve(createJsonResponse(TEAM_COLLECTION))
+        }
+        if (url === DEMOTE_URL && options?.method === "POST") {
+          const next = queue.shift()
+          if (!next) throw new Error("Unexpected extra demote request")
+          return Promise.resolve(next)
+        }
+        const jobId = url.startsWith("http://api.local/api/jobs/")
+          ? url.slice("http://api.local/api/jobs/".length)
+          : null
+        if (jobId !== null && jobId in jobs) {
+          return Promise.resolve(createJsonResponse(jobs[jobId]))
+        }
+        const method = options?.method ?? "GET"
+        if (method === "GET" && url.endsWith("/usage")) {
+          return Promise.resolve(createJsonResponse({}))
+        }
+        throw new Error("Unhandled apiRequest: " + method + " " + url)
+      })
+    }
+
+    function demoteCalls() {
+      return apiRequestMock.mock.calls.filter(([url]) => url === DEMOTE_URL)
+    }
+
+    async function openList(
+      next: Array<ReturnType<typeof createStatusResponse> | Promise<unknown>>,
+      jobs: Record<string, unknown> = {},
+    ) {
+      queueDemote(
+        [createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])), ...next],
+        jobs,
+      )
+      render(<KnowledgeBasePage />)
+      await screen.findByText("demo")
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+      await screen.findByRole("link", { name: "A" })
+    }
+
+    it("sends the listed agent ids and treats 204 as success", async () => {
+      await openList([createStatusResponse(204)])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith("kb.ownership.personalSuccess"))
+      expect(screen.queryByRole("alertdialog")).toBeNull()
+      const calls = demoteCalls()
+      expect(calls).toHaveLength(2)
+      expect(calls[0][1]).toEqual({ method: "POST" })
+      expect(JSON.parse(calls[1][1].body)).toEqual({ detach_agent_ids: [12, 15] })
+    })
+
+    it("swaps in the new list on a changed conflict without re-sending, then sends the new ids", async () => {
+      await openList([
+        createStatusResponse(409, {
+          detail: {
+            code: "team_agent_references_changed",
+            message: "changed",
+            references: [ref(12, "A"), ref(15, "B"), ref(40, "C")],
+            has_hidden_references: false,
+          },
+        }),
+        createStatusResponse(204),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      expect(await screen.findByRole("link", { name: "C" })).toBeInTheDocument()
+      expect(screen.getByText("teamReferences.changedNotice")).toBeInTheDocument()
+      expect(demoteCalls()).toHaveLength(2)
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(demoteCalls()).toHaveLength(3))
+      expect(JSON.parse(demoteCalls()[2][1].body)).toEqual({ detach_agent_ids: [12, 15, 40] })
+    })
+
+    it("removes the button when a same-named connector is reported", async () => {
+      await openList([
+        createStatusResponse(
+          409,
+          conflictBody([ref(12, "A")], {
+            same_name_connectors: [{ type: "mcp", id: 7, name: "records_mcp" }],
+          }),
+        ),
+      ])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      expect(await screen.findByText(/teamReferences.sameNameNotice/)).toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: DETACH_BUTTON })).toBeNull()
+      expect(demoteCalls()).toHaveLength(2)
+    })
+
+    it("disables the button while the request is in flight and sends it only once", async () => {
+      await openList([new Promise(() => {})])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(demoteCalls()).toHaveLength(2))
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeDisabled())
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      expect(demoteCalls()).toHaveLength(2)
+    })
+
+    it.each([
+      ["succeeded", "succeeded", true],
+      ["failed", "failed", false],
+    ])("after a 202 the list follows the background job when it %s", async (_name, jobStatus, closes) => {
+      const job = {
+        id: "job-9",
+        user_id: 1,
+        job_type: "kb.team.transfer",
+        queue: "kb",
+        attempts: 1,
+        max_attempts: 3,
+      }
+      await openList(
+        [createStatusResponse(202, { ...job, status: "enqueued" })],
+        {
+          "job-9": {
+            ...job,
+            status: jobStatus,
+            error_message: jobStatus === "failed" ? "transfer failed" : undefined,
+          },
+        },
+      )
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      if (closes) {
+        await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), { timeout: 3000 })
+        expect(toastSuccessMock).toHaveBeenCalledWith("kb.ownership.personalSuccess")
+      } else {
+        await waitFor(
+          () => expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain("transfer failed"),
+          { timeout: 3000 },
+        )
+        expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+        expect(toastSuccessMock).not.toHaveBeenCalled()
+      }
+    })
+
+    it.each([
+      ["a string-detail transfer conflict", 409, { detail: "transfer already in progress" }, "transfer already in progress"],
+      ["a 403", 403, { detail: "Team admin required" }, "Team admin required"],
+      ["a 500 without a string detail", 500, { detail: { x: 1 } }, "kb.ownership.failed"],
+    ])("keeps the list open and shows the existing toast for %s", async (_name, status, body, message) => {
+      await openList([createStatusResponse(status, body)])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+
+      await waitFor(() => expect(toastErrorMock.mock.calls.map((call) => call[0])).toContain(message))
+      expect(screen.getByRole("alertdialog")).toBeInTheDocument()
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+      expect(toastSuccessMock).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ["a changed list", createStatusResponse(409, conflictBody([ref(12, "A")], { code: "team_agent_references_changed" }))],
+      ["a failed removal", createStatusResponse(500, { detail: "boom" })],
+    ])("requests an open usage list again after the refusal and after %s", async (_name, reply) => {
+      const usageUrls = () =>
+        apiRequestMock.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith("/usage"))
+      queueDemote([createStatusResponse(409, conflictBody([ref(12, "A"), ref(15, "B")])), reply])
+      render(<KnowledgeBasePage />)
+      await screen.findByText("demo")
+      fireEvent.click(screen.getByRole("button", { name: "teamReferences.usage.show" }))
+      expect(usageUrls()).toHaveLength(1)
+
+      fireEvent.click(screen.getByTitle("kb.ownership.makePersonal"))
+      await screen.findByRole("alertdialog")
+      await waitFor(() => expect(usageUrls()).toHaveLength(2))
+
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(usageUrls()).toHaveLength(3))
+      expect(new Set(usageUrls())).toEqual(
+        new Set(["http://api.local/api/knowledge-bases/demo/usage"]),
+      )
+    })
+
+    it.each([
+      ["a success", createStatusResponse(204)],
+      ["a refusal", createStatusResponse(409, conflictBody([ref(40, "Agent of other")]))],
+    ])("keeps the list shown for one knowledge base when another gets %s", async (_name, reply) => {
+      const team = TEAM_COLLECTION.collections[0]
+      let answerOther!: (response: unknown) => void
+      const other = new Promise((resolve) => {
+        answerOther = resolve
+      })
+      apiRequestMock.mockImplementation((url: string) => {
+        if (url === "http://api.local/api/kb/collections") {
+          return Promise.resolve(
+            createJsonResponse({ collections: [team, { ...team, name: "other" }] }),
+          )
+        }
+        if (url === "http://api.local/api/knowledge-bases/other/demote-personal") return other
+        if (url === DEMOTE_URL) {
+          return Promise.resolve(createStatusResponse(409, conflictBody([ref(12, "A")])))
+        }
+        throw new Error("Unhandled apiRequest: " + url)
+      })
+      render(<KnowledgeBasePage />)
+      await screen.findByText("other")
+      const [demo, otherButton] = screen.getAllByTitle("kb.ownership.makePersonal")
+      fireEvent.click(otherButton)
+      fireEvent.click(demo)
+      await screen.findByRole("link", { name: "A" })
+
+      answerOther(reply)
+
+      await waitFor(() =>
+        expect(toastSuccessMock.mock.calls.length + toastErrorMock.mock.calls.length).toBe(1),
+      )
+      expect(screen.getByRole("link", { name: "A" })).toBeInTheDocument()
+      expect(screen.queryByText("Agent of other")).toBeNull()
+    })
+
+    it("does not request a usage list that is not open", async () => {
+      await openList([createStatusResponse(500, { detail: "boom" })])
+      fireEvent.click(screen.getByRole("button", { name: DETACH_BUTTON }))
+      await waitFor(() => expect(toastErrorMock).toHaveBeenCalled())
+      await waitFor(() => expect(screen.getByRole("button", { name: DETACH_BUTTON })).toBeEnabled())
+      expect(apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/usage"))).toEqual([])
     })
   })
 

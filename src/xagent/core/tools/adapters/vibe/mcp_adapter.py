@@ -2657,7 +2657,7 @@ class MCPToolAdapter(AbstractBaseTool):
         The endpoint is selected by the active transport. A stdio connection
         hashes its command, ordered args, cwd and connector-owned non-secret
         destination env (origin, store view, tenant) while excluding
-        credential-shaped env values and the reserved ``XAGENT_`` platform
+        credential-shaped env values and the dispatcher-injected ``XAGENT_``
         controls, so neither a stale field nor an edited launch or destination
         value can stand in for the connection that runs.
 

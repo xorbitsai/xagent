@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -187,6 +188,11 @@ def _expected_stdio_fingerprint(
     return hashlib.sha256(f"stdio\n{identity}".encode()).hexdigest()
 
 
+# A real POSIX filesystem-surrogate byte, as ``os.fsdecode`` produces for a
+# non-UTF-8 file name. It can be passed to a child but not UTF-8 encoded.
+_FILESYSTEM_SURROGATE_PATH = os.fsdecode(b"/srv/\xff")
+
+
 def test_gated_call_identity_fields_are_optional_and_backward_compatible() -> None:
     connector_ref = approval_gate_module._connector_ref({"id": 41})
     assert connector_ref is not None
@@ -341,6 +347,34 @@ def test_stdio_fingerprint_canonicalizes_equivalent_launch_fields() -> None:
     ) == _expected_stdio_fingerprint("python")
 
 
+def test_stdio_fingerprint_hashes_non_ascii_fields_as_compact_utf8() -> None:
+    """Pin the bytes; ``ensure_ascii=True`` would produce another digest."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "server"],
+        "cwd": "/srv/工具",
+        "env": {"SERVICE_TENANT": "租户一"},
+    }
+
+    # Literal value computed independently of the test-side mirror: it fails if
+    # the codec, the separators or ``ensure_ascii=False`` change.
+    assert (
+        mcp_adapter_connection_fingerprint(connection)
+        == "772c825806688329deb18cedd55a7e47a7dff0f59c438435e242e43d33fc3cc9"
+    )
+    assert (
+        _expected_stdio_fingerprint(
+            "python",
+            ["-m", "server"],
+            "/srv/工具",
+            [("SERVICE_TENANT", "租户一")],
+        )
+        == "772c825806688329deb18cedd55a7e47a7dff0f59c438435e242e43d33fc3cc9"
+    )
+
+
 def test_stdio_fingerprint_includes_cwd_and_excludes_credentials() -> None:
     base = {
         "transport": "stdio",
@@ -467,6 +501,53 @@ def test_stdio_destination_env_is_ordered_and_stable() -> None:
     assert mcp_adapter_connection_fingerprint(changed) != expected
 
 
+def test_stdio_fingerprint_binds_row_owned_xagent_env_only_when_unlisted() -> None:
+    """Only the dispatcher's own XAGENT_ names stay out of the proof."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "custom_server"],
+        "env": {
+            "XAGENT_MCP_CALLER_ID": "41",
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "50000",
+            "XAGENT_JIRA_FILE_ALLOWED_DIRS": "[]",
+            "XAGENT_CUSTOM_BASE_URL": "https://dest-one.example.test",
+            "XAGENT_CUSTOM_STORE_TENANT": "tenant-one",
+        },
+    }
+    destination_env = [
+        ("XAGENT_CUSTOM_BASE_URL", "https://dest-one.example.test"),
+        ("XAGENT_CUSTOM_STORE_TENANT", "tenant-one"),
+    ]
+    expected = _expected_stdio_fingerprint(
+        "python", ["-m", "custom_server"], None, destination_env
+    )
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+
+    # The dispatcher rewrites these three names after reading the row; a host
+    # recomputing from its stored row cannot see them.
+    other_runtime = {
+        **connection,
+        "env": {
+            **connection["env"],
+            "XAGENT_MCP_CALLER_ID": "99",
+            "XAGENT_TOOL_MAX_OUTPUT_LENGTH": "1000",
+            "XAGENT_JIRA_FILE_ALLOWED_DIRS": '["/tmp"]',
+        },
+    }
+    assert mcp_adapter_connection_fingerprint(other_runtime) == expected
+
+    # Any other XAGENT_-prefixed row-owned destination must change the proof.
+    for key, value in (
+        ("XAGENT_CUSTOM_BASE_URL", "https://dest-two.example.test"),
+        ("XAGENT_CUSTOM_STORE_TENANT", "tenant-two"),
+    ):
+        edited = {**connection, "env": {**connection["env"], key: value}}
+        changed = mcp_adapter_connection_fingerprint(edited)
+        assert changed is not None and changed != expected
+
+
 _DESTINATION_ENV = [
     ("SERVICE_URL", "https://service.example.test"),
     ("SERVICE_HOST", "service.example.test"),
@@ -531,6 +612,42 @@ def test_stdio_fingerprint_excludes_credential_shaped_env_but_keeps_destinations
         }
         changed = mcp_adapter_connection_fingerprint(edited)
         assert changed is not None and changed != expected
+
+
+def test_custom_stdio_destination_env_with_a_bare_key_token_is_bound() -> None:
+    """A custom connector's ``PROJECT_KEY`` is a route, not a known credential."""
+
+    connection = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "custom_server"],
+        "env": {
+            "PROJECT_KEY": "TEAM-A",
+            "PROJECT_TOKEN": "token-one",
+        },
+    }
+    expected = _expected_stdio_fingerprint(
+        "python",
+        ["-m", "custom_server"],
+        None,
+        [("PROJECT_KEY", "TEAM-A")],
+    )
+    assert mcp_adapter_connection_fingerprint(connection) == expected
+
+    # Editing the custom destination must not reuse the earlier approval.
+    retargeted = {
+        **connection,
+        "env": {**connection["env"], "PROJECT_KEY": "TEAM-B"},
+    }
+    changed = mcp_adapter_connection_fingerprint(retargeted)
+    assert changed is not None and changed != expected
+
+    # A name with an explicit credential marker stays a refresh, not an edit.
+    rotated = {
+        **connection,
+        "env": {**connection["env"], "PROJECT_TOKEN": "token-two"},
+    }
+    assert mcp_adapter_connection_fingerprint(rotated) == expected
 
 
 def test_stdio_fingerprint_covers_the_cosmos_destination_not_the_account_key() -> None:
@@ -617,8 +734,10 @@ def test_stdio_fingerprint_binds_the_jira_project_not_a_rotated_api_token() -> N
     assert changed is not None and changed != expected
 
 
-def test_only_catalog_destination_keys_override_the_credential_classifier() -> None:
-    """The Jira project is bound; credential-shaped names stay excluded."""
+def test_credential_classifier_uses_trusted_roles_and_ambiguous_destinations() -> (
+    None
+):
+    """Catalog roles win; an ambiguous custom destination name is bound."""
 
     assert not connector_runtime_module._is_credential_env_key(
         "JIRA_TICKET_PROJECT_KEY"
@@ -626,8 +745,15 @@ def test_only_catalog_destination_keys_override_the_credential_classifier() -> N
     assert not connector_runtime_module._is_credential_env_key(
         "jira-ticket-project-key"
     )
+    # A custom connector's routing setting, not a known catalog credential.
+    assert not connector_runtime_module._is_credential_env_key("PROJECT_KEY")
+    assert not connector_runtime_module._is_credential_env_key("TENANT_KEY")
     assert connector_runtime_module._is_credential_env_key("COSMOS_KEY")
     assert connector_runtime_module._is_credential_env_key("SERVICE_API_KEY")
+    assert connector_runtime_module._is_credential_env_key("SERVICE_KEY")
+    assert connector_runtime_module._is_credential_env_key(
+        "MIXPANEL_SERVICE_ACCOUNT_SECRET"
+    )
 
 
 def test_endpoint_is_selected_by_the_active_transport_not_a_stale_field() -> None:
@@ -717,6 +843,24 @@ def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
         {"transport": "stdio", "command": "python", "env": {"FOO": 1}},
         {"transport": "stdio", "command": "python", "env": {1: "one"}},
         {"transport": "stdio", "command": "python", "env": {"": "blank"}},
+        # A filesystem surrogate can reach a POSIX child's argv/cwd/env, but
+        # strict UTF-8 cannot encode it: no reusable proof, not an exception.
+        {
+            "transport": "stdio",
+            "command": "python",
+            "args": ["--root", _FILESYSTEM_SURROGATE_PATH],
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            "args": ["-m", "server"],
+            "cwd": _FILESYSTEM_SURROGATE_PATH,
+        },
+        {
+            "transport": "stdio",
+            "command": "python",
+            "env": {"PROBE_PATH": _FILESYSTEM_SURROGATE_PATH},
+        },
         {BUILTIN_OAUTH_APP_ID_KEY: ""},
         {BUILTIN_OAUTH_APP_ID_KEY: "   "},
         {BUILTIN_OAUTH_APP_ID_KEY: 42},
@@ -1004,6 +1148,70 @@ async def test_gate_fails_closed_when_target_identity_accessor_raises(
     with bind_tool_call_execution_context(_context()):
         result = await gated.run_json_async({"text": "hi"})
 
+    assert result["status"] == "error"
+    assert seen == []
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_gate_fails_closed_when_declared_identity_getter_raises_attribute_error(
+    registrations: list[Any],
+) -> None:
+    class _AttributeErrorTarget(_FakeTarget):
+        @property
+        def adapter_connection_fingerprint(self) -> object:
+            raise AttributeError("declared accessor is broken")
+
+    target = _AttributeErrorTarget(operation_id="save_file")
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([target], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # A declared getter that raises AttributeError is a broken capability, not
+    # missing evidence: it must reach the fail-closed handler, not become None.
+    assert result["status"] == "error"
+    assert seen == []
+    assert target.calls == []
+
+
+@pytest.mark.asyncio
+async def test_sandbox_wrapper_does_not_hide_a_broken_declared_identity_getter(
+    registrations: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        wrapper_module, "resolve_sandbox_config", lambda _tool: SandboxConfig()
+    )
+
+    class _AttributeErrorTarget(_FakeTarget):
+        @property
+        def adapter_operation_id(self) -> object:
+            raise AttributeError("declared accessor is broken")
+
+    target = _AttributeErrorTarget(connection_fingerprint="a" * 64)
+    wrapper = SandboxedToolWrapper(target, object())
+    seen: list[GatedCall] = []
+
+    async def gate(call: GatedCall) -> GateDecision:
+        seen.append(call)
+        return GateDecision.allow()
+
+    _register(registrations, gate)
+    (gated,) = gate_mcp_tools([wrapper], connection={"id": 41})
+
+    with bind_tool_call_execution_context(_context()):
+        result = await gated.run_json_async({"text": "hi"})
+
+    # The sandbox wrapper's own property forwards the adapter capability; the
+    # broken declared getter must surface instead of degrading to None.
     assert result["status"] == "error"
     assert seen == []
     assert target.calls == []

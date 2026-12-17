@@ -7,6 +7,7 @@ web runtime services can use the same connector identity and error shape.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -38,20 +39,71 @@ BUILTIN_OAUTH_APP_ID_KEY = "builtin_oauth_app_id"
 MAX_ADAPTER_OPERATION_ID_LENGTH = 255
 MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH = 512
 
-# Reserved platform env namespace. The runtime injects controls such as the
-# caller id and output budget under this prefix after reading the connector
-# row; they describe the dispatching runtime, not the connector's destination,
-# so they stay out of the reusable stdio identity.
-_STDIO_PLATFORM_ENV_PREFIX = "XAGENT_"
+# The only ``XAGENT_`` env names the host writes into a stdio child *after*
+# reading the connector row: the caller id, the effective output budget and
+# the task-file allowlist for the built-in Jira Ticket connector. They describe
+# the dispatching runtime, not the connector's destination, and a host
+# recomputing the proof from its stored row cannot see them, so they stay out
+# of the reusable stdio identity. Do not widen this to the whole prefix: custom
+# connector env is free-form, and a row-owned ``XAGENT_CUSTOM_BASE_URL`` must
+# be bound like any other destination.
+_STDIO_DISPATCHER_ENV_KEYS = frozenset(
+    {
+        "XAGENT_JIRA_FILE_ALLOWED_DIRS",
+        "XAGENT_MCP_CALLER_ID",
+        "XAGENT_TOOL_MAX_OUTPUT_LENGTH",
+    }
+)
 
 # Env-name tokens that make a connector setting credential-shaped rather than
 # a destination. ``_is_sensitive_runtime_key`` stays narrower on purpose: it is
 # also applied to arbitrary tool arguments, where a Jira ``project_key`` is not
 # a secret. Connector env names are configuration, so a bare ``*_KEY`` (the
 # catalog's ``COSMOS_KEY``), ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is treated as
-# a credential here.
+# a credential here when the name names no destination.
 _STDIO_CREDENTIAL_ENV_KEY_TOKENS = frozenset(
     {"auth", "apikey", "key", "keys", "passwd", "pwd"}
+)
+
+# Env-name tokens that select a stdio destination (origin, store view, tenant,
+# project, ...). A name carrying one of these *and* a bare credential token is
+# ambiguous: a custom connector's ``PROJECT_KEY`` is a routing setting, while a
+# catalog credential that mentions a destination word is listed in
+# :data:`_STDIO_DESTINATION_ENV_KEYS` or caught by the explicit credential
+# markers in :func:`_is_credential_env_key`. Without a trusted role, ambiguous
+# names bind (see that function).
+_STDIO_DESTINATION_ENV_KEY_TOKENS = frozenset(
+    {
+        "account",
+        "address",
+        "base",
+        "bucket",
+        "catalog",
+        "cluster",
+        "database",
+        "domain",
+        "endpoint",
+        "host",
+        "hostname",
+        "instance",
+        "namespace",
+        "org",
+        "organization",
+        "origin",
+        "path",
+        "port",
+        "project",
+        "region",
+        "schema",
+        "server",
+        "site",
+        "store",
+        "subdomain",
+        "tenant",
+        "uri",
+        "url",
+        "workspace",
+    }
 )
 
 # Catalog env names that select a destination even though the name also
@@ -103,21 +155,25 @@ def _is_credential_env_key(key: str) -> bool:
     Deliberately broader than :func:`_is_sensitive_runtime_key`, which the
     runtime redactor also applies to arbitrary tool arguments: a Jira
     ``project_key`` argument is a destination, not a secret. Connector env
-    names are configuration, so a bare ``*_KEY`` (the catalog's ``COSMOS_KEY``),
-    ``*_AUTH``, ``*_PASSWD`` or ``*_PWD`` is credential-shaped even though the
-    shared classifier keeps it.
+    names are configuration, so an explicit credential marker -- ``*_TOKEN``,
+    ``*_SECRET``, ``*_PASSWORD``, ``API_KEY``, ``ACCESS_KEY`` -- plus the
+    patterns the redactor covers, is a credential even though the shared
+    classifier keeps it.
 
     A catalog destination whose name also contains a credential token is the
     exception: ``JIRA_TICKET_PROJECT_KEY`` selects the project the Jira Ticket
     connector files into, so :data:`_STDIO_DESTINATION_ENV_KEYS` keeps it in
     the proof while ``JIRA_TICKET_API_TOKEN`` stays out.
 
-    Ambiguous names err toward inclusion. Binding a real credential only makes
-    its rotation look like a new destination, which falls back to one-time
-    approval; excluding a destination instead preserves equality across a
-    destination change and lets a host reuse an approval for a different
-    destination. Known credential names stay excluded so a token refresh keeps
-    its allow rule.
+    A *custom* connector's env is free-form, so a bare credential token is not
+    proof of a secret by itself. A name that carries both a destination word
+    and a bare token -- ``PROJECT_KEY``, ``TENANT_KEY`` -- has no trusted
+    catalog role and is treated as a destination. Ambiguous names err toward
+    inclusion. Binding a real credential only makes its rotation look like a
+    new destination, which falls back to one-time approval; excluding a
+    destination instead preserves equality across a destination change and
+    lets a host reuse an approval for a different destination. Known credential
+    names stay excluded so a token refresh keeps its allow rule.
     """
 
     normalized = str(key).strip().lower().replace("-", "_")
@@ -125,11 +181,14 @@ def _is_credential_env_key(key: str) -> bool:
         return False
     if _is_sensitive_runtime_key(normalized):
         return True
-    return any(
-        part in _STDIO_CREDENTIAL_ENV_KEY_TOKENS
-        for part in normalized.split("_")
-        if part
-    )
+    tokens = [token for token in normalized.split("_") if token]
+    if not any(token in _STDIO_CREDENTIAL_ENV_KEY_TOKENS for token in tokens):
+        return False
+    if any(token in _STDIO_DESTINATION_ENV_KEY_TOKENS for token in tokens):
+        # ``PROJECT_KEY`` and similar custom routing names: bind, do not
+        # exclude, because a destination edit must invalidate the proof.
+        return False
+    return True
 
 
 def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
@@ -143,22 +202,28 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
     survives the refresh.
 
     Entries whose key is credential-shaped (see :func:`_is_credential_env_key`)
-    are excluded, and so is the platform's own ``XAGENT_`` control namespace
-    (the caller id, output budget and similar values the runtime injects after
-    the row is read): those describe the dispatcher, not the connector's
-    destination, and a host reproducing this proof from its stored row cannot
-    see them. The filter covers every catalog credential name, including the
-    bare ``COSMOS_KEY``, and the ordinary ``*_KEY``, ``*_TOKEN``, ``*_SECRET``,
-    ``*_PASSWORD``, ``*_AUTH`` suffixes. Names that select a destination stay
-    included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``, ``*_PROJECT``,
-    ``*_WORKSPACE``, ``*_REGION``, ``*_ORG``, ``*_TENANT``, ``*_ACCOUNT``,
-    ``*_DATABASE`` and ``*_SCHEMA``. Catalog destinations whose names also
-    contain a credential token are listed in
+    are excluded. So are only the ``XAGENT_`` names the dispatcher itself
+    writes after the row is read (:data:`_STDIO_DISPATCHER_ENV_KEYS`): the
+    caller id, the effective output budget and the Jira Ticket file allowlist.
+    Those describe the dispatching runtime, not the connector's destination,
+    and a host reproducing this proof from its stored row cannot see them.
+    Every other ``XAGENT_`` entry is connector-owned: a custom row's
+    ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is a destination and
+    stays in the proof. The filter covers every catalog credential name,
+    including the bare ``COSMOS_KEY``, and the ordinary ``*_KEY``, ``*_TOKEN``,
+    ``*_SECRET``, ``*_PASSWORD``, ``*_AUTH`` suffixes. Names that select a
+    destination stay included: ``*_URL``, ``*_HOST``, ``*_ENDPOINT``,
+    ``*_PROJECT``, ``*_WORKSPACE``, ``*_REGION``, ``*_ORG``, ``*_TENANT``,
+    ``*_ACCOUNT``, ``*_DATABASE`` and ``*_SCHEMA``. Catalog destinations whose
+    names also contain a credential token are listed in
     :data:`_STDIO_DESTINATION_ENV_KEYS` and stay included:
     ``JIRA_TICKET_PROJECT_KEY`` is the Jira Ticket connector's fixed write
-    project, so editing it changes the identity. Ambiguous names err toward
-    inclusion: binding a non-secret value only costs a one-time approval after
-    an edit, while excluding a destination would keep the proof equal across a
+    project, so editing it changes the identity. A custom connector can use a
+    bare token such as ``PROJECT_KEY`` for the same purpose; a name mixing a
+    destination word with a bare credential token is ambiguous and, without a
+    trusted catalog role, is bound. Ambiguous names err toward inclusion:
+    binding a non-secret value only costs a one-time approval after an edit,
+    while excluding a destination would keep the proof equal across a
     destination change.
 
     Every other pair is included verbatim, ordered by key. Missing ``env``
@@ -178,7 +243,7 @@ def _stdio_non_secret_env_pairs(env: object) -> list[list[str]] | None:
             return None
         if not isinstance(value, str):
             return None
-        if key.startswith(_STDIO_PLATFORM_ENV_PREFIX):
+        if key in _STDIO_DISPATCHER_ENV_KEYS:
             continue
         if _is_credential_env_key(key):
             continue
@@ -269,26 +334,31 @@ def mcp_adapter_connection_fingerprint(
     server process or its destination (``encoding``,
     ``encoding_error_handler``, ``session_kwargs``, ``sandbox_required``) are
     excluded entirely. An ``env`` key counts as a credential when
-    :func:`_is_credential_env_key` recognizes it: the ordinary suffixes
-    ``*_KEY`` (including the catalog's bare ``COSMOS_KEY``), ``*_TOKEN``,
-    ``*_SECRET``, ``*_PASSWORD`` and ``*_AUTH``, plus the patterns the runtime
-    redactor already covers. That classifier is deliberately broader than the
-    redactor's own because it sees only connector env names, never arbitrary
-    tool arguments. Catalog destination names in
-    :data:`_STDIO_DESTINATION_ENV_KEYS` override it even when they also contain
-    a credential token: ``JIRA_TICKET_PROJECT_KEY`` selects the Jira Ticket
-    connector's fixed write project, so a project edit changes the identity
-    while rotating ``JIRA_TICKET_API_TOKEN`` does not. Ambiguous names err
-    toward inclusion -- a bound credential only loses its allow rule on
-    rotation, while an excluded destination would preserve the proof across a
-    destination change. Rotating a credential that stays excluded keeps the
-    same identity and a host can keep an allow rule across that refresh. The
-    reserved ``XAGENT_`` platform namespace is excluded as well: its caller id,
-    output budget and allowlists are injected by the dispatcher after the row
-    is read, not part of the connector's destination, and invisible to a host
-    recomputing the proof from its stored row. A connector-owned non-secret
-    destination value is not excluded: editing it changes the identity and
-    falls back to one-time approval.
+    :func:`_is_credential_env_key` recognizes one: an explicit marker such as
+    ``*_TOKEN``, ``*_SECRET``, ``*_PASSWORD``, ``API_KEY`` or ``ACCESS_KEY``,
+    the patterns the runtime redactor already covers, or a bare credential
+    token (``*_KEY``, ``*_AUTH``, ``*_PASSWD``) in a name with no destination
+    word. That classifier is deliberately broader than the redactor's own
+    because it sees only connector env names, never arbitrary tool arguments.
+    Catalog destination names in :data:`_STDIO_DESTINATION_ENV_KEYS` override
+    it even when they contain a credential token:
+    ``JIRA_TICKET_PROJECT_KEY`` selects the Jira Ticket connector's fixed write
+    project, so a project edit changes the identity while rotating
+    ``JIRA_TICKET_API_TOKEN`` does not. A *custom* connector's env is
+    free-form, so a name carrying both a destination word and a bare credential
+    token -- ``PROJECT_KEY``, ``TENANT_KEY`` -- cannot be a known credential:
+    without a trusted catalog role it is bound as a destination. Ambiguous
+    names err toward inclusion: a bound credential only loses its allow rule
+    on rotation, while an excluded destination would preserve the proof across
+    a destination change. Rotating a credential that stays excluded keeps the
+    same identity and a host can keep an allow rule across that refresh. Only
+    the ``XAGENT_`` names the dispatcher writes into the child after reading
+    the row -- the caller id, the output budget and the Jira Ticket file
+    allowlist -- are excluded (:data:`_STDIO_DISPATCHER_ENV_KEYS`). Any other
+    ``XAGENT_``-prefixed entry is connector-owned: a custom row's
+    ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is bound like any
+    other destination, so editing it changes the identity and falls back to
+    one-time approval.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -303,8 +373,10 @@ def mcp_adapter_connection_fingerprint(
     * Every other connection hashes the active transport plus its endpoint (a
       remote ``url``) or canonical stdio identity. Missing or malformed
       transport/endpoint/launch evidence -- including stdio ``args`` that are
-      not a list/tuple of strings and an ``env`` that is not a mapping of
-      strings -- returns ``None`` so callers fail closed to one-time approval.
+      not a list/tuple of strings, an ``env`` that is not a mapping of strings,
+      and any stdio value strict UTF-8 cannot encode (a filesystem surrogate
+      from ``os.fsdecode``) -- returns ``None`` so callers fail closed to
+      one-time approval instead of raising on the evidence.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must use the same
@@ -338,10 +410,18 @@ def mcp_adapter_connection_fingerprint(
     to one-time approval instead of comparing it as equal. The staged SaaS
     ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
     exactly -- active transport selection, the same stdio fields, the same
-    credential, catalog-destination and ``XAGENT_`` exclusions -- before it
-    enables standing rules; until then every call stays on the one-time
-    approval path. A later v2 layout must ship its own cutover note and can
-    reuse this fail-closed rule.
+    credential, catalog-destination and dispatcher-env exclusions -- before it
+    enables standing rules, and must carry the same proof in the durable rule
+    subject it remembers and looks up (its ``gate_tool_key`` /
+    ``stable_connector_key``), not only in the comparison value. This is a
+    rollout and version gate, not a property of digest mismatch: a remote
+    ``url`` row and a builtin ``builtin:<app_id>`` row already produce the
+    same value under the old ``url or command`` formula, so they can compare
+    equal before the host adopts v1; only a stdio row is guaranteed to differ.
+    Until the host implements and versions this proof, every call stays on the
+    one-time approval path because of that gate, not because the values happen
+    to differ. A later v2 layout must ship its own cutover note and can reuse
+    this fail-closed rule.
     """
 
     if not isinstance(connection, Mapping):
@@ -375,7 +455,59 @@ def mcp_adapter_connection_fingerprint(
         if not isinstance(url, str) or not url.strip():
             return None
         digest_input = f"{transport}\n{url}"
-    return hashlib.sha256(digest_input.encode()).hexdigest()
+    try:
+        digest_bytes = digest_input.encode("utf-8")
+    except UnicodeEncodeError:
+        # A filesystem-surrogate byte (``os.fsdecode`` of a non-UTF-8 name) can
+        # be passed to a POSIX child as an argument, but strict UTF-8 cannot
+        # encode it, so no host can reproduce a byte-exact proof for it.
+        # Withhold the proof (the one-time approval path) instead of raising.
+        return None
+    return hashlib.sha256(digest_bytes).hexdigest()
+
+
+_ADAPTER_IDENTITY_ATTRIBUTE_MISSING = object()
+
+
+def read_adapter_identity_attribute(target: object, attribute: str) -> Any:
+    """Read an optional adapter identity attribute without masking a fault.
+
+    ``adapter_operation_id`` and ``adapter_connection_fingerprint`` are
+    optional capabilities. A generic tool does not declare them, so an absent
+    attribute is missing evidence and must become ``None``. ``getattr(target,
+    attribute, None)`` cannot express that safely: it also returns the default
+    when a *declared* property getter raises ``AttributeError`` from its body,
+    which silently turns a broken accessor into missing evidence.
+
+    A name declared on the class (or present in the instance dictionary) is a
+    real capability, so its getter runs with no default and an
+    ``AttributeError`` from inside it propagates to the caller's fail-closed
+    handler. An undeclared name may still be forwarded by a wrapper's
+    ``__getattr__``; that read is attempted, and if it raises ``AttributeError``
+    the probe follows a ``_target`` forwarding chain once so a broken accessor
+    on the wrapped tool is surfaced rather than treated as absent. Only when
+    the chain ends without a declaration does the capability count as absent.
+    """
+
+    missing = _ADAPTER_IDENTITY_ATTRIBUTE_MISSING
+    seen: set[int] = set()
+    current: object = target
+    while id(current) not in seen:
+        seen.add(id(current))
+        try:
+            declared = inspect.getattr_static(current, attribute, missing)
+        except (AttributeError, TypeError):
+            declared = missing
+        if declared is not missing:
+            return getattr(current, attribute)
+        try:
+            return getattr(current, attribute)
+        except AttributeError:
+            forwarded = getattr(current, "_target", missing)
+            if forwarded is missing or forwarded is current:
+                return None
+            current = forwarded
+    return None
 
 
 @dataclass(frozen=True, order=True)

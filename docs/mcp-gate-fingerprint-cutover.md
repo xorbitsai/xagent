@@ -11,16 +11,20 @@ and header values stay excluded, so rotating a token keeps the identity while
 editing a store or origin changes it. A catalog destination whose name also
 carries a credential token stays included: `JIRA_TICKET_PROJECT_KEY` selects the
 project the Jira Ticket connector files into, so a project edit changes the
-identity while rotating `JIRA_TICKET_API_TOKEN` does not. The reserved
-`XAGENT_` platform namespace (caller id, output budget, allowlists) also stays
-excluded: the dispatcher injects it after the row is read, it is not the
-connector's destination, and a host recomputing the proof from its stored row
-cannot see it. Launcher defaults are not part of the proof either: session
-creation adds the process `PATH` only to the copy it hands the child, never to
-the retained connection, so discovery or a replica's `PATH` cannot change the
-identity. An explicitly configured `PATH` belongs to the connector row and
-stays in the digest. Remote transports still hash `url`, and builtin OAuth
-connections still report `builtin:<catalog app_id>`.
+identity while rotating `JIRA_TICKET_API_TOKEN` does not. A custom connector's
+free-form `env` can name a destination with a bare `*_KEY` (`PROJECT_KEY`,
+`TENANT_KEY`); without a trusted catalog role such an ambiguous name is bound,
+so editing the destination changes the identity. Only the `XAGENT_` names the
+dispatcher itself writes into the child after reading the row (caller id,
+output budget, Jira Ticket file allowlist) stay excluded: they are not the
+connector's destination and a host recomputing the proof from its stored row
+cannot see them. Any other `XAGENT_`-prefixed row-owned value is bound like
+any other env entry. Launcher defaults are not part of the proof either:
+session creation adds the process `PATH` only to the copy it hands the child,
+never to the retained connection, so discovery or a replica's `PATH` cannot
+change the identity. An explicitly configured `PATH` belongs to the connector
+row and stays in the digest. Remote transports still hash `url`, and builtin
+OAuth connections still report `builtin:<catalog app_id>`.
 
 ## v1 format
 
@@ -37,7 +41,8 @@ values are hashed verbatim (only the digest is emitted, never a raw value). An
 independent encoder must produce these exact bytes: compact JSON, unescaped
 Unicode (`ensure_ascii=False`), UTF-8. Missing or malformed evidence returns
 `None`, which means no reusable proof: the host keeps that call on the
-one-time approval path.
+one-time approval path. A value strict UTF-8 cannot encode (a filesystem
+surrogate from `os.fsdecode`) also returns `None` instead of raising.
 
 ## Upgrade and consumer alignment
 
@@ -58,14 +63,33 @@ one-time approval path.
   over a second encoder: hashing the stored server row alone misses those
   per-user values and sends even unchanged calls back to one-time approval.
   After a remote-to-stdio edit the stored row can retain the old `url`; that
-  field must not become the identity.
+  field must not become the identity. The durable rule subject must carry the
+  same proof, not only the comparison side. The pinned ledger's
+  `gate_tool_key` -> `stable_connector_key` is
+  `server:<name>:sha256(transport + "\n" + (url or command)):<raw operation>`,
+  and its rule row has no connection-proof or version column. A host that
+  updates only `_expected_connection_fingerprint` to v1 would still remember a
+  rule at stdio destination A after an `args` or destination-`env` edit moves
+  the connector to B: the stored `tool_key` is unchanged while both the live
+  adapter and the host recompute at B and compare equal. The key used by both
+  lookup and remember must therefore include the v1 proof (or the rule must
+  persist the version plus proof and compare it at lookup), and a legacy or
+  unknown key must count as no proof. Host regression: remember at A, edit a
+  destination `env` to B and the lookup misses; rotate a token and it still
+  matches.
 - A host that persists a fingerprint must record the algorithm version
   alongside it. If a future release introduces v2, values recorded as v1 do
   not describe the connection that release dispatches; the host must treat an
   unknown version as no proof and fall back to one-time approval instead of
   accepting a stale equality. A mixed fleet in which some replicas do not
   compute this identity at all likewise sends those calls to one-time
-  approval, which is the safe direction.
+  approval, which is the safe direction. This is an explicit rollout and
+  version gate, not a property of digest mismatch: a remote-`url` row and a
+  builtin `builtin:<app_id>` row already produce the same value under the old
+  `url or command` formula, so they can compare equal even before the host
+  adopts v1; only a stdio row is guaranteed to differ. Until the host records
+  and checks the v1 version, every call stays on the one-time approval path
+  because of this gate, not because the values happen to differ.
 - Deploy all API replicas that compute or compare this value together. No raw
   endpoint, command, or environment value is emitted: a host sees only the
   digest, or `builtin:<app_id>`.

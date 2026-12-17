@@ -31,6 +31,7 @@ from ......sandbox.tool_runtime.bundle import build_runtime_command, sandbox_con
 from .....workspace import TaskWorkspace
 from ....artifacts import build_generated_file_metadata, build_inline_artifact
 from ..base import AbstractBaseTool, ToolMetadata
+from ..connector_runtime import read_adapter_identity_attribute
 from ..function import FunctionTool
 from .sandbox_config import (
     extract_bound_method_target,
@@ -364,13 +365,15 @@ class SandboxedToolWrapper(AbstractBaseTool):
 
     @property
     def adapter_operation_id(self) -> str | None:
-        value = getattr(self._adapter_identity_target(), "adapter_operation_id", None)
+        value = read_adapter_identity_attribute(
+            self._adapter_identity_target(), "adapter_operation_id"
+        )
         return value if isinstance(value, str) else None
 
     @property
     def adapter_connection_fingerprint(self) -> str | None:
-        value = getattr(
-            self._adapter_identity_target(), "adapter_connection_fingerprint", None
+        value = read_adapter_identity_attribute(
+            self._adapter_identity_target(), "adapter_connection_fingerprint"
         )
         return value if isinstance(value, str) else None
 

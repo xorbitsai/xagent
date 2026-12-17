@@ -178,6 +178,7 @@ from .connector_runtime import (
     MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
     MAX_ADAPTER_OPERATION_ID_LENGTH,
     ConnectorRef,
+    read_adapter_identity_attribute,
 )
 
 if TYPE_CHECKING:
@@ -840,15 +841,17 @@ async def _call_async_hook(
 
 
 def _target_adapter_operation_id(target: Any) -> str | None:
-    # An unexpected accessor failure must reach the gate's fail-closed handler,
-    # not silently downgrade to missing evidence; a missing attribute uses the
-    # default None.
-    return _optional_adapter_operation_id(getattr(target, "adapter_operation_id", None))
+    # An absent capability is None; an AttributeError from a declared accessor
+    # is a fault and must reach the gate's fail-closed handler. The shared
+    # probe keeps those cases distinct across sandbox and filter wrappers.
+    return _optional_adapter_operation_id(
+        read_adapter_identity_attribute(target, "adapter_operation_id")
+    )
 
 
 def _target_adapter_connection_fingerprint(target: Any) -> str | None:
     return _optional_adapter_connection_fingerprint(
-        getattr(target, "adapter_connection_fingerprint", None)
+        read_adapter_identity_attribute(target, "adapter_connection_fingerprint")
     )
 
 

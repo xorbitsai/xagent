@@ -112,6 +112,34 @@ def test_upgrade_matches_the_model_and_downgrade_removes_it(engine: sa.Engine) -
             _commit(connection)
 
 
+def test_a_table_without_its_index_is_completed_and_can_be_removed(
+    engine: sa.Engine,
+) -> None:
+    # What a SQLite upgrade leaves when it stops after creating the table.
+    config = create_alembic_config(engine)
+    (index,) = ToolCallDuration.__table__.indexes
+    with engine.connect() as connection:
+        Base.metadata.create_all(connection)
+        from_models = _shape(connection)
+        index.drop(connection)
+        assert _shape(connection)["indexes"] == {}
+        _commit(connection)
+        config.attributes["connection"] = connection
+        command.stamp(config, DOWN_REVISION)
+        _commit(connection)
+
+        command.upgrade(config, REVISION)
+        _commit(connection)
+        assert _shape(connection) == from_models
+
+        # The downgrade must not need the index either.
+        index.drop(connection)
+        _commit(connection)
+        command.downgrade(config, DOWN_REVISION)
+        _commit(connection)
+        assert not sa.inspect(connection).has_table(TABLE)
+
+
 def test_upgrade_and_downgrade_can_be_repeated(engine: sa.Engine) -> None:
     migration = load_migration_module(MIGRATION)
     with engine.begin() as connection:

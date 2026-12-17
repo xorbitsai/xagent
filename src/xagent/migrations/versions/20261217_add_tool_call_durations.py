@@ -29,26 +29,27 @@ INDEX = "ix_tool_call_durations_finished_at_tool_name"
 
 
 def upgrade() -> None:
-    # A table created from the models already has the index.
-    if sa.inspect(op.get_bind()).has_table(TABLE):
-        return
-    op.create_table(
-        TABLE,
-        sa.Column(
-            "id",
-            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
-            primary_key=True,
-        ),
-        sa.Column("tool_name", sa.String(255), nullable=False),
-        sa.Column("duration_ms", sa.Integer(), nullable=False),
-        sa.Column("success", sa.Boolean(), nullable=False),
-        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
-    )
-    op.create_index(INDEX, TABLE, ["finished_at", "tool_name"])
+    # The index is checked on its own: SQLite can commit the table before the
+    # index is created, so a run that stopped in between left only the table.
+    if not sa.inspect(op.get_bind()).has_table(TABLE):
+        op.create_table(
+            TABLE,
+            sa.Column(
+                "id",
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
+                primary_key=True,
+            ),
+            sa.Column("tool_name", sa.String(255), nullable=False),
+            sa.Column("duration_ms", sa.Integer(), nullable=False),
+            sa.Column("success", sa.Boolean(), nullable=False),
+            sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
+        )
+    indexes = sa.inspect(op.get_bind()).get_indexes(TABLE)
+    if INDEX not in {index["name"] for index in indexes}:
+        op.create_index(INDEX, TABLE, ["finished_at", "tool_name"])
 
 
 def downgrade() -> None:
-    if not sa.inspect(op.get_bind()).has_table(TABLE):
-        return
-    op.drop_index(INDEX, table_name=TABLE)
-    op.drop_table(TABLE)
+    # Dropping the table drops its index too.
+    if sa.inspect(op.get_bind()).has_table(TABLE):
+        op.drop_table(TABLE)

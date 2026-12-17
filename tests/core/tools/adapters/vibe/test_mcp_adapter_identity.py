@@ -1218,8 +1218,7 @@ async def test_gated_stdio_token_rotation_is_dispatched(
         for connection in connector.connections
     ] == ["token-one", "token-two"]
     assert [
-        connection["env"]["MAGENTO_BASE_URL"]
-        for connection in connector.connections
+        connection["env"]["MAGENTO_BASE_URL"] for connection in connector.connections
     ] == [_STDIO_STORE_ONE, _STDIO_STORE_ONE]
     assert len(connector.calls) == 2
     (call,) = seen
@@ -1262,8 +1261,7 @@ async def test_gated_stdio_store_edit_retry_is_refused(
         mcp_adapter_module._APPROVED_CONNECTION_CHANGED_MESSAGE
     )
     assert [
-        connection["env"]["MAGENTO_BASE_URL"]
-        for connection in connector.connections
+        connection["env"]["MAGENTO_BASE_URL"] for connection in connector.connections
     ] == [_STDIO_STORE_ONE]
     assert len(connector.calls) == 1
 

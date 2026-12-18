@@ -368,37 +368,62 @@ async def test_builtin_oauth_server_uses_stable_app_id_and_canonical_runtime_con
     assert mcp_adapter_connection_fingerprint(configs[0]["config"]) == "builtin:gmail"
 
 
+_CUSTOM_OAUTH_LAUNCH_CONFIG = {
+    "command": "python",
+    "args": ["-m", "custom_server"],
+    "env_mapping": {
+        "CUSTOM_ACCESS_TOKEN": "access_token",
+        "CUSTOM_INSTANCE_URL": "instance_url",
+    },
+    # A non-secret routing value the app forwards from the host process env.
+    "static_env": {"CUSTOM_REGION": "CUSTOM_OAUTH_REGION"},
+}
+
+
+def _custom_oauth_resolver(
+    *, access_token: str, instance_url: str
+) -> Any:
+    async def resolver(request: TokenRequest) -> ResolvedToken | None:
+        return ResolvedToken(
+            access_token=access_token,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            instance_url=instance_url,
+        )
+
+    return resolver
+
+
 @pytest.mark.asyncio
-async def test_admin_defined_oauth_app_binds_its_resolved_launcher(db_session):
-    """A custom catalog app can edit command/args without changing its app id.
+async def test_admin_defined_oauth_app_binds_its_resolved_launcher(
+    db_session, monkeypatch
+):
+    """A custom catalog app can edit its launcher or routing env under one id.
 
     ``builtin:<app_id>`` is only a constant while code owns the launcher. An
     app created through the admin API keeps its id when its launch definition
-    changes, so the config must bind the resolved launcher: rotating the token
-    keeps the fingerprint, editing the launcher changes it.
+    or a configured routing env value changes, so the config must bind the
+    resolved launcher and the effective non-secret routing env: rotating the
+    token keeps the fingerprint, editing the launcher or a destination
+    changes it.
     """
 
     db, user = db_session
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "eu")
     _add_oauth_server(
         db,
         user,
         name="Custom OAuth",
         app_id="custom-oauth",
         provider="custom",
-        launch_config={
-            "command": "python",
-            "args": ["-m", "custom_server"],
-            "env_mapping": {"CUSTOM_ACCESS_TOKEN": "access_token"},
-        },
+        launch_config=dict(_CUSTOM_OAUTH_LAUNCH_CONFIG),
     )
 
-    async def resolver(request: TokenRequest) -> ResolvedToken | None:
-        return ResolvedToken(
+    set_oauth_token_resolver_hook(
+        _custom_oauth_resolver(
             access_token="hook-token",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            instance_url="https://tenant-one.example.test",
         )
-
-    set_oauth_token_resolver_hook(resolver)
+    )
 
     first = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert first[BUILTIN_OAUTH_APP_ID_KEY] == "custom-oauth"
@@ -407,20 +432,50 @@ async def test_admin_defined_oauth_app_binds_its_resolved_launcher(db_session):
     fingerprint = mcp_adapter_connection_fingerprint(first)
     assert fingerprint == f"builtin:custom-oauth@{launcher}"
 
-    # Only the credential rotates: the launcher is unchanged.
-    async def rotated_resolver(request: TokenRequest) -> ResolvedToken | None:
-        return ResolvedToken(
+    # Only the credential rotates: the launcher and destination are unchanged.
+    set_oauth_token_resolver_hook(
+        _custom_oauth_resolver(
             access_token="rotated-hook-token",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            instance_url="https://tenant-one.example.test",
         )
-
-    set_oauth_token_resolver_hook(rotated_resolver)
+    )
     rotated = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
     assert rotated["env"]["CUSTOM_ACCESS_TOKEN"] == "rotated-hook-token"
     assert mcp_adapter_connection_fingerprint(rotated) == fingerprint
 
+    # A same-ID env_mapping destination edit changes the proof.
+    set_oauth_token_resolver_hook(
+        _custom_oauth_resolver(
+            access_token="hook-token",
+            instance_url="https://tenant-two.example.test",
+        )
+    )
+    moved = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert moved["env"]["CUSTOM_INSTANCE_URL"] == "https://tenant-two.example.test"
+    moved_fingerprint = mcp_adapter_connection_fingerprint(moved)
+    assert moved_fingerprint is not None and moved_fingerprint != fingerprint
+
+    # A same-ID static_env routing edit changes it too, with the command,
+    # arguments, app id and actor all unchanged.
+    set_oauth_token_resolver_hook(
+        _custom_oauth_resolver(
+            access_token="hook-token",
+            instance_url="https://tenant-one.example.test",
+        )
+    )
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "us")
+    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0][
+        "config"
+    ]
+    assert region_edited["env"]["CUSTOM_REGION"] == "us"
+    assert region_edited["command"] == first["command"]
+    assert region_edited["args"] == first["args"]
+    region_fingerprint = mcp_adapter_connection_fingerprint(region_edited)
+    assert region_fingerprint is not None and region_fingerprint != fingerprint
+
     # The admin edits the same app's launcher; its id is unchanged, but the
     # approval it would otherwise inherit is for a different process.
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "eu")
     app = db.query(PublicMCPApp).filter_by(app_id="custom-oauth").one()
     app.launch_config = {
         **app.launch_config,
@@ -433,6 +488,63 @@ async def test_admin_defined_oauth_app_binds_its_resolved_launcher(db_session):
     assert edited[BUILTIN_OAUTH_LAUNCHER_KEY] != launcher
     changed = mcp_adapter_connection_fingerprint(edited)
     assert changed is not None and changed != fingerprint
+
+
+@pytest.mark.asyncio
+async def test_admin_defined_oauth_app_binds_routing_env_on_the_legacy_path(
+    db_session, monkeypatch
+):
+    """The legacy UserOAuth builder path keeps the same launcher provenance."""
+
+    db, user = db_session
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "eu")
+    _add_oauth_server(
+        db,
+        user,
+        name="Custom OAuth",
+        app_id="custom-oauth",
+        provider="custom",
+        launch_config=dict(_CUSTOM_OAUTH_LAUNCH_CONFIG),
+    )
+    account = _add_user_oauth(
+        db,
+        user,
+        provider="custom",
+        access_token="legacy-token",
+        instance_url="https://tenant-one.example.test",
+    )
+
+    first = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    launcher = first[BUILTIN_OAUTH_LAUNCHER_KEY]
+    assert isinstance(launcher, str) and len(launcher) == 64
+    fingerprint = mcp_adapter_connection_fingerprint(first)
+    assert fingerprint == f"builtin:custom-oauth@{launcher}"
+
+    # Rotating the stored credential alone keeps the proof.
+    account.access_token = "rotated-legacy-token"
+    db.commit()
+    rotated = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert rotated["env"]["CUSTOM_ACCESS_TOKEN"] == "rotated-legacy-token"
+    assert mcp_adapter_connection_fingerprint(rotated) == fingerprint
+
+    # A same-ID stored destination edit changes it.
+    account.instance_url = "https://tenant-two.example.test"
+    db.commit()
+    moved = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert moved["env"]["CUSTOM_INSTANCE_URL"] == "https://tenant-two.example.test"
+    moved_fingerprint = mcp_adapter_connection_fingerprint(moved)
+    assert moved_fingerprint is not None and moved_fingerprint != fingerprint
+
+    # A same-ID static_env routing edit changes it.
+    account.instance_url = "https://tenant-one.example.test"
+    db.commit()
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "us")
+    region_edited = (await _tool_config(db, user).get_mcp_server_configs())[0][
+        "config"
+    ]
+    assert region_edited["env"]["CUSTOM_REGION"] == "us"
+    region_fingerprint = mcp_adapter_connection_fingerprint(region_edited)
+    assert region_fingerprint is not None and region_fingerprint != fingerprint
 
 
 _GMAIL_LAUNCH_CONFIG = {

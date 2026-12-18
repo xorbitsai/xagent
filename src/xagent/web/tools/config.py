@@ -70,6 +70,7 @@ from ...core.tools.adapters.vibe.connector_runtime import (
     binding_target,
     builtin_oauth_launcher_identity,
     record_dispatcher_env_keys,
+    record_oauth_credential_env_keys,
     runtime_bindings_from_config,
 )
 from ...core.tools.adapters.vibe.db_session import tool_session_scope
@@ -4605,17 +4606,25 @@ class WebToolConfig(BaseToolConfig):
             }
 
             env = {}
+            # Provenance for the mutable OAuth launcher proof. The generated
+            # names are values this builder creates from the user's credential
+            # or grant, so a rotation must keep the proof; the host names are
+            # values it writes from process/deployment/task state, so a replica
+            # or task change must keep it too. A configured value that
+            # overwrites one of the former takes ownership back.
+            generated_env_keys: set[str] = set()
+            host_env_keys: set[str] = set()
             env_mapping = _oauth_launch_config_env_mapping(launch_config)
             if grant_token_type == COMPOSIO_TOKEN_TYPE:
-                env.update(
-                    _composio_grant_env(
-                        app_id=str(app_info.get("id") or "").strip().lower(),
-                        connected_account_id=access_token,
-                        composio_user_id=instance_url,
-                        connected_accounts=composio_accounts,
-                        provider_user_id=provider_user_id,
-                    )
+                composio_env = _composio_grant_env(
+                    app_id=str(app_info.get("id") or "").strip().lower(),
+                    connected_account_id=access_token,
+                    composio_user_id=instance_url,
+                    connected_accounts=composio_accounts,
+                    provider_user_id=provider_user_id,
                 )
+                env.update(composio_env)
+                generated_env_keys.update(composio_env)
                 # The subprocess runs on Composio's grant, so its tool calls are
                 # billed to Composio rather than to the provider directly. The
                 # MCP adapter reads this to trust the accepted-request count on
@@ -4626,6 +4635,7 @@ class WebToolConfig(BaseToolConfig):
                 for env_key, token_type in env_mapping.items():
                     if token_type == "access_token":
                         env[env_key] = access_token
+                        generated_env_keys.add(env_key)
                     elif token_type == "instance_url":
                         if not instance_url:
                             raise _OAuthInstanceUrlRequired(env_key=env_key)
@@ -4669,20 +4679,24 @@ class WebToolConfig(BaseToolConfig):
                 value = os.environ.get(str(host_env_var))
                 if value is not None:
                     env[env_key] = str(value)
+                    # Configured routing wins over a token mapping of the same
+                    # name: the effective value is the app's configuration.
+                    generated_env_keys.discard(env_key)
 
-            env.update(
-                {
-                    "HTTPS_PROXY": os.environ.get("HTTPS_PROXY", ""),
-                    "HTTP_PROXY": os.environ.get("HTTP_PROXY", ""),
-                    "https_proxy": os.environ.get("https_proxy", ""),
-                    "http_proxy": os.environ.get("http_proxy", ""),
-                    # Trust is operator-owned: never inherit an app's mapping
-                    # for this switch without the process environment value.
-                    "XAGENT_TRUSTED_EGRESS_PROXY": os.environ.get(
-                        "XAGENT_TRUSTED_EGRESS_PROXY", ""
-                    ),
-                }
-            )
+            proxy_env = {
+                "HTTPS_PROXY": os.environ.get("HTTPS_PROXY", ""),
+                "HTTP_PROXY": os.environ.get("HTTP_PROXY", ""),
+                "https_proxy": os.environ.get("https_proxy", ""),
+                "http_proxy": os.environ.get("http_proxy", ""),
+                # Trust is operator-owned: never inherit an app's mapping
+                # for this switch without the process environment value.
+                "XAGENT_TRUSTED_EGRESS_PROXY": os.environ.get(
+                    "XAGENT_TRUSTED_EGRESS_PROXY", ""
+                ),
+            }
+            env.update(proxy_env)
+            host_env_keys.update(proxy_env)
+            generated_env_keys.difference_update(proxy_env)
             for env_key in (
                 "REQUESTS_CA_BUNDLE",
                 "CURL_CA_BUNDLE",
@@ -4692,22 +4706,30 @@ class WebToolConfig(BaseToolConfig):
                 # Also remove a launch mapping when the operator left it
                 # unset; TLS policy belongs to the deployment, not the app.
                 env.pop(env_key, None)
+                generated_env_keys.discard(env_key)
                 if env_key in os.environ:
                     env[env_key] = os.environ[env_key]
+                    host_env_keys.add(env_key)
             allowed_file_dir_paths = self._mcp_file_allowed_dir_paths()
             if allowed_file_dir_paths:
                 # JSON preserves commas inside directory names. The shared
                 # parser also accepts the legacy comma-delimited form for
                 # manually configured standalone deployments.
                 allowed_file_dirs = json.dumps(allowed_file_dir_paths)
-                env["XAGENT_FACEBOOK_IMAGE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_LINKEDIN_IMAGE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_SLACK_FILE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_GMAIL_FILE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_ONEDRIVE_FILE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_SHAREPOINT_FILE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_GOOGLE_DRIVE_FILE_ALLOWED_DIRS"] = allowed_file_dirs
-                env["XAGENT_JIRA_FILE_ALLOWED_DIRS"] = allowed_file_dirs
+                file_dir_env_keys = (
+                    "XAGENT_FACEBOOK_IMAGE_ALLOWED_DIRS",
+                    "XAGENT_LINKEDIN_IMAGE_ALLOWED_DIRS",
+                    "XAGENT_SLACK_FILE_ALLOWED_DIRS",
+                    "XAGENT_GMAIL_FILE_ALLOWED_DIRS",
+                    "XAGENT_ONEDRIVE_FILE_ALLOWED_DIRS",
+                    "XAGENT_SHAREPOINT_FILE_ALLOWED_DIRS",
+                    "XAGENT_GOOGLE_DRIVE_FILE_ALLOWED_DIRS",
+                    "XAGENT_JIRA_FILE_ALLOWED_DIRS",
+                )
+                for env_key in file_dir_env_keys:
+                    env[env_key] = allowed_file_dirs
+                host_env_keys.update(file_dir_env_keys)
+                generated_env_keys.difference_update(file_dir_env_keys)
             # Distinct from the read allowlists above: Google Drive, Google Slides,
             # OneDrive, and SharePoint downloads write new files into the task workspace, so they
             # get their own single-value, task-dir-only vars rather than
@@ -4717,27 +4739,51 @@ class WebToolConfig(BaseToolConfig):
             # read allowlists above instead.
             task_output_dir = self._build_mcp_task_output_dir()
             if task_output_dir:
-                env["XAGENT_GOOGLE_DRIVE_OUTPUT_DIR"] = task_output_dir
-                env["XAGENT_ONEDRIVE_OUTPUT_DIR"] = task_output_dir
-                env["XAGENT_SHAREPOINT_OUTPUT_DIR"] = task_output_dir
+                output_dir_env_keys = (
+                    "XAGENT_GOOGLE_DRIVE_OUTPUT_DIR",
+                    "XAGENT_ONEDRIVE_OUTPUT_DIR",
+                    "XAGENT_SHAREPOINT_OUTPUT_DIR",
+                )
+                for env_key in output_dir_env_keys:
+                    env[env_key] = task_output_dir
+                host_env_keys.update(output_dir_env_keys)
+                generated_env_keys.difference_update(output_dir_env_keys)
             transport_config["env"] = env
+            record_oauth_credential_env_keys(transport_config, generated_env_keys)
+            record_dispatcher_env_keys(transport_config, host_env_keys)
             return transport_config
 
-        return {
+        legacy_access_token_env_key = (
+            f"{str(server.name).upper().replace(' ', '_')}_ACCESS_TOKEN"
+        )
+        legacy_env: Dict[str, str] = {
+            legacy_access_token_env_key: access_token,
+            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY", ""),
+            "HTTP_PROXY": os.environ.get("HTTP_PROXY", ""),
+            "https_proxy": os.environ.get("https_proxy", ""),
+            "http_proxy": os.environ.get("http_proxy", ""),
+        }
+        transport_config = {
             "transport": "stdio",
             "command": "npx",
             "args": [
                 "-y",
                 f"@mcp-servers/{str(server.name).lower().replace(' ', '-')}",
             ],
-            "env": {
-                f"{str(server.name).upper().replace(' ', '_')}_ACCESS_TOKEN": access_token,
-                "HTTPS_PROXY": os.environ.get("HTTPS_PROXY", ""),
-                "HTTP_PROXY": os.environ.get("HTTP_PROXY", ""),
-                "https_proxy": os.environ.get("https_proxy", ""),
-                "http_proxy": os.environ.get("http_proxy", ""),
-            },
+            "env": legacy_env,
         }
+        record_oauth_credential_env_keys(
+            transport_config, (legacy_access_token_env_key,)
+        )
+        record_dispatcher_env_keys(
+            transport_config,
+            tuple(
+                env_key
+                for env_key in legacy_env
+                if env_key != legacy_access_token_env_key
+            ),
+        )
+        return transport_config
 
     def _legacy_oauth_session_factory(self) -> Callable[[], Any]:
         """Capture a factory before OAuth maintenance moves to a worker thread."""
@@ -5722,16 +5768,23 @@ class WebToolConfig(BaseToolConfig):
 
         ``builtin:<app_id>`` is the standing allow-rule shorthand, and it is a
         constant only because a **code-owned** catalog definition fixes the
-        launcher: its ``command``/``args`` come from the builtin registry and
-        cannot be edited under the same id. An admin-defined catalog app
-        (``POST /admin/mcp/apps``, ``PATCH /admin/mcp/apps/{id}``) can edit its
-        launcher while its id stays the same, so stamping the bare id would let
-        a host reuse an earlier approval for a different process. For those the
-        resolved launcher is bound too: ``builtin_oauth_launcher_identity``
-        digests the connection's ``command``/``args``/``cwd``, and an edit
-        changes the fingerprint so the host asks again. A launcher that cannot
-        be established is stamped as ``None``, which withholds the reusable
-        proof instead of guessing.
+        connection: its ``command``/``args`` and routing ``env`` come from the
+        builtin registry and cannot be edited under the same id. An
+        admin-defined catalog app (``POST /admin/mcp/apps``,
+        ``PATCH /admin/mcp/apps/{id}``) can edit its ``command``/``args``/
+        ``cwd`` and the routing values its ``env_mapping``/``static_env``
+        forwards while its id stays the same, so stamping the bare id would let
+        a host reuse an earlier approval for a different launcher or
+        destination. For those the resolved launcher is bound too:
+        ``builtin_oauth_launcher_identity`` digests the connection's
+        ``command``/``args``/``cwd`` and the effective non-secret routing
+        ``env``, excluding the env values generated from the user's OAuth
+        credential/grant and the values this builder wrote from host state by
+        their recorded provenance. Any such edit changes the fingerprint so the
+        host asks again, while a token rotation, a proxy change or a task
+        directory change keeps it. A launcher whose env provenance cannot be
+        established is stamped as ``None``, which withholds the reusable proof
+        instead of guessing.
         """
 
         builtin_app_id = (
@@ -6035,6 +6088,12 @@ class WebToolConfig(BaseToolConfig):
                         transport_config.setdefault("env", {})[
                             SLACK_CHANNEL_ACCESS_POLICY_ENV
                         ] = serialized_slack_policy
+                        # The channel policy comes from the actor's Slack grant,
+                        # not the app's routing configuration, so a launcher
+                        # proof excludes it like the token.
+                        record_oauth_credential_env_keys(
+                            transport_config, (SLACK_CHANNEL_ACCESS_POLICY_ENV,)
+                        )
                     if slack_runtime_refresh_args is not None:
                         (
                             refresh_user_id,

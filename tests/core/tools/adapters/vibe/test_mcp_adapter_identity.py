@@ -28,6 +28,7 @@ from xagent.core.tools.adapters.vibe.connector_runtime import (
     DISPATCHER_ENV_KEYS_KEY,
     MAX_ADAPTER_CONNECTION_FINGERPRINT_LENGTH,
     MAX_ADAPTER_OPERATION_ID_LENGTH,
+    OAUTH_CREDENTIAL_ENV_KEYS_KEY,
     builtin_oauth_launcher_identity,
     mcp_adapter_connection_fingerprint,
 )
@@ -1072,46 +1073,113 @@ def test_builtin_connection_fingerprint_uses_catalog_app_id() -> None:
     assert mcp_adapter_connection_fingerprint(changed) == "builtin:github"
 
 
-def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> None:
-    """An edit to a catalog app's launcher under the same id must change the proof."""
+def _admin_oauth_connection(**overrides: Any) -> dict[str, Any]:
+    """A mutable catalog app's transport config with the builder's provenance."""
 
-    connection = {
+    connection: dict[str, Any] = {
         "transport": "stdio",
         "command": "python",
         "args": ["-m", "xagent.web.tools.mcp.custom_oauth"],
-        "env": {"CUSTOM_ACCESS_TOKEN": "token-one"},
+        "env": {
+            "CUSTOM_ACCESS_TOKEN": "token-one",
+            "CUSTOM_INSTANCE_URL": "https://tenant-one.example.test",
+            "CUSTOM_REGION": "eu",
+            "HTTPS_PROXY": "http://proxy-one.example:3128",
+        },
         BUILTIN_OAUTH_APP_ID_KEY: "custom-oauth",
+        OAUTH_CREDENTIAL_ENV_KEYS_KEY: ["CUSTOM_ACCESS_TOKEN"],
+        DISPATCHER_ENV_KEYS_KEY: ["HTTPS_PROXY"],
     }
+    connection.update(overrides)
+    return connection
+
+
+def _restamped(connection: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **connection,
+        BUILTIN_OAUTH_LAUNCHER_KEY: builtin_oauth_launcher_identity(connection),
+    }
+
+
+def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> None:
+    """An edit to a catalog app's launcher or routing env changes the proof."""
+
+    connection = _admin_oauth_connection()
     launcher = builtin_oauth_launcher_identity(connection)
     assert launcher is not None
-    stamped = {**connection, BUILTIN_OAUTH_LAUNCHER_KEY: launcher}
+    stamped = _restamped(connection)
     assert (
         mcp_adapter_connection_fingerprint(stamped)
         == f"builtin:custom-oauth@{launcher}"
     )
 
-    # ``command`` and ``args`` select the process; editing either without
-    # changing the app id must not reuse the old approval.
+    # ``command``, ``args`` and ``cwd`` select the process; editing any of them
+    # without changing the app id must not reuse the old approval.
     for edit in (
         {"command": "uv"},
         {"args": ["-m", "another_server"]},
         {"args": ["-m", "xagent.web.tools.mcp.custom_oauth", "--flag"]},
+        {"cwd": "/srv/custom-oauth"},
     ):
-        edited = {**stamped, **edit}
-        edited[BUILTIN_OAUTH_LAUNCHER_KEY] = builtin_oauth_launcher_identity(edited)
+        edited = _restamped({**connection, **edit})
         fingerprint = mcp_adapter_connection_fingerprint(edited)
         assert fingerprint is not None
         assert fingerprint != f"builtin:custom-oauth@{launcher}"
 
-    # The generated credential, not the launcher, is out of this proof.
-    rotated = {
-        **stamped,
-        "env": {"CUSTOM_ACCESS_TOKEN": "token-two"},
-    }
-    assert (
-        mcp_adapter_connection_fingerprint(rotated)
-        == f"builtin:custom-oauth@{launcher}"
+    # The effective non-secret routing env is part of the destination: a
+    # same-ID, environment-only edit must not reuse the old approval.
+    for key, value in (
+        ("CUSTOM_INSTANCE_URL", "https://tenant-two.example.test"),
+        ("CUSTOM_REGION", "us"),
+    ):
+        edited = _restamped(
+            {**connection, "env": {**connection["env"], key: value}}
+        )
+        fingerprint = mcp_adapter_connection_fingerprint(edited)
+        assert fingerprint is not None
+        assert fingerprint != f"builtin:custom-oauth@{launcher}"
+
+    # A generated credential and a host-written value are excluded by recorded
+    # provenance, so rotating the token or changing the proxy keeps the proof.
+    for edit in (
+        {"CUSTOM_ACCESS_TOKEN": "token-two"},
+        {"HTTPS_PROXY": "http://proxy-two.example:3128"},
+    ):
+        rotated = _restamped(
+            {**connection, "env": {**connection["env"], **edit}}
+        )
+        assert (
+            mcp_adapter_connection_fingerprint(rotated)
+            == f"builtin:custom-oauth@{launcher}"
+        )
+
+    # Provenance, not spelling, excludes a generated value: a token an admin
+    # named like configuration still rotates without changing the proof.
+    routing_named_token = _admin_oauth_connection(
+        env={
+            "CUSTOM_SESSION": "token-one",
+            "CUSTOM_INSTANCE_URL": "https://tenant-one.example.test",
+            "HTTPS_PROXY": "http://proxy-one.example:3128",
+        },
+        **{OAUTH_CREDENTIAL_ENV_KEYS_KEY: ["CUSTOM_SESSION"]},
     )
+    rotated_session = {
+        **routing_named_token,
+        "env": {**routing_named_token["env"], "CUSTOM_SESSION": "token-two"},
+    }
+    assert builtin_oauth_launcher_identity(
+        rotated_session
+    ) == builtin_oauth_launcher_identity(routing_named_token)
+    moved_destination = {
+        **routing_named_token,
+        "env": {
+            **routing_named_token["env"],
+            "CUSTOM_INSTANCE_URL": "https://tenant-two.example.test",
+        },
+    }
+    assert builtin_oauth_launcher_identity(
+        moved_destination
+    ) != builtin_oauth_launcher_identity(routing_named_token)
 
     # An unprovable launcher withholds the reusable proof instead of falling
     # back to the bare app-id constant.
@@ -1130,6 +1198,70 @@ def test_builtin_connection_fingerprint_binds_an_admin_defined_launcher() -> Non
         )
         is None
     )
+
+
+def test_mutable_oauth_launcher_withholds_without_env_provenance() -> None:
+    """No provenance means no way to tell routing from a credential or runtime value."""
+
+    connection = _admin_oauth_connection()
+    for absent in (
+        OAUTH_CREDENTIAL_ENV_KEYS_KEY,
+        DISPATCHER_ENV_KEYS_KEY,
+    ):
+        assert (
+            builtin_oauth_launcher_identity(
+                {
+                    key: value
+                    for key, value in connection.items()
+                    if key != absent
+                }
+            )
+            is None
+        )
+
+    # Malformed provenance is not evidence either.
+    for key in (OAUTH_CREDENTIAL_ENV_KEYS_KEY, DISPATCHER_ENV_KEYS_KEY):
+        for malformed in ("CUSTOM_ACCESS_TOKEN", [1], [""], {"CUSTOM": "one"}):
+            assert (
+                builtin_oauth_launcher_identity({**connection, key: malformed})
+                is None
+            )
+
+    # A configured env can still be ambiguous on its own: an unclassified bare
+    # ``*_KEY`` may be a custom destination or an unknown vendor credential.
+    ambiguous = {
+        **connection,
+        "env": {**connection["env"], "DESTINATION_KEY": "tenant-one"},
+    }
+    assert builtin_oauth_launcher_identity(ambiguous) is None
+    assert (
+        mcp_adapter_connection_fingerprint(
+            {**ambiguous, BUILTIN_OAUTH_LAUNCHER_KEY: None}
+        )
+        is None
+    )
+
+    # A configured value strict UTF-8 cannot encode has no reproducible proof.
+    unencodable = {
+        **connection,
+        "env": {
+            **connection["env"],
+            "CUSTOM_REGION": _FILESYSTEM_SURROGATE_PATH,
+        },
+    }
+    assert builtin_oauth_launcher_identity(unencodable) is None
+
+    # A populated env without either provenance marker is unprovable even when
+    # every name happens to look like a credential.
+    credential_only = {
+        "transport": "stdio",
+        "command": "python",
+        "env": {"CUSTOM_ACCESS_TOKEN": "token-one"},
+    }
+    assert builtin_oauth_launcher_identity(credential_only) is None
+
+    # No env means nothing to distinguish, so the launcher alone is definite.
+    assert builtin_oauth_launcher_identity({"command": "python"}) is not None
 
 
 @pytest.mark.parametrize(

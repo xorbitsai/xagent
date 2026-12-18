@@ -37,22 +37,38 @@ BUILTIN_OAUTH_APP_ID_KEY = "builtin_oauth_app_id"
 
 # Host-only connection metadata key: the launcher identity of a catalog OAuth
 # app whose definition is *not* code-owned. An administrator may edit such an
-# app's ``command``/``args`` without changing its id (see
-# ``web/api/admin_mcp.py``), so ``builtin:<app_id>`` alone would let a host
-# reuse an approval for a different effective launcher. The value is the digest
-# produced by :func:`builtin_oauth_launcher_identity`; ``None`` means the
-# builder could not establish it, and the fingerprint is withheld.
+# app's ``command``/``args``/``cwd`` and its configured routing ``env`` without
+# changing its id (see ``web/api/admin_mcp.py``), so ``builtin:<app_id>`` alone
+# would let a host reuse an approval for a different effective launcher. The
+# value is the digest produced by :func:`builtin_oauth_launcher_identity`;
+# ``None`` means the builder could not establish it, and the fingerprint is
+# withheld.
 BUILTIN_OAUTH_LAUNCHER_KEY = "builtin_oauth_launcher_identity"
 
 # Host-only connection metadata key: the env names whose *effective* value the
-# dispatcher wrote for this connection, as opposed to a value the connector row
-# (or its per-user/shared env layer) supplied. Only these names stay out of the
-# reusable stdio identity. Provenance is recorded by whoever writes the value
-# -- the web config builder, the runtime connection builder and the output
-# budget mirror -- so a row-owned value that merely shares a dispatcher-looking
-# name is bound like any other destination. A connection without this metadata
-# binds every env entry it carries; a malformed value withholds the proof.
+# dispatcher (or the web config builder acting for the host) wrote for this
+# connection, as opposed to a value the connector row (or its per-user/shared
+# env layer, or the OAuth app's ``static_env``/``env_mapping`` configuration)
+# supplied. Only these names stay out of the reusable stdio identity.
+# Provenance is recorded by whoever writes the value -- the web config builder,
+# the runtime connection builder and the output budget mirror -- so a row-owned
+# value that merely shares a dispatcher-looking name is bound like any other
+# destination. A connection without this metadata binds every env entry it
+# carries; a malformed value withholds the proof.
 DISPATCHER_ENV_KEYS_KEY = "dispatcher_env_keys"
+
+# Host-only connection metadata key: the env names whose effective value the
+# config builder generated from the user's OAuth credential, grant or secret
+# field -- the ``env_mapping`` ``access_token`` entries, a Composio grant, the
+# Slack actor grant policy -- as opposed to the catalog app's configured
+# routing environment (``env_mapping`` destination values and ``static_env``).
+# The mutable OAuth launcher proof excludes exactly these names, so rotating a
+# token keeps the proof even when the generated name has no credential-shaped
+# spelling. The metadata key's *presence* is the provenance marker: it is
+# written (possibly as an empty list) on every OAuth stdio transport config
+# this builder emits, because an env entry without it cannot be proven to be
+# generated rather than configured routing, and the launcher proof is withheld.
+OAUTH_CREDENTIAL_ENV_KEYS_KEY = "oauth_credential_env_keys"
 
 # Bound the optional host identity fields to the durable ledger widths.
 MAX_ADAPTER_OPERATION_ID_LENGTH = 255
@@ -251,13 +267,19 @@ RUNTIME_SECRET_REASON_NOT_PROVIDED = "not_provided"
 RUNTIME_SECRET_REASON_STORE_LOST = "store_lost"
 
 
-def _dispatcher_env_key_set(value: object) -> frozenset[str] | None:
-    """Read :data:`DISPATCHER_ENV_KEYS_KEY` provenance.
+def _recorded_env_key_set(value: object) -> frozenset[str] | None:
+    """Read recorded env-name provenance.
 
-    Absent (``None``) means no provenance was recorded, so no env entry is
-    known to have been written by the dispatcher. A malformed value is not
-    evidence either: ``None`` is returned so the caller withholds the proof
-    instead of binding or dropping an unknown entry.
+    Used for :data:`DISPATCHER_ENV_KEYS_KEY` and
+    :data:`OAUTH_CREDENTIAL_ENV_KEYS_KEY`. Absent (``None``) means no
+    provenance was recorded, so no env entry is known to belong to that
+    writer. A malformed value is not evidence either: ``None`` is returned so
+    the caller withholds the proof instead of binding or dropping an unknown
+    entry.
+
+    Callers that need to distinguish *absent* provenance from *recorded but
+    empty* provenance check the metadata key's presence on the connection;
+    this helper deliberately reports both as an empty set.
     """
 
     if value is None:
@@ -287,14 +309,39 @@ def record_dispatcher_env_keys(connection: dict[str, Any], keys: Iterable[str]) 
     names = {key for key in keys if isinstance(key, str) and key}
     if not names:
         return
-    recorded = _dispatcher_env_key_set(connection.get(DISPATCHER_ENV_KEYS_KEY))
+    recorded = _recorded_env_key_set(connection.get(DISPATCHER_ENV_KEYS_KEY))
     merged = set(recorded or ())
     merged.update(names)
     connection[DISPATCHER_ENV_KEYS_KEY] = sorted(merged)
 
 
+def record_oauth_credential_env_keys(
+    connection: dict[str, Any], keys: Iterable[str]
+) -> None:
+    """Record that ``keys`` hold generated OAuth credential or grant values.
+
+    The mutable OAuth launcher proof excludes these names by provenance, not
+    by spelling, so rotating a token keeps it even when an admin-defined
+    ``env_mapping`` gave the generated value a non-credential name. The key is
+    written even when ``keys`` is empty, because its presence is the marker
+    that lets the builder tell generated values from configured routing ones.
+    Recording is additive: the builder records the token-derived names first
+    and a later per-actor grant value (the Slack channel policy) afterwards.
+    """
+
+    names = {key for key in keys if isinstance(key, str) and key}
+    recorded = _recorded_env_key_set(
+        connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY)
+    )
+    merged = set(recorded or ())
+    merged.update(names)
+    connection[OAUTH_CREDENTIAL_ENV_KEYS_KEY] = sorted(merged)
+
+
 def _stdio_non_secret_env_pairs(
-    env: object, dispatcher_env_keys: object = None
+    env: object,
+    dispatcher_env_keys: object = None,
+    oauth_credential_env_keys: object = None,
 ) -> list[list[str]] | None:
     """Non-secret env pairs that select a stdio destination.
 
@@ -315,14 +362,22 @@ def _stdio_non_secret_env_pairs(
     across a destination edit.
 
     Only the env names in ``dispatcher_env_keys``
-    (:data:`DISPATCHER_ENV_KEYS_KEY`) are skipped, and they are skipped because
-    the dispatcher wrote their effective value for this connection -- not
-    because of how they are spelled. A row-owned value of a name the dispatcher
-    also uses (``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` kept below the parent budget,
-    a custom row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, ``XAGENT_MCP_CALLER_ID``
-    on a connection no caller id was written to) is connector configuration and
+    (:data:`DISPATCHER_ENV_KEYS_KEY`) are skipped because the dispatcher wrote
+    their effective value for this connection -- not because of how they are
+    spelled. A row-owned value of a name the dispatcher also uses
+    (``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` kept below the parent budget, a custom
+    row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, ``XAGENT_MCP_CALLER_ID`` on a
+    connection no caller id was written to) is connector configuration and
     stays in the proof; editing it must change the identity. Without recorded
     provenance every entry is bound.
+
+    The env names in ``oauth_credential_env_keys``
+    (:data:`OAUTH_CREDENTIAL_ENV_KEYS_KEY`) are skipped for the same
+    provenance reason: the config builder generated their value from the
+    user's OAuth credential or grant, so they belong to the credential and not
+    to the destination. That provenance is what keeps a token rotation equal
+    when an admin-defined ``env_mapping`` named the generated value without a
+    credential marker. A malformed provenance set returns ``None``.
 
     Explicit credentials stay out of the proof: the catalog's bare
     ``COSMOS_KEY``, ``*_API_KEY``, ``*_ACCESS_KEY``, ``*_AUTH_KEY``,
@@ -352,8 +407,11 @@ def _stdio_non_secret_env_pairs(
         return []
     if not isinstance(env, Mapping):
         return None
-    injected = _dispatcher_env_key_set(dispatcher_env_keys)
+    injected = _recorded_env_key_set(dispatcher_env_keys)
     if injected is None:
+        return None
+    generated = _recorded_env_key_set(oauth_credential_env_keys)
+    if generated is None:
         return None
     pairs: list[list[str]] = []
     for key, value in env.items():
@@ -361,7 +419,7 @@ def _stdio_non_secret_env_pairs(
             return None
         if not isinstance(value, str):
             return None
-        if key in injected:
+        if key in generated or key in injected:
             continue
         role = _classify_stdio_env_key(key)
         if role == "exclude_credential":
@@ -379,6 +437,7 @@ def _stdio_connection_identity(
     cwd: object,
     env: object,
     dispatcher_env_keys: object = None,
+    oauth_credential_env_keys: object = None,
 ) -> str | None:
     """Canonical, non-secret identity of a stdio connection.
 
@@ -421,7 +480,9 @@ def _stdio_connection_identity(
             return None
     else:
         return None
-    non_secret_env = _stdio_non_secret_env_pairs(env, dispatcher_env_keys)
+    non_secret_env = _stdio_non_secret_env_pairs(
+        env, dispatcher_env_keys, oauth_credential_env_keys
+    )
     if non_secret_env is None:
         return None
     return json.dumps(
@@ -432,27 +493,40 @@ def _stdio_connection_identity(
 
 
 def builtin_oauth_launcher_identity(connection: object) -> str | None:
-    """Digest of the launcher a catalog OAuth app resolves to.
+    """Digest of the launcher and routing a catalog OAuth app resolves to.
 
     The standing allow-rule shortcut for a builtin OAuth connection is
     ``builtin:<app_id>``, which is only sound while the app id determines the
-    launcher. A code-owned catalog definition guarantees that; an
+    connection. A code-owned catalog definition guarantees that; an
     admin-defined one does not, because ``POST /admin/mcp/apps`` and
-    ``PATCH /admin/mcp/apps/{id}`` can edit its ``command`` and ``args`` while
-    its id stays the same. For those, the config builder stamps this digest
-    next to the app id so an edited launcher is a different fingerprint and the
-    old approval is refused.
+    ``PATCH /admin/mcp/apps/{id}`` can edit its ``command``, ``args``, ``cwd``
+    and the configured routing environment (``env_mapping`` destination values
+    and ``static_env``) while its id stays the same (see
+    ``web/api/admin_mcp.py``). For those, the config builder stamps this digest
+    next to the app id so any such edit is a different fingerprint and the old
+    approval is refused.
 
-    The digest covers exactly the launcher an OAuth connection runs --
-    ``command``, the ordered ``args`` and ``cwd`` -- not the generated
-    credential, proxy or task-directory environment. Those values are not
-    connector configuration: a token rotation must keep an approval, and a
-    deployment's proxy or a task's file allowlist must not make the identity
-    depend on which replica or task computed it.
+    The digest covers the launcher an OAuth connection runs -- ``command``, the
+    ordered ``args`` and ``cwd`` -- together with the effective non-secret
+    routing ``env`` values that select its destination. It does **not** cover
+    the generated credential, proxy or task-directory environment, because
+    those are not connector configuration: a token rotation must keep an
+    approval, and a deployment's proxy or a task's file allowlist must not make
+    the identity depend on which replica or task computed it. Two provenances
+    do that exclusion: :data:`OAUTH_CREDENTIAL_ENV_KEYS_KEY` names the env
+    values the builder generated from the user's credential/grant, and
+    :data:`DISPATCHER_ENV_KEYS_KEY` names the values the host wrote for this
+    connection. Any remaining env name is classified like the stdio identity:
+    an explicit credential is excluded, a destination is bound, and an
+    unclassified bare ``*_KEY`` withholds the proof.
 
-    ``None`` means the launcher cannot be established (missing/blank
-    ``command``, malformed ``args``/``cwd``, or a value strict UTF-8 cannot
-    encode), so the caller must withhold the reusable proof instead of guessing.
+    ``None`` means the launcher cannot be established: missing/blank
+    ``command``, malformed ``args``/``cwd``/``env``/provenance, an unclassified
+    bare ``*_KEY`` in the configured env, a value strict UTF-8 cannot encode,
+    or an ``env`` populated without both provenance markers (nothing then
+    distinguishes a generated credential or host-written value from configured
+    routing, so the caller must withhold the reusable proof instead of
+    guessing).
     """
 
     if not isinstance(connection, Mapping):
@@ -460,8 +534,23 @@ def builtin_oauth_launcher_identity(connection: object) -> str | None:
     command = connection.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
+    env = connection.get("env")
+    if isinstance(env, Mapping) and env:
+        # An OAuth transport config with env values must carry the builder's
+        # provenance for both kinds of non-routing value. Without it a value
+        # could be either a generated credential, a host-written runtime value
+        # or configured routing; no reusable proof is safe.
+        if OAUTH_CREDENTIAL_ENV_KEYS_KEY not in connection:
+            return None
+        if DISPATCHER_ENV_KEYS_KEY not in connection:
+            return None
     launch = _stdio_connection_identity(
-        command, connection.get("args"), connection.get("cwd"), None
+        command,
+        connection.get("args"),
+        connection.get("cwd"),
+        env,
+        connection.get(DISPATCHER_ENV_KEYS_KEY),
+        connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY),
     )
     if launch is None:
         return None
@@ -523,17 +612,29 @@ def mcp_adapter_connection_fingerprint(
     spelling. ``DISPATCHER_ENV_KEYS_KEY`` lists the names whose effective value
     the host wrote for this connection (the caller id, the Jira Ticket file
     allowlist on the verified Jira Ticket connector, the output budget when the
-    mirror replaced a row's value); exactly those names stay out of the proof,
-    because they describe the dispatching runtime rather than the connector's
-    destination and a host recomputing the proof from its stored row cannot see
-    them. A connector-owned value that merely shares one of those names -- a
-    custom row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, or
+    mirror replaced a row's value, the OAuth launcher's proxy/TLS/task-directory
+    variables); exactly those names stay out of the proof, because they describe
+    the dispatching runtime rather than the connector's destination and a host
+    recomputing the proof from its stored row cannot see them. A
+    connector-owned value that merely shares one of those names -- a custom
+    row's ``XAGENT_JIRA_FILE_ALLOWED_DIRS``, or
     ``XAGENT_TOOL_MAX_OUTPUT_LENGTH`` set below the parent budget and therefore
     preserved -- is bound like any other destination, so editing it changes the
     identity. A connection with no recorded provenance binds every env entry it
     carries; malformed provenance withholds the proof. Any other
     ``XAGENT_``-prefixed entry is connector-owned in the same way: a custom
     row's ``XAGENT_CUSTOM_BASE_URL`` or ``XAGENT_STORE_TENANT`` is bound.
+
+    Generated OAuth credentials are excluded the same way.
+    ``OAUTH_CREDENTIAL_ENV_KEYS_KEY`` lists the env names whose effective value
+    the config builder generated from the user's OAuth token, grant or secret
+    field (the ``env_mapping`` ``access_token`` entries, a Composio grant, the
+    Slack actor grant policy); exactly those stay out of the proof even when
+    their names carry no credential marker, so an admin-defined ``env_mapping``
+    that names a token ``SESSION`` keeps the proof across a rotation while a
+    configured destination value -- an ``env_mapping`` ``instance_url`` entry
+    or a ``static_env`` routing value -- changes it. A name recorded by both
+    provenances is excluded; malformed provenance withholds the proof.
 
     The endpoint and launch strings themselves are hashed **verbatim**, so a
     credential embedded in the endpoint (``user:password@host`` or a ``?token=``
@@ -550,17 +651,23 @@ def mcp_adapter_connection_fingerprint(
       builder also stamps ``BUILTIN_OAUTH_LAUNCHER_KEY`` with
       :func:`builtin_oauth_launcher_identity`; the fingerprint is then
       ``builtin:<app_id>@<launcher digest>``, so editing the app's
-      ``command``/``args`` without changing its id produces a different value
-      and the earlier approval is refused rather than reused. A stamped app id
-      whose launcher value is ``None`` or malformed withholds the proof.
+      ``command``/``args``/``cwd`` or a non-secret routing ``env`` value
+      without changing its id produces a different value and the earlier
+      approval is refused rather than reused. The builder excludes the env
+      values it generated from the user's OAuth credential/grant
+      (``OAUTH_CREDENTIAL_ENV_KEYS_KEY``) and the ones the host wrote for the
+      connection (``DISPATCHER_ENV_KEYS_KEY``) by recorded provenance, so a
+      token rotation or a task-directory change keeps the proof. An ``env``
+      without that provenance is unprovable. A stamped app id whose launcher
+      value is ``None`` or malformed withholds the proof.
     * Every other connection hashes the active transport plus its endpoint (a
       remote ``url``) or canonical stdio identity. Missing or malformed
       transport/endpoint/launch evidence -- including stdio ``args`` that are
       not a list/tuple of strings, an ``env`` that is not a mapping of strings,
-      malformed dispatcher-env provenance, an ``env`` name that is an
-      unclassified bare ``*_KEY``, and any stdio value strict UTF-8 cannot
-      encode (a filesystem surrogate) -- returns ``None`` so callers fail closed
-      to one-time approval instead of raising on the evidence.
+      malformed dispatcher-env or OAuth-credential provenance, an ``env`` name
+      that is an unclassified bare ``*_KEY``, and any stdio value strict UTF-8
+      cannot encode (a filesystem surrogate) -- returns ``None`` so callers
+      fail closed to one-time approval instead of raising on the evidence.
 
     A consumer that computes this identity from a stored connector row instead
     of the connection the adapter actually dispatches on must use the same
@@ -585,8 +692,11 @@ def mcp_adapter_connection_fingerprint(
     at all, so there are no production-frozen earlier values to migrate and no
     released layout this one replaces. The v1 input is exactly
     ``<transport>\\n<endpoint-or-identity>``: a remote transport hashes its
-    ``url``, a builtin OAuth connection reports the ``builtin:`` value above,
-    and stdio hashes the canonical JSON array of ``command``, ordered ``args``,
+    ``url``, a builtin OAuth connection reports the ``builtin:`` value above
+    (the mutable form's digest hashes the same canonical JSON array from
+    ``builtin_oauth_launcher_identity``: ``command``, ordered ``args``,
+    ``cwd`` and the ordered effective non-secret routing env pairs), and
+    stdio hashes the canonical JSON array of ``command``, ordered ``args``,
     ``cwd`` and ordered non-secret env pairs documented above. The two
     ``builtin:`` forms are distinct opaque values compared by equality; a host
     must not parse them, and it must treat any other layout as unknown.
@@ -596,10 +706,11 @@ def mcp_adapter_connection_fingerprint(
     to one-time approval instead of comparing it as equal. The staged SaaS
     ledger (``xorbitsai/xagent-saas#4218``) must implement this v1 algorithm
     exactly -- active transport selection, the same stdio fields, the same
-    credential and catalog-destination roles, the same dispatcher-env
-    provenance exclusions, the same ``builtin:`` forms with the mutable
-    launcher binding, and the same ``None`` withholding for an unclassified
-    bare ``*_KEY`` -- before it
+    credential and catalog-destination roles, the same dispatcher-env and
+    OAuth-credential provenance exclusions, the same ``builtin:`` forms with
+    the mutable launcher-and-routing binding (including withholding the proof
+    when that provenance is absent), and the same ``None`` withholding for an
+    unclassified bare ``*_KEY`` -- before it
     enables standing rules, and must carry the same proof in the durable rule
     subject it remembers and looks up (its ``gate_tool_key`` /
     ``stable_connector_key``), not only in the comparison value. This is a
@@ -622,10 +733,8 @@ def mcp_adapter_connection_fingerprint(
         fingerprint = f"builtin:{app_id}"
         if BUILTIN_OAUTH_LAUNCHER_KEY in connection:
             launcher = connection.get(BUILTIN_OAUTH_LAUNCHER_KEY)
-            if (
-                not isinstance(launcher, str)
-                or len(launcher) != 64
-                or any(character not in "0123456789abcdef" for character in launcher)
+            if not isinstance(launcher, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", launcher
             ):
                 # The builder could not establish the mutable launcher, or the
                 # stamp is malformed. Neither proves which process runs.
@@ -647,6 +756,7 @@ def mcp_adapter_connection_fingerprint(
             connection.get("cwd"),
             connection.get("env"),
             connection.get(DISPATCHER_ENV_KEYS_KEY),
+            connection.get(OAUTH_CREDENTIAL_ENV_KEYS_KEY),
         )
         if connection_identity is None:
             return None

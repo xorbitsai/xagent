@@ -26,9 +26,10 @@ reuse an approval across a destination edit.
 Env values the dispatcher itself wrote for the connection stay excluded by
 **provenance**, recorded in the connection's `dispatcher_env_keys` metadata:
 the caller id, the Jira Ticket file allowlist on the verified Jira Ticket
-connector, and the output budget when the loader replaced a row's value. A
-connector-owned value of the same name is bound like any other destination --
-a custom row's `XAGENT_JIRA_FILE_ALLOWED_DIRS`, or a
+connector, the output budget when the loader replaced a row's value, and the
+OAuth launcher's proxy, TLS, file-allowlist and task-output-directory
+variables. A connector-owned value of the same name is bound like any other
+destination -- a custom row's `XAGENT_JIRA_FILE_ALLOWED_DIRS`, or a
 `XAGENT_TOOL_MAX_OUTPUT_LENGTH` the row set below the parent budget (which the
 loader preserves) -- so editing it changes the identity. A connection built
 without that metadata binds every env entry it carries; malformed metadata
@@ -40,9 +41,25 @@ identity. An explicitly configured `PATH` belongs to the connector row and
 stays in the digest. Remote transports still hash `url`. A builtin OAuth
 connection reports `builtin:<catalog app_id>` while its catalog definition is
 code-owned (its launcher comes from the builtin registry and cannot change
-under the same id). An admin-defined catalog app can edit its `command` and
-`args` without changing its id, so its proof also binds the resolved launcher
-and reports `builtin:<app_id>@<launcher digest>`.
+under the same id). An admin-defined catalog app can edit its `command`,
+`args`, `cwd` and the routing values forwarded from its `env_mapping` and
+`static_env` without changing its id, so its proof also binds the resolved
+launcher and that effective non-secret routing environment and reports
+`builtin:<app_id>@<launcher digest>`.
+
+Generated OAuth credentials are excluded by the same kind of recorded
+provenance, in the connection's `oauth_credential_env_keys` metadata: the env
+names whose effective value the config builder produced from the user's OAuth
+token, grant or other secret field (`env_mapping` `access_token` entries, a
+Composio grant, the Slack actor grant policy). They stay out of the proof
+regardless of spelling, so an admin-defined `env_mapping` may call its token
+`SESSION` and a rotation still keeps the identity, while a non-secret routing
+value (`env_mapping` `instance_url`, a Zoho Desk data center/org id, a
+`static_env` routing value) is bound and editing it changes the proof. A
+configured value that overwrites a generated one takes ownership back. When
+either provenance cannot be established for a populated env -- the metadata is
+absent or malformed -- the mutable launcher digest is withheld (`None`) and the
+call stays on one-time approval.
 
 ## v1 format
 
@@ -64,16 +81,22 @@ one-time approval path. A value strict UTF-8 cannot encode (a filesystem
 surrogate) also returns `None` instead of raising.
 
 The launcher identity of an admin-defined builtin OAuth app is the same
-canonical JSON array with the env slot empty:
-`sha256(json.dumps([command, args, cwd, []], ensure_ascii=False,
-separators=(",", ":")).encode("utf-8"))`, hex encoded. It covers the launcher
-only: the generated access token, the deployment's proxy and TLS variables and
-the task's file directories are not connector configuration, so a token
-rotation keeps the approval and a task directory change does not churn it. The
-`builtin:` value is opaque to a host: compare it by equality, never parse it. A
-stamped app id whose launcher value is `None` (missing/blank `command`,
-malformed `args`/`cwd`, or a value strict UTF-8 cannot encode) withholds the
-proof entirely.
+canonical JSON array with the effective non-secret routing env pairs in the
+env slot: `sha256(json.dumps([command, args, cwd, [[env_key, env_value], ...]],
+ensure_ascii=False, separators=(",", ":")).encode("utf-8"))`, hex encoded.
+`command`, `args`, and `cwd` select the process; the env pairs are the
+`env_mapping` destination values and `static_env` routing values, ordered by
+key. The generated credential values (recorded in `oauth_credential_env_keys`)
+and the host-written runtime values (recorded in `dispatcher_env_keys`) are
+excluded by provenance, not by name, so a token rotation, a proxy/TLS change or
+a task directory change keeps the approval. A configured value that overwrites
+a generated one is bound as configuration. If a populated env lacks either
+provenance marker, the launcher identity is `None` and the proof is withheld.
+The `builtin:` value is opaque to a host: compare it by equality, never parse
+it. A stamped app id whose launcher value is `None` (missing/blank `command`,
+malformed `args`/`cwd`/`env`/provenance, an unclassified bare `*_KEY` in the
+configured env, a value strict UTF-8 cannot encode, or a populated env without
+the provenance markers) withholds the proof entirely.
 
 ## Upgrade and consumer alignment
 
@@ -89,10 +112,13 @@ proof entirely.
   hash the stdio `command`, ordered `args`, `cwd` and the same connector-owned
   non-secret `env` pairs with the same credential and catalog-destination
   rules, skip exactly the names recorded in the connection's
-  `dispatcher_env_keys` (binding a row-owned value of the same name), return
-  `None` for an unclassified bare `*_KEY` or malformed provenance, honour both
-  `builtin:` forms, and keep failing closed while it does not. Prefer the
-  shared helper
+  `dispatcher_env_keys` (binding a row-owned value of the same name) and the
+  generated credential names recorded in `oauth_credential_env_keys`, return
+  `None` for an unclassified bare `*_KEY`, for malformed provenance, or when a
+  populated env lacks either provenance marker, and honour both `builtin:`
+  forms including the admin-defined form's effective non-secret routing env
+  (withholding its proof when that provenance is unavailable). Keep failing
+  closed while it does not. Prefer the shared helper
   `xagent.core.tools.adapters.vibe.connector_runtime.mcp_adapter_connection_fingerprint`
   over a second encoder: hashing the stored server row alone misses those
   per-user values and sends even unchanged calls back to one-time approval.

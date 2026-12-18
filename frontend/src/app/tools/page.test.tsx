@@ -336,7 +336,7 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
       expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
     })
 
-    it("drops the team status once the list is read again without a team", async () => {
+    it("keeps only the known team connectors closed once the list is read again without a team", async () => {
       installQueues([], [answer({ "mcp:9": entry(true, false), "mcp:10": entry(false) })])
       const { rerender } = render(<ToolsPage />)
       await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.teamTool")).toBeInTheDocument())
@@ -346,23 +346,24 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
 
       authValue.inTeam = false
       rerender(<ToolsPage />)
+      await list.finish(servers())
+
       fireEvent.click(screen.getByText("Records MCP"))
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
-
-      await list.finish(servers())
-      fireEvent.click(screen.getByText("Records MCP"))
+      fireEvent.click(screen.getByText("Mail MCP"))
       const dialog = within(await screen.findByRole("dialog"))
-      expect(dialog.getByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeInTheDocument()
+      expect(dialog.queryByText("tools.mcp.sharing.private")).not.toBeInTheDocument()
     })
 
     it("does not carry the labels over to another viewer", async () => {
-      const firstViewer = authValue.user
+      const original = authValue.user
       installQueues([], [answer({ "mcp:9": entry(true), "mcp:10": entry(false) }), noAnswer()])
-      const { rerender } = render(<ToolsPage />)
-      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
-
       try {
-        authValue.user = { ...firstViewer, id: "2" } as typeof firstViewer
+        authValue.user = { ...original, id: "1" } as typeof original
+        const { rerender } = render(<ToolsPage />)
+        await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+        authValue.user = { ...original, id: "2" } as typeof original
         authValue.inTeam = false
         rerender(<ToolsPage />)
         authValue.inTeam = true
@@ -371,7 +372,7 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
         await waitFor(() => expect(statusRequests()).toHaveLength(2))
         expect(card("Records MCP").getByText("tools.mcp.sharing.private")).toBeInTheDocument()
       } finally {
-        authValue.user = firstViewer
+        authValue.user = original
       }
     })
   })
@@ -1228,4 +1229,89 @@ it("groups search provider configuration with Web Tools rather than Basic Tools"
   fireEvent.click(screen.getByRole("tab", { name: "Web Tools" }))
   expect(screen.getByText("Tavily Search Configuration")).toBeInTheDocument()
   expect(screen.getByText("api_call")).toBeInTheDocument()
+})
+
+describe("ToolsPage delete readiness follows the connector list it was read for", () => {
+  const entry = (shared: boolean, is_owner = true) => ({ shared, is_owner, needs_config: false })
+  function deferred() {
+    let resolve!: (r: Response) => void
+    const promise = new Promise<Response>((r) => { resolve = r })
+    return { promise, resolve }
+  }
+  function statusCalls() {
+    return apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))
+  }
+  const teamOnly = () => officialMcpServer({ id: 11, name: "Team Stdio", transport: "stdio", transport_display: "stdio", can_edit_global: true })
+  function install(lists: Array<Promise<Response>>, statuses: Array<Promise<Response>>, defaultList: () => MCPServer[]) {
+    apiRequestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/tools/available")) return jsonResponse({ tools: [] })
+      if (url.endsWith("/api/mcp/servers")) return lists.shift() ?? jsonResponse(defaultList())
+      if (url.endsWith("/api/connectors/status")) return statuses.shift() ?? jsonResponse({}, 503)
+      if (url.endsWith("/api/connectors/mcp/10/share")) return jsonResponse({})
+      if (url.endsWith("/api/tools/configurable")) return jsonResponse({ tools: [] })
+      if (url.endsWith("/api/tools/sql-connections")) return jsonResponse({ connections: [] })
+      if (url.endsWith("/api/mcp/servers/11")) return jsonResponse({
+        id: 11, user_id: 2, name: "Team Stdio", transport: "stdio", description: "", config: { command: "run", args: [] },
+        user_env: null, runtime_input_schema: null, runtime_bindings: null, allow_delegated_authorization: false,
+        can_edit_global: true, signed_uploads: null, signed_uploads_error: null,
+      })
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? ""}`)
+    })
+  }
+  async function shareMail() {
+    fireEvent.click(screen.getByText("Mail MCP"))
+    const dialog = within(await screen.findByRole("dialog"))
+    fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.sharing.share" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  }
+  beforeEach(() => { authValue.inTeam = true })
+  afterEach(() => { authValue.inTeam = true })
+
+  // An older read can settle after a reload has queued the new list but
+  // before the effect for that list cleans the older read up.
+  it("does not mark an unchecked list ready from an older read that settles before cleanup", async () => {
+    const before = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+    const after = () => [...before(), teamOnly()]
+    const list2 = deferred()
+    const readA = deferred()
+    install([Promise.resolve(jsonResponse(before())), list2.promise],
+      [readA.promise, Promise.resolve(jsonResponse({}, 503))], after)
+    render(<ToolsPage />)
+    await waitFor(() => expect(statusCalls()).toHaveLength(1))
+    await shareMail()
+    await act(async () => {
+      list2.resolve(jsonResponse(after()))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      readA.resolve(jsonResponse({ "mcp:9": entry(true), "mcp:10": entry(false) }))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    })
+    await waitFor(() => expect(statusCalls()).toHaveLength(2))
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    fireEvent.click(screen.getByText("Team Stdio"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
+  })
+
+  it("hides delete when the older read settles before the list reload", async () => {
+    const before = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+    const after = () => [...before(), teamOnly()]
+    const list2 = deferred()
+    const readA = deferred()
+    install([Promise.resolve(jsonResponse(before())), list2.promise],
+      [readA.promise, Promise.resolve(jsonResponse({}, 503))], after)
+    render(<ToolsPage />)
+    await waitFor(() => expect(statusCalls()).toHaveLength(1))
+    await shareMail()
+    await act(async () => {
+      readA.resolve(jsonResponse({ "mcp:9": entry(true), "mcp:10": entry(false) }))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      list2.resolve(jsonResponse(after()))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    })
+    await waitFor(() => expect(statusCalls()).toHaveLength(2))
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    fireEvent.click(screen.getByText("Team Stdio"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
+  })
 })

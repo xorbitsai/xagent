@@ -146,7 +146,11 @@ function ToolsPageContent() {
   const [tools, setTools] = useState<Tool[]>([])
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([])
   const [connectorStatus, setConnectorStatus] = useState<Record<string, { shared: boolean; is_owner: boolean; needs_config: boolean }>>({})
-  const [isConnectorStatusLoaded, setIsConnectorStatusLoaded] = useState(false)
+  // The connector list the status was last read for. Delete waits until that
+  // is the list on screen, so a read for an earlier list never vouches for a
+  // later one, whichever order their answers arrive in.
+  const [statusCheckedList, setStatusCheckedList] = useState<MCPServer[] | null>(null)
+  const isConnectorStatusLoaded = statusCheckedList === mcpServers
   const [configurableTools, setConfigurableTools] = useState<ConfigurableTool[]>([])
   const [sqlConnections, setSqlConnections] = useState<SqlConnectionItem[]>([])
   const [isLoading, setIsLoading] = useState(false)
@@ -192,10 +196,15 @@ function ToolsPageContent() {
 
   const { t, tDynamic } = useI18n()
   const { user, inTeam } = useAuth()
-  // While no team is known, a status read for an earlier connector list does
-  // not apply. It is kept, because an access token refresh also reports no team
-  // until the team has been read again.
-  const shownConnectorStatus = inTeam || isConnectorStatusLoaded ? connectorStatus : {}
+  // While no team is known, a status read for an earlier connector list only
+  // keeps the team connectors it found the viewer does not own, so their cards
+  // stay closed; an access token refresh also reports no team until the team
+  // has been read again. The rest of that read is not shown for the new list.
+  const shownConnectorStatus = inTeam || isConnectorStatusLoaded
+    ? connectorStatus
+    : Object.fromEntries(
+        Object.entries(connectorStatus).filter(([, status]) => status?.shared && status.is_owner !== true),
+      )
   const { getAppIcon, apps: catalogApps } = useMcpApps()
   const isAdmin = Boolean(user?.is_admin)
 
@@ -272,7 +281,7 @@ function ToolsPageContent() {
         const status = await response.json()
         if (!isLatest) return
         setConnectorStatus(status)
-        setIsConnectorStatusLoaded(true)
+        setStatusCheckedList(mcpServers)
       } catch (error) {
         console.error("Failed to load connector status:", error)
       }
@@ -333,10 +342,9 @@ function ToolsPageContent() {
       const response = await apiRequest(`${getApiUrl()}/api/mcp/servers`)
       if (response.ok) {
         const servers = await response.json()
-        setMcpServers(servers)
         // A new list, or a connector changed since the last read, has to be
-        // checked again before Delete is offered.
-        setIsConnectorStatusLoaded(false)
+        // checked again before Delete is offered (see statusCheckedList).
+        setMcpServers(servers)
       }
     } catch (error) {
       console.error("Failed to load MCP servers:", error)

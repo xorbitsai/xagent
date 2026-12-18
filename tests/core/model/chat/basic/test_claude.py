@@ -6,6 +6,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from xagent.core.model.chat.basic.claude import (
+    DEFAULT_CLAUDE_MODEL,
     ClaudeLLM,
     _anthropic_input_usage,
     _fix_pydantic_schema_for_claude,
@@ -34,6 +35,68 @@ class TestClaudeLLM:
     def llm(self, claude_llm_config):
         """Fixture providing Claude LLM instance."""
         return ClaudeLLM(**claude_llm_config)
+
+    def test_default_model_is_not_retired(self):
+        llm = ClaudeLLM(api_key="test-key")
+        assert llm.model_name == DEFAULT_CLAUDE_MODEL
+        assert "claude-3-5-sonnet" not in llm.model_name
+
+    @pytest.mark.asyncio
+    async def test_default_model_request_omits_rejected_params(self, mocker):
+        llm = ClaudeLLM(api_key="test-key")
+        client = mocker.AsyncMock()
+        client.messages.create.return_value = SimpleNamespace(
+            stop_reason="end_turn",
+            content=[SimpleNamespace(type="text", text="Done")],
+            usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+        )
+        llm._client = client
+
+        await llm.chat(
+            [{"role": "user", "content": "hi"}],
+            temperature=0.1,
+            thinking={"type": "enabled", "budget_tokens": 2048},
+        )
+
+        kwargs = client.messages.create.call_args.kwargs
+        assert kwargs["model"] == DEFAULT_CLAUDE_MODEL
+        assert "temperature" not in kwargs
+        assert kwargs["thinking"] == {"type": "adaptive"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("model_name", "expected"),
+        [
+            ("claude-sonnet-5-5", {"type": "between_tools"}),
+            ("claude-opus-5-5", None),
+            ("claude-sonnet-4-5", {"type": "disabled"}),
+        ],
+    )
+    async def test_disabled_thinking_and_sampling_kwargs_per_model(
+        self, mocker, model_name, expected, stream
+    ):
+        llm = ClaudeLLM(model_name=model_name, api_key="test-key")
+        client = mocker.AsyncMock()
+        # Only the request matters here, so stop right after it is built
+        client.messages.create.side_effect = ValueError("stop")
+        llm._client = client
+        messages = [{"role": "user", "content": "hi"}]
+        options = {"thinking": {"type": "disabled"}, "top_p": 0.5, "top_k": 5}
+
+        if stream:
+            # stream_chat reports the failure as an error chunk
+            async for _ in llm.stream_chat(messages, **options):
+                pass
+        else:
+            with pytest.raises(RuntimeError):
+                await llm.chat(messages, **options)
+
+        kwargs = client.messages.create.call_args.kwargs
+        assert kwargs.get("thinking") == expected
+        keeps_sampling = model_name == "claude-sonnet-4-5"
+        assert ("top_p" in kwargs) is keeps_sampling
+        assert ("top_k" in kwargs) is keeps_sampling
 
     @pytest.mark.asyncio
     async def test_auto_only_model_normalizes_required_tool_choice(self, mocker):

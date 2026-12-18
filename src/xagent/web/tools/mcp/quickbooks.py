@@ -183,7 +183,7 @@ class QuickBooksInvoiceLine(BaseModel):
     item_id: str = Field(description="Item (product or service) id, from query_items.")
     amount: float = Field(
         description=(
-            "Line total in currency (at most two decimal places); with a "
+            "Pre-tax line amount (at most two decimal places); with a "
             "quantity and unit price given it must equal their product."
         )
     )
@@ -753,6 +753,13 @@ def _invoice_lines(
     module. Each line's ``TaxCodeRef`` is sent only when the caller named a tax
     code the user confirmed; no code is ever invented here.
     """
+    # A gross amount cannot be submitted as a net line plus tax. Never
+    # silently reinterpret the approved amount or infer a tax rate.
+    if global_tax_calculation == "TaxInclusive":
+        raise ValueError(
+            "TaxInclusive invoices are unsupported. No invoice was created. "
+            "Ask the user to confirm tax-exclusive line amounts before proceeding."
+        )
     if not lines:
         raise ValueError("lines must hold at least one invoice line")
     body = []
@@ -1140,25 +1147,20 @@ def quickbooks_create_invoice(
     customer_id: from quickbooks_query_customers.
     lines: one or more lines, each with an item_id from quickbooks_query_items,
       its amount, and optionally quantity, unit_price, tax_code_id and a
-      description. amount is the approved line total in currency (at most two
-      decimal places) and is the only figure sent: QuickBooks books exactly
-      this amount. unit_price (at most seven decimal places, from Intuit's own
-      limit) is a check only -- it needs a quantity and must equal amount after
-      rounding to cents -- and is never sent, because QuickBooks would
-      otherwise recompute the line from it and could book another total.
-      tax_code_id is the id of the TaxCode the user confirmed for that line
-      (there is no tool here to look one up); omit it to let QuickBooks use the
-      item's own tax setting.
+      description. amount is the approved pre-tax line amount in currency
+      (at most two decimal places). With unit_price, provide quantity too.
+      Their product rounded to cents must match amount. Only amount and
+      quantity are sent to avoid recalculation from unit_price.
+      tax_code_id is the company tax code confirmed by the user for this
+      line. Do not guess a tax code.
     txn_date, due_date: YYYY-MM-DD; the due date defaults to the customer's
       payment terms.
     doc_number: the invoice number; QuickBooks numbers it when omitted.
     private_note: a note for the company only (not shown to the customer).
     bill_email: the address the invoice is emailed to, when it is sent.
-    global_tax_calculation: whether the line amounts already include tax:
-      "TaxExcluded" (QuickBooks' own default), "TaxInclusive" (the amounts are
-      gross, as the customer sees them) or "NotApplicable" (no tax at all, so
-      no line may name a tax code). Confirm the basis with the user before
-      choosing anything but the default.
+    global_tax_calculation: "TaxExcluded" (default) or "NotApplicable"
+      (no tax codes). TaxInclusive is unsupported. Never use a tax-inclusive
+      total as a pre-tax amount or change the tax basis without confirmation.
     request_id: an idempotency key. One is generated per call and appears in
       this answer -- with the result, and in a failure's message. That answer is
       the only place it appears: if it is lost on the way back, the generated

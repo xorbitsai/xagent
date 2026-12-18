@@ -1466,11 +1466,11 @@ def test_create_invoice_sends_the_confirmed_tax_basis_and_tax_code(composio):
                 description="Name badges",
             )
         ],
-        global_tax_calculation="TaxInclusive",
+        global_tax_calculation="TaxExcluded",
     )
 
     arguments = composio.arguments()
-    assert arguments["global_tax_calculation"] == "TaxInclusive"
+    assert arguments["global_tax_calculation"] == "TaxExcluded"
     assert arguments["lines"] == [
         {
             "DetailType": "SalesItemLineDetail",
@@ -1483,6 +1483,22 @@ def test_create_invoice_sends_the_confirmed_tax_basis_and_tax_code(composio):
             },
         }
     ]
+
+
+@pytest.mark.parametrize("tax_code_id", [None, "3"])
+def test_tax_inclusive_invoice_is_refused_before_dispatch(composio, tax_code_id):
+    line = quickbooks.QuickBooksInvoiceLine(
+        item_id="1", amount=20, tax_code_id=tax_code_id
+    )
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [line], global_tax_calculation="TaxInclusive"
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "TaxInclusive" in result["message"]
+    assert composio.calls == []
 
 
 def test_create_invoice_omits_the_tax_basis_by_default(composio):

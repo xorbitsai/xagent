@@ -26,6 +26,7 @@ from xagent.web.models.actor_oauth_flow import ActorOAuthFlowState
 from xagent.web.models.mcp import UserMCPServer
 from xagent.web.models.oauth_provider import OAuthProvider
 from xagent.web.models.public_mcp import PublicMCPApp
+from xagent.web.models.user_oauth import UserOAuth
 
 from . import composio_web_start as web_start
 from . import test_composio_facebook_connect as facebook_connect
@@ -412,8 +413,23 @@ def test_a_successful_reconnect_replaces_the_old_connection(quickbooks):
     assert _begin_and_verify(db, user, Browser(), composio).status_code == 200
 
     (after,) = _grants(db)
-    assert after.provider_user_id == composio.created[-1] != old_account
-    assert after.id == before.id
+    # One grant, still the same owner's and still the app's, now bound to the
+    # account the second connect activated. Its row id is not part of the
+    # contract: a replaced-and-inserted row may or may not reuse one.
+    assert after.resource_owner_key == before.resource_owner_key == OWNER
+    assert after.user_id == before.user_id
+    assert (after.provider, after.token_type) == ("quickbooks", "composio")
+    assert after.access_token == after.provider_user_id == composio.created[-1]
+    assert after.access_token != old_account
+    assert (
+        db.query(UserOAuth)
+        .filter(
+            UserOAuth.user_id == after.user_id,
+            UserOAuth.resource_owner_key == OWNER,
+            UserOAuth.provider == "quickbooks",
+        )
+        .count()
+    ) == 1
     # The replaced Composio account is deleted once the new grant commits.
     assert f"/connected_accounts/{old_account}" in composio.paths("DELETE")
 
@@ -453,7 +469,6 @@ def test_the_launch_carries_only_the_composio_ids(monkeypatch):
         app_id="quickbooks",
         connected_account_id="ca_1",
         composio_user_id="xagent-user",
-        provider_user_id="ca_1",
     )
 
     assert env == {
@@ -486,7 +501,6 @@ def test_other_apps_get_no_company_id(monkeypatch):
         app_id="salesforce",
         connected_account_id="ca_1",
         composio_user_id="xagent-user",
-        provider_user_id="005Hs00000AbCdEFGH",
     )
 
     assert "QUICKBOOKS_REALM_ID" not in env

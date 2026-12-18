@@ -479,7 +479,6 @@ def _composio_grant_env(
     connected_account_id: str,
     composio_user_id: str | None,
     connected_accounts: tuple[ConnectedAccount, ...] = (),
-    provider_user_id: str | None = None,
 ) -> dict[str, str]:
     """Env for a Composio-backed grant, which replaces the launch config's
     env_mapping: the grant holds Composio ids, not a provider token.
@@ -491,7 +490,8 @@ def _composio_grant_env(
     exactly as before.
 
     QuickBooks needs nothing beyond those ids: its tools run on the connected
-    account itself, and it never reads a company id from the grant.
+    account itself, and it never reads a company id from the grant. No app
+    takes the grant's provider_user_id here.
 
     A grant that cannot be proxied raises _OAuthInstanceUrlRequired, so it is
     surfaced as unavailable/reconnect-required like a missing instance_url.
@@ -4579,7 +4579,6 @@ class WebToolConfig(BaseToolConfig):
         instance_url: str | None = None,
         grant_token_type: str | None = None,
         composio_accounts: tuple[ConnectedAccount, ...] = (),
-        provider_user_id: str | None = None,
     ) -> Dict[str, Any]:
         from ..models.user_oauth import COMPOSIO_TOKEN_TYPE
 
@@ -4600,7 +4599,6 @@ class WebToolConfig(BaseToolConfig):
                         connected_account_id=access_token,
                         composio_user_id=instance_url,
                         connected_accounts=composio_accounts,
-                        provider_user_id=provider_user_id,
                     )
                 )
                 # The subprocess runs on Composio's grant, so its tool calls are
@@ -5977,7 +5975,6 @@ class WebToolConfig(BaseToolConfig):
                         instance_url=legacy_token.instance_url,
                         grant_token_type=legacy_token.token_type,
                         composio_accounts=legacy_token.composio_accounts,
-                        provider_user_id=legacy_token.provider_user_id,
                     )
                     if serialized_slack_policy is not None:
                         transport_config.setdefault("env", {})[

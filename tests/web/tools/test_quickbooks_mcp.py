@@ -366,6 +366,8 @@ def test_create_invoice_maps_the_lines_and_dates(composio):
     assert composio.slugs == ["QUICKBOOKS_CREATE_INVOICE"]
     arguments = composio.arguments()
     assert arguments["customer_id"] == "58"
+    # QuickBooks discards ``Amount`` when ``UnitPrice`` is present and
+    # recomputes the line, so the approved total is sent on its own.
     assert arguments["lines"] == [
         {
             "DetailType": "SalesItemLineDetail",
@@ -374,7 +376,6 @@ def test_create_invoice_maps_the_lines_and_dates(composio):
             "SalesItemLineDetail": {
                 "ItemRef": {"value": "1"},
                 "Qty": 2,
-                "UnitPrice": 150.0,
             },
         }
     ]
@@ -987,7 +988,11 @@ def test_an_amount_with_sub_cent_precision_is_refused(composio):
     assert composio.calls == []
 
 
-def test_an_ordinary_fractional_line_is_sent_as_given(composio):
+def test_an_ordinary_fractional_line_keeps_its_amount_and_drops_the_price(
+    composio,
+):
+    """The unit price only checks the arithmetic; sending it would let
+    QuickBooks recompute the line (7-place rounding) away from the total."""
     composio.answer({"Invoice": {"Id": "145"}})
 
     result = _parsed(
@@ -1007,7 +1012,6 @@ def test_an_ordinary_fractional_line_is_sent_as_given(composio):
     assert line["SalesItemLineDetail"] == {
         "ItemRef": {"value": "1"},
         "Qty": 2,
-        "UnitPrice": 99.995,
     }
 
 
@@ -1048,11 +1052,9 @@ def test_a_line_that_rounds_away_from_its_amount_is_refused(composio):
     assert composio.calls == []
 
 
-def test_a_line_with_only_a_price_is_accepted(composio):
-    """Quantity without a price, or a price without a quantity, cannot be
-    cross-checked, so the amount stays authoritative."""
-    composio.answer({"Invoice": {"Id": "145"}})
-
+def test_a_unit_price_without_a_quantity_is_refused(composio):
+    """A price with nothing to multiply cannot check the approved total, so it
+    is an ambiguous input rather than a silent extra."""
     result = _parsed(
         quickbooks.quickbooks_create_invoice(
             "58",
@@ -1064,8 +1066,27 @@ def test_a_line_with_only_a_price_is_accepted(composio):
         )
     )
 
+    assert result["status"] == "error"
+    assert "lines[1].quantity" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_quantity_without_a_price_keeps_the_amount(composio):
+    """A quantity alone cannot contradict the amount; the amount is booked."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0, quantity=2)],
+        )
+    )
+
     assert result["status"] == "success"
-    assert composio.arguments()["lines"][0]["Amount"] == 10.0
+    assert composio.arguments()["lines"][0]["SalesItemLineDetail"] == {
+        "ItemRef": {"value": "1"},
+        "Qty": 2,
+    }
 
 
 # --- Bounded output (finding 4) ------------------------------------------------
@@ -1357,3 +1378,272 @@ def test_the_invoice_query_example_starts_with_where():
 
     assert "\"WHERE TxnDate >= '2026-01-01'" in doc
     assert '"TxnDate >=' not in doc
+
+
+# --- The booked total is the approved total (PR review, blocking 1) ------------
+
+
+def test_a_unit_price_at_the_providers_precision_is_validated_not_sent(composio):
+    """Intuit: a line with a ``UnitPrice`` has its ``Amount`` discarded and the
+    line recomputed at 7-decimal precision, so the price is a check only."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=37.37, quantity=1, unit_price=37.3749999
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "success"
+    line = composio.arguments()["lines"][0]
+    assert line["Amount"] == 37.37
+    assert "UnitPrice" not in line["SalesItemLineDetail"]
+
+
+def test_a_unit_price_beyond_the_providers_precision_is_refused(composio):
+    """37.37499999 has eight places, which QuickBooks would round to 37.375 and
+    then book as 37.38 -- not the approved 37.37."""
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=37.37, quantity=1, unit_price=37.37499999
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1].unit_price" in result["message"]
+    assert "seven decimal" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_line_never_carries_a_unit_price_even_with_whole_numbers(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    quickbooks.quickbooks_create_invoice(
+        "58",
+        [
+            quickbooks.QuickBooksInvoiceLine(
+                item_id="1", amount=300.0, quantity=2, unit_price=150.0
+            )
+        ],
+    )
+
+    assert composio.arguments()["lines"] == [
+        {
+            "DetailType": "SalesItemLineDetail",
+            "Amount": 300.0,
+            "SalesItemLineDetail": {"ItemRef": {"value": "1"}, "Qty": 2},
+        }
+    ]
+
+
+# --- Tax basis and per-line tax code (PR review, blocking 2) -------------------
+
+
+def test_create_invoice_sends_the_confirmed_tax_basis_and_tax_code(composio):
+    """The exact outbound payload: the approved total, no unit price, the
+    confirmed tax basis and the confirmed per-line tax code."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    quickbooks.quickbooks_create_invoice(
+        "58",
+        [
+            quickbooks.QuickBooksInvoiceLine(
+                item_id="1",
+                amount=20.0,
+                quantity=1,
+                unit_price=20.0,
+                tax_code_id="TAX",
+                description="Name badges",
+            )
+        ],
+        global_tax_calculation="TaxInclusive",
+    )
+
+    arguments = composio.arguments()
+    assert arguments["global_tax_calculation"] == "TaxInclusive"
+    assert arguments["lines"] == [
+        {
+            "DetailType": "SalesItemLineDetail",
+            "Amount": 20.0,
+            "Description": "Name badges",
+            "SalesItemLineDetail": {
+                "ItemRef": {"value": "1"},
+                "Qty": 1,
+                "TaxCodeRef": {"value": "TAX"},
+            },
+        }
+    ]
+
+
+def test_create_invoice_omits_the_tax_basis_by_default(composio):
+    """QuickBooks' own default is TaxExcluded, so the field is not sent."""
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    quickbooks.quickbooks_create_invoice(
+        "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+    )
+
+    arguments = composio.arguments()
+    assert "global_tax_calculation" not in arguments
+    assert "TaxCodeRef" not in arguments["lines"][0]["SalesItemLineDetail"]
+
+
+def test_a_tax_code_with_a_no_tax_basis_is_refused(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=10.0, tax_code_id="TAX"
+                )
+            ],
+            global_tax_calculation="NotApplicable",
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "global_tax_calculation" in result["message"]
+    assert "tax_code_id" in result["message"]
+    assert composio.calls == []
+
+
+@pytest.mark.parametrize("tax_code_id", ["", "   ", "TAX\n1"])
+def test_a_blank_or_malformed_tax_code_is_refused(composio, tax_code_id):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1", amount=10.0, tax_code_id=tax_code_id
+                )
+            ],
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "lines[1].tax_code_id" in result["message"]
+    assert composio.calls == []
+
+
+# --- Pagination that skips nothing (PR review, minor) --------------------------
+
+
+def test_a_clipped_invoice_page_reports_the_next_start_position(composio, monkeypatch):
+    """Advancing by the requested page size would skip rows the answer did not
+    carry, so the cursor follows the rows actually delivered."""
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "2000")
+    rows = [{"Id": str(i), "Memo": "x" * 100} for i in range(25)]
+    composio.answer(
+        {"QueryResponse": {"Invoice": rows, "startPosition": 1, "maxResults": 25}}
+    )
+
+    result = _parsed(
+        quickbooks.quickbooks_query_invoices(max_results=25, start_position=1)
+    )
+
+    delivered = len(result["rows"])
+    assert 0 < delivered < 25
+    assert result["next_start_position"] == 1 + delivered
+    assert f"Returned {delivered} of 25 rows" in result["message"]
+
+
+def test_a_full_invoice_page_reports_the_following_start_position(composio):
+    composio.answer({"QueryResponse": {"Invoice": [{"Id": "1"}, {"Id": "2"}]}})
+
+    result = _parsed(quickbooks.quickbooks_query_invoices(start_position=5))
+
+    assert result["next_start_position"] == 7
+    assert "truncated" not in result or result["truncated"] is False
+
+
+def test_an_invoice_page_with_no_room_says_to_retry_the_same_start(
+    composio, monkeypatch
+):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "200")
+    rows = [{"Id": str(i), "Memo": "x" * 400} for i in range(5)]
+    composio.answer(
+        {"QueryResponse": {"Invoice": rows, "startPosition": 26, "maxResults": 25}}
+    )
+
+    result = _parsed(
+        quickbooks.quickbooks_query_invoices(max_results=25, start_position=26)
+    )
+
+    assert result["rows"] == []
+    assert "next_start_position" not in result
+    assert "start_position 26" in result["message"]
+    assert "smaller" in result["message"]
+
+
+def test_a_custom_invoice_query_carries_no_cursor(composio):
+    """A clause replaces the convenience filters, so its own
+    STARTPOSITION/MAXRESULTS decide the page: a cursor computed from ours would
+    point at a page the query does not describe."""
+    composio.answer({"QueryResponse": {"Invoice": [{"Id": "1"}]}})
+
+    result = _parsed(
+        quickbooks.quickbooks_query_invoices(
+            query="WHERE TxnDate >= '2026-01-01'", start_position=5, max_results=2
+        )
+    )
+
+    assert result["status"] == "success"
+    assert "next_start_position" not in result
+
+
+def test_the_customer_page_hint_names_the_query_offset(composio, monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "2000")
+    rows = [{"Id": str(i), "DisplayName": "x" * 100} for i in range(25)]
+    composio.answer({"QueryResponse": {"Customer": rows}})
+
+    result = _parsed(quickbooks.quickbooks_query_customers("SELECT * FROM Customer"))
+
+    assert result["truncated"] is True
+    assert "STARTPOSITION" in result["message"]
+    assert "rows returned" in result["message"]
+
+
+# --- Query guidance and its outbound argument (PR review, minor) ---------------
+
+
+def test_query_invoices_sends_the_clause_it_documents(composio):
+    composio.answer({"QueryResponse": {"Invoice": []}})
+
+    quickbooks.quickbooks_query_invoices(
+        query="WHERE TxnDate >= '2026-01-01' ORDERBY TxnDate DESC"
+    )
+
+    assert composio.arguments() == {
+        "query": "WHERE TxnDate >= '2026-01-01' ORDERBY TxnDate DESC"
+    }
+
+
+def test_query_examples_do_not_imply_a_projection():
+    """QuickBooks returns every field whatever the SELECT list names."""
+    customers = quickbooks.quickbooks_query_customers.__doc__ or ""
+    items = quickbooks.quickbooks_query_items.__doc__ or ""
+
+    for doc in (customers, items):
+        assert "SELECT * FROM" in doc
+    assert "SELECT Id, " not in customers
+    assert "SELECT Id, " not in items
+    assert "every field" in customers.lower()
+
+
+def test_the_generated_request_id_is_only_known_from_this_answer():
+    """A lost stdio answer loses the generated key, so a caller that may need to
+    retry a write passes its own."""
+    doc = quickbooks.quickbooks_create_invoice.__doc__ or ""
+
+    assert "request_id" in doc
+    assert "lost" in doc.lower() or "never arrives" in doc.lower()

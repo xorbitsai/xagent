@@ -98,6 +98,11 @@ _MAX_ID_CHARS = 64
 # quantity and unit price may carry more, and the amount is checked against
 # them in currency (rounded half up), never adjusted silently.
 _CENT = Decimal("0.01")
+# Intuit documents ``UnitPrice`` at seven decimal places and ``Line.Amount`` at
+# two, and says a line that carries both has its Amount discarded: the line is
+# recomputed from the price at that precision and then rounded to cents before
+# tax. A price is therefore only ever a check on the amount here, never sent.
+_PRICE_QUANTUM = Decimal("0.0000001")
 # A "name"-shaped value: an id, a display name or a note that a model typed.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Everything but a line break or a tab, which a note may hold.
@@ -148,6 +153,10 @@ SummarizeColumnBy = Literal[
     "ProductsAndServices",
 ]
 InvoiceStatus = Literal["Paid", "Unpaid", "Overdue"]
+# Composio's documented values for the create-invoice ``global_tax_calculation``
+# input: whether the line amounts already include tax. Its default is
+# ``TaxExcluded``, which is what omitting the field asks for.
+TaxBasis = Literal["TaxExcluded", "TaxInclusive", "NotApplicable"]
 
 
 # What a failure established: Composio's own refusal proves nothing ran, and
@@ -179,7 +188,21 @@ class QuickBooksInvoiceLine(BaseModel):
         )
     )
     quantity: float | None = Field(default=None, description="Quantity billed.")
-    unit_price: float | None = Field(default=None, description="Price per unit.")
+    unit_price: float | None = Field(
+        default=None,
+        description=(
+            "Price per unit, at most seven decimal places and only with a "
+            "quantity: it is checked against amount but never sent, because "
+            "QuickBooks would recompute the line from it."
+        ),
+    )
+    tax_code_id: str | None = Field(
+        default=None,
+        description=(
+            "Id of the QuickBooks TaxCode the user confirmed for this line "
+            "(the company's own, e.g. 'TAX'). No tool here can look one up."
+        ),
+    )
     description: str | None = Field(
         default=None, description="Line text shown on the invoice."
     )
@@ -467,15 +490,27 @@ def _result(data: Any, **fields: Any) -> str:
     return success_with_capped_dict("result", data, extra_fields=fields or None)
 
 
-def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
+def _bounded_rows(
+    rows: list[Any],
+    hint: str,
+    *,
+    start_position: int | None = None,
+    **fields: Any,
+) -> tuple[str, int]:
     """The success envelope with ``rows``, bounded to the output limit.
 
     The rows are the answer, so a field that is bigger than the whole budget
     (a report's ``Header``, a query's echoed metadata) is dropped first, then
     the rows are halved down to one, then the remaining fields are dropped, and
-    only a budget that still cannot hold one row loses it. Every
-    answer is valid JSON that says what was left out, and the bound still
-    holds when no row fits at all: the last resort is the bare marker.
+    only a budget that still cannot hold one row loses it. Every answer is
+    valid JSON that says what was left out, and the bound still holds when no
+    row fits at all: the last resort is the bare marker.
+
+    ``start_position`` is the query's own first row. When it is known, the
+    answer carries ``next_start_position``: the row after the last one this
+    answer actually delivered, so advancing by a requested page size can never
+    skip the rows that did not fit. Returns the answer and how many rows it
+    delivered.
     """
     limit = get_tool_max_output_length()
     kept = rows
@@ -492,6 +527,13 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
         parts = []
         if len(kept) < len(rows):
             parts.append(f"Returned {len(kept)} of {len(rows)} rows.")
+        if start_position is not None and not kept and rows:
+            parts.append(
+                "None of them fit the output limit: retry start_position "
+                f"{start_position} with a smaller max_results."
+            )
+        elif start_position is not None and kept and len(kept) < len(rows):
+            parts.append("The next page starts at next_start_position.")
         if omitted:
             parts.append(f"Omitted oversized fields: {', '.join(omitted)}.")
         if parts:
@@ -505,6 +547,8 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
             "rows": kept,
             "truncated": bool(omitted) or len(kept) < len(rows),
         }
+        if start_position is not None and kept:
+            payload["next_start_position"] = start_position + len(kept)
         note = message()
         if note:
             payload["message"] = note
@@ -533,20 +577,26 @@ def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
     if len(response) > limit and kept:
         kept = []
         response = build()
-    if len(response) <= limit:
-        return response
-    # Nothing but the marker fits, so the rows go: still bounded, still valid
-    # JSON, and it still says what happened.
-    payload: dict[str, Any] = {"status": "success", "rows": [], "truncated": True}
-    note = message() or hint
-    while (
-        note
-        and len(json.dumps({**payload, "message": note}, ensure_ascii=False)) > limit
-    ):
-        note = note[: len(note) // 2]
-    if note:
-        payload["message"] = note
-    return json.dumps(payload, ensure_ascii=False)
+    if len(response) > limit:
+        # Nothing but the marker fits, so the rows go: still bounded, still
+        # valid JSON, and it still says what happened.
+        payload: dict[str, Any] = {"status": "success", "rows": [], "truncated": True}
+        note = message() or hint
+        while (
+            note
+            and len(json.dumps({**payload, "message": note}, ensure_ascii=False))
+            > limit
+        ):
+            note = note[: len(note) // 2]
+        if note:
+            payload["message"] = note
+        response = json.dumps(payload, ensure_ascii=False)
+    return response, len(kept)
+
+
+def _capped_rows(rows: list[Any], hint: str, **fields: Any) -> str:
+    """``_bounded_rows`` for an answer whose paging is not this connector's."""
+    return _bounded_rows(rows, hint, **fields)[0]
 
 
 def _query_answer(data: Any) -> tuple[str, list[Any], dict[str, Any]] | None:
@@ -572,13 +622,15 @@ def _query_answer(data: Any) -> tuple[str, list[Any], dict[str, Any]] | None:
     return entity, rows, {**outer, **paging}
 
 
-def _query_result(data: Any, hint: str) -> str:
+def _query_result(data: Any, hint: str, *, start_position: int | None = None) -> str:
     """A query answer with its records capped row by row."""
     answer = _query_answer(data)
     if answer is None:
         return _result(data)
     entity, rows, paging = answer
-    return _capped_rows(rows, hint, entity=entity, **paging)
+    return _bounded_rows(
+        rows, hint, start_position=start_position, entity=entity, **paging
+    )[0]
 
 
 def _report_result(data: Any) -> str:
@@ -669,13 +721,37 @@ def _finite(value: float, name: str) -> Decimal:
     return Decimal(str(value))
 
 
-def _invoice_lines(lines: list[QuickBooksInvoiceLine]) -> list[dict[str, Any]]:
+def _unit_price(value: float, name: str) -> Decimal:
+    """A line's unit price: finite, non-negative, at the provider's precision."""
+    decimal = _finite(value, name)
+    if decimal < 0:
+        raise ValueError(f"{name} must not be negative")
+    try:
+        quantized = decimal.quantize(_PRICE_QUANTUM)
+    except InvalidOperation:
+        raise ValueError(f"{name} is outside the range QuickBooks accepts") from None
+    if quantized != decimal:
+        raise ValueError(
+            f"{name} must be a unit price with at most seven decimal places "
+            f"(QuickBooks' own precision), got {value}"
+        )
+    return decimal
+
+
+def _invoice_lines(
+    lines: list[QuickBooksInvoiceLine],
+    global_tax_calculation: TaxBasis | None = None,
+) -> list[dict[str, Any]]:
     """The invoice lines as QuickBooks' ``Line`` list.
 
-    A line whose ``amount`` contradicts ``quantity`` x ``unit_price`` is
-    refused before anything is sent: QuickBooks books the amount and keeps the
-    other two, so a wrong total would reach the customer's books. The amount is
-    compared in currency (rounded half up) and never adjusted to match.
+    Only ``Amount`` is sent. Intuit documents that a line carrying a
+    ``UnitPrice`` has its ``Amount`` discarded and is recomputed from the price
+    at seven decimal places and then rounded to cents, so sending the price
+    would let the booked total differ from the one the user approved. A
+    ``unit_price`` is therefore a check on the amount -- it needs a quantity to
+    check against, and must match it in currency -- and never leaves this
+    module. Each line's ``TaxCodeRef`` is sent only when the caller named a tax
+    code the user confirmed; no code is ever invented here.
     """
     if not lines:
         raise ValueError("lines must hold at least one invoice line")
@@ -693,11 +769,29 @@ def _invoice_lines(lines: list[QuickBooksInvoiceLine]) -> list[dict[str, Any]]:
         unit_price = (
             None
             if line.unit_price is None
-            else _finite(line.unit_price, f"lines[{index}].unit_price")
+            else _unit_price(line.unit_price, f"lines[{index}].unit_price")
         )
-        if unit_price is not None and unit_price < 0:
-            raise ValueError(f"lines[{index}].unit_price must not be negative")
+        if unit_price is not None and quantity is None:
+            raise ValueError(
+                f"lines[{index}].quantity is required with unit_price: the price "
+                "is only checked against the approved amount, which it cannot do "
+                "without a quantity"
+            )
+        tax_code_id = (
+            None
+            if line.tax_code_id is None
+            else _identifier(line.tax_code_id, f"lines[{index}].tax_code_id")
+        )
+        if tax_code_id is not None and global_tax_calculation == "NotApplicable":
+            raise ValueError(
+                'global_tax_calculation "NotApplicable" cannot be combined with '
+                f"lines[{index}].tax_code_id: a sale with no tax has no tax code"
+            )
         detail: dict[str, Any] = {"ItemRef": {"value": item_id}}
+        if quantity is not None:
+            detail["Qty"] = float(quantity)
+        if tax_code_id is not None:
+            detail["TaxCodeRef"] = {"value": tax_code_id}
         if quantity is not None and unit_price is not None:
             try:
                 expected = (quantity * unit_price).quantize(
@@ -712,12 +806,9 @@ def _invoice_lines(lines: list[QuickBooksInvoiceLine]) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"lines[{index}]: amount {amount:.2f} does not match quantity "
                     f"{quantity} x unit_price {unit_price} = {expected:.2f}; send "
-                    "the line total in amount, or correct quantity and unit_price"
+                    "the approved line total in amount, or correct quantity and "
+                    "unit_price"
                 )
-        if quantity is not None:
-            detail["Qty"] = float(quantity)
-        if unit_price is not None:
-            detail["UnitPrice"] = float(unit_price)
         entry: dict[str, Any] = {
             "DetailType": "SalesItemLineDetail",
             "Amount": float(amount),
@@ -763,13 +854,15 @@ def quickbooks_query_customers(query: str) -> str:
 
     query: a QuickBooks query naming the Customer entity, e.g.
       "SELECT * FROM Customer WHERE Active = true"
-      "SELECT Id, DisplayName, Balance FROM Customer WHERE DisplayName LIKE 'Acme%'"
-    QuickBooks supports WHERE (=, <, >, <=, >=, LIKE, IN) and AND only: no
-    parentheses, and no OR (use IN). Sort with "ORDER BY <field>" (two words).
-    QuickBooks returns at most 25 rows unless the query ends with
-    "MAXRESULTS n" (up to 1000); read the next page by adding
-    "STARTPOSITION n" (e.g. "... STARTPOSITION 26 MAXRESULTS 25"). A very
-    long answer keeps the rows that fit and says how many were dropped.
+      "SELECT * FROM Customer WHERE DisplayName LIKE 'Acme%'"
+    A SELECT list does not narrow the answer: QuickBooks returns every field
+    of the entity whatever the list names. QuickBooks supports WHERE
+    (=, <, >, <=, >=, LIKE, IN) and AND only: no parentheses, and no OR (use
+    IN). Sort with "ORDER BY <field>" (two words). QuickBooks returns at most
+    25 rows unless the query ends with "MAXRESULTS n" (up to 1000); read the
+    next page by adding "STARTPOSITION n" (e.g. "... STARTPOSITION 26
+    MAXRESULTS 25"). A very long answer keeps the rows that fit and says how
+    many were dropped.
     """
 
     def call() -> str:
@@ -777,7 +870,8 @@ def quickbooks_query_customers(query: str) -> str:
         data = _execute(QUICKBOOKS_TOOLS_SLUGS["query_customers"], {"query": statement})
         return _query_result(
             data,
-            "Read fewer rows per call with MAXRESULTS and page with STARTPOSITION.",
+            "Read fewer rows per call with MAXRESULTS, and page with "
+            "STARTPOSITION advanced by the rows returned.",
         )
 
     return _run("query customers", call)
@@ -806,9 +900,14 @@ def quickbooks_query_invoices(
     start_date, end_date: YYYY-MM-DD bounds on the invoice's date.
     customer_id: only that customer's invoices (from quickbooks_query_customers).
     max_results: rows to return, 1-1000 (default 25).
-    start_position: first row to return, 1-based (default 1); page with
-      start_position = the previous start_position + max_results.
-    A very long answer keeps the rows that fit and says how many were dropped.
+    start_position: first row to return, 1-based (default 1). The answer
+      carries next_start_position, the row after the last one it delivered:
+      pass that as the next start_position. Never advance by max_results
+      alone, because a very long answer keeps only the rows that fit and says
+      how many it dropped; when none fit, retry the same start_position with a
+      smaller max_results so nothing is skipped. A query clause replaces the
+      convenience filters, so with query the paging belongs in the clause
+      (MAXRESULTS/STARTPOSITION) and no cursor is returned.
     """
 
     def call() -> str:
@@ -836,7 +935,11 @@ def quickbooks_query_invoices(
         data = _execute(QUICKBOOKS_TOOLS_SLUGS["query_invoices"], arguments)
         return _query_result(
             data,
-            "Page with start_position, or read fewer rows with max_results.",
+            "Continue from next_start_position, or read fewer rows with max_results.",
+            # A clause replaces the convenience filters, so its own paging is
+            # the caller's: a cursor built from ours would describe a page the
+            # clause never asked for.
+            start_position=None if query is not None else (start_position or 1),
         )
 
     return _run("query invoices", call)
@@ -850,10 +953,12 @@ def quickbooks_query_items(query: str) -> str:
 
     query: a QuickBooks query naming the Item entity, e.g.
       "SELECT * FROM Item WHERE Active = true"
-      "SELECT Id, Name, UnitPrice FROM Item WHERE Type IN ('Service', 'Inventory')"
-    Reference fields (IncomeAccountRef, ExpenseAccountRef, ParentRef, ...) are
-    not queryable. QuickBooks returns at most 100 rows unless the query ends
-    with "MAXRESULTS n" (up to 1000); page with "STARTPOSITION n".
+      "SELECT * FROM Item WHERE Type IN ('Service', 'Inventory')"
+    A SELECT list does not narrow the answer: QuickBooks returns every field
+    of the entity whatever the list names. Reference fields (IncomeAccountRef,
+    ExpenseAccountRef, ParentRef, ...) are not queryable. QuickBooks returns at
+    most 100 rows unless the query ends with "MAXRESULTS n" (up to 1000); page
+    with "STARTPOSITION n" advanced by the rows returned.
     """
 
     def call() -> str:
@@ -861,7 +966,8 @@ def quickbooks_query_items(query: str) -> str:
         data = _execute(QUICKBOOKS_TOOLS_SLUGS["query_items"], {"query": statement})
         return _query_result(
             data,
-            "Read fewer rows per call with MAXRESULTS and page with STARTPOSITION.",
+            "Read fewer rows per call with MAXRESULTS, and page with "
+            "STARTPOSITION advanced by the rows returned.",
         )
 
     return _run("query items", call)
@@ -1022,6 +1128,7 @@ def quickbooks_create_invoice(
     doc_number: str | None = None,
     private_note: str | None = None,
     bill_email: str | None = None,
+    global_tax_calculation: TaxBasis | None = None,
     request_id: str | None = None,
 ) -> str:
     """
@@ -1032,19 +1139,32 @@ def quickbooks_create_invoice(
 
     customer_id: from quickbooks_query_customers.
     lines: one or more lines, each with an item_id from quickbooks_query_items,
-      its amount, and optionally quantity, unit_price and a description.
-      amount is the line total in currency (at most two decimal places); when
-      quantity and unit_price are both given, amount must equal their product
-      (rounded to cents), and an inconsistent line is refused before anything
-      is sent.
+      its amount, and optionally quantity, unit_price, tax_code_id and a
+      description. amount is the approved line total in currency (at most two
+      decimal places) and is the only figure sent: QuickBooks books exactly
+      this amount. unit_price (at most seven decimal places, from Intuit's own
+      limit) is a check only -- it needs a quantity and must equal amount after
+      rounding to cents -- and is never sent, because QuickBooks would
+      otherwise recompute the line from it and could book another total.
+      tax_code_id is the id of the TaxCode the user confirmed for that line
+      (there is no tool here to look one up); omit it to let QuickBooks use the
+      item's own tax setting.
     txn_date, due_date: YYYY-MM-DD; the due date defaults to the customer's
       payment terms.
     doc_number: the invoice number; QuickBooks numbers it when omitted.
     private_note: a note for the company only (not shown to the customer).
     bill_email: the address the invoice is emailed to, when it is sent.
-    request_id: an idempotency key. One is generated per call, and is returned
-      with the result and in a failure's message; pass the same value to retry
-      this exact invoice and QuickBooks will not create a second one.
+    global_tax_calculation: whether the line amounts already include tax:
+      "TaxExcluded" (QuickBooks' own default), "TaxInclusive" (the amounts are
+      gross, as the customer sees them) or "NotApplicable" (no tax at all, so
+      no line may name a tax code). Confirm the basis with the user before
+      choosing anything but the default.
+    request_id: an idempotency key. One is generated per call and appears in
+      this answer -- with the result, and in a failure's message. That answer is
+      the only place it appears: if it is lost on the way back, the generated
+      key is unknown, so pass your own request_id when the call may need a
+      deliberate retry, and pass that same value again to retry this exact
+      invoice so QuickBooks does not create a second one.
     Returns the created invoice, with its Id, DocNumber and SyncToken.
     """
 
@@ -1052,7 +1172,7 @@ def quickbooks_create_invoice(
         key = _request_id(request_id)
         arguments = _arguments(
             customer_id=_identifier(customer_id, "customer_id"),
-            lines=_invoice_lines(lines),
+            lines=_invoice_lines(lines, global_tax_calculation),
             txn_date=None
             if txn_date is None
             else _text(txn_date, "txn_date", limit=32),
@@ -1066,6 +1186,7 @@ def quickbooks_create_invoice(
                 if bill_email is None
                 else {"Address": _email_address(bill_email, "bill_email")}
             ),
+            global_tax_calculation=global_tax_calculation,
             requestid=key,
         )
         try:

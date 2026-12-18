@@ -192,10 +192,10 @@ function ToolsPageContent() {
 
   const { t, tDynamic } = useI18n()
   const { user, inTeam } = useAuth()
-  // Mirrors the latest render: the list request below outlives the render that
-  // started it, and the viewer's team may become known before it answers.
-  const inTeamRef = useRef(inTeam)
-  inTeamRef.current = inTeam
+  // While no team is known, a status read for an earlier connector list does
+  // not apply. It is kept, because an access token refresh also reports no team
+  // until the team has been read again.
+  const shownConnectorStatus = inTeam || isConnectorStatusLoaded ? connectorStatus : {}
   const { getAppIcon, apps: catalogApps } = useMcpApps()
   const isAdmin = Boolean(user?.is_admin)
 
@@ -250,13 +250,38 @@ function ToolsPageContent() {
     loadMCPServers()
   }, [])
 
-  // On a page opened directly, the connector list can arrive before the
-  // viewer's team is known, and the status read that follows the list is then
-  // skipped. Read it once the team is known, or team connectors stay labelled
-  // as personal.
+  // Reads the sharing status once both the viewer's team and the connector list
+  // are known, and again whenever either is read again. Only the latest read may
+  // set the status. Team ownership status is an overlay-only concept; standalone
+  // has no /api/connectors/status route, so nothing is read without a team.
   useEffect(() => {
-    if (inTeam) void loadConnectorStatus(mcpServers)
-  }, [inTeam])
+    if (!inTeam || mcpServers.length === 0) return
+    let isLatest = true
+    const loadConnectorStatus = async () => {
+      try {
+        const refs = mcpServers.map((s) => ({
+          type: s.transport === "custom_api" ? "custom_api" : "mcp",
+          id: s.id,
+        }))
+        const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refs }),
+        })
+        if (!response.ok) return
+        const status = await response.json()
+        if (!isLatest) return
+        setConnectorStatus(status)
+        setIsConnectorStatusLoaded(true)
+      } catch (error) {
+        console.error("Failed to load connector status:", error)
+      }
+    }
+    void loadConnectorStatus()
+    return () => {
+      isLatest = false
+    }
+  }, [inTeam, mcpServers])
 
   useEffect(() => {
     if (!user) {
@@ -309,43 +334,12 @@ function ToolsPageContent() {
       if (response.ok) {
         const servers = await response.json()
         setMcpServers(servers)
-        void loadConnectorStatus(servers)
+        // A new list, or a connector changed since the last read, has to be
+        // checked again before Delete is offered.
+        setIsConnectorStatusLoaded(false)
       }
     } catch (error) {
       console.error("Failed to load MCP servers:", error)
-    }
-  }
-
-  const loadConnectorStatus = async (servers: MCPServer[]) => {
-    // Team ownership status is an overlay-only concept; standalone has no
-    // /api/connectors/status route, so skip the call entirely when not in a team.
-    if (!inTeamRef.current) {
-      setConnectorStatus({})
-      setIsConnectorStatusLoaded(true)
-      return
-    }
-    setIsConnectorStatusLoaded(false)
-    try {
-      const refs = servers.map((s) => ({
-        type: s.transport === "custom_api" ? "custom_api" : "mcp",
-        id: s.id,
-      }))
-      if (refs.length === 0) {
-        setConnectorStatus({})
-        setIsConnectorStatusLoaded(true)
-        return
-      }
-      const response = await apiRequest(`${getApiUrl()}/api/connectors/status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refs }),
-      })
-      if (response.ok) {
-        setConnectorStatus(await response.json())
-        setIsConnectorStatusLoaded(true)
-      }
-    } catch (error) {
-      console.error("Failed to load connector status:", error)
     }
   }
 
@@ -617,7 +611,7 @@ function ToolsPageContent() {
       // We need to fetch the icon or use a generic one
       let icon = getAppIcon(server.name) || "";
 
-      // Same key derivation the card uses to read connectorStatus, so the
+      // Same key derivation the card uses to read shownConnectorStatus, so the
       // settings dialog shows the same ownership label as the card it was
       // opened from. Sanitized so the dialog's badge gate (which requires
       // app.shared to be a real boolean) only ever sees a well-formed answer.
@@ -625,7 +619,7 @@ function ToolsPageContent() {
       // transport === 'oauth' (see the isOfficial check above), so the key
       // prefix here is always 'mcp'.
       const connType = 'mcp'
-      const sharingStatus = sanitizeConnectorStatusEntry(connectorStatus[`${connType}:${server.id}`])
+      const sharingStatus = sanitizeConnectorStatusEntry(shownConnectorStatus[`${connType}:${server.id}`])
 
       // Create an AppIntegration-like object for the dialog. The sanitized
       // sharing status is spread FIRST: today it carries exactly the three
@@ -748,7 +742,9 @@ function ToolsPageContent() {
   // keep their existing disconnect paths. In a team, an admin's list also
   // holds team connectors without a personal row; DELETE answers 404 for
   // those, so the button waits for the ownership status and hides it for
-  // team tools the viewer does not own. Other refusals (team admin rules,
+  // team tools the viewer does not own. The wait ends when the status is read
+  // for the current connector list; a later background read that fails does
+  // not take it back. Other refusals (team admin rules,
   // live OAuth connections) come back as the toast below.
   const canDeleteServer = (server: MCPServer) => {
     if (server.can_edit_global !== true) return false
@@ -1028,7 +1024,7 @@ function ToolsPageContent() {
   const MCPServerCard = ({ server }: { server: MCPServer }) => {
     const icon = getToolIcon(server.name, 'mcp', 'mcp')
     const connType = server.transport === 'custom_api' ? 'custom_api' : 'mcp'
-    const status = connectorStatus[`${connType}:${server.id}`]
+    const status = shownConnectorStatus[`${connType}:${server.id}`]
     const isTeam = !!status?.shared
     const isOwner = status?.is_owner === true
     const isNonOwnedTeamTool = isTeam && !isOwner
@@ -1531,9 +1527,12 @@ function ToolsPageContent() {
 }
 
 export default function ToolsPage() {
+  const { user } = useAuth()
+  // Keyed by viewer: another account may sign in from a different tab while
+  // this page stays open, and what was read for one viewer is not the other's.
   return (
     <Suspense fallback={null}>
-      <ToolsPageContent />
+      <ToolsPageContent key={user?.id} />
     </Suspense>
   )
 }

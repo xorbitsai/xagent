@@ -249,6 +249,133 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
     expect(screen.getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
   })
 
+  describe("with a second connector", () => {
+    const entry = (shared: boolean, is_owner = true) => ({ shared, is_owner, needs_config: false })
+    const servers = () => [officialMcpServer(), officialMcpServer({ id: 10, name: "Mail MCP" })]
+
+    /** Answers each list and status read from a queue, in request order. */
+    function installQueues(lists: Promise<Response>[], statuses: Promise<Response>[]) {
+      installApiMock()
+      const fallback = apiRequestMock.getMockImplementation()!
+      apiRequestMock.mockImplementation(async (url: string) => {
+        if (url.endsWith("/api/mcp/servers")) return lists.shift() ?? jsonResponse(servers())
+        if (url.endsWith("/api/connectors/status")) return statuses.shift()
+        if (url.endsWith("/api/connectors/mcp/10/share")) return jsonResponse({})
+        return fallback(url)
+      })
+    }
+
+    const answer = async (body: unknown) => jsonResponse(body)
+    const noAnswer = () => new Promise<Response>(() => {})
+    function pendingAnswer() {
+      let finish!: (body: unknown) => Promise<void>
+      const response = new Promise<Response>((resolve) => {
+        finish = (body) => act(async () => resolve(jsonResponse(body)))
+      })
+      return { response, finish }
+    }
+
+    function card(name: string) {
+      return within(screen.getByRole("heading", { name }).parentElement!)
+    }
+
+    // A successful share makes the page read the connector list again.
+    async function shareMail() {
+      fireEvent.click(screen.getByText("Mail MCP"))
+      const dialog = within(await screen.findByRole("dialog"))
+      fireEvent.click(dialog.getByRole("button", { name: "tools.mcp.sharing.share" }))
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    }
+
+    beforeEach(() => {
+      authValue.inTeam = true
+    })
+
+    it("ignores a read that started before a share and answers after the newer read", async () => {
+      const beforeShare = { "mcp:9": entry(true), "mcp:10": entry(false) }
+      const older = pendingAnswer()
+      installQueues([], [
+        answer(beforeShare),
+        older.response,
+        answer({ "mcp:9": entry(true), "mcp:10": entry(true) }),
+      ])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      authValue.inTeam = true
+      rerender(<ToolsPage />)
+      await waitFor(() => expect(statusRequests()).toHaveLength(2))
+      await shareMail()
+      await waitFor(() => expect(card("Mail MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      await older.finish(beforeShare)
+
+      expect(card("Mail MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    })
+
+    it("keeps the labels when the list is read again while the team is being read again", async () => {
+      const list = pendingAnswer()
+      installQueues([answer(servers()), list.response], [
+        answer({ "mcp:9": entry(true), "mcp:10": entry(false) }),
+        noAnswer(),
+      ])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      await shareMail()
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      await list.finish(servers())
+      expect(statusRequests()).toHaveLength(1)
+      authValue.inTeam = true
+      rerender(<ToolsPage />)
+
+      await waitFor(() => expect(statusRequests()).toHaveLength(2))
+      expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument()
+    })
+
+    it("drops the team status once the list is read again without a team", async () => {
+      installQueues([], [answer({ "mcp:9": entry(true, false), "mcp:10": entry(false) })])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.teamTool")).toBeInTheDocument())
+      const list = pendingAnswer()
+      installQueues([list.response], [])
+      await shareMail()
+
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+      fireEvent.click(screen.getByText("Records MCP"))
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+
+      await list.finish(servers())
+      fireEvent.click(screen.getByText("Records MCP"))
+      const dialog = within(await screen.findByRole("dialog"))
+      expect(dialog.getByRole("button", { name: "tools.mcp.dialog.disconnect" })).toBeInTheDocument()
+    })
+
+    it("does not carry the labels over to another viewer", async () => {
+      const firstViewer = authValue.user
+      installQueues([], [answer({ "mcp:9": entry(true), "mcp:10": entry(false) }), noAnswer()])
+      const { rerender } = render(<ToolsPage />)
+      await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.shared")).toBeInTheDocument())
+
+      try {
+        authValue.user = { ...firstViewer, id: "2" } as typeof firstViewer
+        authValue.inTeam = false
+        rerender(<ToolsPage />)
+        authValue.inTeam = true
+        rerender(<ToolsPage />)
+
+        await waitFor(() => expect(statusRequests()).toHaveLength(2))
+        expect(card("Records MCP").getByText("tools.mcp.sharing.private")).toBeInTheDocument()
+      } finally {
+        authValue.user = firstViewer
+      }
+    })
+  })
+
   it("never asks for the status when the viewer has no team", async () => {
     installApiMock(sharedStatus)
     await renderPage()
@@ -512,6 +639,46 @@ describe("ToolsPage connector delete from the edit dialog", () => {
     const dialog = await openEditDialog()
 
     expect(dialog.getByRole("button", { name: /tools\.mcp\.buttons\.cancel/ })).toBeInTheDocument()
+    expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
+  })
+
+  it("keeps delete after an access token refresh whose status read fails", async () => {
+    let status = 200
+    installDeleteApiMock(customMcpServer(), undefined, () => jsonResponse({}, status))
+    const { rerender } = render(<ToolsPage />)
+    await screen.findByText("Records MCP")
+    fireEvent.click(screen.getByText("Records MCP"))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(await dialog.findByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+
+    status = 503
+    try {
+      authValue.inTeam = false
+      rerender(<ToolsPage />)
+    } finally {
+      authValue.inTeam = true
+    }
+    await act(async () => rerender(<ToolsPage />))
+
+    expect(apiRequestMock.mock.calls.filter(([url]) => String(url).endsWith("/api/connectors/status"))).toHaveLength(2)
+    expect(dialog.getByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+  })
+
+  it("hides delete after a connector change whose status read fails", async () => {
+    let status = 200
+    installDeleteApiMock(customMcpServer({ name: "records" }), undefined, () => jsonResponse({}, status))
+    render(<ToolsPage />)
+    await screen.findByText("records")
+    fireEvent.click(screen.getByText("records"))
+    let dialog = within(await screen.findByRole("dialog"))
+    expect(await dialog.findByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).toBeInTheDocument()
+
+    status = 503
+    fireEvent.click(dialog.getByRole("button", { name: /tools\.mcp\.buttons\.save/ }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    fireEvent.click(screen.getByText("records"))
+    dialog = within(await screen.findByRole("dialog"))
+
     expect(dialog.queryByRole("button", { name: /tools\.mcp\.buttons\.delete/ })).not.toBeInTheDocument()
   })
 

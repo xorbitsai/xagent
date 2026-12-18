@@ -30,6 +30,15 @@ _REJECT_RAW_PYTHON_CONTROLS: ContextVar[bool] = ContextVar(
     "xagent_reject_raw_python_controls", default=False
 )
 _ALLOWED_PYTHON_CONTROLS = frozenset("\t\r\n")
+# Names of the tools that run caller-supplied Python source through this
+# executor. Matching the emitted name keeps the check on the exact tools and
+# keeps wrapper-forwards (the sandbox wrapper forwards ``name``) covered.
+PYTHON_EXECUTOR_TOOL_NAMES = frozenset({"python_executor", "execute_python_code"})
+# A pending ReAct call whose source was rejected before NUL stripping. It is
+# set only by ``_normalize_tool_calls`` on a freshly built call record, never
+# copied from model-supplied arguments, so a model cannot forge it. A plain
+# boolean survives ``get_state``/JSON checkpoint round-trips unchanged.
+RAW_PYTHON_CONTROLS_REJECTED_KEY = "_xagent_raw_python_controls_rejected"
 _RAW_CONTROL_CHARACTER_MESSAGE = (
     "Python source contains a raw C0 control character. Re-read the exact "
     "original value (for example with json.dumps or repr) before retrying. "
@@ -78,25 +87,56 @@ def _reject_raw_python_controls_in_code(code: str) -> None:
         raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
 
 
+def rejection_marker_for_python_tool_call(
+    tool_name: Any, arguments: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Return the internal rejection marker for a Python call, if any.
+
+    Runs on the arguments decoded from the model response and before any NUL
+    stripping, while rejection is enabled by ``reject_raw_python_controls``.
+    Only the exact tools in ``PYTHON_EXECUTOR_TOOL_NAMES`` qualify. The marker
+    carries no source, so the caller can drop the arguments without keeping
+    either the original or a rewritten ``code`` value.
+    """
+    if not _REJECT_RAW_PYTHON_CONTROLS.get():
+        return None
+    if tool_name not in PYTHON_EXECUTOR_TOOL_NAMES:
+        return None
+    # NUL stripping cleans keys too, so ``co\x00de`` becomes ``code``. Mirror
+    # ``_without_nul`` exactly: walk the mapping in order and let the last key
+    # that cleans to ``code`` win, so a check cannot diverge from which value
+    # the executor would actually receive.
+    code: Any = None
+    code_found = False
+    for key, value in arguments.items():
+        if isinstance(key, str) and key.replace("\x00", "") == "code":
+            code = value
+            code_found = True
+    if not code_found:
+        return None
+    if not isinstance(code, str) or _raw_control_character_or_none(code) is None:
+        return None
+    return {RAW_PYTHON_CONTROLS_REJECTED_KEY: True}
+
+
+def raise_if_python_tool_call_rejected(tool_call: Mapping[str, Any]) -> None:
+    """Raise the source-free rejection error for a marked pending call."""
+    if tool_call.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is True:
+        raise RawPythonControlCharacterError(_RAW_CONTROL_CHARACTER_MESSAGE)
+
+
 class PythonExecutorFunctionTool(FunctionTool):
     """Python executor tool with CODE_EXECUTION category."""
 
     category = ToolCategory.CODE_EXECUTION
 
-    def _validate_python_arguments(self, args: Mapping[str, Any]) -> None:
-        # FunctionTool runs the wrapped callable in a fresh context, so check
-        # here, in the caller's context, before that context is dropped.
-        code = args.get("code")
+    def _validate_parsed_args(self, parsed_args: BaseModel) -> None:
+        # FunctionTool validates in the caller's context and only then runs the
+        # callable in a fresh one, so checking the Pydantic-parsed field here
+        # sees bytes/bytearray coerced to ``str`` before that context is lost.
+        code = getattr(parsed_args, "code", None)
         if isinstance(code, str):
             _reject_raw_python_controls_in_code(code)
-
-    def run_json_sync(self, args: Mapping[str, Any]) -> Any:
-        self._validate_python_arguments(args)
-        return super().run_json_sync(args)
-
-    async def run_json_async(self, args: Mapping[str, Any]) -> Any:
-        self._validate_python_arguments(args)
-        return await super().run_json_async(args)
 
 
 class PythonExecutorArgs(BaseModel):

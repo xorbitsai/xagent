@@ -1,10 +1,13 @@
 """Tests for opt-in rejection of raw C0 control characters in Python source."""
 
 import asyncio
+import json
 
 import pytest
 
+from xagent.core.agent import ExecutionContext, PatternRuntime, ReActPattern
 from xagent.core.tools.adapters.vibe.python_executor import (
+    RAW_PYTHON_CONTROLS_REJECTED_KEY,
     PythonExecutorArgs,
     PythonExecutorTool,
     PythonExecutorToolForBasic,
@@ -16,6 +19,22 @@ from xagent.core.tools.adapters.vibe.sandboxed_tool.sandboxed_tool_wrapper impor
     SandboxedToolWrapper,
 )
 from xagent.core.workspace import TaskWorkspace
+from xagent.web.services.trace_handlers import DatabaseTraceHandler
+
+from ..agent.test_react import FakeLLM, final_answer_response
+
+_PYTHON_TOOL_NAMES = ("python_executor", "execute_python_code")
+
+
+def _tool_call_response(
+    name: str, arguments: object, call_id: str = "call_python"
+) -> dict[str, object]:
+    return {
+        "content": "",
+        "tool_calls": [
+            {"id": call_id, "function": {"name": name, "arguments": arguments}}
+        ],
+    }
 
 
 def _assert_not_leaked(error: BaseException, payload: str) -> None:
@@ -199,3 +218,280 @@ class TestToolPaths:
         request = wrapper._build_runtime_request({"code": raw, "capture_output": True})
         assert request["kind"] == "python"
         assert request["arguments"]["code"] == raw
+
+    def test_sandbox_request_rejects_bytes_code(self):
+        wrapper = SandboxedToolWrapper(PythonExecutorToolForBasic(), sandbox=object())
+        code = bytes("print('a\x197')", "utf-8")
+
+        with reject_raw_python_controls():
+            with pytest.raises(RawPythonControlCharacterError):
+                wrapper._build_runtime_request({"code": code, "capture_output": True})
+
+
+class TestFunctionToolCallerContext:
+    @pytest.mark.parametrize("code_type", (bytes, bytearray))
+    def test_sync_code_is_rejected_after_pydantic_coercion(self, code_type):
+        tool = get_python_executor_tool()
+        code = code_type(b"print('a\x197')")
+
+        with reject_raw_python_controls():
+            with pytest.raises(RawPythonControlCharacterError):
+                tool.run_json_sync({"code": code})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code_type", (bytes, bytearray))
+    async def test_async_code_is_rejected_after_pydantic_coercion(self, code_type):
+        tool = get_python_executor_tool()
+        code = code_type(b"print('a\x197')")
+
+        with reject_raw_python_controls():
+            with pytest.raises(RawPythonControlCharacterError):
+                await tool.run_json_async({"code": code})
+
+
+class TestReActNormalization:
+    @pytest.mark.parametrize("tool_name", _PYTHON_TOOL_NAMES)
+    @pytest.mark.parametrize("wire", ("dict", "json"))
+    @pytest.mark.parametrize("control", ("\x00", "\x19"))
+    def test_rejects_hidden_controls_before_nul_stripping(
+        self, tool_name, wire, control
+    ):
+        payload = "CUSTOMER_1572"
+        code = f"print('{payload}{control}7')"
+        arguments: object = (
+            {"code": code} if wire == "dict" else json.dumps({"code": code})
+        )
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response(tool_name, arguments)["tool_calls"]
+            )
+
+        [call] = calls
+        assert call["args"] == {}
+        assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+        assert payload not in json.dumps(call, ensure_ascii=False)
+        assert control not in json.dumps(call, ensure_ascii=False)
+
+    def test_rejects_nul_cleaned_code_key(self):
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response("python_executor", {"co\x00de": "print('a\x197')"})[
+                    "tool_calls"
+                ]
+            )
+
+        [call] = calls
+        assert call["args"] == {}
+        assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+
+    def test_nul_cleaned_key_last_wins_for_rejection(self):
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response(
+                    "python_executor",
+                    {"code": "print('good')", "co\x00de": "print('1\x007')"},
+                )["tool_calls"]
+            )
+
+        [call] = calls
+        assert call["args"] == {}
+        assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+
+    def test_nul_cleaned_key_last_clean_value_is_kept(self):
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response(
+                    "python_executor",
+                    {"co\x00de": "print('1\x007')", "code": "print('good')"},
+                )["tool_calls"]
+            )
+
+        [call] = calls
+        assert call.get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is None
+        assert call["args"] == {"code": "print('good')"}
+
+    def test_clean_sibling_call_is_kept(self):
+        pattern = ReActPattern()
+        response = _tool_call_response("python_executor", {"code": "print('bad\x197')"})
+        response["tool_calls"].append(
+            {
+                "id": "call_sibling",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": {"code": "print('good', 7)"},
+                },
+            }
+        )
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(response["tool_calls"])
+
+        assert calls[0][RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+        assert calls[1].get(RAW_PYTHON_CONTROLS_REJECTED_KEY) is None
+        assert calls[1]["args"] == {"code": "print('good', 7)"}
+
+    def test_disabled_keeps_nul_strip_behaviour_without_marker(self):
+        pattern = ReActPattern()
+
+        calls = pattern._normalize_tool_calls(
+            _tool_call_response("python_executor", {"code": "print('a\x00\x197')"})[
+                "tool_calls"
+            ]
+        )
+
+        [call] = calls
+        assert call["args"] == {"code": "print('a\x197')"}
+        assert RAW_PYTHON_CONTROLS_REJECTED_KEY not in call
+
+    def test_non_python_tool_is_not_marked(self):
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response("calculator", {"expression": "1\x001"})[
+                    "tool_calls"
+                ]
+            )
+
+        [call] = calls
+        assert call["args"] == {"expression": "11"}
+        assert RAW_PYTHON_CONTROLS_REJECTED_KEY not in call
+
+    def test_model_supplied_marker_inside_args_is_not_trusted(self):
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            calls = pattern._normalize_tool_calls(
+                _tool_call_response(
+                    "python_executor",
+                    {
+                        "code": "print(7)",
+                        RAW_PYTHON_CONTROLS_REJECTED_KEY: True,
+                    },
+                )["tool_calls"]
+            )
+
+        [call] = calls
+        assert RAW_PYTHON_CONTROLS_REJECTED_KEY not in call
+        assert call["args"]["code"] == "print(7)"
+
+
+class TestReActSnapshotAndExecution:
+    def test_last_response_snapshot_drops_rejected_source(self):
+        payload = "CUSTOMER_SNAPSHOT"
+        response = _tool_call_response(
+            "python_executor", {"code": f"print('{payload}\x197')"}
+        )
+        response["tool_calls"].append(
+            {
+                "id": "call_clean",
+                "function": {
+                    "name": "python_executor",
+                    "arguments": {"code": "print('clean', 7)"},
+                },
+            }
+        )
+        pattern = ReActPattern()
+        pattern.last_response = response
+
+        with reject_raw_python_controls():
+            normalized = pattern._normalize_llm_response(response)
+
+        snapshot = json.dumps(pattern.last_response)
+        assert payload not in snapshot
+        assert "\x19" not in snapshot
+        assert "print('clean', 7)" in snapshot
+        assert len(normalized["raw_tool_calls"]) == 2
+
+    def test_pending_rejection_survives_checkpoint_and_still_rejects(self):
+        payload = "CUSTOMER_RESUME"
+        response = _tool_call_response(
+            "python_executor", {"code": f"print('{payload}\x197')"}
+        )
+        pattern = ReActPattern()
+
+        with reject_raw_python_controls():
+            pattern.pending_tool_calls = list(
+                pattern._normalize_llm_response(response)["tool_calls"]
+            )
+
+        state = json.loads(json.dumps(pattern.get_state()))
+        serialized = DatabaseTraceHandler(1)._serialize_data_for_json(state)
+        persisted = json.dumps(serialized)
+        assert payload not in persisted
+        assert "\x19" not in persisted
+
+        restored = ReActPattern()
+        restored.load_state(json.loads(persisted))
+        [call] = restored.pending_tool_calls
+        assert call["args"] == {}
+        assert call[RAW_PYTHON_CONTROLS_REJECTED_KEY] is True
+
+        context = ExecutionContext(system_prompt="You are helpful.", execution_id="t")
+        with pytest.raises(RawPythonControlCharacterError) as excinfo:
+            asyncio.run(
+                restored._execute_tool(call, [PythonExecutorTool()], context=context)
+            )
+
+        _assert_not_leaked(excinfo.value, payload)
+        assert "escape sequence" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_react_run_rejects_then_executes_corrected_retry(self, tmp_path):
+        workspace = TaskWorkspace("react_control_retry", str(tmp_path))
+        tool = PythonExecutorTool(workspace=workspace)
+        rejected = (
+            "from pathlib import Path\n"
+            "Path('ran.txt').write_text('bad')\n"
+            "print('bad\x197')\n"
+        )
+        sibling = "from pathlib import Path\nPath('sibling.txt').write_text('ok')\n"
+        corrected = "print('good', 7)\n"
+        compile(sibling, "<control-character-test>", "exec")
+        compile(corrected, "<control-character-test>", "exec")
+        first = _tool_call_response(
+            "python_executor", {"code": rejected}, call_id="call_bad"
+        )
+        first["tool_calls"].append(
+            {
+                "id": "call_sibling",
+                "function": {"name": "python_executor", "arguments": {"code": sibling}},
+            }
+        )
+        llm = FakeLLM(
+            [
+                first,
+                _tool_call_response(
+                    "python_executor", {"code": corrected}, call_id="call_good"
+                ),
+                final_answer_response("done"),
+            ]
+        )
+        context = ExecutionContext(
+            system_prompt="You are helpful.", execution_id="task-1"
+        )
+        context.add_user_message("Write the report.")
+
+        with reject_raw_python_controls():
+            result = await ReActPattern(max_iterations=6).run(
+                context=context,
+                tools=[tool],
+                llm=llm,
+                runtime=PatternRuntime(execution_id="task-1"),
+            )
+
+        assert result["success"] is True
+        assert not workspace.resolve_path("ran.txt").exists()
+        assert workspace.resolve_path("sibling.txt").read_text() == "ok"
+        assert "good 7" in json.dumps(llm.calls[2])
+        retry_round = json.dumps(llm.calls[1])
+        assert "raw C0 control character" in retry_round
+        assert "\x19" not in retry_round

@@ -1617,6 +1617,20 @@ def test_a_custom_invoice_query_carries_no_cursor(composio):
     assert "next_start_position" not in result
 
 
+def test_clipped_custom_invoice_query_uses_query_paging(composio, monkeypatch):
+    monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "600")
+    rows = [{"Id": str(i), "Memo": "x" * 100} for i in range(25)]
+    composio.answer({"QueryResponse": {"Invoice": rows}})
+
+    result = _parsed(quickbooks.quickbooks_query_invoices(query="WHERE Balance > '0'"))
+
+    assert 0 < len(result["rows"]) < len(rows)
+    assert "next_start_position" not in result
+    assert "next_start_position" not in result["message"]
+    assert "STARTPOSITION" in result["message"]
+    assert "MAXRESULTS" in result["message"]
+
+
 def test_the_customer_page_hint_names_the_query_offset(composio, monkeypatch):
     monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "2000")
     rows = [{"Id": str(i), "DisplayName": "x" * 100} for i in range(25)]

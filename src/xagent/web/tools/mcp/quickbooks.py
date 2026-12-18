@@ -940,13 +940,16 @@ def quickbooks_query_invoices(
             ),
         )
         data = _execute(QUICKBOOKS_TOOLS_SLUGS["query_invoices"], arguments)
+        if query is not None:
+            return _query_result(
+                data,
+                "Advance STARTPOSITION by the number of rows returned. "
+                "If none fit, keep STARTPOSITION and reduce MAXRESULTS.",
+            )
         return _query_result(
             data,
-            "Continue from next_start_position, or read fewer rows with max_results.",
-            # A clause replaces the convenience filters, so its own paging is
-            # the caller's: a cursor built from ours would describe a page the
-            # clause never asked for.
-            start_position=None if query is not None else (start_position or 1),
+            "Use a smaller max_results to limit the page size.",
+            start_position=start_position or 1,
         )
 
     return _run("query invoices", call)

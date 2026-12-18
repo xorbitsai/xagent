@@ -442,6 +442,10 @@ class _Arrivals:
 
         patch("_wait_until_free", arrive)
 
+    def assert_held(self) -> None:
+        """Assert that no request has yet passed the name guard."""
+        assert self.passed == [], f"requests passed the name guard: {self.passed}"
+
     async def reached(self, count: int) -> None:
         async with asyncio.timeout(GIVE_UP_SECONDS):
             while len(self.names) < count:
@@ -474,6 +478,7 @@ async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
     first = await kbs.start_first()
     second = kbs.rename(old, new)
     await arrivals.reached(1)
+    arrivals.assert_held()
     assert not second.done()
     assert (kbs.stored, kbs.hooked) == ({"kb2", "other"}, [("kb", "kb2")])
 
@@ -492,6 +497,7 @@ async def test_rename_of_other_names_is_not_held_up(kbs: _KnowledgeBases) -> Non
     # Ending it must not let go of the names the first one still holds.
     second = kbs.rename("kb2", "kb3")
     await arrivals.reached(1)
+    arrivals.assert_held()
     assert not second.done()
     kbs.first.release.set()
     assert await first == await second == DONE
@@ -530,6 +536,7 @@ async def test_giving_up_the_wait_leaves_the_names_held(kbs: _KnowledgeBases) ->
         await given_up
     second = kbs.rename("other", "kb")
     await arrivals.reached(2)
+    arrivals.assert_held()
     assert not second.done()
     kbs.first.release.set()
     assert await first == await second == DONE
@@ -544,6 +551,7 @@ async def test_cancelled_rename_holds_its_names_until_the_hook_ends(
     first.cancel()
     second = kbs.rename("kb2", "kb3")
     await arrivals.reached(1)
+    arrivals.assert_held()
     assert not second.done()
 
     kbs.first.release.set()
@@ -575,6 +583,7 @@ async def test_delete_waits_for_a_rename(
     first = await kbs.start_first()
     delete = kbs.delete(name, batch=batch)
     await arrivals.reached(1)
+    arrivals.assert_held()
     assert not delete.done()
     assert kbs.deleted == []
     kbs.first.release.set()
@@ -635,6 +644,7 @@ async def test_waiting_request_gives_its_connection_back(
             delete_collection_api(collection_name="kb2", _user=OWNER, db=db)
         )
         await arrivals.reached(1)
+        arrivals.assert_held()
         assert not waiting.done()
         assert not db.in_transaction()
         kbs.first.release.set()
@@ -779,6 +789,7 @@ async def test_changes_look_up_access_only_after_a_rename(
                     client.request(method, f"/api/kb{path}", **request_body)
                 )
                 await arrivals.reached(1)
+                arrivals.assert_held()
                 assert not request.done(), (await request).text
                 assert looked_up == []
         async with asyncio.timeout(GIVE_UP_SECONDS):

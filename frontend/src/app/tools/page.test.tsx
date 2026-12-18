@@ -337,9 +337,10 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
     })
 
     it("keeps only the known team connectors closed once the list is read again without a team", async () => {
-      installQueues([], [answer({ "mcp:9": entry(true, false), "mcp:10": entry(false) })])
+      installQueues([], [answer({ "mcp:9": entry(true, false), "mcp:10": { ...entry(false), needs_config: true } })])
       const { rerender } = render(<ToolsPage />)
       await waitFor(() => expect(card("Records MCP").getByText("tools.mcp.sharing.teamTool")).toBeInTheDocument())
+      expect(card("Mail MCP").getByText("tools.mcp.sharing.needsConfig")).toBeInTheDocument()
       const list = pendingAnswer()
       installQueues([list.response], [])
       await shareMail()
@@ -350,9 +351,7 @@ describe("ToolsPage sharing status when the viewer's team is not known at first"
 
       fireEvent.click(screen.getByText("Records MCP"))
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
-      fireEvent.click(screen.getByText("Mail MCP"))
-      const dialog = within(await screen.findByRole("dialog"))
-      expect(dialog.queryByText("tools.mcp.sharing.private")).not.toBeInTheDocument()
+      expect(card("Mail MCP").queryByText("tools.mcp.sharing.needsConfig")).not.toBeInTheDocument()
     })
 
     it("does not carry the labels over to another viewer", async () => {

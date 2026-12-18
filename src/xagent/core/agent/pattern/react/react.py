@@ -62,9 +62,10 @@ import hashlib
 import inspect
 import json
 import logging
+import time
 import uuid
 from collections.abc import Iterable, Iterator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -367,6 +368,27 @@ _SETTLED_SETTLEMENT_STATUSES = frozenset({"succeeded"}) | _GUARDED_SETTLEMENT_ST
 # Ledger ``status`` values that mean the row already reached a terminal
 # outcome, so re-delivering a response for it is an idempotent replay.
 _SETTLED_ROW_STATUSES = frozenset({"completed", "failed"})
+
+
+@dataclass
+class _ToolTiming:
+    """How long one tool call ran; ``None`` while the tool itself never did."""
+
+    duration_ms: int | None = None
+
+    @contextmanager
+    def measure(self) -> Iterator[None]:
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.duration_ms = max(0, round((time.perf_counter() - started) * 1000))
+
+    def stamp(self, tool_call: dict[str, Any]) -> dict[str, Any]:
+        """``tool_call`` for its finishing trace event, with the duration if any."""
+        if self.duration_ms is None:
+            return tool_call
+        return {**tool_call, "duration_ms": self.duration_ms}
 
 
 @dataclass
@@ -7495,6 +7517,7 @@ class ReActPattern(AgentPattern):
                 recorded_terminal = True
                 return result
             await runtime.on_tool_start(tool_call=tool_call)
+            timing = _ToolTiming()
             try:
                 # A call made without an execution context is outside any
                 # run, so there is no page limit for it to bind.
@@ -7517,7 +7540,9 @@ class ReActPattern(AgentPattern):
                         else {}
                     )
                     result = await runtime.run_tool_call(
-                        lambda: self._execute_tool(tool_call, tools, context=context),
+                        lambda: self._execute_tool(
+                            tool_call, tools, context=context, timing=timing
+                        ),
                         **hint,
                     )
             except ToolCallInterrupted as exc:
@@ -7541,7 +7566,7 @@ class ReActPattern(AgentPattern):
                     "tool_name": tool_call["name"],
                 }
                 await runtime.on_tool_error(
-                    tool_call=tool_call, error=exc, result=error_result
+                    tool_call=timing.stamp(tool_call), error=exc, result=error_result
                 )
                 self._record_tool_call(
                     tool_call,
@@ -7585,7 +7610,7 @@ class ReActPattern(AgentPattern):
                     result.get("error") or result.get("message") or result
                 )
                 await runtime.on_tool_error(
-                    tool_call=tool_call,
+                    tool_call=timing.stamp(tool_call),
                     error=RuntimeError(error_message),
                     result=result,
                 )
@@ -7604,7 +7629,7 @@ class ReActPattern(AgentPattern):
                 result=result,
             )
             recorded_terminal = True
-            await runtime.on_tool_end(tool_call=tool_call, result=result)
+            await runtime.on_tool_end(tool_call=timing.stamp(tool_call), result=result)
             return result
         except (ToolCallInterrupted, asyncio.CancelledError) as exc:
             if is_control and self._tool_record_for_call(tool_call).status == "running":
@@ -8090,7 +8115,12 @@ class ReActPattern(AgentPattern):
         return {}
 
     async def _execute_tool(
-        self, tool_call: dict[str, Any], tools: list[Any], *, context: Any
+        self,
+        tool_call: dict[str, Any],
+        tools: list[Any],
+        *,
+        context: Any,
+        timing: _ToolTiming,
     ) -> Any:
         tool = self._match_tool(tool_call["name"], tools)
         if tool is None:
@@ -8105,19 +8135,23 @@ class ReActPattern(AgentPattern):
 
         execute = getattr(tool, "execute", None)
         if callable(execute):
-            return await self._invoke_callable(execute, **args)
+            with timing.measure():
+                return await self._invoke_callable(execute, **args)
 
         run_json_async = getattr(tool, "run_json_async", None)
         if callable(run_json_async):
-            return await run_json_async(args)
+            with timing.measure():
+                return await run_json_async(args)
 
         ainvoke = getattr(tool, "ainvoke", None)
         if callable(ainvoke):
-            return await ainvoke(args)
+            with timing.measure():
+                return await ainvoke(args)
 
         call = getattr(tool, "__call__", None)
         if callable(call):
-            return await self._invoke_callable(call, **args)
+            with timing.measure():
+                return await self._invoke_callable(call, **args)
 
         raise ValueError(
             f"Tool {tool_call['name']} does not expose a supported executor."

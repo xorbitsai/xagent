@@ -1375,6 +1375,9 @@ async def stop_task_cleanup_retry_task(app_instance: FastAPI) -> None:
 #: it is a constant rather than another environment variable.
 RETENTION_PURGE_STOP_GRACE_SECONDS = 10.0
 
+#: How long a stop waits for the batch of duration rows being deleted.
+TOOL_DURATION_PRUNE_STOP_GRACE_SECONDS = 10.0
+
 
 def start_retention_purge_task(
     app_instance: FastAPI,
@@ -1437,6 +1440,72 @@ def start_retention_purge_task(
     app_instance.state.retention_purge_task = task
     logger.info("Started retention purge loop")
     return task
+
+
+def start_tool_duration_prune_task(
+    app_instance: FastAPI,
+) -> asyncio.Task[Any] | None:
+    """Start the loop that deletes expired tool duration rows.
+
+    Guarded under pytest because it deletes rows and a developer's ``.env`` can
+    point ``DATABASE_URL`` anywhere.
+    """
+    from .models.database import get_session_local
+    from .services.tool_durations import run_tool_duration_prune_loop
+
+    existing = getattr(app_instance.state, "tool_duration_prune_task", None)
+    if existing is not None and not existing.done():
+        return cast(asyncio.Task[Any], existing)
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        logger.info("Skipping tool duration prune loop (test environment)")
+        return None
+
+    stop_event = asyncio.Event()
+    app_instance.state.tool_duration_prune_stop = stop_event
+    task = asyncio.create_task(
+        run_tool_duration_prune_loop(get_session_local(), stop_event=stop_event)
+    )
+    app_instance.state.tool_duration_prune_task = task
+    logger.info("Started tool duration prune loop")
+    return task
+
+
+async def stop_tool_duration_prune_task(app_instance: FastAPI) -> None:
+    """Ask the prune loop to stop, wait a bounded time, then cancel it.
+
+    The signal is what ends the batches: they run in a worker thread that a
+    cancel does not stop. A thread still blocked in the database after the
+    grace period stays counted by ``run_tracked``, so ``retire_writers``
+    reports it.
+    """
+    stop_event = getattr(app_instance.state, "tool_duration_prune_stop", None)
+    if stop_event is not None:
+        stop_event.set()
+    task = getattr(app_instance.state, "tool_duration_prune_task", None)
+    app_instance.state.tool_duration_prune_stop = None
+    app_instance.state.tool_duration_prune_task = None
+    if task is None:
+        return
+    if not task.done():
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(task), timeout=TOOL_DURATION_PRUNE_STOP_GRACE_SECONDS
+            )
+            return
+        except asyncio.TimeoutError:
+            logger.info("Cancelling tool duration prune loop after grace period...")
+            task.cancel()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("Tool duration prune loop stopped after failure", exc_info=exc)
+            return
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.error("Tool duration prune loop stopped after failure", exc_info=exc)
 
 
 def start_browser_session_sweep_task(app_instance: FastAPI) -> asyncio.Task[Any] | None:
@@ -2432,6 +2501,7 @@ async def _start_local_runtime_loops(app_instance: FastAPI) -> None:
     start_orphan_upload_gc_task(app_instance)
     start_document_cache_prune_task(app_instance)
     start_retention_purge_task(app_instance)
+    start_tool_duration_prune_task(app_instance)
     start_browser_session_sweep_task(app_instance)
     start_task_cleanup_retry_task(app_instance)
     start_community_telemetry_task(app_instance)
@@ -3121,6 +3191,7 @@ async def _stop_runtime_loops(*, keep_command_dispatcher: bool = False) -> None:
     await stop_composio_reconcile_task(app)
     await stop_composio_missing_account_task(app)
     await stop_retention_purge_task(app)
+    await stop_tool_duration_prune_task(app)
     await stop_browser_session_sweep_task(app)
     await stop_task_cleanup_retry_task(app)
     await stop_uploaded_file_recovery_task(app)
@@ -3432,10 +3503,11 @@ async def retire_writers(
 
     **Stopped (tasks cancelled and awaited):** command dispatcher and its
     detached prompt dispatches, orphan-upload GC, document cache prune,
-    Composio reconcile and missing-account, retention purge, task-cleanup
-    retry, uploaded-file recovery and reconcile, auto-resume, lease recovery,
-    community telemetry, sandbox idle sweep, startup file-storage sync,
-    LanceDB migration, trigger dispatcher, chat channels.
+    Composio reconcile and missing-account, retention purge, tool duration
+    prune, task-cleanup retry, uploaded-file recovery and reconcile,
+    auto-resume, lease recovery, community telemetry, sandbox idle sweep,
+    startup file-storage sync, LanceDB migration, trigger dispatcher, chat
+    channels.
 
     **Fenced:** socket-owned writes. After the fence no WebSocket handler
     starts a write (message/start commands, builder turns, ASR sessions,
@@ -3451,11 +3523,11 @@ async def retire_writers(
     and provisioning sweep (including its provisioning thread), scheduled-
     trigger scan, preview-run reaper, trigger run start and pending-run scan
     (``services/triggers``), the LanceDB user-id, documents and
-    uploaded-file-link backfills, the retention-purge batch, task-cleanup
-    retry (workspace removal, live-id check, claim, settle), the document
-    cache sweep, community telemetry reports, the Composio reconcile and
-    missing-account passes, socket command enqueue, channel input
-    acceptance/claim/staging threads (Feishu, Slack, Telegram,
+    uploaded-file-link backfills, the retention-purge batch, the tool duration
+    prune, task-cleanup retry (workspace removal, live-id check, claim,
+    settle), the document cache sweep, community telemetry reports, the
+    Composio reconcile and missing-account passes, socket command enqueue,
+    channel input acceptance/claim/staging threads (Feishu, Slack, Telegram,
     shared channel execution) and the blocking calls a builder chat turn makes
     through ``xagent.core.utils.blocking.run_blocking`` (knowledge-base
     ingestion and the knowledge-base coordinator, LanceDB metadata-table
@@ -3618,6 +3690,10 @@ async def shutdown_event() -> None:
     retention_purge_stop = getattr(app.state, "retention_purge_stop", None)
     if retention_purge_stop is not None:
         retention_purge_stop.set()
+    # The tool duration prune deletes in a worker thread for the same reason.
+    tool_duration_prune_stop = getattr(app.state, "tool_duration_prune_stop", None)
+    if tool_duration_prune_stop is not None:
+        tool_duration_prune_stop.set()
 
     flush_langfuse()
 

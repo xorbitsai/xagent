@@ -1,0 +1,536 @@
+"""Tool duration rows: how they are written, summarized and expired.
+
+Runs on SQLite, and on PostgreSQL where ``XAGENT_TEST_POSTGRES_URL`` is set.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import random
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session, sessionmaker
+
+from tests.web.services.test_task_execution_event_writer import (
+    canonical as canonical_fixture,
+)
+from tests.web.services.test_task_execution_event_writer import engine as engine_fixture
+from tests.web.services.test_task_execution_event_writer import (
+    task_id as task_id_fixture,
+)
+from tests.web.services.test_trace_fact_commit_retry import (
+    fail_commits,
+)
+from tests.web.services.test_trace_fact_commit_retry import (
+    trace_runtime as trace_runtime_fixture,
+)
+from xagent.core.agent.trace import (
+    TraceAction,
+    TraceCategory,
+    TraceEvent,
+    TraceEventType,
+    TraceScope,
+)
+from xagent.core.tools.adapters.vibe.agent_tool import (
+    _DelegatedAgentDatabaseTraceHandler,
+)
+from xagent.web.models.task import TraceEvent as StoredTraceEvent
+from xagent.web.models.tool_call_duration import ToolCallDuration
+from xagent.web.services import generation, tool_durations
+from xagent.web.services.tool_durations import (
+    ToolDurationStats,
+    delete_expired_tool_durations,
+    load_tool_duration_stats,
+    run_tool_duration_prune_loop,
+)
+from xagent.web.services.trace_handlers import DatabaseTraceHandler
+from xagent.web.tracing import ExecutionEventTraceAdapter
+
+canonical = canonical_fixture
+engine = engine_fixture
+task_id = task_id_fixture
+trace_runtime = trace_runtime_fixture
+
+NOW = datetime(2026, 1, 31, 12, tzinfo=timezone.utc)
+MICROSECOND = timedelta(microseconds=1)
+
+
+@pytest.fixture(autouse=True)
+def immediate_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XAGENT_DB_WRITE_RETRY_ATTEMPTS", "3")
+    monkeypatch.setenv("XAGENT_DB_WRITE_RETRY_BASE_DELAY_MS", "0")
+    monkeypatch.setenv("XAGENT_DB_WRITE_RETRY_MAX_DELAY_MS", "0")
+
+
+@pytest.fixture
+def factory(engine: sa.Engine) -> sessionmaker[Session]:
+    ToolCallDuration.__table__.create(engine)
+    return sessionmaker(engine)
+
+
+def _finish_event(
+    task_id: int, *, action: TraceAction = TraceAction.END, **data: Any
+) -> TraceEvent:
+    return TraceEvent(
+        TraceEventType(TraceScope.ACTION, action, TraceCategory.TOOL),
+        task_id=str(task_id),
+        step_id="step",
+        data={"tool_name": "search", "tool_call_id": "call-1", "success": True, **data},
+    )
+
+
+def _rows(factory: sessionmaker[Session]) -> list[tuple[str, int, bool]]:
+    with factory() as db:
+        return [
+            (row.tool_name, row.duration_ms, row.success)
+            for row in db.scalars(
+                sa.select(ToolCallDuration).order_by(ToolCallDuration.id)
+            )
+        ]
+
+
+def _stored_events(factory: sessionmaker[Session]) -> int:
+    with factory() as db:
+        return db.query(StoredTraceEvent).count()
+
+
+def _add(
+    factory: sessionmaker[Session],
+    durations: list[int],
+    *,
+    tool_name: str = "search",
+    success: bool = True,
+    finished_at: datetime = NOW,
+) -> None:
+    with factory() as db:
+        db.add_all(
+            ToolCallDuration(
+                tool_name=tool_name,
+                duration_ms=duration,
+                success=success,
+                finished_at=finished_at,
+            )
+            for duration in durations
+        )
+        db.commit()
+
+
+# --- writing ---------------------------------------------------------------
+
+
+@pytest.fixture(params=["best-effort", "authoritative"])
+def save(request: pytest.FixtureRequest, canonical: Any) -> Any:
+    _, task_id = canonical
+    if request.param == "best-effort":
+        return DatabaseTraceHandler(task_id).handle_event
+    return ExecutionEventTraceAdapter(task_id).commit_event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "success", "stored"),
+    [
+        (TraceAction.END, True, True),
+        (TraceAction.END, False, False),
+        (TraceAction.ERROR, None, False),
+    ],
+)
+async def test_a_finished_call_leaves_one_row(
+    canonical: Any,
+    save: Any,
+    trace_runtime: Any,
+    action: TraceAction,
+    success: Any,
+    stored: bool,
+) -> None:
+    factory, task_id = canonical
+    event = _finish_event(
+        task_id,
+        action=action,
+        duration_ms=850,
+        success=success,
+        error_type="agent_tool_error",
+        error_message="no",
+    )
+
+    try:
+        await save(event)
+    finally:
+        await trace_runtime.close()
+
+    assert _rows(factory) == [("search", 850, stored)]
+    with factory() as db:
+        finished_at = db.scalars(sa.select(ToolCallDuration.finished_at)).one()
+        event_time = db.scalars(sa.select(StoredTraceEvent.timestamp)).one()
+    assert finished_at == event_time
+
+
+@pytest.mark.asyncio
+async def test_an_event_without_a_duration_leaves_no_row(
+    canonical: Any, save: Any
+) -> None:
+    factory, task_id = canonical
+
+    await save(_finish_event(task_id))
+
+    assert _stored_events(factory) == 1
+    assert _rows(factory) == []
+
+
+@pytest.mark.asyncio
+async def test_other_events_never_leave_a_row(canonical: Any, save: Any) -> None:
+    factory, task_id = canonical
+
+    await save(_finish_event(task_id, action=TraceAction.START, duration_ms=5))
+
+    assert _stored_events(factory) == 1
+    assert _rows(factory) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"duration_ms": True},
+        {"duration_ms": -1},
+        {"duration_ms": 2**31},
+        {"duration_ms": "12"},
+        {"duration_ms": 1.5},
+        {"tool_name": ""},
+        {"tool_name": "x" * 256},
+        {"tool_name": 7},
+    ],
+    ids=lambda bad: "-".join(f"{k}={str(v)[:6]}" for k, v in bad.items()),
+)
+async def test_a_value_the_table_cannot_hold_does_not_cost_the_event(
+    canonical: Any, bad: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    factory, task_id = canonical
+
+    with caplog.at_level(logging.WARNING, logger=tool_durations.__name__):
+        await ExecutionEventTraceAdapter(task_id).commit_event(
+            _finish_event(task_id, **{"duration_ms": 5, **bad})
+        )
+
+    assert _stored_events(factory) == 1
+    assert _rows(factory) == []
+    assert "Skipped a tool duration" in caplog.text
+    assert "xxxx" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_largest_values_the_table_holds_are_stored(
+    canonical: Any, save: Any
+) -> None:
+    factory, task_id = canonical
+
+    await save(_finish_event(task_id, tool_name="x" * 255, duration_ms=2**31 - 1))
+
+    assert _rows(factory) == [("x" * 255, 2**31 - 1, True)]
+
+
+def _holds_duration(db: Session) -> bool:
+    return any(
+        isinstance(row, ToolCallDuration)
+        for row in [*db.new, *db.identity_map.values()]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_best_effort_event_that_fails_to_commit_leaves_no_row(
+    canonical: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory, task_id = canonical
+    raised = fail_commits(monkeypatch, _holds_duration, committed=False)
+
+    await DatabaseTraceHandler(task_id).handle_event(
+        _finish_event(task_id, duration_ms=5)
+    )
+
+    assert len(raised) == 1
+    assert _stored_events(factory) == 0
+    assert _rows(factory) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True], ids=["rolled-back", "lost-ack"])
+async def test_a_retried_event_leaves_one_row(
+    canonical: Any, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    factory, task_id = canonical
+    raised = fail_commits(monkeypatch, _holds_duration, committed=committed)
+
+    await ExecutionEventTraceAdapter(task_id).commit_event(
+        _finish_event(
+            task_id,
+            duration_ms=5,
+            tool_attempt_id="attempt-1",
+            assistant_message_id="message-1",
+        )
+    )
+
+    assert len(raised) == 1
+    assert _stored_events(factory) == 1
+    assert _rows(factory) == [("search", 5, True)]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_of_a_delegated_agent_leaves_one_row(canonical: Any) -> None:
+    factory, task_id = canonical
+    handler = _DelegatedAgentDatabaseTraceHandler(
+        task_id=task_id, build_id="child-run", metadata={"source": "child"}
+    )
+
+    await handler.commit_event(_finish_event(task_id, duration_ms=5))
+
+    assert _rows(factory) == [("search", 5, True)]
+
+
+# --- statistics ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("count", [1, 2, 100, 101])
+def test_percentiles_are_nearest_rank(
+    factory: sessionmaker[Session], count: int
+) -> None:
+    rng = random.Random(count)
+    # Values repeat, so ties at a percentile's rank are covered too.
+    durations = [rng.randint(0, count) for _ in range(count)]
+    _add(factory, durations)
+    ordered = sorted(durations)
+
+    with factory() as db:
+        [stats] = load_tool_duration_stats(db, now=NOW)
+
+    assert stats == ToolDurationStats(
+        tool_name="search",
+        sample_count=count,
+        p50_ms=ordered[math.ceil(count * 50 / 100) - 1],
+        p90_ms=ordered[math.ceil(count * 90 / 100) - 1],
+        p95_ms=ordered[math.ceil(count * 95 / 100) - 1],
+        p99_ms=ordered[math.ceil(count * 99 / 100) - 1],
+        success_rate=1.0,
+    )
+    assert all(
+        type(value) is int for value in (stats.sample_count, stats.p50_ms, stats.p99_ms)
+    )
+
+
+def test_failed_calls_count_and_tools_are_ordered(
+    factory: sessionmaker[Session],
+) -> None:
+    _add(factory, [10, 10, 10], tool_name="b")
+    _add(factory, [2], tool_name="b", success=False)
+    _add(factory, [1], tool_name="c")
+    _add(factory, [1], tool_name="a", success=False)
+
+    with factory() as db:
+        stats = load_tool_duration_stats(db, now=NOW)
+
+    assert [(s.tool_name, s.sample_count, s.success_rate) for s in stats] == [
+        ("b", 4, 0.75),
+        ("a", 1, 0.0),
+        ("c", 1, 1.0),
+    ]
+    assert stats[0].p50_ms == 10
+
+
+def test_filters(factory: sessionmaker[Session]) -> None:
+    _add(factory, [1, 2, 3], tool_name="a")
+    _add(factory, [1, 2], tool_name="b")
+
+    def names(**kwargs: Any) -> list[str]:
+        with factory() as db:
+            return [
+                s.tool_name for s in load_tool_duration_stats(db, now=NOW, **kwargs)
+            ]
+
+    assert names() == ["a", "b"]
+    assert names(min_samples=3) == ["a"]
+    assert names(min_samples=4) == []
+    assert names(tool_name="b") == ["b"]
+    assert names(tool_name="missing") == []
+
+
+@pytest.mark.parametrize("offset_hours", [0, 8])
+def test_the_window_includes_both_ends(
+    factory: sessionmaker[Session], offset_hours: int
+) -> None:
+    start = NOW - timedelta(days=7)
+    _add(factory, [1], finished_at=start - MICROSECOND)
+    _add(factory, [2], finished_at=start)
+    _add(factory, [3], finished_at=NOW)
+    _add(factory, [4], finished_at=NOW + MICROSECOND)
+    now = NOW.astimezone(timezone(timedelta(hours=offset_hours)))
+
+    with factory() as db:
+        [stats] = load_tool_duration_stats(db, now=now)
+
+    assert (stats.sample_count, stats.p50_ms, stats.p99_ms) == (2, 2, 3)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"window_days": 0},
+        {"window_days": 31},
+        {"min_samples": 0},
+        {"now": datetime(2026, 1, 1)},
+    ],
+)
+def test_invalid_arguments_are_refused(
+    factory: sessionmaker[Session], arguments: dict[str, Any]
+) -> None:
+    with factory() as db, pytest.raises(ValueError):
+        load_tool_duration_stats(db, **arguments)
+
+
+# --- expiry ----------------------------------------------------------------
+
+
+def test_only_rows_older_than_the_retention_are_deleted(
+    factory: sessionmaker[Session],
+) -> None:
+    cutoff = NOW - timedelta(days=30)
+    _add(factory, [1, 2, 3, 4, 5], finished_at=cutoff - MICROSECOND)
+    _add(factory, [6], finished_at=cutoff)
+    now = NOW.astimezone(timezone(timedelta(hours=8)))
+
+    assert delete_expired_tool_durations(factory, now=now, batch_size=2) == 5
+
+    assert _rows(factory) == [("search", 6, True)]
+
+
+def test_a_stop_takes_effect_before_the_next_batch(
+    factory: sessionmaker[Session],
+) -> None:
+    _add(factory, list(range(5)), finished_at=NOW - timedelta(days=31))
+    answers = iter([True, False])
+
+    deleted = delete_expired_tool_durations(
+        factory, now=NOW, batch_size=2, should_continue=lambda: next(answers)
+    )
+
+    assert deleted == 2
+    assert len(_rows(factory)) == 3
+
+
+def test_expiry_refuses_arguments_it_cannot_honour(
+    factory: sessionmaker[Session],
+) -> None:
+    with pytest.raises(ValueError):
+        delete_expired_tool_durations(factory, now=NOW, batch_size=0)
+    with pytest.raises(ValueError):
+        delete_expired_tool_durations(factory, now=datetime(2026, 1, 1))
+
+
+def test_a_row_another_session_locked_is_skipped(
+    engine: sa.Engine, factory: sessionmaker[Session]
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has no row locks")
+    _add(factory, [1, 2], finished_at=NOW - timedelta(days=31))
+    with factory() as other:
+        other.scalars(
+            sa.select(ToolCallDuration)
+            .where(ToolCallDuration.duration_ms == 1)
+            .with_for_update()
+        ).one()
+
+        def bounded() -> Session:
+            session = factory()
+            # Waiting for the lock fails within a second instead of blocking.
+            session.execute(sa.text("SET LOCAL lock_timeout = '1s'"))
+            return session
+
+        assert delete_expired_tool_durations(bounded, now=NOW) == 1
+
+    assert _rows(factory) == [("search", 1, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True], ids=["succeeds", "raises"])
+@pytest.mark.parametrize("mine", [None, "blue"], ids=["no-generation", "serving"])
+async def test_a_pass_is_followed_by_a_full_interval(
+    monkeypatch: pytest.MonkeyPatch, mine: str | None, fails: bool
+) -> None:
+    if mine is None:
+        monkeypatch.delenv(generation.GENERATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(generation.GENERATION_ENV, mine)
+        monkeypatch.setattr(generation, "serving_generation", lambda: mine)
+    passes: list[Any] = []
+    event_loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+
+    def prune(*_: Any, should_continue: Any, **__: Any) -> int:
+        passes.append(should_continue)
+        event_loop.call_soon_threadsafe(started.set)
+        if fails:
+            raise RuntimeError("database unavailable")
+        return 0
+
+    monkeypatch.setattr(tool_durations, "delete_expired_tool_durations", prune)
+    stop = asyncio.Event()
+    loop = asyncio.create_task(run_tool_duration_prune_loop(None, stop_event=stop))  # type: ignore[arg-type]
+    await asyncio.wait_for(started.wait(), timeout=10)
+    await asyncio.sleep(0.2)
+
+    assert len(passes) == 1
+    # What ends a pass that is still deleting when the process stops.
+    assert passes[0]() is True
+    stop.set()
+    assert passes[0]() is False
+    await asyncio.wait_for(loop, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_the_loop_continues_after_a_failed_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(generation.GENERATION_ENV, raising=False)
+    monkeypatch.setattr(tool_durations, "TOOL_DURATION_PRUNE_INTERVAL_SECONDS", 0.01)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    passes: list[int] = []
+
+    def prune(*_: Any, **__: Any) -> int:
+        passes.append(1)
+        if len(passes) == 3:
+            loop.call_soon_threadsafe(stop.set)
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(tool_durations, "delete_expired_tool_durations", prune)
+
+    await asyncio.wait_for(
+        run_tool_duration_prune_loop(None, stop_event=stop),  # type: ignore[arg-type]
+        timeout=5,
+    )
+
+    assert len(passes) == 3
+
+
+@pytest.mark.asyncio
+async def test_another_generation_serving_deletes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(generation.GENERATION_ENV, "blue")
+    monkeypatch.setattr(generation, "serving_generation", lambda: "green")
+    passes: list[int] = []
+    monkeypatch.setattr(
+        tool_durations,
+        "delete_expired_tool_durations",
+        lambda *_, **__: passes.append(1),
+    )
+    stop = asyncio.Event()
+    loop = asyncio.create_task(run_tool_duration_prune_loop(None, stop_event=stop))  # type: ignore[arg-type]
+    await asyncio.sleep(0.2)
+    stop.set()
+    await asyncio.wait_for(loop, timeout=5)
+
+    assert passes == []

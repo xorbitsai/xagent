@@ -30,6 +30,7 @@ from xagent.web.api.monitor import (
     get_model_stats,
     get_monitoring_stats,
     get_popular_tools,
+    get_tool_durations,
 )
 from xagent.web.models.database import get_db, get_engine
 from xagent.web.models.task import Task, TraceEvent
@@ -81,6 +82,7 @@ OFFLOADED_ENDPOINTS = [
     get_popular_tools,
     get_model_stats,
     get_dashboard_stats,
+    get_tool_durations,
 ]
 
 
@@ -102,7 +104,7 @@ def test_offloaded_endpoint_list_matches_router() -> None:
 @pytest.mark.parametrize(
     "endpoint",
     OFFLOADED_ENDPOINTS,
-    ids=["agents", "stats", "popular_tools", "model_stats", "dashboard_stats"],
+    ids=[endpoint.__name__ for endpoint in OFFLOADED_ENDPOINTS],
 )
 async def test_monitor_queries_run_off_the_event_loop(
     endpoint: Callable[..., Awaitable[Any]],
@@ -357,7 +359,7 @@ async def test_request_session_connection_is_released_before_the_scan() -> None:
 @pytest.mark.parametrize(
     "endpoint",
     OFFLOADED_ENDPOINTS,
-    ids=["agents", "stats", "popular_tools", "model_stats", "dashboard_stats"],
+    ids=[endpoint.__name__ for endpoint in OFFLOADED_ENDPOINTS],
 )
 async def test_every_endpoint_applies_the_statement_budget_off_the_event_loop(
     endpoint: Callable[..., Awaitable[Any]], monkeypatch: pytest.MonkeyPatch

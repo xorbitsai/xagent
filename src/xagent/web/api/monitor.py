@@ -2,12 +2,12 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Callable, Dict, List, TypeVar, cast
+from typing import Annotated, Any, Callable, Dict, List, TypeVar, cast
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import Text
 from sqlalchemy import cast as sql_cast
 from sqlalchemy import func, text
@@ -25,6 +25,11 @@ from ..models.user import User
 from ..services.db_runtime import is_database_pool_timeout, run_db_io_cancellation_safe
 from ..services.db_write_retry import _QUERY_CANCELED_SQLSTATE, database_sqlstate
 from ..services.task_event_metrics import monitoring_trace_source
+from ..services.tool_durations import (
+    TOOL_DURATION_MAX_WINDOW_DAYS,
+    TOOL_NAME_MAX_LENGTH,
+    load_tool_duration_stats,
+)
 from ..utils.db_timezone import normalize_datetime_from_db, safe_timestamp_to_unix
 
 logger = logging.getLogger(__name__)
@@ -865,4 +870,44 @@ async def get_dashboard_stats(
     )
     return await _run_monitor_query(
         "dashboard stats", db, partial(_compute_dashboard_stats, viewer=viewer)
+    )
+
+
+def _compute_tool_durations(
+    session: Session, *, window_days: int, min_samples: int, tool_name: str | None
+) -> Dict[str, Any]:
+    """Get execution time statistics per tool"""
+    stats = load_tool_duration_stats(
+        session,
+        window_days=window_days,
+        min_samples=min_samples,
+        tool_name=tool_name,
+    )
+    return {"window_days": window_days, "tools": [asdict(tool) for tool in stats]}
+
+
+@monitor_router.get("/tool-durations")
+async def get_tool_durations(
+    window_days: Annotated[int, Query(ge=1, le=TOOL_DURATION_MAX_WINDOW_DAYS)] = 7,
+    min_samples: Annotated[int, Query(ge=1)] = 1,
+    tool_name: Annotated[str | None, Query(max_length=TOOL_NAME_MAX_LENGTH)] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Get execution time percentiles and success rate per tool.
+
+    Administrators only: the numbers cover every user, and tool names can
+    contain connector names users chose. An empty ``tool_name`` means no filter.
+    """
+    if not is_admin_user(current_user):
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    return await _run_monitor_query(
+        "tool durations",
+        db,
+        partial(
+            _compute_tool_durations,
+            window_days=window_days,
+            min_samples=min_samples,
+            tool_name=tool_name or None,
+        ),
     )

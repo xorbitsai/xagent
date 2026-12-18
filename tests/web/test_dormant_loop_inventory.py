@@ -16,6 +16,7 @@ from xagent.web.services.task_auto_resume import run_task_auto_resume_loop
 from xagent.web.services.task_cleanup_obligations import run_cleanup_obligation_loop
 from xagent.web.services.task_lease_recovery import run_task_lease_recovery_loop
 from xagent.web.services.task_retention_purge import run_retention_purge_loop
+from xagent.web.services.tool_durations import run_tool_duration_prune_loop
 from xagent.web.services.uploaded_file_recovery import (
     run_uploaded_file_compensation_recovery_loop,
 )
@@ -39,6 +40,7 @@ def test_shutdown_loop_inventory_is_classified() -> None:
         "stop_composio_reconcile_task",
         "stop_composio_missing_account_task",
         "stop_retention_purge_task",
+        "stop_tool_duration_prune_task",
         "stop_task_cleanup_retry_task",
         "stop_uploaded_file_recovery_task",
         "stop_task_auto_resume_task",
@@ -64,6 +66,7 @@ def test_every_registered_singleton_loop_has_a_tick_fence_and_wakeup() -> None:
         run_uploaded_file_compensation_recovery_loop,
         run_cleanup_obligation_loop,
         run_retention_purge_loop,
+        run_tool_duration_prune_loop,
         run_reconcile_loop,
         run_missing_account_loop,
     )

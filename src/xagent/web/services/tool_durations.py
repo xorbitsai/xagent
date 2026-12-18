@@ -1,0 +1,267 @@
+"""Execution time statistics per tool.
+
+A tool call that ran and finished leaves one ``tool_call_durations`` row,
+staged in the transaction that stores its finishing trace event, so the event
+and the row exist together or not at all. Calls that never ran, were
+interrupted or are waiting for a user carry no duration and leave no row.
+
+Percentiles are computed from the rows when they are asked for. Rows are kept
+for ``TOOL_DURATION_RETENTION`` and deleted by the prune loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import case, delete, func, select
+from sqlalchemy.orm import Session
+
+from ..models.tool_call_duration import ToolCallDuration
+from .generation import tick_allowed, wait_tick
+from .writer_workers import run_tracked
+
+logger = logging.getLogger(__name__)
+
+TOOL_DURATION_RETENTION = timedelta(days=30)
+TOOL_DURATION_MAX_WINDOW_DAYS = TOOL_DURATION_RETENTION.days
+TOOL_DURATION_PRUNE_INTERVAL_SECONDS = 60 * 60
+TOOL_NAME_MAX_LENGTH = 255
+
+_MAX_DURATION_MS = 2**31 - 1
+_FINISHED_EVENT_TYPES = frozenset({"tool_execution_end", "tool_execution_failed"})
+
+
+@dataclass(frozen=True)
+class ToolDurationStats:
+    """One tool's calls in the window; percentiles are nearest-rank."""
+
+    tool_name: str
+    sample_count: int
+    p50_ms: int
+    p90_ms: int
+    p95_ms: int
+    p99_ms: int
+    # Successful calls divided by all calls, from 0 to 1.
+    success_rate: float
+
+
+def stage_tool_duration_no_commit(
+    db: Session, *, event_type: str, data: Any, finished_at: datetime
+) -> None:
+    """Add the duration row of a finished tool call to the caller's transaction.
+
+    An event without ``duration_ms`` is not a call that ran, and adds nothing.
+    A value the table cannot hold is skipped with a warning: failing the insert
+    would fail the trace event stored in the same transaction.
+    """
+    if (
+        event_type not in _FINISHED_EVENT_TYPES
+        or not isinstance(data, dict)
+        or "duration_ms" not in data
+    ):
+        return
+    duration_ms = data["duration_ms"]
+    tool_name = data.get("tool_name")
+    # bool is an int subclass, so isinstance would accept True.
+    if type(duration_ms) is not int or not 0 <= duration_ms <= _MAX_DURATION_MS:
+        logger.warning("Skipped a tool duration: duration_ms is out of range")
+        return
+    if (
+        not isinstance(tool_name, str)
+        or not tool_name
+        or len(tool_name) > TOOL_NAME_MAX_LENGTH
+    ):
+        logger.warning("Skipped a tool duration: tool_name is not storable")
+        return
+    db.add(
+        ToolCallDuration(
+            tool_name=tool_name,
+            duration_ms=duration_ms,
+            success=event_type == "tool_execution_end" and data.get("success") is True,
+            finished_at=finished_at,
+        )
+    )
+
+
+def _as_utc(now: datetime) -> datetime:
+    # SQLite stores the wall-clock time and drops the offset.
+    if now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now.astimezone(timezone.utc)
+
+
+def load_tool_duration_stats(
+    session: Session,
+    *,
+    window_days: int = 7,
+    min_samples: int = 1,
+    tool_name: str | None = None,
+    now: datetime | None = None,
+) -> list[ToolDurationStats]:
+    """Duration percentiles and success rate per tool, most-called tool first.
+
+    Covers calls that finished in the ``window_days`` days up to ``now`` and
+    tools with at least ``min_samples`` of them. A database error is raised,
+    never reported as an empty list.
+
+    Every call queries the database. A caller on the path of a tool call must
+    keep the result and reuse it.
+
+    Failed calls count too, including ones the tool rejected at once because
+    of bad arguments. Read the percentiles together with ``success_rate``
+    before using them as an expected duration.
+    """
+    if not 1 <= window_days <= TOOL_DURATION_MAX_WINDOW_DAYS:
+        raise ValueError(
+            f"window_days must be from 1 to {TOOL_DURATION_MAX_WINDOW_DAYS}"
+        )
+    if min_samples < 1:
+        raise ValueError("min_samples must be at least 1")
+    until = _as_utc(now if now is not None else datetime.now(timezone.utc))
+
+    grouped_query = (
+        select(
+            ToolCallDuration.tool_name,
+            ToolCallDuration.duration_ms,
+            func.count().label("calls"),
+            func.sum(case((ToolCallDuration.success, 1), else_=0)).label("successes"),
+        )
+        .where(
+            ToolCallDuration.finished_at >= until - timedelta(days=window_days),
+            ToolCallDuration.finished_at <= until,
+        )
+        .group_by(ToolCallDuration.tool_name, ToolCallDuration.duration_ms)
+    )
+    if tool_name is not None:
+        grouped_query = grouped_query.where(ToolCallDuration.tool_name == tool_name)
+    grouped = grouped_query.subquery()
+    ranked = select(
+        grouped,
+        func.sum(grouped.c.calls)
+        .over(partition_by=grouped.c.tool_name)
+        .label("samples"),
+        func.sum(grouped.c.calls)
+        .over(partition_by=grouped.c.tool_name, order_by=grouped.c.duration_ms)
+        .label("rank"),
+    ).subquery()
+
+    def percentile(percent: int) -> Any:
+        # The smallest duration whose rank reaches ceil(samples * percent / 100).
+        # Written without a division: on PostgreSQL the sums are numeric, so
+        # dividing them does not round down.
+        return func.min(
+            case(
+                (
+                    ranked.c.rank * 100 >= ranked.c.samples * percent,
+                    ranked.c.duration_ms,
+                )
+            )
+        )
+
+    samples = func.max(ranked.c.samples)
+    rows = session.execute(
+        select(
+            ranked.c.tool_name,
+            samples.label("samples"),
+            func.sum(ranked.c.successes).label("successes"),
+            percentile(50).label("p50"),
+            percentile(90).label("p90"),
+            percentile(95).label("p95"),
+            percentile(99).label("p99"),
+        )
+        .group_by(ranked.c.tool_name)
+        .having(samples >= min_samples)
+        .order_by(samples.desc(), ranked.c.tool_name)
+    )
+    return [
+        ToolDurationStats(
+            tool_name=row.tool_name,
+            sample_count=int(row.samples),
+            p50_ms=row.p50,
+            p90_ms=row.p90,
+            p95_ms=row.p95,
+            p99_ms=row.p99,
+            success_rate=int(row.successes) / int(row.samples),
+        )
+        for row in rows
+    ]
+
+
+def delete_expired_tool_durations(
+    session_factory: Callable[[], Session],
+    *,
+    now: datetime,
+    batch_size: int = 5000,
+    should_continue: Callable[[], bool] | None = None,
+) -> int:
+    """Delete rows older than the retention and return how many were deleted.
+
+    Each batch is its own transaction. ``should_continue`` is asked before each
+    one, so a stop takes effect after the batch in flight. Concurrent callers
+    skip the rows another one has locked.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    cutoff = _as_utc(now) - TOOL_DURATION_RETENTION
+    deleted = 0
+    while should_continue is None or should_continue():
+        with session_factory() as session:
+            ids = list(
+                session.scalars(
+                    select(ToolCallDuration.id)
+                    .where(ToolCallDuration.finished_at < cutoff)
+                    .order_by(ToolCallDuration.id)
+                    .limit(batch_size)
+                    .with_for_update(skip_locked=True)
+                )
+            )
+            if ids:
+                session.execute(
+                    delete(ToolCallDuration)
+                    .where(ToolCallDuration.id.in_(ids))
+                    .execution_options(synchronize_session=False)
+                )
+                session.commit()
+                deleted += len(ids)
+        if len(ids) < batch_size:
+            break
+    return deleted
+
+
+async def run_tool_duration_prune_loop(
+    session_factory: Callable[[], Session], *, stop_event: asyncio.Event
+) -> None:
+    """Delete expired rows once per interval until ``stop_event`` is set.
+
+    ``wait_tick`` returns at once in the serving generation, so it only paces
+    the ticks this process must skip. A pass that fails is logged and the next
+    one follows the same interval.
+    """
+    while not stop_event.is_set():
+        if not await tick_allowed("tool-duration-prune"):
+            await wait_tick(
+                "tool-duration-prune",
+                TOOL_DURATION_PRUNE_INTERVAL_SECONDS,
+                stop_event=stop_event,
+            )
+            continue
+        try:
+            await run_tracked(
+                delete_expired_tool_durations,
+                session_factory,
+                now=datetime.now(timezone.utc),
+                should_continue=lambda: not stop_event.is_set(),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("Tool duration prune failed", exc_info=True)
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(), timeout=TOOL_DURATION_PRUNE_INTERVAL_SECONDS
+            )
+        except TimeoutError:
+            continue

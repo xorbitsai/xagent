@@ -2978,9 +2978,10 @@ _COLLECTIONS_IN_USE: dict[str, asyncio.Event] = {}
 async def _wait_until_free(db: Session, names: tuple[str, ...]) -> bool:
     """Wait until no rename or delete in this process holds any of ``names``.
 
-    While it waits the request holds no thread and, if its session has only
-    read, no database connection: a holder may need a connection to finish. A
-    session that may have written keeps its connection, which is logged.
+    While it waits the request holds no executor thread and, if its session
+    has only read, no database connection: a holder may need a connection to
+    finish. A session that may have written keeps its connection, which is
+    logged.
     Returns whether it waited, and returns ``False`` only if the names were free
     when first checked, without suspending.
     """
@@ -7864,9 +7865,9 @@ def _get_rename_hook_executor() -> ThreadPoolExecutor:
     """The rename hook's own pool, created on first use and kept for the process.
 
     While every thread is blocked, further renames queue behind them, still
-    holding their names but no thread and no database connection: each
-    committed its request session, which gives its connection back, before it
-    queued, and its hook opens a session only once a thread runs it.
+    holding their names but no executor thread and no database connection:
+    each committed its request session, which gives its connection back,
+    before it queued, and its hook opens a session only once a thread runs it.
     """
     global _rename_hook_executor
     if _rename_hook_executor is None:

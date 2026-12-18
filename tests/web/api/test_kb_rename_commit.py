@@ -485,6 +485,7 @@ async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
     kbs.first.release.set()
     assert await first == DONE
     assert (await second)[0] == status
+    assert arrivals.passed == arrivals.names
     assert kbs.stored == stored
 
 
@@ -823,7 +824,7 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
     as_target = kbs.rename("other", "kb")
     await arrivals.reached(1)
     assert arrivals.names == [("other", "kb")]
-    assert arrivals.passed == []
+    arrivals.assert_held()
 
     kbs.patch("_drop_recrawl_schedule_if_idle", drop)
     go_on.set()

@@ -197,10 +197,10 @@ async def regain_db_connection(db: Session) -> None:
     For a request session that gave its connection back before an unbounded
     wait and is about to be used on the event loop again. At most
     ``_REGAIN_THREADS`` sessions wait for the pool at once, on threads used for
-    nothing else; the others wait on the event loop holding no thread and no
-    connection. If cancelled while its thread waits for the pool, the thread is
-    drained before the cancellation is raised, so the session is never used by
-    two threads at once.
+    nothing else; the others wait on the event loop holding no executor
+    thread and no connection. If cancelled while its thread waits for the
+    pool, the thread is drained before the cancellation is raised, so the
+    session is never used by two threads at once.
 
     There is no wait limit of its own. If the pool stays full of connections
     held by other requests, the waiting ones fail with the pool timeout in

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
 
@@ -110,19 +112,38 @@ def propagate_deferred_cancellation(
         raise cancellation
 
 
-async def run_db_io_cancellation_safe(operation: Callable[[], _T]) -> _T:
+async def run_db_io_cancellation_safe(
+    operation: Callable[[], _T], *, executor: Executor | None = None
+) -> _T:
     """Run blocking database work without abandoning it on cancellation.
 
     ``operation`` must create, use, and close its own SQLAlchemy Session in the
     worker thread and return only detached data. If the awaiting coroutine is
-    cancelled after the worker starts, the worker is drained before that
-    cancellation is propagated so a late transaction cannot race cleanup.
+    cancelled after the worker starts, or while it waits for a thread, the
+    worker is drained before that cancellation is propagated so a late
+    transaction cannot race cleanup.
+
+    ``executor`` defaults to the loop's default executor. Work that may wait on
+    a row lock for as long as another transaction holds it passes a bounded
+    executor of its own, so it cannot take the threads other requests need.
     """
-    worker = asyncio.get_running_loop().create_task(asyncio.to_thread(operation))
+    loop = asyncio.get_running_loop()
+    if executor is None:
+        worker = loop.create_task(asyncio.to_thread(operation))
+    else:
+        worker = loop.create_task(_run_in(executor, operation))
     result, cancellation = await await_task_settlement(worker)
     if cancellation is not None:
         raise cancellation
     return result
+
+
+async def _run_in(executor: Executor, operation: Callable[[], _T]) -> _T:
+    # Like ``asyncio.to_thread``: the work sees the caller's context variables.
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        executor, functools.partial(context.run, operation)
+    )
 
 
 def task_returned(task: asyncio.Task[Any]) -> bool:

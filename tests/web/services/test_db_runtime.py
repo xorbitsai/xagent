@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -112,6 +114,25 @@ async def test_run_db_io_offloads_operation_from_event_loop() -> None:
     assert result == "done"
     assert len(operation_thread_ids) == 1
     assert operation_thread_ids[0] != loop_thread_id
+
+
+_CALLER_VALUE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "caller_value", default="unset"
+)
+
+
+@pytest.mark.asyncio
+async def test_run_db_io_on_a_given_executor_sees_the_callers_context() -> None:
+    """As on the default executor, the work sees the caller's context variables."""
+    _CALLER_VALUE.set("caller")
+    with ThreadPoolExecutor(1, thread_name_prefix="given") as executor:
+        seen = await run_db_io_cancellation_safe(
+            lambda: (threading.current_thread().name, _CALLER_VALUE.get()),
+            executor=executor,
+        )
+
+    assert seen[0].startswith("given")
+    assert seen[1] == "caller"
 
 
 @pytest.mark.asyncio

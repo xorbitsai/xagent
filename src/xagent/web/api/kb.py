@@ -15,6 +15,7 @@ import shutil
 import threading
 import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -3012,9 +3013,11 @@ async def _wait_for_collections(db: Session, *names: str) -> None:
 async def _exclusive_collections(db: Session, *names: str) -> AsyncIterator[None]:
     """Hold ``names`` for one rename or delete, waiting while another has them.
 
-    A rename moves the stored data first and the application's references last.
-    Between the two, a request that acts on either name would see references
-    that do not match the stored data, so requests on either name wait.
+    A rename moves the stored data first and the application's references last,
+    so between the two they disagree. Renames and deletes of either name wait
+    for each other here. A request that reaches ``_wait_for_collections`` while
+    the names are held waits there too; one that passed it before the names
+    were taken is not ordered with the rename or delete.
 
     All names are taken at once and a holder never waits for more, so two
     holders cannot wait for each other. Of the requests woken together only
@@ -7849,15 +7852,40 @@ async def delete_document_api(
     return response
 
 
+# Threads for the rename hook and its commit only. A hook may wait on a row lock
+# for as long as another transaction holds it. However many renames reach it, at
+# most this many hooks run at once, each on the session opened for it, and none
+# takes a thread of the loop's default executor.
+_RENAME_HOOK_WORKERS = 2
+_rename_hook_executor: ThreadPoolExecutor | None = None
+
+
+def _get_rename_hook_executor() -> ThreadPoolExecutor:
+    """The rename hook's own pool, created on first use and kept for the process.
+
+    While every thread is blocked, further renames queue behind them, still
+    holding their names but no thread and no database connection: each
+    committed its request session, which gives its connection back, before it
+    queued, and its hook opens a session only once a thread runs it.
+    """
+    global _rename_hook_executor
+    if _rename_hook_executor is None:
+        _rename_hook_executor = ThreadPoolExecutor(
+            max_workers=_RENAME_HOOK_WORKERS, thread_name_prefix="kb-rename-hook"
+        )
+    return _rename_hook_executor
+
+
 def _notify_rename_and_commit(
     storage_user_id: int, old_name: str, new_name: str
 ) -> None:
     """Run the application's rename hook and commit what it wrote.
 
-    Blocking: the hook may wait for row locks, so the route runs this in a
-    worker thread. The session is opened and closed here. A failure before the
-    commit discards the hook's writes. If the connection drops during the
-    commit, the writes may or may not have been saved.
+    Blocking: the hook may wait for row locks, so the route runs this on the
+    rename hook's own pool (``_get_rename_hook_executor``). The session is
+    opened and closed here. A failure before the commit discards the hook's
+    writes. If the connection drops during the commit, the writes may or may
+    not have been saved.
     """
     try:
         with get_session_local()() as db:
@@ -8162,7 +8190,8 @@ async def _rename_collection(
             int(access.storage_user_id),
             safe_old_collection,
             safe_new_collection,
-        )
+        ),
+        executor=_get_rename_hook_executor(),
     )
 
     if warnings:

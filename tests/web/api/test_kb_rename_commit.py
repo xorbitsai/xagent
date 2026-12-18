@@ -1,7 +1,10 @@
 """The last database step of a knowledge base rename: hook, then commit.
 
-It runs in a worker thread on a session of its own, and the rename holds both
-names until that step has ended. Requests that change either name wait for it.
+It runs on the rename hook's own threads, on a session of its own, and the
+rename holds both names until that step has ended. Renames and deletes of either
+name wait for it, and so does a request that reaches the name guard while the
+names are held; one that passed the guard before the names were taken is not
+ordered with the rename.
 The database is a SQLite file, so the request session and the worker's session
 are separate connections and each sees only what the other committed.
 """
@@ -9,6 +12,7 @@ are separate connections and each sees only what the other committed.
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
@@ -299,6 +303,9 @@ class _KnowledgeBases:
         self.first = _BlockingHook()
         self.fail_first = False
         self.deleted: list[str] = []
+        # The storage account each storage call acted for.
+        self.moved_for: list[int] = []
+        self.deleted_for: list[int] = []
         real = {
             name: getattr(kb_module, name)
             for name in ("_effective_knowledge_base_user", "_ensure_collection_access")
@@ -337,12 +344,16 @@ class _KnowledgeBases:
     def _is_stored_for(self, db: Session, name: str, user: Any) -> bool:
         return user.id == OWNER.id and name in self.stored
 
-    async def _move(self, *, collection_name: str, new_name: str, **_: Any) -> list:
+    async def _move(
+        self, *, collection_name: str, new_name: str, user_id: int, **_: Any
+    ) -> list:
+        self.moved_for.append(user_id)
         self.stored.remove(collection_name)
         self.stored.add(new_name)
         return []
 
     def _delete(self, name: str, user_id: int, *_: Any, **__: Any) -> MagicMock:
+        self.deleted_for.append(user_id)
         if user_id == OWNER.id and name in self.stored:
             self.stored.remove(name)
             self.deleted.append(name)
@@ -411,18 +422,23 @@ class _Arrivals:
 
     ``reached`` returns once that many have, and each is by then waiting on the
     name: nothing between the count and the wait gives up the event loop.
+    ``passed`` lists those whose wait has since returned.
     """
 
     def __init__(self, patch: Callable[[str, Any], None]) -> None:
         self.names: list[tuple[str, ...]] = []
+        self.passed: list[tuple[str, ...]] = []
         self._changed = asyncio.Event()
         wait = kb_module._wait_until_free
 
         async def arrive(db: Session, names: tuple[str, ...]) -> bool:
-            if any(name in kb_module._COLLECTIONS_IN_USE for name in names):
-                self.names.append(names)
-                self._changed.set()
-            return await wait(db, names)
+            if not any(name in kb_module._COLLECTIONS_IN_USE for name in names):
+                return await wait(db, names)
+            self.names.append(names)
+            self._changed.set()
+            waited = await wait(db, names)
+            self.passed.append(names)
+            return waited
 
         patch("_wait_until_free", arrive)
 
@@ -796,7 +812,7 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
     as_target = kbs.rename("other", "kb")
     await arrivals.reached(1)
     assert arrivals.names == [("other", "kb")]
-    assert not as_target.done()
+    assert arrivals.passed == []
 
     kbs.patch("_drop_recrawl_schedule_if_idle", drop)
     go_on.set()
@@ -808,7 +824,7 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("changed", "answer", "hooked"),
+    ("changed", "answer", "hooked", "moved_for"),
     [
         # The lookup made after the wait refuses.
         (
@@ -817,18 +833,25 @@ async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
             ),
             403,
             [],
+            [],
         ),
-        # The rename goes on in the storage scope found after the wait.
+        # The rename goes on in the storage scope found after the wait: both
+        # the storage move and the hook act for that account.
         (
             kb_scope.KnowledgeBaseAccess(name="other", storage_user_id=42),
             DONE[0],
             [(42, "other", "kb3")],
+            [42],
         ),
     ],
     ids=["revoked", "moved"],
 )
 async def test_rename_uses_the_access_looked_up_after_its_wait(
-    kbs: _KnowledgeBases, changed: Any, answer: Any, hooked: list[Any]
+    kbs: _KnowledgeBases,
+    changed: Any,
+    answer: Any,
+    hooked: list[Any],
+    moved_for: list[int],
 ) -> None:
     """Access changed while the rename waits for its target name."""
     now: list[Any] = [None]
@@ -865,6 +888,7 @@ async def test_rename_uses_the_access_looked_up_after_its_wait(
     await holder
     assert (await rename)[0] == answer
     assert renamed == hooked
+    assert kbs.moved_for == moved_for
 
 
 @pytest.mark.asyncio
@@ -932,10 +956,11 @@ async def test_delete_uses_the_access_looked_up_after_its_wait(
         assert status == ("failed" if batch else 403)
         assert "permission to delete" in detail
         assert notified == []
-        assert kbs.deleted == []
+        assert kbs.deleted_for == []
     else:
         assert status == "success"
         assert notified == [(42, "kb")]
+        assert kbs.deleted_for == [42]
 
 
 @pytest.mark.asyncio
@@ -1038,6 +1063,87 @@ async def test_woken_requests_leave_threads_for_the_ones_holding_connections(
     finally:
         engine.dispose()
         threads.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_stuck_hooks_use_only_their_own_threads_and_one_connection_each(
+    kbs: _KnowledgeBases,
+) -> None:
+    """Every hook waits, and there is one rename more than the hooks' threads.
+
+    The default executor has as many threads as the hooks' pool, so a hook
+    running there would leave it no thread. The rename beyond the hooks'
+    threads queues holding no connection. Cancelled there, it still runs its
+    hook while it holds its names, and only then raises the cancellation.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = kb_module._RENAME_HOOK_WORKERS
+    olds = [f"kb{i}" for i in range(workers + 1)]
+    kbs.stored = set(olds)
+    engine = kbs.factory.kw["bind"]
+    loop = asyncio.get_running_loop()
+    threads = ThreadPoolExecutor(workers)
+    loop.set_default_executor(threads)
+    release = threading.Event()
+    entered: list[str] = []
+    events: list[str] = []
+
+    def stuck(db: Session, user_id: int, old: str, new: str) -> None:
+        held = (
+            old in kb_module._COLLECTIONS_IN_USE
+            and new in kb_module._COLLECTIONS_IN_USE
+        )
+        db.query(BackgroundJob).count()
+        entered.append(old)
+        if not release.wait(GIVE_UP_SECONDS):
+            raise AssertionError("the hooks were never let go on")
+        events.append(f"{old} hook ended holding its names: {held}")
+
+    submitted: list[str] = []
+    run = kb_module.run_db_io_cancellation_safe
+
+    async def record(operation: functools.partial[Any], **kwargs: Any) -> Any:
+        # Called once the request session has committed.
+        submitted.append(operation.args[1])
+        return await run(operation, **kwargs)
+
+    kbs.patch("run_db_io_cancellation_safe", record)
+    kb_scope.set_knowledge_base_team_hooks(renamed=stuck)
+    renames = {old: kbs.rename(old, f"{old}n") for old in olds}
+    try:
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            while len(entered) < workers:
+                await asyncio.sleep(0.01)
+            assert await asyncio.to_thread(lambda: "free") == "free"
+            while len(submitted) < workers + 1:
+                await asyncio.sleep(0.01)
+        assert len(entered) == workers
+        assert engine.pool.checkedout() == workers
+
+        queued = submitted[-1]
+        renames[queued].add_done_callback(
+            lambda _: events.append(f"{queued} request ended")
+        )
+        renames[queued].cancel()
+        # Lets the cancellation reach whatever the request awaits before a
+        # hook thread is free to take its hook.
+        await asyncio.sleep(0)
+        release.set()
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            answers = await asyncio.gather(*renames.values(), return_exceptions=True)
+    finally:
+        release.set()
+        threads.shutdown(wait=False)
+
+    assert {
+        old: "cancelled" if isinstance(answer, asyncio.CancelledError) else answer
+        for old, answer in zip(olds, answers, strict=True)
+    } == {old: "cancelled" if old == queued else DONE for old in olds}
+    assert [e for e in events if e.startswith(f"{queued} ")] == [
+        f"{queued} hook ended holding its names: True",
+        f"{queued} request ended",
+    ]
 
 
 @pytest.mark.asyncio

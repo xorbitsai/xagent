@@ -15,8 +15,8 @@ from xagent.core.agent.runtime import PatternRuntime
 from xagent.core.tools.adapters.vibe.connector_runtime import (
     BUILTIN_OAUTH_APP_ID_KEY,
     BUILTIN_OAUTH_LAUNCHER_KEY,
-    ConnectorRuntimeError,
     OAUTH_CREDENTIAL_ENV_KEYS_KEY,
+    ConnectorRuntimeError,
     mcp_adapter_connection_fingerprint,
 )
 from xagent.core.tools.adapters.vibe.mcp_adapter import (

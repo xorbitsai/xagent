@@ -541,6 +541,47 @@ async def test_admin_defined_oauth_app_binds_routing_env_on_the_legacy_path(
     assert region_fingerprint is not None and region_fingerprint != fingerprint
 
 
+@pytest.mark.asyncio
+async def test_admin_defined_oauth_app_withholds_proof_for_ambiguous_env(
+    db_session, monkeypatch
+):
+    """An unclassified bare *_KEY in static_env is not provably routing.
+
+    It could be a custom destination or an unknown vendor credential, so the
+    real config builder must withhold the reusable proof instead of guessing.
+    """
+
+    db, user = db_session
+    monkeypatch.setenv("CUSTOM_OAUTH_REGION", "eu")
+    monkeypatch.setenv("CUSTOM_OAUTH_DESTINATION", "tenant-one")
+    launch_config = {
+        **_CUSTOM_OAUTH_LAUNCH_CONFIG,
+        "static_env": {
+            "CUSTOM_REGION": "CUSTOM_OAUTH_REGION",
+            "DESTINATION_KEY": "CUSTOM_OAUTH_DESTINATION",
+        },
+    }
+    _add_oauth_server(
+        db,
+        user,
+        name="Ambiguous OAuth",
+        app_id="ambiguous-oauth",
+        provider="custom",
+        launch_config=launch_config,
+    )
+    set_oauth_token_resolver_hook(
+        _custom_oauth_resolver(
+            access_token="hook-token",
+            instance_url="https://tenant-one.example.test",
+        )
+    )
+
+    config = (await _tool_config(db, user).get_mcp_server_configs())[0]["config"]
+    assert config[BUILTIN_OAUTH_APP_ID_KEY] == "ambiguous-oauth"
+    assert config[BUILTIN_OAUTH_LAUNCHER_KEY] is None
+    assert mcp_adapter_connection_fingerprint(config) is None
+
+
 _GMAIL_LAUNCH_CONFIG = {
     "command": "python",
     "args": ["-m", "xagent.web.tools.mcp.gmail"],

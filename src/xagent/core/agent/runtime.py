@@ -94,6 +94,11 @@ from .live_input import LiveInputMailbox, LiveInputResult, LiveUserInput
 from .prompt_prefix import PROMPT_PREFIX_KEY, PromptPrefixObserver
 from .result import normalize_tool_failure_code, tool_result_succeeded
 from .streaming import merge_streamed_tool_call_arguments
+from .turn_stop import (
+    STOP_CUT_UNKNOWN_MESSAGE,
+    active_turn_stop_signal,
+    stop_requested,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -633,6 +638,79 @@ class PatternRuntime:
                 self.active_turn_id = self._dag_turn_id(context)
         return applied
 
+    async def _record_stopped_tool_call(
+        self, tool_call: dict[str, Any] | None, task: asyncio.Future[Any]
+    ) -> None:
+        """Write the end event of a call whose wait a stop's cancellation ended.
+
+        Called once the tool task has settled, so its state says what the
+        call did. A tool task that ended cancelled was cut while it ran, and
+        its outcome is unknown. A tool task that had already returned or
+        raised when the cancellation reached its waiter is recorded with
+        that outcome, through the same callbacks and payload as a call that
+        was not stopped. The pattern writes no end event for a call whose
+        wait was cancelled, so this is the only one.
+
+        The write runs as its own task, so a further cancellation of this one
+        does not cut it short. A failed write is logged and otherwise ignored,
+        and the cancellation goes on as it would have.
+        """
+        signal = active_turn_stop_signal.get()
+        if (
+            signal is None
+            or not signal.requested
+            or tool_call is None
+            or not (tool_call.get("invocation_id") or tool_call.get("id"))
+        ):
+            return
+        error = None if task.cancelled() else task.exception()
+        write: asyncio.Future[None]
+        if not task.cancelled() and error is None:
+            write = asyncio.ensure_future(
+                self.on_tool_end(tool_call=tool_call, result=task.result())
+            )
+        elif isinstance(error, Exception) and not isinstance(
+            error, (ToolCallInterrupted, ExecutionEventPersistenceError)
+        ):
+            # The same callback and payload as a call that raises without a
+            # stop (``ReActPattern``'s tool execution).
+            write = asyncio.ensure_future(
+                self.on_tool_error(
+                    tool_call=tool_call,
+                    error=error,
+                    result={
+                        "success": False,
+                        "error": str(error),
+                        "tool_name": tool_call.get("name"),
+                    },
+                )
+            )
+        else:
+            # Cancelled, interrupted, or ended without an ordinary result or
+            # error: nothing says whether the call took effect.
+            write = asyncio.ensure_future(
+                self.on_tool_cancelled(
+                    tool_call=tool_call,
+                    reason=STOP_CUT_UNKNOWN_MESSAGE,
+                    outcome_unknown=True,
+                )
+            )
+        signal.end_event_attempts += 1
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001
+                break
+        if write.cancelled() or write.exception() is not None:
+            signal.end_event_failures += 1
+            logger.error(
+                "Could not record the end of tool call %s after a stop",
+                tool_call.get("name"),
+                exc_info=None if write.cancelled() else write.exception(),
+            )
+
     async def _before_work_call(self) -> bool:
         # Budget admission is separate from interruption polling: a response
         # already paid for may still be delivered, including a final answer
@@ -764,9 +842,20 @@ class PatternRuntime:
                 await self._sync_cache_phase()
 
     async def run_tool_call(
-        self, invoke: Callable[[], Any], *, expected_wait_ms: int | None = None
+        self,
+        invoke: Callable[[], Any],
+        *,
+        tool_call: dict[str, Any] | None = None,
+        expected_wait_ms: int | None = None,
     ) -> Any:
-        """Run a tool call as a cancellable subtask owned by this runtime."""
+        """Run a tool call as a cancellable subtask owned by this runtime.
+
+        With ``tool_call``, a call whose wait the cancel of a stopped turn
+        ends gets its end event here, once the tool task has settled, and the
+        cancellation then goes on (see ``_record_stopped_tool_call``). A tool
+        that swallows the cancellation and returns hands its result back as
+        usual, and the pattern records it.
+        """
 
         if await self._before_work_call():
             raise ToolCallInterrupted(
@@ -787,6 +876,7 @@ class PatternRuntime:
 
         task: asyncio.Future[Any] = asyncio.ensure_future(call)
         self._active_tool_tasks.add(task)
+        wait_cancelled = False
         try:
             await self._sync_cache_phase(expected_wait_ms)
             result = await task
@@ -794,7 +884,9 @@ class PatternRuntime:
                 sample.finish(result)
             return result
         except asyncio.CancelledError as exc:
-            if self._interrupt_requested:
+            wait_cancelled = True
+            # A stop outranks a pause that came first: the run is cancelled.
+            if self._interrupt_requested and not stop_requested():
                 raise ToolCallInterrupted(
                     self.interrupt_reason or "interrupted during tool call"
                 ) from exc
@@ -809,6 +901,8 @@ class PatternRuntime:
                     sample.finish(status="cancelled" if task.cancelled() else "error")
                 self._active_tool_tasks.discard(task)
                 await self._sync_cache_phase()
+                if wait_cancelled:
+                    await self._record_stopped_tool_call(tool_call, task)
 
     async def stream_final_answer(
         self, llm: Any, *, preemptible: bool = False, **kwargs: Any
@@ -2051,8 +2145,14 @@ class PatternRuntime:
         *,
         tool_call: dict[str, Any],
         reason: str | None = None,
+        outcome_unknown: bool | None = None,
     ) -> None:
-        """Close an in-flight tool trace without reporting a pause as an error."""
+        """Close an in-flight tool trace without reporting a pause as an error.
+
+        ``outcome_unknown`` is given only when a stop cut the call. It is then
+        stored with the event, and the reason is stored as its ``error`` too,
+        because the step ends there instead of being resumed.
+        """
 
         cancellation_reason = reason or "Tool execution interrupted"
         data: dict[str, Any] = {
@@ -2068,6 +2168,9 @@ class PatternRuntime:
             "interrupted": True,
             "interrupt_reason": cancellation_reason,
         }
+        if outcome_unknown is not None:
+            data["outcome_unknown"] = outcome_unknown
+            data["error"] = cancellation_reason
         if tool_call.get("invocation_id"):
             data["invocation_id"] = str(tool_call["invocation_id"])
         turn_id = self._turn_id_from_payload(tool_call)

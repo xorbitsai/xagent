@@ -305,6 +305,12 @@ class _NoopBackgroundTaskManager:
     def cleanup_task(self, task_id):
         pass
 
+    def attach_stop_signal(self, task_id, signal):
+        pass
+
+    def detach_stop_signal(self, task_id, signal):
+        pass
+
 
 def _wire_execute_task_background(monkeypatch, db_session, manager):
     """Wire execute_task_background's collaborators to the test session.

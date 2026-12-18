@@ -261,7 +261,9 @@ class FakeRuntime:
     ) -> dict[str, Any] | None:
         return None
 
-    async def run_tool_call(self, invoke: Any) -> Any:
+    async def run_tool_call(
+        self, invoke: Any, *, tool_call: dict[str, Any] | None = None
+    ) -> Any:
         result = invoke()
         if inspect.isawaitable(result):
             return await result

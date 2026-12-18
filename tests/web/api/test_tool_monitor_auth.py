@@ -41,6 +41,7 @@ def test_monitor_tools_requires_current_user() -> None:
         "/api/monitor/popular-tools",
         "/api/monitor/model-stats",
         "/api/monitor/dashboard-stats",
+        "/api/monitor/tool-durations",
     ],
 )
 def test_sensitive_tool_endpoints_reject_anonymous_requests(path: str) -> None:

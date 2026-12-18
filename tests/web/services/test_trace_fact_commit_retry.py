@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -90,22 +91,17 @@ def trace_runtime(request, canonical, engine, monkeypatch):
     native_async = request.param
     source = engine
     if native_async and engine.dialect.name == "postgresql":
-        # This fixture uses creator= for disposable databases; recover its URL
-        # so the async driver connects to the same isolated database.
+        # This fixture uses creator= for disposable databases; recover the
+        # database name and take everything else, the password included, from
+        # the server URL the tests were given.
         connection = engine.raw_connection()
         try:
-            parameters = connection.driver_connection.info.dsn_parameters
-            source = sa.create_engine(
-                sa.URL.create(
-                    "postgresql",
-                    username=parameters["user"],
-                    host=parameters["host"],
-                    port=int(parameters["port"]),
-                    database=parameters["dbname"],
-                )
-            )
+            dbname = connection.driver_connection.info.dsn_parameters["dbname"]
         finally:
             connection.close()
+        source = sa.create_engine(
+            sa.make_url(os.environ["XAGENT_TEST_POSTGRES_URL"]).set(database=dbname)
+        )
     database_runtime = TraceDatabaseRuntime(source, use_async=native_async, limit=1)
     monkeypatch.setattr(
         trace_handlers, "get_trace_database_runtime", lambda: database_runtime

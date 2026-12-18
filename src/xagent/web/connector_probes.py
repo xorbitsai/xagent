@@ -107,8 +107,9 @@ CONNECTOR_PROBES: Mapping[str, ConnectorProbe] = {
     ),
     "xero": ConnectorProbe("list_organisation_details"),
     "myob": ConnectorProbe("myob_get_business_info"),
-    # Reads the connected company: the realm and the Composio grant both
-    # have to be right.
+    # Reads the connected company through Composio's own CompanyInfo tool, the
+    # one a connect runs: the grant and the company behind it both have to
+    # work.
     "quickbooks": ConnectorProbe("quickbooks_get_company_info"),
     # API key
     "aws": ConnectorProbe("aws_get_caller_identity"),

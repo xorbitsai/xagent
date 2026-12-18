@@ -749,15 +749,28 @@ def fetch_provider_user_id(
     app_id: str,
     account: Mapping[str, Any],
 ) -> str:
-    """Read the account's own id once through Composio's proxy.
+    """The id this app's grant is keyed by, once the account proves it.
 
-    ``account`` is the connected account ``verify_account`` returned.
+    ``account`` is the connected account ``verify_account`` returned. An app
+    with an ``identity_tool`` runs that tool, on exactly this account and user,
+    through the same execution path its runtime uses; the grant is then keyed
+    by the connected account id, which the runtime runs on. Every other app
+    reads its provider identity once through Composio's proxy.
     """
     app = COMPOSIO_APPS[app_id]
+    if app.identity_tool is not None:
+        return _fetch_tool_provider_user_id(
+            app,
+            tool_slug=app.identity_tool,
+            account_id=account_id,
+            user_id=user_id,
+        )
     if isinstance(app.identity_url, str):
         identity_url: str | None = app.identity_url
-    else:
+    elif app.identity_url is not None:
         identity_url = app.identity_url(account)
+    else:  # pragma: no cover - an app has one of the two ways to be verified
+        identity_url = None
     if identity_url is None:
         # The account's own values are never logged: they come from what the
         # member typed on Composio's page.
@@ -777,17 +790,13 @@ def fetch_provider_user_id(
             "parameters": [
                 {"name": name, "value": value, "type": "query"}
                 for name, value in app.identity_params
-            ]
-            + [
-                {"name": name, "value": value, "type": "header"}
-                for name, value in app.identity_headers
             ],
         },
     )
     data = payload.get("data") if isinstance(payload, dict) else None
     upstream_status = payload.get("status") if isinstance(payload, dict) else None
     provider_user_id: object = None
-    if isinstance(data, dict):
+    if isinstance(data, dict) and app.identity_field is not None:
         provider_user_id = (
             data.get(app.identity_field)
             if isinstance(app.identity_field, str)
@@ -809,6 +818,47 @@ def fetch_provider_user_id(
         )
         raise ComposioError("identity_missing")
     return provider_user_id
+
+
+def _fetch_tool_provider_user_id(
+    app: ComposioApp,
+    *,
+    tool_slug: str,
+    account_id: str,
+    user_id: str,
+) -> str:
+    """Run the app's identity tool on this account; key the grant by its id.
+
+    The tool runs through ``composio_tools`` against exactly the connected
+    account and Composio user this connect activated, so what is verified is
+    what the app's tools will later run on. Nothing of the account or of the
+    tool's answer is logged or stored: the answer is only checked for proof
+    that the connection reaches a real account of the app.
+    """
+    from .tools.mcp import composio_tools
+
+    try:
+        result = composio_tools.execute_tool(
+            tool_slug,
+            dict(app.identity_tool_arguments),
+            toolkit=app.label,
+            connected_account_id=account_id,
+            user_id=user_id,
+            version=app.tools_version,
+        )
+    except (composio_tools.ComposioToolError, ValueError) as exc:
+        logger.warning(
+            "Composio could not run the %s identity tool (status=%s exception=%s)",
+            app.label,
+            exc.status if isinstance(exc, composio_tools.ComposioToolError) else "-",
+            type(exc).__name__,
+        )
+        raise ComposioError("identity_missing") from None
+    valid = app.identity_tool_valid
+    if not result.successful or (valid is not None and not valid(result.data)):
+        logger.warning("Composio's %s identity tool proved no account", app.label)
+        raise ComposioError("identity_missing")
+    return account_id
 
 
 def _account_state(account: Mapping[str, Any]) -> Mapping[str, Any]:

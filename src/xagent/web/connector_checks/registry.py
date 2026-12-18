@@ -2323,18 +2323,16 @@ CONNECTOR_CHECKS: Mapping[str, ConnectorChecks] = {
         exemptions=_exemptions(
             issue=_TIER_2,
             reads=(
-                "quickbooks_query",
-                "quickbooks_get_entity",
-                "quickbooks_get_report",
+                "quickbooks_query_customers",
+                "quickbooks_query_invoices",
+                "quickbooks_query_items",
+                "quickbooks_get_profit_and_loss_report",
+                "quickbooks_get_balance_sheet_report",
             ),
             writes=(
-                "quickbooks_create_entity",
-                "quickbooks_delete_entity",
-                "quickbooks_send_entity",
-            ),
-            in_place_edits=(
-                "quickbooks_update_entity",
-                "quickbooks_void_entity",
+                "quickbooks_create_customer",
+                "quickbooks_create_invoice",
+                "quickbooks_send_invoice",
             ),
         ),
     ),

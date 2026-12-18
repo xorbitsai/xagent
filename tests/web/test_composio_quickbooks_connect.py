@@ -1,18 +1,20 @@
 """QuickBooks connects through Composio-hosted auth (ITDEV-1136).
 
 QuickBooks has no native Intuit client and no backend switch: both Toby
-(actor) and web connects always go through Composio's ``quickbooks``
-toolkit, without any ``oauth_providers`` row, and the catalog offers it only
-where its Composio auth config is set. The grant is keyed by the company (realm) the
-connected account names, after that company's CompanyInfo is read through
-Composio's proxy. Composio is faked here; no request leaves the process.
+(actor) and web connects always go through Composio's ``quickbooks`` toolkit,
+without any ``oauth_providers`` row, and the catalog offers it only where its
+Composio auth config is set. A connect verifies the account it activated by
+running Composio's own ``QUICKBOOKS_GET_COMPANY_INFO`` tool on exactly that
+connected account and Composio user, the same tool and execution path the
+runtime uses, and stores the verified connected account id as the grant's
+provider_user_id. Nothing is read from the account's own fields: no company
+id, no realm and no URL. Composio is faked here; no request leaves the
+process.
 """
 
 from __future__ import annotations
 
-import logging
 from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
 
@@ -44,27 +46,41 @@ composio_env = facebook_connect.composio_env
 db_session = facebook_connect.db_session
 
 QUICKBOOKS_AUTH_CONFIG_ID = "ac_quickbooks_test"
-REALM = "9130347596974445"
-COMPANY_INFO_URL = (
-    f"https://quickbooks.api.intuit.com/v3/company/{REALM}/companyinfo/{REALM}"
-)
+COMPANY_INFO_TOOL = "QUICKBOOKS_GET_COMPANY_INFO"
+TOOL_PATH = f"/tools/execute/{COMPANY_INFO_TOOL}"
+COMPANY_INFO = {"CompanyInfo": {"Id": "1", "CompanyName": "Acme Pty Ltd"}}
 
 
 class QuickBooksComposio(FakeComposio):
-    """Composio answering for QuickBooks accounts too."""
+    """Composio answering for QuickBooks accounts and tools too."""
 
     def __init__(self) -> None:
         super().__init__()
         # The connected account's ``state.val``; a test may replace it.
-        self.quickbooks_state: Any = {"realmId": REALM}
-        self.company_info: Any = {"CompanyInfo": {"Id": "1", "CompanyName": "Acme"}}
+        self.quickbooks_state: Any = {"realm_id": "9130347596974445..."}
+        # What the CompanyInfo tool answers with, and whether it succeeds.
+        self.company_info: Any = COMPANY_INFO
+        self.company_info_problem: str | None = None
+        self.company_info_status = 200
 
-    def request(self, *, method, url, headers, json, timeout):  # noqa: A002
+    def request(self, *, method, url, headers, json, timeout, **kwargs):  # noqa: A002
         path = url[len(composio_auth.COMPOSIO_API_BASE_URL) :]
-        if method == "POST" and path == "/tools/execute/proxy":
-            if urlsplit(json["endpoint"]).hostname == "quickbooks.api.intuit.com":
-                self.calls.append((method, path, json))
-                return _Response(200, {"data": self.company_info, "status": 200})
+        if method == "POST" and path == TOOL_PATH:
+            assert headers["x-api-key"] == facebook_connect.API_KEY
+            self.calls.append((method, path, json))
+            if self.company_info_status != 200:
+                return _Response(
+                    self.company_info_status,
+                    {"error": {"message": "tool unavailable", "slug": "NotFound"}},
+                )
+            return _Response(
+                200,
+                {
+                    "data": self.company_info,
+                    "error": self.company_info_problem,
+                    "successful": self.company_info_problem is None,
+                },
+            )
         response = super().request(
             method=method, url=url, headers=headers, json=json, timeout=timeout
         )
@@ -152,16 +168,19 @@ def _start_actor(db, user, browser: Browser) -> Any:
     return response
 
 
-def _connect_actor(db, user, composio: QuickBooksComposio) -> Any:
-    browser = Browser()
+def _begin_and_verify(db, user, browser: Browser, composio: FakeComposio) -> Any:
     begin = browser.get(db, _start_actor(db, user, browser).headers["location"])
     assert begin.status_code == 302, begin.body
     assert begin.headers["location"] == COMPOSIO_REDIRECT
     return browser.get(db, _verify_url(composio))
 
 
-def _identity_reads(composio: QuickBooksComposio) -> list[Any]:
-    return [body for _, path, body in composio.calls if path == "/tools/execute/proxy"]
+def _connect_actor(db, user, composio: FakeComposio) -> Any:
+    return _begin_and_verify(db, user, Browser(), composio)
+
+
+def _tool_calls(composio: QuickBooksComposio) -> list[Any]:
+    return [body for _, path, body in composio.calls if path == TOOL_PATH]
 
 
 # --- Registration ---------------------------------------------------------------
@@ -178,6 +197,18 @@ def test_quickbooks_is_registered_on_composios_quickbooks_toolkit():
     # Composio-only: no backend switch.
     assert app.backend_env is None
     assert app.auth_config_env == "COMPOSIO_QUICKBOOKS_AUTH_CONFIG_ID"
+
+
+def test_quickbooks_is_verified_by_its_own_tool_not_a_proxied_endpoint():
+    app = composio_apps.COMPOSIO_APPS["quickbooks"]
+
+    assert app.identity_tool == COMPANY_INFO_TOOL
+    assert app.identity_tool_arguments == ()
+    assert app.tools_version == "20261214_00"
+    assert app.identity_url is None
+    assert app.identity_field is None
+    assert app.identity_params == ()
+    assert app.identity_id_pattern.fullmatch("ca_quickbooks_1")
 
 
 def test_quickbooks_goes_through_composio_where_configured(quickbooks_env):
@@ -218,83 +249,91 @@ def test_the_builtin_row_is_visible_and_composio_only():
     assert app["launch_config"]["args"] == ["-m", "xagent.web.tools.mcp.quickbooks"]
 
 
-# --- The realm on the connected account ------------------------------------------
+# --- What a company answer proves ------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "account",
+    "answer",
     [
-        {"state": {"val": {"realmId": REALM}}},
-        {"state": {"val": {"realm_id": REALM}}},
-        {"data": {"realmId": REALM}},
-        # Composio may keep the realm as a JSON number.
-        {"state": {"val": {"realm_id": int(REALM)}}, "data": {"realm_id": int(REALM)}},
-        # Masked at the top level, kept in full with the callback's data.
-        {
-            "state": {"val": {"realm_id": REALM[:4] + "..."}},
-            "data": {"realm_id": REALM[:4] + "...", "queryParams": {"realmId": REALM}},
-        },
-        {"data": {"realm_id": "REDACTED", "extra_data": {"realm_id": REALM}}},
-        {"data": {"base_url": f"https://quickbooks.api.intuit.com/v3/company/{REALM}"}},
+        {"CompanyInfo": {"CompanyName": "Acme Pty Ltd"}},
+        {"CompanyInfo": {"Id": "1", "LegalName": "Acme", "CompanyName": "Acme"}},
+        # A company whose displayed name is only the legal one.
+        {"CompanyInfo": {"Id": "1", "LegalName": "Acme Pty Ltd"}},
+        '{"CompanyInfo": {"CompanyName": "Acme Pty Ltd"}}',
+        {"CompanyName": "Acme Pty Ltd"},
     ],
 )
-def test_the_realm_is_read_from_the_account(account):
-    assert composio_apps.quickbooks_realm_id(account) == REALM
+def test_a_company_answer_with_a_name_proves_the_account(answer):
+    assert composio_apps.quickbooks_company_info_valid(answer) is True
+    assert composio_apps.quickbooks_company_name(answer) in (
+        "Acme Pty Ltd",
+        "Acme",
+    )
 
 
 @pytest.mark.parametrize(
-    "account",
+    "answer",
     [
+        None,
         {},
-        {"state": {"val": {}}},
-        {"state": {"val": {"realmId": ""}}},
-        {"state": {"val": {"realmId": "123/../456"}}},
-        {"state": {"val": {"realmId": 0}}},
-        {"state": {"val": {"realmId": -5}}},
-        {"state": {"val": {"realmId": True}}},
-        {"state": {"val": {"realmId": 9130347596974445.0}}},
-        {"state": {"val": {"realm_id": REALM[:4] + "..."}}},
-        {"state": {"val": {"queryParams": {"realmId": REALM}}}},
-        {"data": {"queryParams": {"realmId": "123..."}}},
-        {"data": {"base_url": "https://quickbooks.api.intuit.com"}},
-        {
-            "data": {
-                "base_url": f"https://quickbooks.api.intuit.com/v3/company/{REALM}x"
-            }
-        },
-        {"params": {"realmId": REALM}},
-        {"state": "ACTIVE", "data": None},
+        "",
+        {"CompanyInfo": {}},
+        {"CompanyInfo": {"Id": "1"}},
+        {"CompanyInfo": {"CompanyName": "   "}},
+        {"CompanyInfo": "Acme"},
+        {"Fault": {"Error": [{"Message": "denied"}]}},
+        "not json",
     ],
 )
-def test_no_realm_is_taken_from_anything_else(account):
-    assert composio_apps.quickbooks_realm_id(account) is None
+def test_a_company_answer_without_a_name_proves_nothing(answer):
+    assert composio_apps.quickbooks_company_info_valid(answer) is False
 
 
 # --- Connect --------------------------------------------------------------------
 
 
-def test_an_actor_connect_stores_the_company_it_read(quickbooks):
+def test_an_actor_connect_verifies_the_account_it_activated(quickbooks):
     db, user, composio = quickbooks
 
     response = _connect_actor(db, user, composio)
 
     assert response.status_code == 200, response.body
-    (identity,) = _identity_reads(composio)
-    assert identity["endpoint"] == COMPANY_INFO_URL
-    assert identity["method"] == "GET"
-    assert identity["parameters"] == [
-        {"name": "minorversion", "value": "75", "type": "query"},
-        # QuickBooks answers XML unless asked for JSON.
-        {"name": "Accept", "value": "application/json", "type": "header"},
-    ]
+    account_id = composio.created[-1]
+    (tool_call,) = _tool_calls(composio)
+    assert tool_call["connected_account_id"] == account_id
+    assert tool_call["user_id"] == facebook_connect._expected_composio_user(user)
+    assert tool_call["arguments"] == {}
+    assert tool_call["version"] == "20261214_00"
     (grant,) = _grants(db)
     assert (grant.provider, grant.provider_user_id, grant.token_type) == (
         "quickbooks",
-        REALM,
+        account_id,
         "composio",
     )
-    assert grant.access_token == composio.created[-1]
+    # The account itself is what every later tool call runs on.
+    assert grant.access_token == account_id
     assert db.query(ActorOAuthFlowState).count() == 0
+
+
+def test_a_connect_reads_nothing_from_the_accounts_own_fields(quickbooks):
+    """The account Composio reports names no company anywhere, which is what
+    stage showed; a connect must not depend on it."""
+    db, user, composio = quickbooks
+    composio.quickbooks_state = {"scope": "com.intuit.quickbooks.accounting"}
+
+    response = _connect_actor(db, user, composio)
+
+    assert response.status_code == 200, response.body
+    (grant,) = _grants(db)
+    assert grant.provider_user_id == composio.created[-1]
+
+
+def test_a_connect_makes_no_proxy_call(quickbooks):
+    db, user, composio = quickbooks
+
+    _connect_actor(db, user, composio)
+
+    assert "/tools/execute/proxy" not in composio.paths("POST")
 
 
 def test_a_connect_needs_no_provider_row(quickbooks, monkeypatch):
@@ -312,49 +351,9 @@ def test_a_connect_needs_no_provider_row(quickbooks, monkeypatch):
     assert response.status_code == 200, response.body
 
 
-def test_an_account_naming_no_company_is_refused_without_a_proxy_call(
-    quickbooks, caplog
-):
+def test_a_tool_answer_without_a_company_is_refused(quickbooks):
     db, user, composio = quickbooks
-    composio.quickbooks_state = {"scope": "com.intuit.quickbooks.accounting"}
-
-    with caplog.at_level(logging.WARNING):
-        response = _connect_actor(db, user, composio)
-
-    assert response.status_code == 400
-    body = response.body.decode()
-    assert "doesn't name a QuickBooks Online company" in body
-    assert "choose the QuickBooks Online company" in body
-    assert _identity_reads(composio) == []
-    assert _grants(db) == []
-    # Where the realm might be is logged by key name, never by value.
-    (line,) = [
-        r.getMessage() for r in caplog.records if "names no realm" in r.getMessage()
-    ]
-    assert "state.val keys=['scope']" in line
-    assert "com.intuit" not in line
-
-
-def test_a_malformed_realm_is_logged_by_type_never_by_value(quickbooks, caplog):
-    db, user, composio = quickbooks
-    composio.quickbooks_state = {"realm_id": " 4620816365171352 "}
-
-    with caplog.at_level(logging.WARNING):
-        response = _connect_actor(db, user, composio)
-
-    assert response.status_code == 400
-    assert _identity_reads(composio) == []
-    (line,) = [
-        r.getMessage() for r in caplog.records if "names no realm" in r.getMessage()
-    ]
-    assert "realm={'realm_id': 'str(len=18,digits=False)'}" in line
-    assert "base_url company path=False" in line
-    assert "4620816365171352" not in line
-
-
-def test_a_reply_without_company_info_is_refused(quickbooks):
-    db, user, composio = quickbooks
-    composio.company_info = {"Fault": {"Error": [{"Message": "denied"}]}}
+    composio.company_info = {"CompanyInfo": {}}
 
     response = _connect_actor(db, user, composio)
 
@@ -363,6 +362,60 @@ def test_a_reply_without_company_info_is_refused(quickbooks):
     assert _grants(db) == []
     # The account the refused connect activated is deleted.
     assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[-1]}"]
+
+
+def test_a_tool_that_reports_failure_is_refused(quickbooks):
+    db, user, composio = quickbooks
+    composio.company_info_problem = "QuickBooks refused the connection"
+
+    response = _connect_actor(db, user, composio)
+
+    assert response.status_code == 503
+    assert _grants(db) == []
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[-1]}"]
+
+
+def test_a_composio_refusal_of_the_tool_is_refused(quickbooks):
+    db, user, composio = quickbooks
+    composio.company_info_status = 404
+
+    response = _connect_actor(db, user, composio)
+
+    assert response.status_code == 503
+    assert _grants(db) == []
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[-1]}"]
+
+
+def test_a_failed_reconnect_keeps_the_connection_that_worked(quickbooks):
+    db, user, composio = quickbooks
+    assert _connect_actor(db, user, composio).status_code == 200
+    (before,) = _grants(db)
+    kept = (before.id, before.access_token, before.provider_user_id)
+    composio.company_info = {"CompanyInfo": {}}
+
+    response = _begin_and_verify(db, user, Browser(), composio)
+
+    assert response.status_code == 503
+    (after,) = _grants(db)
+    assert (after.id, after.access_token, after.provider_user_id) == kept
+    # Only the account this failed connect activated is deleted.
+    assert composio.paths("DELETE") == [f"/connected_accounts/{composio.created[-1]}"]
+    assert composio.created[-1] != kept[1]
+
+
+def test_a_successful_reconnect_replaces_the_old_connection(quickbooks):
+    db, user, composio = quickbooks
+    assert _connect_actor(db, user, composio).status_code == 200
+    (before,) = _grants(db)
+    old_account = composio.created[-1]
+
+    assert _begin_and_verify(db, user, Browser(), composio).status_code == 200
+
+    (after,) = _grants(db)
+    assert after.provider_user_id == composio.created[-1] != old_account
+    assert after.id == before.id
+    # The replaced Composio account is deleted once the new grant commits.
+    assert f"/connected_accounts/{old_account}" in composio.paths("DELETE")
 
 
 def test_a_web_connect_goes_through_composio(quickbooks):
@@ -381,14 +434,17 @@ def test_a_web_connect_goes_through_composio(quickbooks):
     db.expire_all()
     (grant,) = _grants(db)
     assert grant.resource_owner_key is None
-    assert (grant.provider, grant.provider_user_id) == ("quickbooks", REALM)
+    assert (grant.provider, grant.provider_user_id) == (
+        "quickbooks",
+        composio.created[-1],
+    )
     assert _flow_cookies(browser) == []
 
 
 # --- Launch and catalog ---------------------------------------------------------
 
 
-def test_the_launch_carries_the_verified_realm(monkeypatch):
+def test_the_launch_carries_only_the_composio_ids(monkeypatch):
     from xagent.web.tools import config as tools_config
 
     monkeypatch.setenv("COMPOSIO_API_KEY", "key")
@@ -397,26 +453,31 @@ def test_the_launch_carries_the_verified_realm(monkeypatch):
         app_id="quickbooks",
         connected_account_id="ca_1",
         composio_user_id="xagent-user",
-        provider_user_id=REALM,
+        provider_user_id="ca_1",
     )
 
-    assert env["QUICKBOOKS_REALM_ID"] == REALM
+    assert env == {
+        "COMPOSIO_API_KEY": "key",
+        "COMPOSIO_CONNECTED_ACCOUNT_ID": "ca_1",
+        "COMPOSIO_USER_ID": "xagent-user",
+    }
 
 
-def test_a_grant_without_a_realm_is_reported_unavailable(monkeypatch):
+def test_a_grant_needs_no_company_id_to_launch(monkeypatch):
     from xagent.web.tools import config as tools_config
 
     monkeypatch.setenv("COMPOSIO_API_KEY", "key")
 
-    with pytest.raises(tools_config._OAuthInstanceUrlRequired):
-        tools_config._composio_grant_env(
-            app_id="quickbooks",
-            connected_account_id="ca_1",
-            composio_user_id="xagent-user",
-        )
+    env = tools_config._composio_grant_env(
+        app_id="quickbooks",
+        connected_account_id="ca_1",
+        composio_user_id="xagent-user",
+    )
+
+    assert env["COMPOSIO_CONNECTED_ACCOUNT_ID"] == "ca_1"
 
 
-def test_other_apps_get_no_realm(monkeypatch):
+def test_other_apps_get_no_company_id(monkeypatch):
     from xagent.web.tools import config as tools_config
 
     monkeypatch.setenv("COMPOSIO_API_KEY", "key")

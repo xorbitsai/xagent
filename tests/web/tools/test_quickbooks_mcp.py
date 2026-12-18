@@ -1,10 +1,10 @@
 """QuickBooks Online tools on a Composio-backed grant (ITDEV-1136).
 
-Every QuickBooks grant is a Composio grant: the subprocess is launched with
-the Composio ids and the realm its connect verified (``QUICKBOOKS_REALM_ID``),
-and sends each call through Composio's Proxy Execute as an absolute URL
-under ``/v3/company/<realm>``. Composio is faked here; no request leaves the
-process.
+Every QuickBooks grant is a Composio grant, and every call runs one of
+Composio's own QuickBooks tools through ``POST /api/v3.1/tools/execute/{slug}``
+(``composio_tools.execute_tool``) on the connected account the subprocess was
+launched with. Composio is faked at the HTTP boundary here; no request leaves
+the process.
 """
 
 from __future__ import annotations
@@ -14,15 +14,53 @@ from typing import Any
 
 import pytest
 
-from xagent.web.tools.mcp import composio_proxy, quickbooks
+from xagent.web.tools.mcp import composio_tools, quickbooks
+from xagent.web.tools.mcp.annotations import ADDITIVE_WRITE
 
 TOOL_MAX_OUTPUT_ENV = "XAGENT_TOOL_MAX_OUTPUT_LENGTH"
 
 API_KEY = "test-composio-api-key-value"
 ACCOUNT_ID = "ca_quickbooks_account_1"
 COMPOSIO_USER = "xagent-0123456789abcdef"
-REALM = "9130347596974445"
-BASE = f"https://quickbooks.api.intuit.com/v3/company/{REALM}"
+EXECUTE_URL = "https://backend.composio.dev/api/v3.1/tools/execute"
+
+READ_TOOLS = {
+    "quickbooks_get_company_info",
+    "quickbooks_query_customers",
+    "quickbooks_query_invoices",
+    "quickbooks_query_items",
+    "quickbooks_get_profit_and_loss_report",
+    "quickbooks_get_balance_sheet_report",
+}
+WRITE_TOOLS = {
+    "quickbooks_create_customer",
+    "quickbooks_create_invoice",
+    "quickbooks_send_invoice",
+}
+# Nothing a model could use to pick another account, another tool or another
+# endpoint: the account and the slug come from the launch, never from a tool
+# call.
+FORBIDDEN_ARGUMENTS = {
+    "account",
+    "account_id",
+    "accounts",
+    "body",
+    "company_id",
+    "connected_account",
+    "connected_account_id",
+    "endpoint",
+    "entity_type",
+    "fields",
+    "method",
+    "operation",
+    "realm",
+    "realm_id",
+    "slug",
+    "tool",
+    "tool_slug",
+    "url",
+    "user_id",
+}
 
 
 class _Response:
@@ -37,46 +75,60 @@ class _Response:
 
 
 class FakeComposio:
+    """Answers ``/tools/execute/{slug}`` and records what was asked."""
+
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.answers: list[_Response | Exception] = []
 
-    def answer(self, upstream_status: int, data: Any = None) -> None:
-        self.answers.append(_Response(200, {"data": data, "status": upstream_status}))
+    def answer(self, data: Any = None, *, error: str | None = None) -> None:
+        self.answers.append(
+            _Response(200, {"successful": error is None, "data": data, "error": error})
+        )
 
-    def request(self, **kwargs: Any) -> _Response:
-        if kwargs["url"] != composio_proxy.COMPOSIO_PROXY_URL:
-            raise AssertionError("QuickBooks is only ever called through Composio")
-        self.calls.append(kwargs["json"])
+    def refuse(self, status: int, message: str = "refused") -> None:
+        self.answers.append(
+            _Response(status, {"error": {"message": message, "slug": "BadRequest"}})
+        )
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Any = None,
+        json: Any = None,  # noqa: A002 - the requests keyword
+        timeout: Any = None,
+        allow_redirects: bool = True,
+        hooks: Any = None,
+    ) -> _Response:
+        if not url.startswith(EXECUTE_URL):
+            raise AssertionError(f"unexpected Composio call: {url}")
+        self.calls.append({"url": url, "payload": json})
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
-    def query(self, call: dict[str, Any]) -> dict[str, str]:
-        return {
-            p["name"]: p["value"]
-            for p in call.get("parameters", [])
-            if p["type"] == "query"
-        }
+    @property
+    def slugs(self) -> list[str]:
+        return [call["url"][len(EXECUTE_URL) + 1 :] for call in self.calls]
 
-    def headers(self, call: dict[str, Any]) -> dict[str, str]:
-        return {
-            p["name"]: p["value"]
-            for p in call.get("parameters", [])
-            if p["type"] == "header"
-        }
+    def payload(self, index: int = 0) -> dict[str, Any]:
+        return self.calls[index]["payload"]
+
+    def arguments(self, index: int = 0) -> dict[str, Any]:
+        return self.calls[index]["payload"]["arguments"]
 
 
 @pytest.fixture
 def composio(monkeypatch) -> FakeComposio:
-    monkeypatch.setenv(composio_proxy.COMPOSIO_API_KEY_ENV, API_KEY)
-    monkeypatch.setenv(composio_proxy.COMPOSIO_CONNECTED_ACCOUNT_ID_ENV, ACCOUNT_ID)
-    monkeypatch.setenv(composio_proxy.COMPOSIO_USER_ID_ENV, COMPOSIO_USER)
-    monkeypatch.setenv("QUICKBOOKS_REALM_ID", REALM)
+    monkeypatch.setenv(composio_tools.COMPOSIO_API_KEY_ENV, API_KEY)
+    monkeypatch.setenv(composio_tools.COMPOSIO_CONNECTED_ACCOUNT_ID_ENV, ACCOUNT_ID)
+    monkeypatch.setenv(composio_tools.COMPOSIO_USER_ID_ENV, COMPOSIO_USER)
     monkeypatch.delenv(TOOL_MAX_OUTPUT_ENV, raising=False)
     fake = FakeComposio()
-    monkeypatch.setattr(composio_proxy.requests, "request", fake.request)
+    monkeypatch.setattr(composio_tools.requests, "request", fake.request)
     return fake
 
 
@@ -84,309 +136,506 @@ def _parsed(result: str) -> dict[str, Any]:
     return json.loads(result)
 
 
-def test_company_info_reads_the_connected_realm(composio):
-    composio.answer(200, {"CompanyInfo": {"CompanyName": "Acme"}, "time": "now"})
+# --- Surface -------------------------------------------------------------------
+
+
+def test_the_server_exposes_exactly_the_nine_official_operations():
+    tools = {tool.name: tool for tool in quickbooks.mcp._tool_manager.list_tools()}
+
+    assert set(tools) == READ_TOOLS | WRITE_TOOLS
+
+
+def test_reads_are_declared_read_only_and_writes_additive():
+    tools = {tool.name: tool for tool in quickbooks.mcp._tool_manager.list_tools()}
+
+    for name in READ_TOOLS:
+        assert tools[name].annotations.readOnlyHint is True, name
+    for name in WRITE_TOOLS:
+        annotations = tools[name].annotations
+        assert annotations.readOnlyHint is not True, name
+        assert annotations.destructiveHint is False, name
+        # Enrolls the tool in the same-turn duplicate-write guard.
+        assert annotations.idempotentHint is False, name
+    assert tools["quickbooks_create_invoice"].annotations == ADDITIVE_WRITE
+
+
+def test_no_tool_exposes_the_grant_the_slug_or_an_arbitrary_request():
+    for tool in quickbooks.mcp._tool_manager.list_tools():
+        schema = tool.parameters or {}
+        properties = set(schema.get("properties") or {})
+        assert not properties & FORBIDDEN_ARGUMENTS, tool.name
+
+
+def test_the_toolkit_version_is_pinned_to_the_documented_one():
+    # Composio's QuickBooks toolkit page, fetched 2026-12-18.
+    assert quickbooks.QUICKBOOKS_TOOLS_VERSION == "20261214_00"
+
+
+# --- Execution shape -----------------------------------------------------------
+
+
+def test_company_info_runs_the_official_company_info_tool(composio):
+    composio.answer({"CompanyInfo": {"CompanyName": "Acme", "Country": "AU"}})
 
     result = _parsed(quickbooks.quickbooks_get_company_info())
 
     assert result == {
         "status": "success",
-        "result": {"CompanyInfo": {"CompanyName": "Acme"}},
+        "result": {"CompanyInfo": {"CompanyName": "Acme", "Country": "AU"}},
         "truncated": False,
     }
     (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/companyinfo/{REALM}"
-    assert call["method"] == "GET"
-    assert call["connected_account_id"] == ACCOUNT_ID
-    assert composio.query(call) == {"minorversion": "75"}
-    # QuickBooks answers XML unless asked for JSON.
-    assert composio.headers(call) == {"Accept": "application/json"}
+    assert call["url"] == f"{EXECUTE_URL}/QUICKBOOKS_GET_COMPANY_INFO"
+    assert composio.payload() == {
+        "connected_account_id": ACCOUNT_ID,
+        "user_id": COMPOSIO_USER,
+        "version": "20261214_00",
+        "arguments": {},
+    }
 
 
-@pytest.mark.parametrize("realm", [None, "", "123/../456"])
-def test_a_launch_without_a_valid_realm_is_refused_before_any_call(
-    composio, monkeypatch, realm
-):
-    if realm is None:
-        monkeypatch.delenv("QUICKBOOKS_REALM_ID")
-    else:
-        monkeypatch.setenv("QUICKBOOKS_REALM_ID", realm)
+def test_a_json_encoded_tool_answer_is_read(composio):
+    """Composio's toolkit page documents the tool output as a string, its API
+    reference as an object; both are read the same way."""
+    composio.answer(json.dumps({"CompanyInfo": {"CompanyName": "Acme"}}))
 
-    result = _parsed(quickbooks.quickbooks_query("SELECT * FROM Customer"))
+    result = _parsed(quickbooks.quickbooks_get_company_info())
 
-    assert result["status"] == "error"
-    assert "names no company" in result["message"]
-    assert composio.calls == []
+    assert result["result"] == {"CompanyInfo": {"CompanyName": "Acme"}}
 
 
-def test_query_passes_the_statement_as_given(composio):
+def test_query_customers_passes_the_statement_given(composio):
     statement = (
-        "SELECT * FROM Invoice WHERE Balance > '0' STARTPOSITION 101 MAXRESULTS 100"
+        "SELECT * FROM Customer WHERE Active = true STARTPOSITION 101 MAXRESULTS 100"
     )
-    composio.answer(200, {"QueryResponse": {"Invoice": [{"Id": "1"}]}})
+    composio.answer({"QueryResponse": {"Customer": [{"Id": "58"}]}})
 
-    result = _parsed(quickbooks.quickbooks_query(statement))
+    result = _parsed(quickbooks.quickbooks_query_customers(statement))
 
+    assert composio.slugs == ["QUICKBOOKS_QUERY_CUSTOMERS"]
+    assert composio.arguments() == {"query": statement}
     assert result == {
         "status": "success",
-        "entity": "Invoice",
-        "rows": [{"Id": "1"}],
+        "entity": "Customer",
+        "rows": [{"Id": "58"}],
         "truncated": False,
     }
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/query"
-    assert composio.query(call) == {"query": statement, "minorversion": "75"}
 
 
-def test_get_entity_lowercases_the_entity_path(composio):
-    composio.answer(200, {"JournalEntry": {"Id": "7", "SyncToken": "0"}})
-
-    quickbooks.quickbooks_get_entity("JournalEntry", "7")
-
-    assert composio.calls[0]["endpoint"] == f"{BASE}/journalentry/7"
-
-
-@pytest.mark.parametrize("entity_type", ["invoice/../customer", "Invoice?x=1", ""])
-def test_an_entity_type_that_is_not_a_name_is_refused(composio, entity_type):
-    result = _parsed(quickbooks.quickbooks_get_entity(entity_type, "7"))
-
-    assert result["status"] == "error"
-    assert composio.calls == []
-
-
-def test_an_entity_id_cannot_add_a_path_segment(composio):
-    composio.answer(404, None)
-
-    quickbooks.quickbooks_get_entity("Invoice", "7/send")
-
-    # Encoded into the one id segment, never a second path segment.
-    assert composio.calls[0]["endpoint"] == f"{BASE}/invoice/7%2Fsend"
-
-
-def test_report_sends_its_options_as_the_query(composio):
-    composio.answer(200, {"Header": {"ReportName": "ProfitAndLoss"}, "Rows": {}})
-
-    quickbooks.quickbooks_get_report(
-        "ProfitAndLoss", {"start_date": "2026-01-01", "end_date": "2026-03-31"}
-    )
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/reports/ProfitAndLoss"
-    assert composio.query(call) == {
-        "start_date": "2026-01-01",
-        "end_date": "2026-03-31",
-        "minorversion": "75",
-    }
-
-
-def test_a_report_name_that_is_not_a_name_is_refused(composio):
-    result = _parsed(quickbooks.quickbooks_get_report("ProfitAndLoss/../x"))
-
-    assert result["status"] == "error"
-    assert composio.calls == []
-
-
-def test_create_posts_the_fields(composio):
-    fields = {"CustomerRef": {"value": "58"}, "Line": [{"Amount": 150.0}]}
-    composio.answer(200, {"Invoice": {"Id": "145", "SyncToken": "0"}})
-
-    result = _parsed(quickbooks.quickbooks_create_entity("Invoice", fields))
-
-    assert result["result"]["Invoice"]["Id"] == "145"
-    (call,) = composio.calls
-    assert call["method"] == "POST"
-    assert call["endpoint"] == f"{BASE}/invoice"
-    assert call["body"] == fields
-
-
-def test_update_is_sparse(composio):
-    composio.answer(200, {"Invoice": {"Id": "145", "SyncToken": "3"}})
-
-    quickbooks.quickbooks_update_entity(
-        "Invoice", {"Id": "145", "SyncToken": "2", "DueDate": "2026-12-31"}
-    )
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/invoice"
-    assert call["body"] == {
-        "Id": "145",
-        "SyncToken": "2",
-        "DueDate": "2026-12-31",
-        "sparse": True,
-    }
-
-
-def test_a_full_update_sends_the_record_as_given(composio):
-    record = {"Id": "56", "SyncToken": "1", "DisplayName": "Acme", "Active": False}
-    composio.answer(200, {"Vendor": record})
-
-    quickbooks.quickbooks_update_entity("Vendor", record, sparse=False)
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/vendor"
-    assert call["body"] == {**record, "sparse": False}
-
-
-def test_the_sparse_argument_wins_over_a_copied_sparse_key(composio):
-    composio.answer(200, {"Vendor": {"Id": "56"}})
-
-    quickbooks.quickbooks_update_entity(
-        "Vendor", {"Id": "56", "SyncToken": "1", "sparse": True}, sparse=False
-    )
-
-    assert composio.calls[0]["body"]["sparse"] is False
-
-
-def test_update_without_a_sync_token_is_refused(composio):
-    result = _parsed(quickbooks.quickbooks_update_entity("Invoice", {"Id": "145"}))
-
-    assert result["status"] == "error"
-    assert "SyncToken" in result["message"]
-    assert composio.calls == []
-
-
-def test_delete_uses_the_delete_operation(composio):
-    composio.answer(200, {"Invoice": {"Id": "145", "status": "Deleted"}})
-
-    quickbooks.quickbooks_delete_entity("Invoice", "145", "3")
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/invoice"
-    assert composio.query(call)["operation"] == "delete"
-    assert call["body"] == {"Id": "145", "SyncToken": "3"}
-
-
-def test_an_invoice_is_voided_with_the_void_operation(composio):
-    composio.answer(200, {"Invoice": {"Id": "145"}})
-
-    quickbooks.quickbooks_void_entity("Invoice", "145", "3")
-
-    (call,) = composio.calls
-    assert composio.query(call) == {"operation": "void", "minorversion": "75"}
-    assert call["body"] == {"Id": "145", "SyncToken": "3"}
-
-
-def test_a_payment_is_voided_by_a_sparse_update_including_void(composio):
-    composio.answer(200, {"Payment": {"Id": "9"}})
-
-    quickbooks.quickbooks_void_entity("Payment", "9", "1")
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/payment"
-    assert composio.query(call) == {
-        "operation": "update",
-        "include": "void",
-        "minorversion": "75",
-    }
-    assert call["body"] == {"Id": "9", "SyncToken": "1", "sparse": True}
-
-
-def test_an_entity_that_cannot_be_voided_is_refused(composio):
-    result = _parsed(quickbooks.quickbooks_void_entity("Bill", "9", "1"))
-
-    assert result["status"] == "error"
-    assert composio.calls == []
-
-
-def test_send_emails_the_record_to_the_given_address(composio):
-    composio.answer(200, {"Invoice": {"Id": "145", "EmailStatus": "EmailSent"}})
-
-    quickbooks.quickbooks_send_entity("Invoice", "145", "ap@acme.example")
-
-    (call,) = composio.calls
-    assert call["method"] == "POST"
-    assert call["endpoint"] == f"{BASE}/invoice/145/send"
-    assert composio.query(call)["sendTo"] == "ap@acme.example"
-    assert composio.headers(call) == {
-        "Accept": "application/json",
-        "Content-Type": "application/octet-stream",
-    }
-    assert "body" not in call
-
-
-def test_an_entity_that_cannot_be_sent_is_refused(composio):
-    result = _parsed(quickbooks.quickbooks_send_entity("Bill", "9"))
-
-    assert result["status"] == "error"
-    assert composio.calls == []
-
-
-def test_a_quickbooks_fault_is_reported_with_its_message(composio):
+def test_query_invoices_sends_only_the_filters_that_were_given(composio):
     composio.answer(
-        400,
         {
-            "Fault": {
-                "Error": [
-                    {
-                        "Message": "Stale Object Error",
-                        "Detail": "You and Jane were working on this at the same time.",
-                        "code": "5010",
-                    }
-                ],
-                "type": "ValidationFault",
+            "QueryResponse": {
+                "Invoice": [{"Id": "145"}],
+                "startPosition": 1,
+                "maxResults": 25,
             }
-        },
+        }
     )
 
     result = _parsed(
-        quickbooks.quickbooks_update_entity("Invoice", {"Id": "1", "SyncToken": "0"})
+        quickbooks.quickbooks_query_invoices(
+            customer_id="58", status="Unpaid", max_results=25, start_position=1
+        )
     )
 
-    assert result == {
-        "status": "error",
-        "message": (
-            "QuickBooks error 400: Stale Object Error: You and Jane were "
-            "working on this at the same time."
-        ),
+    assert composio.slugs == ["QUICKBOOKS_QUERY_INVOICES"]
+    assert composio.arguments() == {
+        "customer_id": "58",
+        "status": "Unpaid",
+        "max_results": 25,
+        "start_position": 1,
+    }
+    assert result["entity"] == "Invoice"
+    assert result["rows"] == [{"Id": "145"}]
+    assert result["startPosition"] == 1
+    assert result["maxResults"] == 25
+
+
+def test_query_invoices_without_a_filter_sends_no_arguments(composio):
+    composio.answer({"QueryResponse": {"Invoice": []}})
+
+    result = _parsed(quickbooks.quickbooks_query_invoices())
+
+    assert composio.arguments() == {}
+    assert result["status"] == "success"
+
+
+def test_query_items_passes_the_statement_given(composio):
+    composio.answer({"QueryResponse": {"Item": [{"Id": "1", "Name": "Hours"}]}})
+
+    result = _parsed(quickbooks.quickbooks_query_items("SELECT * FROM Item"))
+
+    assert composio.slugs == ["QUICKBOOKS_QUERY_ITEMS"]
+    assert composio.arguments() == {"query": "SELECT * FROM Item"}
+    assert result["rows"] == [{"Id": "1", "Name": "Hours"}]
+
+
+def test_profit_and_loss_sends_its_named_options(composio):
+    composio.answer({"Header": {"ReportName": "ProfitAndLoss"}, "Rows": {"Row": []}})
+
+    quickbooks.quickbooks_get_profit_and_loss_report(
+        start_date="2026-01-01",
+        end_date="2026-03-31",
+        accounting_method="Accrual",
+        summarize_column_by="Total",
+    )
+
+    assert composio.slugs == ["QUICKBOOKS_GET_PROFIT_AND_LOSS_REPORT"]
+    assert composio.arguments() == {
+        "start_date": "2026-01-01",
+        "end_date": "2026-03-31",
+        "accounting_method": "Accrual",
+        "summarize_column_by": "Total",
     }
 
 
-def test_a_refused_authorization_asks_for_a_reconnect(composio):
-    composio.answer(401, {"fault": "AuthenticationFailed"})
+def test_balance_sheet_sends_its_date_macro(composio):
+    composio.answer({"Header": {"ReportName": "BalanceSheet"}, "Rows": {"Row": []}})
+
+    quickbooks.quickbooks_get_balance_sheet_report(
+        date_macro="This Fiscal Year-to-date"
+    )
+
+    assert composio.slugs == ["QUICKBOOKS_GET_BALANCE_SHEET_REPORT"]
+    assert composio.arguments() == {"date_macro": "This Fiscal Year-to-date"}
+
+
+def test_create_customer_maps_the_typed_fields(composio):
+    composio.answer({"Customer": {"Id": "58", "DisplayName": "Acme Pty Ltd"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_customer(
+            "Acme Pty Ltd",
+            company_name="Acme",
+            given_name="Ada",
+            family_name="Lovelace",
+            email="ap@acme.example",
+            phone="+61255501000",
+            notes="Net 30",
+        )
+    )
+
+    assert composio.slugs == ["QUICKBOOKS_CREATE_CUSTOMER"]
+    assert composio.arguments() == {
+        "display_name": "Acme Pty Ltd",
+        "CompanyName": "Acme",
+        "given_name": "Ada",
+        "family_name": "Lovelace",
+        "PrimaryEmailAddr": {"Address": "ap@acme.example"},
+        "PrimaryPhone": {"FreeFormNumber": "+61255501000"},
+        "Notes": "Net 30",
+    }
+    assert result["result"] == {"Customer": {"Id": "58", "DisplayName": "Acme Pty Ltd"}}
+
+
+def test_create_customer_sends_only_the_display_name_when_nothing_else_is_given(
+    composio,
+):
+    composio.answer({"Customer": {"Id": "58"}})
+
+    quickbooks.quickbooks_create_customer("Acme Pty Ltd")
+
+    assert composio.arguments() == {"display_name": "Acme Pty Ltd"}
+
+
+def test_create_invoice_maps_the_lines_and_dates(composio):
+    composio.answer({"Invoice": {"Id": "145", "SyncToken": "0"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [
+                quickbooks.QuickBooksInvoiceLine(
+                    item_id="1",
+                    amount=300.0,
+                    quantity=2,
+                    unit_price=150.0,
+                    description="Consulting",
+                )
+            ],
+            txn_date="2026-02-25",
+            due_date="2026-03-25",
+            doc_number="INV-0007",
+            private_note="PO 42",
+            bill_email="ap@acme.example",
+        )
+    )
+
+    assert composio.slugs == ["QUICKBOOKS_CREATE_INVOICE"]
+    arguments = composio.arguments()
+    assert arguments["customer_id"] == "58"
+    assert arguments["lines"] == [
+        {
+            "DetailType": "SalesItemLineDetail",
+            "Amount": 300.0,
+            "Description": "Consulting",
+            "SalesItemLineDetail": {
+                "ItemRef": {"value": "1"},
+                "Qty": 2,
+                "UnitPrice": 150.0,
+            },
+        }
+    ]
+    assert arguments["txn_date"] == "2026-02-25"
+    assert arguments["due_date"] == "2026-03-25"
+    assert arguments["doc_number"] == "INV-0007"
+    assert arguments["private_note"] == "PO 42"
+    assert arguments["bill_email"] == {"Address": "ap@acme.example"}
+    assert result["result"] == {"Invoice": {"Id": "145", "SyncToken": "0"}}
+
+
+def test_create_invoice_sends_an_idempotency_key_even_without_one(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+        )
+    )
+
+    request_id = composio.arguments()["requestid"]
+    assert isinstance(request_id, str)
+    assert 1 <= len(request_id) <= 50
+    assert result["request_id"] == request_id
+
+
+def test_create_invoice_keeps_the_request_id_the_caller_gave(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert composio.arguments()["requestid"] == "invoice-2026-0007"
+    assert result["request_id"] == "invoice-2026-0007"
+
+
+def test_send_invoice_emails_the_record_to_the_given_address(composio):
+    composio.answer({"Invoice": {"Id": "145", "EmailStatus": "EmailSent"}})
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145", "ap@acme.example"))
+
+    assert composio.slugs == ["QUICKBOOKS_SEND_INVOICE"]
+    assert composio.arguments() == {"invoice_id": "145", "send_to": "ap@acme.example"}
+    assert result["result"]["Invoice"]["EmailStatus"] == "EmailSent"
+
+
+def test_send_invoice_without_an_address_uses_the_invoices_own(composio):
+    composio.answer({"Invoice": {"Id": "145"}})
+
+    quickbooks.quickbooks_send_invoice("145")
+
+    assert composio.arguments() == {"invoice_id": "145"}
+
+
+# --- Invalid payloads ----------------------------------------------------------
+
+
+def test_a_blank_statement_is_refused_before_any_call(composio):
+    result = _parsed(quickbooks.quickbooks_query_customers("   "))
+
+    assert result["status"] == "error"
+    assert "query" in result["message"]
+    assert composio.calls == []
+
+
+@pytest.mark.parametrize("display_name", ["", "   ", "x" * 101])
+def test_a_customer_display_name_must_be_usable(composio, display_name):
+    result = _parsed(quickbooks.quickbooks_create_customer(display_name))
+
+    assert result["status"] == "error"
+    assert "display_name" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_customer_email_must_look_like_one(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_customer("Acme", email="not an address")
+    )
+
+    assert result["status"] == "error"
+    assert "email" in result["message"]
+    assert composio.calls == []
+
+
+def test_an_invoice_needs_at_least_one_line(composio):
+    result = _parsed(quickbooks.quickbooks_create_invoice("58", []))
+
+    assert result["status"] == "error"
+    assert "line" in result["message"]
+    assert composio.calls == []
+
+
+def test_an_invoice_line_needs_an_item_and_an_amount(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id=" ", amount=-1)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "item_id" in result["message"] or "amount" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_blank_customer_id_is_refused_before_any_call(composio):
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "  ", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "customer_id" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_send_address_must_look_like_one(composio):
+    result = _parsed(
+        quickbooks.quickbooks_send_invoice("145", "ap@acme.example\nBcc: x@y.example")
+    )
+
+    assert result["status"] == "error"
+    assert "send_to" in result["message"]
+    assert composio.calls == []
+
+
+def test_a_blank_invoice_id_is_refused_before_any_call(composio):
+    result = _parsed(quickbooks.quickbooks_send_invoice(" "))
+
+    assert result["status"] == "error"
+    assert "invoice_id" in result["message"]
+    assert composio.calls == []
+
+
+# --- Failure and no-blind-retry semantics --------------------------------------
+
+
+def test_a_refused_read_reports_composios_error(composio):
+    composio.refuse(400, "Invalid query syntax")
+
+    result = _parsed(quickbooks.quickbooks_query_customers("SELECT * FROM Nope"))
+
+    assert result["status"] == "error"
+    assert "Composio could not run the QuickBooks tool (HTTP 400)" in result["message"]
+    assert "Invalid query syntax" in result["message"]
+
+
+def test_a_tool_that_ran_and_failed_reports_its_own_error(composio):
+    composio.answer(error="QuickBooks rejected the query: unexpected token")
+
+    result = _parsed(quickbooks.quickbooks_query_items("SELECT * FROM Item WHERE"))
+
+    assert result["status"] == "error"
+    assert "QuickBooks rejected the query" in result["message"]
+
+
+def test_a_rejected_create_says_nothing_was_created_and_is_safe_to_retry(composio):
+    composio.refuse(400, "invalid arguments")
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+        )
+    )
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "not created" in message
+    assert "safe to retry" in message
+
+
+def test_an_uncertain_create_says_the_outcome_is_unknown_and_offers_the_key(composio):
+    composio.refuse(503, "upstream unavailable")
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58",
+            [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)],
+            request_id="invoice-2026-0007",
+        )
+    )
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "outcome is not known" in message
+    assert "check" in message.lower()
+    assert 'request_id="invoice-2026-0007"' in message
+    assert "do not retry" in message
+
+
+def test_an_unreachable_composio_leaves_a_create_unknown(composio):
+    composio.answers.append(ConnectionError("down"))
+
+    result = _parsed(
+        quickbooks.quickbooks_create_invoice(
+            "58", [quickbooks.QuickBooksInvoiceLine(item_id="1", amount=10.0)]
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "could not be reached" in result["message"]
+    assert "outcome is not known" in result["message"]
+
+
+def test_an_uncertain_send_never_tells_the_model_to_send_again(composio):
+    composio.refuse(504, "gateway timeout")
+
+    result = _parsed(quickbooks.quickbooks_send_invoice("145", "ap@acme.example"))
+
+    assert result["status"] == "error"
+    message = result["message"]
+    assert "outcome is not known" in message
+    assert "do not" in message.lower()
+    assert "resend" in message.lower() or "send it again" in message.lower()
+
+
+def test_a_failed_create_never_reads_as_a_success(composio):
+    composio.answer(error="Duplicate Name Exists Error")
+
+    result = _parsed(quickbooks.quickbooks_create_customer("Acme"))
+
+    assert result["status"] == "error"
+    assert "Duplicate Name Exists Error" in result["message"]
+
+
+def test_a_launch_without_composio_ids_is_reported_as_a_broken_connection(
+    composio, monkeypatch
+):
+    monkeypatch.delenv(composio_tools.COMPOSIO_CONNECTED_ACCOUNT_ID_ENV)
 
     result = _parsed(quickbooks.quickbooks_get_company_info())
 
     assert result["status"] == "error"
     assert "Reconnect QuickBooks" in result["message"]
+    assert composio.calls == []
 
 
-def test_tools_declare_their_write_effects():
-    tools = {tool.name: tool for tool in quickbooks.mcp._tool_manager.list_tools()}
+def test_an_unusable_answer_is_not_reported_as_success(composio):
+    composio.answer({"CompanyInfo": {}})
 
-    read_only = {
-        "quickbooks_get_company_info",
-        "quickbooks_query",
-        "quickbooks_get_entity",
-        "quickbooks_get_report",
-    }
-    for name in read_only:
-        assert tools[name].annotations.readOnlyHint is True
-    for name in ("quickbooks_create_entity", "quickbooks_send_entity"):
-        assert tools[name].annotations.idempotentHint is False
-    for name in (
-        "quickbooks_update_entity",
-        "quickbooks_delete_entity",
-        "quickbooks_void_entity",
-    ):
-        assert tools[name].annotations.destructiveHint is True
-    assert set(tools) == read_only | {
-        "quickbooks_create_entity",
-        "quickbooks_send_entity",
-        "quickbooks_update_entity",
-        "quickbooks_delete_entity",
-        "quickbooks_void_entity",
-    }
+    result = _parsed(quickbooks.quickbooks_get_company_info())
+
+    assert result["status"] == "error"
+    assert "unusable" in result["message"]
+
+
+# --- Output limits -------------------------------------------------------------
 
 
 def test_a_long_query_answer_keeps_the_rows_that_fit(composio, monkeypatch):
     monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "2000")
     rows = [{"Id": str(i), "Memo": "x" * 100} for i in range(100)]
     composio.answer(
-        200,
-        {"QueryResponse": {"Invoice": rows, "startPosition": 1, "maxResults": 100}},
+        {"QueryResponse": {"Invoice": rows, "startPosition": 1, "maxResults": 100}}
     )
 
-    response = quickbooks.quickbooks_query("SELECT * FROM Invoice")
+    response = quickbooks.quickbooks_query_invoices()
 
     assert len(response) <= 2000
     result = json.loads(response)
@@ -396,13 +645,15 @@ def test_a_long_query_answer_keeps_the_rows_that_fit(composio, monkeypatch):
     assert result["rows"] == rows[: len(result["rows"])]
     assert result["entity"] == "Invoice"
     assert result["startPosition"] == 1
-    assert "STARTPOSITION" in result["message"]
+    assert "start_position" in result["message"]
 
 
-def test_a_count_query_answer_is_returned_whole(composio):
-    composio.answer(200, {"QueryResponse": {"totalCount": 42}})
+def test_a_count_answer_is_returned_whole(composio):
+    composio.answer({"QueryResponse": {"totalCount": 42}})
 
-    result = _parsed(quickbooks.quickbooks_query("SELECT COUNT(*) FROM Invoice"))
+    result = _parsed(
+        quickbooks.quickbooks_query_customers("SELECT COUNT(*) FROM Customer")
+    )
 
     assert result["result"] == {"QueryResponse": {"totalCount": 42}}
 
@@ -411,79 +662,17 @@ def test_a_long_report_keeps_the_rows_that_fit(composio, monkeypatch):
     monkeypatch.setenv(TOOL_MAX_OUTPUT_ENV, "2000")
     rows = [{"ColData": [{"value": "x" * 100}]} for _ in range(100)]
     composio.answer(
-        200,
         {
             "Header": {"ReportName": "ProfitAndLoss"},
             "Columns": {"Column": []},
             "Rows": {"Row": rows},
-        },
+        }
     )
 
-    response = quickbooks.quickbooks_get_report("ProfitAndLoss")
+    response = quickbooks.quickbooks_get_profit_and_loss_report()
 
     assert len(response) <= 2000
     result = json.loads(response)
     assert result["Header"] == {"ReportName": "ProfitAndLoss"}
     assert result["truncated"] is True
     assert 0 < len(result["rows"]) < 100
-
-
-@pytest.mark.parametrize("entity_type", ["SalesReceipt", "BillPayment"])
-def test_a_sales_receipt_or_bill_payment_is_voided_by_a_sparse_update(
-    composio, entity_type
-):
-    composio.answer(200, {entity_type: {"Id": "9"}})
-
-    quickbooks.quickbooks_void_entity(entity_type, "9", "1")
-
-    (call,) = composio.calls
-    assert call["endpoint"] == f"{BASE}/{entity_type.lower()}"
-    assert composio.query(call) == {
-        "operation": "update",
-        "include": "void",
-        "minorversion": "75",
-    }
-    assert call["body"] == {"Id": "9", "SyncToken": "1", "sparse": True}
-
-
-def test_send_without_an_address_uses_the_records_own(composio):
-    composio.answer(200, {"Invoice": {"Id": "145"}})
-
-    quickbooks.quickbooks_send_entity("Invoice", "145")
-
-    (call,) = composio.calls
-    assert "sendTo" not in composio.query(call)
-    assert composio.headers(call) == {
-        "Accept": "application/json",
-        "Content-Type": "application/octet-stream",
-    }
-
-
-def test_a_composio_failure_is_reported_as_an_error(composio):
-    composio.answers.append(ConnectionError("down"))
-
-    result = _parsed(quickbooks.quickbooks_get_company_info())
-
-    assert result == {
-        "status": "error",
-        "message": "Composio proxy could not be reached",
-    }
-
-
-def test_an_error_without_a_body_is_reported_with_its_status(composio):
-    composio.answer(503, None)
-
-    result = _parsed(quickbooks.quickbooks_get_company_info())
-
-    assert result == {"status": "error", "message": "QuickBooks error 503: no detail"}
-
-
-def test_an_error_body_that_is_not_a_fault_is_reported_as_json(composio):
-    composio.answer(500, {"error": "internal"})
-
-    result = _parsed(quickbooks.quickbooks_get_company_info())
-
-    assert result == {
-        "status": "error",
-        "message": 'QuickBooks error 500: {"error": "internal"}',
-    }

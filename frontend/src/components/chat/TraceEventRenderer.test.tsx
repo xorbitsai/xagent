@@ -104,6 +104,159 @@ describe("TraceEventRenderer", () => {
     expect(screen.queryByText("agent.layout.status.running")).not.toBeInTheDocument()
   })
 
+  describe("a tool call that was cut off", () => {
+    const process = { event_type: "react_task_start", step_id: "s1", data: {} }
+    const start = {
+      event_type: "tool_execution_start",
+      step_id: "s1",
+      data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv" },
+    }
+    const cutOff = {
+      event_type: "tool_execution_end",
+      step_id: "s1",
+      data: {
+        tool_name: "remote_lookup",
+        tool_call_id: "cut",
+        invocation_id: "inv",
+        success: false,
+        interrupted: true,
+        interrupt_reason: "internal reason",
+      },
+    }
+
+    // The run is still going when the event arrives, and a later answer
+    // completes it.
+    it.each(["running", "interrupted", "paused", "failed", "completed"])(
+      "says so on its row while the process is %s",
+      (taskStatus) => {
+        render(<TraceEventRenderer events={[process, start, cutOff]} taskStatus={taskStatus} defaultExpandSteps />)
+
+        expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+        expect(screen.queryByText(/unknownError|internal reason/)).not.toBeInTheDocument()
+      },
+    )
+
+    it("says so in the tools-only view", () => {
+      render(<TraceEventRenderer events={[start, cutOff]} taskStatus="paused" toolCallsOnly />)
+
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryByText("agent.layout.status.completed")).not.toBeInTheDocument()
+    })
+
+    // A stop writes outcome_unknown; a pause leaves it out.
+    describe.each([
+      ["in the full view", { defaultExpandSteps: true }, false],
+      ["in the tools-only view", { toolCallsOnly: true }, false],
+      ["with files disabled", { defaultExpandSteps: true }, true],
+    ])("%s", (_view, props, filesDisabled) => {
+      afterEach(() => {
+        appContextMock.filesDisabled = false
+      })
+
+      it.each([
+        [true, 1],
+        [false, 0],
+        [undefined, 0],
+      ])("with outcome_unknown %s, says %i times that the call may have taken effect", (outcome_unknown, times) => {
+        appContextMock.filesDisabled = filesDisabled
+        const stopped = {
+          ...cutOff,
+          data: { ...cutOff.data, outcome_unknown, error: "internal error" },
+        }
+        render(<TraceEventRenderer events={[process, start, stopped]} taskStatus="interrupted" {...props} />)
+
+        fireEvent.click(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ }))
+        expect(screen.queryAllByText("traceEventRenderer.outcomeUnknown")).toHaveLength(times)
+        expect(screen.queryByText(/internal (error|reason)/)).not.toBeInTheDocument()
+      })
+    })
+
+    it("says that it may have taken effect when its start event is missing", () => {
+      const stopped = { ...cutOff, data: { ...cutOff.data, outcome_unknown: true } }
+      render(<TraceEventRenderer events={[process, stopped]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByText("traceEventRenderer.outcomeUnknown")).toBeInTheDocument()
+    })
+
+    it("says so when its start event is missing", () => {
+      render(<TraceEventRenderer events={[process, cutOff]} taskStatus="paused" defaultExpandSteps />)
+
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryByText("traceEventRenderer.toolExecutionFinished")).not.toBeInTheDocument()
+    })
+
+    it.each([
+      [undefined, 0],
+      [true, 1],
+    ])("shows it in the full view when the start of its step is missing, with outcome_unknown %s", (outcome_unknown, times) => {
+      const stopped = { ...cutOff, data: { ...cutOff.data, outcome_unknown } }
+      render(<TraceEventRenderer events={[start, stopped]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByRole("heading", { name: "traceEventRenderer.taskExecution" })).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: /Remote Lookup.*agent.layout.status.interrupted/ })).toBeInTheDocument()
+      expect(screen.queryAllByText("traceEventRenderer.outcomeUnknown")).toHaveLength(times)
+    })
+
+    it("keeps the name of its step", () => {
+      const named = { event_type: "dag_step_start", step_id: "s1", data: { step_name: "Send the report" } }
+      render(<TraceEventRenderer events={[named, start, cutOff]} taskStatus="interrupted" defaultExpandSteps />)
+
+      expect(screen.getByRole("heading")).toHaveTextContent("Send the report")
+    })
+
+    it("gives no title to a step without a start when its call ran to its end", () => {
+      const finished = { ...cutOff, data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv", success: true } }
+      render(<TraceEventRenderer events={[start, finished]} taskStatus="completed" defaultExpandSteps />)
+
+      expect(screen.queryByRole("heading")).not.toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: /Remote Lookup/ })).not.toBeInTheDocument()
+    })
+
+    it("keeps its label when the resumed run executes the call again", () => {
+      // The resumed run has a new step, and repeats the ids of the call.
+      const again = (event_type: string, extra: object) => ({
+        event_type,
+        step_id: "s2",
+        data: { tool_name: "remote_lookup", tool_call_id: "cut", invocation_id: "inv", ...extra },
+      })
+      render(
+        <TraceEventRenderer
+          events={[
+            process,
+            start,
+            cutOff,
+            { ...process, step_id: "s2" },
+            again("tool_execution_start", {}),
+            again("tool_execution_end", { success: true, result: "ok" }),
+          ]}
+          taskStatus="completed"
+          defaultExpandSteps
+        />,
+      )
+
+      const [first, second, ...rest] = screen.getAllByRole("button", { name: /Remote Lookup/ })
+      expect(first).toHaveTextContent("agent.layout.status.interrupted")
+      expect(second).not.toHaveTextContent("agent.layout.status")
+      expect(rest).toHaveLength(0)
+    })
+  })
+
+  it.each([true, false])("shows no status on the row of a call that ran to its end with success %s", (success) => {
+    render(
+      <TraceEventRenderer
+        events={[
+          { event_type: "react_task_start", step_id: "s1", data: {} },
+          { event_type: "tool_execution_start", step_id: "s1", data: { tool_name: "remote_lookup", tool_call_id: "done" } },
+          { event_type: "tool_execution_end", step_id: "s1", data: { tool_name: "remote_lookup", tool_call_id: "done", success } },
+        ]}
+        taskStatus="completed"
+        defaultExpandSteps
+      />,
+    )
+
+    expect(screen.getByRole("button", { name: /Remote Lookup/ })).not.toHaveTextContent("agent.layout.status")
+  })
+
   it("renders a failed DAG end correctly both live and after replay", () => {
     const events = [
       {
@@ -179,7 +332,9 @@ describe("TraceEventRenderer", () => {
       expect(container.querySelector(".text-red-500")).toBeNull()
       expect(screen.queryByText("traceEventRenderer.unknownError")).toBeNull()
 
-      const step = screen.getByRole("button", { name: /agent\.layout\.status\.interrupted/ })
+      // The step's own button comes first, then the row of its unfinished tool.
+      const [step, tool] = screen.getAllByRole("button", { name: /agent\.layout\.status\.interrupted/ })
+      expect(tool).toHaveTextContent(/agent\.layout\.status\.interrupted/)
       const icon = step.querySelector("svg[data-icon='interrupted']")
       expect(icon).not.toBeNull()
       // CircleSlash draws a diagonal bar; the Info glyph used for failed and

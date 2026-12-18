@@ -2395,6 +2395,18 @@ describe("TaskConversationPanel", () => {
       traceEvent(`${prefix}-tool`, "tool_execution_start", `react_${prefix}`, start + 100, { tool_name: "web_search" }),
     ]
     const FAILURE_TEXTS = ["traceEventRenderer.unknownError", "common.errors.unknown"]
+    // Where "Interrupted" is written. The turn's own line is plain text; a tool
+    // that was cut off is labelled on its row, which is a button. The step
+    // icon's screen-reader label carries the same words and is left out.
+    const interruptedLabels = () => {
+      const visible = screen
+        .queryAllByText("agent.layout.status.interrupted")
+        .filter((element) => !element.classList.contains("sr-only"))
+      return {
+        turn: visible.filter((element) => !element.closest("button")).length,
+        tool: visible.filter((element) => element.closest("button")).length,
+      }
+    }
 
     beforeEach(() => {
       realChatMessage.enabled = true
@@ -2438,16 +2450,12 @@ describe("TaskConversationPanel", () => {
       expect(container.querySelector(".text-red-500")).toBeNull()
       for (const text of FAILURE_TEXTS) expect(screen.queryByText(text)).toBeNull()
       expect(screen.queryByTestId("task-failure-reference")).toBeNull()
-      // No bubble says the turn was interrupted, so the process says it once.
-      // The step icon's screen-reader label carries the same words.
-      expect(
-        screen
-          .queryAllByText("agent.layout.status.interrupted")
-          .filter((element) => !element.classList.contains("sr-only"))
-      ).toHaveLength(1)
+      // No bubble says the turn was interrupted, so the process says it
+      // once for the turn.
+      expect(interruptedLabels()).toEqual({ turn: 1, tool: 1 })
     })
 
-    it("shows the interruption once, in the turn's own bubble", () => {
+    it("shows the turn's interruption once, in its own bubble", () => {
       appState.messages = [user("u1", 1000), stoppedBubble(2000)]
       appState.traceEvents = cutOffTurn("a", 1100)
       appState.stoppedTurnAnchorIds = ["u1"]
@@ -2455,13 +2463,8 @@ describe("TaskConversationPanel", () => {
       render(<TaskConversationPanel mode="page" />)
 
       expect(screen.getAllByText(STOPPED_BUBBLE)).toHaveLength(1)
-      // The step icon's screen-reader label carries the same words; only the
-      // visible "Interrupted" line must be absent.
-      expect(
-        screen
-          .queryAllByText("agent.layout.status.interrupted")
-          .filter((element) => !element.classList.contains("sr-only"))
-      ).toHaveLength(0)
+      // The bubble speaks for the turn, so only the tool's row is labelled.
+      expect(interruptedLabels()).toEqual({ turn: 0, tool: 1 })
     })
 
     it("says the turn was interrupted when there is no trace and no bubble to say it", () => {

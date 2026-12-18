@@ -105,6 +105,18 @@ describe("ChatMessage process view", () => {
             event_type: "tool_execution_failed",
             data: { tool_name: "remote_lookup", tool_call_id: "failed-call", error: RAW_ERROR },
           },
+          {
+            event_type: "tool_execution_end",
+            data: {
+              tool_name: "send_report",
+              tool_call_id: "cut-call",
+              success: false,
+              interrupted: true,
+              outcome_unknown: true,
+              error: "private error",
+              interrupt_reason: "private reason",
+            },
+          },
         ]}
       />,
     )
@@ -113,6 +125,16 @@ describe("ChatMessage process view", () => {
       { event_type: "tool_execution_start", data: { tool_name: "web_search", tool_call_id: "call" } },
       { event_type: "tool_execution_end", data: { tool_name: "web_search", tool_call_id: "call", success: true } },
       { event_type: "tool_execution_failed", data: { tool_name: "remote_lookup", tool_call_id: "failed-call" } },
+      {
+        event_type: "tool_execution_end",
+        data: {
+          tool_name: "send_report",
+          tool_call_id: "cut-call",
+          success: false,
+          interrupted: true,
+          outcome_unknown: true,
+        },
+      },
     ])
   })
 

@@ -44,6 +44,7 @@ from .task_input_receipt import TaskInputReceipt
 from .task_interaction import TaskInteractionRequest
 from .task_runtime_secret import TaskRuntimeSecret
 from .template_stats import TemplateStats, UserTemplateRelation
+from .tool_call_duration import ToolCallDuration
 from .tool_config import ToolConfig, ToolUsage
 from .trigger import (
     AgentTrigger,
@@ -109,6 +110,7 @@ __all__ = [
     "DAGExecution",
     "TemplateStats",
     "UserTemplateRelation",
+    "ToolCallDuration",
     "ToolConfig",
     "ToolUsage",
     "AgentTrigger",

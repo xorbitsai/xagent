@@ -11,6 +11,7 @@ import { needsReconnect } from "@/lib/mcp-connection-status"
 import { isOAuthSuccessMessage, openOAuthAuthorizationPopup } from "@/lib/oauth-launch"
 import {
   classifyTeamReferenceResponse,
+  isConnectorWouldBeDeletedRefusal,
   isLegacyConnectorReferenceRefusal,
   type TeamReferenceConflict,
 } from "@/lib/team-reference-conflict"
@@ -20,9 +21,36 @@ import type { ConnectorUsageType } from "@/lib/team-resource-usage"
 
 import type { AppIntegration } from "./types"
 import { GoogleDrivePickerButton } from "./google-drive-picker-button"
+import { DeleteWithUnshareDialog, StopSharingDialog } from "./connector-unshare-dialogs"
 import { useOAuthAccountStep } from "./oauth-account-dialog"
 
 export type { AppIntegration }
+
+// A sub-dialog stays locked while its request is in flight, so that request
+// gets a deadline: the same 30s the picker gives its connect request.
+const SUB_DIALOG_REQUEST_TIMEOUT_MS = 30_000
+
+// The one confirmation or list shown over this dialog while a connector is
+// being unshared; at most one is open at a time. Each carries the connector it
+// was opened for, whose name titles it and which the request is sent for.
+type UnshareSubDialog =
+  | { kind: "stop"; app: AppIntegration }
+  | { kind: "references"; app: AppIntegration; conflict: TeamReferenceConflict }
+  // `detachAgentIds` is the list the admin already confirmed, kept so the
+  // request that confirms the deletion removes the same agents.
+  | { kind: "delete"; app: AppIntegration; detachAgentIds?: number[] }
+
+interface UnshareOptions {
+  // Agent ids from a confirmed reference list: asks the server to remove the
+  // connector from exactly those agents as part of the unshare.
+  detachAgentIds?: number[]
+  // Only the delete confirmation sets this: it is the one place that agrees to
+  // the connector being deleted.
+  allowDelete?: boolean
+  // The request was sent from one of the sub-dialogs, which stay disabled
+  // until it settles.
+  fromSubDialog?: boolean
+}
 
 interface OfficialMcpSettingsDialogProps {
   open: boolean
@@ -69,13 +97,9 @@ export function OfficialMcpSettingsDialog({
   const { inTeam, teamRole } = useAuth()
   const { t } = useI18n()
   const { requestAccount, accountDialog } = useOAuthAccountStep()
-  // Set when unshare is refused because team agents still use the connector,
-  // together with the connector the request was sent for, whose name titles
-  // the list. Which refusals are accepted is decided in handleToggleShare.
-  const [referenceRefusal, setReferenceRefusal] = useState<{
-    conflict: TeamReferenceConflict
-    app: AppIntegration
-  } | null>(null)
+  // The confirmation or reference list open over this dialog, if any. Which
+  // refusals open which one is decided in handleToggleShare.
+  const [subDialog, setSubDialog] = useState<UnshareSubDialog | null>(null)
   // Mirrors the latest render for callbacks whose closure outlives the render
   // that started them: the OAuth popup poll and the unshare response below.
   const liveRef = useRef({ open, appId: app?.id, serverId: app?.server_id })
@@ -85,17 +109,17 @@ export function OfficialMcpSettingsDialog({
   // the latest unshare request sent since the dialog last opened on its
   // connector still holds the current number.
   const shareRequestRef = useRef(0)
-  // True while the remove-from-agents-and-make-personal request is in flight.
+  // True while a request sent from a sub-dialog is in flight.
   const [detaching, setDetaching] = useState(false)
   // Part of the usage list's key: raising it makes the list request again.
   const [usageVersion, setUsageVersion] = useState(0)
 
   // Closing this dialog or moving it to another connector supersedes every
-  // unshare request still in flight and drops a reference list that is still
+  // unshare request still in flight and drops a sub-dialog that is still
   // showing, so neither reappears for a later opening.
   useEffect(() => {
     shareRequestRef.current += 1
-    setReferenceRefusal(null)
+    setSubDialog(null)
     setDetaching(false)
   }, [open, app?.id, app?.server_id])
 
@@ -190,61 +214,89 @@ export function OfficialMcpSettingsDialog({
   }
 
   // Toggle team-sharing for the connector. server_id is the numeric connector
-  // id. Unshare is only offered to team admins (see the button gate below). A
-  // refused unshare is told apart by its response: a 409 body listing the team
-  // agents that still use the connector opens the reference list; a backend
-  // that predates the list answers 403 with the legacy reference string; any
-  // other 403 is a permission refusal, such as a role that changed after the
-  // page loaded. A reference list is accepted only from the latest unshare
-  // request: its number must still be current, so no later unshare request was
+  // id. Unshare is offered to whoever the backend says may stop sharing (see
+  // canUnshare below); the owner's button sends it directly, anyone else's
+  // first asks for confirmation. The response decides what opens next.
+  // A reference list or delete confirmation is opened only for the latest
+  // unshare request: its number must still be current, so no later request was
   // sent and the dialog was not closed or moved to another connector meanwhile.
   // The open/connector check covers a response that arrives after the render
   // that closes or moves the dialog but before the effect above takes a new
   // number.
-  // The toasts below depend on neither check. `detachAgentIds` is only passed
-  // from the reference list: it asks the server to remove the connector from
-  // exactly those agents as part of the unshare. A reference list, or a removal
-  // that did not succeed, means the usage list in this dialog may be out of
-  // date, so it is requested again. A success closes the dialog instead.
+  // A request sent from a sub-dialog has a deadline; when it passes the
+  // sub-dialog unlocks and says the outcome is unknown. A success, or an
+  // unshare answered 404, always shows its toast and refreshes the list, but
+  // closes this dialog and the sub-dialog only while they are still showing the
+  // connector it was sent for.
+  // The body states allow_delete: false whenever the button was shown on the
+  // backend's own can_unshare answer, so a backend that cannot honour the field
+  // refuses the request instead of deleting without the confirmation. A button
+  // shown on the fallback rule sends what it always sent.
+  // The usage list is requested again after a reference list, or after a
+  // request carrying agent ids that did not succeed, since it may be out of date.
   const handleToggleShare = async (
     appToShare: AppIntegration,
     share: boolean,
-    detachAgentIds?: number[],
+    { detachAgentIds, allowDelete = false, fromSubDialog = false }: UnshareOptions = {},
   ) => {
     if (!Number.isInteger(appToShare.server_id)) return
     const request = share ? null : ++shareRequestRef.current
     const type = appToShare.transport === "custom_api" ? "custom_api" : "mcp"
     const action = share ? "share" : "unshare"
+    const isOwner = appToShare.is_owner === true
     let usageMayBeStale = detachAgentIds !== undefined
-    if (detachAgentIds) setDetaching(true)
+    const signal = fromSubDialog ? AbortSignal.timeout(SUB_DIALOG_REQUEST_TIMEOUT_MS) : undefined
+    // Whether the dialog is open on the connector this request was sent for.
+    const isShowing = () =>
+      liveRef.current.open &&
+      liveRef.current.appId === appToShare.id &&
+      liveRef.current.serverId === appToShare.server_id
+    if (fromSubDialog) setDetaching(true)
     try {
       const url = `${getApiUrl()}/api/connectors/${type}/${appToShare.server_id}/${action}`
-      const response = detachAgentIds
-        ? await api.post(url, { detach_agent_ids: detachAgentIds })
-        : await apiRequest(url, { method: "POST" })
-      if (response.ok) {
+      const stated = !share && appToShare.can_unshare === true
+      const body =
+        stated || detachAgentIds || allowDelete
+          ? {
+              ...(stated || allowDelete ? { allow_delete: allowDelete } : {}),
+              ...(detachAgentIds ? { detach_agent_ids: detachAgentIds } : {}),
+            }
+          : null
+      const response = body
+        ? await api.post(url, body, { signal })
+        : await apiRequest(url, { method: "POST", signal })
+      if (response.ok || (!share && response.status === 404)) {
         usageMayBeStale = false
-        setReferenceRefusal(null)
-        toast.success(share ? t('tools.mcp.sharing.shared') : t('tools.mcp.sharing.private'))
+        toast.success(
+          share
+            ? t('tools.mcp.sharing.shared')
+            : response.ok
+              ? t(isOwner ? 'tools.mcp.sharing.private' : 'tools.mcp.sharing.stop.success')
+              : t('tools.mcp.sharing.stop.alreadyStopped'),
+        )
         if (onSuccess) onSuccess()
-        onOpenChange(false)
+        // A late answer must not close the dialog of another connector.
+        if (isShowing()) {
+          setSubDialog(null)
+          onOpenChange(false)
+        }
       } else if (!share) {
-        const body = await response.json().catch(() => null)
-        const classified = classifyTeamReferenceResponse(response.status, body)
+        const responseBody = await response.json().catch(() => null)
+        // A body cut off by the deadline is not a refusal.
+        signal?.throwIfAborted()
+        const classified = classifyTeamReferenceResponse(response.status, responseBody)
+        const isCurrent = () => request === shareRequestRef.current && isShowing()
         if (classified.kind === "references") {
-          if (
-            request === shareRequestRef.current &&
-            liveRef.current.open &&
-            liveRef.current.appId === appToShare.id &&
-            liveRef.current.serverId === appToShare.server_id
-          ) {
-            setReferenceRefusal({ conflict: classified, app: appToShare })
+          if (isCurrent()) {
+            setSubDialog({ kind: "references", app: appToShare, conflict: classified })
             usageMayBeStale = true
           }
-        } else if (isLegacyConnectorReferenceRefusal(response.status, body)) {
+        } else if (isConnectorWouldBeDeletedRefusal(response.status, responseBody)) {
+          if (isCurrent()) setSubDialog({ kind: "delete", app: appToShare, detachAgentIds })
+        } else if (isLegacyConnectorReferenceRefusal(response.status, responseBody)) {
           toast.error(t('tools.mcp.sharing.stillUsedByAgent'))
         } else if (response.status === 403) {
-          toast.error(t('tools.mcp.sharing.onlyAdminMakePersonal'))
+          toast.error(t(isOwner ? 'tools.mcp.sharing.onlyAdminMakePersonal' : 'tools.mcp.sharing.stop.adminsOnly'))
         } else {
           toast.error(t('tools.mcp.alerts.saveFailed'))
         }
@@ -255,13 +307,15 @@ export function OfficialMcpSettingsDialog({
       }
     } catch (error) {
       console.error("Failed to toggle connector sharing:", error)
-      toast.error(t('tools.mcp.alerts.saveFailed'))
+      // Giving up on the answer does not undo what the server may have done.
+      // Trying again is safe: a share that did stop answers 404.
+      toast.error(t(signal?.aborted ? 'tools.mcp.sharing.stop.timedOut' : 'tools.mcp.alerts.saveFailed'))
     } finally {
       // A superseded request changes nothing here: closing or moving the dialog
       // already cleared the flag, and the usage list now on screen belongs to
       // the reopened dialog or to the newer request.
       if (request === shareRequestRef.current) {
-        if (detachAgentIds) setDetaching(false)
+        if (fromSubDialog) setDetaching(false)
         if (usageMayBeStale) setUsageVersion((version) => version + 1)
       }
     }
@@ -317,11 +371,20 @@ export function OfficialMcpSettingsDialog({
   // disconnect is the only sensible action.
   const isKeyless = app.auth_type === "keyless"
   // Team tool the viewer doesn't own: they can use it, but the backend
-  // rejects edit and delete (403), so don't render those buttons. Unshare is
-  // hidden here too, although the downstream backend that serves this route
-  // accepts it from any team admin: this dialog offers it only on connectors
-  // the viewer owns.
+  // rejects edit and delete (403), so don't render those buttons. Stopping the
+  // sharing is a separate button, offered on canUnshare below.
   const isNonOwnedTeamTool = Boolean(app.shared) && app.is_owner === false
+  // Whether to offer stopping the team's sharing. The backend states it per
+  // viewer (can_unshare); a backend that does not state it, or states it as
+  // anything but a boolean, falls back to the rule this dialog applied before
+  // the field existed: the owner, when a team admin.
+  const statedCanUnshare = typeof app.can_unshare === "boolean" ? app.can_unshare : undefined
+  const canUnshare =
+    app.shared === true &&
+    (statedCanUnshare ?? (app.is_owner === true && teamRole === "admin"))
+  // The owner's button sends the unshare at once. Anyone else is stopping a
+  // connector somebody else shared, so their button asks first.
+  const isOwner = app.is_owner === true
   const usageConnectorType: ConnectorUsageType =
     app.transport === "custom_api" ? "custom_api" : "mcp"
   // A builtin OAuth row whose grant needs a reconnect (#2931). Connect and
@@ -379,7 +442,7 @@ export function OfficialMcpSettingsDialog({
               would render "Private" from a shared field nobody set.
               typeof app.shared === "boolean" holds for a well-formed answer
               from the sharing route -- the picker's merge and the Tools page's
-              own lookup both only ever write a sanitized triple -- or for a
+              own lookup both only ever write the sanitized sharing fields -- or for a
               shared field the /api/mcp/apps listing itself chose to supply
               (sanitizeAppIntegrations does not strip unknown fields).
               Number.isInteger(app.server_id) is what keeps that second case
@@ -421,7 +484,7 @@ export function OfficialMcpSettingsDialog({
 
           <div className="flex flex-col items-center justify-center gap-3 w-full">
             {/* The Picker authorizes with the grant's token, which a reconnect-needed grant no longer has. */}
-            {isGloballyConnected && !reconnectNeeded && app.id === "google-drive" && app.picker_configured !== false && (
+            {isGloballyConnected && !isNonOwnedTeamTool && !reconnectNeeded && app.id === "google-drive" && app.picker_configured !== false && (
               <GoogleDrivePickerButton
                 connectedAccount={app.connected_account}
                 // Radix's modal focus trap/pointer lock can interfere with
@@ -485,25 +548,36 @@ export function OfficialMcpSettingsDialog({
                 )}
               </Button>
             )}
-            {/* "Make team" / "Make personal": the owner can make a connector a
-                team one, but only a team admin can make it personal again (the
-                backend rejects anyone else with 403), so a member who owns a
-                team connector gets no "Make personal" button rather than a
-                request that is bound to fail. Hidden on non-owned team tools.
-                Unlike Configure, this route lives entirely in the overlay
+            {/* "Make team": the owner can make a personal connector a team
+                one. Unlike Configure, this route lives entirely in the overlay
                 layer, whose precondition upstream cannot answer, so it keeps
                 reading isGloballyConnected. */}
-            {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && (!app.shared || teamRole === "admin") && (
+            {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && !app.shared && (
               <Button
                 variant="outline"
                 className="w-full max-w-[200px] rounded-full h-11 font-medium"
-                onClick={() => handleToggleShare(app, !app.shared)}
+                onClick={() => handleToggleShare(app, true)}
               >
-                {app.shared ? (
-                  <><UserMinus className="h-4 w-4 mr-2" /> {t('tools.mcp.sharing.unshare')}</>
-                ) : (
-                  <><Users className="h-4 w-4 mr-2" /> {t('tools.mcp.sharing.share')}</>
-                )}
+                <Users className="h-4 w-4 mr-2" /> {t('tools.mcp.sharing.share')}
+              </Button>
+            )}
+            {/* Stop sharing, offered to whoever canUnshare allows. The owner
+                sees "Make personal" and keeps today's gate, including the
+                connection check. Anyone else sees "Stop sharing with team",
+                which asks first, and needs no connection of their own: the
+                backend does not look at it, and a team connector the viewer
+                has not signed in to is still theirs to stop sharing. */}
+            {inTeam && Number.isInteger(app.server_id) && canUnshare && (isOwner ? isGloballyConnected : true) && (
+              <Button
+                variant="outline"
+                className="w-full max-w-[200px] rounded-full h-11 font-medium"
+                onClick={() =>
+                  isOwner
+                    ? handleToggleShare(app, false)
+                    : setSubDialog({ kind: "stop", app })
+                }
+              >
+                <UserMinus className="h-4 w-4 mr-2" /> {isOwner ? t('tools.mcp.sharing.unshare') : t('tools.mcp.sharing.stop.action')}
               </Button>
             )}
             {isGloballyConnected && inTeam && Number.isInteger(app.server_id) && !isNonOwnedTeamTool && !app.shared && (
@@ -530,18 +604,48 @@ export function OfficialMcpSettingsDialog({
       </DialogContent>
     </Dialog>
     {accountDialog}
+    <StopSharingDialog
+      connectorName={subDialog?.kind === "stop" ? subDialog.app.name : null}
+      isSubmitting={detaching}
+      onCancel={() => setSubDialog(null)}
+      onConfirm={() => {
+        if (subDialog?.kind === "stop") {
+          void handleToggleShare(subDialog.app, false, { fromSubDialog: true })
+        }
+      }}
+    />
     <TeamReferenceConflictDialog
-      conflict={referenceRefusal?.conflict ?? null}
+      conflict={subDialog?.kind === "references" ? subDialog.conflict : null}
       resourceKind="connector"
-      resourceName={referenceRefusal?.app.name ?? ""}
+      resourceName={subDialog?.kind === "references" ? subDialog.app.name : ""}
+      variant={subDialog?.kind === "references" && !subDialog.app.is_owner ? "stop" : "personal"}
       isSubmitting={detaching}
       onOpenChange={(next) => {
-        if (!next) setReferenceRefusal(null)
+        if (!next) setSubDialog(null)
       }}
       onConfirmDetach={(agentIds) => {
         // Sent for the connector the list was refused for, which the guard in
         // handleToggleShare compares with the connector now showing.
-        if (referenceRefusal) void handleToggleShare(referenceRefusal.app, false, agentIds)
+        if (subDialog?.kind === "references") {
+          void handleToggleShare(subDialog.app, false, {
+            detachAgentIds: agentIds,
+            fromSubDialog: true,
+          })
+        }
+      }}
+    />
+    <DeleteWithUnshareDialog
+      connectorName={subDialog?.kind === "delete" ? subDialog.app.name : null}
+      isSubmitting={detaching}
+      onCancel={() => setSubDialog(null)}
+      onConfirm={() => {
+        if (subDialog?.kind === "delete") {
+          void handleToggleShare(subDialog.app, false, {
+            detachAgentIds: subDialog.detachAgentIds,
+            allowDelete: true,
+            fromSubDialog: true,
+          })
+        }
       }}
     />
     </>

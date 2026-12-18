@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any
 from unittest.mock import Mock
 
@@ -20,11 +19,8 @@ from xagent.web.services import tool_durations
 async def test_start_runs_one_loop_and_stop_ends_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ended: list[bool] = []
-
     async def loop(_factory: Any, *, stop_event: asyncio.Event) -> None:
         await stop_event.wait()
-        ended.append(True)
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(tool_durations, "run_tool_duration_prune_loop", loop)
@@ -35,12 +31,15 @@ async def test_start_runs_one_loop_and_stop_ends_it(
 
     assert task is not None
     assert app.state.tool_duration_prune_task is task
-    assert isinstance(app.state.tool_duration_prune_stop, asyncio.Event)
+    stop_event = app.state.tool_duration_prune_stop
+    assert isinstance(stop_event, asyncio.Event)
     assert app_module.start_tool_duration_prune_task(app) is task
 
     await app_module.stop_tool_duration_prune_task(app)
 
-    assert ended == [True]
+    # The signal ends a batch in its worker thread; the cancel ends the task.
+    assert stop_event.is_set()
+    assert task.done()
     assert app.state.tool_duration_prune_task is None
     assert app.state.tool_duration_prune_stop is None
 
@@ -60,21 +59,63 @@ def test_the_loop_stays_off_under_pytest(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_a_loop_that_ignores_the_stop_is_cancelled_after_the_grace_period(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(app_module, "TOOL_DURATION_PRUNE_STOP_GRACE_SECONDS", 0.05)
+async def test_stop_cancels_the_loop_without_waiting_for_it() -> None:
     app = FastAPI()
     app.state.tool_duration_prune_stop = asyncio.Event()
-    task = asyncio.create_task(asyncio.Event().wait())
+    # Stands for a batch blocked in the database: it ignores the signal.
+    task = asyncio.create_task(asyncio.sleep(60))
     app.state.tool_duration_prune_task = task
 
-    started = time.monotonic()
-    await asyncio.wait_for(app_module.stop_tool_duration_prune_task(app), timeout=5)
+    await asyncio.wait_for(app_module.stop_tool_duration_prune_task(app), timeout=1)
 
     assert task.cancelled()
-    # The stop cancelled the loop itself, not the outer timeout.
-    assert time.monotonic() - started < 2
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cancelled_while_stopping_sees_the_cancellation() -> None:
+    cleaning_up = asyncio.Event()
+
+    async def slow_to_cancel() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning_up.set()
+            await asyncio.sleep(60)
+            raise
+
+    app = FastAPI()
+    app.state.tool_duration_prune_stop = asyncio.Event()
+    app.state.tool_duration_prune_task = asyncio.create_task(slow_to_cancel())
+    await asyncio.sleep(0)  # the loop starts waiting before it is cancelled
+    caller = asyncio.create_task(app_module.stop_tool_duration_prune_task(app))
+    await asyncio.wait_for(cleaning_up.wait(), timeout=5)
+
+    caller.cancel()
+    await asyncio.wait({caller}, timeout=5)
+
+    assert caller.cancelled()
+
+
+async def _failed() -> None:
+    raise RuntimeError("prune loop failed")
+
+
+async def _cancelled_elsewhere() -> None:
+    raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [_failed, _cancelled_elsewhere])
+async def test_stopping_a_loop_that_already_ended_returns_normally(ending: Any) -> None:
+    app = FastAPI()
+    app.state.tool_duration_prune_stop = asyncio.Event()
+    task = asyncio.create_task(ending())
+    await asyncio.wait({task})
+    app.state.tool_duration_prune_task = task
+
+    await app_module.stop_tool_duration_prune_task(app)
+
+    assert app.state.tool_duration_prune_task is None
 
 
 @pytest.mark.asyncio

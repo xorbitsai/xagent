@@ -1375,9 +1375,6 @@ async def stop_task_cleanup_retry_task(app_instance: FastAPI) -> None:
 #: it is a constant rather than another environment variable.
 RETENTION_PURGE_STOP_GRACE_SECONDS = 10.0
 
-#: How long a stop waits for the batch of duration rows being deleted.
-TOOL_DURATION_PRUNE_STOP_GRACE_SECONDS = 10.0
-
 
 def start_retention_purge_task(
     app_instance: FastAPI,
@@ -1471,12 +1468,17 @@ def start_tool_duration_prune_task(
 
 
 async def stop_tool_duration_prune_task(app_instance: FastAPI) -> None:
-    """Ask the prune loop to stop, wait a bounded time, then cancel it.
+    """Signal the prune loop to stop, cancel it and wait for the cancel to land.
 
     The signal is what ends the batches: they run in a worker thread that a
-    cancel does not stop. A thread still blocked in the database after the
-    grace period stays counted by ``run_tracked``, so ``retire_writers``
-    reports it.
+    cancel does not stop, and the thread checks the signal between batches.
+    This does not wait for the batch in flight, because shutdown calls it
+    before tearing down sandboxes. The thread stays counted by ``run_tracked``
+    until it returns, so ``retire_writers`` with a settle time still waits for
+    it.
+
+    A cancellation of the caller is passed on; only the loop's own
+    cancellation is absorbed.
     """
     stop_event = getattr(app_instance.state, "tool_duration_prune_stop", None)
     if stop_event is not None:
@@ -1487,23 +1489,14 @@ async def stop_tool_duration_prune_task(app_instance: FastAPI) -> None:
     if task is None:
         return
     if not task.done():
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(task), timeout=TOOL_DURATION_PRUNE_STOP_GRACE_SECONDS
-            )
-            return
-        except asyncio.TimeoutError:
-            logger.info("Cancelling tool duration prune loop after grace period...")
-            task.cancel()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.error("Tool duration prune loop stopped after failure", exc_info=exc)
-            return
+        logger.info("Cancelling tool duration prune loop...")
+        task.cancel()
     try:
         await task
     except asyncio.CancelledError:
-        pass
+        current = asyncio.current_task()
+        if current is not None and current.cancelling() > 0:
+            raise
     except Exception as exc:
         logger.error("Tool duration prune loop stopped after failure", exc_info=exc)
 

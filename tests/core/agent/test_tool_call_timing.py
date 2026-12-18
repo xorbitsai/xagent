@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,6 +14,7 @@ from tests.core.agent.test_react import SettlementApprovalTool, TraceEventRecord
 from xagent.core.agent import ExecutionContext, ReActPattern
 from xagent.core.agent.pattern.auto.auto import _AutoChildRuntime
 from xagent.core.agent.pattern.dag.dag import _DAGStepRuntime
+from xagent.core.agent.pattern.react import react as react_module
 from xagent.core.agent.runtime import PatternRuntime, ToolCallInterrupted
 from xagent.core.tools.user_interaction import ToolInteractionSettlement
 
@@ -20,12 +22,22 @@ FINISHED = {"action_end_tool", "action_error_tool"}
 
 
 class AsyncTool:
-    def __init__(self, outcome: Any, *, delay: float = 0.0, name: str = "work") -> None:
+    def __init__(
+        self,
+        outcome: Any,
+        *,
+        delay: float = 0.0,
+        name: str = "work",
+        on_run: Callable[[], None] | None = None,
+    ) -> None:
         self.metadata = SimpleNamespace(name=name, description="")
         self.outcome = outcome
         self.delay = delay
+        self.on_run = on_run
 
     async def run_json_async(self, args: dict[str, Any]) -> Any:
+        if self.on_run is not None:
+            self.on_run()
         await asyncio.sleep(self.delay)
         if isinstance(self.outcome, BaseException):
             raise self.outcome
@@ -38,6 +50,8 @@ class ExecuteTool(AsyncTool):
     run_json_async = None  # type: ignore[assignment]
 
     def execute(self) -> Any:
+        if self.on_run is not None:
+            self.on_run()
         time.sleep(self.delay)
         if isinstance(self.outcome, BaseException):
             raise self.outcome
@@ -56,6 +70,19 @@ class CallableTool(ExecuteTool):
 
     def __call__(self) -> Any:
         return ExecuteTool.execute(self)
+
+
+class _FakeClock:
+    """``time`` for the timer in ``react``: moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def perf_counter(self) -> float:
+        return self.now
 
 
 def _call(name: str = "work", args: Any = None, call_id: str = "call-1") -> dict:
@@ -84,16 +111,61 @@ async def _run(tools: list[Any], call: dict, **kwargs: Any) -> list[dict[str, An
     [{"success": True}, {"success": False, "error": "no"}, RuntimeError("boom")],
     ids=["succeeded", "reported-failure", "raised"],
 )
-async def test_a_call_that_ran_reports_how_long(
+async def test_a_call_that_ran_reports_how_long_the_tool_ran(
     tool_type: Any, outcome: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The duration does not depend on the diagnostics log being on.
     monkeypatch.setenv("XAGENT_INFERENCE_DIAGNOSTICS", "0")
+    clock = _FakeClock()
+    monkeypatch.setattr(react_module, "time", clock)
+    pattern = ReActPattern()
+    check_arguments = pattern._tool_args_for_execution
 
-    [data] = await _run([tool_type(outcome, delay=0.05)], _call())
+    def slow_argument_check(tool_call: dict, tool: Any) -> dict[str, Any]:
+        clock.advance(2.0)
+        return check_arguments(tool_call, tool)
 
+    monkeypatch.setattr(pattern, "_tool_args_for_execution", slow_argument_check)
+
+    class SlowStartRuntime(PatternRuntime):
+        async def on_tool_start(self, *, tool_call: dict[str, Any]) -> None:
+            clock.advance(1.0)
+            await super().on_tool_start(tool_call=tool_call)
+
+    tracer = TraceEventRecorder()
+    tool = tool_type(outcome, on_run=lambda: clock.advance(5.0))
+
+    await pattern._execute_tool_safely(_call(), [tool], SlowStartRuntime(tracer=tracer))
+
+    [data] = _finished(tracer)
+    # Only the 5 seconds inside the tool count: not the second spent writing
+    # the start event, nor the 2 seconds finding the tool and checking its
+    # arguments.
     assert type(data["duration_ms"]) is int
-    assert 45 <= data["duration_ms"] < 5000
+    assert data["duration_ms"] == 5000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_type", [ExecuteTool, CallableTool])
+async def test_a_synchronous_tool_counts_its_wait_for_a_worker_thread(
+    tool_type: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The duration is how long the model waits, so a worker thread that is
+    # not free yet counts.
+    clock = _FakeClock()
+    monkeypatch.setattr(react_module, "time", clock)
+    to_thread = asyncio.to_thread
+
+    async def queued(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        clock.advance(3.0)
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", queued)
+    tool = tool_type({"success": True}, on_run=lambda: clock.advance(5.0))
+
+    [data] = await _run([tool], _call())
+
+    assert data["duration_ms"] == 8000
 
 
 @pytest.mark.asyncio

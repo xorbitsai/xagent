@@ -88,6 +88,7 @@ def test_an_administrator_reads_statistics_per_tool(client: TestClient) -> None:
     [
         ({"window_days": 30}, ["find_events", "old", "search"]),
         ({"min_samples": 2}, ["find_events"]),
+        ({"min_samples": 2**63 - 1}, []),
         ({"tool_name": "search"}, ["search"]),
         ({"tool_name": ""}, ["find_events", "search"]),
     ],
@@ -108,6 +109,7 @@ def test_parameters_select_tools(
         {"window_days": 0},
         {"window_days": 31},
         {"min_samples": 0},
+        {"min_samples": 2**63},
         {"tool_name": "x" * 256},
     ],
 )

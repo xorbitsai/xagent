@@ -26,6 +26,7 @@ from ..services.db_runtime import is_database_pool_timeout, run_db_io_cancellati
 from ..services.db_write_retry import _QUERY_CANCELED_SQLSTATE, database_sqlstate
 from ..services.task_event_metrics import monitoring_trace_source
 from ..services.tool_durations import (
+    TOOL_DURATION_MAX_MIN_SAMPLES,
     TOOL_DURATION_MAX_WINDOW_DAYS,
     TOOL_NAME_MAX_LENGTH,
     load_tool_duration_stats,
@@ -889,7 +890,7 @@ def _compute_tool_durations(
 @monitor_router.get("/tool-durations")
 async def get_tool_durations(
     window_days: Annotated[int, Query(ge=1, le=TOOL_DURATION_MAX_WINDOW_DAYS)] = 7,
-    min_samples: Annotated[int, Query(ge=1)] = 1,
+    min_samples: Annotated[int, Query(ge=1, le=TOOL_DURATION_MAX_MIN_SAMPLES)] = 1,
     tool_name: Annotated[str | None, Query(max_length=TOOL_NAME_MAX_LENGTH)] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -898,6 +899,11 @@ async def get_tool_durations(
 
     Administrators only: the numbers cover every user, and tool names can
     contain connector names users chose. An empty ``tool_name`` means no filter.
+
+    A duration is the wall-clock time the model waited for the tool, including
+    any wait for a free worker thread. Failed calls are part of the samples,
+    so fast failures can pull the percentiles down: read them together with
+    ``sample_count`` and ``success_rate``.
     """
     if not is_admin_user(current_user):
         raise HTTPException(status_code=403, detail="Admin privileges required")

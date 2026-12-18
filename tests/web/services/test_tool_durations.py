@@ -9,7 +9,10 @@ import asyncio
 import logging
 import math
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -39,6 +42,7 @@ from xagent.core.agent.trace import (
 from xagent.core.tools.adapters.vibe.agent_tool import (
     _DelegatedAgentDatabaseTraceHandler,
 )
+from xagent.db.sqlite import apply_sqlite_concurrency_pragmas
 from xagent.web.models.task import TraceEvent as StoredTraceEvent
 from xagent.web.models.tool_call_duration import ToolCallDuration
 from xagent.web.services import generation, tool_durations
@@ -353,6 +357,7 @@ def test_filters(factory: sessionmaker[Session]) -> None:
     assert names() == ["a", "b"]
     assert names(min_samples=3) == ["a"]
     assert names(min_samples=4) == []
+    assert names(min_samples=2**63 - 1) == []
     assert names(tool_name="b") == ["b"]
     assert names(tool_name="missing") == []
 
@@ -380,6 +385,7 @@ def test_the_window_includes_both_ends(
         {"window_days": 0},
         {"window_days": 31},
         {"min_samples": 0},
+        {"min_samples": 2**63},
         {"now": datetime(2026, 1, 1)},
     ],
 )
@@ -451,6 +457,56 @@ def test_a_row_another_session_locked_is_skipped(
         assert delete_expired_tool_durations(bounded, now=NOW) == 1
 
     assert _rows(factory) == [("search", 1, True)]
+
+
+def test_sqlite_pruners_never_delete_a_row_written_between_select_and_delete(
+    tmp_path: Path,
+) -> None:
+    # SQLite only, so not on the shared engine fixture: with every row
+    # expired, a new row reuses the highest id, and SQLite has no row locks.
+    engine = sa.create_engine(
+        f"sqlite:///{tmp_path / 'prune.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    # A writer blocked on the write lock waits up to 10 seconds, not 5.
+    apply_sqlite_concurrency_pragmas(engine, busy_timeout_ms=10_000)
+    ToolCallDuration.__table__.create(engine)
+    factory = sessionmaker(engine)
+    _add(factory, [5], tool_name="old", finished_at=NOW - timedelta(days=31))
+    selected, release = threading.Event(), threading.Event()
+
+    class PausedAfterSelect(Session):
+        def scalars(self, *args: Any, **kwargs: Any) -> Any:
+            ids = list(super().scalars(*args, **kwargs))
+            selected.set()
+            assert release.wait(10)
+            return iter(ids)
+
+    def prune_then_record_a_call() -> int:
+        deleted = delete_expired_tool_durations(factory, now=NOW)
+        _add(factory, [7], tool_name="fresh")
+        return deleted
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                delete_expired_tool_durations,
+                sessionmaker(engine, class_=PausedAfterSelect),
+                now=NOW,
+            )
+            assert selected.wait(10)
+            second = pool.submit(prune_then_record_a_call)
+            # While the first pruner sits between its select and its delete,
+            # the second pruner and the new call cannot write.
+            done, _ = wait([second], timeout=1)
+            release.set()
+            assert done == set()
+            assert first.result(timeout=10) == 1
+            assert second.result(timeout=10) == 0
+        assert _rows(factory) == [("fresh", 7, True)]
+    finally:
+        release.set()
+        engine.dispose()
 
 
 @pytest.mark.asyncio

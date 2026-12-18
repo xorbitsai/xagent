@@ -372,7 +372,9 @@ _SETTLED_ROW_STATUSES = frozenset({"completed", "failed"})
 
 @dataclass
 class _ToolTiming:
-    """How long one tool call ran; ``None`` while the tool itself never did."""
+    """Wall-clock time of one tool call, from handing it to the tool's entry
+    point until the tool returns or raises, including any wait for a free
+    worker thread; ``None`` while the tool was never called."""
 
     duration_ms: int | None = None
 

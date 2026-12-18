@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
 
+from ...db.sqlite import begin_sqlite_write_transaction
 from ..models.tool_call_duration import ToolCallDuration
 from .generation import tick_allowed, wait_tick
 from .writer_workers import run_tracked
@@ -31,6 +32,9 @@ TOOL_DURATION_RETENTION = timedelta(days=30)
 TOOL_DURATION_MAX_WINDOW_DAYS = TOOL_DURATION_RETENTION.days
 TOOL_DURATION_PRUNE_INTERVAL_SECONDS = 60 * 60
 TOOL_NAME_MAX_LENGTH = 255
+# No tool has more samples than the table has rows, and row ids are signed
+# 64-bit, so a larger minimum could never match. SQLite cannot even bind one.
+TOOL_DURATION_MAX_MIN_SAMPLES = 2**63 - 1
 
 _MAX_DURATION_MS = 2**31 - 1
 _FINISHED_EVENT_TYPES = frozenset({"tool_execution_end", "tool_execution_failed"})
@@ -112,6 +116,12 @@ def load_tool_duration_stats(
     Every call queries the database. A caller on the path of a tool call must
     keep the result and reuse it.
 
+    A duration is the wall-clock time from handing the call to the tool until
+    it returned, which is how long the model waited: it includes any time a
+    synchronous tool waited for a free worker thread. A ``load_skill`` call
+    made by Auto mode's routing step does not go through the tool executor and
+    has no sample.
+
     Failed calls count too, including ones the tool rejected at once because
     of bad arguments. Read the percentiles together with ``success_rate``
     before using them as an expected duration.
@@ -120,8 +130,10 @@ def load_tool_duration_stats(
         raise ValueError(
             f"window_days must be from 1 to {TOOL_DURATION_MAX_WINDOW_DAYS}"
         )
-    if min_samples < 1:
-        raise ValueError("min_samples must be at least 1")
+    if not 1 <= min_samples <= TOOL_DURATION_MAX_MIN_SAMPLES:
+        raise ValueError(
+            f"min_samples must be from 1 to {TOOL_DURATION_MAX_MIN_SAMPLES}"
+        )
     until = _as_utc(now if now is not None else datetime.now(timezone.utc))
 
     grouped_query = (
@@ -202,8 +214,14 @@ def delete_expired_tool_durations(
     """Delete rows older than the retention and return how many were deleted.
 
     Each batch is its own transaction. ``should_continue`` is asked before each
-    one, so a stop takes effect after the batch in flight. Concurrent callers
-    skip the rows another one has locked.
+    one, so a stop takes effect after the batch in flight.
+
+    A batch deletes exactly the rows it selected: between the select and the
+    delete, no other caller can delete one of them or reuse its id. On
+    PostgreSQL, concurrent callers skip the rows another one has locked. SQLite
+    has no row locks, so each batch first takes the database's write lock:
+    another caller, or any other writer, waits until the batch ends, for up to
+    the connection's busy timeout.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
@@ -211,6 +229,9 @@ def delete_expired_tool_durations(
     deleted = 0
     while should_continue is None or should_continue():
         with session_factory() as session:
+            # First, before the select: SQLite ignores the row lock below, and
+            # once every row has expired a new row reuses the highest id.
+            begin_sqlite_write_transaction(session)
             ids = list(
                 session.scalars(
                     select(ToolCallDuration.id)

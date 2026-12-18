@@ -98,6 +98,9 @@ on:
       - 'tests/web/services/test_task_status_storage_postgresql.py'
       - 'tests/web/services/test_task_completion_outcome.py'
       - 'tests/web/services/test_task_status_enum_drift.py'
+      - 'src/xagent/web/services/tool_durations.py'
+      - 'tests/web/services/test_tool_durations.py'
+      - 'tests/web/services/test_trace_fact_commit_retry.py'
       - 'src/xagent/web/api/monitor.py'
       - 'tests/web/api/test_monitor_postgresql.py'
       - 'tests/web/api/monitor_daily_window_shared.py'
@@ -443,6 +446,9 @@ jobs:
             tests/web/services/test_task_status_storage_postgresql.py
             tests/web/services/test_task_completion_outcome.py
             tests/web/services/test_task_status_enum_drift.py
+            src/xagent/web/services/tool_durations.py
+            tests/web/services/test_tool_durations.py
+            tests/web/services/test_trace_fact_commit_retry.py
             src/xagent/web/api/monitor.py
             tests/web/api/test_monitor_postgresql.py
             tests/web/api/monitor_daily_window_shared.py
@@ -1268,6 +1274,19 @@ jobs:
         if: needs.detect-migration-changes.outputs.should-test == 'true'
         run: |
           pytest tests/migrations/test_task_interaction_requests_schema_parity.py -m postgresql -q
+        env:
+          XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
+
+      - name: Test tool duration statistics (Postgres-only)
+        if: needs.detect-migration-changes.outputs.should-test == 'true'
+        shell: bash
+        run: |
+          pytest tests/web/services/test_tool_durations.py -m postgresql 2>&1 | tee pg-tool-durations.log
+          if grep -Eq '(^|[^0-9])[0-9]+ skipped' pg-tool-durations.log; then
+            echo "::error::Postgres-only cells were skipped; skipped is not passed"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' pg-tool-durations.log
         env:
           XAGENT_TEST_POSTGRES_URL: postgresql://xagent:xagent@localhost:5432/xagent_test
 

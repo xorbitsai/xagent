@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 import xagent.web.api.kb as kb_module
@@ -399,8 +399,38 @@ def _schedule(name: str) -> KBWebRecrawlSchedule:
 
 
 async def _settle() -> None:
-    """Let every request that can go on reach its end or a wait."""
+    """Give a thread that closes a request session after its route time to run.
+
+    Nothing that asserts a request is waiting uses this: that is ``_Arrivals``.
+    """
     await asyncio.sleep(0.05)
+
+
+class _Arrivals:
+    """Counts requests that reached the name guard while a name was held.
+
+    ``reached`` returns once that many have, and each is by then waiting on the
+    name: nothing between the count and the wait gives up the event loop.
+    """
+
+    def __init__(self, patch: Callable[[str, Any], None]) -> None:
+        self.names: list[tuple[str, ...]] = []
+        self._changed = asyncio.Event()
+        wait = kb_module._wait_until_free
+
+        async def arrive(db: Session, names: tuple[str, ...]) -> bool:
+            if any(name in kb_module._COLLECTIONS_IN_USE for name in names):
+                self.names.append(names)
+                self._changed.set()
+            return await wait(db, names)
+
+        patch("_wait_until_free", arrive)
+
+    async def reached(self, count: int) -> None:
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            while len(self.names) < count:
+                self._changed.clear()
+                await self._changed.wait()
 
 
 @pytest.fixture
@@ -424,9 +454,10 @@ def kbs(factory: sessionmaker[Session]) -> Iterator[_KnowledgeBases]:
 async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
     kbs: _KnowledgeBases, old: str, new: str, status: Any, stored: set[str]
 ) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     second = kbs.rename(old, new)
-    await _settle()
+    await arrivals.reached(1)
     assert not second.done()
     assert (kbs.stored, kbs.hooked) == ({"kb2", "other"}, [("kb", "kb2")])
 
@@ -438,11 +469,13 @@ async def test_overlapping_rename_waits_and_answers_as_if_it_came_second(
 
 @pytest.mark.asyncio
 async def test_rename_of_other_names_is_not_held_up(kbs: _KnowledgeBases) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     assert await kbs.rename("other", "other2") == DONE
+    assert arrivals.names == []
     # Ending it must not let go of the names the first one still holds.
     second = kbs.rename("kb2", "kb3")
-    await _settle()
+    await arrivals.reached(1)
     assert not second.done()
     kbs.first.release.set()
     assert await first == await second == DONE
@@ -471,32 +504,16 @@ async def test_waiting_holders_go_one_at_a_time(
 
 
 @pytest.mark.asyncio
-async def test_rename_looks_up_access_again_once_it_holds_the_names(
-    kbs: _KnowledgeBases,
-) -> None:
-    """Another rename or delete may have ended since the first lookup."""
-    held: list[set[str]] = []
-    lookup = kb_module._effective_knowledge_base_user
-
-    def record(*args: Any, **kwargs: Any) -> Any:
-        held.append(set(kb_module._COLLECTIONS_IN_USE))
-        return lookup(*args, **kwargs)
-
-    kbs.patch("_effective_knowledge_base_user", record)
-    assert await kbs.rename("other", "other2") == DONE
-    assert held == [set(), {"other", "other2"}]
-
-
-@pytest.mark.asyncio
 async def test_giving_up_the_wait_leaves_the_names_held(kbs: _KnowledgeBases) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     given_up = kbs.rename("other", "kb")
-    await _settle()
+    await arrivals.reached(1)
     given_up.cancel()
     with pytest.raises(asyncio.CancelledError):
         await given_up
     second = kbs.rename("other", "kb")
-    await _settle()
+    await arrivals.reached(2)
     assert not second.done()
     kbs.first.release.set()
     assert await first == await second == DONE
@@ -506,10 +523,11 @@ async def test_giving_up_the_wait_leaves_the_names_held(kbs: _KnowledgeBases) ->
 async def test_cancelled_rename_holds_its_names_until_the_hook_ends(
     kbs: _KnowledgeBases,
 ) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     first.cancel()
     second = kbs.rename("kb2", "kb3")
-    await _settle()
+    await arrivals.reached(1)
     assert not second.done()
 
     kbs.first.release.set()
@@ -537,47 +555,15 @@ async def test_failed_rename_lets_go_of_its_names(kbs: _KnowledgeBases) -> None:
 async def test_delete_waits_for_a_rename(
     kbs: _KnowledgeBases, name: str, deleted: list[str], batch: bool
 ) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     delete = kbs.delete(name, batch=batch)
-    await _settle()
+    await arrivals.reached(1)
     assert not delete.done()
     assert kbs.deleted == []
     kbs.first.release.set()
     assert await first == await delete == DONE
     assert kbs.deleted == deleted
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [False, True])
-async def test_rename_waits_for_a_delete_that_dropped_the_schedule(
-    kbs: _KnowledgeBases, batch: bool
-) -> None:
-    """The schedule row is gone for good, so the delete must not be refused."""
-    with kbs.factory() as db:
-        db.add(_schedule("kb"))
-        db.commit()
-    dropped, go_on = asyncio.Event(), asyncio.Event()
-    drop = kb_module._drop_recrawl_schedule_if_idle
-
-    async def drop_then_stop(*args: Any) -> None:
-        await drop(*args)
-        dropped.set()
-        await go_on.wait()
-
-    kbs.patch("_drop_recrawl_schedule_if_idle", drop_then_stop)
-    delete = kbs.delete("kb", batch=batch)
-    await dropped.wait()
-    assert kbs.schedules() == []
-    as_target = kbs.rename("other", "kb")
-    await _settle()
-    assert not as_target.done()
-
-    kbs.patch("_drop_recrawl_schedule_if_idle", drop)
-    go_on.set()
-    assert await delete == DONE
-    assert kbs.deleted == ["kb"]
-    assert await as_target == DONE
-    assert kbs.stored == {"kb"}
 
 
 @pytest.mark.asyncio
@@ -624,6 +610,7 @@ async def test_failed_delete_ends_its_transaction_before_the_next_one_starts(
 async def test_waiting_request_gives_its_connection_back(
     kbs: _KnowledgeBases,
 ) -> None:
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     with kbs.factory() as db:
         db.query(BackgroundJob).count()
@@ -631,7 +618,7 @@ async def test_waiting_request_gives_its_connection_back(
         waiting = asyncio.create_task(
             delete_collection_api(collection_name="kb2", _user=OWNER, db=db)
         )
-        await _settle()
+        await arrivals.reached(1)
         assert not waiting.done()
         assert not db.in_transaction()
         kbs.first.release.set()
@@ -641,45 +628,23 @@ async def test_waiting_request_gives_its_connection_back(
 
 
 @pytest.mark.asyncio
-async def test_more_waiting_requests_than_connections_all_finish(
-    kbs: _KnowledgeBases, tmp_path: Path
+async def test_waiting_request_that_may_have_written_keeps_its_connection_and_says_so(
+    kbs: _KnowledgeBases, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'rename.db'}",
-        connect_args={"check_same_thread": False},
-        pool_size=2,
-        max_overflow=0,
-        pool_timeout=1,
-    )
-    kbs.factory.configure(bind=engine)
-    lookup = kb_module._effective_knowledge_base_user
-
-    def lookup_with_query(db: Session, *args: Any, **kwargs: Any) -> Any:
-        db.query(BackgroundJob).count()  # Takes a connection on the event loop.
-        return lookup(db, *args, **kwargs)
-
-    kbs.patch("_effective_knowledge_base_user", lookup_with_query)
-    try:
-        first = await kbs.start_first()
-        waiting = [
-            asyncio.create_task(
-                kbs.answer(
-                    save_collection_config,
-                    STRANGER,
-                    collection="kb2",
-                    config=kb_module.IngestionConfig(),
-                )
-            )
-            for _ in range(6)
-        ]
-        await _settle()
-        assert not any(request.done() for request in waiting)
+    arrivals = _Arrivals(kbs.patch)
+    first = await kbs.start_first()
+    with kbs.factory() as db:
+        db.execute(text("SELECT 1"))
+        waiting = asyncio.create_task(
+            delete_collection_api(collection_name="kb2", _user=OWNER, db=db)
+        )
+        await arrivals.reached(1)
+        assert db.in_transaction()
+        assert "Waiting for kb2 while holding a database connection" in caplog.text
         kbs.first.release.set()
-        answers = await asyncio.gather(*waiting)
-        assert [status for status, _ in answers] == [403] * 6
-        assert await first == DONE
-    finally:
-        engine.dispose()
+        async with asyncio.timeout(GIVE_UP_SECONDS):
+            await waiting
+    await first
 
 
 @pytest.mark.asyncio
@@ -701,10 +666,11 @@ async def test_another_account_gets_the_same_answer_as_for_a_missing_name(
         return [(status, str(detail).replace(name, "")) for status, detail in found]
 
     missing = await answers("missing")
+    arrivals = _Arrivals(kbs.patch)
     first = await kbs.start_first()
     for_old = asyncio.create_task(answers("kb"))
     for_new = asyncio.create_task(answers("kb2"))
-    await _settle()
+    await arrivals.reached(2)
     kbs.first.release.set()
     assert await for_old == await for_new == missing
     assert [status for status, _ in missing] == [403, 403, "success", "success"]
@@ -727,7 +693,8 @@ async def test_rename_without_access_does_not_hold_the_names(
 
     kbs.patch("_ensure_collection_access", slow_for_stranger)
     denied = kbs.rename("kb", "other", STRANGER)
-    await checking.wait()
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        await checking.wait()
     async with asyncio.timeout(GIVE_UP_SECONDS):
         assert await kbs.delete("kb", batch=False) == DONE
         assert await kbs.delete("other", batch=False) == DONE
@@ -784,6 +751,9 @@ async def test_changes_look_up_access_only_after_a_rename(
     app.include_router(kb_router)
     app.dependency_overrides[get_current_user] = lambda: OWNER
     app.dependency_overrides[get_db] = lambda: MagicMock()
+    arrivals = _Arrivals(
+        lambda name, value: monkeypatch.setattr(kb_module, name, value)
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -792,9 +762,323 @@ async def test_changes_look_up_access_only_after_a_rename(
                 request = asyncio.create_task(
                     client.request(method, f"/api/kb{path}", **request_body)
                 )
-                await _settle()
+                await arrivals.reached(1)
                 assert not request.done(), (await request).text
                 assert looked_up == []
         async with asyncio.timeout(GIVE_UP_SECONDS):
             assert (await request).status_code == 418
     assert looked_up == ["kb"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_rename_reaches_the_guard_of_a_delete_that_dropped_the_schedule(
+    kbs: _KnowledgeBases, batch: bool
+) -> None:
+    """The schedule row is gone for good, so the delete must not be refused."""
+    with kbs.factory() as db:
+        db.add(_schedule("kb"))
+        db.commit()
+    dropped, go_on = asyncio.Event(), asyncio.Event()
+    drop = kb_module._drop_recrawl_schedule_if_idle
+
+    async def drop_then_stop(*args: Any) -> None:
+        await drop(*args)
+        dropped.set()
+        await go_on.wait()
+
+    kbs.patch("_drop_recrawl_schedule_if_idle", drop_then_stop)
+    arrivals = _Arrivals(kbs.patch)
+    delete = kbs.delete("kb", batch=batch)
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        await dropped.wait()
+    assert kbs.schedules() == []
+    as_target = kbs.rename("other", "kb")
+    await arrivals.reached(1)
+    assert arrivals.names == [("other", "kb")]
+    assert not as_target.done()
+
+    kbs.patch("_drop_recrawl_schedule_if_idle", drop)
+    go_on.set()
+    assert await delete == DONE
+    assert kbs.deleted == ["kb"]
+    assert await as_target == DONE
+    assert kbs.stored == {"kb"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed", "answer", "hooked"),
+    [
+        # The lookup made after the wait refuses.
+        (
+            kb_scope.KnowledgeBaseAccess(
+                name="other", storage_user_id=OWNER.id, can_edit=False
+            ),
+            403,
+            [],
+        ),
+        # The rename goes on in the storage scope found after the wait.
+        (
+            kb_scope.KnowledgeBaseAccess(name="other", storage_user_id=42),
+            DONE[0],
+            [(42, "other", "kb3")],
+        ),
+    ],
+    ids=["revoked", "moved"],
+)
+async def test_rename_uses_the_access_looked_up_after_its_wait(
+    kbs: _KnowledgeBases, changed: Any, answer: Any, hooked: list[Any]
+) -> None:
+    """Access changed while the rename waits for its target name."""
+    now: list[Any] = [None]
+    renamed: list[tuple[int, str, str]] = []
+
+    def access(db: Any, user_id: int, name: str, action: str) -> Any:
+        return now[0] if name == "other" else None
+
+    def hook(db: Session, user_id: int, old: str, new: str) -> None:
+        renamed.append((user_id, old, new))
+
+    async def every_name(**_: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            collections=[SimpleNamespace(name=n) for n in kbs.stored]
+        )
+
+    kbs.patch("_list_collections_with_retry", every_name)
+    kb_scope.set_knowledge_base_team_hooks(renamed=hook, access=access)
+    arrivals = _Arrivals(kbs.patch)
+    release = asyncio.Event()
+
+    async def hold_target() -> None:
+        with kbs.factory() as db:
+            async with kb_module._exclusive_collections(db, "kb3"):
+                await release.wait()
+
+    holder = asyncio.create_task(hold_target())
+    await asyncio.sleep(0)
+    rename = kbs.rename("other", "kb3")
+    await arrivals.reached(1)
+    assert arrivals.names == [("other", "kb3")]
+    now[0] = changed
+    release.set()
+    await holder
+    assert (await rename)[0] == answer
+    assert renamed == hooked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("changed", ["revoked", "moved"])
+async def test_delete_uses_the_access_looked_up_after_its_wait(
+    kbs: _KnowledgeBases, batch: bool, changed: str
+) -> None:
+    """Access changed while the delete waits for the name it asked about."""
+    now: list[Any] = [None]
+    notified: list[tuple[int, str]] = []
+
+    def access(db: Any, user_id: int, name: str, action: str) -> Any:
+        return now[0]
+
+    def notify(db: Any, storage_user_id: int, name: str) -> None:
+        notified.append((storage_user_id, name))
+
+    kbs.patch("notify_knowledge_base_deleted", notify)
+    kb_scope.set_knowledge_base_team_hooks(renamed=kbs._hook, access=access)
+    arrivals = _Arrivals(kbs.patch)
+    release = asyncio.Event()
+
+    async def hold_name() -> None:
+        with kbs.factory() as db:
+            async with kb_module._exclusive_collections(db, "kb"):
+                await release.wait()
+
+    async def delete() -> tuple[Any, str]:
+        """The status and detail the caller sees."""
+        with kbs.factory() as db:
+            if not batch:
+                try:
+                    result = await delete_collection_api(
+                        collection_name="kb", _user=OWNER, db=db
+                    )
+                except HTTPException as exc:
+                    return exc.status_code, str(exc.detail)
+                return result.status, ""
+            answer = await batch_delete_collections_api(
+                body=BatchDeleteCollectionsRequest(collection_names=["kb"]),
+                _user=OWNER,
+                db=db,
+            )
+            if answer.failed:
+                return "failed", answer.failed[0].error
+            return "success", ""
+
+    holder = asyncio.create_task(hold_name())
+    await asyncio.sleep(0)
+    request = asyncio.create_task(delete())
+    await arrivals.reached(1)
+    assert arrivals.names == [("kb",)]
+    if changed == "revoked":
+        now[0] = kb_scope.KnowledgeBaseAccess(
+            name="kb", storage_user_id=OWNER.id, can_delete=False
+        )
+    else:
+        now[0] = kb_scope.KnowledgeBaseAccess(name="kb", storage_user_id=42)
+    release.set()
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        await holder
+        status, detail = await request
+    if changed == "revoked":
+        assert status == ("failed" if batch else 403)
+        assert "permission to delete" in detail
+        assert notified == []
+        assert kbs.deleted == []
+    else:
+        assert status == "success"
+        assert notified == [(42, "kb")]
+
+
+@pytest.mark.asyncio
+async def test_woken_holders_check_out_a_connection_once_each(
+    factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of the holders woken together, only the one that takes the names
+    checks a connection out; the others wait again without one."""
+    regained: list[int] = []
+    regain = kb_module.regain_db_connection
+
+    async def count(db: Session) -> None:
+        regained.append(id(db))
+        await regain(db)
+
+    monkeypatch.setattr(kb_module, "regain_db_connection", count)
+    arrivals = _Arrivals(
+        lambda name, value: monkeypatch.setattr(kb_module, name, value)
+    )
+    release = asyncio.Event()
+
+    async def first() -> None:
+        with factory() as db:
+            async with kb_module._exclusive_collections(db, "kb"):
+                await release.wait()
+
+    async def later() -> None:
+        with factory() as db:
+            db.query(BackgroundJob).count()
+            async with kb_module._exclusive_collections(db, "kb"):
+                db.query(BackgroundJob).count()
+                await asyncio.sleep(0.01)
+
+    holder = asyncio.create_task(first())
+    await asyncio.sleep(0)
+    waiting = [asyncio.create_task(later()) for _ in range(4)]
+    await arrivals.reached(4)
+    release.set()
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        await asyncio.gather(holder, *waiting)
+    assert len(regained) == 4
+
+
+@pytest.mark.asyncio
+async def test_woken_requests_leave_threads_for_the_ones_holding_connections(
+    kbs: _KnowledgeBases, tmp_path: Path
+) -> None:
+    """Visibility runs on the default executor, as it does in storage.
+
+    Two connections and two executor threads: woken requests that waited for
+    a connection on those threads would leave none for the requests that have
+    the connections and must finish their visibility check to give them back.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'rename.db'}",
+        connect_args={"check_same_thread": False},
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+    kbs.factory.configure(bind=engine)
+    loop = asyncio.get_running_loop()
+    threads = ThreadPoolExecutor(2)
+    loop.set_default_executor(threads)
+    listing = kbs._list
+
+    async def list_in_a_thread(**kwargs: Any) -> Any:
+        found = await listing(**kwargs)
+        return await asyncio.to_thread(lambda: found)
+
+    kbs.patch("_list_collections_with_retry", list_in_a_thread)
+    lookup = kb_module._effective_knowledge_base_user
+
+    def lookup_with_query(db: Session, *args: Any, **kwargs: Any) -> Any:
+        db.query(BackgroundJob).count()
+        return lookup(db, *args, **kwargs)
+
+    kbs.patch("_effective_knowledge_base_user", lookup_with_query)
+    arrivals = _Arrivals(kbs.patch)
+    try:
+        first = await kbs.start_first()
+        waiting = [
+            asyncio.create_task(
+                kbs.answer(
+                    save_collection_config,
+                    STRANGER,
+                    collection="kb2",
+                    config=kb_module.IngestionConfig(),
+                )
+            )
+            for _ in range(6)
+        ]
+        await arrivals.reached(6)
+        kbs.first.release.set()
+        answers = await asyncio.gather(*waiting)
+        assert [status for status, _ in answers] == [403] * 6
+        assert await first == DONE
+    finally:
+        engine.dispose()
+        threads.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_delete_without_access_is_refused_before_the_names_are_taken(
+    kbs: _KnowledgeBases, batch: bool
+) -> None:
+    """A caller who may not delete gets the refusal at once, held name or not."""
+
+    def access(
+        db: Any, user_id: int, name: str, action: str
+    ) -> kb_scope.KnowledgeBaseAccess | None:
+        if user_id == STRANGER.id and action == "delete":
+            return kb_scope.KnowledgeBaseAccess(
+                name=name, storage_user_id=OWNER.id, can_delete=False
+            )
+        return None
+
+    kb_scope.set_knowledge_base_team_hooks(renamed=kbs._hook, access=access)
+    arrivals = _Arrivals(kbs.patch)
+    first = await kbs.start_first()
+
+    async def refusal() -> str:
+        with kbs.factory() as db:
+            if not batch:
+                with pytest.raises(HTTPException) as exc:
+                    await delete_collection_api(
+                        collection_name="kb2", _user=STRANGER, db=db
+                    )
+                return str(exc.value.detail)
+            result = await batch_delete_collections_api(
+                body=BatchDeleteCollectionsRequest(collection_names=["kb2"]),
+                _user=STRANGER,
+                db=db,
+            )
+            assert result.deleted == []
+            return result.failed[0].error
+
+    async with asyncio.timeout(GIVE_UP_SECONDS):
+        assert "permission to delete" in await refusal()
+    assert arrivals.names == []
+    assert kbs.deleted == []
+    kbs.first.release.set()
+    assert await first == DONE

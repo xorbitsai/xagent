@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 _T = TypeVar("_T")
 
@@ -150,3 +155,49 @@ async def cancel_and_drain_async_task(task: asyncio.Task[_T]) -> None:
 
     cleanup = asyncio.create_task(drain())
     await drain_async_task_cancellation_safe(cleanup)
+
+
+# Threads that do nothing but wait for a pooled connection for a session that
+# gave its own back. Nothing that returns a connection runs on them, so however
+# many requests wait here, those holding connections can still finish.
+_REGAIN_THREADS = 4
+_regain_executor = ThreadPoolExecutor(
+    max_workers=_REGAIN_THREADS, thread_name_prefix="db-regain"
+)
+# One per event loop: asyncio primitives cannot be shared between loops.
+_regain_slots: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+
+
+async def regain_db_connection(db: Session) -> None:
+    """Check a connection out for ``db`` again without blocking the event loop.
+
+    For a request session that gave its connection back before an unbounded
+    wait and is about to be used on the event loop again. At most
+    ``_REGAIN_THREADS`` sessions wait for the pool at once, on threads used for
+    nothing else; the others wait on the event loop holding no thread and no
+    connection. If cancelled while its thread waits for the pool, the thread is
+    drained before the cancellation is raised, so the session is never used by
+    two threads at once.
+
+    There is no wait limit of its own. If the pool stays full of connections
+    held by other requests, the waiting ones fail with the pool timeout in
+    batches of ``_REGAIN_THREADS``, one pool timeout per batch, so the last of
+    ``n`` waiters fails after ``ceil(n / _REGAIN_THREADS)`` pool timeouts.
+    """
+    loop = asyncio.get_running_loop()
+    slots = _regain_slots.get(loop)
+    if slots is None:
+        slots = _regain_slots[loop] = asyncio.Semaphore(_REGAIN_THREADS)
+    async with slots:
+        checkout = asyncio.wrap_future(_regain_executor.submit(db.connection))
+        _, cancellation = await await_task_settlement(
+            loop.create_task(_settled(checkout))
+        )
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _settled(future: asyncio.Future[Any]) -> None:
+    await future

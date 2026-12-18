@@ -168,7 +168,10 @@ from ..services.background_jobs import (
     iter_non_terminal_kb_ingest_payloads,
     mark_job_failed,
 )
-from ..services.db_runtime import run_db_io_cancellation_safe
+from ..services.db_runtime import (
+    regain_db_connection,
+    run_db_io_cancellation_safe,
+)
 from ..services.google_drive_download import download_google_workspace_file
 from ..services.kb_collection_service import (
     caller_has_uploaded_files_in_collection,
@@ -2971,19 +2974,38 @@ class _EffectiveKnowledgeBaseUser:
 _COLLECTIONS_IN_USE: dict[str, asyncio.Event] = {}
 
 
+async def _wait_until_free(db: Session, names: tuple[str, ...]) -> bool:
+    """Wait until no rename or delete in this process holds any of ``names``.
+
+    While it waits the request holds no thread and, if its session has only
+    read, no database connection: a holder may need a connection to finish. A
+    session that may have written keeps its connection, which is logged.
+    Returns whether it waited, and returns ``False`` only if the names were free
+    when first checked, without suspending.
+    """
+    gave_back = False
+    while busy := next((n for n in names if n in _COLLECTIONS_IN_USE), None):
+        if not gave_back:
+            if not release_db_connection_if_clean(db):
+                logger.warning(
+                    "Waiting for %s while holding a database connection: "
+                    "the session may have written",
+                    busy,
+                )
+            gave_back = True
+        await _COLLECTIONS_IN_USE[busy].wait()
+    return gave_back
+
+
 async def _wait_for_collections(db: Session, *names: str) -> None:
     """Return once no rename or delete in this process holds any of ``names``.
 
-    Does not suspend when they are free, so what the caller does before its
+    Does not suspend after the last check, so what the caller does before its
     next await cannot interleave with a rename or a delete.
     """
-    while busy := [n for n in names if n in _COLLECTIONS_IN_USE]:
-        # The holder may need a connection to finish.
-        release_db_connection_if_clean(db)
-        await _COLLECTIONS_IN_USE[busy[0]].wait()
-        # Many requests may wake at once. Waiting here for a free connection would
-        # stop the event loop, which those that got one need to give it back.
-        await run_db_io_cancellation_safe(db.connection)
+    while await _wait_until_free(db, names):
+        # The caller goes on using the session on the event loop.
+        await regain_db_connection(db)
 
 
 @asynccontextmanager
@@ -2992,16 +3014,18 @@ async def _exclusive_collections(db: Session, *names: str) -> AsyncIterator[None
 
     A rename moves the stored data first and the application's references last.
     Between the two, a request that acts on either name would see references
-    that do not match the stored data. Waiting, rather than refusing, keeps
-    every response what it would be had the requests run one after the other.
+    that do not match the stored data, so requests on either name wait.
 
     All names are taken at once and a holder never waits for more, so two
-    holders cannot wait for each other.
+    holders cannot wait for each other. Of the requests woken together only
+    the first takes the names; the rest wait again without a connection.
     """
-    await _wait_for_collections(db, *names)
+    gave_back = await _wait_until_free(db, names)
     ended = asyncio.Event()
     _COLLECTIONS_IN_USE.update(dict.fromkeys(names, ended))
     try:
+        if gave_back:
+            await regain_db_connection(db)
         yield
     except BaseException:
         # A row lock left to the session's later close could stop the event
@@ -3037,12 +3061,11 @@ def _effective_knowledge_base_user(
     return _EffectiveKnowledgeBaseUser(actor, access.storage_user_id), access
 
 
-async def _knowledge_base_editor(
-    db: Session, actor: User, collection_name: str
-) -> tuple[Any, KnowledgeBaseAccess]:
+async def _knowledge_base_editor(db: Session, actor: User, collection_name: str) -> Any:
     """Look up edit access once no rename or delete is using the collection."""
     await _wait_for_collections(db, collection_name)
-    return _effective_knowledge_base_user(db, actor, collection_name, action="edit")
+    user, _ = _effective_knowledge_base_user(db, actor, collection_name, action="edit")
+    return user
 
 
 class CloudFile(BaseModel):
@@ -3502,7 +3525,7 @@ async def save_collection_config(
             status_code=422, detail=f"Invalid collection name: {str(e)}"
         ) from e
 
-    _user, _ = await _knowledge_base_editor(db, _user, safe_collection)
+    _user = await _knowledge_base_editor(db, _user, safe_collection)
 
     # The panel only opens for a collection the caller can see, so an unknown
     # name is not being chosen: refuse it like a foreign one, same status, no oracle.
@@ -3563,7 +3586,7 @@ async def set_collection_rerank_model(
             status_code=422, detail=f"Invalid collection name: {str(e)}"
         ) from e
 
-    _user, _ = await _knowledge_base_editor(db, _user, safe_collection)
+    _user = await _knowledge_base_editor(db, _user, safe_collection)
 
     await _ensure_collection_access(safe_collection, _user)
 
@@ -3763,7 +3786,7 @@ async def ingest(
         collection = safe_collection
 
         actor_user = _user
-        _user, _ = await _knowledge_base_editor(db, actor_user, safe_collection)
+        _user = await _knowledge_base_editor(db, actor_user, safe_collection)
 
         file_path = Path(
             get_upload_path(
@@ -4126,7 +4149,7 @@ async def create_ingest_job(
     try:
         safe_collection = sanitize_path_component(collection, "collection")
         actor_user = _user
-        _user, _ = await _knowledge_base_editor(db, actor_user, safe_collection)
+        _user = await _knowledge_base_editor(db, actor_user, safe_collection)
         file_path = Path(
             get_upload_path(
                 safe_filename,
@@ -4331,7 +4354,7 @@ async def ingest_cloud(
         ) from e
 
     actor_user = _user
-    _user, _ = await _knowledge_base_editor(db, actor_user, safe_collection)
+    _user = await _knowledge_base_editor(db, actor_user, safe_collection)
 
     results = []
 
@@ -5555,7 +5578,7 @@ async def ingest_web(
             ) from e
 
         actor_user = _user
-        _user, _ = await _knowledge_base_editor(db, actor_user, safe_collection)
+        _user = await _knowledge_base_editor(db, actor_user, safe_collection)
 
         await _ensure_collection_access(safe_collection, _user, allow_create=True)
         web_ingest_admission = await admitted_context_async(safe_collection)
@@ -5981,7 +6004,7 @@ async def create_ingest_web_job(
         ) from e
 
     actor_user = _user
-    _user, _ = await _knowledge_base_editor(db, actor_user, safe_collection)
+    _user = await _knowledge_base_editor(db, actor_user, safe_collection)
 
     await _ensure_collection_access(safe_collection, _user, allow_create=True)
     await ensure_collection_writable_async(safe_collection)
@@ -6195,7 +6218,7 @@ async def _authorize_recrawl_schedule(
         raise HTTPException(
             status_code=422, detail=f"Invalid collection name: {exc}"
         ) from exc
-    effective_user, _ = await _knowledge_base_editor(db, actor, safe_collection)
+    effective_user = await _knowledge_base_editor(db, actor, safe_collection)
     await _ensure_collection_access(safe_collection, effective_user, allow_create=False)
     return safe_collection, int(effective_user.id)
 
@@ -6918,6 +6941,9 @@ async def delete_collection_api(
             status_code=422,
             detail=f"Invalid collection name: {exc}",
         ) from exc
+    # Refused here, before the names are taken, so a caller who may not delete
+    # does not make the owner's requests wait. Looked up again once held.
+    _effective_knowledge_base_user(db, _user, safe_collection, action="delete")
     # Held from before the schedule is dropped until the delete is committed.
     async with _exclusive_collections(db, safe_collection):
         _user, access = _effective_knowledge_base_user(
@@ -6979,6 +7005,8 @@ async def batch_delete_collections_api(
         for name in unique_names:
             try:
                 safe_name = sanitize_path_component(str(name), "collection")
+                # Refused before the names are taken; looked up again once held.
+                _effective_knowledge_base_user(db, _user, safe_name, action="delete")
                 async with _exclusive_collections(db, safe_name):
                     effective_user, access = _effective_knowledge_base_user(
                         db, _user, safe_name, action="delete"
@@ -7179,7 +7207,7 @@ async def delete_document_api(
             status_code=422, detail=f"Invalid collection name: {str(e)}"
         ) from e
 
-    _user, _ = await _knowledge_base_editor(db, _user, safe_collection_name)
+    _user = await _knowledge_base_editor(db, _user, safe_collection_name)
 
     # Collection-level gate + vector fallback (rename / metadata lag vs strict visibility).
     await _ensure_collection_access_for_document_delete(safe_collection_name, _user)
@@ -7886,7 +7914,7 @@ async def rename_collection_api(
 
     # A caller who may not rename the collection must not hold its name.
     actor = _user
-    _user, _ = await _knowledge_base_editor(db, actor, safe_old_collection)
+    _user = await _knowledge_base_editor(db, actor, safe_old_collection)
     await _ensure_collection_access(safe_old_collection, _user)
     async with _exclusive_collections(db, safe_old_collection, safe_new_collection):
         # Looked up again: another rename or delete may have ended meanwhile.

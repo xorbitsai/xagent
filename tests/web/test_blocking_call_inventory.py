@@ -150,10 +150,11 @@ ALLOWED: dict[str, tuple[int, str]] = {
         "propagates, so a cancelled and awaited task owns no live thread.",
     ),
     "web/services/db_runtime.py": (
-        1,
-        "run_db_io_cancellation_safe itself: drains the worker before a "
-        "cancellation propagates, so a cancelled and awaited task owns no "
-        "live thread.",
+        2,
+        "run_db_io_cancellation_safe and regain_db_connection: each drains "
+        "its worker before a cancellation propagates, so a cancelled and "
+        "awaited task owns no live thread; the regain worker only checks a "
+        "pooled connection out and writes nothing.",
     ),
     "web/services/agent_management.py": (
         2,
